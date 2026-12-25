@@ -16,7 +16,25 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
+      - name: Detect repository object format
+        id: object_format
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          case "$EXPECTED_COMMIT" in
+            *[!0-9a-f]*|'') echo "Invalid event commit ID"; exit 1 ;;
+          esac
+          case "${#EXPECTED_COMMIT}" in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) echo "Unsupported event commit ID length"; exit 1 ;;
+          esac
+          echo "format=$format" >> "$GITHUB_OUTPUT"
+          echo "Repository object format: $format"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
         with:
           ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.head_ref) || github.ref }}
           persist-credentials: false
@@ -25,6 +43,7 @@ jobs:
         env:
           EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
+          test "$(git rev-parse --show-object-format)" = "${{ steps.object_format.outputs.format }}" || { echo "Checkout object format mismatch"; exit 1; }
           actual="$(git rev-parse HEAD)"
           test "$actual" = "$EXPECTED_COMMIT" || { echo "Checkout differs from event commit; refusing to test the wrong revision"; exit 1; }
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
