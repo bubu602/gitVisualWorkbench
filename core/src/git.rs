@@ -104,6 +104,7 @@ impl Git {
             .env("GIT_NO_LAZY_FETCH", "1")
             .arg("--no-pager").arg("--no-replace-objects")
             .args(["-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
+                   "-c", "maintenance.auto=false", "-c", "gc.auto=0",
                    "-c", "log.showSignature=false", "-c", "core.quotePath=true"])
             .args(args)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())

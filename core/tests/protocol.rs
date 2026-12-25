@@ -11,7 +11,8 @@ fn executable() -> PathBuf {
     )).find(|p| p.is_file()).expect("Git must be installed").canonicalize().unwrap()
 }
 fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
-    let output = Command::new(executable()).current_dir(dir).args(args)
+    let output = Command::new(executable()).current_dir(dir)
+        .args(["-c","maintenance.auto=false","-c","gc.auto=0"]).args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", if cfg!(windows) {"NUL"} else {"/dev/null"})
         .env("GIT_OPTIONAL_LOCKS", "0").output().unwrap();
     assert!(output.status.success(), "fixture Git operation failed");
@@ -168,6 +169,12 @@ fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>
     walk(root,root,&mut files);
     files
 }
+fn assert_unchanged(before: &std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>, root: &Path) {
+    let after=snapshot(root);
+    let changed: std::collections::BTreeSet<_>=before.keys().chain(after.keys())
+        .filter(|p| before.get(*p)!=after.get(*p)).collect();
+    assert!(changed.is_empty(),"repository paths changed: {changed:?}");
+}
 #[test]
 fn private_index_linear_sha1_sha256_and_invalidation() {
     for format in ["sha1","sha256"] {
@@ -194,7 +201,7 @@ fn private_index_linear_sha1_sha256_and_invalidation() {
         assert_eq!(first.index_id,info.index_id);assert_eq!(second.index_id,info.index_id);
         assert_eq!(first.revisions.into_iter().chain(second.revisions).collect::<Vec<_>>(),direct.revisions);
         assert!(matches!(c.call(query("*",0,5,info.index_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
-        assert_eq!(before,snapshot(dir));
+        assert_unchanged(&before,dir);
         // Changing local config invalidates the private graph even with identical refs.
         git(dir,&["config","core.commitGraph","false"]);
         assert!(matches!(c.call(query("",0,5,info.index_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
@@ -205,7 +212,7 @@ fn private_index_linear_sha1_sha256_and_invalidation() {
         assert!(matches!(c.call(build()),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
         let rejected=snapshot(dir);
         assert!(matches!(c.call(query("",0,5,0)),Reply::History(_)));
-        assert_eq!(rejected,snapshot(dir));
+        assert_unchanged(&rejected,dir);
         c.child.stdin.take();
         assert!(c.child.wait().unwrap().success());
     }
@@ -244,7 +251,7 @@ fn private_index_merge_scope_and_cancel() {
     let keyed=|v: Vec<gitdock_core::pb::Revision>| v.into_iter().map(|r|(r.oid.clone(),r)).collect::<std::collections::BTreeMap<_,_>>();
     assert_eq!(keyed(actual),keyed(direct.revisions));
     assert_eq!(all.revisions[0].parents.len(),2);
-    assert_eq!(before,snapshot(dir));
+    assert_unchanged(&before,dir);
     c.child.stdin.take();
     assert!(c.child.wait().unwrap().success());
 }
@@ -261,12 +268,12 @@ fn private_index_rejects_alternate_and_shallow_storage() {
     std::fs::write(&alternate,b"").unwrap();
     let before=snapshot(dir);
     assert!(matches!(c.call(build()),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
-    assert_eq!(before,snapshot(dir));
+    assert_unchanged(&before,dir);
     std::fs::remove_file(alternate).unwrap();
     std::fs::write(dir.join(".git/shallow"),format!("{}\n",oid(dir))).unwrap();
     let Reply::Repository(shallow)=c.open(dir,true) else {panic!("shallow open failed")};
     assert!(shallow.shallow);
     let before=snapshot(dir);
     assert!(matches!(c.call(build()),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
-    assert_eq!(before,snapshot(dir));
+    assert_unchanged(&before,dir);
 }

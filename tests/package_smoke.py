@@ -78,7 +78,7 @@ def make_fixture(root, git, count, env):
         raise ValueError("fixture size must be within 5002..1000000")
     root.mkdir()
     def call(*args, capture=False):
-        return execute([git, "-C", root, *args], env=env, capture=capture)
+        return execute([git, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", root, *args], env=env, capture=capture)
     call("init", "-q", "-b", "main", "--object-format=sha1")
     call("config", "core.autocrlf", "false")
     call("config", "commit.gpgsign", "false")
@@ -96,7 +96,7 @@ def make_fixture(root, git, count, env):
             stream.write(b"\n")
         stream.write(b"done\n")
         stream.seek(0)
-        p = subprocess.run([str(git), "-C", str(root), "fast-import", "--quiet", "--done"],
+        p = subprocess.run([str(git), "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(root), "fast-import", "--quiet", "--done"],
                            stdin=stream, stdout=log, stderr=log, env=env, timeout=300)
         if p.returncode:
             log.seek(0)
