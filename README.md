@@ -25,6 +25,8 @@ ctest --test-dir build -C Release --output-on-failure
 
 Linux 单配置构建启动 `build/GitDock`；macOS 为 `build/GitDock.app`；Windows 多配置构建为 `build/Release/GitDock.exe`。CMake 将核心复制为应用同目录程序。Windows 如使用 vcpkg 安装 protobuf，配置时传入 vcpkg toolchain。Git 可执行文件位置需经用户确认。
 
+Windows CI 采用 `cmake/triplets/x64-windows-gitdock-release.cmake`，仅构建 Release 依赖，通过 vcpkg 二进制缓存跨运行复用；不改变应用本身的 Protobuf 协议或最终用户运行依赖。如需 Debug，请使用标准 `x64-windows` triplet。CI 在 PR 和 main 分支运行，避免同一次提交同时触发 push 和 PR 两套构建。
+
 ```sh
 cmake --install build --config Release --prefix out
 python tests/verify_git_formats.py

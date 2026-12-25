@@ -1,6 +1,7 @@
 name: GitDock P0 build and tests
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -14,7 +15,8 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Allow a cold Windows dependency build, but keep Linux/macOS bounded.
+    timeout-minutes: ${{ matrix.os == 'windows-2025' && 45 || 30 }}
     steps:
       - name: Detect repository object format
         id: object_format
@@ -49,6 +51,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: stable
+      - name: Git and core tests
+        run: |
+          git --version
+          cargo test --manifest-path core/Cargo.toml --all-targets
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.3'
@@ -59,23 +65,56 @@ jobs:
       - name: macOS build dependencies
         if: runner.os == 'macOS'
         run: brew install protobuf ninja
-      - name: Windows build dependencies
+      - name: Identify Windows dependency cache
         if: runner.os == 'Windows'
+        id: vcpkg_identity
         shell: pwsh
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install protobuf:x64-windows
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Git and core tests
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          $revision = & git -C $root rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[0-9a-f]{40,64}$') {
+            # Some runner images distribute vcpkg without its Git metadata.
+            $revision = (Get-FileHash -Algorithm SHA256 (Join-Path $root 'ports/protobuf/portfile.cmake')).Hash.ToLowerInvariant()
+          }
+          $image = $env:ImageVersion
+          if (-not $image) { $image = 'unknown' }
+          "revision=$revision" >> $env:GITHUB_OUTPUT
+          "image=$image" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Path "${{ runner.temp }}/gitdock-vcpkg-archives" -Force | Out-Null
+      - name: Restore Windows dependency binaries
+        if: runner.os == 'Windows'
+        id: vcpkg_cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/gitdock-vcpkg-archives
+          key: gitdock-vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg_identity.outputs.revision }}-${{ hashFiles('cmake/triplets/x64-windows-gitdock-release.cmake') }}-${{ steps.vcpkg_identity.outputs.image }}
+          restore-keys: |
+            gitdock-vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg_identity.outputs.revision }}-${{ hashFiles('cmake/triplets/x64-windows-gitdock-release.cmake') }}-
+      - name: Windows build dependencies (Release only)
+        if: runner.os == 'Windows'
+        timeout-minutes: 35
+        shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/gitdock-vcpkg-archives
+          VCPKG_BINARY_SOURCES: clear;default,readwrite
         run: |
-          git --version
-          cargo test --manifest-path core/Cargo.toml --all-targets
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install protobuf --triplet x64-windows-gitdock-release --host-triplet x64-windows-gitdock-release "--overlay-triplets=$env:GITHUB_WORKSPACE/cmake/triplets"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Save Windows dependency binaries
+        if: runner.os == 'Windows' && steps.vcpkg_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/gitdock-vcpkg-archives
+          key: gitdock-vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg_identity.outputs.revision }}-${{ hashFiles('cmake/triplets/x64-windows-gitdock-release.cmake') }}-${{ steps.vcpkg_identity.outputs.image }}
       - name: Configure (Unix)
         if: runner.os != 'Windows'
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
       - name: Configure (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows -DBUILD_TESTING=ON
+        run: cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-gitdock-release -DVCPKG_HOST_TRIPLET=x64-windows-gitdock-release "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE/cmake/triplets" -DCMAKE_CONFIGURATION_TYPES=Release -DBUILD_TESTING=ON
       - name: Build desktop and core
         run: cmake --build build --config Release --parallel 2
       - name: Desktop model tests
