@@ -5,6 +5,7 @@ use std::{io, process::ExitStatus};
 use tokio::process::{Child, Command};
 
 const MIB: u64 = 1024 * 1024;
+#[cfg(unix)]
 pub(crate) const FILE_LIMIT: u64 = 128 * MIB;
 #[cfg(target_os = "linux")]
 const ADDRESS_SPACE_LIMIT: u64 = 2048 * MIB;
@@ -59,27 +60,40 @@ impl Isolation {
         {
             if self.active {
                 // WNOWAIT: never permit a reused PID to select an unrelated group.
-                match unix::exited(self.pid) {
-                    Ok(_) => {},
+                let _leader_exited = match unix::exited(self.pid) {
+                    Ok(exited) => exited,
                     Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
                         self.active = false;
                         return Err(e);
                     },
                     Err(e) => return Err(e),
-                }
+                };
                 let r = unsafe { libc::kill(-self.pid, libc::SIGKILL) };
                 if r != 0 {
                     let e = io::Error::last_os_error();
-                    if e.raw_os_error() != Some(libc::ESRCH) { return Err(e); }
+                    let no_group = e.raw_os_error() == Some(libc::ESRCH);
+                    // Darwin may report EPERM when the group exists only
+                    // because the already-exited leader is still unreaped.
+                    // Do not blindly ignore EPERM: require a bounded kernel
+                    // group enumeration with no other member.
+                    #[cfg(target_os = "macos")]
+                    let no_group = no_group || (e.raw_os_error() == Some(libc::EPERM)
+                        && _leader_exited && unix::only_exited_leader(self.pid));
+                    if !no_group { return Err(e); }
                 }
                 self.active = false;
             }
         }
         #[cfg(windows)]
         {
-            // Closing the last handle kills every process associated with this
-            // job; no breakaway flags or inheritable handles are used.
-            drop(self.job.take());
+            // Explicit termination uses a defined nonzero exit code rather
+            // than depending on the kernel's kill-on-close exit status.
+            // Dropping the last handle remains the crash/failure backstop.
+            if let Some(job) = self.job.take() {
+                let result = windows::terminate(&job);
+                drop(job);
+                result?;
+            }
         }
         Ok(())
     }
@@ -159,6 +173,24 @@ mod unix {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn only_exited_leader(pid: libc::pid_t) -> bool {
+        // proc_listpgrppids uses the documented libproc group filter. A zero
+        // result with errno set is a lookup failure, not an empty group.
+        // The caller still holds the leader's unreaped child PID.
+        let mut members = [0 as libc::pid_t; 129];
+        let n = unsafe {
+            *libc::__error() = 0;
+            libc::proc_listpgrppids(pid, members.as_mut_ptr().cast(),
+                std::mem::size_of_val(&members) as libc::c_int)
+        };
+        if n < 0 || n as usize >= members.len() ||
+            (n == 0 && io::Error::last_os_error().raw_os_error() != Some(0)) {
+            return false;
+        }
+        members[..n as usize].iter().all(|&member| member == pid)
+    }
+
     pub(super) fn exited(pid: libc::pid_t) -> io::Result<bool> {
         // No reap here: the caller retains the child and explicitly waits.
         loop {
@@ -182,12 +214,19 @@ mod windows {
         Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD},
-            JobObjects::{AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+            JobObjects::{AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject, TerminateJobObject,
                 JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
             Threading::{GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME},
         },
     };
+
+    pub(super) fn terminate(job: &OwnedHandle) -> io::Result<()> {
+        if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 
     pub(super) fn new_job() -> io::Result<OwnedHandle> {
         let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
@@ -300,6 +339,7 @@ mod tests {
                 wait_ready_sync(&root);
                 if mode == "leader-wait" {
                     let _ = grandchild.wait();
+                    std::fs::write(root.join("leader-completed"), b"unexpected").unwrap();
                 }
                 // leader-exit intentionally does not wait; the isolation guard
                 // must kill the detached-from-stdio, still-in-group descendant.
@@ -360,6 +400,7 @@ mod tests {
         assert!(!status.success());
         tokio::time::sleep(DELAY + Duration::from_millis(250)).await;
         assert!(!d.path().join("survived").exists(), "descendant escaped cancellation");
+        assert!(!d.path().join("leader-completed").exists(), "leader escaped cancellation");
     }
 
     #[tokio::test]
