@@ -156,17 +156,31 @@ fn reserve_memory() -> Result<()> {
 }
 // Monitoring is best-effort sampling, not a kernel hard cap. The hard bounded
 // commit-count, time and output limits apply independently. No fake RSS claims.
-pub(crate) async fn watch_resources(pid: u32, cache_dir: Option<&Path>) -> Result<(Option<i32>, Vec<u8>)> {
+pub(crate) async fn watch_resources(pid: u32, cache_dir: Option<&Path>, index_mode: bool) -> Result<(Option<i32>, Vec<u8>)> {
     let mut system = System::new();
     let pid = Pid::from_u32(pid);
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
         system.refresh_memory();
-        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true,
+        // Slow queries (including the non-indexed fallback) receive process-tree
+        // sampling. The monitor only returns a failure; it never kills by PID.
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true,
             ProcessRefreshKind::nothing().with_memory());
-        if system.available_memory() < MIN_RUNNING_RAM ||
-           system.process(pid).is_some_and(|p| p.memory() > MAX_GIT_RSS) {
-            return Err(resource("私有索引任务内存采样超过预算，已停止"));
+        let mut children = std::collections::HashMap::<Pid, Vec<Pid>>::new();
+        for (id, p) in system.processes() {
+            if let Some(parent) = p.parent() { children.entry(parent).or_default().push(*id); }
+        }
+        let mut stack = vec![pid];
+        let mut seen = std::collections::HashSet::new();
+        let mut rss = 0u64;
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) { continue; }
+            if seen.len() > 128 { return Err(resource("Git 子进程数量超过采样预算，已停止")); }
+            if let Some(p) = system.process(id) { rss = rss.saturating_add(p.memory()); }
+            if let Some(ids) = children.get(&id) { stack.extend(ids); }
+        }
+        if (index_mode && system.available_memory() < MIN_RUNNING_RAM) || rss > MAX_GIT_RSS {
+            return Err(resource("Git 查询进程树内存采样超过预算，已停止"));
         }
         if let Some(dir) = cache_dir {
             let info = dir.join("objects/info");

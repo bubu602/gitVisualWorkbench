@@ -1,5 +1,6 @@
 //! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
 use crate::history_index::{self, PrivateIndex};
+use crate::process_isolation;
 use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, HistoryBatch, Repository, Revision};
 use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::Command, sync::watch};
@@ -109,8 +110,6 @@ impl Git {
             .args(args)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         command
     }
 
@@ -132,8 +131,8 @@ impl Git {
         timeout: Duration, monitor: bool, cache_dir: Option<&Path>) -> Result<(Option<i32>, Vec<u8>)> {
         if *cancel.borrow() { return Err(canceled()); }
         if input.is_some() { command.stdin(Stdio::piped()); }
-        let mut child = command.spawn().map_err(|_| {
-            failure(ErrorCode::GitUnavailable, "无法启动本地 Git")
+        let (mut child, mut isolation) = process_isolation::spawn(command).await.map_err(|_| {
+            failure(ErrorCode::GitUnavailable, "无法启动受资源约束的 Git 进程；未降级为非隔离执行")
         })?;
         let pid = child.id().ok_or_else(failed)?;
         let stdout = child.stdout.take().ok_or_else(failed)?;
@@ -146,7 +145,7 @@ impl Git {
                 let (out, err, status, _) = tokio::try_join!(
                     collect(stdout, OUTPUT_LIMIT),
                     collect(stderr, STDERR_LIMIT),
-                    async { child.wait().await.map_err(|_| failed()) },
+                    async { isolation.wait(&mut child).await.map_err(|_| failed()) },
                     async {
                         if let (Some(bytes), Some(mut pipe)) = (input, stdin) {
                             pipe.write_all(&bytes).await.map_err(|_| failed())?;
@@ -159,11 +158,13 @@ impl Git {
                 if monitor && !err.is_empty() && status.success() { return Err(failed()); }
                 Ok((status.code(), out))
             }) => result.unwrap_or_else(|_| Err(failure(ErrorCode::Timeout, "查询超时；未自动重试"))),
-            result = history_index::watch_resources(pid, cache_dir), if monitor => result
+            result = history_index::watch_resources(pid, cache_dir, monitor) => result
         };
         if outcome.is_err() {
-            // Read-only children only. Reap before permitting another query.
-            let _ = child.kill().await;
+            // Signal the job/group before reaping the leader. On Unix the
+            // unreaped PID prevents accidentally targeting a reused group.
+            let _ = isolation.stop();
+            let _ = child.start_kill();
             let _ = child.wait().await;
         }
         outcome

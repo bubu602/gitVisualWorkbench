@@ -28,5 +28,7 @@ private:
     QByteArray input_;
     bool stopping_ = false;
     bool reported_ = false;
+    bool closing_ = false;
+    quint64 session_ = 0;
     static constexpr quint32 MaxFrame = 1024 * 1024;
 };

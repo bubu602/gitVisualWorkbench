@@ -12,6 +12,12 @@ sysinfo = { version = "=0.33.1", default-features = false, features = ["system"]
 fs2 = "=0.4.3"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "sync", "time"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.192"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory"] }
+
 [build-dependencies]
 prost-build = "=0.13.5"
 protoc-bin-vendored = "=3.1.0"

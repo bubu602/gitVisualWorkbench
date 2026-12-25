@@ -30,10 +30,28 @@ fn fixture() -> TempDir {
 }
 struct Client { child: Child, id: u64 }
 impl Client {
-    fn new() -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_gitdock-core"))
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    fn new() -> Self { Self::spawn(None) }
+    fn in_temp(root: &Path) -> Self { Self::spawn(Some(root)) }
+    fn spawn(root: Option<&Path>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gitdock-core"));
+        if let Some(root) = root {
+            command.env("TMPDIR", root).env("TMP", root).env("TEMP", root)
+                .env("DOCK_TEST_REAL_GIT", executable());
+        }
+        let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         Self { child, id: 0 }
+    }
+    fn close_cleanly(&mut self) {
+        self.child.stdin.take();
+        let start=std::time::Instant::now();
+        loop {
+            if let Some(status)=self.child.try_wait().unwrap() {
+                assert!(status.success());
+                return;
+            }
+            assert!(start.elapsed()<std::time::Duration::from_secs(10), "core did not exit after EOF");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
     fn send(&mut self, action: Action) -> u64 {
         self.id += 1;
@@ -227,7 +245,8 @@ fn private_index_merge_scope_and_cancel() {
     git(dir,&["commit","--allow-empty","-qm","main"]);
     git(dir,&["merge","--no-ff","-qm","merge","topic"]);
     let before=snapshot(dir);
-    let mut c=Client::new();c.hello();
+    let temp=TempDir::new().unwrap();
+    let mut c=Client::in_temp(temp.path());c.hello();
     let Reply::Repository(repo)=c.open(dir,true) else {panic!("open failed")};
     let build=|| Action::PrepareHistoryIndex(PrepareHistoryIndex{tree_id:repo.tree_id.clone(),scope:"*".into()});
     let query=|offset:u32,limit:u32,index_id:u64| Action::History(History{
@@ -240,6 +259,7 @@ fn private_index_merge_scope_and_cancel() {
     if accepted {
         assert!(replies.iter().any(|r|matches!(&r.result,Some(Reply::Failure(f)) if f.code==ErrorCode::Canceled as i32)));
         assert!(matches!(c.call(query(0,2,target)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(),0);
     }
     let info=match c.call(build()) {Reply::HistoryIndex(i)=>i,r=>panic!("merge index failed: {r:?}")};
     assert_eq!(info.commit_count,4);
@@ -252,8 +272,9 @@ fn private_index_merge_scope_and_cancel() {
     assert_eq!(keyed(actual),keyed(direct.revisions));
     assert_eq!(all.revisions[0].parents.len(),2);
     assert_unchanged(&before,dir);
-    c.child.stdin.take();
-    assert!(c.child.wait().unwrap().success());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(),1);
+    c.close_cleanly();
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(),0);
 }
 
 #[test]
@@ -276,4 +297,49 @@ fn private_index_rejects_alternate_and_shallow_storage() {
     let before=snapshot(dir);
     assert!(matches!(c.call(build()),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
     assert_unchanged(&before,dir);
+}
+
+
+// Fault injection is confined to disposable Unix fixtures. The trusted test
+// executable forwards normal read-only Git calls, then stalls only after a
+// private index directory has actually been created.
+#[cfg(unix)]
+#[test]
+fn cancel_and_eof_during_private_index_remove_partial_cache() {
+    use std::{os::unix::fs::PermissionsExt, time::{Duration, Instant}};
+    let d=fixture();
+    git(d.path(), &["commit","--allow-empty","-qm","root"]);
+    let before=snapshot(d.path());
+    let wrapper=TempDir::new().unwrap();
+    let fake=wrapper.path().join("fixture-git");
+    std::fs::write(&fake, r#"#!/bin/sh
+case "$PWD" in
+    */gitdock-private-index-*) : > "$PWD/started"; exec sleep 60 ;;
+esac
+exec "$DOCK_TEST_REAL_GIT" "$@"
+"#).unwrap();
+    std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o700)).unwrap();
+    for eof in [false,true] {
+        let temp=TempDir::new().unwrap();
+        let mut c=Client::in_temp(temp.path());
+        assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:fake.to_str().unwrap().into()})),Reply::Hello(_)));
+        let Reply::Repository(repo)=c.open(d.path(),true) else {panic!("open failed")};
+        let target=c.send(Action::PrepareHistoryIndex(PrepareHistoryIndex{tree_id:repo.tree_id,scope:String::new()}));
+        let began=Instant::now();
+        loop {
+            if std::fs::read_dir(temp.path()).unwrap().flatten().any(|e|e.path().join("started").is_file()) {break;}
+            assert!(began.elapsed()<Duration::from_secs(20),"index never reached fault injection");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !eof {
+            c.send(Action::Cancel(Cancel{target_request_id:target}));
+            let replies=[c.receive(),c.receive()];
+            assert!(replies.iter().any(|r|matches!(&r.result,Some(Reply::Cancel(a)) if a.accepted)));
+            assert!(replies.iter().any(|r|matches!(&r.result,Some(Reply::Failure(f)) if f.code==ErrorCode::Canceled as i32)));
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(),0);
+        }
+        c.close_cleanly();
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(),0);
+        assert_unchanged(&before,d.path());
+    }
 }

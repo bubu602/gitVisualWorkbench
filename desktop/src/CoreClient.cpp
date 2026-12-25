@@ -38,6 +38,8 @@ void CoreClient::start() {
     if (process_.state() != QProcess::NotRunning) return;
     input_.clear();
     reported_ = false;
+    closing_ = false;
+    ++session_;
     const auto exe = QDir(QCoreApplication::applicationDirPath()).filePath(
 #ifdef Q_OS_WIN
         QStringLiteral("gitdock-core.exe")
@@ -59,11 +61,13 @@ void CoreClient::start() {
 void CoreClient::closeSession() {
     reported_ = true;
     input_.clear();
-    if (process_.state() != QProcess::NotRunning) {
+    if (!closing_ && process_.state() != QProcess::NotRunning) {
+        closing_ = true;
         process_.closeWriteChannel();
         // Let the core cancel and reap its read-only Git query on pipe EOF.
-        QTimer::singleShot(1500, this, [this] {
-            if (reported_ && process_.state() != QProcess::NotRunning) process_.kill();
+        const auto session = session_;
+        QTimer::singleShot(1500, this, [this, session] {
+            if (session == session_ && closing_ && process_.state() != QProcess::NotRunning) process_.kill();
         });
     }
 }
@@ -79,19 +83,17 @@ bool CoreClient::send(const gitdock::v1::Request &request) {
     return true;
 }
 void CoreClient::protocolError() {
-    input_.clear();
-    if (!reported_) {
-        reported_ = true;
-        emit offline(tr("核心协议错误；已关闭本次会话。"));
-    }
-    // P0 core has no mutation operations.
-    process_.closeWriteChannel();
-    process_.kill();
+    const auto notify = !reported_;
+    // Invalidate the session immediately, but allow EOF-driven cleanup before
+    // force-killing the core. No malformed response is delivered to the UI.
+    closeSession();
+    if (notify) emit offline(tr("核心协议错误；已关闭本次会话。"));
 }
 void CoreClient::readOutput() {
     const auto bytes = process_.readAllStandardOutput();
     // At most two outstanding responses (one control reply and one query result).
-    if (reported_ || input_.size() + bytes.size() > 2 * (MaxFrame + 4)) {
+    if (reported_) return;
+    if (input_.size() + bytes.size() > 2 * (MaxFrame + 4)) {
         protocolError(); return;
     }
     input_.append(bytes);
@@ -105,5 +107,6 @@ void CoreClient::readOutput() {
         }
         input_.remove(0, 4 + size);
         emit this->response(response);
+        if (reported_) return;
     }
 }
