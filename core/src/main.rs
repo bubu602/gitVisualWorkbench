@@ -39,6 +39,13 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>, cancel: git
         Some(Action::History(h)) if git.is_some() && ctx.is_some() => {
             git.unwrap().history(&ctx.unwrap(), &h, cancel).await.map(Reply::History)
         },
+        Some(Action::PrepareHistoryIndex(q)) if git.is_some() && ctx.is_some() => {
+            let mut c = ctx.unwrap();
+            git.unwrap().prepare_history_index(&mut c, &q, r.request_id, cancel).await.map(|info| {
+                update = Update::Repository(c);
+                Reply::HistoryIndex(info)
+            })
+        },
         Some(Action::Detail(d)) if git.is_some() && ctx.is_some() => {
             git.unwrap().detail(&ctx.unwrap(), &d, cancel).await.map(Reply::Detail)
         },
@@ -104,6 +111,9 @@ async fn main() -> std::io::Result<()> {
                 }
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
+                if matches!(&r.action, Some(Action::PrepareHistoryIndex(_))) {
+                    if let Some(c) = ctx.as_mut() { c.discard_index(); }
+                }
                 let (cancel, receiver) = watch::channel(false);
                 let id = r.request_id;
                 let worker = tokio::spawn(execute(r, git.clone(), ctx.clone(), receiver));

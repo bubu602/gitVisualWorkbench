@@ -47,7 +47,9 @@ cmake --build build --config Release
 cpack --config build/CPackConfig.cmake -C Release -B dist
 ```
 
-平台打包工具需另外准备（例如 NSIS、Xcode 命令行工具或 dpkg）。详细口径、安装命令与尚未验收的边界见 [P0 验收计划](docs/P0-Acceptance.md)。验收流水线新增后的首轮结果以实际 Actions/Metrics 为准。
+平台打包工具需另外准备（例如 NSIS、Xcode 命令行工具或 dpkg）。详细口径、安装命令与尚未验收的边界见 [P0 验收计划](docs/P0-Acceptance.md)。[CI #12](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51809529962) 的三个预览包已通过独立安装、只读查询和卸载；后续版本必须重新验收。
+
+新增实验性 [私有历史索引](docs/P0-HistoryIndex.md)：提交历史页可主动建立独立临时索引、加速固定范围的分页，不改原仓库。索引版三平台 CI 和百万提交压力门禁尚待验证。
 
 ## 文档与组件
 

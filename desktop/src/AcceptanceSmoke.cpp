@@ -40,7 +40,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     heartbeat.start();
     QJsonObject timing;
     std::string tree, head, nextParent;
-    quint64 id = 0;
+    quint64 id = 0, indexId = 0, commitCount = 0, cacheBytes = 0;
     int phase = 0;
     bool done = false;
     QString phaseName;
@@ -51,7 +51,9 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         QJsonObject report{{"passed",ok},{"reason",reason},{"elapsed_ms",static_cast<double>(elapsed.elapsed())},
                            {"event_loop_gap_max_ms",static_cast<double>(maxGap)},
                            {"model_append_scroll_max_ms",static_cast<double>(maxModelAppend)},
-                           {"model_rows",model->rowCount()},{"request_ms",timing}};
+                           {"model_rows",model->rowCount()},{"request_ms",timing},
+                           {"index_id",static_cast<double>(indexId)},{"index_commit_count",static_cast<double>(commitCount)},
+                           {"index_cache_bytes",static_cast<double>(cacheBytes)}};
         QSaveFile file(reportPath);
         const auto json = QJsonDocument(report).toJson();
         if (!file.open(QIODevice::WriteOnly) || file.write(json)!=json.size() || !file.commit()) ok=false;
@@ -70,13 +72,13 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         send(std::move(r),name);
     };
     auto history = [&](unsigned offset, unsigned limit, const QString &name) {
-        gitdock::v1::Request r; auto *h=r.mutable_history(); h->set_tree_id(tree); h->set_offset(offset); h->set_limit(limit);
+        gitdock::v1::Request r; auto *h=r.mutable_history(); h->set_tree_id(tree); h->set_offset(offset); h->set_limit(limit); h->set_index_id(indexId);
         send(std::move(r),name);
     };
     auto validPage = [&](const gitdock::v1::Response &r, unsigned offset) {
         if (!r.has_history()) return false;
         const auto &batch = r.history();
-        if (batch.tree_id()!=tree || batch.revisions_size()!=200 || batch.next_offset()!=offset+200 || !batch.has_more()) return false;
+        if (batch.tree_id()!=tree || batch.index_id()!=indexId || batch.revisions_size()!=200 || batch.next_offset()!=offset+200 || !batch.has_more()) return false;
         for (int i=0; i<batch.revisions_size(); ++i) {
             const auto &rev=batch.revisions(i);
             if (rev.parents_size()!=1 || (rev.oid().size()!=40 && rev.oid().size()!=64)) return false;
@@ -124,21 +126,33 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                     break;
                 }
             }
-            history(0,200,"first_page"); break;
+            {gitdock::v1::Request q; q.mutable_prepare_history_index()->set_tree_id(tree);
+             send(std::move(q),"prepare_history_index");}
+            break;
         case 3:
+            if (!r.has_history_index() || r.history_index().tree_id()!=tree ||
+                r.history_index().index_id()!=id || !r.history_index().scope().empty() ||
+                r.history_index().commit_count()<5000 || r.history_index().cache_bytes()==0 ||
+                r.history_index().cache_bytes()>128ULL*1024*1024) {
+                finish(false,r.has_failure() ? QString::fromStdString(r.failure().message()) : "invalid private index"); return;
+            }
+            indexId=r.history_index().index_id();commitCount=r.history_index().commit_count();
+            cacheBytes=r.history_index().cache_bytes();
+            history(0,200,"first_page"); break;
+        case 4:
             if(!validPage(r,0) || r.history().revisions(0).oid()!=head || !appendPage(r.history())) {
                 finish(false,"invalid first page/model"); return;
             }
             nextParent=r.history().revisions(199).parents(0);
             history(expectedOffset,200,"page_200"); break;
-        case 4:
+        case 5:
             if(!validPage(r,expectedOffset) || r.history().revisions(0).oid()!=nextParent || !appendPage(r.history())) {
                 finish(false,"cross-page parent/model mismatch"); return;
             }
             nextParent=r.history().revisions(199).parents(0);
             expectedOffset+=200;
             if (expectedOffset<5000) {
-                phase=4;
+                phase=5;
                 history(expectedOffset,200,QStringLiteral("page_%1").arg(expectedOffset));
             } else {
                 if(model->rowCount()!=HistoryModel::Limit || model->nextMatch(QString::fromStdString(head),-1)!=0) {
@@ -147,19 +161,19 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                 history(5000,1,"cap_rejection");
             }
             break;
-        case 5:
+        case 6:
             if(!rejected(r,gitdock::v1::INVALID_REQUEST)) { finish(false,"history cap not enforced"); return; }
             history(0,201,"oversize_page_rejection"); break;
-        case 6: {
+        case 7: {
             if(!rejected(r,gitdock::v1::INVALID_REQUEST)) { finish(false,"page limit not enforced"); return; }
             gitdock::v1::Request detail; auto *d=detail.mutable_detail(); d->set_tree_id(tree); d->set_oid(head);
             send(std::move(detail),"detail"); break;
         }
-        case 7:
+        case 8:
             if(!r.has_detail() || r.detail().revision().oid()!=head || !r.detail().stats_available()) {
                 finish(false,"detail failed"); return;
             }
-            finish(true,"read-only IPC and history checks passed"); break;
+            finish(true,"read-only IPC and private indexed history checks passed"); break;
         default: finish(false,"unexpected response"); break;
         }
     });

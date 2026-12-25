@@ -1,3 +1,4 @@
+mod history_index;
 pub mod git;
 pub mod framing;
 pub mod pb {

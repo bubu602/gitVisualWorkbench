@@ -20,7 +20,7 @@ class MainWindow final : public QMainWindow {
 public:
     MainWindow();
 private:
-    enum class Kind { Hello, Open, History, Detail };
+    enum class Kind { Hello, Open, History, Detail, Index };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
     void loadRecents();
@@ -36,6 +36,7 @@ private:
     void offline(const QString &message);
     void showRepository(const gitdock::v1::Repository &repo);
     void resetHistory();
+    void prepareIndex();
     void loadPage();
     void selectionChanged();
     void requestDetail(const QString &base = {});
@@ -48,10 +49,10 @@ private:
     CoreClient core_;
     HistoryModel model_;
     std::optional<Job> active_, pending_;
-    quint64 id_ = 0, generation_ = 0;
+    quint64 id_ = 0, generation_ = 0, indexId_ = 0;
     bool cancelSent_ = false, handshaken_ = false, hasRepo_ = false, more_ = false, swap_ = false;
     uint32_t offset_ = 0;
-    QString gitPath_, pendingOpen_, authorizedPath_, detailOid_, baseOid_;
+    QString gitPath_, pendingOpen_, authorizedPath_, detailOid_, baseOid_, indexScope_;
     gitdock::v1::Repository repo_;
 
     QStackedWidget *pages_ = nullptr;
@@ -66,5 +67,5 @@ private:
     QTableWidget *files_ = nullptr;
     QPushButton *openRecent_ = nullptr, *recentRemove_ = nullptr, *refresh_ = nullptr,
         *cancel_ = nullptr, *moreButton_ = nullptr, *swapButton_ = nullptr,
-        *copyOid_ = nullptr, *historyNav_ = nullptr;
+        *copyOid_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr;
 };

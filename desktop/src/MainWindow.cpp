@@ -157,7 +157,9 @@ void MainWindow::buildUi() {
     header->addStretch();
     search_=new QLineEdit; search_->setPlaceholderText(tr("定位已加载的提交、作者或哈希"));
     search_->setAccessibleName(tr("定位已加载的历史")); header->addWidget(search_,1);
-    auto *find=button(tr("查找")); header->addWidget(find); hc->addLayout(header);
+    auto *find=button(tr("查找")); header->addWidget(find);
+    indexButton_=button(tr("加速历史（预览）"));header->addWidget(indexButton_);hc->addLayout(header);
+    connect(indexButton_,&QPushButton::clicked,this,&MainWindow::prepareIndex);
     connect(scope_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this](int){if(hasRepo_) resetHistory();});
     connect(find,&QPushButton::clicked,this,&MainWindow::search);
     connect(search_,&QLineEdit::returnPressed,this,&MainWindow::search);
@@ -247,7 +249,7 @@ void MainWindow::beginHello() {
     queue({Kind::Hello,std::move(request)});
 }
 void MainWindow::openTrusted(const QString &path) {
-    hasRepo_=false;more_=false;offset_=0;repo_.Clear();model_.clear();clearDetail();branches_->clear();
+    hasRepo_=false;more_=false;offset_=0;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();branches_->clear();
     repoName_->setText(tr("正在打开…"));branchName_->setText("—");
     pages_->setCurrentWidget(recentPage_);
     authorizedPath_=path;
@@ -264,7 +266,7 @@ void MainWindow::dispatch(Job job) {
     job.request.set_request_id(++id_);
     active_=std::move(job);cancelSent_=false;
     if(!core_.send(active_->request)) {offline(tr("无法向核心提交查询；请重新打开仓库。"));return;}
-    setStatus(tr("正在查询…"));
+    setStatus(active_->kind==Kind::Index ? tr("正在建立私有历史索引，可取消…") : tr("正在查询…"));
 }
 void MainWindow::cancelActive() {
     if(!active_ || cancelSent_) return;
@@ -288,14 +290,25 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             setStatus(qs(r.failure().message()));
             if(kind==Kind::Hello) {handshaken_=false;pendingOpen_.clear();}
             if(kind==Kind::Open) {hasRepo_=false;repoName_->setText(tr("未打开仓库"));}
-            if(kind==Kind::History) historyBanner_->setText(qs(r.failure().message()));
+            if(kind==Kind::History) {
+                historyBanner_->setText(qs(r.failure().message()));
+                if(r.failure().code()==gitdock::v1::STALE_CONTEXT) more_=false;
+            }
+            if(kind==Kind::Index) historyBanner_->setText(qs(r.failure().message()));
             if(kind==Kind::Detail) detailDirection_->setText(qs(r.failure().message()));
         } else if(kind==Kind::Hello && r.has_hello() && r.hello().major()==1 && r.hello().read_only()) {
             handshaken_=true;gitVersion_->setText(qs(r.hello().git_version()));
             auto dir=pendingOpen_;pendingOpen_.clear();if(!dir.isEmpty()) openTrusted(dir);
         } else if(kind==Kind::Open && r.has_repository()) {
             showRepository(r.repository());
-        } else if(kind==Kind::History && r.has_history() && r.history().tree_id()==repo_.tree_id()) {
+        } else if(kind==Kind::Index && r.has_history_index() &&
+                  r.history_index().tree_id()==repo_.tree_id() &&
+                  r.history_index().index_id()==r.request_id() &&
+                  r.history_index().scope()==utf8(scope_->currentData().toString())) {
+            indexId_=r.history_index().index_id();indexScope_=qs(r.history_index().scope());
+            resetHistory();
+        } else if(kind==Kind::History && r.has_history() && r.history().tree_id()==repo_.tree_id() &&
+                  r.history().index_id()==indexId_) {
             const auto &b=r.history();
             if(b.next_offset()!=offset_+static_cast<uint32_t>(b.revisions_size()) || !model_.append(b)) {
                 historyBanner_->setText(tr("批次不一致；请刷新仓库。"));more_=false;
@@ -305,6 +318,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                 QString msg=tr("已加载 %1 条提交").arg(model_.rowCount());
                 if(b.has_more() && !more_) msg+=tr(" · 已达 P0 5000 条显示上限");
                 if(model_.degraded()) msg+=tr(" · 拓扑宽度超预算，后续仅显示摘要");
+                if(indexId_) msg+=tr(" · 私有索引");
                 if(repo_.shallow()) msg+=tr(" · 浅克隆历史边界");
                 if(!repo_.sequence().empty()) msg+=tr(" · 未完成序列：%1（只读）").arg(qs(repo_.sequence()));
                 if(model_.rowCount()==0) msg=tr("当前范围没有提交。首次提交流程尚未开放（GD-217）。");
@@ -324,7 +338,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
 void MainWindow::offline(const QString &message) {
     core_.closeSession();
     ++generation_;active_.reset();pending_.reset();pendingOpen_.clear();handshaken_=false;hasRepo_=false;
-    cancelSent_=false;more_=false;repo_.Clear();model_.clear();clearDetail();branches_->clear();
+    cancelSent_=false;more_=false;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();branches_->clear();
     repoName_->setText(tr("核心离线"));branchName_->setText("—");gitVersion_->setText(tr("Git 尚未检测"));
     pages_->setCurrentWidget(recentPage_);setStatus(message);updateControls();
 }
@@ -348,8 +362,23 @@ void MainWindow::showRepository(const gitdock::v1::Repository &repo) {
     pages_->setCurrentWidget(historyPage_);
     resetHistory();
 }
+void MainWindow::prepareIndex() {
+    if(!hasRepo_ || active_ || indexId_ || repo_.shallow()) return;
+    const auto selectedScope=scope_->currentData().toString();
+    QMessageBox prompt(QMessageBox::Question,tr("建立私有历史索引（预览）"),
+        tr("仅在系统临时目录生成当前范围的索引，不写入原仓库。\n"
+           "最多 100 万条可达提交、128 MiB 索引，至少 1.5 GiB 可用内存；构建期间可取消。"
+           "\n内存采样不是操作系统硬配额。刷新仓库后须重新建立索引。是否继续？"),
+        QMessageBox::Yes|QMessageBox::Cancel,this);
+    prompt.setTextFormat(Qt::PlainText);prompt.setDefaultButton(QMessageBox::Cancel);
+    if(prompt.exec()!=QMessageBox::Yes || !hasRepo_ || active_ || selectedScope!=scope_->currentData().toString()) return;
+    gitdock::v1::Request r;auto *q=r.mutable_prepare_history_index();
+    q->set_tree_id(repo_.tree_id());q->set_scope(utf8(selectedScope));
+    queue({Kind::Index,std::move(r)});
+}
 void MainWindow::resetHistory() {
     if(!hasRepo_)return;
+    if(indexScope_!=scope_->currentData().toString()) {indexId_=0;indexScope_.clear();}
     {QSignalBlocker block(history_->selectionModel());model_.clear();}
     offset_=0;more_=true;clearDetail();
     QString msg=tr("正在加载历史快照（以打开时完整对象 ID 为准）…");
@@ -360,7 +389,7 @@ void MainWindow::resetHistory() {
 void MainWindow::loadPage() {
     if(!hasRepo_ || !more_ || offset_>=HistoryModel::Limit) return;
     gitdock::v1::Request r;auto *h=r.mutable_history();h->set_tree_id(repo_.tree_id());
-    h->set_scope(utf8(scope_->currentData().toString()));h->set_offset(offset_);h->set_limit(200);
+    h->set_scope(utf8(scope_->currentData().toString()));h->set_offset(offset_);h->set_limit(200);h->set_index_id(indexId_);
     queue({Kind::History,std::move(r)});
 }
 void MainWindow::selectionChanged() { if(!hasRepo_) return;swap_=false;requestDetail(); }
@@ -427,6 +456,9 @@ void MainWindow::updateControls() {
     historyNav_->setEnabled(hasRepo_);refresh_->setEnabled(hasRepo_ && handshaken_);
     cancel_->setEnabled(active_.has_value() && !cancelSent_);moreButton_->setEnabled(hasRepo_ && more_ && !active_);
     scope_->setEnabled(hasRepo_);search_->setEnabled(hasRepo_);
+    indexButton_->setEnabled(hasRepo_ && !active_ && !indexId_ && !repo_.shallow() &&
+        repo_.git_dir()==repo_.common_dir() && !repo_.head_oid().empty());
+    indexButton_->setText(indexId_ ? tr("私有索引已启用") : tr("加速历史（预览）"));
     copyOid_->setEnabled(!detailOid_.isEmpty());
     const auto n=history_->selectionModel()->selectedRows().size();
     parents_->setEnabled(n==1 && !detailOid_.isEmpty() && parents_->count()>1);

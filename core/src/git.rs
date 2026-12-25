@@ -1,6 +1,7 @@
 //! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
+use crate::history_index::{self, PrivateIndex};
 use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, HistoryBatch, Repository, Revision};
-use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, time::Duration};
+use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::Command, sync::watch};
 
 const OUTPUT_LIMIT: usize = 512 * 1024;
@@ -24,7 +25,28 @@ fn unsupported() -> Failure { failure(ErrorCode::Unsupported, "当前仓库格�
 #[derive(Clone)]
 pub struct Git { exe: PathBuf, pub version: String }
 #[derive(Clone)]
-pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize }
+pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize, index: Option<Arc<PrivateIndex>> }
+impl Context {
+    pub(crate) fn cwd(&self) -> &Path { &self.cwd }
+    pub fn discard_index(&mut self) { self.index = None; }
+}
+
+pub(crate) fn history_roots(ctx: &Context, scope: &str) -> Result<Vec<String>> {
+        let mut roots = Vec::new();
+        match scope {
+            "" => { if !ctx.repo.head_oid.is_empty() { roots.push(ctx.repo.head_oid.clone()); } },
+            "*" => {
+                if ctx.repo.branches_truncated { return Err(failure(ErrorCode::ResourceLimit, "分支过多：请仅查看 HEAD 或选定分支")); }
+                roots.extend(ctx.repo.branches.iter().map(|b| b.oid.clone()));
+                if !ctx.repo.head_oid.is_empty() { roots.push(ctx.repo.head_oid.clone()); }
+            },
+            oid if ctx.repo.branches.iter().any(|b| b.oid == oid) => roots.push(oid.into()),
+            _ => return Err(invalid())
+        }
+        let mut seen = HashSet::new();
+        roots.retain(|oid| seen.insert(oid.clone()));
+    Ok(roots)
+}
 
 async fn collect<R: AsyncRead + Unpin>(mut r: R, cap: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -91,26 +113,36 @@ impl Git {
         command
     }
 
-    async fn run_status(&self, cwd: Option<&Path>, args: &[String], cancel: Cancel)
+    pub(crate) async fn run_status(&self, cwd: Option<&Path>, args: &[String], cancel: Cancel)
         -> Result<(Option<i32>, Vec<u8>)> {
         self.run_input(cwd, args, None, cancel).await
     }
-    async fn run_input(&self, cwd: Option<&Path>, args: &[String], input: Option<Vec<u8>>, mut cancel: Cancel)
+    async fn run_input(&self, cwd: Option<&Path>, args: &[String], input: Option<Vec<u8>>, cancel: Cancel)
         -> Result<(Option<i32>, Vec<u8>)> {
+        self.run_child(self.command(cwd, args), input, cancel, Duration::from_secs(15), false, None).await
+    }
+    pub(crate) async fn run_index_command(&self, cwd: &Path, args: &[String], input: Option<Vec<u8>>,
+        cancel: Cancel, cache_dir: Option<&Path>, timeout: Duration) -> Result<Vec<u8>> {
+        let (code, out) = self.run_child(self.command(Some(cwd), args), input, cancel,
+            timeout, true, cache_dir).await?;
+        if code == Some(0) { Ok(out) } else { Err(failed()) }
+    }
+    async fn run_child(&self, mut command: Command, input: Option<Vec<u8>>, mut cancel: Cancel,
+        timeout: Duration, monitor: bool, cache_dir: Option<&Path>) -> Result<(Option<i32>, Vec<u8>)> {
         if *cancel.borrow() { return Err(canceled()); }
-        let mut command = self.command(cwd, args);
         if input.is_some() { command.stdin(Stdio::piped()); }
         let mut child = command.spawn().map_err(|_| {
             failure(ErrorCode::GitUnavailable, "无法启动本地 Git")
         })?;
+        let pid = child.id().ok_or_else(failed)?;
         let stdout = child.stdout.take().ok_or_else(failed)?;
         let stderr = child.stderr.take().ok_or_else(failed)?;
         let stdin = child.stdin.take();
         let outcome = tokio::select! {
             biased;
             _ = cancel.changed() => Err(canceled()),
-            result = tokio::time::timeout(Duration::from_secs(15), async {
-                let (out, _, status, _) = tokio::try_join!(
+            result = tokio::time::timeout(timeout, async {
+                let (out, err, status, _) = tokio::try_join!(
                     collect(stdout, OUTPUT_LIMIT),
                     collect(stderr, STDERR_LIMIT),
                     async { child.wait().await.map_err(|_| failed()) },
@@ -122,8 +154,11 @@ impl Git {
                         Ok::<(), Failure>(())
                     }
                 )?;
+                // A private graph must not silently degrade after a Git warning.
+                if monitor && !err.is_empty() && status.success() { return Err(failed()); }
                 Ok((status.code(), out))
-            }) => result.unwrap_or_else(|_| Err(failure(ErrorCode::Timeout, "查询超时；未自动重试")))
+            }) => result.unwrap_or_else(|_| Err(failure(ErrorCode::Timeout, "查询超时；未自动重试"))),
+            result = history_index::watch_resources(pid, cache_dir), if monitor => result
         };
         if outcome.is_err() {
             // Read-only children only. Reap before permitting another query.
@@ -137,7 +172,7 @@ impl Git {
         let (ok, out) = self.run_status(cwd, args, cancel).await?;
         if ok == Some(0) { Ok(out) } else { Err(failed()) }
     }
-    async fn query(&self, cwd: &Path, args: &[&str], cancel: &Cancel) -> Result<Vec<u8>> {
+    pub(crate) async fn query(&self, cwd: &Path, args: &[&str], cancel: &Cancel) -> Result<Vec<u8>> {
         self.run(Some(cwd), &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), cancel.clone()).await
     }
     async fn optional(&self, cwd: &Path, args: &[&str], cancel: &Cancel) -> Result<Option<Vec<u8>>> {
@@ -199,10 +234,10 @@ impl Git {
             root: path_string(&root)?, git_dir: path_string(&git_dir)?, common_dir: path_string(&common_dir)?,
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
-        Ok(Context { repo, cwd: root, oid_len })
+        Ok(Context { repo, cwd: root, oid_len, index: None })
     }
 
-    async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
+    pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
         if ctx.repo.tree_id != tree_id { return Err(failure(ErrorCode::StaleContext, "工作树已切换，请刷新")); }
         let actual = canonical_path(&self.query(&ctx.cwd, &["rev-parse", "--absolute-git-dir"], cancel).await?)?;
         if path_string(&actual)? != tree_id {
@@ -214,21 +249,15 @@ impl Git {
     pub async fn history(&self, ctx: &Context, q: &crate::pb::History, cancel: Cancel) -> Result<HistoryBatch> {
         self.check_context(ctx, &q.tree_id, &cancel).await?;
         if q.limit == 0 || q.limit > PAGE_MAX || q.offset >= HISTORY_MAX { return Err(invalid()); }
-        let mut roots = Vec::new();
-        match q.scope.as_str() {
-            "" => { if !ctx.repo.head_oid.is_empty() { roots.push(ctx.repo.head_oid.clone()); } },
-            "*" => {
-                if ctx.repo.branches_truncated { return Err(failure(ErrorCode::ResourceLimit, "分支过多：请仅查看 HEAD 或选定分支")); }
-                roots.extend(ctx.repo.branches.iter().map(|b| b.oid.clone()));
-                if !ctx.repo.head_oid.is_empty() { roots.push(ctx.repo.head_oid.clone()); }
-            },
-            oid if ctx.repo.branches.iter().any(|b| b.oid == oid) => roots.push(oid.into()),
-            _ => return Err(invalid())
-        }
-        let mut seen = HashSet::new();
-        roots.retain(|oid| seen.insert(oid.clone()));
+        let index = if q.index_id == 0 { None } else {
+            let index = ctx.index.as_ref().filter(|i| i.id == q.index_id && i.scope == q.scope)
+                .ok_or_else(|| failure(ErrorCode::StaleContext, "历史索引已失效，请刷新"))?;
+            index.check()?;
+            Some(index)
+        };
+        let roots = history_roots(ctx, &q.scope)?;
         if roots.is_empty() {
-            return Ok(HistoryBatch { revisions: vec![], next_offset: q.offset, has_more: false, tree_id: q.tree_id.clone() });
+            return Ok(HistoryBatch { revisions: vec![], next_offset: q.offset, has_more: false, tree_id: q.tree_id.clone(), index_id: q.index_id });
         }
         let limit = q.limit.min(HISTORY_MAX - q.offset);
         let mut args = vec!["log".into(), "-z".into(), "--topo-order".into(),
@@ -236,12 +265,31 @@ impl Git {
             FORMAT.into(), format!("--skip={}", q.offset), format!("--max-count={}", limit + 1)];
         args.extend(roots);
         args.push("--".into());
-        let out = self.run(Some(&ctx.cwd), &args, cancel).await?;
+        let out = if let Some(index) = index {
+            args.splice(0..0, ["-c".into(), "core.commitGraph=true".into()]);
+            let mut command = self.command(Some(&ctx.cwd), &args);
+            command.env("GIT_OBJECT_DIRECTORY", history_index::git_path(&index.objects())?);
+            let (code, out) = self.run_child(command, None, cancel.clone(), Duration::from_secs(15), true, None).await?;
+            if code != Some(0) { return Err(failed()); }
+            index.check()?;
+            self.check_context(ctx, &q.tree_id, &cancel).await?;
+            out
+        } else {
+            self.run(Some(&ctx.cwd), &args, cancel).await?
+        };
         let mut revisions = parse_revisions(&out, ctx.oid_len)?;
         let has_more = revisions.len() > limit as usize;
         revisions.truncate(limit as usize);
         let next_offset = q.offset + revisions.len() as u32;
-        Ok(HistoryBatch { revisions, next_offset, has_more, tree_id: q.tree_id.clone() })
+        Ok(HistoryBatch { revisions, next_offset, has_more, tree_id: q.tree_id.clone(), index_id: q.index_id })
+    }
+
+    pub async fn prepare_history_index(&self, ctx: &mut Context, q: &crate::pb::PrepareHistoryIndex,
+        id: u64, cancel: Cancel) -> Result<crate::pb::HistoryIndex> {
+        let index = history_index::prepare(self, ctx, q, id, cancel).await?;
+        let response = index.response(ctx);
+        ctx.index = Some(Arc::new(index));
+        Ok(response)
     }
 
     async fn revision(&self, ctx: &Context, oid: &str, cancel: &Cancel) -> Result<Revision> {

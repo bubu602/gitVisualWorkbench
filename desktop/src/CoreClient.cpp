@@ -27,8 +27,9 @@ CoreClient::CoreClient(QObject *parent) : QObject(parent) {
 CoreClient::~CoreClient() {
     stopping_ = true;
     process_.closeWriteChannel();
-    // Only bounded read operations exist in P0. No repository writes can be interrupted.
-    if (process_.state() != QProcess::NotRunning && !process_.waitForFinished(500)) {
+    // Allow EOF cancellation, child reaping and private cache cleanup.
+    // No original repository writes exist in P0.
+    if (process_.state() != QProcess::NotRunning && !process_.waitForFinished(1500)) {
         process_.kill();
         process_.waitForFinished(500);
     }
@@ -67,7 +68,7 @@ void CoreClient::closeSession() {
     }
 }
 bool CoreClient::ready() const { return process_.state() == QProcess::Running && !reported_; }
-bool CoreClient::send(const gitdock::v1::Request &request) {
+bool CoreClient::send(const pb::Request &request) {
     if (!ready() || request.ByteSizeLong() == 0 || request.ByteSizeLong() > MaxFrame ||
         process_.bytesToWrite() > MaxFrame) return false;
     const auto payload = request.SerializeAsString();
@@ -98,7 +99,7 @@ void CoreClient::readOutput() {
         const auto size = qFromBigEndian<quint32>(input_.constData());
         if (size == 0 || size > MaxFrame) { protocolError(); return; }
         if (input_.size() < 4 + static_cast<qsizetype>(size)) return;
-        gitdock::v1::Response response;
+        pb::Response response;
         if (!response.ParseFromArray(input_.constData() + 4, static_cast<int>(size))) {
             protocolError(); return;
         }

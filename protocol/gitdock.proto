@@ -12,6 +12,7 @@ message Request {
     History history = 12;
     Detail detail = 13;
     Cancel cancel = 14;
+    PrepareHistoryIndex prepare_history_index = 15;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -22,7 +23,10 @@ message History {
   string scope = 2;
   uint32 offset = 3;
   uint32 limit = 4;
+  // Zero uses the original Git query. Otherwise requires the exact prepared index.
+  uint64 index_id = 5;
 }
+message PrepareHistoryIndex { string tree_id = 1; string scope = 2; }
 message Detail {
   string tree_id = 1;
   string oid = 2;
@@ -40,6 +44,7 @@ message Response {
     CommitDetail detail = 13;
     CancelAccepted cancel = 14;
     Failure failure = 15;
+    HistoryIndex history_index = 16;
   }
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
@@ -61,6 +66,11 @@ message HistoryBatch {
   uint32 next_offset = 2;
   bool has_more = 3;
   string tree_id = 4;
+  uint64 index_id = 5;
+}
+message HistoryIndex {
+  uint64 index_id = 1; string tree_id = 2; string scope = 3;
+  uint64 commit_count = 4; uint64 cache_bytes = 5; uint64 elapsed_ms = 6;
 }
 message FileStat {
   bytes path_key = 1;

@@ -66,7 +66,10 @@ def isolated_env(git, state):
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_ALLOW_PROTOCOL"] = ""
-    for p in ("config", "cache", "appdata", "localappdata"):
+    # Confine the app's private temporary indexes to the disposable harness state.
+    for key in ("TEMP", "TMP", "TMPDIR"):
+        env[key] = str(state / "temp")
+    for p in ("config", "cache", "appdata", "localappdata", "temp"):
         (state / p).mkdir(parents=True, exist_ok=True)
     return env
 
@@ -296,8 +299,12 @@ def test(package_dir, count, report):
                 audit_linux(exe, env)
             assert original == snapshot(fixture), "installation changed external fixture"
             for label in ("first", "repeat"):
-                result["runs"].append(sample_app(exe,git,fixture,state,env,label))
+                sample=sample_app(exe,git,fixture,state,env,label)
+                result["runs"].append(sample)
+                if sample.get("index_commit_count") != count:
+                    raise RuntimeError(f"private index coverage mismatch: {sample.get('index_commit_count')} != {count}")
                 assert original == snapshot(fixture), "read-only app changed repository"
+                assert not list((state / "temp").glob("gitdock-private-index-*")), "private index not removed on normal exit"
             # Verify removal separately from normal application exit.
             # Upgrade/rollback between different signed releases is intentionally not claimed.
             installer.uninstall()

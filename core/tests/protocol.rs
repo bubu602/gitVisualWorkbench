@@ -1,6 +1,6 @@
 // Real core subprocess, real local disposable Git repositories, no network.
 use gitdock_core::pb::{request::Action, response::Result as Reply, Cancel, Detail, ErrorCode,
-    Hello, History, Open, Request, Response};
+    Hello, History, Open, PrepareHistoryIndex, Request, Response};
 use prost::Message;
 use std::{io::{Read, Write}, path::{Path, PathBuf}, process::{Child, Command, Stdio}};
 use tempfile::TempDir;
@@ -90,7 +90,7 @@ fn history_detail_and_stale_context_preserve_repo() {
     assert!(matches!(c.open(dir,false),Reply::Failure(f) if f.code == ErrorCode::TrustRequired as i32));
     let Reply::Repository(repo)=c.open(dir,true) else { panic!("open failed") };
     assert_eq!(repo.head_oid,second);
-    let query=|offset| Action::History(History { tree_id:repo.tree_id.clone(),scope:String::new(),offset,limit:1 });
+    let query=|offset| Action::History(History { tree_id:repo.tree_id.clone(),scope:String::new(),offset,limit:1,index_id:0 });
     let Reply::History(a)=c.call(query(0)) else {panic!("history failed")};
     assert_eq!(a.revisions[0].oid,second);assert!(a.has_more);
     let Reply::History(b)=c.call(query(a.next_offset)) else {panic!("second batch failed")};
@@ -117,7 +117,7 @@ fn unborn_and_large_blob_degrade() {
     let d=fixture();let dir=d.path();let mut c=Client::new();c.hello();
     let Reply::Repository(empty)=c.open(dir,true) else {panic!("open unborn failed")};
     assert!(empty.head_oid.is_empty());
-    let Reply::History(empty_page)=c.call(Action::History(History{tree_id:empty.tree_id,scope:String::new(),offset:0,limit:30})) else {panic!("unborn history failed")};
+    let Reply::History(empty_page)=c.call(Action::History(History{tree_id:empty.tree_id,scope:String::new(),offset:0,limit:30,index_id:0})) else {panic!("unborn history failed")};
     assert!(empty_page.revisions.is_empty());
     std::fs::write(dir.join("large.bin"),vec![0u8;5*1024*1024]).unwrap();
     git(dir,&["add","--","."]);git(dir,&["commit","-qm","large"]);
@@ -148,4 +148,125 @@ fn cancellation_receipt_and_output_limit() {
     assert!(replies.iter().any(|r| matches!(&r.result,Some(Reply::Failure(f)) if f.code==ErrorCode::Canceled as i32)));
     std::fs::write(&fake,"#!/bin/sh\nexec yes flood\n").unwrap();
     assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:fake.to_str().unwrap().into()})),Reply::Failure(f) if f.code==ErrorCode::ResourceLimit as i32));
+}
+
+fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(root: &Path, dir: &Path, files: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for item in std::fs::read_dir(dir).unwrap() {
+            let item=item.unwrap();
+            let path=item.path();
+            let key=path.strip_prefix(root).unwrap().to_path_buf();
+            if item.file_type().unwrap().is_dir() {
+                files.insert(key,None);
+                walk(root,&path,files);
+            } else {
+                files.insert(key,Some(std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    let mut files=std::collections::BTreeMap::new();
+    walk(root,root,&mut files);
+    files
+}
+#[test]
+fn private_index_linear_sha1_sha256_and_invalidation() {
+    for format in ["sha1","sha256"] {
+        let d=TempDir::new().unwrap();let dir=d.path();
+        git(dir,&["init","-q","-b","main",&format!("--object-format={format}")]);
+        git(dir,&["config","user.name","Fixture"]);git(dir,&["config","user.email","fixture@example.invalid"]);
+        for i in 0..12 {
+            git(dir,&["commit","--allow-empty","-qm",&format!("commit {i}")]);
+        }
+        std::fs::write(dir.join("dirty.txt"),"untracked").unwrap();
+        let before=snapshot(dir);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true) else {panic!("open failed")};
+        let query=|scope:&str,offset:u32,limit:u32,index_id:u64| Action::History(History{
+            tree_id:repo.tree_id.clone(),scope:scope.into(),offset,limit,index_id});
+        let build=|| Action::PrepareHistoryIndex(PrepareHistoryIndex{tree_id:repo.tree_id.clone(),scope:String::new()});
+        let direct=match c.call(query("",0,12,0)) {Reply::History(h)=>h, r=>panic!("direct history failed: {r:?}")};
+        let info=match c.call(build()) {Reply::HistoryIndex(i)=>i,r=>panic!("private index failed: {r:?}")};
+        assert_eq!(info.index_id,c.id);
+        assert_eq!(info.commit_count,12);
+        assert!(info.cache_bytes>0 && info.cache_bytes<=128*1024*1024);
+        let Reply::History(first)=c.call(query("",0,5,info.index_id)) else {panic!("indexed page 1")};
+        let Reply::History(second)=c.call(query("",5,7,info.index_id)) else {panic!("indexed page 2")};
+        assert_eq!(first.index_id,info.index_id);assert_eq!(second.index_id,info.index_id);
+        assert_eq!(first.revisions.into_iter().chain(second.revisions).collect::<Vec<_>>(),direct.revisions);
+        assert!(matches!(c.call(query("*",0,5,info.index_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_eq!(before,snapshot(dir));
+        // Changing local config invalidates the private graph even with identical refs.
+        git(dir,&["config","core.commitGraph","false"]);
+        assert!(matches!(c.call(query("",0,5,info.index_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.open(dir,true),Reply::Repository(_)));
+        assert!(matches!(c.call(query("",0,5,info.index_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        // Alternate and include semantics are deliberately excluded.
+        git(dir,&["config","include.path","missing.inc"]);
+        assert!(matches!(c.call(build()),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        let rejected=snapshot(dir);
+        assert!(matches!(c.call(query("",0,5,0)),Reply::History(_)));
+        assert_eq!(rejected,snapshot(dir));
+        c.child.stdin.take();
+        assert!(c.child.wait().unwrap().success());
+    }
+}
+#[test]
+fn private_index_merge_scope_and_cancel() {
+    let d=fixture();let dir=d.path();
+    git(dir,&["commit","--allow-empty","-qm","root"]);
+    git(dir,&["checkout","-qb","topic"]);
+    git(dir,&["commit","--allow-empty","-qm","topic"]);
+    git(dir,&["checkout","-q","main"]);
+    git(dir,&["commit","--allow-empty","-qm","main"]);
+    git(dir,&["merge","--no-ff","-qm","merge","topic"]);
+    let before=snapshot(dir);
+    let mut c=Client::new();c.hello();
+    let Reply::Repository(repo)=c.open(dir,true) else {panic!("open failed")};
+    let build=|| Action::PrepareHistoryIndex(PrepareHistoryIndex{tree_id:repo.tree_id.clone(),scope:"*".into()});
+    let query=|offset:u32,limit:u32,index_id:u64| Action::History(History{
+        tree_id:repo.tree_id.clone(),scope:"*".into(),offset,limit,index_id});
+    let Reply::History(direct)=c.call(query(0,4,0)) else {panic!("direct merge history")};
+    // Cancellation either wins or the build already finished; an accepted cancel must not publish.
+    let target=c.send(build());c.send(Action::Cancel(Cancel{target_request_id:target}));
+    let replies=[c.receive(),c.receive()];
+    let accepted=replies.iter().any(|r| matches!(&r.result,Some(Reply::Cancel(a)) if a.accepted));
+    if accepted {
+        assert!(replies.iter().any(|r|matches!(&r.result,Some(Reply::Failure(f)) if f.code==ErrorCode::Canceled as i32)));
+        assert!(matches!(c.call(query(0,2,target)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+    }
+    let info=match c.call(build()) {Reply::HistoryIndex(i)=>i,r=>panic!("merge index failed: {r:?}")};
+    assert_eq!(info.commit_count,4);
+    let Reply::History(a)=c.call(query(0,2,info.index_id)) else {panic!("page one")};
+    let Reply::History(b)=c.call(query(2,2,info.index_id)) else {panic!("page two")};
+    let Reply::History(all)=c.call(query(0,4,info.index_id)) else {panic!("all history")};
+    let actual=a.revisions.into_iter().chain(b.revisions).collect::<Vec<_>>();
+    assert_eq!(actual,all.revisions);
+    let keyed=|v: Vec<gitdock_core::pb::Revision>| v.into_iter().map(|r|(r.oid.clone(),r)).collect::<std::collections::BTreeMap<_,_>>();
+    assert_eq!(keyed(actual),keyed(direct.revisions));
+    assert_eq!(all.revisions[0].parents.len(),2);
+    assert_eq!(before,snapshot(dir));
+    c.child.stdin.take();
+    assert!(c.child.wait().unwrap().success());
+}
+
+#[test]
+fn private_index_rejects_alternate_and_shallow_storage() {
+    let d=fixture();let dir=d.path();
+    git(dir,&["commit","--allow-empty","-qm","root"]);
+    git(dir,&["commit","--allow-empty","-qm","tip"]);
+    let mut c=Client::new();c.hello();
+    let Reply::Repository(repo)=c.open(dir,true) else {panic!("open failed")};
+    let build=|| Action::PrepareHistoryIndex(PrepareHistoryIndex{tree_id:repo.tree_id.clone(),scope:String::new()});
+    let alternate=dir.join(".git/objects/info/alternates");
+    std::fs::write(&alternate,b"").unwrap();
+    let before=snapshot(dir);
+    assert!(matches!(c.call(build()),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+    assert_eq!(before,snapshot(dir));
+    std::fs::remove_file(alternate).unwrap();
+    std::fs::write(dir.join(".git/shallow"),format!("{}\n",oid(dir))).unwrap();
+    let Reply::Repository(shallow)=c.open(dir,true) else {panic!("shallow open failed")};
+    assert!(shallow.shallow);
+    let before=snapshot(dir);
+    assert!(matches!(c.call(build()),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+    assert_eq!(before,snapshot(dir));
 }
