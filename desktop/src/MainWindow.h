@@ -21,7 +21,7 @@ public:
     MainWindow();
 private:
     enum class Kind { Hello, Open, History, Detail };
-    struct Job { Kind kind; pb::Request request; };
+    struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
     void loadRecents();
     void saveRecent(const QString &path);
@@ -32,14 +32,14 @@ private:
     void queue(Job job);
     void dispatch(Job job);
     void cancelActive();
-    void result(const pb::Response &response);
+    void result(const gitdock::v1::Response &response);
     void offline(const QString &message);
-    void showRepository(const pb::Repository &repo);
+    void showRepository(const gitdock::v1::Repository &repo);
     void resetHistory();
     void loadPage();
     void selectionChanged();
     void requestDetail(const QString &base = {});
-    void showDetail(const pb::CommitDetail &detail);
+    void showDetail(const gitdock::v1::CommitDetail &detail);
     void clearDetail();
     void search();
     void setStatus(const QString &text);
@@ -52,7 +52,7 @@ private:
     bool cancelSent_ = false, handshaken_ = false, hasRepo_ = false, more_ = false, swap_ = false;
     uint32_t offset_ = 0;
     QString gitPath_, pendingOpen_, authorizedPath_, detailOid_, baseOid_;
-    pb::Repository repo_;
+    gitdock::v1::Repository repo_;
 
     QStackedWidget *pages_ = nullptr;
     QWidget *recentPage_ = nullptr, *historyPage_ = nullptr;

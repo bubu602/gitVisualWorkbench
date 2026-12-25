@@ -5,7 +5,6 @@
 #include <QTimer>
 #include "gitdock.pb.h"
 
-namespace pb = gitdock::v1;
 
 // Core is an application sibling, communicating only over inherited pipes.
 // No local network listener, no Git child is started by the desktop.
@@ -16,12 +15,12 @@ public:
     ~CoreClient() override;
     void start();
     void closeSession();
-    bool send(const pb::Request &request);
+    bool send(const gitdock::v1::Request &request);
     bool ready() const;
 signals:
     void online();
     void offline(const QString &reason);
-    void response(const pb::Response &response);
+    void response(const gitdock::v1::Response &response);
 private:
     void readOutput();
     void protocolError();

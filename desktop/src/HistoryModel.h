@@ -5,7 +5,6 @@
 #include <QStringList>
 #include <QSet>
 #include "gitdock.pb.h"
-namespace pb = gitdock::v1;
 
 struct GraphRow {
     int node = 0;
@@ -25,15 +24,15 @@ public:
     QVariant data(const QModelIndex &index, int role) const override;
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
     void clear();
-    bool append(const pb::HistoryBatch &batch);
-    const pb::Revision *revision(int row) const;
+    bool append(const gitdock::v1::HistoryBatch &batch);
+    const gitdock::v1::Revision *revision(int row) const;
     const GraphRow *graph(int row) const;
     int widestLane() const { return widest_; }
     int nextMatch(const QString &needle, int after) const;
     bool degraded() const { return degraded_; }
 private:
-    GraphRow layout(const pb::Revision &r);
-    QVector<pb::Revision> rows_;
+    GraphRow layout(const gitdock::v1::Revision &r);
+    QVector<gitdock::v1::Revision> rows_;
     QVector<GraphRow> graph_;
     QStringList lanes_;
     QSet<QString> seen_;

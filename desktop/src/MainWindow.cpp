@@ -243,7 +243,7 @@ void MainWindow::authorizeOpen(const QString &path) {
 }
 void MainWindow::beginHello() {
     if(gitPath_.isEmpty() || pendingOpen_.isEmpty()) return;
-    pb::Request request;auto *h=request.mutable_hello();h->set_major(1);h->set_git_executable(utf8(gitPath_));
+    gitdock::v1::Request request;auto *h=request.mutable_hello();h->set_major(1);h->set_git_executable(utf8(gitPath_));
     queue({Kind::Hello,std::move(request)});
 }
 void MainWindow::openTrusted(const QString &path) {
@@ -251,7 +251,7 @@ void MainWindow::openTrusted(const QString &path) {
     repoName_->setText(tr("正在打开…"));branchName_->setText("—");
     pages_->setCurrentWidget(recentPage_);
     authorizedPath_=path;
-    pb::Request r;auto *o=r.mutable_open();o->set_directory(utf8(path));o->set_trusted(true);
+    gitdock::v1::Request r;auto *o=r.mutable_open();o->set_directory(utf8(path));o->set_trusted(true);
     queue({Kind::Open,std::move(r)});
 }
 void MainWindow::queue(Job job) {
@@ -268,13 +268,13 @@ void MainWindow::dispatch(Job job) {
 }
 void MainWindow::cancelActive() {
     if(!active_ || cancelSent_) return;
-    pb::Request r;r.set_request_id(++id_);r.set_generation(generation_);
+    gitdock::v1::Request r;r.set_request_id(++id_);r.set_generation(generation_);
     r.mutable_cancel()->set_target_request_id(active_->request.request_id());
     cancelSent_=true;
     if(!core_.send(r)) offline(tr("无法发送取消请求；请重新打开仓库。"));
     else setStatus(tr("取消已请求，等待核心确认…"));
 }
-void MainWindow::result(const pb::Response &r) {
+void MainWindow::result(const gitdock::v1::Response &r) {
     if(r.has_cancel()) {
         if(active_ && r.cancel().target_request_id()==active_->request.request_id() && r.cancel().accepted())
             setStatus(tr("核心已受理取消；等待查询进程退出…"));
@@ -328,7 +328,7 @@ void MainWindow::offline(const QString &message) {
     repoName_->setText(tr("核心离线"));branchName_->setText("—");gitVersion_->setText(tr("Git 尚未检测"));
     pages_->setCurrentWidget(recentPage_);setStatus(message);updateControls();
 }
-void MainWindow::showRepository(const pb::Repository &repo) {
+void MainWindow::showRepository(const gitdock::v1::Repository &repo) {
     repo_=repo;hasRepo_=true;
     repoName_->setText(QFileInfo(authorizedPath_).fileName());
     repoName_->setToolTip(QStringLiteral("<qt>%1</qt>").arg(visiblePath(qs(repo.root())).toHtmlEscaped()));
@@ -359,7 +359,7 @@ void MainWindow::resetHistory() {
 }
 void MainWindow::loadPage() {
     if(!hasRepo_ || !more_ || offset_>=HistoryModel::Limit) return;
-    pb::Request r;auto *h=r.mutable_history();h->set_tree_id(repo_.tree_id());
+    gitdock::v1::Request r;auto *h=r.mutable_history();h->set_tree_id(repo_.tree_id());
     h->set_scope(utf8(scope_->currentData().toString()));h->set_offset(offset_);h->set_limit(200);
     queue({Kind::History,std::move(r)});
 }
@@ -383,10 +383,10 @@ void MainWindow::requestDetail(const QString &base) {
     QString compare=base;
     if(selected.size()==2) compare=qs(model_.revision(selected[swap_?0:1].row())->oid());
     clearDetail();detailTitle_->setText(qs(target->subject()));detailMeta_->setText(tr("正在加载…"));
-    pb::Request r;auto *d=r.mutable_detail();d->set_tree_id(repo_.tree_id());d->set_oid(target->oid());d->set_base_oid(utf8(compare));
+    gitdock::v1::Request r;auto *d=r.mutable_detail();d->set_tree_id(repo_.tree_id());d->set_oid(target->oid());d->set_base_oid(utf8(compare));
     queue({Kind::Detail,std::move(r)});
 }
-void MainWindow::showDetail(const pb::CommitDetail &detail) {
+void MainWindow::showDetail(const gitdock::v1::CommitDetail &detail) {
     if(!detail.has_revision()) return;
     const auto &r=detail.revision();detailOid_=qs(r.oid());baseOid_=qs(detail.base_oid());
     detailTitle_->setText(qs(r.subject()));

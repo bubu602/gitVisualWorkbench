@@ -15,7 +15,7 @@ QColor color(int lane) {
 HistoryModel::HistoryModel(QObject *parent) : QAbstractTableModel(parent) {}
 int HistoryModel::rowCount(const QModelIndex &parent) const { return parent.isValid() ? 0 : rows_.size(); }
 int HistoryModel::columnCount(const QModelIndex &parent) const { return parent.isValid() ? 0 : 5; }
-const pb::Revision *HistoryModel::revision(int row) const { return row >= 0 && row < rows_.size() ? &rows_[row] : nullptr; }
+const gitdock::v1::Revision *HistoryModel::revision(int row) const { return row >= 0 && row < rows_.size() ? &rows_[row] : nullptr; }
 const GraphRow *HistoryModel::graph(int row) const { return row >= 0 && row < graph_.size() ? &graph_[row] : nullptr; }
 QVariant HistoryModel::data(const QModelIndex &index, int role) const {
     const auto *r = revision(index.row()); if (!index.isValid() || !r) return {};
@@ -46,7 +46,7 @@ void HistoryModel::clear() {
     rows_.clear(); graph_.clear(); lanes_.clear(); seen_.clear(); widest_ = 1; degraded_ = false;
     endResetModel();
 }
-GraphRow HistoryModel::layout(const pb::Revision &r) {
+GraphRow HistoryModel::layout(const gitdock::v1::Revision &r) {
     const auto oid = s(r.oid());
     GraphRow row;
     if (degraded_) { row.degraded = true; return row; }
@@ -84,7 +84,7 @@ GraphRow HistoryModel::layout(const pb::Revision &r) {
     widest_ = std::max({widest_, n+1, static_cast<int>(lanes_.size())});
     return row;
 }
-bool HistoryModel::append(const pb::HistoryBatch &batch) {
+bool HistoryModel::append(const gitdock::v1::HistoryBatch &batch) {
     // Reject duplicate/oversized batch atomically; don't corrupt topology on bad input.
     if (batch.revisions_size() > 200 || rows_.size() + batch.revisions_size() > Limit) return false;
     QSet<QString> next;
