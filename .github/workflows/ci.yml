@@ -12,6 +12,10 @@ on:
         options: ['20000', '100000', '1000000']
 permissions:
   contents: read
+concurrency:
+  # Suppress obsolete runs after a new commit on the same PR/ref.
+  group: gitdock-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     # Only same-repository PRs use named head refs; never execute a fork branch by its name.

@@ -58,7 +58,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         core.closeSession();
         app.exit(ok ? 0 : 1);
     };
-    auto send = [&](pb::Request r, const QString &name) {
+    auto send = [&](gitdock::v1::Request r, const QString &name) {
         if (done) return;
         r.set_request_id(++id); r.set_generation(id);
         phaseName = name;
@@ -66,14 +66,14 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         if (!core.send(r)) finish(false, "send failed: " + name);
     };
     auto open = [&](bool trusted, const QString &name) {
-        pb::Request r; auto *o=r.mutable_open(); o->set_directory(fixture); o->set_trusted(trusted);
+        gitdock::v1::Request r; auto *o=r.mutable_open(); o->set_directory(fixture); o->set_trusted(trusted);
         send(std::move(r),name);
     };
     auto history = [&](unsigned offset, unsigned limit, const QString &name) {
-        pb::Request r; auto *h=r.mutable_history(); h->set_tree_id(tree); h->set_offset(offset); h->set_limit(limit);
+        gitdock::v1::Request r; auto *h=r.mutable_history(); h->set_tree_id(tree); h->set_offset(offset); h->set_limit(limit);
         send(std::move(r),name);
     };
-    auto validPage = [&](const pb::Response &r, unsigned offset) {
+    auto validPage = [&](const gitdock::v1::Response &r, unsigned offset) {
         if (!r.has_history()) return false;
         const auto &batch = r.history();
         if (batch.tree_id()!=tree || batch.revisions_size()!=200 || batch.next_offset()!=offset+200 || !batch.has_more()) return false;
@@ -84,7 +84,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         }
         return true;
     };
-    auto appendPage = [&](const pb::HistoryBatch &batch) {
+    auto appendPage = [&](const gitdock::v1::HistoryBatch &batch) {
         QElapsedTimer timer; timer.start();
         if (!model->append(batch) || model->rowCount()!=static_cast<int>(batch.next_offset()) ||
             model->degraded() || model->widestLane()!=1) return false;
@@ -92,7 +92,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         maxModelAppend=std::max(maxModelAppend,timer.elapsed());
         return true;
     };
-    auto rejected = [](const pb::Response &r, pb::ErrorCode code) {
+    auto rejected = [](const gitdock::v1::Response &r, gitdock::v1::ErrorCode code) {
         return r.has_failure() && r.failure().code()==code;
     };
     QObject::connect(&core,&CoreClient::offline,&app,[&](const QString &) {
@@ -100,10 +100,10 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     });
     QObject::connect(&core,&CoreClient::online,&app,[&] {
         timing.insert("core_started_ms",static_cast<double>(elapsed.elapsed()));
-        pb::Request r; auto *h=r.mutable_hello(); h->set_major(1); h->set_git_executable(git);
+        gitdock::v1::Request r; auto *h=r.mutable_hello(); h->set_major(1); h->set_git_executable(git);
         send(std::move(r),"hello");
     });
-    QObject::connect(&core,&CoreClient::response,&app,[&](const pb::Response &r) {
+    QObject::connect(&core,&CoreClient::response,&app,[&](const gitdock::v1::Response &r) {
         if (done) return;
         if (r.request_id()!=id || r.generation()!=id) { finish(false,"response identity mismatch"); return; }
         timing.insert(phaseName,static_cast<double>(requestTime.elapsed()));
@@ -112,7 +112,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
             if(!r.has_hello() || r.hello().major()!=1 || !r.hello().read_only()) { finish(false,"hello rejected"); return; }
             open(false,"untrusted_open"); break;
         case 1:
-            if(!rejected(r,pb::TRUST_REQUIRED)) { finish(false,"untrusted repository was not rejected"); return; }
+            if(!rejected(r,gitdock::v1::TRUST_REQUIRED)) { finish(false,"untrusted repository was not rejected"); return; }
             open(true,"trusted_open"); break;
         case 2:
             if(!r.has_repository() || r.repository().head_oid().empty()) { finish(false,"open failed"); return; }
@@ -148,11 +148,11 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
             }
             break;
         case 5:
-            if(!rejected(r,pb::INVALID_REQUEST)) { finish(false,"history cap not enforced"); return; }
+            if(!rejected(r,gitdock::v1::INVALID_REQUEST)) { finish(false,"history cap not enforced"); return; }
             history(0,201,"oversize_page_rejection"); break;
         case 6: {
-            if(!rejected(r,pb::INVALID_REQUEST)) { finish(false,"page limit not enforced"); return; }
-            pb::Request detail; auto *d=detail.mutable_detail(); d->set_tree_id(tree); d->set_oid(head);
+            if(!rejected(r,gitdock::v1::INVALID_REQUEST)) { finish(false,"page limit not enforced"); return; }
+            gitdock::v1::Request detail; auto *d=detail.mutable_detail(); d->set_tree_id(tree); d->set_oid(head);
             send(std::move(detail),"detail"); break;
         }
         case 7:
