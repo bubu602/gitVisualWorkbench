@@ -19,7 +19,10 @@ const pb::Revision *HistoryModel::revision(int row) const { return row >= 0 && r
 const GraphRow *HistoryModel::graph(int row) const { return row >= 0 && row < graph_.size() ? &graph_[row] : nullptr; }
 QVariant HistoryModel::data(const QModelIndex &index, int role) const {
     const auto *r = revision(index.row()); if (!index.isValid() || !r) return {};
-    if (role == Qt::ToolTipRole) return index.column() == 3 ? s(r->oid()) : data(index, Qt::DisplayRole);
+    if (role == Qt::ToolTipRole) {
+        const QString value = index.column() == 3 ? s(r->oid()) : data(index, Qt::DisplayRole).toString();
+        return QStringLiteral("<qt>%1</qt>").arg(value.toHtmlEscaped());
+    }
     if (role == Qt::ForegroundRole && index.column() == 3) return QColor("#164FEB");
     if (role != Qt::DisplayRole) return {};
     switch (index.column()) {

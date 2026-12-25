@@ -331,7 +331,7 @@ void MainWindow::offline(const QString &message) {
 void MainWindow::showRepository(const pb::Repository &repo) {
     repo_=repo;hasRepo_=true;
     repoName_->setText(QFileInfo(authorizedPath_).fileName());
-    repoName_->setToolTip(visiblePath(qs(repo.root())));
+    repoName_->setToolTip(QStringLiteral("<qt>%1</qt>").arg(visiblePath(qs(repo.root())).toHtmlEscaped()));
     branchName_->setText(repo.head_ref().empty()?tr("分离 HEAD"):qs(repo.head_ref()).remove("refs/heads/"));
     if(repo.head_oid().empty()) branchName_->setText(branchName_->text()+tr("（未提交）"));
     saveRecent(qs(repo.root()));
@@ -402,7 +402,7 @@ void MainWindow::showDetail(const pb::CommitDetail &detail) {
         const auto &f=detail.files(i);adds+=f.added();deletes+=f.deleted();
         const auto a=!detail.stats_available()?QStringLiteral("—"):f.binary()?tr("二进制"):QString::number(static_cast<qulonglong>(f.added()));
         const auto d=(!detail.stats_available()||f.binary())?QStringLiteral("—"):QString::number(static_cast<qulonglong>(f.deleted()));
-        auto *path=new QTableWidgetItem(qs(f.display_path()));path->setToolTip(qs(f.display_path()));
+        auto *path=new QTableWidgetItem(qs(f.display_path()));path->setToolTip(QStringLiteral("<qt>%1</qt>").arg(qs(f.display_path()).toHtmlEscaped()));
         files_->setItem(i,0,path);auto *add=new QTableWidgetItem(a);add->setForeground(QColor("#087850"));files_->setItem(i,1,add);
         auto *del=new QTableWidgetItem(d);del->setForeground(QColor("#BD3443"));files_->setItem(i,2,del);
     }
