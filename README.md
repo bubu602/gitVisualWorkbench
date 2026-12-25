@@ -14,7 +14,7 @@
 
 ## 开发构建
 
-开发机需要 Qt 6.5+（Widgets、Test）、CMake 3.21+、C++17 编译器、Protobuf 编译器和 C++ 库、Rust/Cargo（使用当前稳定版），以及 Git 2.45+。这些是开发依赖，不是最终用户的额外运行时要求。正式安装包必须在 P0-05 中另行验证 Qt / Protobuf / 核心及运行库随包部署。
+开发机需要 Qt 6.5+（Widgets、Test）、CMake 3.21+、C++17 编译器、Protobuf 编译器和 C++ 库、Rust/Cargo（使用当前稳定版），以及 Git 2.45+。这些是开发依赖，不是最终用户的额外运行时要求。P0-05 的预览包验收验证 Qt / Protobuf / 核心及运行库随包部署。正式发布仍需通过完整验收。
 
 ```sh
 cargo test --manifest-path core/Cargo.toml --all-targets
@@ -32,7 +32,22 @@ cmake --install build --config Release --prefix out
 python tests/verify_git_formats.py
 ```
 
-第二条命令是独立 Git CLI 格式烟测，不能代替 Rust / Qt 测试。CI 按 Windows、macOS、Linux 构建及测试。当前尚未完成干净系统安装、签名和架构性能验收。
+第二条命令是独立 Git CLI 格式烟测，不能代替 Rust / Qt 测试。三平台 CI #9 已完成核心/桌面构建与测试。
+
+## P0 验收安装包（内部预览）
+
+CI 在同一已验证提交上生成 Windows NSIS EXE、macOS DMG、Ubuntu 24.04 DEB，保存为 Actions artifact（附 SHA-256），并在独立 hosted runner 安装、启动、读取临时仓库、卸载。没有自动发布 GitHub Release；预览包未进行生产签名、macOS notarization 或发行版全覆盖。Linux 包使用私有 `/opt/gitdock-preview`，正常发行版系统库由包管理器解析；不需要 Qt、Rust、Protobuf SDK。预览版本在 Ubuntu 的启动路径为 `/opt/gitdock-preview/bin/GitDock`。
+
+验收默认使用 20,000 条合成提交，手动运行 Actions 可选 100,000 / 1,000,000 条。每次分别测量首次启动及重复启动、IPC 查询时间、抽样 RSS、Qt 事件循环停顿代理指标；哈希比对仓库完整文件树。测试入口仅在 CI 预览构建开启，不是正式应用功能。
+
+开发机可用：
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=ON -DGITDOCK_ENABLE_PREVIEW_PACKAGING=ON
+cmake --build build --config Release
+cpack --config build/CPackConfig.cmake -C Release -B dist
+```
+
+平台打包工具需另外准备（例如 NSIS、Xcode 命令行工具或 dpkg）。详细口径、安装命令与尚未验收的边界见 [P0 验收计划](docs/P0-Acceptance.md)。验收流水线新增后的首轮结果以实际 Actions/Metrics 为准。
 
 ## 文档与组件
 

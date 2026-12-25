@@ -1,0 +1,40 @@
+# GitDock P0 安装、运行与读安全验收
+
+依据架构第 05、06 节。**这是验收工具与门禁，不是 P0 全部通过的报告。** 所有测试均在独立 hosted runner 的临时合成仓库执行；不得将业务仓库传给脚本。PR 仍保持 draft，禁止开放任何写操作。
+
+## P0-05 预览安装矩阵
+
+| 构建 runner | 预览包 | 独立 runner 验证 | 尚未覆盖 |
+| --- | --- | --- | --- |
+| windows-2025 x64 | NSIS EXE | 静默安装到临时目录、实际 UI+core、本机 Git、卸载与非产品文件保留 | Windows 11/其他版本、ARM64、签名、版本间升级 |
+| macos-15 runner 原生架构 | DMG | 只读挂载、复制 .app、脱离 DMG 运行、移除复制的 .app | Intel/ARM64 全组合、Developer ID/notarization、Gatekeeper 真正下载验证 |
+| ubuntu-24.04 x64 | DEB | 系统包管理器安装至 /opt/gitdock-preview、私有 Qt/Protobuf 依赖路径审计、Xvfb 下真实 XCB 插件启动、dpkg 卸载 | RPM、AppImage、其他 glibc/发行版、Wayland、ARM64 |
+
+包不自动发布，只有 PR Actions artifacts；SHA-256 校验和仅用于传输完整性，不等于发布签名。macOS 仅 ad-hoc codesign 用于 Mach-O 修改后的 loader 一致性。Ubuntu 包的基础系统图形库由包管理器自动解析，Git 仍需 >=2.45，应用自身检查；不要求安装开发 SDK。Hosted runner != 真实干净桌面系统，可能预置系统运行库；尚需专门干净 VM 重测。
+
+生产发布前必须补 SBOM、完整第三方许可/源代码提供义务、依赖版本锁定、代码签名、更新与回滚；现在的预览不得作为生产发布。Qt 及 Protobuf 的许可及版本以实际使用的 SDK 和上游分发为准，参考 <https://doc.qt.io/qt-6/licensing.html>、<https://github.com/protocolbuffers/protobuf>、<https://github.com/tokio-rs/tokio> 和 <https://github.com/tokio-rs/prost>；这些链接不是完整许可清单。
+
+## P0-01/02/03 读安全及初步性能
+
+默认每个 PR 生成 20,000 个线性提交，一个被跟踪文件及未跟踪、已修改文件；workflow_dispatch 可选 100,000 或 1,000,000 个提交。以 fast-import 单进程生成临时样例仓库；该过程不计入应用峰值。不同架构分别保留 JSON artifact。
+
+实际安装程序启动 Qt 主窗口，另使用同一 CoreClient 连接已安装 sibling 核心：
+1. 握手确认协议及 read_only；拒绝未信任仓库，然后显式打开临时样例。
+2. 逐批加载 25 批、每批 200 条，校验 HEAD、每批内线性父子关系及全部跨批连接；将结果追加到实际历史表模型并滚动，验证 5000 行拓扑、定位与展示预算。拒绝进一步分页或请求 201 条，验证提交详情。
+3. 计算仓库全部文件/目录快照（包括 .git/config、index、对象包、refs、日志以及 dirty/untracked 文件）；安装之后、两次读操作之后、卸载之后要求完全相同。
+4. 应用超时 120 秒，核心测试内部 90 秒 watchdog；抽样进程树 RSS 超 1 GiB 立即失败并清理观察到的本次进程。报告首次与重复启动总耗时、各请求、模型追加与滚动调用的最大耗时、Qt 事件循环最大间隔、20ms 抽样 UI+core 与其他子进程 RSS 峰值和环境信息。抽样可能遗漏短寿命 Git 子进程；RSS 求和可能重复计共享页。
+
+当前只读烟测不代表完整 UI 渲染、真实输入响应 P95、所有 Git 子进程全生命周期、图形帧率、500 万混合负载、100 万 tracked files、72 小时持续运行均达标。首次/重复不是经过清除 OS 文件缓存的严格冷/暖缓存实验；不能据此声称满足 2 秒或 400 MB 目标。记录后再针对指标调优。
+
+## 执行与报告
+
+PR/main CI 先编译及测试，再生成预览包；独立 runner 下载同运行 ID 的平台 artifact（重试失败 job 时可复用本次 run 的已生成产物） 并核验 SHA-256，再安装/烟测/卸载。若包生成失败，其平台不得声称安装通过。安装包仅供试用验收；不自动合并/打 tag。
+
+- `GitDock-preview-<runner>`：安装产物、SHA256SUMS、验收脚本。
+- `GitDock-acceptance-<runner>-<attempt>`：report.json。
+- 手动 Actions 的 fixture_commits 用于扩大合成线性历史，实际资源限制及失败需如实记录。
+- 安装验收脚本限制在 GitHub Actions runner 执行：Linux 会安装并卸载 `gitdock-preview`，若已有目标目录则拒绝运行；Windows/macOS 使用临时安装目录。不要在有正式安装或业务仓库的生产机执行。
+
+## 后续门禁
+
+P0-02 选区补丁生成、二进制/换行/极长行与过期快照完整测试；P0-03 跨平台进程树取消、磁盘/低内存、任务持久化与不得重放；P0-04 独立备份、变基/硬重置失败恢复（仅可丢弃副本）均仍未完成。五项 P0 不得因一次编译或安装烟测通过而宣布全部验收。

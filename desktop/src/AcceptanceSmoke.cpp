@@ -1,0 +1,173 @@
+#include "AcceptanceSmoke.h"
+#include "CoreClient.h"
+#include "MainWindow.h"
+#include <QApplication>
+#include <QElapsedTimer>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QStackedWidget>
+#include <QTableView>
+#include <QTimer>
+#include <algorithm>
+#include <utility>
+
+namespace {
+std::string utf8(const QString &s) { const auto b=s.toUtf8(); return {b.constData(), static_cast<size_t>(b.size())}; }
+}
+
+int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
+    // Explicit test entrypoint: no open dialog bypass in normal builds, no Git writes.
+    const auto args = app.arguments();
+    if (args.size() != 5) return 2;
+    const auto git = utf8(args.at(2)), fixture = utf8(args.at(3));
+    const auto reportPath = args.at(4);
+    CoreClient core;
+    QElapsedTimer elapsed; elapsed.start();
+    QElapsedTimer requestTime; QElapsedTimer heartbeatTime; heartbeatTime.start();
+    QTimer heartbeat; heartbeat.setInterval(20);
+    qint64 maxGap = 0, maxModelAppend = 0;
+    unsigned expectedOffset = 200;
+    auto *model=window.findChild<HistoryModel *>();
+    QTableView *view=nullptr;
+    for (auto *candidate : window.findChildren<QTableView *>()) {
+        if (candidate->model()==model) { view=candidate; break; }
+    }
+    if (!model || !view) return 2;
+    QObject::connect(&heartbeat, &QTimer::timeout, &app, [&] {
+        maxGap = std::max(maxGap, heartbeatTime.restart());
+    });
+    heartbeat.start();
+    QJsonObject timing;
+    std::string tree, head, nextParent;
+    quint64 id = 0;
+    int phase = 0;
+    bool done = false;
+    QString phaseName;
+    auto finish = [&](bool ok, const QString &reason) {
+        if (done) return;
+        done = true;
+        heartbeat.stop();
+        QJsonObject report{{"passed",ok},{"reason",reason},{"elapsed_ms",static_cast<double>(elapsed.elapsed())},
+                           {"event_loop_gap_max_ms",static_cast<double>(maxGap)},
+                           {"model_append_scroll_max_ms",static_cast<double>(maxModelAppend)},
+                           {"model_rows",model->rowCount()},{"request_ms",timing}};
+        QSaveFile file(reportPath);
+        const auto json = QJsonDocument(report).toJson();
+        if (!file.open(QIODevice::WriteOnly) || file.write(json)!=json.size() || !file.commit()) ok=false;
+        core.closeSession();
+        app.exit(ok ? 0 : 1);
+    };
+    auto send = [&](pb::Request r, const QString &name) {
+        if (done) return;
+        r.set_request_id(++id); r.set_generation(id);
+        phaseName = name;
+        requestTime.restart();
+        if (!core.send(r)) finish(false, "send failed: " + name);
+    };
+    auto open = [&](bool trusted, const QString &name) {
+        pb::Request r; auto *o=r.mutable_open(); o->set_directory(fixture); o->set_trusted(trusted);
+        send(std::move(r),name);
+    };
+    auto history = [&](unsigned offset, unsigned limit, const QString &name) {
+        pb::Request r; auto *h=r.mutable_history(); h->set_tree_id(tree); h->set_offset(offset); h->set_limit(limit);
+        send(std::move(r),name);
+    };
+    auto validPage = [&](const pb::Response &r, unsigned offset) {
+        if (!r.has_history()) return false;
+        const auto &batch = r.history();
+        if (batch.tree_id()!=tree || batch.revisions_size()!=200 || batch.next_offset()!=offset+200 || !batch.has_more()) return false;
+        for (int i=0; i<batch.revisions_size(); ++i) {
+            const auto &rev=batch.revisions(i);
+            if (rev.parents_size()!=1 || (rev.oid().size()!=40 && rev.oid().size()!=64)) return false;
+            if (i>0 && batch.revisions(i-1).parents(0)!=rev.oid()) return false;
+        }
+        return true;
+    };
+    auto appendPage = [&](const pb::HistoryBatch &batch) {
+        QElapsedTimer timer; timer.start();
+        if (!model->append(batch) || model->rowCount()!=static_cast<int>(batch.next_offset()) ||
+            model->degraded() || model->widestLane()!=1) return false;
+        view->scrollTo(model->index(model->rowCount()-1,1),QAbstractItemView::PositionAtBottom);
+        maxModelAppend=std::max(maxModelAppend,timer.elapsed());
+        return true;
+    };
+    auto rejected = [](const pb::Response &r, pb::ErrorCode code) {
+        return r.has_failure() && r.failure().code()==code;
+    };
+    QObject::connect(&core,&CoreClient::offline,&app,[&](const QString &) {
+        finish(false,"core offline during " + phaseName);
+    });
+    QObject::connect(&core,&CoreClient::online,&app,[&] {
+        timing.insert("core_started_ms",static_cast<double>(elapsed.elapsed()));
+        pb::Request r; auto *h=r.mutable_hello(); h->set_major(1); h->set_git_executable(git);
+        send(std::move(r),"hello");
+    });
+    QObject::connect(&core,&CoreClient::response,&app,[&](const pb::Response &r) {
+        if (done) return;
+        if (r.request_id()!=id || r.generation()!=id) { finish(false,"response identity mismatch"); return; }
+        timing.insert(phaseName,static_cast<double>(requestTime.elapsed()));
+        switch(phase++) {
+        case 0:
+            if(!r.has_hello() || r.hello().major()!=1 || !r.hello().read_only()) { finish(false,"hello rejected"); return; }
+            open(false,"untrusted_open"); break;
+        case 1:
+            if(!rejected(r,pb::TRUST_REQUIRED)) { finish(false,"untrusted repository was not rejected"); return; }
+            open(true,"trusted_open"); break;
+        case 2:
+            if(!r.has_repository() || r.repository().head_oid().empty()) { finish(false,"open failed"); return; }
+            tree=r.repository().tree_id(); head=r.repository().head_oid();
+            // Display the real history table/delegate while the normal window's write controls remain disabled.
+            for (QWidget *child=view; child && child->parentWidget(); child=child->parentWidget()) {
+                if (auto *stack=qobject_cast<QStackedWidget *>(child->parentWidget())) {
+                    stack->setCurrentWidget(child);
+                    break;
+                }
+            }
+            history(0,200,"first_page"); break;
+        case 3:
+            if(!validPage(r,0) || r.history().revisions(0).oid()!=head || !appendPage(r.history())) {
+                finish(false,"invalid first page/model"); return;
+            }
+            nextParent=r.history().revisions(199).parents(0);
+            history(expectedOffset,200,"page_200"); break;
+        case 4:
+            if(!validPage(r,expectedOffset) || r.history().revisions(0).oid()!=nextParent || !appendPage(r.history())) {
+                finish(false,"cross-page parent/model mismatch"); return;
+            }
+            nextParent=r.history().revisions(199).parents(0);
+            expectedOffset+=200;
+            if (expectedOffset<5000) {
+                phase=4;
+                history(expectedOffset,200,QStringLiteral("page_%1").arg(expectedOffset));
+            } else {
+                if(model->rowCount()!=HistoryModel::Limit || model->nextMatch(QString::fromStdString(head),-1)!=0) {
+                    finish(false,"bounded model/search invalid"); return;
+                }
+                history(5000,1,"cap_rejection");
+            }
+            break;
+        case 5:
+            if(!rejected(r,pb::INVALID_REQUEST)) { finish(false,"history cap not enforced"); return; }
+            history(0,201,"oversize_page_rejection"); break;
+        case 6: {
+            if(!rejected(r,pb::INVALID_REQUEST)) { finish(false,"page limit not enforced"); return; }
+            pb::Request detail; auto *d=detail.mutable_detail(); d->set_tree_id(tree); d->set_oid(head);
+            send(std::move(detail),"detail"); break;
+        }
+        case 7:
+            if(!r.has_detail() || r.detail().revision().oid()!=head || !r.detail().stats_available()) {
+                finish(false,"detail failed"); return;
+            }
+            finish(true,"read-only IPC and history checks passed"); break;
+        default: finish(false,"unexpected response"); break;
+        }
+    });
+    QTimer::singleShot(90'000,&app,[&] { finish(false,"acceptance watchdog expired: " + phaseName); });
+    window.show();
+    QTimer::singleShot(0,&app,[&] {
+        timing.insert("window_event_loop_ms",static_cast<double>(elapsed.elapsed()));
+        core.start();
+    });
+    return app.exec();
+}

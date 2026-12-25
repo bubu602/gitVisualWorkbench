@@ -5,3 +5,6 @@
 .DS_Store
 .vscode/
 .idea/
+/dist/
+/acceptance/
+__pycache__/

@@ -4,6 +4,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      fixture_commits:
+        description: 'Synthetic history size (preview acceptance only)'
+        type: choice
+        default: '20000'
+        options: ['20000', '100000', '1000000']
 permissions:
   contents: read
 jobs:
@@ -61,7 +67,7 @@ jobs:
           cache: false
       - name: Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev ninja-build libgl1-mesa-dev
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev ninja-build libgl1-mesa-dev libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
       - name: macOS build dependencies
         if: runner.os == 'macOS'
         run: brew install protobuf ninja
@@ -110,12 +116,82 @@ jobs:
           key: gitdock-vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg_identity.outputs.revision }}-${{ hashFiles('cmake/triplets/x64-windows-gitdock-release.cmake') }}-${{ steps.vcpkg_identity.outputs.image }}
       - name: Configure (Unix)
         if: runner.os != 'Windows'
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=ON -DGITDOCK_ENABLE_PREVIEW_PACKAGING=ON
       - name: Configure (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-gitdock-release -DVCPKG_HOST_TRIPLET=x64-windows-gitdock-release "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE/cmake/triplets" -DCMAKE_CONFIGURATION_TYPES=Release -DBUILD_TESTING=ON
+        run: cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-gitdock-release -DVCPKG_HOST_TRIPLET=x64-windows-gitdock-release "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE/cmake/triplets" -DCMAKE_CONFIGURATION_TYPES=Release -DBUILD_TESTING=ON -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=ON -DGITDOCK_ENABLE_PREVIEW_PACKAGING=ON
       - name: Build desktop and core
         run: cmake --build build --config Release --parallel 2
       - name: Desktop model tests
         run: ctest --test-dir build -C Release --output-on-failure --timeout 60
+      - name: Windows installer tooling
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+          if (-not (Test-Path (Join-Path $nsis 'makensis.exe'))) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $nsis >> $env:GITHUB_PATH
+      - name: Create unsigned native preview package
+        run: cpack --config build/CPackConfig.cmake -C Release -B dist
+      - name: Prepare preview artifact and checksum
+        shell: bash
+        run: |
+          cp tests/package_smoke.py dist/
+          python -c 'import hashlib,pathlib; d=pathlib.Path("dist"); p=[x for x in d.iterdir() if x.suffix in (".exe",".dmg",".deb")]; assert len(p)==1,p; (d/"SHA256SUMS").write_text(hashlib.file_digest(p[0].open("rb"),"sha256").hexdigest()+"  "+p[0].name+"\n")'
+      - name: Upload preview package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-preview-${{ matrix.os }}
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.deb
+            dist/SHA256SUMS
+            dist/package_smoke.py
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+  installed-preview:
+    needs: test
+    # Even if one package fails, verify the available packages on the other platforms.
+    if: ${{ always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      FIXTURE_COMMITS: ${{ inputs.fixture_commits || '20000' }}
+    steps:
+      # Separate runner. No checkout, Qt SDK, Protobuf SDK, Rust, vcpkg or build toolchain setup.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: GitDock-preview-${{ matrix.os }}
+          path: preview
+      - name: Acceptance harness dependency
+        run: python -m pip install psutil==7.0.0
+      - name: Linux test display and package index
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth
+      - name: Installed preview acceptance (Linux X11)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python preview/package_smoke.py --package-dir preview --commits "$FIXTURE_COMMITS" --report acceptance/report.json
+      - name: Installed preview acceptance (Windows and macOS)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: python preview/package_smoke.py --package-dir preview --commits "$FIXTURE_COMMITS" --report acceptance/report.json
+      - name: Upload acceptance report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-acceptance-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/report.json
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,0 +1,323 @@
+"""Install a CI preview on a fresh runner, exercise the real app and verify repository immutability.
+
+Only generated temp fixtures are used. Never accepts an existing repository path.
+Python/psutil are test-harness dependencies, not GitDock runtime dependencies.
+"""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PACKAGE_SUFFIX = {"Windows": ".exe", "Darwin": ".dmg", "Linux": ".deb"}
+MIB = 1024 * 1024
+
+def execute(args, *, timeout=120, env=None, cwd=None, capture=False):
+    return subprocess.run([str(x) for x in args], check=True, timeout=timeout, env=env, cwd=cwd,
+                          stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if capture else None)
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for b in iter(lambda: f.read(MIB), b""):
+            h.update(b)
+    return h.hexdigest()
+
+def snapshot(root):
+    # Hash all regular files, including refs, object packs, reflogs, index, hooks/config,
+    # untracked/dirty files; include directories/symlinks so additions/deletions are detected.
+    result = {}
+    for p in sorted(root.rglob("*")):
+        key = p.relative_to(root).as_posix()
+        if p.is_symlink():
+            result[key] = "link:" + os.readlink(p)
+        elif p.is_file():
+            result[key] = "file:" + digest(p)
+        elif p.is_dir():
+            result[key] = "dir"
+    return result
+
+def isolated_env(git, state):
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("GIT_", "QT_", "QML_", "DYLD_", "LD_", "VCPKG_", "CMAKE_", "CARGO_", "RUST"))}
+    if platform.system() == "Windows":
+        windows = Path(env["SystemRoot"])
+        env["PATH"] = os.pathsep.join(map(str, (git.parent, windows / "System32", windows)))
+        env["APPDATA"] = str(state / "appdata")
+        env["LOCALAPPDATA"] = str(state / "localappdata")
+    else:
+        env["PATH"] = os.pathsep.join((str(git.parent), "/usr/bin", "/bin"))
+    env["XDG_CONFIG_HOME"] = str(state / "config")
+    env["XDG_CACHE_HOME"] = str(state / "cache")
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ALLOW_PROTOCOL"] = ""
+    for p in ("config", "cache", "appdata", "localappdata"):
+        (state / p).mkdir(parents=True, exist_ok=True)
+    return env
+
+def make_fixture(root, git, count, env):
+    if not 5001 < count <= 1_000_000:
+        raise ValueError("fixture size must be within 5002..1000000")
+    root.mkdir()
+    def call(*args, capture=False):
+        return execute([git, "-C", root, *args], env=env, capture=capture)
+    call("init", "-q", "-b", "main", "--object-format=sha1")
+    call("config", "core.autocrlf", "false")
+    call("config", "commit.gpgsign", "false")
+    # Fast-import streams the synthetic linear history without spawning one Git process per commit.
+    # The fixture is disposable and created under the harness-owned TemporaryDirectory.
+    with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as stream:
+        stream.write(b"blob\nmark :1\ndata 4\none\n\n")
+        for i in range(count):
+            msg = f"fixture {i}".encode()
+            stream.write(b"commit refs/heads/main\n")
+            stream.write(f"committer Fixture <fixture@example.invalid> {1700000000+i} +0000\n".encode())
+            stream.write(f"data {len(msg)}\n".encode() + msg + b"\n")
+            if i == 0:
+                stream.write(b"M 100644 :1 tracked.txt\n")
+            stream.write(b"\n")
+        stream.write(b"done\n")
+        stream.seek(0)
+        p = subprocess.run([str(git), "-C", str(root), "fast-import", "--quiet", "--done"],
+                           stdin=stream, stdout=log, stderr=log, env=env, timeout=300)
+        if p.returncode:
+            log.seek(0)
+            raise RuntimeError(f"fast-import failed: {log.read(4096).decode(errors='replace')}")
+    call("checkout", "-q", "main")
+    (root / "tracked.txt").write_bytes(b"dirty worktree\n")
+    (root / "中文 untracked.txt").write_bytes(b"must survive\n")
+    assert int(call("rev-list", "--count", "HEAD", capture=True).stdout) == count
+
+def audit_linux(exe, env):
+    for binary in (exe, exe.with_name("gitdock-core")):
+        deps = execute(["ldd", binary], capture=True, env=env).stdout.decode()
+        if "not found" in deps:
+            raise RuntimeError(f"missing runtime library: {deps}")
+        if binary == exe:
+            # Reject a false pass caused by preinstalled developer libraries on a hosted image.
+            for line in deps.splitlines():
+                if re.search(r"lib(?:Qt6|protobuf)[^ ]*\s+=>\s+", line):
+                    resolved = Path(line.split("=>", 1)[1].strip().split()[0]).resolve()
+                    if not resolved.is_relative_to(Path("/opt/gitdock-preview")):
+                        raise RuntimeError(f"private dependency resolved outside package: {line}")
+            if "libQt6Core" not in deps:
+                raise RuntimeError("Qt runtime not detected")
+    # Actual xcb plugin is exercised by the QApplication smoke under Xvfb.
+
+def find_one(root, pattern):
+    paths = list(root.glob(pattern))
+    if len(paths) != 1:
+        raise RuntimeError(f"expected exactly one {pattern} in {root}, got {len(paths)}")
+    return paths[0]
+
+class Installer:
+    def __init__(self, package, temp):
+        self.package, self.temp = package, temp
+        self.os = platform.system()
+        self.root = temp / "Installed GitDock"
+        self.installed = False
+    def install(self):
+        if self.os == "Windows":
+            self.root.mkdir()
+            self.installed = True
+            # NSIS /D= must be the final argument. subprocess passes one path argument,
+            # but NSIS expects an unquoted final /D= path; use a list2cmdline-free string.
+            command = subprocess.list2cmdline([str(self.package), "/S"]) + " /D=" + str(self.root)
+            subprocess.run(command, check=True, timeout=120)
+            exe = self.root / "bin/GitDock.exe"
+            # A package uninstaller must not recursively delete unrelated user files.
+            (self.root / "unrelated-sentinel.txt").write_bytes(b"not part of GitDock")
+            if not exe.with_name("Qt6Core.dll").is_file():
+                raise RuntimeError("missing bundled Qt6Core.dll")
+            if not list(exe.parent.glob("*protobuf*.dll")):
+                raise RuntimeError("missing bundled Protobuf DLL")
+        elif self.os == "Darwin":
+            self.root.mkdir()
+            mount = self.temp / "dmg-mount"
+            mount.mkdir()
+            execute(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, self.package])
+            try:
+                execute(["ditto", mount / "GitDock.app", self.root / "GitDock.app"])
+            finally:
+                execute(["hdiutil", "detach", mount])
+            self.installed = True
+            exe = self.root / "GitDock.app/Contents/MacOS/GitDock"
+            execute(["codesign", "--verify", "--deep", "--strict", self.root / "GitDock.app"])
+        else:
+            self.root = Path("/opt/gitdock-preview")
+            if self.root.exists():
+                raise RuntimeError("refusing to overwrite a pre-existing installation")
+            self.installed = True
+            execute(["sudo", "apt-get", "install", "-y", "--no-install-recommends", self.package], timeout=300)
+            exe = self.root / "bin/GitDock"
+        sibling = exe.with_name("gitdock-core.exe" if self.os == "Windows" else "gitdock-core")
+        if not exe.is_file() or not sibling.is_file():
+            raise RuntimeError("installed UI or core not found")
+        return exe
+    def uninstall(self):
+        if not self.installed:
+            return
+        if self.os == "Windows":
+            exe = self.root / "bin/GitDock.exe"
+            # CPack NSIS uses Uninstall.exe. Leave any unrelated directory untouched.
+            uninstallers = [p for p in self.root.glob("*.exe") if p.name.lower().startswith("uninstall")]
+            if len(uninstallers) != 1:
+                raise RuntimeError("uninstaller missing")
+            execute([uninstallers[0], "/S"])
+            deadline = time.monotonic() + 30
+            while (exe.exists() or uninstallers[0].exists()) and time.monotonic() < deadline:
+                time.sleep(.25)
+            if exe.exists() or uninstallers[0].exists():
+                raise RuntimeError("uninstall did not remove executable/uninstaller")
+            sentinel = self.root / "unrelated-sentinel.txt"
+            if sentinel.read_bytes() != b"not part of GitDock":
+                raise RuntimeError("uninstall altered unrelated installation-directory data")
+        elif self.os == "Darwin":
+            shutil.rmtree(self.root / "GitDock.app")
+        else:
+            execute(["sudo", "dpkg", "-r", "gitdock-preview"])
+            if (self.root / "bin/GitDock").exists():
+                raise RuntimeError("Debian uninstall did not remove executable")
+        self.installed = False
+
+def sample_app(exe, git, fixture, state, env, label):
+    import psutil
+    report = state / f"{label}.json"
+    log = state / f"{label}.log"
+    args = [str(exe), "--acceptance-smoke", str(git), str(fixture), str(report)]
+    began = time.monotonic()
+    peak_tree = peak_ui_core = peak_git = 0
+    children = set()
+    with log.open("wb") as output:
+        proc = psutil.Popen(args, cwd=exe.parent, env=env, stdout=output, stderr=output)
+        try:
+            while proc.poll() is None:
+                try:
+                    live = proc.children(recursive=True)
+                    children.update(live)
+                    ui_core = git_rss = 0
+                    for p in [proc, *live]:
+                        try:
+                            rss = p.memory_info().rss
+                            if p == proc or p.name().lower().startswith("gitdock-core"):
+                                ui_core += rss
+                            else:
+                                git_rss += rss
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
+                    peak_tree = max(peak_tree, ui_core + git_rss)
+                    peak_ui_core = max(peak_ui_core, ui_core)
+                    peak_git = max(peak_git, git_rss)
+                except psutil.NoSuchProcess:
+                    pass
+                if peak_tree > 1024 * MIB:
+                    raise RuntimeError("sampled process tree exceeded 1 GiB safety ceiling")
+                if time.monotonic() - began > 120:
+                    raise RuntimeError("application watchdog exceeded 120 seconds")
+                time.sleep(.02)
+            if proc.returncode:
+                raise RuntimeError(f"installed preview returned {proc.returncode}; report: {report.read_text() if report.exists() else 'none'}; log: {log.read_text(errors='replace')[-2000:]}")
+        finally:
+            # Only kill processes observed as descendants of the harness-owned app.
+            # Process objects carry creation time, so PID reuse is not blindly targeted.
+            if proc.poll() is None:
+                try:
+                    children.update(proc.children(recursive=True))
+                except psutil.NoSuchProcess:
+                    pass
+                proc.kill()
+                proc.wait(timeout=10)
+            alive = []
+            for child in children:
+                try:
+                    if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                        alive.append(child)
+                except psutil.NoSuchProcess:
+                    pass
+            _, alive = psutil.wait_procs(alive, timeout=3)
+            for p in alive:
+                try:
+                    p.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            if alive:
+                raise RuntimeError("app left observed core/Git descendants running after exit")
+    data = json.loads(report.read_text(encoding="utf-8"))
+    if not data["passed"]:
+        raise RuntimeError(f"application smoke failed: {data}")
+    data.update(elapsed_wall_ms=round((time.monotonic()-began)*1000),
+                peak_sampled_tree_mib=round(peak_tree/MIB, 2), peak_sampled_ui_core_mib=round(peak_ui_core/MIB, 2),
+                peak_sampled_other_children_mib=round(peak_git/MIB, 2), sample_interval_ms=20)
+    return data
+
+def test(package_dir, count, report):
+    import psutil
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        raise RuntimeError("native installer smoke is restricted to dedicated GitHub Actions runners")
+    os_name = platform.system()
+    package = find_one(package_dir, "*" + PACKAGE_SUFFIX[os_name])
+    expected = (package_dir / "SHA256SUMS").read_text().strip().split(maxsplit=1)
+    if len(expected) != 2 or expected[0] != digest(package) or expected[1].lstrip("* ") != package.name:
+        raise RuntimeError("package SHA-256 mismatch")
+    git = Path(shutil.which("git") or "").resolve(strict=True)
+    result = {"passed":False,"os":platform.platform(),"arch":platform.machine(),
+              "cpu_count":os.cpu_count(),"physical_ram_mib":round(psutil.virtual_memory().total/MIB),
+              "package":package.name,"package_sha256":expected[0],"commits":count,
+              "runs":[],"scope":"hosted runner; no SDK installed by acceptance job; sampled RSS, not a full UI benchmark"}
+    with tempfile.TemporaryDirectory(prefix="gitdock-acceptance-") as temp:
+        temp = Path(temp)
+        state = temp / "state"
+        env = isolated_env(git, state)
+        result["git_version"] = execute([git,"--version"],env=env,capture=True).stdout.decode().strip()
+        result["fixture_disk_free_mib"] = round(shutil.disk_usage(temp).free/MIB)
+        fixture = temp / "fixture repo"
+        installer = Installer(package.resolve(), temp)
+        try:
+            make_fixture(fixture, git, count, env)
+            original = snapshot(fixture)
+            exe = installer.install()
+            if os_name == "Linux":
+                env["QT_QPA_PLATFORM"] = "xcb"
+                audit_linux(exe, env)
+            assert original == snapshot(fixture), "installation changed external fixture"
+            for label in ("first", "repeat"):
+                result["runs"].append(sample_app(exe,git,fixture,state,env,label))
+                assert original == snapshot(fixture), "read-only app changed repository"
+            # Verify removal separately from normal application exit.
+            # Upgrade/rollback between different signed releases is intentionally not claimed.
+            installer.uninstall()
+            assert original == snapshot(fixture), "uninstall changed external fixture"
+            result["repository_unchanged"] = True
+            result["install_uninstall_verified"] = True
+            result["passed"] = True
+        except Exception as exc:
+            result["error"] = str(exc)
+            raise
+        finally:
+            # Only the dedicated hosted runner's preview install can be removed.
+            if installer.installed:
+                try:
+                    installer.uninstall()
+                except Exception as exc:
+                    result["cleanup_error"] = str(exc)
+            report.parent.mkdir(parents=True,exist_ok=True)
+            report.write_text(json.dumps(result,indent=2,ensure_ascii=False),encoding="utf-8")
+            print(json.dumps(result,indent=2,ensure_ascii=False))
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--package-dir",required=True,type=Path)
+    parser.add_argument("--commits",type=int,default=20_000)
+    parser.add_argument("--report",required=True,type=Path)
+    args = parser.parse_args()
+    test(args.package_dir.resolve(),args.commits,args.report.resolve())
