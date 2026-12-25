@@ -41,6 +41,10 @@ PR/main CI 先编译及测试，再生成预览包；独立 runner 下载同运�
 - 手动 Actions 的 fixture_commits 用于扩大合成线性历史，实际资源限制及失败需如实记录。
 - 安装验收脚本限制在 GitHub Actions runner 执行：Linux 会安装并卸载 `gitdock-preview`，若已有目标目录则拒绝运行；Windows/macOS 使用临时安装目录。不要在有正式安装或业务仓库的生产机执行。
 
+## 首轮真实安装验证反馈
+
+[CI #11](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51808379397) 三平台均通过编译和测试、生成实际 EXE/DMG/DEB。独立安装验收发现：macOS 包的 Protobuf `@rpath/libutf8_validity` 未被 Qt 部署工具闭包复制；Linux 包缺 Protobuf SONAME 和 libOpenGL（声明 OS 包依赖）；Windows 验收脚本错误地按混合大小写访问 SYSTEMROOT。新增严格 Mach-O @rpath/loader-path 依赖闭包审计、Linux SONAME 普通安装条目及 DEB 清单检查、Windows 大小写不敏感处理后重测。未通过之前不得标注安装成功。
+
 ## 后续门禁
 
 P0-02 选区补丁生成、二进制/换行/极长行与过期快照完整测试；P0-03 跨平台进程树取消、磁盘/低内存、任务持久化与不得重放；P0-04 独立备份、变基/硬重置失败恢复（仅可丢弃副本）均仍未完成。五项 P0 不得因一次编译或安装烟测通过而宣布全部验收。

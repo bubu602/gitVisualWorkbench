@@ -25,6 +25,6 @@ else()
     set(CPACK_DEBIAN_PACKAGE_SECTION "devel")
     # Platform libraries are normal distro dependencies, not development SDKs.
     # Private Qt and Protobuf are required inside the package and audited by CI.
-    set(CPACK_DEBIAN_PACKAGE_DEPENDS "git, libc6, libstdc++6, libgcc-s1, libgl1, libegl1, libfontconfig1, libfreetype6, libglib2.0-0t64, libx11-6, libx11-xcb1, libxcb1, libxcb-cursor0, libxcb-glx0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-randr0, libxcb-render-util0, libxcb-shape0, libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb-xkb1, libxext6, libxkbcommon0, libxkbcommon-x11-0, libxrender1, libsm6, libice6")
+    set(CPACK_DEBIAN_PACKAGE_DEPENDS "git, libc6, libstdc++6, libgcc-s1, libgl1, libglx0, libopengl0, libegl1, libfontconfig1, libfreetype6, libglib2.0-0t64, libx11-6, libx11-xcb1, libxcb1, libxcb-cursor0, libxcb-glx0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-randr0, libxcb-render-util0, libxcb-shape0, libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb-xkb1, libxext6, libxkbcommon0, libxkbcommon-x11-0, libxrender1, libsm6, libice6")
 endif()
 include(CPack)

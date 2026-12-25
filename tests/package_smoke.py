@@ -48,7 +48,12 @@ def isolated_env(git, state):
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(("GIT_", "QT_", "QML_", "DYLD_", "LD_", "VCPKG_", "CMAKE_", "CARGO_", "RUST"))}
     if platform.system() == "Windows":
-        windows = Path(env["SystemRoot"])
+        # CPython on Windows uppercases os.environ keys; Git Bash's casing
+        # is not an API contract either.
+        system_root = next((v for k,v in env.items() if k.upper()=="SYSTEMROOT"),None)
+        if not system_root:
+            raise RuntimeError("SYSTEMROOT missing from hosted Windows runner")
+        windows = Path(system_root)
         env["PATH"] = os.pathsep.join(map(str, (git.parent, windows / "System32", windows)))
         env["APPDATA"] = str(state / "appdata")
         env["LOCALAPPDATA"] = str(state / "localappdata")
