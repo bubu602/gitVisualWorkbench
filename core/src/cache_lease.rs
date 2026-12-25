@@ -1,0 +1,471 @@
+//! Crash recovery for *new* GitDock-created caches. Never follow an alternate,
+//! use a path from a manifest, or recursively delete a candidate. Recovery
+//! only considers idle, old, unlocked leases and the exact known bare layout.
+//! A crash during a Git invocation leaves BUSY; a failed invocation taints
+//! the lease for the rest of the session.
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt as CapMetadataExt, OpenOptionsFollowExt};
+use cap_std::{ambient_authority, fs::{Dir, Metadata, OpenOptions}};
+use fs2::FileExt;
+use std::{fs::File, io::{self, Read, Seek, SeekFrom, Write},
+    path::Path, sync::Mutex, time::{Duration, Instant, SystemTime}};
+
+const PREFIX: &str = "gitdock-private-index-v2-";
+const LEASE: &str = ".gitdock-cache-lease-v2";
+const GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_MARKER: u64 = 4096;
+const MAX_SCAN: usize = 512;
+const MAX_CANDIDATES: usize = 8;
+const MAX_REMOVALS: usize = 4;
+const MAX_SCAN_TIME: Duration = Duration::from_millis(100);
+const GRAPH_MAX: u64 = 128 * 1024 * 1024;
+const IDLE: u8 = b'I';
+const BUSY: u8 = b'B';
+
+fn rejected() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "unverified private cache") }
+
+struct State { file: File, certified: bool, active: bool, tainted: bool }
+pub(crate) struct Cache {
+    // Close the lease before dropping TempDir (Windows sharing semantics).
+    state: Mutex<State>,
+    dir: tempfile::TempDir,
+}
+impl Cache {
+    pub(crate) fn new(temp: &Path) -> io::Result<Self> {
+        let dir = tempfile::Builder::new().prefix(PREFIX).rand_bytes(16).tempdir_in(temp)?;
+        let cap = Dir::open_ambient_dir(dir.path(), ambient_authority())?;
+        let lease = open_lease(&cap, true)?;
+        FileExt::try_lock_exclusive(&lease)?;
+        let mut state = State { file: lease, certified: false, active: false, tainted: false };
+        state.file.write_all(b"B\nGITDOCK-PRIVATE-INDEX-V2\n")?;
+        state.file.sync_all()?;
+        drop(cap);
+        Ok(Self { state: Mutex::new(state), dir })
+    }
+    pub(crate) fn path(&self) -> &Path { self.dir.path() }
+
+    // Only certify at the end of a successful build. An unfamiliar Git init
+    // layout/owner is supported for session use, but never for crash recovery.
+    pub(crate) fn seal(&self) {
+        let Ok(mut state) = self.state.lock() else { return; };
+        let result = (|| -> io::Result<()> {
+            let root = Dir::open_ambient_dir(self.path(), ambient_authority())?;
+            let name = self.path().file_name().and_then(|n| n.to_str()).ok_or_else(rejected)?;
+            let layout = Layout::open(root, &state.file, name)?;
+            state.file.seek(SeekFrom::Start(0))?;
+            state.file.set_len(0)?;
+            // Publish the full certificate while BUSY, flush it, THEN mark
+            // idle. No malformed or incomplete certificate is reclaimable.
+            state.file.write_all(&[BUSY])?;
+            state.file.write_all(&layout.certificate)?;
+            state.file.sync_all()?;
+            set_state(&mut state.file, IDLE)
+        })();
+        state.certified = result.is_ok();
+        if !state.certified { state.tainted = true; }
+    }
+
+    pub(crate) fn begin(&self) -> io::Result<Use<'_>> {
+        let mut state = self.state.lock().map_err(|_| rejected())?;
+        if state.active { return Err(rejected()); }
+        // Never spawn a Git process until BUSY is durable, even if a failed
+        // seal may have written an idle byte before a flush error. Uncertified
+        // or tainted leases are never restored to IDLE.
+        set_state(&mut state.file, BUSY)?;
+        state.active = true;
+        Ok(Use { cache: self, done: false })
+    }
+}
+
+pub(crate) struct Use<'a> { cache: &'a Cache, done: bool }
+impl Use<'_> {
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        let mut state = self.cache.state.lock().map_err(|_| rejected())?;
+        if state.certified && !state.tainted { set_state(&mut state.file, IDLE)?; }
+        state.active = false;
+        self.done = true;
+        Ok(())
+    }
+}
+impl Drop for Use<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Ok(mut state) = self.cache.state.lock() {
+                state.tainted = true;
+                state.active = false;
+                // Do not restore idle after timeout, cancellation, panic or
+                // an uncertain process exit, even if a subsequent query works.
+            }
+        }
+    }
+}
+
+fn set_state(file: &mut File, state: u8) -> io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&[state])?;
+    file.sync_all()
+}
+
+fn valid_name(name: &str) -> bool {
+    name.strip_prefix(PREFIX).is_some_and(|n| n.len() == 16 &&
+        n.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+fn open_lease(root: &Dir, create: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(create).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = root.open_with(LEASE, &options)?;
+    let md = file.metadata()?;
+    if !md.is_file() || CapMetadataExt::nlink(&md) != 1 { return Err(rejected()); }
+    let file = file.into_std();
+    if !plain(&file.metadata()?) { return Err(rejected()); }
+    Ok(file)
+}
+
+fn plain(md: &std::fs::Metadata) -> bool {
+    if md.file_type().is_symlink() { return false; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Includes junctions, mount points and non-symlink reparse tags.
+        if md.file_attributes() & 0x400 != 0 { return false; }
+    }
+    true
+}
+fn id(md: &Metadata) -> (u64, u64) {
+    (CapMetadataExt::dev(md), CapMetadataExt::ino(md))
+}
+fn checked_dir(parent: &Dir, name: &str, device: u64) -> io::Result<Dir> {
+    let observed = parent.symlink_metadata(name)?;
+    if !observed.is_dir() { return Err(rejected()); }
+    let dir = parent.open_dir_nofollow(name)?;
+    let actual = dir.dir_metadata()?;
+    if id(&actual) != id(&observed) || id(&actual).0 != device ||
+        !plain(&dir.try_clone()?.into_std_file().metadata()?) { return Err(rejected()); }
+    Ok(dir)
+}
+fn exact(dir: &Dir, expected: &[&str]) -> io::Result<()> {
+    let mut found = Vec::new();
+    for entry in dir.entries()? {
+        if found.len() >= expected.len() { return Err(rejected()); }
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| rejected())?;
+        if !expected.contains(&name.as_str()) || found.contains(&name) { return Err(rejected()); }
+        found.push(name);
+    }
+    if found.len() != expected.len() { return Err(rejected()); }
+    Ok(())
+}
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Stamp { device: u64, inode: u64, bytes: u64 }
+fn regular(dir: &Dir, name: &str, device: u64, limit: u64) -> io::Result<Stamp> {
+    let observed = dir.symlink_metadata(name)?;
+    if !observed.is_file() || observed.len() == 0 || observed.len() > limit ||
+        CapMetadataExt::nlink(&observed) != 1 || id(&observed).0 != device {
+        return Err(rejected());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = dir.open_with(name, &opts)?;
+    let actual = file.metadata()?;
+    if id(&actual) != id(&observed) || !actual.is_file() ||
+        actual.len() != observed.len() || CapMetadataExt::nlink(&actual) != 1 ||
+        !plain(&file.into_std().metadata()?) { return Err(rejected()); }
+    Ok(Stamp { device, inode: id(&actual).1, bytes: actual.len() })
+}
+fn remove_regular(dir: &Dir, name: &str, stamp: Stamp) -> io::Result<()> {
+    if regular(dir, name, stamp.device, stamp.bytes)? != stamp { return Err(rejected()); }
+    dir.remove_file(name)
+}
+
+struct Layout {
+    root: Dir, objects: Dir, info: Dir, pack: Dir, refs: Dir, heads: Dir, tags: Dir,
+    root_id: (u64, u64), lease_id: (u64, u64),
+    head: Stamp, config: Stamp, graph: Stamp, alternate: Stamp,
+    certificate: Vec<u8>,
+}
+impl Layout {
+    fn open(root: Dir, lease: &File, name: &str) -> io::Result<Self> {
+        if !valid_name(name) { return Err(rejected()); }
+        let root_file = root.try_clone()?.into_std_file();
+        // Per-user ownership and (Unix) private mode are checked from handles,
+        // not from UID/PID text or a path embedded in a marker.
+        if !plain(&root_file.metadata()?) || !owner::private_root(&root_file) ||
+            !owner::same_user(lease) || !plain(&lease.metadata()?) {
+            return Err(rejected());
+        }
+        let root_id = id(&root.dir_metadata()?);
+        let lease_md = Metadata::from_file(lease)?;
+        let lease_id = id(&lease_md);
+        if !lease_md.is_file() || CapMetadataExt::nlink(&lease_md) != 1 ||
+            lease_id.0 != root_id.0 || id(&root.symlink_metadata(LEASE)?) != lease_id {
+            return Err(rejected());
+        }
+        let dev = root_id.0;
+        exact(&root, &[LEASE, "HEAD", "config", "objects", "refs"])?;
+        let objects = checked_dir(&root, "objects", dev)?;
+        let refs = checked_dir(&root, "refs", dev)?;
+        exact(&objects, &["info", "pack"])?;
+        exact(&refs, &["heads", "tags"])?;
+        let info = checked_dir(&objects, "info", dev)?;
+        let pack = checked_dir(&objects, "pack", dev)?;
+        let heads = checked_dir(&refs, "heads", dev)?;
+        let tags = checked_dir(&refs, "tags", dev)?;
+        exact(&info, &["alternates", "commit-graph"])?;
+        for dir in [&pack, &heads, &tags] { exact(dir, &[])?; }
+        let head = regular(&root, "HEAD", dev, 128)?;
+        let config = regular(&root, "config", dev, 4096)?;
+        let graph = regular(&info, "commit-graph", dev, GRAPH_MAX)?;
+        let alternate = regular(&info, "alternates", dev, 8193)?;
+        // Do not ever read, resolve, or traverse the alternate path.
+        // The certificate contains only a fixed layout and filesystem IDs.
+        let mut certificate = format!("\nGITDOCK-PRIVATE-INDEX-V2\n{name}\n{dev}:{}\nlease:{}\n",
+            root_id.1, lease_id.1);
+        for d in [&objects, &info, &pack, &refs, &heads, &tags] {
+            let (_, inode) = id(&d.dir_metadata()?);
+            certificate.push_str(&format!("{inode}\n"));
+        }
+        for stamp in [head, config, graph, alternate] {
+            certificate.push_str(&format!("{}:{}\n", stamp.inode, stamp.bytes));
+        }
+        Ok(Self { root, objects, info, pack, refs, heads, tags, root_id, lease_id,
+            head, config, graph, alternate, certificate: certificate.into_bytes() })
+    }
+    fn remove(self, top: &Dir, name: &str, lease: File) -> io::Result<()> {
+        // Anchored, named leaves only. Unknown contents abort the preflight.
+        // If a later syscall fails, preserve the remainder; never fall back
+        // to recursive removal. The marker is removed last.
+        remove_regular(&self.info, "commit-graph", self.graph)?;
+        remove_regular(&self.info, "alternates", self.alternate)?;
+        remove_regular(&self.root, "HEAD", self.head)?;
+        remove_regular(&self.root, "config", self.config)?;
+        drop(self.info); drop(self.pack); drop(self.heads); drop(self.tags);
+        self.objects.remove_dir("info")?;
+        self.objects.remove_dir("pack")?;
+        self.refs.remove_dir("heads")?;
+        self.refs.remove_dir("tags")?;
+        drop(self.objects); drop(self.refs);
+        self.root.remove_dir("objects")?;
+        self.root.remove_dir("refs")?;
+        if id(&self.root.symlink_metadata(LEASE)?) != self.lease_id { return Err(rejected()); }
+        // Once payloads are gone another scanner cannot match the certificate.
+        drop(lease);
+        self.root.remove_file(LEASE)?;
+        let root_id = self.root_id;
+        drop(self.root);
+        if id(&top.symlink_metadata(name)?) != root_id { return Err(rejected()); }
+        top.remove_dir(name)
+    }
+}
+
+// An opportunistic, bounded scan only on an explicit new index request, in
+// the same canonical temp directory already checked against the source repo.
+pub(crate) fn reclaim(temp: &Path, protected: &[&Path]) {
+    let _ = scan(temp, protected, SystemTime::now(), GRACE);
+}
+
+fn scan(temp: &Path, protected: &[&Path], now: SystemTime, grace: Duration) -> io::Result<usize> {
+    let top = Dir::open_ambient_dir(temp, ambient_authority())?;
+    let mut candidates = 0;
+    let mut removed = 0;
+    let start = Instant::now();
+    for entry in top.entries()?.take(MAX_SCAN) {
+        if candidates >= MAX_CANDIDATES || removed >= MAX_REMOVALS || start.elapsed() > MAX_SCAN_TIME { break; }
+        let Ok(entry) = entry else { continue; };
+        let Ok(name) = entry.file_name().into_string() else { continue; };
+        if !valid_name(&name) { continue; }
+        let path = temp.join(&name);
+        if protected.iter().any(|p| p.starts_with(&path) || path.starts_with(p)) { continue; }
+        candidates += 1;
+        if try_reclaim(&top, &name, now, grace).is_ok() { removed += 1; }
+    }
+    Ok(removed)
+}
+
+fn try_reclaim(top: &Dir, name: &str, now: SystemTime, grace: Duration) -> io::Result<()> {
+    let root = checked_dir(top, name, id(&top.dir_metadata()?).0)?;
+    // Before even opening a candidate marker, require a private owned root.
+    if !owner::private_root(&root.try_clone()?.into_std_file()) { return Err(rejected()); }
+    let mut lease = open_lease(&root, false)?;
+    FileExt::try_lock_exclusive(&lease)?;
+    let md = lease.metadata()?;
+    if !owner::same_user(&lease) || md.len() > MAX_MARKER ||
+        now.duration_since(md.modified()?).map_err(|_| rejected())? < grace { return Err(rejected()); }
+    let mut stored = Vec::new();
+    (&mut lease).take(MAX_MARKER + 1).read_to_end(&mut stored)?;
+    if stored.first() != Some(&IDLE) || stored.len() as u64 > MAX_MARKER { return Err(rejected()); }
+    let layout = Layout::open(root, &lease, name)?;
+    if stored[1..] != layout.certificate { return Err(rejected()); }
+    layout.remove(top, name, lease)
+}
+
+#[cfg(unix)]
+mod owner {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    pub(super) fn same_user(file: &File) -> bool {
+        file.metadata().is_ok_and(|md| md.uid() == unsafe { libc::geteuid() })
+    }
+    pub(super) fn private_root(file: &File) -> bool {
+        same_user(file) && file.metadata().is_ok_and(|md| md.is_dir() && md.mode() & 0o077 == 0)
+    }
+}
+#[cfg(windows)]
+mod owner {
+    use super::*;
+    use std::{os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, ptr};
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, LocalFree},
+        Security::{Authorization::{GetSecurityInfo, SE_FILE_OBJECT}, EqualSid,
+            GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER, OWNER_SECURITY_INFORMATION},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    pub(super) fn same_user(file: &File) -> bool {
+        unsafe {
+            let mut token: HANDLE = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 { return false; }
+            let token = OwnedHandle::from_raw_handle(token);
+            // Aligned and bounded: a TOKEN_USER plus its SID fits easily.
+            let mut buffer = [0usize;128];
+            let mut used = 0u32;
+            if GetTokenInformation(token.as_raw_handle(), TokenUser, buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer) as u32, &mut used) == 0 ||
+                used < std::mem::size_of::<TOKEN_USER>() as u32 { return false; }
+            let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+            let mut owner = ptr::null_mut();
+            let mut descriptor = ptr::null_mut();
+            let status = GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                &mut owner, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut descriptor);
+            let same = status == 0 && !owner.is_null() && EqualSid(owner, user.User.Sid) != 0;
+            if !descriptor.is_null() { LocalFree(descriptor); }
+            same
+        }
+    }
+    pub(super) fn private_root(file: &File) -> bool {
+        same_user(file) && file.metadata().is_ok_and(|md| md.is_dir() && plain(&md))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+    // Synthetic private layouts only; no test enumerates real cache locations.
+    fn cache(root: &Path) -> Cache {
+        let cache = Cache::new(root).unwrap();
+        for name in ["objects/info", "objects/pack", "refs/heads", "refs/tags"] {
+            fs::create_dir_all(cache.path().join(name)).unwrap();
+        }
+        for (name, data) in [("HEAD", b"ref: refs/heads/main\n".as_slice()),
+            ("config", b"[core]\n\tbare = true\n".as_slice()),
+            ("objects/info/alternates", b"/never/resolved\n".as_slice()),
+            ("objects/info/commit-graph", b"synthetic graph".as_slice())] {
+            fs::write(cache.path().join(name), data).unwrap();
+        }
+        cache.seal();
+        assert!(cache.state.lock().unwrap().certified, "test filesystem could not certify its own cache");
+        cache
+    }
+    fn release_without_cleanup(cache: Cache) -> PathBuf {
+        let Cache { state, dir } = cache;
+        drop(state);
+        dir.keep()
+    }
+    fn future() -> SystemTime { SystemTime::now() + GRACE + Duration::from_secs(1) }
+    fn try_one(parent: &Path, child: &Path, now: SystemTime) -> io::Result<()> {
+        let top = Dir::open_ambient_dir(parent, ambient_authority())?;
+        try_reclaim(&top, child.file_name().unwrap().to_str().unwrap(), now, GRACE)
+    }
+    #[test]
+    fn active_lease_never_reclaimed_and_old_idle_cache_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let active = cache(root.path());
+        let path = active.path().to_owned();
+        assert!(try_one(root.path(), &path, future()).is_err());
+        assert!(path.join("objects/info/commit-graph").exists());
+        let old = release_without_cleanup(active);
+        assert!(try_one(root.path(), &old, SystemTime::now()).is_err());
+        assert!(try_one(root.path(), &old, future()).is_ok());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn abandoned_use_permanently_taints_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = cache(root.path());
+        drop(cache.begin().unwrap());
+        cache.begin().unwrap().finish().unwrap();
+        let path = release_without_cleanup(cache);
+        assert_eq!(fs::read(path.join(LEASE)).unwrap()[0], BUSY);
+        assert!(try_one(root.path(), &path, future()).is_err());
+        assert!(path.join("objects/info/commit-graph").exists());
+    }
+
+    #[test]
+    fn unknown_contents_identity_changes_and_protected_path_are_not_removed() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path();
+        let old = release_without_cleanup(cache(root));
+        let guard = old.join("unrecognized.txt");
+        fs::write(&guard, b"keep").unwrap();
+        assert!(try_one(root, &old, future()).is_err());
+        assert_eq!(fs::read(&guard).unwrap(), b"keep");
+        assert!(old.join("objects/info/commit-graph").exists());
+        fs::remove_file(guard).unwrap();
+        // Hold the original inode alive while replacing it with equal bytes.
+        let graph = old.join("objects/info/commit-graph");
+        let moved = root.join("original-graph");
+        fs::rename(&graph, &moved).unwrap();
+        fs::copy(&moved, &graph).unwrap();
+        assert!(try_one(root, &old, future()).is_err());
+        assert!(graph.exists());
+        assert_eq!(fs::read(&moved).unwrap(), b"synthetic graph");
+        let protected = release_without_cleanup(cache(root));
+        let ancestor = protected.join("refs");
+        assert_eq!(scan(root, &[&ancestor], future(), GRACE).unwrap(), 0);
+        assert!(protected.exists());
+    }
+
+    #[test]
+    fn hardlinked_payload_and_legacy_name_are_not_removed() {
+        let parent = tempfile::tempdir().unwrap();
+        let old = release_without_cleanup(cache(parent.path()));
+        let graph = old.join("objects/info/commit-graph");
+        let sentinel = parent.path().join("external-graph");
+        fs::hard_link(&graph, &sentinel).unwrap();
+        let legacy = parent.path().join("gitdock-private-index-legacy");
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("unrecognized"), b"keep").unwrap();
+        assert_eq!(scan(parent.path(), &[], future(), GRACE).unwrap(), 0);
+        assert_eq!(fs::read(sentinel).unwrap(), b"synthetic graph");
+        assert!(legacy.join("unrecognized").exists());
+        assert!(graph.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_in_cache_never_touches_target() {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir().unwrap();
+        let original = tempfile::tempdir().unwrap();
+        let old = release_without_cleanup(cache(parent.path()));
+        let info = old.join("objects/info");
+        fs::rename(&info, parent.path().join("old-info")).unwrap();
+        fs::write(original.path().join("commit-graph"), b"original graph").unwrap();
+        fs::write(original.path().join("alternates"), b"original alternate").unwrap();
+        symlink(original.path(), &info).unwrap();
+        assert!(try_one(parent.path(), &old, future()).is_err());
+        assert_eq!(fs::read(original.path().join("commit-graph")).unwrap(), b"original graph");
+        assert_eq!(fs::read(original.path().join("alternates")).unwrap(), b"original alternate");
+        assert!(info.is_symlink());
+        assert!(old.join("HEAD").exists());
+    }
+}

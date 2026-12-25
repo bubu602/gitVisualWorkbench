@@ -343,3 +343,35 @@ exec "$DOCK_TEST_REAL_GIT" "$@"
         assert_unchanged(&before,d.path());
     }
 }
+
+// Actual core process crash after a successful index build and one indexed
+// page. Age only the disposable lease, then make a new explicit build.
+#[test]
+fn expired_idle_cache_recovered_after_real_core_crash() {
+    use std::time::{Duration, SystemTime};
+    let d=fixture();
+    git(d.path(), &["commit","--allow-empty","-qm","root"]);
+    let before=snapshot(d.path());
+    let temp=TempDir::new().unwrap();
+    let mut c=Client::in_temp(temp.path()); c.hello();
+    let Reply::Repository(repo)=c.open(d.path(),true) else {panic!("open failed")};
+    let build=|tree_id:String| Action::PrepareHistoryIndex(PrepareHistoryIndex{tree_id,scope:String::new()});
+    let Reply::HistoryIndex(index)=c.call(build(repo.tree_id.clone())) else {panic!("build failed")};
+    assert!(matches!(c.call(Action::History(History{tree_id:repo.tree_id, scope:String::new(),
+        offset:0,limit:1,index_id:index.index_id})),Reply::History(_)));
+    let cache=std::fs::read_dir(temp.path()).unwrap().next().unwrap().unwrap().path();
+    c.child.kill().unwrap(); c.child.wait().unwrap();
+    let lease=cache.join(".gitdock-cache-lease-v2");
+    assert_eq!(std::fs::read(&lease).unwrap()[0],b'I',"expected certified idle lease");
+    let file=std::fs::OpenOptions::new().write(true).open(&lease).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now()-Duration::from_secs(25*3600))).unwrap();
+    drop(file);
+    let mut next=Client::in_temp(temp.path()); next.hello();
+    let Reply::Repository(repo)=next.open(d.path(),true) else {panic!("reopen failed")};
+    assert!(matches!(next.call(build(repo.tree_id)),Reply::HistoryIndex(_)));
+    assert!(!cache.exists(),"expired idle cache remains after explicit index request");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(),1);
+    next.close_cleanly();
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(),0);
+    assert_unchanged(&before,d.path());
+}

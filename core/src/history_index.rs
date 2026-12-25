@@ -1,7 +1,7 @@
 //! Session-local, explicit preview index. Only this module writes, exclusively in a
 //! freshly created temp bare repository. The user's object database is an alternate
 //! read-only source; never run init/commit-graph in the original repository.
-use crate::git::{self, Cancel, Context, Git};
+use crate::{cache_lease, git::{self, Cancel, Context, Git}};
 use crate::pb::{ErrorCode, Failure, HistoryIndex, PrepareHistoryIndex};
 use fs2::available_space;
 use std::{fs, io::Read, path::{Path, PathBuf}, time::{Duration, Instant}};
@@ -32,7 +32,7 @@ struct SourceState {
 }
 pub(crate) struct PrivateIndex {
     // The directory is unique and never reused across contexts or accepted from IPC.
-    dir: tempfile::TempDir,
+    dir: cache_lease::Cache,
     source: SourceState,
     pub(crate) id: u64,
     pub(crate) scope: String,
@@ -41,6 +41,9 @@ pub(crate) struct PrivateIndex {
     pub(crate) elapsed_ms: u64,
 }
 impl PrivateIndex {
+    pub(crate) fn begin_use(&self) -> Result<cache_lease::Use<'_>> {
+        self.dir.begin().map_err(|_| resource("无法安全更新私有索引使用状态"))
+    }
     pub(crate) fn objects(&self) -> PathBuf { self.dir.path().join("objects") }
     pub(crate) fn response(&self, ctx: &Context) -> HistoryIndex {
         HistoryIndex { index_id: self.id, tree_id: ctx.repo.tree_id.clone(), scope: self.scope.clone(),
@@ -215,8 +218,9 @@ pub(crate) async fn prepare(git: &Git, ctx: &Context, q: &PrepareHistoryIndex,
     let temp=std::env::temp_dir().canonicalize().map_err(|_| failed())?;
     if temp.starts_with(ctx.cwd()) || temp.starts_with(&source.git_dir) ||
        temp.starts_with(&source.objects) { return Err(unsupported()); }
+    cache_lease::reclaim(&temp, &[ctx.cwd(), &source.git_dir, &source.objects]);
     reserve_disk(&temp)?;
-    let dir=tempfile::Builder::new().prefix("gitdock-private-index-").tempdir_in(&temp).map_err(|_| failed())?;
+    let dir=cache_lease::Cache::new(&temp).map_err(|_| failed())?;
     let root=dir.path();
     // Disable templates and never use a user supplied destination or ref.
     let init=vec!["init".into(),"--bare".into(),"--template=".into(),"--initial-branch=main".into(),
@@ -249,5 +253,6 @@ pub(crate) async fn prepare(git: &Git, ctx: &Context, q: &PrepareHistoryIndex,
     git.check_context(ctx,&q.tree_id,&cancel).await?;
     remaining()?;
     if *cancel.borrow() { return Err(git::failure(ErrorCode::Canceled,"私有索引已取消")); }
+    result.dir.seal();
     Ok(result)
 }

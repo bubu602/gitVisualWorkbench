@@ -271,10 +271,12 @@ impl Git {
             args.splice(0..0, ["-c".into(), "core.commitGraph=true".into()]);
             let mut command = self.command(Some(&ctx.cwd), &args);
             command.env("GIT_OBJECT_DIRECTORY", history_index::git_path(&index.objects())?);
+            let lease = index.begin_use()?;
             let (code, out) = self.run_child(command, None, cancel.clone(), Duration::from_secs(15), true, None).await?;
             if code != Some(0) { return Err(failed()); }
             index.check()?;
             self.check_context(ctx, &q.tree_id, &cancel).await?;
+            lease.finish().map_err(|_| failed())?;
             out
         } else {
             self.run(Some(&ctx.cwd), &args, cancel).await?

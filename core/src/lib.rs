@@ -1,3 +1,4 @@
+mod cache_lease;
 mod process_isolation;
 mod history_index;
 pub mod git;
