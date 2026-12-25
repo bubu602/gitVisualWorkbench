@@ -1,0 +1,86 @@
+syntax = "proto3";
+package gitdock.v1;
+
+// Private inherited stdin/stdout pipes. A frame = uint32 big-endian length + payload.
+// The first request must be Hello; maximum frame = 1 MiB, no shell/command endpoint.
+message Request {
+  uint64 request_id = 1;
+  uint64 generation = 2;
+  oneof action {
+    Hello hello = 10;
+    Open open = 11;
+    History history = 12;
+    Detail detail = 13;
+    Cancel cancel = 14;
+  }
+}
+message Hello { uint32 major = 1; string git_executable = 2; }
+message Open { string directory = 1; bool trusted = 2; }
+message History {
+  string tree_id = 1;
+  // Empty scope = HEAD; "*" = pinned local branches + HEAD; otherwise full branch tip OID.
+  string scope = 2;
+  uint32 offset = 3;
+  uint32 limit = 4;
+}
+message Detail {
+  string tree_id = 1;
+  string oid = 2;
+  // Empty = first parent (or empty tree for a root); other full commit OID = comparison.
+  string base_oid = 3;
+}
+message Cancel { uint64 target_request_id = 1; }
+message Response {
+  uint64 request_id = 1;
+  uint64 generation = 2;
+  oneof result {
+    HelloResult hello = 10;
+    Repository repository = 11;
+    HistoryBatch history = 12;
+    CommitDetail detail = 13;
+    CancelAccepted cancel = 14;
+    Failure failure = 15;
+  }
+}
+message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
+message Branch { string name = 1; string oid = 2; }
+message Repository {
+  string repo_id = 1; string tree_id = 2; string root = 3;
+  string git_dir = 4; string common_dir = 5; string object_format = 6;
+  bool bare = 7; string head_ref = 8; string head_oid = 9;
+  repeated Branch branches = 10; bool branches_truncated = 11;
+  bool shallow = 12; string sequence = 13;
+}
+message Revision {
+  string oid = 1; repeated string parents = 2; string author = 3;
+  string authored_at = 4; string subject = 5;
+  string committer = 6; string committed_at = 7;
+}
+message HistoryBatch {
+  repeated Revision revisions = 1;
+  uint32 next_offset = 2;
+  bool has_more = 3;
+  string tree_id = 4;
+}
+message FileStat {
+  bytes path_key = 1;
+  string display_path = 2;
+  uint64 added = 3; uint64 deleted = 4; bool binary = 5;
+}
+message CommitDetail {
+  Revision revision = 1;
+  string base_oid = 2;
+  repeated FileStat files = 3;
+  string tree_id = 4;
+  bool stats_available = 5;
+  string notice = 6;
+}
+message CancelAccepted { uint64 target_request_id = 1; bool accepted = 2; }
+enum ErrorCode {
+  ERROR_UNSPECIFIED = 0;
+  INVALID_REQUEST = 1; INCOMPATIBLE = 2; TRUST_REQUIRED = 3;
+  NOT_REPOSITORY = 4; GIT_UNAVAILABLE = 5; GIT_FAILED = 6;
+  CANCELED = 7; TIMEOUT = 8; RESOURCE_LIMIT = 9; BUSY = 10;
+  STALE_CONTEXT = 11; UNSUPPORTED = 12;
+}
+message Failure { ErrorCode code = 1; string message = 2; }

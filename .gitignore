@@ -1,0 +1,7 @@
+/build/
+/core/target/
+/out/
+*.user
+.DS_Store
+.vscode/
+.idea/

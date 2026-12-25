@@ -1,0 +1,137 @@
+#include "HistoryModel.h"
+#include <QPainter>
+#include <QPainterPath>
+#include <QApplication>
+#include <QStyle>
+#include <algorithm>
+namespace {
+QString s(const std::string &value) { return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size())); }
+QColor color(int lane) {
+    static const QColor colors[] = {QColor("#164FEB"), QColor("#099A8C"), QColor("#8F4AE8"),
+        QColor("#E47D18"), QColor("#C53769"), QColor("#347891")};
+    return colors[std::max(lane, 0) % 6];
+}
+}
+HistoryModel::HistoryModel(QObject *parent) : QAbstractTableModel(parent) {}
+int HistoryModel::rowCount(const QModelIndex &parent) const { return parent.isValid() ? 0 : rows_.size(); }
+int HistoryModel::columnCount(const QModelIndex &parent) const { return parent.isValid() ? 0 : 5; }
+const pb::Revision *HistoryModel::revision(int row) const { return row >= 0 && row < rows_.size() ? &rows_[row] : nullptr; }
+const GraphRow *HistoryModel::graph(int row) const { return row >= 0 && row < graph_.size() ? &graph_[row] : nullptr; }
+QVariant HistoryModel::data(const QModelIndex &index, int role) const {
+    const auto *r = revision(index.row()); if (!index.isValid() || !r) return {};
+    if (role == Qt::ToolTipRole) return index.column() == 3 ? s(r->oid()) : data(index, Qt::DisplayRole);
+    if (role == Qt::ForegroundRole && index.column() == 3) return QColor("#164FEB");
+    if (role != Qt::DisplayRole) return {};
+    switch (index.column()) {
+        case 0: return {};
+        case 1: return s(r->subject());
+        case 2: return s(r->author());
+        case 3: return s(r->oid()).left(8);
+        case 4: return s(r->authored_at());
+        default: return {};
+    }
+}
+QVariant HistoryModel::headerData(int section, Qt::Orientation o, int role) const {
+    if (o == Qt::Horizontal && role == Qt::DisplayRole) {
+        static const QStringList headers = {tr("提交图"), tr("提交信息"), tr("作者"), tr("哈希"), tr("时间")};
+        if (section >= 0 && section < headers.size()) return headers[section];
+    }
+    return {};
+}
+void HistoryModel::clear() {
+    beginResetModel();
+    rows_.clear(); graph_.clear(); lanes_.clear(); seen_.clear(); widest_ = 1; degraded_ = false;
+    endResetModel();
+}
+GraphRow HistoryModel::layout(const pb::Revision &r) {
+    const auto oid = s(r.oid());
+    GraphRow row;
+    if (degraded_) { row.degraded = true; return row; }
+    const auto old = lanes_;
+    int n = lanes_.indexOf(oid);
+    if (n < 0) {
+        n = lanes_.size();
+        if (n >= LaneLimit) { degraded_ = true; row.degraded = true; return row; }
+        lanes_.append(oid);
+    }
+    row.node = n;
+    lanes_.removeAt(n);
+    // Prefer the first parent in the current lane; deduplicate existing lanes.
+    int insertAt = std::min(n, static_cast<int>(lanes_.size()));
+    for (const auto &p : r.parents()) {
+        const auto parent = s(p);
+        if (!lanes_.contains(parent)) {
+            if (lanes_.size() >= LaneLimit) {
+                degraded_ = true; row.degraded = true; lanes_.clear(); return row;
+            }
+            lanes_.insert(insertAt++, parent);
+        }
+    }
+    for (int i = 0; i < old.size(); ++i) {
+        if (old[i] == oid) row.edges.append({i, -1});
+        else {
+            const auto below = lanes_.indexOf(old[i]);
+            if (below >= 0) row.edges.append({i, below});
+        }
+    }
+    for (const auto &p : r.parents()) {
+        const auto below = lanes_.indexOf(s(p));
+        if (below >= 0) row.edges.append({-1, below});
+    }
+    widest_ = std::max({widest_, n+1, static_cast<int>(lanes_.size())});
+    return row;
+}
+bool HistoryModel::append(const pb::HistoryBatch &batch) {
+    // Reject duplicate/oversized batch atomically; don't corrupt topology on bad input.
+    if (batch.revisions_size() > 200 || rows_.size() + batch.revisions_size() > Limit) return false;
+    QSet<QString> next;
+    for (const auto &r : batch.revisions()) {
+        const auto oid = s(r.oid());
+        if (oid.isEmpty() || seen_.contains(oid) || next.contains(oid)) return false;
+        next.insert(oid);
+    }
+    if (batch.revisions_size() == 0) return true;
+    int start = rows_.size();
+    beginInsertRows({}, start, start + batch.revisions_size() - 1);
+    for (const auto &r : batch.revisions()) { graph_.append(layout(r)); rows_.append(r); }
+    seen_.unite(next);
+    endInsertRows();
+    return true;
+}
+int HistoryModel::nextMatch(const QString &needle, int after) const {
+    if (needle.isEmpty() || rows_.isEmpty()) return -1;
+    for (int offset = 1; offset <= rows_.size(); ++offset) {
+        const int i = (std::max(-1, after) + offset) % rows_.size();
+        const auto &r = rows_[i];
+        if (s(r.subject()).contains(needle, Qt::CaseInsensitive) ||
+            s(r.author()).contains(needle, Qt::CaseInsensitive) ||
+            s(r.oid()).contains(needle, Qt::CaseInsensitive)) return i;
+    }
+    return -1;
+}
+void GraphDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const {
+    QStyleOptionViewItem option(opt);
+    initStyleOption(&option, idx);
+    option.text.clear();
+    QApplication::style()->drawControl(QStyle::CE_ItemViewItem, &option, p);
+    const auto *model = qobject_cast<const HistoryModel *>(idx.model());
+    const auto *row = model ? model->graph(idx.row()) : nullptr;
+    if (!row) return;
+    p->save(); p->setClipRect(opt.rect); p->setRenderHint(QPainter::Antialiasing);
+    if (row->degraded) {
+        p->setPen(QColor("#53637F")); p->drawText(opt.rect, Qt::AlignCenter, QStringLiteral("…"));
+        p->restore(); return;
+    }
+    auto x = [&](int lane) { return opt.rect.left() + 16.0 + 14.0 * lane; };
+    const double y0 = opt.rect.top(), y1 = opt.rect.bottom()+1.0, ym = (y0+y1)/2.0;
+    for (auto e : row->edges) {
+        auto a = e.first < 0 ? row->node : e.first, b = e.second < 0 ? row->node : e.second;
+        const double sy = e.first < 0 ? ym : y0, ey = e.second < 0 ? ym : y1;
+        QPainterPath path(QPointF(x(a), sy));
+        path.cubicTo(x(a),(sy+ey)/2,x(b),(sy+ey)/2,x(b),ey);
+        p->setPen(QPen(color(e.second < 0 ? a : b), 2)); p->drawPath(path);
+    }
+    p->setBrush(Qt::white); p->setPen(QPen(color(row->node), 2.5));
+    p->drawEllipse(QPointF(x(row->node), ym), 5.5, 5.5);
+    p->restore();
+}

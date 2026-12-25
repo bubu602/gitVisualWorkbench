@@ -1,0 +1,5 @@
+pub mod git;
+pub mod framing;
+pub mod pb {
+    include!(concat!(env!("OUT_DIR"), "/gitdock.v1.rs"));
+}

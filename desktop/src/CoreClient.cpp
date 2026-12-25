@@ -1,0 +1,108 @@
+#include "CoreClient.h"
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QtEndian>
+
+CoreClient::CoreClient(QObject *parent) : QObject(parent) {
+    connect(&process_, &QProcess::started, this, &CoreClient::online);
+    connect(&process_, &QProcess::readyReadStandardOutput, this, &CoreClient::readOutput);
+    // Never render or retain raw core stderr (may contain sensitive data).
+    connect(&process_, &QProcess::readyReadStandardError, this, [this] { process_.readAllStandardError(); });
+    connect(&process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        if (!stopping_ && !reported_) {
+            reported_ = true;
+            emit offline(tr("核心进程不可用，请检查安装后重启核心。"));
+        }
+    });
+    connect(&process_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+        [this](int, QProcess::ExitStatus) {
+            input_.clear();
+            if (!stopping_ && !reported_) {
+                reported_ = true;
+                emit offline(tr("核心已退出；当前查询结果失效，必须重新打开仓库。"));
+            }
+        });
+}
+CoreClient::~CoreClient() {
+    stopping_ = true;
+    process_.closeWriteChannel();
+    // Only bounded read operations exist in P0. No repository writes can be interrupted.
+    if (process_.state() != QProcess::NotRunning && !process_.waitForFinished(500)) {
+        process_.kill();
+        process_.waitForFinished(500);
+    }
+}
+void CoreClient::start() {
+    if (process_.state() != QProcess::NotRunning) return;
+    input_.clear();
+    reported_ = false;
+    const auto exe = QDir(QCoreApplication::applicationDirPath()).filePath(
+#ifdef Q_OS_WIN
+        QStringLiteral("gitdock-core.exe")
+#else
+        QStringLiteral("gitdock-core")
+#endif
+    );
+    if (!QFileInfo(exe).isFile()) {
+        reported_ = true;
+        emit offline(tr("未找到安装目录中的 gitdock-core。"));
+        return;
+    }
+    process_.setProgram(exe);
+    process_.setArguments({});
+    process_.setWorkingDirectory(QCoreApplication::applicationDirPath());
+    process_.setProcessChannelMode(QProcess::SeparateChannels);
+    process_.start();
+}
+void CoreClient::closeSession() {
+    reported_ = true;
+    input_.clear();
+    if (process_.state() != QProcess::NotRunning) {
+        process_.closeWriteChannel();
+        // Let the core cancel and reap its read-only Git query on pipe EOF.
+        QTimer::singleShot(1500, this, [this] {
+            if (reported_ && process_.state() != QProcess::NotRunning) process_.kill();
+        });
+    }
+}
+bool CoreClient::ready() const { return process_.state() == QProcess::Running && !reported_; }
+bool CoreClient::send(const pb::Request &request) {
+    if (!ready() || request.ByteSizeLong() == 0 || request.ByteSizeLong() > MaxFrame ||
+        process_.bytesToWrite() > MaxFrame) return false;
+    const auto payload = request.SerializeAsString();
+    QByteArray frame(4, '\0');
+    qToBigEndian<quint32>(static_cast<quint32>(payload.size()), frame.data());
+    frame.append(payload.data(), static_cast<qsizetype>(payload.size()));
+    if (process_.write(frame) != frame.size()) { protocolError(); return false; }
+    return true;
+}
+void CoreClient::protocolError() {
+    input_.clear();
+    if (!reported_) {
+        reported_ = true;
+        emit offline(tr("核心协议错误；已关闭本次会话。"));
+    }
+    // P0 core has no mutation operations.
+    process_.closeWriteChannel();
+    process_.kill();
+}
+void CoreClient::readOutput() {
+    const auto bytes = process_.readAllStandardOutput();
+    // At most two outstanding responses (one control reply and one query result).
+    if (reported_ || input_.size() + bytes.size() > 2 * (MaxFrame + 4)) {
+        protocolError(); return;
+    }
+    input_.append(bytes);
+    while (input_.size() >= 4) {
+        const auto size = qFromBigEndian<quint32>(input_.constData());
+        if (size == 0 || size > MaxFrame) { protocolError(); return; }
+        if (input_.size() < 4 + static_cast<qsizetype>(size)) return;
+        pb::Response response;
+        if (!response.ParseFromArray(input_.constData() + 4, static_cast<int>(size))) {
+            protocolError(); return;
+        }
+        input_.remove(0, 4 + size);
+        emit this->response(response);
+    }
+}

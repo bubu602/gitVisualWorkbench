@@ -1,0 +1,418 @@
+//! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
+use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, HistoryBatch, Repository, Revision};
+use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, time::Duration};
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::Command, sync::watch};
+
+const OUTPUT_LIMIT: usize = 512 * 1024;
+const STDERR_LIMIT: usize = 32 * 1024;
+const PAGE_MAX: u32 = 200;
+pub const HISTORY_MAX: u32 = 5_000;
+const BRANCH_MAX: usize = 100;
+const FORMAT: &str = "--format=tformat:%H%x00%P%x00%an%x00%aI%x00%s%x00%cn%x00%cI";
+type Result<T> = std::result::Result<T, Failure>;
+pub type Cancel = watch::Receiver<bool>;
+
+pub fn failure(code: ErrorCode, message: &str) -> Failure {
+    Failure { code: code as i32, message: message.into() }
+}
+fn canceled() -> Failure { failure(ErrorCode::Canceled, "查询已取消") }
+fn failed() -> Failure { failure(ErrorCode::GitFailed, "Git 查询失败；请检查仓库与本地 Git 配置") }
+fn limited() -> Failure { failure(ErrorCode::ResourceLimit, "结果超过安全预算；请缩小查询范围") }
+fn invalid() -> Failure { failure(ErrorCode::InvalidRequest, "请求参数无效") }
+fn unsupported() -> Failure { failure(ErrorCode::Unsupported, "当前仓库格式或路径暂不支持") }
+
+#[derive(Clone)]
+pub struct Git { exe: PathBuf, pub version: String }
+#[derive(Clone)]
+pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize }
+
+async fn collect<R: AsyncRead + Unpin>(mut r: R, cap: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let n = r.read(&mut chunk).await.map_err(|_| failed())?;
+        if n == 0 { return Ok(bytes); }
+        if bytes.len() + n > cap { return Err(limited()); }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+}
+
+impl Git {
+    pub async fn probe(executable: &str, cancel: Cancel) -> Result<Self> {
+        let path = Path::new(executable);
+        if !path.is_absolute() || !path.is_file() {
+            return Err(failure(ErrorCode::GitUnavailable, "请选择可信 Git 可执行文件的绝对路径"));
+        }
+        #[cfg(windows)]
+        if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")) {
+            return Err(failure(ErrorCode::GitUnavailable, "Windows 仅支持 Git EXE 文件"));
+        }
+        let exe = path.canonicalize().map_err(|_| failure(ErrorCode::GitUnavailable, "无法定位 Git"))?;
+        let mut git = Self { exe, version: String::new() };
+        let bytes = git.run(None, &["--version".into()], cancel).await?;
+        let version = std::str::from_utf8(&bytes).map_err(|_| failed())?.trim();
+        let number = version.strip_prefix("git version ").ok_or_else(failed)?;
+        let mut parts = number.split('.');
+        let major = parts.next().and_then(|p| p.parse::<u32>().ok()).ok_or_else(failed)?;
+        let minor = parts.next().and_then(|p| p.parse::<u32>().ok()).ok_or_else(failed)?;
+        // Conservative P0 version floor; never lower Git security policy.
+        if major < 2 || (major == 2 && minor < 45) {
+            return Err(failure(ErrorCode::Unsupported, "P0 需要 Git 2.45 或更新版本"));
+        }
+        git.version = display(version, 100);
+        Ok(git)
+    }
+
+    fn command(&self, cwd: Option<&Path>, args: &[String]) -> Command {
+        let mut command = Command::new(&self.exe);
+        if let Some(cwd) = cwd { command.current_dir(cwd); }
+        // Remove ambient Git routing/credential/trace configuration. No shell or pager.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        command.env("LC_ALL", "C")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_PROTOCOL_FROM_USER", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .arg("--no-pager").arg("--no-replace-objects")
+            .args(["-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
+                   "-c", "log.showSignature=false", "-c", "core.quotePath=true"])
+            .args(args)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command
+    }
+
+    async fn run_status(&self, cwd: Option<&Path>, args: &[String], cancel: Cancel)
+        -> Result<(Option<i32>, Vec<u8>)> {
+        self.run_input(cwd, args, None, cancel).await
+    }
+    async fn run_input(&self, cwd: Option<&Path>, args: &[String], input: Option<Vec<u8>>, mut cancel: Cancel)
+        -> Result<(Option<i32>, Vec<u8>)> {
+        if *cancel.borrow() { return Err(canceled()); }
+        let mut command = self.command(cwd, args);
+        if input.is_some() { command.stdin(Stdio::piped()); }
+        let mut child = command.spawn().map_err(|_| {
+            failure(ErrorCode::GitUnavailable, "无法启动本地 Git")
+        })?;
+        let stdout = child.stdout.take().ok_or_else(failed)?;
+        let stderr = child.stderr.take().ok_or_else(failed)?;
+        let stdin = child.stdin.take();
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.changed() => Err(canceled()),
+            result = tokio::time::timeout(Duration::from_secs(15), async {
+                let (out, _, status, _) = tokio::try_join!(
+                    collect(stdout, OUTPUT_LIMIT),
+                    collect(stderr, STDERR_LIMIT),
+                    async { child.wait().await.map_err(|_| failed()) },
+                    async {
+                        if let (Some(bytes), Some(mut pipe)) = (input, stdin) {
+                            pipe.write_all(&bytes).await.map_err(|_| failed())?;
+                            pipe.shutdown().await.map_err(|_| failed())?;
+                        }
+                        Ok::<(), Failure>(())
+                    }
+                )?;
+                Ok((status.code(), out))
+            }) => result.unwrap_or_else(|_| Err(failure(ErrorCode::Timeout, "查询超时；未自动重试")))
+        };
+        if outcome.is_err() {
+            // Read-only children only. Reap before permitting another query.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        outcome
+    }
+
+    async fn run(&self, cwd: Option<&Path>, args: &[String], cancel: Cancel) -> Result<Vec<u8>> {
+        let (ok, out) = self.run_status(cwd, args, cancel).await?;
+        if ok == Some(0) { Ok(out) } else { Err(failed()) }
+    }
+    async fn query(&self, cwd: &Path, args: &[&str], cancel: &Cancel) -> Result<Vec<u8>> {
+        self.run(Some(cwd), &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), cancel.clone()).await
+    }
+    async fn optional(&self, cwd: &Path, args: &[&str], cancel: &Cancel) -> Result<Option<Vec<u8>>> {
+        let (ok, out) = self.run_status(Some(cwd), &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), cancel.clone()).await?;
+        Ok((ok == Some(0)).then_some(out))
+    }
+
+    pub async fn open(&self, directory: &str, trusted: bool, cancel: Cancel) -> Result<Context> {
+        if !trusted { return Err(failure(ErrorCode::TrustRequired, "打开前须确认仓库来源可信")); }
+        if directory.len() > 8192 || !Path::new(directory).is_absolute() { return Err(invalid()); }
+        let cwd = Path::new(directory).canonicalize().map_err(|_| failure(ErrorCode::NotRepository, "目录不存在或无法访问"))?;
+        if !cwd.is_dir() { return Err(invalid()); }
+        let dir = self.optional(&cwd, &["rev-parse", "--absolute-git-dir"], &cancel).await?
+            .ok_or_else(|| failure(ErrorCode::NotRepository, "不是可访问的 Git 仓库；不会自动设置 safe.directory"))?;
+        let git_dir = canonical_path(&dir)?;
+        let common_dir = canonical_path(&self.query(&cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"], &cancel).await?)?;
+        let bare = boolean(&self.query(&cwd, &["rev-parse", "--is-bare-repository"], &cancel).await?)?;
+        let root = if bare { git_dir.clone() } else {
+            canonical_path(&self.query(&cwd, &["rev-parse", "--show-toplevel"], &cancel).await?)?
+        };
+        let object_format = line(&self.query(&cwd, &["rev-parse", "--show-object-format"], &cancel).await?)?;
+        let oid_len = match object_format.as_str() { "sha1" => 40, "sha256" => 64, _ => return Err(unsupported()) };
+        let shallow = boolean(&self.query(&cwd, &["rev-parse", "--is-shallow-repository"], &cancel).await?)?;
+        let head_ref = match self.optional(&cwd, &["symbolic-ref", "--quiet", "HEAD"], &cancel).await? {
+            Some(bytes) => line(&bytes)?, None => String::new()
+        };
+        let head_oid = match self.optional(&cwd, &["rev-parse", "--verify", "HEAD^{commit}"], &cancel).await? {
+            Some(bytes) => {
+                let oid = line(&bytes)?;
+                if !is_oid(&oid, oid_len) { return Err(failed()); }
+                oid
+            },
+            None if !head_ref.is_empty() => {
+                // A symbolic HEAD with an existing branch tip is not an unborn repository.
+                let (code, _) = self.run_status(Some(&cwd),
+                    &["show-ref".into(), "--exists".into(), head_ref.clone()], cancel.clone()).await?;
+                if code != Some(2) { return Err(failed()); }
+                String::new()
+            },
+            None => return Err(failed())
+        };
+        let raw = self.query(&cwd, &["for-each-ref", "--count=101", "--format=%(objectname)%00%(refname)", "refs/heads"], &cancel).await?;
+        let mut branches = Vec::new();
+        for record in raw.split(|b| *b == b'\n').filter(|r| !r.is_empty()) {
+            let mut split = record.splitn(2, |b| *b == 0);
+            let oid = std::str::from_utf8(split.next().ok_or_else(failed)?).map_err(|_| failed())?;
+            let name = split.next().ok_or_else(failed)?;
+            if !is_oid(oid, oid_len) || !name.starts_with(b"refs/heads/") { return Err(failed()); }
+            branches.push(Branch { name: display(&String::from_utf8_lossy(name), 256), oid: oid.into() });
+        }
+        let branches_truncated = branches.len() > BRANCH_MAX;
+        branches.truncate(BRANCH_MAX);
+        let sequence = [
+            ("rebase-merge", "rebase"), ("rebase-apply", "rebase/apply"),
+            ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")
+        ].iter().find(|(p, _)| git_dir.join(p).exists()).map(|(_, label)| label.to_string()).unwrap_or_default();
+        let repo = Repository {
+            repo_id: path_string(&common_dir)?, tree_id: path_string(&git_dir)?,
+            root: path_string(&root)?, git_dir: path_string(&git_dir)?, common_dir: path_string(&common_dir)?,
+            object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
+        };
+        Ok(Context { repo, cwd: root, oid_len })
+    }
+
+    async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
+        if ctx.repo.tree_id != tree_id { return Err(failure(ErrorCode::StaleContext, "工作树已切换，请刷新")); }
+        let actual = canonical_path(&self.query(&ctx.cwd, &["rev-parse", "--absolute-git-dir"], cancel).await?)?;
+        if path_string(&actual)? != tree_id {
+            return Err(failure(ErrorCode::StaleContext, "工作树位置已变化，请重新打开"));
+        }
+        Ok(())
+    }
+
+    pub async fn history(&self, ctx: &Context, q: &crate::pb::History, cancel: Cancel) -> Result<HistoryBatch> {
+        self.check_context(ctx, &q.tree_id, &cancel).await?;
+        if q.limit == 0 || q.limit > PAGE_MAX || q.offset >= HISTORY_MAX { return Err(invalid()); }
+        let mut roots = Vec::new();
+        match q.scope.as_str() {
+            "" => { if !ctx.repo.head_oid.is_empty() { roots.push(ctx.repo.head_oid.clone()); } },
+            "*" => {
+                if ctx.repo.branches_truncated { return Err(failure(ErrorCode::ResourceLimit, "分支过多：请仅查看 HEAD 或选定分支")); }
+                roots.extend(ctx.repo.branches.iter().map(|b| b.oid.clone()));
+                if !ctx.repo.head_oid.is_empty() { roots.push(ctx.repo.head_oid.clone()); }
+            },
+            oid if ctx.repo.branches.iter().any(|b| b.oid == oid) => roots.push(oid.into()),
+            _ => return Err(invalid())
+        }
+        let mut seen = HashSet::new();
+        roots.retain(|oid| seen.insert(oid.clone()));
+        if roots.is_empty() {
+            return Ok(HistoryBatch { revisions: vec![], next_offset: q.offset, has_more: false, tree_id: q.tree_id.clone() });
+        }
+        let limit = q.limit.min(HISTORY_MAX - q.offset);
+        let mut args = vec!["log".into(), "-z".into(), "--topo-order".into(),
+            "--no-show-signature".into(), "--no-notes".into(), "--no-decorate".into(),
+            FORMAT.into(), format!("--skip={}", q.offset), format!("--max-count={}", limit + 1)];
+        args.extend(roots);
+        args.push("--".into());
+        let out = self.run(Some(&ctx.cwd), &args, cancel).await?;
+        let mut revisions = parse_revisions(&out, ctx.oid_len)?;
+        let has_more = revisions.len() > limit as usize;
+        revisions.truncate(limit as usize);
+        let next_offset = q.offset + revisions.len() as u32;
+        Ok(HistoryBatch { revisions, next_offset, has_more, tree_id: q.tree_id.clone() })
+    }
+
+    async fn revision(&self, ctx: &Context, oid: &str, cancel: &Cancel) -> Result<Revision> {
+        if !is_oid(oid, ctx.oid_len) { return Err(invalid()); }
+        let out = self.query(&ctx.cwd, &["log", "-z", "-1", "--no-show-signature", "--no-notes", "--no-decorate", FORMAT, oid, "--"], cancel).await?;
+        let revs = parse_revisions(&out, ctx.oid_len)?;
+        revs.into_iter().find(|r| r.oid == oid).ok_or_else(failed)
+    }
+
+    pub async fn detail(&self, ctx: &Context, q: &crate::pb::Detail, cancel: Cancel) -> Result<CommitDetail> {
+        self.check_context(ctx, &q.tree_id, &cancel).await?;
+        let revision = self.revision(ctx, &q.oid, &cancel).await?;
+        let base_oid = if q.base_oid.is_empty() {
+            revision.parents.first().cloned().unwrap_or_default()
+        } else { self.revision(ctx, &q.base_oid, &cancel).await?.oid };
+        // Inspect path list and blob sizes first; don't materialize giant diffs.
+        let mut raw_args = vec!["diff-tree", "-r", "--no-commit-id", "--raw", "-z",
+            "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"];
+        if base_oid.is_empty() { raw_args.push("--root"); } else { raw_args.push(&base_oid); }
+        raw_args.push(&revision.oid);
+        raw_args.push("--");
+        let raw = self.query(&ctx.cwd, &raw_args, &cancel).await?;
+        let (summary, objects) = parse_raw(&raw, ctx.oid_len)?;
+        let safe = if objects.is_empty() { true } else {
+            let input = objects.iter().map(|s| format!("{s}\n")).collect::<String>().into_bytes();
+            let (status, sizes) = self.run_input(Some(&ctx.cwd),
+                &["cat-file".into(), "--batch-check=%(objecttype) %(objectsize)".into()], Some(input), cancel.clone()).await?;
+            status == Some(0) && within_blob_budget(&sizes, objects.len())
+        };
+        if !safe {
+            return Ok(CommitDetail { revision: Some(revision), base_oid, files: summary, tree_id: q.tree_id.clone(),
+                stats_available: false, notice: "对象过大或不可用；仅显示路径摘要，不读取补丁。".into() });
+        }
+        let mut args = vec!["diff-tree", "-r", "--no-commit-id", "--numstat", "-z",
+            "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"];
+        if base_oid.is_empty() { args.push("--root"); } else { args.push(&base_oid); }
+        args.push(&revision.oid);
+        args.push("--");
+        let files = parse_stats(&self.query(&ctx.cwd, &args, &cancel).await?)?;
+        Ok(CommitDetail { revision: Some(revision), base_oid, files, tree_id: q.tree_id.clone(), stats_available: true, notice: String::new() })
+    }
+}
+
+fn line(data: &[u8]) -> Result<String> {
+    let data = data.strip_suffix(b"\n").unwrap_or(data);
+    std::str::from_utf8(data).map(str::to_owned).map_err(|_| unsupported())
+}
+fn canonical_path(data: &[u8]) -> Result<PathBuf> {
+    let s = line(data)?;
+    let p = Path::new(&s);
+    if !p.is_absolute() { return Err(unsupported()); }
+    p.canonicalize().map_err(|_| failed())
+}
+fn path_string(path: &Path) -> Result<String> {
+    path.to_str().filter(|s| s.len() <= 8192).map(str::to_owned).ok_or_else(unsupported)
+}
+fn boolean(data: &[u8]) -> Result<bool> {
+    match line(data)?.as_str() { "true" => Ok(true), "false" => Ok(false), _ => Err(failed()) }
+}
+pub fn is_oid(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn display(s: &str, max: usize) -> String {
+    let lower = s.to_ascii_lowercase();
+    if ["password=", "token=", "authorization:", "private key", "secret=", "https://"].iter().any(|p| lower.contains(p)) {
+        return "[敏感内容已隐藏]".into();
+    }
+    let mut text: String = s.chars().take(max).map(|c| if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { '�' } else { c }).collect();
+    if s.chars().count() > max { text.push('…'); }
+    text
+}
+fn parse_revisions(data: &[u8], oid_len: usize) -> Result<Vec<Revision>> {
+    if data.is_empty() { return Ok(vec![]); }
+    let body = data.strip_suffix(&[0]).ok_or_else(failed)?;
+    let fields: Vec<_> = body.split(|b| *b == 0).collect();
+    if fields.len() % 7 != 0 || fields.len() / 7 > PAGE_MAX as usize + 1 { return Err(failed()); }
+    fields.chunks_exact(7).map(|f| {
+        let oid = std::str::from_utf8(f[0]).map_err(|_| failed())?;
+        let parent_text = std::str::from_utf8(f[1]).map_err(|_| failed())?;
+        let parents: Vec<String> = parent_text.split_whitespace().map(str::to_owned).collect();
+        if !is_oid(oid, oid_len) || parents.len() > 32 || parents.iter().any(|p| !is_oid(p, oid_len)) {
+            return Err(limited());
+        }
+        let field = |n: usize, max| display(&String::from_utf8_lossy(f[n]), max);
+        Ok(Revision { oid: oid.into(), parents, author: field(2, 128), authored_at: field(3, 40),
+            subject: field(4, 512), committer: field(5, 128), committed_at: field(6, 40) })
+    }).collect()
+}
+fn path_display(path: &[u8]) -> String {
+let escaped: String = String::from_utf8_lossy(path).chars().flat_map(|c| match c {
+            '\n' => "\\n".chars().collect::<Vec<_>>(),
+            '\r' => "\\r".chars().collect(), '\t' => "\\t".chars().collect(), _ => vec![c]
+        }).collect();
+    display(&escaped, 512)
+}
+
+fn parse_raw(data: &[u8], oid_len: usize) -> Result<(Vec<FileStat>, Vec<String>)> {
+    if data.is_empty() { return Ok((vec![], vec![])); }
+    let body = data.strip_suffix(&[0]).ok_or_else(failed)?;
+    let mut parts = body.split(|b| *b == 0);
+    let mut files = Vec::new();
+    let mut ids = HashSet::new();
+    while let Some(header) = parts.next() {
+        let path = parts.next().ok_or_else(failed)?;
+        if path.is_empty() || path.len() > 4096 || files.len() >= 1000 { return Err(limited()); }
+        let text = std::str::from_utf8(header).map_err(|_| failed())?;
+        let fields: Vec<_> = text.strip_prefix(':').ok_or_else(failed)?.split_whitespace().collect();
+        if fields.len() != 5 || !is_oid(fields[2], oid_len) || !is_oid(fields[3], oid_len) {
+            return Err(failed());
+        }
+        for id in [fields[2], fields[3]] {
+            if id.bytes().any(|b| b != b'0') { ids.insert(id.to_owned()); }
+        }
+        files.push(FileStat { path_key: path.to_vec(), display_path: path_display(path),
+            added: 0, deleted: 0, binary: false });
+    }
+    let mut objects: Vec<_> = ids.into_iter().collect();
+    objects.sort_unstable();
+    Ok((files, objects))
+}
+fn within_blob_budget(data: &[u8], expected: usize) -> bool {
+    let Ok(text) = std::str::from_utf8(data) else { return false; };
+    let mut count = 0;
+    let mut total = 0_u64;
+    for line in text.lines() {
+        let Some(size) = line.strip_prefix("blob ").and_then(|s| s.parse::<u64>().ok()) else { return false; };
+        if size > 4*1024*1024 { return false; }
+        total = total.saturating_add(size);
+        if total > 64*1024*1024 { return false; }
+        count += 1;
+    }
+    count == expected
+}
+
+fn parse_stats(data: &[u8]) -> Result<Vec<FileStat>> {
+    if data.is_empty() { return Ok(vec![]); }
+    let body = data.strip_suffix(&[0]).ok_or_else(failed)?;
+    let mut files = Vec::new();
+    for record in body.split(|b| *b == 0) {
+        let mut fields = record.splitn(3, |b| *b == b'\t');
+        let added = fields.next().ok_or_else(failed)?;
+        let deleted = fields.next().ok_or_else(failed)?;
+        let path = fields.next().ok_or_else(failed)?;
+        if files.len() >= 1000 || path.len() > 4096 || path.is_empty() { return Err(limited()); }
+        let binary = added == b"-" && deleted == b"-";
+        let number = |b: &[u8]| -> Result<u64> {
+            std::str::from_utf8(b).ok().and_then(|s| s.parse().ok()).ok_or_else(failed)
+        };
+
+        files.push(FileStat { path_key: path.to_vec(), display_path: path_display(path),
+            added: if binary { 0 } else { number(added)? }, deleted: if binary { 0 } else { number(deleted)? }, binary });
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preserves_nul_delimited_paths_and_binary() {
+        let files = parse_stats(b"2\t1\t-a b\nfile\0-\t-\timage.bin\0").unwrap();
+        assert_eq!(files[0].path_key, b"-a b\nfile");
+        assert_eq!(files[0].display_path, "-a b\\nfile");
+        assert!(files[1].binary);
+        assert!(parse_stats(b"1\t0\tbad").is_err());
+    }
+    #[test]
+    fn validates_full_object_ids() {
+        assert!(is_oid(&"a".repeat(40), 40));
+        assert!(is_oid(&"0".repeat(64), 64));
+        assert!(!is_oid("--all", 40));
+        assert!(!is_oid(&"a".repeat(40), 64));
+    }
+}
