@@ -532,6 +532,8 @@ impl RawPreview {
         Ok(Self { rows })
     }
 
+    pub(crate) fn len(&self) -> usize { self.rows.len() }
+
     pub(crate) fn page(&self, offset: usize, limit: usize) -> Result<&[PreviewLine], Error> {
         if offset > self.rows.len() || limit == 0 || limit > PREVIEW_PAGE_MAX {
             return Err(Error::Limit);

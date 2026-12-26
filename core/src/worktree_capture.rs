@@ -108,6 +108,25 @@ fn open_root(path:&Path)->Result<Dir>{
 pub(crate) enum Body { Missing, Regular{bytes:Vec<u8>,digest:[u8;32],mode:Option<u32>,identity:Identity} }
 #[derive(Clone,PartialEq,Eq)]
 pub(crate) struct Observation { pub(crate) body:Body, key:Vec<u8>, chain:Vec<Identity>, missing_at:Option<usize> }
+// Internal equality seal for a freshly recaptured observation. This drops
+// the actual bytes (including credential-bearing config). Never serialize,
+// log, expose or use these seals as a reusable filesystem authorization.
+#[derive(PartialEq,Eq)]
+pub(crate) struct ObservationSeal {
+    key:Vec<u8>, chain:Vec<Identity>, missing_at:Option<usize>,
+    regular:Option<([u8;32],u64,Option<u32>,Identity)>,
+}
+impl Observation {
+    pub(crate) fn seal(&self)->ObservationSeal {
+        ObservationSeal {
+            key:self.key.clone(),chain:self.chain.clone(),missing_at:self.missing_at,
+            regular:match &self.body{
+                Body::Missing=>None,
+                Body::Regular{bytes,digest,mode,identity}=>Some((*digest,bytes.len() as u64,*mode,*identity)),
+            },
+        }
+    }
+}
 impl fmt::Debug for Observation {
     fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
         let bytes=match &self.body{Body::Missing=>None,Body::Regular{bytes,..}=>Some(bytes.len())};
@@ -147,6 +166,9 @@ impl Reader {
             self.protected[0].1!=expected[1]{return Err(stale());}
         self.root_checked()?;Ok(())
     }
+    // OS mount identity is part of an in-memory comparison seal, never a
+    // substitute for invoking root_checked/require_bound_identity again.
+    pub(crate) fn observed_mount(&self)->u64{self.mount}
     fn is_protected(&self,identity:Identity)->bool{self.protected.iter().any(|(_,x)|*x==identity)}
     fn read_once(&self,key:&[u8],parts:&[OsString],byte_limit:u64,absent_only:bool,
         scan:&mut usize,cancel:&Cancel)->Result<Observation>{
@@ -274,6 +296,9 @@ impl AttributeAbsence {
         if Self::pass(&worktree,&metadata,&keys,cancel)?!=observations{return Err(stale());}
         Ok(Self{worktree,metadata,keys,observations})
     }
+    pub(crate) fn seal(&self)->(u64,u64,Vec<ObservationSeal>){
+        (self.worktree.mount,self.metadata.mount,self.observations.iter().map(Observation::seal).collect())
+    }
     pub(crate) fn keys(&self)->&[Vec<u8>]{&self.keys}
     pub(crate) fn recheck(&self,cancel:&Cancel)->Result<()>{
         // An unsupported replacement after proven absence is stale evidence,
@@ -323,6 +348,9 @@ impl LocalConfigObservation {
         if !matches!(&observed.body,Body::Regular{bytes,..} if !bytes.is_empty()){return Err(unsupported());}
         Self::guard(&reader,cancel)?;
         Ok(Self{reader,observed})
+    }
+    pub(crate) fn seal(&self)->(u64,ObservationSeal){
+        (self.reader.mount,self.observed.seal())
     }
     pub(crate) fn bytes(&self)->Result<&[u8]>{
         match &self.observed.body{Body::Regular{bytes,..}=>Ok(bytes),Body::Missing=>Err(unsupported())}
