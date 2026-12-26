@@ -458,18 +458,24 @@ pub(crate) struct AttestedSystemLayout {
 // Python fixture builder supplies its fresh install root and binary digest.
 #[cfg(all(test, target_os = "linux"))]
 impl AttestedSystemLayout {
-    pub(crate) fn for_static_build_fixture(install: &Path, digest: [u8; 32]) -> Self {
+    pub(crate) fn for_static_build_fixture(
+        executable: PathBuf, digest: [u8; 32], config: &Path, attributes: &Path,
+    ) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+
+        fn source(path: &Path) -> SystemSourcePath {
+            assert!(path.is_absolute());
+            SystemSourcePath {
+                anchor: path.parent().unwrap().to_path_buf(),
+                key: path.file_name().unwrap().as_bytes().to_vec(),
+            }
+        }
+        assert!(executable.is_absolute());
         Self {
-            executable: install.join("bin/git"),
+            executable,
             executable_sha256: digest,
-            config: SystemSourcePath {
-                anchor: install.join("system-config"),
-                key: b"gitconfig".to_vec(),
-            },
-            attributes: SystemSourcePath {
-                anchor: install.join("system-attributes"),
-                key: b"gitattributes".to_vec(),
-            },
+            config: source(config),
+            attributes: source(attributes),
         }
     }
 }

@@ -6,6 +6,7 @@ binary and its installation paths are only test evidence for this build.
 """
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
@@ -120,6 +121,41 @@ def verify_source_transition(command, cwd, env, source, data):
                 child.wait()
 
 
+@dataclass(frozen=True)
+class FixtureLayout:
+    executable: Path
+    digest: str
+    config: Path
+    attributes: Path
+
+
+def run_core_case(core_test, repo, env, layout, mode, *, actual_binary=None, transition=None):
+    executable = actual_binary or layout.executable
+    # Observe the repository, actual installation and both literal source
+    # directories. No path from the machine's Git configuration enters here.
+    scopes = {repo, executable.parents[1], layout.config.parent, layout.attributes.parent}
+    before = {path: file_snapshot(path) for path in scopes}
+    command = [str(core_test), "--ignored", "--exact", "--nocapture",
+               "git::tests::attested_worktree_preview_from_static_build"]
+    test_env = {**env, "GITDOCK_FIXTURE_EXECUTABLE": str(executable),
+                "GITDOCK_FIXTURE_ATTESTED_PATH": str(layout.executable),
+                "GITDOCK_FIXTURE_DIGEST": layout.digest,
+                "GITDOCK_FIXTURE_SYSTEM_CONFIG": str(layout.config),
+                "GITDOCK_FIXTURE_SYSTEM_ATTRIBUTES": str(layout.attributes),
+                "GITDOCK_FIXTURE_MODE": mode}
+    if transition is None:
+        result = subprocess.run(command, cwd=repo, env=test_env, capture_output=True, timeout=75)
+    else:
+        result = verify_source_transition(command, repo, test_env, *transition)
+    print(result.stdout.decode(), end="")
+    if result.returncode:
+        print(result.stderr.decode(errors="replace"), end="")
+        result.check_returncode()
+    assert (b"running 1 test" in result.stdout
+            and b"attested_worktree_preview_from_static_build ... ok" in result.stdout)
+    assert {path: file_snapshot(path) for path in scopes} == before
+
+
 def verify(archive, root, core_test=None):
     binary, config, attributes, repo, env, fingerprint = build_fixture(archive, root)
 
@@ -147,39 +183,24 @@ def verify(archive, root, core_test=None):
     assert git("check-attr", "-z", "text", "--", "tracked.txt") == b"tracked.txt\0text\0unspecified\0"
     assert file_snapshot(repo) == before
     if core_test is not None:
-        def run_core(mode, transition=None):
-            prepared = file_snapshot(config.parents[1])
-            command = [str(core_test), "--ignored", "--exact", "--nocapture",
-                       "git::tests::attested_worktree_preview_from_static_build"]
-            test_env = {**env, "GITDOCK_FIXTURE_INSTALL": str(binary.parents[1]),
-                        "GITDOCK_FIXTURE_DIGEST": fingerprint, "GITDOCK_FIXTURE_MODE": mode}
-            if transition is None:
-                result = subprocess.run(command, cwd=repo, env=test_env, capture_output=True, timeout=75)
-            else:
-                result = verify_source_transition(command, repo, test_env, *transition)
-            print(result.stdout.decode(), end="")
-            if result.returncode:
-                print(result.stderr.decode(errors="replace"), end="")
-                result.check_returncode()
-            assert (b"running 1 test" in result.stdout
-                    and b"attested_worktree_preview_from_static_build ... ok" in result.stdout)
-            assert file_snapshot(repo) == before and file_snapshot(config.parents[1]) == prepared
-
-        run_core("absent")
+        layout = FixtureLayout(binary, fingerprint, config, attributes)
+        run_core_case(core_test, repo, env, layout, "absent")
         for source, data in [(config, b"[fixture]\n probe=enabled\n"),
                              (attributes, b"tracked.txt text\n")]:
             source.write_bytes(data)
             try:
-                run_core("source-present")
+                run_core_case(core_test, repo, env, layout, "source-present")
             finally:
                 source.unlink()
-        run_core("transition-sha1", (config, b"[fixture]\n probe=enabled\n"))
-        run_core("transition-sha256", (attributes, b"tracked.txt text\n"))
+        run_core_case(core_test, repo, env, layout, "transition-sha1",
+                      transition=(config, b"[fixture]\n probe=enabled\n"))
+        run_core_case(core_test, repo, env, layout, "transition-sha256",
+                      transition=(attributes, b"tracked.txt text\n"))
     print(f"PASS static Git {git('--version').decode().strip()}: separate literal system sources")
     print(f"Fixture executable SHA-256 {fingerprint}")
 
 
-def verify_relocation(archive, root):
+def verify_relocation(archive, root, core_test=None):
     binary, config, attributes, repo, env, fingerprint = build_fixture(archive, root, relocatable=True)
     installed = binary.parents[1]
     moved = root / "relocated"
@@ -219,18 +240,21 @@ def verify_relocation(archive, root):
     assert file_snapshot(repo) == before and file_snapshot(config.parent) == config_before
     assert attributes.read_bytes() == b"tracked.txt -text\n"
     print("PASS relocated Git: binary digest unchanged, absolute config fixed, relative attributes moved")
+    if core_test is not None:
+        config.unlink()
+        moved_layout = FixtureLayout(moved_binary, fingerprint, config, moved_attributes)
+        old_layout = FixtureLayout(binary, fingerprint, config, attributes)
+        run_core_case(core_test, repo, env, moved_layout, "absent")
+        run_core_case(core_test, repo, env, old_layout, "layout-mismatch", actual_binary=moved_binary)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source_tar", type=Path)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--core-test", type=Path, help="compiled gitdock-core library test executable")
-    mode.add_argument("--relocatable", action="store_true", help="verify mixed system paths across relocation")
+    parser.add_argument("--core-test", type=Path, help="compiled gitdock-core library test executable")
+    parser.add_argument("--relocatable", action="store_true", help="verify mixed system paths across relocation")
     args = parser.parse_args()
+    executable = args.core_test.resolve(strict=True) if args.core_test else None
     with tempfile.TemporaryDirectory(prefix="gitdock-build-fixture-", dir="/tmp") as temporary:
-        root = Path(temporary)
-        if args.relocatable:
-            verify_relocation(args.source_tar, root)
-        else:
-            verify(args.source_tar, root, args.core_test.resolve(strict=True) if args.core_test else None)
+        check = verify_relocation if args.relocatable else verify
+        check(args.source_tar, Path(temporary), executable)

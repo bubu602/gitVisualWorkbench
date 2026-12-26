@@ -1739,24 +1739,30 @@ mod tests {
         use crate::worktree_capture::AttestedSystemLayout;
         use std::{collections::BTreeMap, fs, process::Command as FixtureCommand, time::SystemTime};
 
-        let install = PathBuf::from(std::env::var_os("GITDOCK_FIXTURE_INSTALL").unwrap());
+        let fixture_path = |key| PathBuf::from(std::env::var_os(key).unwrap());
+        let binary = fixture_path("GITDOCK_FIXTURE_EXECUTABLE");
+        let expected = fixture_path("GITDOCK_FIXTURE_ATTESTED_PATH");
         let hexadecimal = std::env::var("GITDOCK_FIXTURE_DIGEST").unwrap();
         assert!(is_oid(&hexadecimal, 64));
         let mut digest = [0u8; 32];
         for (index, byte) in digest.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&hexadecimal[index * 2..index * 2 + 2], 16).unwrap();
         }
-        let layout = AttestedSystemLayout::for_static_build_fixture(&install, digest);
-        let binary = install.join("bin/git");
+        let layout = AttestedSystemLayout::for_static_build_fixture(
+            expected.clone(), digest, &fixture_path("GITDOCK_FIXTURE_SYSTEM_CONFIG"),
+            &fixture_path("GITDOCK_FIXTURE_SYSTEM_ATTRIBUTES"),
+        );
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let fixture_mode = std::env::var("GITDOCK_FIXTURE_MODE").unwrap();
         let transition = match fixture_mode.as_str() {
-            "absent" | "source-present" => None,
+            "absent" | "source-present" | "layout-mismatch" => None,
             "transition-sha1" => Some("sha1"),
             "transition-sha256" => Some("sha256"),
             _ => panic!("invalid build fixture mode"),
         };
-        let blocked = fixture_mode == "source-present";
+        let moved_with_old_layout = fixture_mode == "layout-mismatch";
+        assert_eq!(binary != expected, moved_with_old_layout);
+        let blocked = fixture_mode == "source-present" || moved_with_old_layout;
 
         fn snapshot(repo: &Path) -> BTreeMap<PathBuf, ([u8; 32], SystemTime)> {
             fn walk(dir: &Path, files: &mut BTreeMap<PathBuf, ([u8; 32], SystemTime)>) {
