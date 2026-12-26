@@ -619,7 +619,12 @@ mod tests {
     }
     fn release_without_cleanup(cache: Cache) -> PathBuf {
         let Cache { state, dir } = cache;
-        drop(state);
+        let lease = state.into_inner().unwrap().file;
+        // This helper simulates a completed release. On Unix, an unrelated
+        // test thread may have forked before this close; its child keeps the
+        // open file description until exec, even with close-on-exec set.
+        FileExt::unlock(&lease).expect("test fixture failed to release its lease");
+        drop(lease);
         dir.into_path()
     }
     fn future() -> SystemTime { SystemTime::now() + GRACE + Duration::from_secs(1) }
@@ -638,6 +643,24 @@ mod tests {
         assert!(try_one(root.path(), &old, SystemTime::now()).is_err());
         try_one(root.path(), &old, future()).expect("old idle cache should be reclaimed");
         assert!(!old.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_fixture_release_allows_reclaim_with_inherited_description() {
+        let root = tempfile::tempdir().unwrap();
+        let active = cache(root.path());
+        // dup shares the flock-bearing open description, as fork does before
+        // exec. Hold it until after reclaim for a deterministic regression.
+        let inherited = active.state.lock().unwrap().file.try_clone().unwrap();
+        assert_eq!(
+            try_one(root.path(), active.path(), future()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+        );
+        let old = release_without_cleanup(active);
+        try_one(root.path(), &old, future()).expect("completed release should allow reclaim");
+        assert!(!old.exists());
+        drop(inherited);
     }
 
     #[test]
