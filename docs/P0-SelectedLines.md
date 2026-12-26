@@ -177,3 +177,11 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - Git 2.56.1 的临时仓库实验覆盖 SHA-1 和 SHA-256。默认 XDG attributes 可在无用户配置文件时影响 Git。用户 config 的 include、XDG config、系统配置和命令作用域环境参数也能选择属性文件。实际试验中 git var GIT_CONFIG_GLOBAL 和 GIT_ATTR_GLOBAL 会解析 include，git var GIT_CONFIG_SYSTEM 会解析系统配置，三者遇到对应 fixture 内的损坏配置均报错。本检查因此不在用户环境中执行 git var。所有只读 CLI 探针前后 fixture 的文件内容摘要和 mtime 一致。
 - 此内部检查覆盖 POSIX 默认用户级来源。Git 安装前缀对应的系统配置及系统属性来源、Windows 用户目录规则、受信环境采集和联合复核仍待实现。未接工作区预览调用链或生产 IPC，生产写门禁保持禁用。缺失双观测不提供事务锁或排除瞬时 ABA。
 - 2026-12-27 Linux x86_64 / Rust 1.101.0 / Git 2.56.1 的完整 core 测试 67 项通过（43 + 16 + 6 + 2），新增独立 CLI 探针双对象格式通过。Qt、Windows/macOS、安装及性能矩阵仍待集中 CI。
+
+### Git 安装级系统配置／属性来源的独立缺失证据
+
+- Git 构建系统分别定义 ETC_GITCONFIG 与 ETC_GITATTRIBUTES，均可由打包者覆盖；system_path 对绝对路径直接使用，对相对路径基于静态或运行时前缀（后者可能回退）。因此不能仅凭 `git --version`、`--exec-path`、固定 /etc 或可执行文件 basename 推导真实安装的两个来源。依据：[Git 构建选项](https://github.com/git/git/blob/master/Makefile)、[路径解析实现](https://github.com/git/git/blob/master/exec-cmd.c)、[配置作用域](https://git-scm.com/docs/git-config)及[属性来源](https://git-scm.com/docs/gitattributes)。此前 Git 2.56.1 临时 fixture 也证明直接使用 `git var GIT_CONFIG_SYSTEM` 会解析实际系统配置；本候选不执行该命令。
+- 新增 POSIX 内部 AttestedSystemLayout / SystemSourceAbsence。只有受信安装清单独立证明的精确可执行文件绝对路径、SHA-256 及Git 前缀展开后的两个字面查找路径（分别为批准目录能力和有界相对路径，不能将别名替换为链接目标）才能提供证据。可重定位构建也须绑定已验真的实际安装位置，不依据当前路径自动重算。未知安装、路径不符、重复来源、越界路径、目录链接及实际二进制摘要不一致拒绝。当前仅保留私有字段，无用户输入、环境变量或 IPC 构造入口，尚无已验真的生产安装清单注册器。
+- 可执行文件采用 32 KiB 流式 SHA-256、64 MiB 独立输入上限，要求普通单链接文件、有效执行位、无特殊权限位、目录、设备及 Linux 挂载 ID 匹配，前后核验元数据和实际路径身份；不执行或保留二进制内容。系统配置和系统属性各自做缺失观测，任何存在（包括空文件、链接）停止，不打开内容；两轮共享各自的目录项预算并绑定目录、文件及缺失位置，重新核验还要求同一布局和可执行文件。文件或目录替换、内容／权限变化、超限、取消保守失败。此层沿用之前的双观测能力与 ABA 边界，不推断 Git 启动环境、动态加载依赖或真实有效配置，不接生产 IPC 或写操作。
+- Rust 回归只用临时 fixture 和不可执行调用的测试字节，覆盖两个分离目录、未知／搬迁安装、清单及路径变化、空配置、空属性、dangling link、目录及二进制替换、同长度内容修改、硬链接、权限、超限、取消及原始字节／mtime 不变。此测试验证采集与身份绑定，尚未证明任何现实 Git 发行包的路径映射。后继增量须建立可信安装清单来源及实际启动环境／用户来源联合门禁；Windows 尚未覆盖。
+- 2026-12-27 本机 Linux x86_64 / Rust 1.101.0 / Git 2.56.1：完整 `cargo test --offline --manifest-path core/Cargo.toml --all-targets` 68 项通过（44 + 16 + 6 + 2），此前五个独立 Python 探针 SHA-1/SHA-256 共 10 例再验通过。真实生产安装清单、运行时环境与联合核验、Windows/macOS/Qt、完整安装和性能矩阵仍待后续；没有变更任何验收门禁。

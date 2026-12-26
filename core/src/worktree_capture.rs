@@ -413,6 +413,240 @@ impl UserSourceAbsence {
     }
 }
 
+/// Path evidence for a specific, independently attested POSIX Git install.
+/// The profile must come from trusted build/installation metadata, including
+/// the exact executable location, its digest and both literal system lookup
+/// paths after Git's prefix expansion, before resolving filesystem aliases.
+/// A profile may not replace a symlinked lookup path with its target.
+/// Neither a version string, binary digest alone,
+/// runtime prefix guess, nor output from ambient Git attests the mapping.
+/// Fields stay private: there is no user/env/IPC supplied profile constructor.
+/// Production profile registration and verification are future work.
+#[cfg(unix)]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AttestedSystemLayout {
+    executable: PathBuf,
+    executable_sha256: [u8; 32],
+    config: SystemSourcePath,
+    attributes: SystemSourcePath,
+}
+
+#[cfg(unix)]
+#[derive(Clone, PartialEq, Eq)]
+struct SystemSourcePath {
+    anchor: PathBuf,
+    key: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl SystemSourcePath {
+    fn absolute_path(&self) -> Result<PathBuf> {
+        let parts = components(&self.key)?;
+        if parts.len() > MAX_ATTRIBUTE_DEPTH {
+            return Err(limited());
+        }
+        if !self.anchor.is_absolute() {
+            return Err(unsupported());
+        }
+        let mut path = self.anchor.clone();
+        for part in parts {
+            path.push(part);
+        }
+        Ok(path)
+    }
+}
+
+// Read only the explicitly approved binary; keep no executable bytes in
+// memory after hashing a chunk. This first profile excludes symlink,
+// hardlink, privilege-bit and non-ordinary binaries. The bound does not
+// change any of the existing worktree, config or attribute byte budgets.
+#[cfg(unix)]
+const MAX_SYSTEM_EXECUTABLE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct ExecutableSeal {
+    identity: Identity,
+    mode: u32,
+    len: u64,
+    digest: [u8; 32],
+}
+
+#[cfg(unix)]
+fn open_system_anchor(path: &Path) -> Result<Reader> {
+    let directory = open_root(path)?;
+    Ok(Reader {
+        root: path.to_path_buf(),
+        root_id: id(&directory.dir_metadata().map_err(|_| failed())?),
+        mount: dir_mount(&directory)?,
+        protected: Vec::new(),
+    })
+}
+
+#[cfg(unix)]
+fn observe_system_executable(
+    reader: &Reader,
+    name: &OsStr,
+    scan: &mut usize,
+    cancel: &Cancel,
+) -> Result<ExecutableSeal> {
+    use cap_std::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    check_cancel(cancel)?;
+    let directory = reader.root_checked()?;
+    let before = directory.symlink_metadata(name).map_err(|_| stale())?;
+    if !regular(&before, reader.root_id) ||
+        !exact_name(&directory, name, scan, cancel)? {
+        return Err(unsupported());
+    }
+    if before.len() == 0 {
+        return Err(unsupported());
+    }
+    if before.len() > MAX_SYSTEM_EXECUTABLE_BYTES {
+        return Err(limited());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    let mut file = directory.open_with(name, &options).map_err(|_| unsupported())?;
+    let opened = file.metadata().map_err(|_| failed())?;
+    if !same(&before, &opened, reader.root_id) {
+        return Err(stale());
+    }
+    let standard = file.try_clone().map_err(|_| failed())?.into_std();
+    let metadata = standard.metadata().map_err(|_| failed())?;
+    let mode = metadata.permissions().mode() & 0o7777;
+    if !plain(&metadata) || mount_id(&standard)? != reader.mount ||
+        mode & 0o111 == 0 || mode & 0o7000 != 0 {
+        return Err(unsupported());
+    }
+
+    let mut digest = Sha256::new();
+    let mut length = 0u64;
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        check_cancel(cancel)?;
+        let count = file.read(&mut buffer).map_err(|_| failed())?;
+        if count == 0 {
+            break;
+        }
+        length += count as u64;
+        if length > MAX_SYSTEM_EXECUTABLE_BYTES {
+            return Err(limited());
+        }
+        digest.update(&buffer[..count]);
+    }
+    if length != opened.len() ||
+        !same(&opened, &file.metadata().map_err(|_| failed())?, reader.root_id) ||
+        !same(&opened, &directory.symlink_metadata(name).map_err(|_| stale())?, reader.root_id) ||
+        standard.metadata().map_err(|_| failed())?.permissions().mode() & 0o7777 != mode {
+        return Err(stale());
+    }
+    reader.root_checked()?;
+    check_cancel(cancel)?;
+    Ok(ExecutableSeal {
+        identity: id(&opened), mode, len: length, digest: digest.finalize().into(),
+    })
+}
+
+/// System config and attribute absence at separately attested locations.
+/// Environment routing and trusted loader/dependency state need independent
+/// verification before combining this evidence with user/local observations.
+/// Unknown, moved or modified installations cannot acquire this evidence.
+#[cfg(unix)]
+pub(crate) struct SystemSourceAbsence {
+    layout: AttestedSystemLayout,
+    executable_parent: Reader,
+    executable_name: OsString,
+    config: Reader,
+    attributes: Reader,
+    observed: (ExecutableSeal, [Observation; 2]),
+}
+
+#[cfg(unix)]
+impl SystemSourceAbsence {
+    fn observe(
+        layout: &AttestedSystemLayout,
+        executable_parent: &Reader,
+        executable_name: &OsStr,
+        config: &Reader,
+        attributes: &Reader,
+        cancel: &Cancel,
+    ) -> Result<(ExecutableSeal, [Observation; 2])> {
+        let mut scan = 0;
+        let observed = observe_system_executable(executable_parent, executable_name, &mut scan, cancel)?;
+        if observed.digest != layout.executable_sha256 {
+            return Err(unsupported());
+        }
+        let config_observation = config.read_once(
+            &layout.config.key, &components(&layout.config.key)?, 0, true, &mut scan, cancel)?;
+        let attribute_observation = attributes.read_once(
+            &layout.attributes.key, &components(&layout.attributes.key)?, 0, true, &mut scan, cancel)?;
+        executable_parent.root_checked()?;
+        config.root_checked()?;
+        attributes.root_checked()?;
+        check_cancel(cancel)?;
+        Ok((observed, [config_observation, attribute_observation]))
+    }
+
+    pub(crate) fn capture(
+        executable: &Path,
+        layout: Option<&AttestedSystemLayout>,
+        cancel: &Cancel,
+    ) -> Result<Self> {
+        check_cancel(cancel)?;
+        let layout = layout.ok_or_else(unsupported)?;
+        // Bind an exact installed path, including for relocatable Git.
+        // No rebasing from the executable location or deriving defaults.
+        if executable.as_os_str() != layout.executable.as_os_str() ||
+            !executable.is_absolute() {
+            return Err(unsupported());
+        }
+        let config_path = layout.config.absolute_path()?;
+        let attribute_path = layout.attributes.absolute_path()?;
+        if config_path == attribute_path || config_path == executable || attribute_path == executable {
+            return Err(unsupported());
+        }
+        let executable_name = executable.file_name().ok_or_else(unsupported)?.to_os_string();
+        let executable_parent = open_system_anchor(executable.parent().ok_or_else(unsupported)?)?;
+        let config = open_system_anchor(&layout.config.anchor)?;
+        let attributes = open_system_anchor(&layout.attributes.anchor)?;
+        let observe = || Self::observe(layout, &executable_parent, &executable_name,
+            &config, &attributes, cancel);
+        let observed = observe()?;
+        if observe()? != observed {
+            return Err(stale());
+        }
+        Ok(Self {
+            layout: layout.clone(), executable_parent, executable_name, config, attributes, observed,
+        })
+    }
+
+    pub(crate) fn recheck(
+        &self,
+        executable: &Path,
+        layout: Option<&AttestedSystemLayout>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        check_cancel(cancel)?;
+        if layout != Some(&self.layout) ||
+            executable.as_os_str() != self.layout.executable.as_os_str() {
+            return Err(stale());
+        }
+        let observe = || Self::observe(
+            &self.layout, &self.executable_parent, &self.executable_name,
+            &self.config, &self.attributes, cancel,
+        ).map_err(|error| {
+            if error.code == ErrorCode::Unsupported as i32 { stale() } else { error }
+        });
+        if observe()? != self.observed || observe()? != self.observed {
+            return Err(stale());
+        }
+        Ok(())
+    }
+}
+
 /// Observe only the fixed local config file in an already resolved, ordinary
 /// Git metadata root. No arbitrary metadata paths, includes, Git invocation,
 /// interpretation of effective config, or authorization. Source config may
@@ -475,6 +709,140 @@ mod tests {
         let root=root.canonicalize().unwrap();let reader=Reader::open(&root,&root.join(".git"),&root.join(".git")).unwrap();
         (temp,root,reader)
     }
+    #[cfg(unix)]
+    #[test]
+    fn system_sources_bind_exact_attested_binary_and_independent_absence() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bin = root.join("prefix/bin");
+        let config_anchor = root.join("separate-config");
+        let attributes_anchor = root.join("prefix/share");
+        for directory in [&bin, &config_anchor, &attributes_anchor] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let binary = bin.join("git");
+        let contents = b"fixture binary identity, never executed";
+        fs::write(&binary, contents).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let layout = AttestedSystemLayout {
+            executable: binary.clone(),
+            executable_sha256: Sha256::digest(contents).into(),
+            config: SystemSourcePath { anchor: config_anchor.clone(), key: b"settings/gitconfig".to_vec() },
+            attributes: SystemSourcePath { anchor: attributes_anchor.clone(), key: b"git/attributes".to_vec() },
+        };
+        let (_sender, cancel) = tokio::sync::watch::channel(false);
+        let capture = || SystemSourceAbsence::capture(&binary, Some(&layout), &cancel);
+        let mtime = fs::metadata(&binary).unwrap().modified().unwrap();
+        let proof = capture().unwrap();
+        proof.recheck(&binary, Some(&layout), &cancel).unwrap();
+        assert_eq!(fs::read(&binary).unwrap(), contents);
+        assert_eq!(fs::metadata(&binary).unwrap().modified().unwrap(), mtime);
+
+        assert!(matches!(SystemSourceAbsence::capture(&binary, None, &cancel),
+            Err(f) if f.code == ErrorCode::Unsupported as i32));
+        let relocated = bin.join("moved-git");
+        fs::copy(&binary, &relocated).unwrap();
+        assert!(matches!(SystemSourceAbsence::capture(&relocated, Some(&layout), &cancel),
+            Err(f) if f.code == ErrorCode::Unsupported as i32));
+        assert!(matches!(proof.recheck(&relocated, Some(&layout), &cancel),
+            Err(f) if f.code == ErrorCode::StaleContext as i32));
+        assert!(matches!(proof.recheck(&binary, None, &cancel),
+            Err(f) if f.code == ErrorCode::StaleContext as i32));
+
+        // Missing intermediate directories may be observed, but even an
+        // empty new directory changes the original identity/missing position.
+        fs::create_dir(config_anchor.join("settings")).unwrap();
+        assert!(matches!(proof.recheck(&binary, Some(&layout), &cancel),
+            Err(f) if f.code == ErrorCode::StaleContext as i32));
+        fs::create_dir(attributes_anchor.join("git")).unwrap();
+        let proof = capture().unwrap();
+        for leaf in [config_anchor.join("settings/gitconfig"), attributes_anchor.join("git/attributes")] {
+            fs::write(&leaf, b"").unwrap();
+            let mtime = fs::metadata(&leaf).unwrap().modified().unwrap();
+            assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+            assert!(matches!(proof.recheck(&binary, Some(&layout), &cancel),
+                Err(f) if f.code == ErrorCode::StaleContext as i32));
+            assert_eq!(fs::read(&leaf).unwrap(), b"");
+            assert_eq!(fs::metadata(&leaf).unwrap().modified().unwrap(), mtime);
+            fs::remove_file(&leaf).unwrap();
+            symlink(root.join("missing-target"), &leaf).unwrap();
+            assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+            fs::remove_file(leaf).unwrap();
+        }
+        fs::remove_dir(attributes_anchor.join("git")).unwrap();
+        symlink(&config_anchor, attributes_anchor.join("git")).unwrap();
+        assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+        fs::remove_file(attributes_anchor.join("git")).unwrap();
+        fs::create_dir(attributes_anchor.join("git")).unwrap();
+
+        // An altered mapping or executable digest must fail, even if all
+        // alternative paths are absent or the binary still has execute bits.
+        let proof = capture().unwrap();
+        let mut wrong_layout = layout.clone();
+        wrong_layout.config.key = b"settings/alternate".to_vec();
+        assert!(matches!(proof.recheck(&binary, Some(&wrong_layout), &cancel),
+            Err(f) if f.code == ErrorCode::StaleContext as i32));
+        wrong_layout = layout.clone();
+        wrong_layout.attributes = wrong_layout.config.clone();
+        assert!(matches!(SystemSourceAbsence::capture(&binary, Some(&wrong_layout), &cancel),
+            Err(f) if f.code == ErrorCode::Unsupported as i32));
+        wrong_layout = layout.clone();
+        wrong_layout.config.key = b"../outside".to_vec();
+        assert!(matches!(SystemSourceAbsence::capture(&binary, Some(&wrong_layout), &cancel),
+            Err(f) if f.code == ErrorCode::Unsupported as i32));
+        // A layout must describe the literal lookup path; canonicalizing a
+        // symlinked prefix to an existing target would miss alias changes.
+        let alias = root.join("config-alias");
+        symlink(&config_anchor, &alias).unwrap();
+        wrong_layout = layout.clone();
+        wrong_layout.config.anchor = alias;
+        assert!(SystemSourceAbsence::capture(&binary, Some(&wrong_layout), &cancel).is_err());
+        fs::write(&binary, vec![b'x'; contents.len()]).unwrap();
+        assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+        assert!(matches!(proof.recheck(&binary, Some(&layout), &cancel),
+            Err(f) if f.code == ErrorCode::StaleContext as i32));
+        fs::write(&binary, contents).unwrap();
+
+        let proof = capture().unwrap();
+        fs::rename(&binary, bin.join("old-git")).unwrap();
+        fs::copy(bin.join("old-git"), &binary).unwrap();
+        assert!(matches!(proof.recheck(&binary, Some(&layout), &cancel),
+            Err(f) if f.code == ErrorCode::StaleContext as i32));
+        fs::hard_link(&binary, bin.join("extra-link")).unwrap();
+        assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+        fs::remove_file(bin.join("extra-link")).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let proof = capture().unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&binary).unwrap();
+        file.set_len(MAX_SYSTEM_EXECUTABLE_BYTES + 1).unwrap();
+        drop(file);
+        assert!(matches!(capture(), Err(f) if f.code == ErrorCode::ResourceLimit as i32));
+        fs::write(&binary, contents).unwrap();
+
+        // Replacing a source anchor with another ordinary directory is
+        // stale even when the same relative paths are still absent.
+        let proof = capture().unwrap();
+        fs::rename(&attributes_anchor, root.join("old-share")).unwrap();
+        fs::create_dir_all(attributes_anchor.join("git")).unwrap();
+        assert!(matches!(proof.recheck(&binary, Some(&layout), &cancel),
+            Err(f) if f.code == ErrorCode::StaleContext as i32));
+        let proof = capture().unwrap();
+        fs::rename(&binary, bin.join("real-git")).unwrap();
+        symlink(bin.join("real-git"), &binary).unwrap();
+        assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+        fs::remove_file(&binary).unwrap();
+        fs::rename(bin.join("real-git"), &binary).unwrap();
+
+        let (_sender, stopped) = tokio::sync::watch::channel(true);
+        assert!(matches!(proof.recheck(&binary, Some(&layout), &stopped),
+            Err(f) if f.code == ErrorCode::Canceled as i32));
+    }
+
     #[cfg(unix)]
     #[test]
     fn user_sources_are_absence_only_and_rechecked_against_environment() {
