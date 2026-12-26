@@ -14,7 +14,7 @@
 
 ## 开发构建
 
-开发机需要 Qt 6.5+（Widgets、Test）、CMake 3.21+、C++17 编译器、Protobuf 编译器和 C++ 库、Rust/Cargo（使用当前稳定版），以及 Git 2.45+。这些是开发依赖，不是最终用户的额外运行时要求。P0-05 的预览包验收验证 Qt / Protobuf / 核心及运行库随包部署。正式发布仍需通过完整验收。
+开发机需要 Qt 6.5+（Widgets、Test）、CMake 3.21+、C++17 编译器、Protobuf 编译器和 C++ 库、Rust/Cargo（CI 锁定 Rust 1.101.0 开发工具链；最终用户不需要），以及 Git 2.45+。这些是开发依赖，不是最终用户的额外运行时要求。P0-05 的预览包验收验证 Qt / Protobuf / 核心及运行库随包部署。正式发布仍需通过完整验收。
 
 ```sh
 cargo test --manifest-path core/Cargo.toml --all-targets

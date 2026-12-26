@@ -1,0 +1,420 @@
+//! P0-03 durable intent and one-shot claim adapter. NOT a Git executor.
+//! No IPC or application startup wiring yet. Production must first provide an
+//! independently verified private application directory, canonical resource IDs,
+//! an exclusive recovery coordinator and actual process/repository evidence.
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::{fs::OpenOptions, path::Path, sync::atomic::{AtomicU64, Ordering}, time::Duration};
+
+const SCHEMA: &str = include_str!("task_ledger.sql");
+const APP_ID: i64 = 1195656241;
+const SCHEMA_VERSION: i64 = 1;
+const DB_MAX: i64 = 16 * 1024 * 1024;
+const TASK_MAX: i64 = 10_000;
+const RESOURCE_MAX: usize = 8;
+static INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error { Invalid, Conflict, Busy, Limit, Storage(i32), UnknownSchema, NoPermit, Stale, Invariant }
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        use rusqlite::ErrorCode as Code;
+        match error {
+            rusqlite::Error::SqliteFailure(err, _) if matches!(err.code, Code::DatabaseBusy | Code::DatabaseLocked) => Self::Busy,
+            rusqlite::Error::SqliteFailure(err, _) if err.code == Code::DiskFull => Self::Limit,
+            rusqlite::Error::SqliteFailure(err, _) => Self::Storage(err.extended_code),
+            _ => Self::Storage(-1), // Never include SQL, filenames, tokens or raw DB errors in task output.
+        }
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+
+/// Opaque 256-bit identity or evidence reference, not a raw path, remote URL,
+/// command, secret or repository content. Derivation belongs to the trusted
+/// core; this adapter does not validate that a digest describes reality.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Key(pub [u8;32]);
+impl Key {
+    fn hex(self) -> String {
+        const DIGITS: &[u8] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for byte in self.0 { out.push(DIGITS[(byte >> 4) as usize] as char); out.push(DIGITS[(byte & 15) as usize] as char); }
+        out
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Intent { Stage, Unstage, Commit, Branch, Checkout, Merge, Rebase, Reset, Push }
+impl Intent {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stage => "stage", Self::Unstage => "unstage", Self::Commit => "commit",
+            Self::Branch => "branch", Self::Checkout => "checkout", Self::Merge => "merge",
+            Self::Rebase => "rebase", Self::Reset => "reset", Self::Push => "push",
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Confirmation {
+    pub plan: Key,
+    pub dedup: Key,
+    pub fingerprint: Key,
+    pub repository: Key,
+    pub intent: Intent,
+    pub resources: Vec<Key>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State { Queued, Running, CancelRequested, Paused, Partial, Unknown, Completed, Failed, Canceled, Abandoned }
+impl State {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Queued => "queued", Self::Running => "running", Self::CancelRequested => "cancel_requested",
+            Self::Paused => "paused", Self::Partial => "partial", Self::Unknown => "unknown",
+            Self::Completed => "completed", Self::Failed => "failed", Self::Canceled => "canceled",
+            Self::Abandoned => "abandoned",
+        }
+    }
+    fn parse(name: &str) -> Result<Self> {
+        for state in [Self::Queued,Self::Running,Self::CancelRequested,Self::Paused,Self::Partial,Self::Unknown,
+            Self::Completed,Self::Failed,Self::Canceled,Self::Abandoned] {
+            if state.name() == name { return Ok(state); }
+        }
+        Err(Error::Invariant)
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Task { pub id: i64, pub state: State, pub sequence: i64 }
+
+/// Not Clone, not Serialize, private fields. Fresh only after commit succeeds.
+/// Dropping it intentionally strands the queued record; never reconstruct from DB.
+#[must_use]
+pub struct Ticket { instance: u64, task_id: i64 }
+pub struct Submission { pub task: Task, pub ticket: Option<Ticket> }
+
+/// Also one-shot and not persisted. Only a future trusted executor can map this
+/// to one Git invocation. Do not use as proof a Git process actually started.
+#[must_use]
+pub struct Running { instance: u64, task_id: i64 }
+impl Running { pub fn task_id(&self) -> i64 { self.task_id } }
+
+/// The supplied evidence ref is a link to actual observations, not proof by
+/// itself. Caller must verify process ended and read back the real resources
+/// before reporting verified terminal state; UNKNOWN never releases anything.
+pub enum Outcome {
+    Unknown,
+    Paused(Key),
+    Partial(Key),
+    Completed(Key),
+    Failed(Key),
+    Canceled(Key),
+}
+impl Outcome {
+    fn fields(self) -> (State, Option<String>) {
+        match self {
+            Self::Unknown => (State::Unknown, None),
+            Self::Paused(k) => (State::Paused, Some(k.hex())),
+            Self::Partial(k) => (State::Partial, Some(k.hex())),
+            Self::Completed(k) => (State::Completed, Some(k.hex())),
+            Self::Failed(k) => (State::Failed, Some(k.hex())),
+            Self::Canceled(k) => (State::Canceled, Some(k.hex())),
+        }
+    }
+}
+pub struct Ledger { db: Connection, instance: u64 }
+
+fn scalar(db: &Connection, sql: &str) -> Result<i64> {
+    Ok(db.query_row(sql, [], |r| r.get(0))?)
+}
+fn schema_objects(db: &Connection) -> Result<Vec<(String,String,String,Option<String>)>> {
+    let mut stmt = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name LIMIT 64")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+fn task(db: &Connection, id: i64) -> Result<Task> {
+    let (state, sequence) = db.query_row("SELECT state,sequence FROM task WHERE id=?1",
+        [id], |r| Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?)))
+        .optional()?.ok_or(Error::Stale)?;
+    Ok(Task { id, state: State::parse(&state)?, sequence })
+}
+impl Ledger {
+    /// Path must already be bound to a verified private application directory.
+    /// Never use a user-supplied repository path. No existing file is truncated,
+    /// overwritten, migrated, deleted or treated as a fresh DB.
+    pub fn create_private(path: &Path) -> Result<Self> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        // If initialization fails, preserve the incomplete file; reopening
+        // refuses an unknown schema. No destructive automatic repair.
+        drop(options.open(path).map_err(|e| Error::Storage(e.raw_os_error().unwrap_or(-2)))?);
+        Self::open_impl(path, true)
+    }
+    /// Reopen an existing DB. Never creates one or recovers by replaying tasks.
+    pub fn open_private(path: &Path) -> Result<Self> { Self::open_impl(path, false) }
+    fn open_impl(path: &Path, initialize: bool) -> Result<Self> {
+        let md = std::fs::symlink_metadata(path).map_err(|e| Error::Storage(e.raw_os_error().unwrap_or(-2)))?;
+        if !md.file_type().is_file() || md.len() > DB_MAX as u64 { return Err(Error::UnknownSchema); }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.uid() != unsafe { libc::geteuid() } || md.mode() & 0o077 != 0 || md.nlink() != 1 {
+                return Err(Error::UnknownSchema);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if md.file_attributes() & 0x400 != 0 { return Err(Error::UnknownSchema); }
+        }
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.busy_timeout(Duration::from_millis(250))?;
+        if initialize {
+            if md.len() != 0 || scalar(&db,"PRAGMA application_id")? != 0 ||
+                scalar(&db,"PRAGMA user_version")? != 0 ||
+                scalar(&db,"SELECT count(*) FROM sqlite_schema")? != 0 { return Err(Error::UnknownSchema); }
+        } else if scalar(&db,"PRAGMA application_id")? != APP_ID ||
+            scalar(&db,"PRAGMA user_version")? != SCHEMA_VERSION {
+            return Err(Error::UnknownSchema);
+        }
+        let journal: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if journal != "delete" { return Err(Error::UnknownSchema); }
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA;")?;
+        if scalar(&db,"PRAGMA foreign_keys")? != 1 || scalar(&db,"PRAGMA trusted_schema")? != 0 ||
+            scalar(&db,"PRAGMA synchronous")? != 3 { return Err(Error::Invariant); }
+        let page_size = scalar(&db,"PRAGMA page_size")?;
+        if !(512..=65536).contains(&page_size) || !(page_size as u64).is_power_of_two() { return Err(Error::UnknownSchema); }
+        let max_pages = DB_MAX / page_size;
+        if scalar(&db,"PRAGMA page_count")? > max_pages { return Err(Error::Limit); }
+        if scalar(&db,&format!("PRAGMA max_page_count={max_pages}"))? != max_pages { return Err(Error::Limit); }
+        if initialize {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(SCHEMA)?;
+            tx.commit()?;
+        }
+        if scalar(&db,"PRAGMA application_id")? != APP_ID || scalar(&db,"PRAGMA user_version")? != SCHEMA_VERSION {
+            return Err(Error::UnknownSchema);
+        }
+        // A copied DB with the right application_id but missing a trigger or
+        // modified schema must not weaken the storage contract.
+        let expected = Connection::open_in_memory()?;
+        expected.execute_batch(SCHEMA)?;
+        if schema_objects(&db)? != schema_objects(&expected)? { return Err(Error::UnknownSchema); }
+        // Bounded DB, verify invariants before enabling even a new task. Do
+        // not clear reservations or repair missing events on startup.
+        let check: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if check != "ok" || db.query_row("PRAGMA foreign_key_check", [], |_| Ok(())).optional()?.is_some() {
+            return Err(Error::Invariant);
+        }
+        if scalar(&db,"SELECT count(*) FROM task")? > TASK_MAX ||
+            scalar(&db,"SELECT count(*) FROM task t WHERE
+                t.resource_count != (SELECT count(*) FROM task_resource r WHERE r.task_id=t.id)
+                OR t.sequence != (SELECT count(*) FROM task_event e WHERE e.task_id=t.id)
+                OR NOT EXISTS(SELECT 1 FROM task_event e WHERE e.task_id=t.id AND e.sequence=t.sequence AND e.state=t.state AND e.evidence IS t.evidence)
+                OR (t.state IN ('running','cancel_requested','paused','partial','unknown') AND
+                    t.resource_count != (SELECT count(*) FROM reservation r WHERE r.task_id=t.id))
+                OR (t.state IN ('queued','completed','failed','canceled','abandoned') AND
+                    EXISTS(SELECT 1 FROM reservation r WHERE r.task_id=t.id))")? != 0 {
+            return Err(Error::Invariant);
+        }
+        // No privilege can be reconstituted by reopening a DB, even if an
+        // earlier connection of this process still holds a live ticket.
+        let instance = INSTANCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Limit)?;
+        Ok(Self { db, instance })
+    }
+    pub fn get(&self, id: i64) -> Result<Task> { task(&self.db, id) }
+    pub fn events(&self, id: i64) -> Result<Vec<(i64,State)>> {
+        let mut statement = self.db.prepare("SELECT sequence,state FROM task_event WHERE task_id=?1 ORDER BY sequence LIMIT 17")?;
+        let mut rows = statement.query([id])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            if events.len() == 16 { return Err(Error::Invariant); }
+            events.push((row.get(0)?, State::parse(&row.get::<_,String>(1)?)?));
+        }
+        Ok(events)
+    }
+    /// Persist a confirmed plan exactly once. A retry with either an existing
+    /// plan ID or dedup key can only look up the original matching identity.
+    pub fn submit(&mut self, confirmation: &Confirmation) -> Result<Submission> {
+        let mut resources = confirmation.resources.clone();
+        if resources.is_empty() || resources.len() > RESOURCE_MAX { return Err(Error::Invalid); }
+        resources.sort_unstable();
+        if resources.windows(2).any(|w| w[0]==w[1]) { return Err(Error::Invalid); }
+        let mut keys: Vec<String> = resources.into_iter().map(Key::hex).collect();
+        keys.sort_unstable();
+        let identity = (confirmation.plan.hex(),confirmation.dedup.hex(),confirmation.fingerprint.hex(),
+            confirmation.repository.hex(),confirmation.intent.name());
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = {
+            let mut stmt = tx.prepare("SELECT id,plan_key,dedup_key,fingerprint,repository_key,intent FROM task WHERE plan_key=?1 OR dedup_key=?2 LIMIT 2")?;
+            let mut rows = stmt.query(params![&identity.0,&identity.1])?;
+            if let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                if row.get::<_,String>(1)? != identity.0 || row.get::<_,String>(2)? != identity.1 ||
+                    row.get::<_,String>(3)? != identity.2 || row.get::<_,String>(4)? != identity.3 ||
+                    row.get::<_,String>(5)? != identity.4 || rows.next()?.is_some() { return Err(Error::Conflict); }
+                Some(id)
+            } else { None }
+        };
+        if let Some(id) = existing {
+            let persisted = {
+                let mut stmt = tx.prepare("SELECT resource_key FROM task_resource WHERE task_id=?1 ORDER BY resource_key LIMIT 9")?;
+                let mapped = stmt.query_map([id], |r| r.get::<_,String>(0))?;
+                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if persisted != keys { return Err(Error::Conflict); }
+            let status = task(&tx, id)?;
+            tx.commit()?;
+            return Ok(Submission { task: status, ticket: None });
+        }
+        if scalar(&tx,"SELECT count(*) FROM task")? >= TASK_MAX { return Err(Error::Limit); }
+        tx.execute("INSERT INTO task(plan_key,dedup_key,fingerprint,repository_key,intent,resource_count,state,sequence)
+            VALUES(?1,?2,?3,?4,?5,?6,'queued',1)",
+            params![&identity.0,&identity.1,&identity.2,&identity.3,identity.4,keys.len() as i64])?;
+        let id = tx.last_insert_rowid();
+        for key in &keys { tx.execute("INSERT INTO task_resource(task_id,resource_key) VALUES(?1,?2)",params![id,key])?; }
+        let status = task(&tx,id)?;
+        tx.commit()?; // no ticket on commit error or if process died here
+        Ok(Submission { task: status, ticket: Some(Ticket { task_id:id, instance:self.instance }) })
+    }
+    /// Consume a fresh, local ticket. Reservations and running event commit
+    /// together before returning. A blocked or failed claim consumes the ticket;
+    /// another request cannot reissue it. No work is run by this function.
+    pub fn claim(&mut self, ticket: Ticket) -> Result<Running> {
+        if ticket.instance != self.instance { return Err(Error::NoPermit); }
+        let id = ticket.task_id;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if task(&tx,id)?.state != State::Queued { return Err(Error::Stale); }
+        let overlap: i64 = tx.query_row("SELECT count(*) FROM task_resource r JOIN reservation held ON held.resource_key=r.resource_key WHERE r.task_id=?1",[id],|r|r.get(0))?;
+        if overlap != 0 { return Err(Error::Busy); }
+        if tx.execute("UPDATE task SET state='running',sequence=sequence+1 WHERE id=?1 AND state='queued'",[id])? != 1 {
+            return Err(Error::Stale);
+        }
+        let (expected, actual): (i64,i64) = tx.query_row("SELECT resource_count,
+            (SELECT count(*) FROM reservation WHERE task_id=?1) FROM task WHERE id=?1",[id],
+            |r|Ok((r.get(0)?,r.get(1)?)))?;
+        if expected != actual { return Err(Error::Invariant); }
+        tx.commit()?;
+        Ok(Running { instance:self.instance, task_id:id })
+    }
+    pub fn request_cancel(&mut self, id: i64) -> Result<Task> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = task(&tx,id)?;
+        if previous.state == State::CancelRequested { tx.commit()?; return Ok(previous); }
+        if previous.state != State::Running { return Err(Error::Stale); }
+        tx.execute("UPDATE task SET state='cancel_requested',sequence=sequence+1 WHERE id=?1",[id])?;
+        let status=task(&tx,id)?;
+        tx.commit()?;
+        Ok(status)
+    }
+    /// Explicitly abandon a queued plan that cannot be claimed anymore. It
+    /// never launched through this adapter; a replacement requires a new plan.
+    pub fn abandon_queued(&mut self, id: i64) -> Result<Task> {
+        self.transition(id, &[State::Queued], State::Abandoned, None)
+    }
+    pub fn record_outcome(&mut self, running: Running, outcome: Outcome) -> Result<Task> {
+        if running.instance != self.instance { return Err(Error::NoPermit); }
+        let (state,evidence) = outcome.fields();
+        self.transition(running.task_id,&[State::Running,State::CancelRequested],state,evidence)
+    }
+    /// Call ONLY after a separate coordinator confirms that the original
+    /// executor is no longer able to write. UNKNOWN holds all reservations.
+    /// No recovery transition can ever return a ticket or Running capability.
+    pub fn reconcile_after_verification(&mut self, id: i64, outcome: Outcome) -> Result<Task> {
+        let (state,evidence) = outcome.fields();
+        self.transition(id,&[State::Running,State::CancelRequested,State::Paused,State::Unknown,State::Partial],state,evidence)
+    }
+    fn transition(&mut self,id:i64,allowed:&[State],next:State,evidence:Option<String>) -> Result<Task> {
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !allowed.contains(&task(&tx,id)?.state) { return Err(Error::Stale); }
+        tx.execute("UPDATE task SET state=?1,sequence=sequence+1,evidence=?2 WHERE id=?3",
+            params![next.name(),evidence,id])?;
+        let status=task(&tx,id)?;
+        if matches!(next,State::Completed|State::Failed|State::Canceled) &&
+            tx.query_row("SELECT count(*) FROM reservation WHERE task_id=?1",[id],|r|r.get::<_,i64>(0))? != 0 {
+            return Err(Error::Invariant);
+        }
+        tx.commit()?;
+        Ok(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn k(n:u8)->Key { Key([n;32]) }
+    fn confirmation(n:u8,resources:Vec<Key>)->Confirmation {
+        Confirmation { plan:k(n),dedup:k(n+32),fingerprint:k(n+64),repository:k(255),
+            intent:Intent::Stage,resources }
+    }
+    #[test]
+    fn duplicate_restart_and_resource_conflict_never_create_second_ticket() {
+        let root=tempfile::tempdir().unwrap(); let path=root.path().join("task.sqlite");
+        let mut l=Ledger::create_private(&path).unwrap();
+        let a=confirmation(1,vec![k(200)]);
+        let first=l.submit(&a).unwrap(); let id=first.task.id;
+        let mut other=Ledger::open_private(&path).unwrap();
+        assert!(other.submit(&a).unwrap().ticket.is_none());
+        let mut changed=a.clone(); changed.fingerprint=k(88);
+        assert!(matches!(other.submit(&changed),Err(Error::Conflict)));
+        let mut changed=a.clone(); changed.dedup=k(99);
+        assert!(matches!(l.submit(&changed),Err(Error::Conflict)));
+        let running=l.claim(first.ticket.unwrap()).unwrap();
+        let b=confirmation(2,vec![k(200),k(201)]);
+        let queued=other.submit(&b).unwrap();
+        assert!(matches!(other.claim(queued.ticket.unwrap()),Err(Error::Busy)));
+        assert_eq!(other.get(queued.task.id).unwrap().state,State::Queued);
+        assert!(other.submit(&b).unwrap().ticket.is_none());
+        assert_eq!(scalar(&l.db,"SELECT count(*) FROM reservation").unwrap(),1);
+        assert_eq!(l.request_cancel(id).unwrap().state,State::CancelRequested);
+        assert_eq!(l.record_outcome(running,Outcome::Unknown).unwrap().state,State::Unknown);
+        assert!(l.db.execute("DELETE FROM reservation",[]).is_err());
+        drop(l); drop(other);
+        let mut reopened=Ledger::open_private(&path).unwrap();
+        assert!(reopened.submit(&a).unwrap().ticket.is_none());
+        assert_eq!(scalar(&reopened.db,"SELECT count(*) FROM reservation").unwrap(),1);
+        assert_eq!(reopened.reconcile_after_verification(id,Outcome::Completed(k(220))).unwrap().state,State::Completed);
+        assert_eq!(scalar(&reopened.db,"SELECT count(*) FROM reservation").unwrap(),0);
+        assert_eq!(reopened.events(id).unwrap(),vec![(1,State::Queued),(2,State::Running),(3,State::CancelRequested),(4,State::Unknown),(5,State::Completed)]);
+        assert!(reopened.submit(&a).unwrap().ticket.is_none());
+    }
+    #[test]
+    fn queued_and_running_records_survive_dropped_executor_and_reject_unknown_schema() {
+        let root=tempfile::tempdir().unwrap(); let path=root.path().join("task.sqlite");
+        let a=confirmation(3,vec![k(200)]);
+        let b=confirmation(4,vec![k(201)]);
+        let (queued,running);
+        {
+            let mut l=Ledger::create_private(&path).unwrap();
+            let first=l.submit(&a).unwrap(); queued=first.task.id; drop(first.ticket);
+            let second=l.submit(&b).unwrap(); running=second.task.id;
+            drop(l.claim(second.ticket.unwrap()).unwrap());
+        }
+        assert!(Ledger::create_private(&path).is_err());
+        let mut l=Ledger::open_private(&path).unwrap();
+        assert_eq!(l.get(queued).unwrap().state,State::Queued);
+        assert_eq!(l.get(running).unwrap().state,State::Running);
+        assert!(l.submit(&a).unwrap().ticket.is_none());
+        assert!(l.submit(&b).unwrap().ticket.is_none());
+        assert_eq!(l.abandon_queued(queued).unwrap().state,State::Abandoned);
+        assert_eq!(scalar(&l.db,"SELECT count(*) FROM reservation").unwrap(),1);
+        let unknown=root.path().join("unknown.sqlite");
+        let mut options=std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        use std::io::Write;
+        options.open(&unknown).unwrap().write_all(b"not a database").unwrap();
+        let before=std::fs::read(&unknown).unwrap();
+        assert!(Ledger::open_private(&unknown).is_err());
+        assert_eq!(std::fs::read(&unknown).unwrap(),before);
+        drop(l);
+        // A private copy with missing safety triggers is rejected, not repaired.
+        let raw=Connection::open(&path).unwrap();
+        raw.execute_batch("DROP TRIGGER task_claim_resources").unwrap();
+        drop(raw);
+        assert!(matches!(Ledger::open_private(&path),Err(Error::UnknownSchema)));
+    }
+}

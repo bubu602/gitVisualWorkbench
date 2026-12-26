@@ -2,7 +2,7 @@
 name = "gitdock-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.81"
+rust-version = "1.101"
 publish = false
 
 [dependencies]
@@ -10,6 +10,7 @@ prost = "=0.13.5"
 tempfile = "=3.15.0"
 sysinfo = { version = "=0.33.1", default-features = false, features = ["system"] }
 fs2 = "=0.4.3"
+rusqlite = { version = "=0.39.0", default-features = false, features = ["bundled"] }
 cap-std = "=3.4.6"
 cap-fs-ext = "=3.4.6"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "sync", "time"] }
