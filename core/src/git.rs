@@ -103,6 +103,12 @@ struct ActiveWorktreePreview {
     seal: RawPairSeal,
 }
 struct WorktreePreviewSession { active: Option<ActiveWorktreePreview> }
+// Internal Unix entry point state. Holding an observation across pages lets
+// us compare against the original identity, including missing source paths.
+#[cfg(unix)]
+struct AttestedWorktreePreviewSession {
+    active: Option<(WorktreePreviewSession, Arc<crate::worktree_capture::AmbientSourceAbsence>)>,
+}
 struct WorktreePreviewPage {
     offset: usize,
     next_offset: usize,
@@ -943,7 +949,7 @@ impl Git {
         Ok(WorktreePreviewPage{offset:q.offset,next_offset:q.offset+rows.len(),total_rows,rows})
     }
 
-    async fn start_worktree_preview(&self,ctx:&Context,q:&WorktreePreviewRequest<'_>,cancel:Cancel)
+    async fn start_isolated_worktree_preview(&self,ctx:&Context,q:&WorktreePreviewRequest<'_>,cancel:Cancel)
         ->Result<(WorktreePreviewSession,WorktreePreviewPage)>{
         if q.offset!=0{return Err(invalid());}
         let started=Instant::now();
@@ -959,7 +965,7 @@ impl Git {
         Ok((WorktreePreviewSession{active:Some(active)},page))
     }
 
-    async fn continue_worktree_preview(&self,ctx:&Context,session:&mut WorktreePreviewSession,
+    async fn continue_isolated_worktree_preview(&self,ctx:&Context,session:&mut WorktreePreviewSession,
         q:&WorktreePreviewRequest<'_>,cancel:Cancel)->Result<WorktreePreviewPage>{
         // Consume the active seal BEFORE any await. Errors, task drops,
         // cancellation, malformed requests or stale observations permanently
@@ -977,6 +983,88 @@ impl Git {
         // Absolute monotonic TTL; never renewed by paging. No raw bytes or
         // output rows cached in the session. All prior diff limits apply.
         session.active=Some(active);
+        Ok(page)
+    }
+
+    #[cfg(unix)]
+    async fn recheck_preview_ambient(
+        &self,
+        sources: Arc<crate::worktree_capture::AmbientSourceAbsence>,
+        layout: &crate::worktree_capture::AttestedSystemLayout,
+        cancel: Cancel,
+    ) -> Result<()> {
+        let executable = self.exe.clone();
+        let layout = layout.clone();
+        tokio::task::spawn_blocking(move || {
+            sources.recheck(&executable, Some(&layout), std::env::vars_os, &cancel)
+        }).await.map_err(|_| failed())?
+    }
+
+    /// Internal entry point intended for a trusted installation provider.
+    /// The caller must supply an approved HOME and a currently registered
+    /// layout. Both are application inputs and stay outside the protocol.
+    #[cfg(unix)]
+    async fn start_attested_worktree_preview(
+        &self,
+        ctx: &Context,
+        q: &WorktreePreviewRequest<'_>,
+        approved_home: &Path,
+        layout: Option<&crate::worktree_capture::AttestedSystemLayout>,
+        cancel: Cancel,
+    ) -> Result<(AttestedWorktreePreviewSession, WorktreePreviewPage)> {
+        q.validate()?;
+        if q.offset != 0 {
+            return Err(invalid());
+        }
+        if *cancel.borrow() {
+            return Err(canceled());
+        }
+        let started = Instant::now();
+        let layout = layout.ok_or_else(unsupported)?;
+        let executable = self.exe.clone();
+        let approved_home = approved_home.to_path_buf();
+        let layout_for_worker = layout.clone();
+        let worker_cancel = cancel.clone();
+        let sources = Arc::new(tokio::task::spawn_blocking(move || {
+            crate::worktree_capture::AmbientSourceAbsence::capture(
+                &approved_home, &executable, Some(&layout_for_worker),
+                std::env::vars_os, &worker_cancel,
+            )
+        }).await.map_err(|_| failed())??);
+        if started.elapsed() >= WORKTREE_PREVIEW_TTL {
+            return Err(stale_worktree_preview());
+        }
+        let (mut preview, page) =
+            Box::pin(self.start_isolated_worktree_preview(ctx, q, cancel.clone())).await?;
+        let active = preview.active.as_mut().ok_or_else(stale_worktree_preview)?;
+        active.started = started;
+        active.check(ctx, q, &cancel)?;
+        self.recheck_preview_ambient(sources.clone(), layout, cancel.clone()).await?;
+        active.check(ctx, q, &cancel)?;
+        Ok((AttestedWorktreePreviewSession { active: Some((preview, sources)) }, page))
+    }
+
+    #[cfg(unix)]
+    async fn continue_attested_worktree_preview(
+        &self,
+        ctx: &Context,
+        session: &mut AttestedWorktreePreviewSession,
+        q: &WorktreePreviewRequest<'_>,
+        layout: Option<&crate::worktree_capture::AttestedSystemLayout>,
+        cancel: Cancel,
+    ) -> Result<WorktreePreviewPage> {
+        // Retire all evidence across an error or dropped task, including
+        // failures that occur after computing a page.
+        let (mut preview, sources) = session.active.take().ok_or_else(stale_worktree_preview)?;
+        q.validate()?;
+        preview.active.as_ref().ok_or_else(stale_worktree_preview)?.check(ctx, q, &cancel)?;
+        let layout = layout.ok_or_else(stale_worktree_preview)?;
+        self.recheck_preview_ambient(sources.clone(), layout, cancel.clone()).await?;
+        let page =
+            Box::pin(self.continue_isolated_worktree_preview(ctx, &mut preview, q, cancel.clone())).await?;
+        self.recheck_preview_ambient(sources.clone(), layout, cancel.clone()).await?;
+        preview.active.as_ref().ok_or_else(stale_worktree_preview)?.check(ctx, q, &cancel)?;
+        session.active = Some((preview, sources));
         Ok(page)
     }
 
@@ -1552,16 +1640,32 @@ mod tests {
                 key,generation:42,offset:0,limit:2};
             let next=WorktreePreviewRequest{offset:2,..first};
             let before=snapshot(dir);
-            let (mut session,page)=git.start_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
+            #[cfg(unix)]
+            {
+                // A real staged/worktree pair must still be ineligible
+                // through the attested entry point without a trusted build
+                // mapping. No fixture invents a mapping for the real git.
+                assert!(matches!(
+                    Box::pin(git.start_attested_worktree_preview(&ctx, &first, dir, None, cancel.clone())).await,
+                    Err(f) if f.code == ErrorCode::Unsupported as i32
+                ));
+                let mut retired = AttestedWorktreePreviewSession { active: None };
+                assert!(matches!(
+                    Box::pin(git.continue_attested_worktree_preview(&ctx, &mut retired, &next, None, cancel.clone())).await,
+                    Err(f) if f.code == ErrorCode::StaleContext as i32
+                ));
+                assert_eq!(snapshot(dir),before);
+            }
+            let (mut session,page)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
             assert_eq!((page.offset,page.next_offset,page.total_rows),(0,2,4));
             assert_eq!(page.rows[0].display_text.as_deref(),Some("old"));
             let started=session.active.as_ref().unwrap().started;
-            let page=git.continue_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await.unwrap();
+            let page=git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await.unwrap();
             assert_eq!((page.offset,page.next_offset,page.total_rows),(2,4,4));
             assert_eq!(page.rows[0].display_text.as_deref(),Some("new"));
             assert_eq!(page.rows[1].ending,selection::LineEnding::NoFinalNewline);
             let end=WorktreePreviewRequest{offset:4,..first};
-            let page=git.continue_worktree_preview(&ctx,&mut session,&end,cancel.clone()).await.unwrap();
+            let page=git.continue_isolated_worktree_preview(&ctx,&mut session,&end,cancel.clone()).await.unwrap();
             assert!(page.rows.is_empty());assert_eq!(page.next_offset,4);
             assert_eq!(session.active.as_ref().unwrap().started,started);
             assert_eq!(snapshot(dir),before);
@@ -1569,36 +1673,36 @@ mod tests {
             // Different bytes at the same path and same length, even if a
             // later read restored old bytes, must not resurrect a failed page.
             fs::write(&file,b"NEW\r\nlast").unwrap();let changed=snapshot(dir);
-            assert!(matches!(git.continue_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
+            assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::StaleContext as i32));
             assert_eq!(snapshot(dir),changed);
             fs::write(&file,live).unwrap();
-            assert!(matches!(git.continue_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
+            assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::StaleContext as i32));
 
             // Identical bytes on another ordinary file identity are stale.
-            let (mut session,_)=git.start_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
+            let (mut session,_)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
             let replacement=dir.join("replacement");
             fs::write(&replacement,live).unwrap();
             fs::remove_file(&file).unwrap();fs::rename(&replacement,&file).unwrap();
             let changed=snapshot(dir);
-            assert!(matches!(git.continue_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
+            assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::StaleContext as i32));
             assert_eq!(snapshot(dir),changed);
 
             // Even a harmless config comment leaves effective isolated
             // policy unchanged, but the evidence seal must change.
-            let (mut session,_)=git.start_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
+            let (mut session,_)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
             let config_path=dir.join(".git/config");let config=fs::read(&config_path).unwrap();
             let mut changed_config=config.clone();changed_config.extend_from_slice(b"\n# changed comment\n");
             fs::write(&config_path,&changed_config).unwrap();let changed=snapshot(dir);
-            assert!(matches!(git.continue_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
+            assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::StaleContext as i32));
             assert_eq!(snapshot(dir),changed);fs::write(&config_path,&config).unwrap();
 
-            let (mut session,_)=git.start_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
+            let (mut session,_)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
             let attr=dir.join("nested/.gitattributes");fs::write(&attr,b"").unwrap();let changed=snapshot(dir);
-            assert!(matches!(git.continue_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
+            assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::StaleContext as i32));
             assert_eq!(snapshot(dir),changed);fs::remove_file(attr).unwrap();
 
@@ -1613,39 +1717,39 @@ mod tests {
                 (WorktreePreviewRequest{offset:5,..next},ErrorCode::InvalidRequest),
             ]{
                 let before=snapshot(dir);
-                let (mut session,_)=git.start_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
-                assert!(matches!(git.continue_worktree_preview(&ctx,&mut session,&bad,cancel.clone()).await,
+                let (mut session,_)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
+                assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&bad,cancel.clone()).await,
                     Err(f) if f.code==expected as i32));
                 assert!(session.active.is_none());assert_eq!(snapshot(dir),before);
             }
             let before=snapshot(dir);
-            let (mut session,_)=git.start_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
+            let (mut session,_)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
             session.active.as_mut().unwrap().started=Instant::now().checked_sub(WORKTREE_PREVIEW_TTL).unwrap();
-            assert!(matches!(git.continue_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
+            assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::StaleContext as i32));
             assert!(session.active.is_none());
-            let (mut session,_)=git.start_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
+            let (mut session,_)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
             let (_sender,stopped)=watch::channel(true);
-            assert!(matches!(git.continue_worktree_preview(&ctx,&mut session,&next,stopped).await,
+            assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&next,stopped).await,
                 Err(f) if f.code==ErrorCode::Canceled as i32));
             assert!(session.active.is_none());assert_eq!(snapshot(dir),before);
 
-            let (mut session,_)=git.start_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
+            let (mut session,_)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
             let lock=dir.join(".git/index.lock");fs::write(&lock,b"fixture lock").unwrap();
             let changed=snapshot(dir);
-            assert!(matches!(git.continue_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
+            assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::Busy as i32));
             assert!(session.active.is_none());assert_eq!(snapshot(dir),changed);
             fs::remove_file(lock).unwrap();
             // Actual source index change: capture the new snapshot, but do
             // not read live bytes or reuse a page from the old snapshot.
-            let (mut session,_)=git.start_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
+            let (mut session,_)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
             fixture_git(dir,&["--literal-pathspecs","add","--","nested/file.txt"]);
             let changed=snapshot(dir);
-            assert!(matches!(git.continue_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
+            assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::StaleContext as i32));
             assert!(session.active.is_none());assert_eq!(snapshot(dir),changed);
-            assert!(matches!(git.start_worktree_preview(&ctx,&first,cancel.clone()).await,
+            assert!(matches!(git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::StaleContext as i32));
         }
     }
