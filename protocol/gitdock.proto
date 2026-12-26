@@ -145,6 +145,7 @@ message FilePreview {
   uint32 offset = 6; uint32 next_offset = 7; uint32 total_edits = 8;
   repeated FilePreviewLine lines = 9;
   bool metadata_only = 10; string notice = 11;
+  bool cached_page = 12; // page served from current presentation-only snapshot
 }
 message CancelAccepted { uint64 target_request_id = 1; bool accepted = 2; }
 enum ErrorCode {

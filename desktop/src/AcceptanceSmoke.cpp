@@ -197,7 +197,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
              p->set_base_oid(detailBase);p->set_path_key("tracked.txt");p->set_limit(1);
              send(std::move(q),"file_preview_first");}break;
         case 10:
-            if(!r.has_file_preview()||r.file_preview().metadata_only()||r.file_preview().tree_id()!=tree||
+            if(!r.has_file_preview()||r.file_preview().metadata_only()||r.file_preview().cached_page()||r.file_preview().tree_id()!=tree||
                r.file_preview().oid()!=head||r.file_preview().base_oid()!=detailBase||!r.file_preview().has_change()||
                r.file_preview().change().path_key()!="tracked.txt"||r.file_preview().lines_size()!=1||
                r.file_preview().lines(0).added()||r.file_preview().lines(0).display_text()!="one"||
@@ -209,7 +209,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
              p->set_base_oid(detailBase);p->set_path_key("tracked.txt");p->set_limit(1);p->set_offset(1);
              p->set_snapshot_id(previewSnapshot);send(std::move(q),"file_preview_second");}break;
         case 11:
-            if(!r.has_file_preview()||r.file_preview().snapshot_id()!=previewSnapshot||r.file_preview().lines_size()!=1||
+            if(!r.has_file_preview()||!r.file_preview().cached_page()||r.file_preview().snapshot_id()!=previewSnapshot||r.file_preview().lines_size()!=1||
                !r.file_preview().lines(0).added()||r.file_preview().lines(0).display_text()!="two"||
                !previewModel->append(r.file_preview())||previewModel->rowCount()!=1){
                 finish(false,"file preview second page/model failed");return;

@@ -4,11 +4,13 @@ use crate::{cache_lease, staged_index, selection};
 use crate::process_isolation;
 use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, FilePreview, FilePreviewQuery, FilePreviewLine, PreviewLineKind, PreviewLineEnding, HistoryBatch, HistoryTiming, Repository, Revision, StagedChangeKind, StagedFile, StagedList};
 use sha2::{Digest, Sha256};
+use prost::Message;
 use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, sync::Arc, time::{Duration,Instant}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::Command, sync::watch};
 
 const OUTPUT_LIMIT: usize = 512 * 1024;
 const PREVIEW_BLOB_LIMIT: usize = 4 * 1024 * 1024;
+const PREVIEW_PRESENTATION_LIMIT: usize = 2 * 1024 * 1024;
 const STDERR_LIMIT: usize = 32 * 1024;
 const PAGE_MAX: u32 = 200;
 pub const HISTORY_MAX: u32 = 5_000;
@@ -29,10 +31,29 @@ fn unsupported() -> Failure { failure(ErrorCode::Unsupported, "当前仓库格�
 #[derive(Clone)]
 pub struct Git { exe: PathBuf, pub version: String }
 #[derive(Clone)]
-pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String, index: Option<Arc<PrivateIndex>> }
+pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String, index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>> }
+// One immutable, presentation-only cache per open context. FilePreviewLine
+// contains masked/truncated display content, never raw blob bytes or a patch.
+// Do not derive Debug or serialize the cache as a whole.
+struct PreviewCache { header:FilePreview, requested_base:String, rows:Vec<FilePreviewLine>, identity:[(u64,u64);3] }
+impl PreviewCache {
+    fn page(&self,q:&FilePreviewQuery,cached:bool)->Result<FilePreview>{
+        let change=self.header.change.as_ref().ok_or_else(failed)?;
+        if q.tree_id!=self.header.tree_id||q.oid!=self.header.oid||
+            (q.base_oid!=self.requested_base&&q.base_oid!=self.header.base_oid)||
+            q.path_key!=change.path_key||(!q.snapshot_id.is_empty()&&q.snapshot_id!=self.header.snapshot_id){
+            return Err(failure(ErrorCode::StaleContext,"文件差异快照不匹配，请重新读取"));
+        }
+        let start=q.offset as usize;if start>self.rows.len(){return Err(invalid());}
+        let end=(start+q.limit as usize).min(self.rows.len());
+        let mut page=self.header.clone();page.offset=q.offset;page.next_offset=end as u32;
+        page.lines=self.rows[start..end].to_vec();page.cached_page=cached;Ok(page)
+    }
+}
 impl Context {
     pub(crate) fn cwd(&self) -> &Path { &self.cwd }
     pub fn discard_index(&mut self) { self.index = None; }
+    pub fn discard_preview(&mut self){self.preview=None;}
     /// Main loop calls only after a quiet interval. The worker holds a clone
     /// of this specific index; it cannot affect a newly opened context.
     pub fn schedule_index_idle(&self) {
@@ -251,7 +272,7 @@ impl Git {
             root: path_string(&root)?, git_dir: path_string(&git_dir)?, common_dir: path_string(&common_dir)?,
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
-        Ok(Context { repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None })
+        Ok(Context { repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
@@ -512,10 +533,10 @@ impl Git {
         Ok(selection::Blob::Regular { mode, bytes })
     }
 
-    /// GD-025 first increment: read-only, non-context edit lines from an
-    /// immutable commit comparison. A fresh, private capture for each page
-    /// trades extra Git calls for no long-lived raw blob cache in the core.
-    pub async fn file_preview(&self, ctx: &Context, q: &FilePreviewQuery, cancel: Cancel)
+    /// GD-025: first page captures immutable objects in a private repo.
+    /// Subsequent pages use a single bounded session-local presentation
+    /// snapshot, without keeping raw blobs or re-running Git diff.
+    pub async fn file_preview(&self, ctx: &mut Context, q: &FilePreviewQuery, cancel: Cancel)
         -> Result<FilePreview> {
         if q.limit == 0 || q.limit > PAGE_MAX || q.offset > 20_000 ||
             q.path_key.is_empty() || q.path_key.len() > 4096 || q.path_key.contains(&0) ||
@@ -524,6 +545,16 @@ impl Git {
             return Err(invalid());
         }
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let identity=preview_context_identity(ctx)?;
+        if !q.snapshot_id.is_empty(){
+            let cached=ctx.preview.as_ref().ok_or_else(||failure(ErrorCode::StaleContext,"差异快照已清除，请重新读取"))?;
+            if cached.identity!=identity{return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+            let page=cached.page(q,true)?;
+            self.check_context(ctx,&q.tree_id,&cancel).await?;
+            if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+            return Ok(page);
+        }
+        ctx.discard_preview();
         let revision = self.revision(ctx,&q.oid,&cancel).await?;
         let base = if q.base_oid.is_empty() { revision.parents.first().cloned().unwrap_or_default() }
             else { self.revision(ctx,&q.base_oid,&cancel).await?.oid };
@@ -547,10 +578,12 @@ impl Git {
             digest.update((v.len() as u64).to_be_bytes()); digest.update(v);
         }
         digest.update(change.old_mode.to_be_bytes()); digest.update(change.new_mode.to_be_bytes());
+        // Unique newly allocated cache directory name adds an observation
+        // nonce, so a token from an evicted/re-opened comparison is invalid
+        // even if both commits and raw path happen to be unchanged.
+        let nonce=private.file_name().and_then(|s|s.to_str()).ok_or_else(failed)?;
+        digest.update(nonce.as_bytes());
         let snapshot_id = format!("{:x}",digest.finalize());
-        if !q.snapshot_id.is_empty() && q.snapshot_id != snapshot_id {
-            return Err(failure(ErrorCode::StaleContext,"文件差异快照不匹配，请重新读取"));
-        }
         let mut page = FilePreview { tree_id:q.tree_id.clone(), oid:revision.oid.clone(), base_oid:base,
             change:Some(change.clone()),snapshot_id:snapshot_id.clone(),offset:q.offset,..Default::default() };
         let metadata = |mut p: FilePreview, notice: &str| -> Result<FilePreview> {
@@ -647,9 +680,9 @@ impl Git {
             },
             Err(_)=>return Err(failed()),
         };
-        let edits=snapshot.preview(&binding,q.offset as usize,q.limit as usize).map_err(|_|invalid())?;
-        page.total_edits=edits.total_edits as u32; page.next_offset=edits.next_offset as u32;
-        page.lines=edits.lines.into_iter().map(|v|FilePreviewLine{
+        let edits=snapshot.into_presentation().map_err(|_|failed())?;
+        drop(patch);drop(raw_patch); // raw content must not enter the cache
+        let rows:Vec<_>=edits.into_iter().map(|v|FilePreviewLine{
             hunk:v.id.hunk, added:v.id.side==selection::Side::Add,ordinal:v.id.ordinal,
             source_line:v.source_line, ending:match v.ending {
                 selection::LineEnding::Lf=>PreviewLineEnding::PreviewLf,
@@ -664,9 +697,35 @@ impl Git {
             display_text:v.display_text.unwrap_or_default(),truncated:v.truncated,
             escaped_controls:v.escaped_controls,whitespace_only_hunk:v.whitespace_only_hunk,
         }).collect();
+        let encoded=rows.iter().try_fold(0usize,|n,row|n.checked_add(row.encoded_len()));
+        if encoded.is_none_or(|n|n>PREVIEW_PRESENTATION_LIMIT){
+            self.check_context(ctx,&q.tree_id,&cancel).await?;
+            return metadata(page,"差异展示缓存超过 2 MiB 编码预算：仅显示元数据。");
+        }
+        page.total_edits=rows.len() as u32;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
-        Ok(page)
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+        let cached=Arc::new(PreviewCache{header:page,requested_base:q.base_oid.clone(),rows,identity});
+        let first=cached.page(q,false)?;ctx.preview=Some(cached);Ok(first)
     }
+}
+
+// A canonical path is not an inode/file identity: an external process may
+// replace an entire repository at the same path between cached pages.
+fn preview_context_identity(ctx:&Context)->Result<[(u64,u64);3]>{
+    use cap_fs_ext::MetadataExt as CapMetadataExt;
+    use cap_std::{ambient_authority,fs::Dir};
+    let stale=||failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开");
+    let mut identity=[(0,0);3];
+    for (i,path) in [&ctx.repo.root,&ctx.repo.git_dir,&ctx.repo.common_dir].into_iter().enumerate(){
+        let path=Path::new(path);
+        if path.canonicalize().map_err(|_|stale())?!=path{return Err(stale());}
+        let dir=Dir::open_ambient_dir(path,ambient_authority()).map_err(|_|stale())?;
+        let md=dir.dir_metadata().map_err(|_|stale())?;
+        if !md.is_dir(){return Err(stale());}
+        identity[i]=(CapMetadataExt::dev(&md),CapMetadataExt::ino(&md));
+    }
+    Ok(identity)
 }
 
 fn elapsed_us(started:Instant)->u64 { started.elapsed().as_micros().min(u64::MAX as u128) as u64 }

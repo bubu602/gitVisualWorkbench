@@ -335,15 +335,25 @@ impl Snapshot {
     pub fn preview(&self, binding: &Binding, offset: usize, limit: usize) -> Result<PreviewPage,Error> {
         if binding!=&self.binding {return Err(Error::Stale);}
         if limit==0||limit>PREVIEW_PAGE_MAX||offset>self.edits {return Err(Error::Limit);}
-        let a=blob_lines(&self.old)?;
-        let b=blob_lines(&self.new)?;
         let next_offset=(offset+limit).min(self.edits);
-        let lines=self.hunks.iter().flat_map(|h|h.edits.iter().map(move|e|(h,e)))
-            .skip(offset).take(next_offset-offset).map(|(h,e)| {
+        let lines=self.render_range(offset,next_offset-offset)?;
+        Ok(PreviewPage {binding:self.binding.clone(),offset,next_offset,total_edits:self.edits,lines})
+    }
+
+    fn render_range(&self,offset:usize,count:usize)->Result<Vec<PreviewLine>,Error>{
+        let a=blob_lines(&self.old)?;let b=blob_lines(&self.new)?;
+        Ok(self.hunks.iter().flat_map(|h|h.edits.iter().map(move|e|(h,e)))
+            .skip(offset).take(count).map(|(h,e)| {
                 let raw=match e.id.side {Side::Remove=>a[e.line],Side::Add=>b[e.line]};
                 display_row(raw,self.mask_all,e,h.whitespace_only)
-            }).collect();
-        Ok(PreviewPage {binding:self.binding.clone(),offset,next_offset,total_edits:self.edits,lines})
+            }).collect())
+    }
+    /// Consume a read-only snapshot to materialize presentation rows only.
+    /// This method is internal and never changes the IPC page limit; the raw
+    /// blobs and their selection-capable state are dropped before caching.
+    pub(crate) fn into_presentation(self)->Result<Vec<PreviewLine>,Error>{
+        if self.binding.intent!=Intent::ReadOnly{return Err(Error::Unsupported);}
+        self.render_range(0,self.edits)
     }
 
     /// Recheck the actual byte snapshots AND binding before combining lines.
