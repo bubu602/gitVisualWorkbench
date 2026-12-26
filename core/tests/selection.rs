@@ -1,6 +1,6 @@
 //! All Git mutations in this test occur in directories allocated by TempDir.
 //! No user path or production GitDock write API is involved.
-use gitdock_core::selection::{Binding, Blob, EditId, Error, Intent, Side, Snapshot};
+use gitdock_core::selection::{Binding, Blob, DisplayKind, EditId, Error, Intent, LineEnding, Side, Snapshot};
 use std::{io::Write, path::Path, process::{Command, Output, Stdio}};
 
 fn text(bytes: &[u8]) -> Blob { Blob::Regular { mode: 0o100644, bytes: bytes.to_vec() } }
@@ -167,4 +167,85 @@ fn rejects_binary_big_modes_unknown_diff_and_mismatched_context() {
     let at = bad_range.windows(5).position(|w| w == b"@@ -3").unwrap();
     bad_range[at + 4] = b'9';
     assert_eq!(parse(old, new, &bad_range), Error::InvalidDiff);
+}
+
+
+#[test]
+fn paged_preview_keeps_raw_ids_line_numbers_endings_and_masking() {
+    let temp=tempfile::tempdir().unwrap();
+    let old=text(b"alpha \t\r\nkeep\npassword=fixture-before\r\nkeep2\nlast");
+    let new=text(b"alpha\r\nkeep\npassword=fixture-after\r\nkeep2\nlast+");
+    let bind=binding(Intent::Stage,"secret-path-fixture.txt");
+    let patch=diff(temp.path(),&old,&new);
+    let snapshot=Snapshot::parse(bind.clone(),old.clone(),new.clone(),&patch).unwrap();
+    let ids:Vec<_>=snapshot.edit_ids().collect();
+    let mut offset=0;
+    let mut rows=Vec::new();
+    while offset<ids.len() {
+        let page=snapshot.preview(&bind,offset,1).unwrap();
+        assert_eq!(page.binding,bind);
+        assert_eq!(page.total_edits,ids.len());
+        assert_eq!(page.offset,offset);
+        assert_eq!(page.lines.len(),1);
+        assert_eq!(page.next_offset,offset+1);
+        rows.extend(page.lines);
+        offset+=1;
+    }
+    assert_eq!(rows.iter().map(|r|r.id).collect::<Vec<_>>(),ids);
+    assert_eq!(rows.len(),6);
+    let all=snapshot.preview(&bind,0,200).unwrap();
+    assert_eq!(all.lines,rows);
+    assert!(snapshot.preview(&bind,ids.len(),1).unwrap().lines.is_empty());
+    assert_eq!(snapshot.preview(&bind,0,201),Err(Error::Limit));
+    let mut stale=bind.clone();stale.generation+=1;
+    assert_eq!(snapshot.preview(&stale,0,1),Err(Error::Stale));
+    for row in &rows[..2] {
+        assert_eq!(row.source_line,1);
+        assert_eq!(row.ending,LineEnding::CrLf);
+        assert!(row.whitespace_only_hunk);
+        assert_eq!(row.kind,DisplayKind::Text);
+    }
+    assert_eq!(rows[0].display_text.as_deref(),Some("alpha \\t"));
+    assert!(rows[0].escaped_controls);
+    for row in &rows[2..4] {
+        assert_eq!(row.source_line,3);
+        assert_eq!(row.kind,DisplayKind::Masked);
+        assert!(row.display_text.is_none());
+        assert!(!row.whitespace_only_hunk);
+    }
+    for row in &rows[4..] {
+        assert_eq!(row.source_line,5);
+        assert_eq!(row.ending,LineEnding::NoFinalNewline);
+    }
+    // A filtered view does not renumber or modify the underlying edit IDs.
+    let visible:Vec<_>=rows.iter().filter(|r|!r.whitespace_only_hunk).map(|r|r.id).collect();
+    assert_eq!(visible,ids[2..]);
+    let plan=snapshot.plan(&bind,&old,&new,&ids).unwrap();
+    assert_eq!(plan.result,new);
+    let logged=format!("{snapshot:?} {plan:?} {all:?}");
+    assert!(!logged.contains("fixture-before"));
+    assert!(!logged.contains("fixture-after"));
+    assert!(!logged.contains("secret-path-fixture"));
+    assert!(!logged.contains("last+"));
+}
+
+#[test]
+fn preview_masks_private_key_context_and_degrades_non_utf8_and_long_lines() {
+    let temp=tempfile::tempdir().unwrap();
+    let bind=binding(Intent::Unstage,"fixture");
+    let old=text(b"-----BEGIN PRIVATE KEY-----\nabcde\n-----END PRIVATE KEY-----\n");
+    let new=text(b"-----BEGIN PRIVATE KEY-----\nchanged\n-----END PRIVATE KEY-----\n");
+    let snapshot=Snapshot::parse(bind.clone(),old.clone(),new.clone(),&diff(temp.path(),&old,&new)).unwrap();
+    assert!(snapshot.preview(&bind,0,10).unwrap().lines.iter().all(|r|r.kind==DisplayKind::Masked&&r.display_text.is_none()));
+    let old=text(b"old\xff\nunchanged\n");
+    let mut data=b"new\xff\nunchanged\n".to_vec();
+    data.extend_from_slice(&vec![b'x';300]);data.push(b'\n');
+    let new=text(&data);
+    let snapshot=Snapshot::parse(bind.clone(),old.clone(),new.clone(),&diff(temp.path(),&old,&new)).unwrap();
+    let rows=snapshot.preview(&bind,0,10).unwrap().lines;
+    assert_eq!(rows.iter().filter(|r|r.kind==DisplayKind::NonUtf8&&r.display_text.is_none()).count(),2);
+    let long=rows.iter().find(|r|r.truncated).unwrap();
+    assert_eq!(long.display_text.as_ref().unwrap().chars().count(),240);
+    let ids:Vec<_>=snapshot.edit_ids().collect();
+    assert_eq!(snapshot.plan(&bind,&old,&new,&ids).unwrap().result,new);
 }

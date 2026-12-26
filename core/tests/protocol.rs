@@ -500,3 +500,50 @@ fn staged_summary_never_freshens_source_split_index() {
         assert_unchanged(&before,dir);
     }
 }
+
+#[test]
+fn commit_detail_isolated_from_split_index_and_worktree_attributes() {
+    use std::time::{Duration,SystemTime};
+    for format in ["sha1","sha256"] {
+        let d=TempDir::new().unwrap();let dir=d.path();
+        git(dir,&["init","-q","-b","main",&format!("--object-format={format}")]);
+        git(dir,&["config","user.name","Fixture"]);git(dir,&["config","user.email","fixture@example.invalid"]);
+        git(dir,&["config","core.autocrlf","false"]);git(dir,&["config","commit.gpgsign","false"]);
+        std::fs::write(dir.join("attrs.txt"),b"old\n").unwrap();
+        git(dir,&["add","attrs.txt"]);git(dir,&["commit","-qm","first"]);
+        let first=oid(dir);
+        std::fs::write(dir.join("attrs.txt"),b"new\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"),b"attrs.txt -diff\n").unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","second"]);
+        let second=oid(dir);
+        // The live worktree attributes disagree with both the committed target
+        // and the split index. Only the requested destination commit matters.
+        std::fs::write(dir.join(".gitattributes"),b"attrs.txt diff\n").unwrap();
+        git(dir,&["update-index","--split-index"]);
+        let mut shared=Vec::new();
+        for entry in std::fs::read_dir(dir.join(".git")).unwrap() {
+            let path=entry.unwrap().path();
+            if path.file_name().unwrap().to_string_lossy().starts_with("sharedindex.") {
+                let f=std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH+Duration::from_secs(1_600_000_000))).unwrap();
+                shared.push((path.clone(),std::fs::metadata(&path).unwrap().modified().unwrap()));
+            }
+        }
+        assert!(!shared.is_empty());
+        let before=snapshot(dir);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true) else {panic!("split open failed")};
+        let query=|to:&str,from:&str|Action::Detail(Detail{tree_id:repo.tree_id.clone(),oid:to.into(),base_oid:from.into()});
+        let Reply::Detail(forward)=c.call(query(&second,&first)) else {panic!("isolated forward detail failed")};
+        assert!(forward.stats_available);
+        assert!(forward.files.iter().find(|p|p.path_key==b"attrs.txt").unwrap().binary);
+        let Reply::Detail(reverse)=c.call(query(&first,&second)) else {panic!("isolated reverse detail failed")};
+        assert!(reverse.stats_available);
+        let stats=reverse.files.iter().find(|p|p.path_key==b"attrs.txt").unwrap();
+        assert!(!stats.binary);assert_eq!((stats.added,stats.deleted),(1,1));
+        for (p,modified) in shared {
+            assert_eq!(std::fs::metadata(p).unwrap().modified().unwrap(),modified,"commit detail freshened a source shared index");
+        }
+        assert_unchanged(&before,dir);
+    }
+}

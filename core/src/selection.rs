@@ -3,12 +3,16 @@
 //! The caller must obtain the two actual layer snapshots and a fresh comparison
 //! before using a plan. A later transaction must recheck them under its lock.
 
+use std::fmt;
+
 const BLOB_MAX: usize = 4 * 1024 * 1024;
 const DIFF_MAX: usize = 512 * 1024; // Existing core stdout budget.
 const LINE_MAX: usize = 64 * 1024;
 const LINES_MAX: usize = 100_000;
 const EDITS_MAX: usize = 20_000;
 const PATH_MAX: usize = 8192;
+const PREVIEW_PAGE_MAX: usize = 200;
+const DISPLAY_CHARS_MAX: usize = 240;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error { Stale, Unsupported, Limit, InvalidDiff, InvalidSelection, NoChange }
@@ -20,7 +24,7 @@ pub enum Intent { Stage, Unstage }
 
 /// Opaque repository/session snapshot identifiers supplied by the trusted core.
 /// Path bytes are for identity only: this module never constructs a path.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Binding {
     pub repository: String,
     pub snapshot: String,
@@ -32,7 +36,7 @@ pub struct Binding {
 /// The caller must reject filters/conversions, conflicts, type changes,
 /// unsupported attributes and untrusted worktrees before collecting raw bytes.
 /// Absence is deliberately distinct from a present empty regular file.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum Blob {
     Missing,
     Regular { mode: u32, bytes: Vec<u8> },
@@ -55,7 +59,37 @@ pub struct EditId { pub hunk: u32, pub side: Side, pub ordinal: u32 }
 #[derive(Clone, Copy, Debug)]
 struct Edit { id: EditId, line: usize }
 #[derive(Debug)]
-struct Hunk { old_start: usize, old_end: usize, edits: Vec<Edit> }
+struct Hunk { old_start: usize, old_end: usize, edits: Vec<Edit>, whitespace_only: bool }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LineEnding { Lf, CrLf, NoFinalNewline }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisplayKind { Text, Masked, NonUtf8 }
+
+/// A presentation-only row. The side and original line number, not the
+/// visible text, identify the source line. No raw bytes or patch are exposed.
+#[derive(Clone, Eq, PartialEq)]
+pub struct PreviewLine {
+    pub id: EditId,
+    pub source_line: u32,
+    pub ending: LineEnding,
+    pub kind: DisplayKind,
+    pub display_text: Option<String>,
+    pub truncated: bool,
+    pub escaped_controls: bool,
+    /// True only for equal-length paired hunks with equivalent bytes after
+    /// ignoring ASCII whitespace. A view may hide these rows, but the
+    /// selected IDs, raw patch, and underlying plan must not change.
+    pub whitespace_only_hunk: bool,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreviewPage {
+    pub binding: Binding,
+    pub offset: usize,
+    pub next_offset: usize,
+    pub total_edits: usize,
+    pub lines: Vec<PreviewLine>,
+}
 
 /// A computed result is not permission to write or a reusable patch.
 #[derive(Debug, Eq, PartialEq)]
@@ -64,13 +98,46 @@ pub struct Plan {
     pub result: Blob,
 }
 
-#[derive(Debug)]
 pub struct Snapshot {
     binding: Binding,
     old: Blob,
     new: Blob,
     hunks: Vec<Hunk>,
     edits: usize,
+    mask_all: bool,
+}
+
+// Error/debug output must not accidentally serialize source content, raw
+// path bytes or display strings. Keep only shape, counts and nonsecret enums.
+impl fmt::Debug for Binding {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
+        f.debug_struct("Binding").field("generation",&self.generation).field("intent",&self.intent)
+            .field("path_bytes",&self.path_key.len()).finish_non_exhaustive()
+    }
+}
+impl fmt::Debug for Blob {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
+        match self {
+            Self::Missing=>f.write_str("Missing"),
+            Self::Regular{mode,bytes}=>f.debug_struct("Regular").field("mode",mode)
+                .field("byte_count",&bytes.len()).finish_non_exhaustive(),
+        }
+    }
+}
+impl fmt::Debug for Snapshot {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
+        f.debug_struct("Snapshot").field("binding",&self.binding).field("old",&self.old)
+            .field("new",&self.new).field("hunk_count",&self.hunks.len())
+            .field("edit_count",&self.edits).finish_non_exhaustive()
+    }
+}
+impl fmt::Debug for PreviewLine {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
+        f.debug_struct("PreviewLine").field("id",&self.id).field("source_line",&self.source_line)
+            .field("ending",&self.ending).field("kind",&self.kind).field("truncated",&self.truncated)
+            .field("escaped_controls",&self.escaped_controls).field("whitespace_only_hunk",&self.whitespace_only_hunk)
+            .finish_non_exhaustive()
+    }
 }
 
 fn binding_valid(binding: &Binding) -> bool {
@@ -131,6 +198,57 @@ fn hunk_ranges(line: &[u8]) -> Result<((usize, usize), (usize, usize)), Error> {
         return Err(Error::InvalidDiff);
     }
     Ok((lhs, rhs))
+}
+
+fn contains_ascii_case(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+fn sensitive_line(bytes: &[u8]) -> bool {
+    // Conservative hints, not a complete secret detector. Mask the complete
+    // row before truncating; a secret beyond the display limit must not leak.
+    if [b"password".as_slice(), b"passwd", b"secret", b"token", b"authorization",
+        b"api_key", b"api-key", b"apikey", b"credential", b"private key",
+        b"bearer ", b"https://", b"http://"].iter().any(|p|contains_ascii_case(bytes,p)) {
+        return true;
+    }
+    // Catch a class of unlabeled tokens. Long ordinary identifiers can be
+    // false positives; never claim that an unmasked row contains no secret.
+    let mut run=0usize;
+    let mut letters=false;
+    let mut digits=false;
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || b"-_+/=".contains(&byte) {
+            run+=1;
+            letters|=byte.is_ascii_alphabetic();
+            digits|=byte.is_ascii_digit();
+            if run>=32 && letters && digits {return true;}
+        } else {run=0;letters=false;digits=false;}
+    }
+    false
+}
+fn display_row(raw: &[u8], mask_all: bool, edit: &Edit, whitespace_only: bool) -> PreviewLine {
+    let (body,ending)=if let Some(line)=raw.strip_suffix(b"\r\n") {(line,LineEnding::CrLf)}
+        else if let Some(line)=raw.strip_suffix(b"\n") {(line,LineEnding::Lf)}
+        else {(raw,LineEnding::NoFinalNewline)};
+    let mut row=PreviewLine {id:edit.id,source_line:(edit.line+1) as u32,ending,kind:DisplayKind::Text,
+        display_text:None,truncated:false,escaped_controls:false,whitespace_only_hunk:whitespace_only};
+    if mask_all || sensitive_line(body) {row.kind=DisplayKind::Masked;return row;}
+    let Ok(value)=std::str::from_utf8(body) else {row.kind=DisplayKind::NonUtf8;return row;};
+    let mut shown=String::new();
+    let mut chars=value.chars();
+    for c in chars.by_ref().take(DISPLAY_CHARS_MAX) {
+        if c=='\t' { shown.push_str("\\t");row.escaped_controls=true; }
+        else if c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200e}'|'\u{200f}') {
+            shown.push('�');row.escaped_controls=true;
+        } else {shown.push(c);}
+    }
+    row.truncated=chars.next().is_some();
+    row.display_text=Some(shown);
+    row
+}
+fn whitespace_equivalent(a: &[&[u8]], b: &[&[u8]]) -> bool {
+    a.len()==b.len() && a.iter().zip(b).all(|(x,y)|
+        x.iter().filter(|c|!c.is_ascii_whitespace()).eq(y.iter().filter(|c|!c.is_ascii_whitespace())))
 }
 
 /// Only the exact fixed-name, zero-context diff generated between two
@@ -197,14 +315,34 @@ impl Snapshot {
                 edits.push(Edit { id: EditId { hunk: hunks.len() as u32, side, ordinal: ordinal as u32 }, line: pos });
             }
             if ac != ae || bc != be || edits.is_empty() { return Err(Error::InvalidDiff); }
-            hunks.push(Hunk { old_start: a0, old_end: ae, edits });
+            hunks.push(Hunk { old_start: a0, old_end: ae, edits, whitespace_only: whitespace_equivalent(&a[a0..ae],&b[b0..be]) });
         }
         if hunks.is_empty() || a[ac..] != b[bc..] { return Err(Error::InvalidDiff); }
-        Ok(Self { binding, old, new, hunks, edits: edit_count })
+        // Private-key headers may be in an unchanged context or only one
+        // version. Conservatively mask both sides for the entire snapshot.
+        let mask_all=contains_ascii_case(old.bytes(),b"private key")||contains_ascii_case(new.bytes(),b"private key");
+        Ok(Self { binding, old, new, hunks, edits: edit_count, mask_all })
     }
 
     pub fn edit_ids(&self) -> impl Iterator<Item = EditId> + '_ {
         self.hunks.iter().flat_map(|h| h.edits.iter().map(|e| e.id))
+    }
+
+    /// Page only validated edits. Preview order is stable and never changes
+    /// merely because a UI hides whitespace-only hunks or masks content.
+    /// This is not an authorization and does not re-read a live repository.
+    pub fn preview(&self, binding: &Binding, offset: usize, limit: usize) -> Result<PreviewPage,Error> {
+        if binding!=&self.binding {return Err(Error::Stale);}
+        if limit==0||limit>PREVIEW_PAGE_MAX||offset>self.edits {return Err(Error::Limit);}
+        let a=blob_lines(&self.old)?;
+        let b=blob_lines(&self.new)?;
+        let next_offset=(offset+limit).min(self.edits);
+        let lines=self.hunks.iter().flat_map(|h|h.edits.iter().map(move|e|(h,e)))
+            .skip(offset).take(next_offset-offset).map(|(h,e)| {
+                let raw=match e.id.side {Side::Remove=>a[e.line],Side::Add=>b[e.line]};
+                display_row(raw,self.mask_all,e,h.whitespace_only)
+            }).collect();
+        Ok(PreviewPage {binding:self.binding.clone(),offset,next_offset,total_edits:self.edits,lines})
     }
 
     /// Recheck the actual byte snapshots AND binding before combining lines.

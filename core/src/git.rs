@@ -111,10 +111,12 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_PROTOCOL_FROM_USER", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
             .arg("--no-pager").arg("--no-replace-objects")
+            .arg("-c").arg(if cfg!(windows) { "core.attributesFile=NUL" } else { "core.attributesFile=/dev/null" })
             .args(["-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
                    "-c", "maintenance.auto=false", "-c", "gc.auto=0",
                    "-c", "log.showSignature=false", "-c", "core.quotePath=true"])
@@ -327,24 +329,12 @@ impl Git {
         Ok(())
     }
 
-    /// The deliberately limited first workspace view: only HEAD vs index.
-    /// No working-tree Git status operation, clean filter, external diff, or
-    /// pathspec is used. Read results do not grant write permissions.
-    pub async fn staged(&self,ctx:&Context,q:&crate::pb::StagedQuery,cancel:Cancel)->Result<StagedList> {
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
-        if ctx.repo.bare { return Err(unsupported()); }
-        let check_lock=|| -> Result<()> {
-            match std::fs::symlink_metadata(Path::new(&ctx.repo.git_dir).join("index.lock")) {
-                Ok(_)=>Err(failure(ErrorCode::Busy,"索引被占用；释放后请重新读取，不会自动删除锁")),
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
-                Err(_)=>Err(failed()),
-            }
-        };
-        check_lock()?;
-        self.verify_staged_head(ctx,&cancel).await?;
-        // Git can freshen sharedindex.* even with optional locks disabled.
-        // Never interpret the source index in its original Git directory.
-        let raw_objects=self.query(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","objects"],&cancel).await?;
+    /// Source objects only as a read alternate; no source index, refs,
+    /// configuration or worktree is interpreted by a diff subprocess.
+    /// The leases use the same private ACL and conservative BUSY cleanup
+    /// policy as the history cache; never seal/auto-reclaim scratch content.
+    async fn private_object_view(&self,ctx:&Context,cancel:&Cancel)->Result<cache_lease::Cache> {
+        let raw_objects=self.query(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","objects"],cancel).await?;
         let objects_line=line(&raw_objects)?;
         if objects_line.is_empty()||objects_line.len()>8192||
             objects_line.chars().any(|c| matches!(c,'\r'|'\n'|'\0'))||!Path::new(&objects_line).is_absolute() {
@@ -365,7 +355,7 @@ impl Git {
         let scratch=cache_lease::Cache::new(&temp).map_err(|_|failed())?;
         let private=scratch.path();
         let init_arg=format!("--object-format={}",ctx.repo.object_format);
-        self.query(private,&["init","--bare","--template=","--initial-branch=main",&init_arg,"."],&cancel).await?;
+        self.query(private,&["init","--bare","--template=","--initial-branch=main",&init_arg,"."],cancel).await?;
         // Private objects are the primary namespace; the source object
         // directory is an alternate used only for reading immutable objects.
         use std::io::Write;
@@ -373,6 +363,28 @@ impl Git {
             .open(private.join("objects/info/alternates")).map_err(|_|failed())?;
         writeln!(alternate,"{objects_line}").map_err(|_|failed())?;
         drop(alternate);
+        Ok(scratch)
+    }
+
+    /// The deliberately limited first workspace view: only HEAD vs index.
+    /// No working-tree Git status operation, clean filter, external diff, or
+    /// pathspec is used. Read results do not grant write permissions.
+    pub async fn staged(&self,ctx:&Context,q:&crate::pb::StagedQuery,cancel:Cancel)->Result<StagedList> {
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if ctx.repo.bare { return Err(unsupported()); }
+        let check_lock=|| -> Result<()> {
+            match std::fs::symlink_metadata(Path::new(&ctx.repo.git_dir).join("index.lock")) {
+                Ok(_)=>Err(failure(ErrorCode::Busy,"索引被占用；释放后请重新读取，不会自动删除锁")),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+                Err(_)=>Err(failed()),
+            }
+        };
+        check_lock()?;
+        self.verify_staged_head(ctx,&cancel).await?;
+        // Git can freshen sharedindex.* even with optional locks disabled.
+        // Never interpret the source index in its original Git directory.
+        let scratch=self.private_object_view(ctx,&cancel).await?;
+        let private=scratch.path();
         let source=Path::new(&ctx.repo.git_dir);
         let source_path=source.to_path_buf();
         let private_index=private.join("index");
@@ -424,30 +436,43 @@ impl Git {
         let base_oid = if q.base_oid.is_empty() {
             revision.parents.first().cloned().unwrap_or_default()
         } else { self.revision(ctx, &q.base_oid, &cancel).await?.oid };
+        // Even commit-to-commit diff-tree may read the source index to
+        // resolve attributes, freshening split-index metadata. Do not run
+        // either raw or numstat in the source repository. Bind attributes to
+        // the fixed destination commit; user/global/system attrs aren't used.
+        if ctx.repo.shallow && base_oid.is_empty() {
+            // An omitted parent at a shallow boundary is not an empty tree.
+            return Err(failure(ErrorCode::Unsupported,"浅克隆边界无法安全确定比较基准；请选择明确的可用提交"));
+        }
+        let scratch=self.private_object_view(ctx,&cancel).await?;
+        let private=scratch.path();
+        let attr_source=format!("--attr-source={}",revision.oid);
         // Inspect path list and blob sizes first; don't materialize giant diffs.
-        let mut raw_args = vec!["diff-tree", "-r", "--no-commit-id", "--raw", "-z",
+        let mut raw_args = vec![attr_source.as_str(),"diff-tree", "-r", "--no-commit-id", "--raw", "-z",
             "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"];
         if base_oid.is_empty() { raw_args.push("--root"); } else { raw_args.push(&base_oid); }
         raw_args.push(&revision.oid);
         raw_args.push("--");
-        let raw = self.query(&ctx.cwd, &raw_args, &cancel).await?;
+        let raw = self.query(private, &raw_args, &cancel).await?;
         let (summary, objects) = parse_raw(&raw, ctx.oid_len)?;
         let safe = if objects.is_empty() { true } else {
             let input = objects.iter().map(|s| format!("{s}\n")).collect::<String>().into_bytes();
-            let (status, sizes) = self.run_input(Some(&ctx.cwd),
+            let (status, sizes) = self.run_input(Some(private),
                 &["cat-file".into(), "--batch-check=%(objecttype) %(objectsize)".into()], Some(input), cancel.clone()).await?;
             status == Some(0) && within_blob_budget(&sizes, objects.len())
         };
         if !safe {
+            self.check_context(ctx,&q.tree_id,&cancel).await?;
             return Ok(CommitDetail { revision: Some(revision), base_oid, files: summary, tree_id: q.tree_id.clone(),
                 stats_available: false, notice: "对象过大或不可用；仅显示路径摘要，不读取补丁。".into() });
         }
-        let mut args = vec!["diff-tree", "-r", "--no-commit-id", "--numstat", "-z",
+        let mut args = vec![attr_source.as_str(),"diff-tree", "-r", "--no-commit-id", "--numstat", "-z",
             "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"];
         if base_oid.is_empty() { args.push("--root"); } else { args.push(&base_oid); }
         args.push(&revision.oid);
         args.push("--");
-        let files = parse_stats(&self.query(&ctx.cwd, &args, &cancel).await?)?;
+        let files = parse_stats(&self.query(private, &args, &cancel).await?)?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(CommitDetail { revision: Some(revision), base_oid, files, tree_id: q.tree_id.clone(), stats_available: true, notice: String::new() })
     }
 }
