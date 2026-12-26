@@ -377,7 +377,7 @@ mod tests {
     fn release_without_cleanup(cache: Cache) -> PathBuf {
         let Cache { state, dir } = cache;
         drop(state);
-        dir.keep()
+        dir.into_path()
     }
     fn future() -> SystemTime { SystemTime::now() + GRACE + Duration::from_secs(1) }
     fn try_one(parent: &Path, child: &Path, now: SystemTime) -> io::Result<()> {
