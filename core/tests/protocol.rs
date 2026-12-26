@@ -547,3 +547,66 @@ fn commit_detail_isolated_from_split_index_and_worktree_attributes() {
         assert_unchanged(&before,dir);
     }
 }
+
+#[test]
+fn commit_file_preview_is_paged_bound_read_only_and_attribute_safe() {
+    use gitdock_core::pb::{FilePreviewQuery, PreviewLineKind, PreviewLineEnding};
+    for format in ["sha1","sha256"] {
+        let d=TempDir::new().unwrap(); let dir=d.path();
+        git(dir,&["init","-q","-b","main",&format!("--object-format={format}")]);
+        git(dir,&["config","user.name","Fixture"]);git(dir,&["config","user.email","fixture@example.invalid"]);
+        git(dir,&["config","commit.gpgsign","false"]);git(dir,&["config","core.autocrlf","false"]);
+        let name="中文 - [literal].txt";
+        std::fs::write(dir.join(name),b"old\r\nkeep\npassword=old-value\nlast").unwrap();
+        std::fs::write(dir.join("binary.txt"),b"old\n").unwrap();
+        std::fs::write(dir.join("driver.txt"),b"old\n").unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","first"]);let first=oid(dir);
+        std::fs::write(dir.join(name),b"new\r\nkeep\npassword=new-value\nlast+").unwrap();
+        std::fs::write(dir.join("binary.txt"),b"new\n").unwrap();
+        std::fs::write(dir.join("driver.txt"),b"new\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"),b"binary.txt -diff\ndriver.txt diff=custom\n").unwrap();
+        std::fs::write(dir.join("added.txt"),b"addition\n").unwrap();
+        std::fs::write(dir.join("empty.txt"),b"").unwrap();
+        std::fs::write(dir.join("large.txt"),vec![b'x';4*1024*1024+1]).unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","second"]);let second=oid(dir);
+        // This live worktree must not supply the contents or attributes.
+        std::fs::write(dir.join(name),b"LIVE WORKTREE SECRET\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"),b"binary.txt diff\n").unwrap();
+        git(dir,&["config","diff.custom.textconv","false"]);
+        git(dir,&["update-index","--split-index"]);
+        let before=snapshot(dir);
+        let mut c=Client::new(); c.hello();
+        let Reply::Repository(repo)=c.open(dir,true) else {panic!("preview open")};
+        let q=|path:&[u8],offset:u32,limit:u32,snapshot:&str|Action::FilePreview(FilePreviewQuery{
+            tree_id:repo.tree_id.clone(),oid:second.clone(),base_oid:first.clone(),path_key:path.to_vec(),
+            offset,limit,snapshot_id:snapshot.into()});
+        let Reply::FilePreview(p)=c.call(q(name.as_bytes(),0,1,"")) else {panic!("preview first page")};
+        assert!(!p.metadata_only);assert_eq!(p.total_edits,6);assert_eq!(p.next_offset,1);
+        assert_eq!(p.change.as_ref().unwrap().path_key,name.as_bytes()); assert_eq!(p.oid,second); assert_eq!(p.base_oid,first);
+        assert_eq!(p.lines[0].display_text,"old");assert_eq!(p.lines[0].ending,PreviewLineEnding::PreviewCrlf as i32);
+        assert!(!p.lines[0].added);assert_eq!(p.lines[0].source_line,1);
+        let Reply::FilePreview(next)=c.call(q(name.as_bytes(),1,200,&p.snapshot_id)) else {panic!("preview next page")};
+        assert_eq!(next.snapshot_id,p.snapshot_id); assert_eq!(next.next_offset,6); assert_eq!(next.lines.len(),5);
+        assert!(next.lines[0].added);assert_eq!(next.lines[0].display_text,"new");
+        let masked:Vec<_>=next.lines.iter().filter(|l|l.kind==PreviewLineKind::PreviewMasked as i32).collect();
+        assert_eq!(masked.len(),2);assert!(masked.iter().all(|l|l.display_text.is_empty()));
+        assert_eq!(next.lines.last().unwrap().ending,PreviewLineEnding::PreviewNoFinalNewline as i32);
+        assert!(matches!(c.call(q(name.as_bytes(),1,200,"")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(q(name.as_bytes(),1,200,&"0".repeat(64))),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(q(b"../.git/config",0,200,"")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(q(name.as_bytes(),0,201,"")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(q(b"added.txt",0,200,&p.snapshot_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        for path in [b"binary.txt".as_slice(),b"driver.txt",b"empty.txt",b"large.txt"] {
+            let Reply::FilePreview(m)=c.call(q(path,0,200,"")) else {panic!("metadata fallback")};
+            assert!(m.metadata_only && m.lines.is_empty() && !m.notice.is_empty());
+        }
+        let Reply::FilePreview(added)=c.call(q(b"added.txt",0,200,"")) else {panic!("added preview")};
+        assert!(!added.metadata_only);assert_eq!(added.lines.len(),1);
+        assert!(added.lines[0].added);assert_eq!(added.lines[0].display_text,"addition");
+        let Reply::FilePreview(root)=c.call(Action::FilePreview(FilePreviewQuery{tree_id:repo.tree_id.clone(),
+            oid:first.clone(),base_oid:String::new(),path_key:name.as_bytes().to_vec(),offset:0,limit:200,snapshot_id:String::new()}))
+            else {panic!("root preview")};
+        assert!(!root.metadata_only);assert!(root.base_oid.is_empty());assert_eq!(root.total_edits,4);
+        assert_unchanged(&before,dir);
+    }
+}

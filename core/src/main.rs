@@ -49,6 +49,9 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>, cancel: git
         Some(Action::Staged(q)) if git.is_some() && ctx.is_some() => {
             git.unwrap().staged(&ctx.unwrap(), &q, cancel).await.map(Reply::Staged)
         },
+        Some(Action::FilePreview(q)) if git.is_some() && ctx.is_some() => {
+            git.unwrap().file_preview(&ctx.unwrap(), &q, cancel).await.map(Reply::FilePreview)
+        },
         Some(Action::Detail(d)) if git.is_some() && ctx.is_some() => {
             git.unwrap().detail(&ctx.unwrap(), &d, cancel).await.map(Reply::Detail)
         },

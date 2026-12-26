@@ -1,6 +1,8 @@
 #include "MainWindow.h"
 #include <QApplication>
 #include <QClipboard>
+#include <QCheckBox>
+#include <QPoint>
 #include <QColor>
 #include <QComboBox>
 #include <QDir>
@@ -62,7 +64,7 @@ void configureTable(QTableView *v) {
     v->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
 }
 }
-MainWindow::MainWindow() : core_(this), model_(this) {
+MainWindow::MainWindow() : core_(this), model_(this), previewModel_(this) {
     setWindowTitle("GitDock — Git Visual Workbench");
     resize(1600, 900); setMinimumSize(920, 580);
     buildUi(); loadRecents(); updateControls();
@@ -93,11 +95,11 @@ void MainWindow::buildUi() {
     auto *side = column(nav,12); side->addWidget(label(tr("仓库"),"section"));
     auto *recentNav = button(tr("▱  最近仓库")); side->addWidget(recentNav);
     historyNav_ = button(tr("◷  提交历史"),true); side->addWidget(historyNav_);
-    connect(recentNav,&QPushButton::clicked,this,[this]{ pages_->setCurrentWidget(recentPage_); });
-    connect(historyNav_,&QPushButton::clicked,this,[this]{ if(hasRepo_) pages_->setCurrentWidget(historyPage_); });
+    connect(recentNav,&QPushButton::clicked,this,[this]{ leavePreview();pages_->setCurrentWidget(recentPage_); });
+    connect(historyNav_,&QPushButton::clicked,this,[this]{ leavePreview();if(hasRepo_) pages_->setCurrentWidget(historyPage_); });
     workspaceNav_=button(tr("▤  工作区"));side->addWidget(workspaceNav_);
     connect(workspaceNav_,&QPushButton::clicked,this,[this]{
-        if(hasRepo_ && !repo_.bare()) {pages_->setCurrentWidget(workspacePage_);loadStaged();}
+        if(hasRepo_ && !repo_.bare()) {leavePreview();pages_->setCurrentWidget(workspacePage_);loadStaged();}
     });
     side->addWidget(blocked(tr("引用日志"))); side->addWidget(line());
     side->addWidget(label(tr("本地分支"),"section"));
@@ -106,7 +108,7 @@ void MainWindow::buildUi() {
     connect(branches_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
         const auto i = scope_->findData(item->data(Qt::UserRole));
         if (i >= 0 && hasRepo_) {
-            pages_->setCurrentWidget(historyPage_);
+            leavePreview();pages_->setCurrentWidget(historyPage_);
             if (scope_->currentIndex() != i) scope_->setCurrentIndex(i);
         }
     });
@@ -194,11 +196,48 @@ void MainWindow::buildUi() {
     files_=new QTableWidget(0,3); configureTable(files_);
     files_->setHorizontalHeaderLabels({tr("文件"),tr("新增"),tr("删除")});
     files_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
-    files_->setColumnWidth(1,55); files_->setColumnWidth(2,55); files_->setSelectionMode(QAbstractItemView::NoSelection);
+    files_->setColumnWidth(1,55); files_->setColumnWidth(2,55); files_->setSelectionMode(QAbstractItemView::SingleSelection);
+    files_->setAccessibleName(tr("提交变更文件"));
     dr->addWidget(files_,1);
-    dr->addWidget(label(tr("P0：仅显示变更统计；完整补丁与写入操作尚未开放。"),"info"));
+    previewOpen_=button(tr("查看文件差异"),true);dr->addWidget(previewOpen_);
+    connect(previewOpen_,&QPushButton::clicked,this,&MainWindow::openFilePreview);
+    connect(files_,&QTableWidget::cellDoubleClicked,this,[this](int,int){openFilePreview();});
+    connect(files_,&QTableWidget::itemSelectionChanged,this,&MainWindow::updateControls);
+    dr->addWidget(label(tr("只读预览；完整上下文及写入操作尚未开放。"),"info"));
     histSplit->addWidget(histCenter);histSplit->addWidget(detailPane);histSplit->setSizes({920,398});histSplit->setStretchFactor(0,1);
     histOuter->addWidget(histSplit,1); pages_->addWidget(historyPage_);
+
+    // GD-025: fixed direction above, literal files at left, virtual code
+    // table at right; both display modes share the same edit anchors.
+    previewPage_=new QWidget;auto *pv=column(previewPage_,20);
+    auto *pvHeader=new QHBoxLayout;
+    auto *back=button(tr("返回提交历史"));pvHeader->addWidget(back);
+    connect(back,&QPushButton::clicked,this,&MainWindow::leavePreview);
+    pvHeader->addWidget(label(tr("版本差异"),"title"));pvHeader->addStretch();
+    previewMode_=new QComboBox;previewMode_->setAccessibleName(tr("对照模式"));
+    previewMode_->addItem(tr("并排"),true);previewMode_->addItem(tr("统一"),false);pvHeader->addWidget(previewMode_);
+    previewHideWhitespace_=new QCheckBox(tr("隐藏纯空白变更"));pvHeader->addWidget(previewHideWhitespace_);
+    connect(previewMode_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this](int){layoutPreview();});
+    connect(previewHideWhitespace_,&QCheckBox::toggled,this,[this](bool){layoutPreview();});
+    pv->addLayout(pvHeader);previewVersions_=label({},"info");pv->addWidget(previewVersions_);
+    auto *pvSplit=new QSplitter(Qt::Horizontal);auto *pvLeft=new QWidget;auto *pl=column(pvLeft,8);
+    pl->addWidget(label(tr("变更文件"),"section"));previewFiles_=new QListWidget;
+    previewFiles_->setAccessibleName(tr("版本差异文件列表"));pl->addWidget(previewFiles_,1);
+    connect(previewFiles_,&QListWidget::currentRowChanged,this,[this](int){selectPreviewFile();});
+    auto *pvRight=new QWidget;auto *pr=column(pvRight,8);
+    previewTitle_=label({},"section");pr->addWidget(previewTitle_);
+    previewObjects_=label();pr->addWidget(previewObjects_);
+    previewStatus_=label(tr("请选择文件。"),"info");pr->addWidget(previewStatus_);
+    previewView_=new QTableView;previewView_->setModel(&previewModel_);configureTable(previewView_);
+    previewView_->setAccessibleName(tr("只读差异内容"));previewView_->setSelectionBehavior(QAbstractItemView::SelectItems);
+    previewView_->setSelectionMode(QAbstractItemView::SingleSelection);previewView_->setWordWrap(false);
+    previewView_->verticalHeader()->setDefaultSectionSize(28);pr->addWidget(previewView_,1);
+    auto *pvActions=new QHBoxLayout;previewRetry_=button(tr("重新读取"));pvActions->addWidget(previewRetry_);
+    pvActions->addStretch();previewNext_=button(tr("加载下一批"),true);pvActions->addWidget(previewNext_);pr->addLayout(pvActions);
+    connect(previewRetry_,&QPushButton::clicked,this,&MainWindow::selectPreviewFile);
+    connect(previewNext_,&QPushButton::clicked,this,&MainWindow::loadPreviewPage);
+    pvSplit->addWidget(pvLeft);pvSplit->addWidget(pvRight);pvSplit->setSizes({300,980});pvSplit->setStretchFactor(1,1);
+    pv->addWidget(pvSplit,1);pages_->addWidget(previewPage_);layoutPreview();
 
     // GD-022 / GD-219 incremental read-only preview. Do not present the
     // not-yet-collected worktree layer as a clean or empty working tree.
@@ -324,6 +363,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(kind==Kind::Index) historyBanner_->setText(qs(r.failure().message()));
             if(kind==Kind::Detail) detailDirection_->setText(qs(r.failure().message()));
             if(kind==Kind::Staged) stagedBanner_->setText(qs(r.failure().message()));
+            if(kind==Kind::Preview) {
+                if(r.failure().code()==gitdock::v1::STALE_CONTEXT){previewModel_.clear();previewSnapshot_.clear();previewOffset_=previewTotal_=0;previewAnchor_.reset();}
+                previewStatus_->setText(qs(r.failure().message()));
+            }
         } else if(kind==Kind::Hello && r.has_hello() && r.hello().major()==1 && r.hello().read_only()) {
             handshaken_=true;gitVersion_->setText(qs(r.hello().git_version()));
             auto dir=pendingOpen_;pendingOpen_.clear();if(!dir.isEmpty()) openTrusted(dir);
@@ -354,6 +397,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             }
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
+        } else if(kind==Kind::Preview && r.has_file_preview()) {
+            showPreview(r.file_preview());
         } else if(kind==Kind::Staged && r.has_staged() && r.staged().tree_id()==repo_.tree_id() &&
                   r.staged().head_oid()==repo_.head_oid() && r.staged().snapshot_id().size()==64 && r.staged().files_size()<=1000) {
             showStaged(r.staged());
@@ -363,6 +408,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         if(kind==Kind::Hello) {offline(tr("握手已取消，请重新打开仓库。"));return;}
         if(kind==Kind::Open) repoName_->setText(tr("未打开仓库"));
         if(kind==Kind::Staged) stagedBanner_->setText(tr("查询已结束，旧结果未应用。请刷新。"));
+        if(kind==Kind::Preview && pages_->currentWidget()==previewPage_) previewStatus_->setText(tr("查询已取消，旧结果未应用。"));
     }
     if(!active_ && pending_) {auto job=std::move(*pending_);pending_.reset();dispatch(std::move(job));}
     updateControls();
@@ -426,6 +472,8 @@ void MainWindow::loadPage() {
 }
 void MainWindow::selectionChanged() { if(!hasRepo_) return;swap_=false;requestDetail(); }
 void MainWindow::clearDetail() {
+    clearPreview();
+    if(pages_->currentWidget()==previewPage_) pages_->setCurrentWidget(historyPage_);
     detailOid_.clear();baseOid_.clear();detailTitle_->setText(tr("请选择提交"));detailMeta_->clear();
     detailDirection_->clear();detailFileCount_->setText(tr("变更文件"));files_->setRowCount(0);
     QSignalBlocker block(parents_);parents_->clear();updateControls();
@@ -463,7 +511,7 @@ void MainWindow::showDetail(const gitdock::v1::CommitDetail &detail) {
         const auto &f=detail.files(i);adds+=f.added();deletes+=f.deleted();
         const auto a=!detail.stats_available()?QStringLiteral("—"):f.binary()?tr("二进制"):QString::number(static_cast<qulonglong>(f.added()));
         const auto d=(!detail.stats_available()||f.binary())?QStringLiteral("—"):QString::number(static_cast<qulonglong>(f.deleted()));
-        auto *path=new QTableWidgetItem(qs(f.display_path()));path->setToolTip(QStringLiteral("<qt>%1</qt>").arg(qs(f.display_path()).toHtmlEscaped()));
+        auto *path=new QTableWidgetItem(qs(f.display_path()));path->setData(Qt::UserRole,QByteArray(f.path_key().data(),static_cast<qsizetype>(f.path_key().size())));path->setToolTip(QStringLiteral("<qt>%1</qt>").arg(qs(f.display_path()).toHtmlEscaped()));
         files_->setItem(i,0,path);auto *add=new QTableWidgetItem(a);add->setForeground(QColor("#087850"));files_->setItem(i,1,add);
         auto *del=new QTableWidgetItem(d);del->setForeground(QColor("#BD3443"));files_->setItem(i,2,del);
     }
@@ -473,6 +521,92 @@ void MainWindow::showDetail(const gitdock::v1::CommitDetail &detail) {
         detailDirection_->setText(detailDirection_->text()+QStringLiteral("\n")+qs(detail.notice()));
     }
     updateControls();
+}
+void MainWindow::clearPreview() {
+    if(!previewFiles_)return;
+    {QSignalBlocker block(previewFiles_);previewFiles_->clear();}
+    previewModel_.clear();previewPath_.clear();previewSnapshot_.clear();previewAnchor_.reset();
+    previewOffset_=previewTotal_=0;previewVersions_->clear();previewTitle_->clear();previewObjects_->clear();
+    previewStatus_->setText(tr("请选择文件。"));
+}
+void MainWindow::leavePreview() {
+    if(!previewPage_||pages_->currentWidget()!=previewPage_)return;
+    if((active_&&active_->kind==Kind::Preview)||(pending_&&pending_->kind==Kind::Preview)) {
+        pending_.reset();++generation_;cancelActive();
+    }
+    clearPreview();pages_->setCurrentWidget(historyPage_);updateControls();
+}
+void MainWindow::openFilePreview() {
+    const int selected=files_->currentRow();
+    if(!hasRepo_||detailOid_.isEmpty()||selected<0||!files_->item(selected,0))return;
+    clearPreview();
+    previewVersions_->setText(tr("原版本：%1\n新版本：%2").arg(baseOid_.isEmpty()?tr("空树"):baseOid_,detailOid_));
+    {QSignalBlocker block(previewFiles_);
+        for(int i=0;i<files_->rowCount();++i){const auto *path=files_->item(i,0);if(!path)continue;
+            auto *item=new QListWidgetItem(path->text());item->setData(Qt::UserRole,path->data(Qt::UserRole));previewFiles_->addItem(item);}
+        previewFiles_->setCurrentRow(selected);
+    }
+    pages_->setCurrentWidget(previewPage_);selectPreviewFile();
+}
+void MainWindow::selectPreviewFile() {
+    if(!hasRepo_||pages_->currentWidget()!=previewPage_)return;
+    const auto *item=previewFiles_->currentItem();if(!item)return;
+    previewModel_.clear();previewAnchor_.reset();previewSnapshot_.clear();previewOffset_=previewTotal_=0;
+    previewPath_=item->data(Qt::UserRole).toByteArray();previewTitle_->setText(item->text());previewObjects_->clear();
+    loadPreviewPage();
+}
+void MainWindow::loadPreviewPage() {
+    if(!hasRepo_||pages_->currentWidget()!=previewPage_||previewPath_.isEmpty()||detailOid_.isEmpty()||
+        (previewOffset_>0&&(previewSnapshot_.empty()||previewOffset_>=previewTotal_)))return;
+    previewStatus_->setText(tr("正在读取不可变提交对象…"));
+    gitdock::v1::Request r;auto *q=r.mutable_file_preview();q->set_tree_id(repo_.tree_id());
+    q->set_oid(utf8(detailOid_));q->set_base_oid(utf8(baseOid_));
+    q->set_path_key(std::string(previewPath_.constData(),static_cast<size_t>(previewPath_.size())));
+    q->set_offset(previewOffset_);q->set_limit(200);q->set_snapshot_id(previewSnapshot_);
+    queue({Kind::Preview,std::move(r)});
+}
+void MainWindow::restorePreviewPosition(const std::optional<FilePreviewModel::Anchor> &top) {
+    if(previewAnchor_) {const auto idx=previewModel_.locate(*previewAnchor_);if(idx.isValid())previewView_->setCurrentIndex(idx);}
+    if(top){const auto idx=previewModel_.locate(*top);if(idx.isValid())previewView_->scrollTo(idx,QAbstractItemView::PositionAtTop);}
+}
+void MainWindow::layoutPreview() {
+    if(!previewView_)return;
+    const auto top=previewModel_.anchor(previewView_->indexAt(QPoint(10,2)));
+    if(auto anchor=previewModel_.anchor(previewView_->currentIndex()))previewAnchor_=anchor;
+    previewModel_.setLayout(previewMode_->currentData().toBool(),previewHideWhitespace_->isChecked());
+    auto *hh=previewView_->horizontalHeader();hh->setSectionResizeMode(QHeaderView::Interactive);
+    if(previewModel_.split()) {
+        hh->setSectionResizeMode(1,QHeaderView::Stretch);hh->setSectionResizeMode(3,QHeaderView::Stretch);
+        previewView_->setColumnWidth(0,64);previewView_->setColumnWidth(2,64);
+    } else {hh->setSectionResizeMode(2,QHeaderView::Stretch);previewView_->setColumnWidth(0,64);previewView_->setColumnWidth(1,64);}
+    restorePreviewPosition(top);
+}
+void MainWindow::showPreview(const gitdock::v1::FilePreview &page) {
+    const std::string path(previewPath_.constData(),static_cast<size_t>(previewPath_.size()));
+    if(pages_->currentWidget()!=previewPage_||page.tree_id()!=repo_.tree_id()||page.oid()!=utf8(detailOid_)||
+       page.base_oid()!=utf8(baseOid_)||!page.has_change()||page.change().path_key()!=path||
+       page.snapshot_id().size()!=64||page.offset()!=previewOffset_||
+       (!previewSnapshot_.empty()&&previewSnapshot_!=page.snapshot_id())) {
+        offline(tr("差异响应与当前选择不一致，请重新打开仓库。"));return;
+    }
+    const auto &change=page.change();
+    auto mode=[](quint32 value){return value?QString::number(value,8):QStringLiteral("—");};
+    auto object=[](quint32 value,const std::string &oid){return value?qs(oid):QObject::tr("不存在");};
+    previewObjects_->setText(tr("原对象：%1 · %2\n新对象：%3 · %4").arg(object(change.old_mode(),change.old_oid()),mode(change.old_mode()),
+                          object(change.new_mode(),change.new_oid()),mode(change.new_mode())));
+    if(page.metadata_only()) {
+        if(page.offset()!=0||page.lines_size()!=0||page.total_edits()!=0||page.next_offset()!=0||page.notice().empty()){
+            offline(tr("元数据摘要格式无效，请重新打开仓库。"));return;}
+        previewStatus_->setText(qs(page.notice()));previewSnapshot_.clear();previewOffset_=previewTotal_=0;
+        setStatus(tr("已读取文件元数据"));return;
+    }
+    const auto top=previewModel_.anchor(previewView_->indexAt(QPoint(10,2)));
+    if(auto anchor=previewModel_.anchor(previewView_->currentIndex()))previewAnchor_=anchor;
+    if(!previewModel_.append(page)){offline(tr("差异分页不一致，请重新打开仓库。"));return;}
+    previewSnapshot_=page.snapshot_id();previewOffset_=page.next_offset();previewTotal_=page.total_edits();
+    previewStatus_->setText(tr("已读取 %1 / %2 条变更行 · 只显示变更行，不含未变上下文；长行及敏感内容受限。")
+        .arg(previewOffset_).arg(previewTotal_));
+    restorePreviewPosition(top);setStatus(tr("已读取只读文件差异"));
 }
 void MainWindow::clearStaged() {
     if(!stagedFiles_) return;
@@ -531,6 +665,9 @@ void MainWindow::updateControls() {
         repo_.git_dir()==repo_.common_dir() && !repo_.head_oid().empty());
     indexButton_->setText(indexId_ ? tr("私有索引已启用") : tr("加速历史（预览）"));
     copyOid_->setEnabled(!detailOid_.isEmpty());
+    if(previewOpen_)previewOpen_->setEnabled(hasRepo_&&!detailOid_.isEmpty()&&files_->currentRow()>=0&&files_->item(files_->currentRow(),0));
+    if(previewNext_)previewNext_->setEnabled(hasRepo_&&!active_&&!previewSnapshot_.empty()&&previewOffset_<previewTotal_);
+    if(previewRetry_)previewRetry_->setEnabled(hasRepo_&&!previewPath_.isEmpty()&&!active_);
     const auto n=history_->selectionModel()->selectedRows().size();
     parents_->setEnabled(n==1 && !detailOid_.isEmpty() && parents_->count()>1);
     swapButton_->setEnabled(n==2 && hasRepo_);

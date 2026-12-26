@@ -1,13 +1,14 @@
 //! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
 use crate::history_index::{self, PrivateIndex};
-use crate::{cache_lease, staged_index};
+use crate::{cache_lease, staged_index, selection};
 use crate::process_isolation;
-use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, HistoryBatch, Repository, Revision, StagedChangeKind, StagedFile, StagedList};
+use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, FilePreview, FilePreviewQuery, FilePreviewLine, PreviewLineKind, PreviewLineEnding, HistoryBatch, Repository, Revision, StagedChangeKind, StagedFile, StagedList};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::Command, sync::watch};
 
 const OUTPUT_LIMIT: usize = 512 * 1024;
+const PREVIEW_BLOB_LIMIT: usize = 4 * 1024 * 1024;
 const STDERR_LIMIT: usize = 32 * 1024;
 const PAGE_MAX: u32 = 200;
 pub const HISTORY_MAX: u32 = 5_000;
@@ -132,17 +133,18 @@ impl Git {
     }
     async fn run_input(&self, cwd: Option<&Path>, args: &[String], input: Option<Vec<u8>>, cancel: Cancel)
         -> Result<(Option<i32>, Vec<u8>)> {
-        self.run_child(self.command(cwd, args), input, cancel, Duration::from_secs(15), false, None).await
+        self.run_child(self.command(cwd, args), input, cancel, Duration::from_secs(15), false, None, OUTPUT_LIMIT).await
     }
     pub(crate) async fn run_index_command(&self, cwd: &Path, args: &[String], input: Option<Vec<u8>>,
         cancel: Cancel, cache_dir: Option<&Path>, timeout: Duration) -> Result<Vec<u8>> {
         let (code, out) = self.run_child(self.command(Some(cwd), args), input, cancel,
-            timeout, true, cache_dir).await?;
+            timeout, true, cache_dir, OUTPUT_LIMIT).await?;
         if code == Some(0) { Ok(out) } else { Err(failed()) }
     }
     async fn run_child(&self, mut command: Command, input: Option<Vec<u8>>, mut cancel: Cancel,
-        timeout: Duration, monitor: bool, cache_dir: Option<&Path>) -> Result<(Option<i32>, Vec<u8>)> {
+        timeout: Duration, monitor: bool, cache_dir: Option<&Path>, stdout_cap: usize) -> Result<(Option<i32>, Vec<u8>)> {
         if *cancel.borrow() { return Err(canceled()); }
+        if stdout_cap > PREVIEW_BLOB_LIMIT { return Err(limited()); }
         if input.is_some() { command.stdin(Stdio::piped()); }
         let (mut child, mut isolation) = process_isolation::spawn(command).await.map_err(|_| {
             failure(ErrorCode::GitUnavailable, "无法启动受资源约束的 Git 进程；未降级为非隔离执行")
@@ -156,7 +158,7 @@ impl Git {
             _ = cancel.changed() => Err(canceled()),
             result = tokio::time::timeout(timeout, async {
                 let (out, err, status, _) = tokio::try_join!(
-                    collect(stdout, OUTPUT_LIMIT),
+                    collect(stdout, stdout_cap),
                     collect(stderr, STDERR_LIMIT),
                     async { isolation.wait(&mut child).await.map_err(|_| failed()) },
                     async {
@@ -285,7 +287,7 @@ impl Git {
             let mut command = self.command(Some(&ctx.cwd), &args);
             command.env("GIT_OBJECT_DIRECTORY", history_index::git_path(&index.objects())?);
             let lease = index.begin_use()?;
-            let (code, out) = self.run_child(command, None, cancel.clone(), Duration::from_secs(15), true, None).await?;
+            let (code, out) = self.run_child(command, None, cancel.clone(), Duration::from_secs(15), true, None, OUTPUT_LIMIT).await?;
             if code != Some(0) { return Err(failed()); }
             index.check()?;
             self.check_context(ctx, &q.tree_id, &cancel).await?;
@@ -474,6 +476,187 @@ impl Git {
         let files = parse_stats(&self.query(private, &args, &cancel).await?)?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(CommitDetail { revision: Some(revision), base_oid, files, tree_id: q.tree_id.clone(), stats_available: true, notice: String::new() })
+    }
+
+    /// Inspect only the blob IDs obtained from the exact raw comparison.
+    /// The type/size gate precedes the payload; a separate streaming cap
+    /// and object hash check detect corruption or changes during capture.
+    async fn preview_blob(&self, private: &Path, mode: u32, oid: &str, cancel: &Cancel)
+        -> Result<selection::Blob> {
+        if mode == 0 { return Ok(selection::Blob::Missing); }
+        let (code, meta) = self.run_input(Some(private),
+            &["cat-file".into(), "--batch-check=%(objecttype) %(objectsize)".into()],
+            Some(format!("{oid}\n").into_bytes()), cancel.clone()).await?;
+        if code != Some(0) { return Err(failed()); }
+        let size = line(&meta)?.strip_prefix("blob ").and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(unsupported)?;
+        if size > PREVIEW_BLOB_LIMIT { return Err(limited()); }
+        let args = ["cat-file".into(), "blob".into(), oid.into()];
+        let (code, bytes) = self.run_child(self.command(Some(private), &args), None,
+            cancel.clone(), Duration::from_secs(15), false, None, size).await?;
+        if code != Some(0) || bytes.len() != size { return Err(failed()); }
+        // No -w, no path/filter: hash the exact blob in the private repo's
+        // object format (SHA-1 or SHA-256). Never add objects to the source.
+        let (code, actual) = self.run_input(Some(private),
+            &["hash-object".into(), "--stdin".into()], Some(bytes.clone()), cancel.clone()).await?;
+        if code != Some(0) || line(&actual)? != oid { return Err(failed()); }
+        Ok(selection::Blob::Regular { mode, bytes })
+    }
+
+    /// GD-025 first increment: read-only, non-context edit lines from an
+    /// immutable commit comparison. A fresh, private capture for each page
+    /// trades extra Git calls for no long-lived raw blob cache in the core.
+    pub async fn file_preview(&self, ctx: &Context, q: &FilePreviewQuery, cancel: Cancel)
+        -> Result<FilePreview> {
+        if q.limit == 0 || q.limit > PAGE_MAX || q.offset > 20_000 ||
+            q.path_key.is_empty() || q.path_key.len() > 4096 || q.path_key.contains(&0) ||
+            (q.offset != 0 && q.snapshot_id.is_empty()) ||
+            (!q.snapshot_id.is_empty() && !is_oid(&q.snapshot_id,64)) {
+            return Err(invalid());
+        }
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let revision = self.revision(ctx,&q.oid,&cancel).await?;
+        let base = if q.base_oid.is_empty() { revision.parents.first().cloned().unwrap_or_default() }
+            else { self.revision(ctx,&q.base_oid,&cancel).await?.oid };
+        if ctx.repo.shallow && base.is_empty() { return Err(unsupported()); }
+        let scratch = self.private_object_view(ctx,&cancel).await?;
+        let private = scratch.path();
+        let attr_source = format!("--attr-source={}", revision.oid);
+        let mut args = vec![attr_source.as_str(),"diff-tree","-r","--no-commit-id","--raw","-z",
+            "--no-abbrev","--no-renames","--no-ext-diff","--no-textconv","--no-color"];
+        if base.is_empty() { args.push("--root"); } else { args.push(&base); }
+        args.push(&revision.oid); args.push("--");
+        let raw = self.query(private,&args,&cancel).await?;
+        // Match raw bytes, never interpolate an untrusted path into Git args
+        // or the local filesystem. Blob IDs/modes come only from this record.
+        let change = parse_staged(&raw,ctx.oid_len)?.into_iter().find(|f|f.path_key==q.path_key)
+            .ok_or_else(invalid)?;
+        let mut digest = Sha256::new();
+        for v in [b"gitdock-commit-preview-v1".as_slice(), q.tree_id.as_bytes(),
+            revision.oid.as_bytes(), base.as_bytes(), change.path_key.as_slice(),
+            change.old_oid.as_bytes(), change.new_oid.as_bytes()] {
+            digest.update((v.len() as u64).to_be_bytes()); digest.update(v);
+        }
+        digest.update(change.old_mode.to_be_bytes()); digest.update(change.new_mode.to_be_bytes());
+        let snapshot_id = format!("{:x}",digest.finalize());
+        if !q.snapshot_id.is_empty() && q.snapshot_id != snapshot_id {
+            return Err(failure(ErrorCode::StaleContext,"文件差异快照不匹配，请重新读取"));
+        }
+        let mut page = FilePreview { tree_id:q.tree_id.clone(), oid:revision.oid.clone(), base_oid:base,
+            change:Some(change.clone()),snapshot_id:snapshot_id.clone(),offset:q.offset,..Default::default() };
+        let metadata = |mut p: FilePreview, notice: &str| -> Result<FilePreview> {
+            if p.offset != 0 { return Err(failure(ErrorCode::StaleContext,"无法继续原差异，请重新读取")); }
+            p.metadata_only=true; p.notice=notice.into(); Ok(p)
+        };
+        // Don't materialize symlinks, submodules, conflicts or mode changes.
+        if ![change.old_mode,change.new_mode].iter().all(|m|matches!(*m,0|0o100644|0o100755)) ||
+            (change.old_mode != 0 && change.new_mode != 0 && change.old_mode != change.new_mode) ||
+            change.kind == StagedChangeKind::StagedUnmerged as i32 {
+            self.check_context(ctx,&q.tree_id,&cancel).await?;
+            return metadata(page,"特殊对象或权限变更：仅显示元数据。");
+        }
+        // Git's committed diff attribute can mark a text-looking blob binary
+        // or specify a driver. A named driver is deliberately metadata-only;
+        // never load the source config or execute textconv/external diff.
+        let mut input = change.path_key.clone(); input.push(0);
+        let attr_arg=format!("--source={}",revision.oid);
+        let (code,attrs)=self.run_input(Some(private),
+            &["check-attr".into(),attr_arg,"-z".into(),"--stdin".into(),"diff".into()],
+            Some(input),cancel.clone()).await?;
+        if code!=Some(0) {return Err(failed());}
+        let body=attrs.strip_suffix(&[0]).ok_or_else(failed)?;
+        let fields:Vec<_>=body.split(|b|*b==0).collect();
+        if fields.len()!=3 || fields[0]!=change.path_key.as_slice() || fields[1]!=b"diff" {return Err(failed());}
+        if fields[2]!=b"set" && fields[2]!=b"unspecified" {
+            self.check_context(ctx,&q.tree_id,&cancel).await?;
+            return metadata(page,"二进制属性或自定义差异驱动：仅显示元数据。");
+        }
+        let capture = async {
+            let old=self.preview_blob(private,change.old_mode,&change.old_oid,&cancel).await?;
+            let new=self.preview_blob(private,change.new_mode,&change.new_oid,&cancel).await?;
+            Ok::<_,Failure>((old,new))
+        }.await;
+        let (old,new)=match capture {
+            Ok(v)=>v,
+            Err(e) if [ErrorCode::ResourceLimit as i32,ErrorCode::Unsupported as i32].contains(&e.code)=>{
+                self.check_context(ctx,&q.tree_id,&cancel).await?;
+                return metadata(page,"对象过大、缺失或类型不支持：仅显示元数据。");
+            },
+            Err(e)=>return Err(e),
+        };
+        fn bytes(blob:&selection::Blob)->&[u8] {
+            match blob {selection::Blob::Missing=>&[],selection::Blob::Regular{bytes,..}=>bytes}
+        }
+        if bytes(&old)==bytes(&new) || bytes(&old).contains(&0) || bytes(&new).contains(&0) ||
+            [&old,&new].iter().any(|b|bytes(b).split_inclusive(|c|*c==b'\n').any(|l|l.len()>64*1024)) {
+            self.check_context(ctx,&q.tree_id,&cancel).await?;
+            return metadata(page,"二进制、空文件存在性变化或超长行：仅显示元数据。");
+        }
+        if *cancel.borrow() {return Err(canceled());}
+        // Compare by full blob IDs in the private bare repo, not by writing
+        // plaintext snapshots to disk. For an absent side only, synthesize
+        // the empty blob in the private object database (never the source).
+        let mut before=change.old_oid.clone(); let mut after=change.new_oid.clone();
+        if change.old_mode==0 || change.new_mode==0 {
+            let (code,out)=self.run_input(Some(private),
+                &["hash-object".into(),"-w".into(),"--stdin".into()],Some(vec![]),cancel.clone()).await?;
+            let empty=line(&out)?;
+            if code!=Some(0)||!is_oid(&empty,ctx.oid_len){return Err(failed());}
+            if change.old_mode==0 { before=empty.clone(); }
+            if change.new_mode==0 { after=empty; }
+        }
+        let diff_args=["diff","--exit-code","--full-index","--no-ext-diff","--no-textconv",
+            "--no-color","--no-renames","--unified=0","--src-prefix=a/","--dst-prefix=b/",
+            "--diff-algorithm=myers","--no-indent-heuristic",&before,&after,"--"].map(str::to_owned);
+        let raw_patch=match self.run_status(Some(private),&diff_args,cancel.clone()).await {
+            Ok((Some(1),v))=>v,
+            Ok(_)=>return Err(failed()),
+            Err(e) if e.code==ErrorCode::ResourceLimit as i32=>{
+                self.check_context(ctx,&q.tree_id,&cancel).await?;
+                return metadata(page,"补丁超过安全预算：仅显示元数据。");
+            },
+            Err(e)=>return Err(e),
+        };
+        // Validate the exact object-only header and normalize only those four
+        // fixed header lines for the existing byte-exact patch parser. No
+        // display path, source name, or unvalidated patch header is executed.
+        let header=format!("diff --git a/{before} b/{after}\nindex {before}..{after} 100644\n--- a/{before}\n+++ b/{after}\n");
+        let Some(body)=raw_patch.strip_prefix(header.as_bytes()) else {
+            // Git may classify non-NUL content as binary; never force text.
+            self.check_context(ctx,&q.tree_id,&cancel).await?;
+            return metadata(page,"Git 未生成受支持的文本差异：仅显示元数据。");
+        };
+        let mut patch=format!("diff --git a/old b/new\nindex {before}..{after} 100644\n--- a/old\n+++ b/new\n").into_bytes();
+        patch.extend_from_slice(body);
+        let binding=selection::Binding{repository:q.tree_id.clone(),snapshot:snapshot_id,
+            generation:0,path_key:q.path_key.clone(),intent:selection::Intent::ReadOnly};
+        let snapshot=match selection::Snapshot::parse(binding.clone(),old,new,&patch) {
+            Ok(s)=>s,
+            Err(selection::Error::Limit|selection::Error::Unsupported|selection::Error::NoChange)=>{
+                self.check_context(ctx,&q.tree_id,&cancel).await?;
+                return metadata(page,"差异不支持或超过行预算：仅显示元数据。");
+            },
+            Err(_)=>return Err(failed()),
+        };
+        let edits=snapshot.preview(&binding,q.offset as usize,q.limit as usize).map_err(|_|invalid())?;
+        page.total_edits=edits.total_edits as u32; page.next_offset=edits.next_offset as u32;
+        page.lines=edits.lines.into_iter().map(|v|FilePreviewLine{
+            hunk:v.id.hunk, added:v.id.side==selection::Side::Add,ordinal:v.id.ordinal,
+            source_line:v.source_line, ending:match v.ending {
+                selection::LineEnding::Lf=>PreviewLineEnding::PreviewLf,
+                selection::LineEnding::CrLf=>PreviewLineEnding::PreviewCrlf,
+                selection::LineEnding::NoFinalNewline=>PreviewLineEnding::PreviewNoFinalNewline,
+            } as i32,
+            kind:match v.kind {
+                selection::DisplayKind::Text=>PreviewLineKind::PreviewText,
+                selection::DisplayKind::Masked=>PreviewLineKind::PreviewMasked,
+                selection::DisplayKind::NonUtf8=>PreviewLineKind::PreviewNonUtf8,
+            } as i32,
+            display_text:v.display_text.unwrap_or_default(),truncated:v.truncated,
+            escaped_controls:v.escaped_controls,whitespace_only_hunk:v.whitespace_only_hunk,
+        }).collect();
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(page)
     }
 }
 

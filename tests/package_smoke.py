@@ -85,7 +85,7 @@ def make_fixture(root, git, count, env):
     # Fast-import streams the synthetic linear history without spawning one Git process per commit.
     # The fixture is disposable and created under the harness-owned TemporaryDirectory.
     with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as stream:
-        stream.write(b"blob\nmark :1\ndata 4\none\n\n")
+        stream.write(b"blob\nmark :1\ndata 4\none\n\nblob\nmark :2\ndata 4\ntwo\n\n")
         for i in range(count):
             msg = f"fixture {i}".encode()
             stream.write(b"commit refs/heads/main\n")
@@ -93,6 +93,8 @@ def make_fixture(root, git, count, env):
             stream.write(f"data {len(msg)}\n".encode() + msg + b"\n")
             if i == 0:
                 stream.write(b"M 100644 :1 tracked.txt\n")
+            elif i == count - 1:
+                stream.write(b"M 100644 :2 tracked.txt\n")
             stream.write(b"\n")
         stream.write(b"done\n")
         stream.seek(0)

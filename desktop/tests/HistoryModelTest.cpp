@@ -1,5 +1,6 @@
 #include <QtTest/QtTest>
 #include "HistoryModel.h"
+#include "FilePreviewModel.h"
 
 class HistoryModelTest : public QObject {
     Q_OBJECT
@@ -18,6 +19,27 @@ private slots:
         QCOMPARE(m.graph(2)->node,1);QCOMPARE(m.graph(3)->node,0);
         QVERIFY(!m.append(next));QCOMPARE(m.rowCount(),4);
         m.clear();QCOMPARE(m.rowCount(),0);
+    }
+    void previewAnchorsAcrossPagesLayoutsAndFilter() {
+        FilePreviewModel model;
+        gitdock::v1::FilePreview first;first.set_snapshot_id(std::string(64,'a'));first.set_total_edits(3);
+        first.set_next_offset(1);auto *old=first.add_lines();old->set_source_line(1);old->set_kind(gitdock::v1::PREVIEW_TEXT);
+        old->set_ending(gitdock::v1::PREVIEW_LF);old->set_display_text("old ");old->set_whitespace_only_hunk(true);
+        QVERIFY(model.append(first));QCOMPARE(model.rowCount(),1);
+        auto anchor=model.anchor(model.index(0,1));QVERIFY(anchor.has_value());QVERIFY(!anchor->added);
+        auto second=first;second.clear_lines();second.set_offset(1);second.set_next_offset(3);
+        auto *replacement=second.add_lines();replacement->CopyFrom(*old);replacement->set_added(true);replacement->set_display_text("old");
+        auto *extra=second.add_lines();extra->set_hunk(1);extra->set_added(true);extra->set_source_line(4);
+        extra->set_kind(gitdock::v1::PREVIEW_MASKED);extra->set_ending(gitdock::v1::PREVIEW_NO_FINAL_NEWLINE);
+        auto wrong=second;wrong.set_snapshot_id(std::string(64,'b'));QVERIFY(!model.append(wrong));
+        QVERIFY(model.append(second));QCOMPARE(model.rowCount(),2);QCOMPARE(model.loaded(),3);
+        QCOMPARE(model.locate(*anchor),model.index(0,1));
+        const auto added=model.anchor(model.index(0,3));QVERIFY(added.has_value());QVERIFY(added->added);
+        model.setLayout(false,false);QCOMPARE(model.rowCount(),3);QCOMPARE(model.locate(*added),model.index(1,2));
+        model.setLayout(false,true);QCOMPARE(model.rowCount(),1);QVERIFY(!model.locate(*anchor).isValid());
+        QVERIFY(model.data(model.index(0,2),Qt::DisplayRole).toString().contains(QStringLiteral("敏感内容已隐藏")));
+        model.setLayout(true,false);QCOMPARE(model.locate(*added),model.index(0,3));
+        QVERIFY(!model.append(second));model.clear();QCOMPARE(model.loaded(),0);
     }
     void topologyBudget() {
         HistoryModel m; gitdock::v1::HistoryBatch b;

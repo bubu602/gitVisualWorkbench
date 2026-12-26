@@ -14,6 +14,7 @@ message Request {
     Cancel cancel = 14;
     PrepareHistoryIndex prepare_history_index = 15;
     StagedQuery staged = 16;
+    FilePreviewQuery file_preview = 17;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -49,6 +50,7 @@ message Response {
     Failure failure = 15;
     HistoryIndex history_index = 16;
     StagedList staged = 17;
+    FilePreview file_preview = 18;
   }
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
@@ -106,6 +108,35 @@ message StagedList {
   string head_oid = 2;
   string snapshot_id = 3;
   repeated StagedFile files = 4;
+}
+// Immutable commit-to-commit preview. The raw path must occur in the exact
+// comparison; the client cannot supply blobs, arbitrary Git options or paths.
+message FilePreviewQuery {
+  string tree_id = 1; string oid = 2; string base_oid = 3;
+  bytes path_key = 4; uint32 offset = 5; uint32 limit = 6;
+  string snapshot_id = 7; // required beyond the first page
+}
+enum PreviewLineKind {
+  PREVIEW_KIND_UNSPECIFIED = 0;
+  PREVIEW_TEXT = 1; PREVIEW_MASKED = 2; PREVIEW_NON_UTF8 = 3;
+}
+enum PreviewLineEnding {
+  PREVIEW_ENDING_UNSPECIFIED = 0;
+  PREVIEW_LF = 1; PREVIEW_CRLF = 2; PREVIEW_NO_FINAL_NEWLINE = 3;
+}
+message FilePreviewLine {
+  uint32 hunk = 1; bool added = 2; uint32 ordinal = 3;
+  uint32 source_line = 4; PreviewLineEnding ending = 5;
+  PreviewLineKind kind = 6; string display_text = 7;
+  bool truncated = 8; bool escaped_controls = 9;
+  bool whitespace_only_hunk = 10;
+}
+message FilePreview {
+  string tree_id = 1; string oid = 2; string base_oid = 3;
+  StagedFile change = 4; string snapshot_id = 5;
+  uint32 offset = 6; uint32 next_offset = 7; uint32 total_edits = 8;
+  repeated FilePreviewLine lines = 9;
+  bool metadata_only = 10; string notice = 11;
 }
 message CancelAccepted { uint64 target_request_id = 1; bool accepted = 2; }
 enum ErrorCode {

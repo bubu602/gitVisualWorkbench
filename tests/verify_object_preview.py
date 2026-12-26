@@ -175,6 +175,23 @@ def verify(fmt):
                       second, first, "--").stdout
         assert b"-\t-\tattrs.txt\0" in forward
         assert b"1\t1\tattrs.txt\0" in reverse
+        # Production file preview uses immutable blob IDs, avoiding any
+        # plaintext old/new scratch files. Check committed attributes via NUL
+        # stdin and validate the exact four-line object-diff header.
+        paths = parse_raw(raw, 40 if fmt == "sha1" else 64)
+        record = paths[b"attrs.txt"]
+        for rev, expected in [(first, b"unspecified"), (second, b"unset")]:
+            attr = git(view, "check-attr", f"--source={rev}", "-z", "--stdin", "diff", input=b"attrs.txt\0").stdout
+            assert attr == b"attrs.txt\0diff\0" + expected + b"\0"
+        empty = git(view, "hash-object", "-w", "--stdin", input=b"").stdout.strip()
+        for old, new in [(record.old_oid, record.new_oid), (empty, record.new_oid), (record.old_oid, empty)]:
+            a,b=old.decode(),new.decode()
+            patch=git(view,"diff","--exit-code","--full-index","--no-ext-diff","--no-textconv",
+                      "--no-color","--no-renames","--unified=0","--src-prefix=a/","--dst-prefix=b/",
+                      "--diff-algorithm=myers","--no-indent-heuristic",a,b,"--",check=False)
+            header=f"diff --git a/{a} b/{b}\nindex {a}..{b} 100644\n--- a/{a}\n+++ b/{b}\n".encode()
+            assert patch.returncode==1 and patch.stdout.startswith(header), (fmt,patch.returncode)
+        assert not (view / "old").exists() and not (view / "new").exists()
         assert file_snapshot(src) == before, "private commit detail touched source files"
 
         # The remaining writes below only construct the disposable fixture.

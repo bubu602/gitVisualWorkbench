@@ -33,13 +33,15 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     for (auto *candidate : window.findChildren<QTableView *>()) {
         if (candidate->model()==model) { view=candidate; break; }
     }
-    if (!model || !view) return 2;
+    auto *previewModel=window.findChild<FilePreviewModel *>();QTableView *previewView=nullptr;
+    for(auto *candidate:window.findChildren<QTableView *>())if(candidate->model()==previewModel){previewView=candidate;break;}
+    if (!model || !view || !previewModel || !previewView) return 2;
     QObject::connect(&heartbeat, &QTimer::timeout, &app, [&] {
         maxGap = std::max(maxGap, heartbeatTime.restart());
     });
     heartbeat.start();
     QJsonObject timing;
-    std::string tree, head, nextParent;
+    std::string tree, head, nextParent, detailBase, previewSnapshot;
     quint64 id = 0, indexId = 0, commitCount = 0, cacheBytes = 0;
     int phase = 0;
     bool done = false;
@@ -173,6 +175,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
             if(!r.has_detail() || r.detail().revision().oid()!=head || !r.detail().stats_available()) {
                 finish(false,"detail failed"); return;
             }
+            detailBase=r.detail().base_oid();
             {gitdock::v1::Request s;s.mutable_staged()->set_tree_id(tree);
              send(std::move(s),"staged_summary");}
             break;
@@ -183,7 +186,37 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                r.staged().files(0).kind()!=gitdock::v1::STAGED_MODIFIED) {
                 finish(false,"staged layer summary failed");return;
             }
-            finish(true,"read-only IPC, staged summary and private indexed history checks passed"); break;
+            {gitdock::v1::Request q;auto *p=q.mutable_file_preview();p->set_tree_id(tree);p->set_oid(head);
+             p->set_base_oid(detailBase);p->set_path_key("tracked.txt");p->set_limit(1);
+             send(std::move(q),"file_preview_first");}break;
+        case 10:
+            if(!r.has_file_preview()||r.file_preview().metadata_only()||r.file_preview().tree_id()!=tree||
+               r.file_preview().oid()!=head||r.file_preview().base_oid()!=detailBase||!r.file_preview().has_change()||
+               r.file_preview().change().path_key()!="tracked.txt"||r.file_preview().lines_size()!=1||
+               r.file_preview().lines(0).added()||r.file_preview().lines(0).display_text()!="one"||
+               r.file_preview().total_edits()!=2||!previewModel->append(r.file_preview())) {
+                finish(false,"file preview first page failed");return;
+            }
+            previewSnapshot=r.file_preview().snapshot_id();
+            {gitdock::v1::Request q;auto *p=q.mutable_file_preview();p->set_tree_id(tree);p->set_oid(head);
+             p->set_base_oid(detailBase);p->set_path_key("tracked.txt");p->set_limit(1);p->set_offset(1);
+             p->set_snapshot_id(previewSnapshot);send(std::move(q),"file_preview_second");}break;
+        case 11:
+            if(!r.has_file_preview()||r.file_preview().snapshot_id()!=previewSnapshot||r.file_preview().lines_size()!=1||
+               !r.file_preview().lines(0).added()||r.file_preview().lines(0).display_text()!="two"||
+               !previewModel->append(r.file_preview())||previewModel->rowCount()!=1){
+                finish(false,"file preview second page/model failed");return;
+            }
+            {auto anchor=previewModel->anchor(previewModel->index(0,3));previewModel->setLayout(false,false);
+             if(!anchor||previewModel->locate(*anchor)!=previewModel->index(1,2)){
+                finish(false,"file preview anchor lost");return;
+             }
+             previewModel->setLayout(true,false);
+             for(QWidget *child=previewView;child&&child->parentWidget();child=child->parentWidget()) {
+                 if(auto *stack=qobject_cast<QStackedWidget *>(child->parentWidget())){stack->setCurrentWidget(child);break;}
+             }
+             previewView->setCurrentIndex(previewModel->locate(*anchor));}
+            finish(true,"read-only IPC, file preview, staged summary and private indexed history checks passed"); break;
         default: finish(false,"unexpected response"); break;
         }
     });

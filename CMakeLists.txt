@@ -20,6 +20,7 @@ target_include_directories(gitdock_protocol PUBLIC "${CMAKE_CURRENT_BINARY_DIR}"
 add_library(gitdock_ui STATIC
     desktop/src/CoreClient.cpp desktop/src/CoreClient.h
     desktop/src/HistoryModel.cpp desktop/src/HistoryModel.h
+    desktop/src/FilePreviewModel.cpp desktop/src/FilePreviewModel.h
     desktop/src/MainWindow.cpp desktop/src/MainWindow.h)
 target_link_libraries(gitdock_ui PUBLIC Qt6::Widgets gitdock_protocol)
 target_include_directories(gitdock_ui PUBLIC desktop/src)

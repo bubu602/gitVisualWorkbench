@@ -18,9 +18,10 @@ const DISPLAY_CHARS_MAX: usize = 240;
 pub enum Error { Stale, Unsupported, Limit, InvalidDiff, InvalidSelection, NoChange }
 
 /// Stage = index -> worktree. Unstage = index -> HEAD (empty for unborn HEAD).
+/// ReadOnly is an immutable commit comparison and can never yield a write plan.
 /// Diff generation must use these ordered inputs, not reverse selected IDs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Intent { Stage, Unstage }
+pub enum Intent { Stage, Unstage, ReadOnly }
 
 /// Opaque repository/session snapshot identifiers supplied by the trusted core.
 /// Path bytes are for identity only: this module never constructs a path.
@@ -352,6 +353,7 @@ impl Snapshot {
         if &self.binding != current_binding || &self.old != current_old || &self.new != current_new {
             return Err(Error::Stale);
         }
+        if self.binding.intent == Intent::ReadOnly { return Err(Error::Unsupported); }
         if selected.is_empty() || selected.len() > self.edits { return Err(Error::InvalidSelection); }
         let mut chosen = selected.to_vec();
         chosen.sort_unstable();

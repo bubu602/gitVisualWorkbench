@@ -249,3 +249,15 @@ fn preview_masks_private_key_context_and_degrades_non_utf8_and_long_lines() {
     let ids:Vec<_>=snapshot.edit_ids().collect();
     assert_eq!(snapshot.plan(&bind,&old,&new,&ids).unwrap().result,new);
 }
+
+#[test]
+fn commit_preview_intent_never_produces_write_plan() {
+    let temp=tempfile::tempdir().unwrap();
+    let old=text(b"old\n");let new=text(b"new\n");
+    let bind=binding(Intent::ReadOnly,"fixture");
+    let patch=diff(temp.path(),&old,&new);
+    let snapshot=Snapshot::parse(bind.clone(),old.clone(),new.clone(),&patch).unwrap();
+    let ids:Vec<_>=snapshot.edit_ids().collect();
+    assert_eq!(snapshot.preview(&bind,0,200).unwrap().total_edits,2);
+    assert_eq!(snapshot.plan(&bind,&old,&new,&ids),Err(Error::Unsupported));
+}
