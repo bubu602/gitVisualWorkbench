@@ -3,6 +3,7 @@ mod process_isolation;
 mod history_index;
 mod staged_index;
 mod worktree_capture;
+mod worktree_policy;
 pub mod git;
 pub mod framing;
 pub mod pb {

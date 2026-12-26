@@ -74,3 +74,8 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - 首批仅一次在私有 Git 目录捕获并核验原始对象、解析补丁；消费 ReadOnly 快照生成展示行后丢弃原始 blob 和补丁，单会话只保留一个呈现快照。最多 20,000 条编辑，序列化行总量另限 2 MiB（不等于 Rust 分配器 RSS），每个 IPC 响应仍最多 200 条。敏感遮盖为保守启发式，不保证未知秘密，缓存不落盘、不用于写规划。
 - token 绑定完整提交比较、原始路径、对象/模式，并加入私有目录随机 nonce；重新读取同文件也产生新 token，切换详情/暂存查询/索引/仓库时失效。后续批次验证上下文、规范化工作树/Git/Common 目录的 OS 身份与 token，再从有界展示快照切片，不再次读取源 blob 或生成 Git 补丁。缺失/过期 token 明确拒绝，不偷偷重新计算或混页。取消的新首批不发布缓存。
 - Rust IPC fixture 增加缓存命中、重新读取 token 变化、切换详情失效及稳定分页；安装烟测第二批要求真正命中缓存。仍需三平台编译及实际延迟测量，不能先宣称性能改善幅度。
+
+### 工作区原始字节比较候选策略（新增，未接入 IPC）
+
+- 独立 fixture `tests/verify_worktree_raw_policy.py`（本地 Git 2.56.1，SHA-1/SHA-256 通过）用新建的受控仓库验证：属性全默认且显式 `core.autocrlf=false` 时，样例的 CRLF、LF、单 CR、UTF-8 和含 NUL 字节内容在 raw 与 built-in per-path 计算时一致；`autocrlf=true/input` 即使属性缺省也可能改写 CRLF；`text/eol`、`ident`、`working-tree-encoding` 即使 autocrlf=false 仍可改写内容。仅在受控 fixture 执行不写对象的 `hash-object --path`，未配置或运行外部 filter；文件哈希和 mtime 对比不变。生产不得把源配置交给 hash-object 执行转换。
+- 新增纯解析模块 `worktree_policy.rs`：限长、限记录数，精确 NUL 格式和原始路径，七项属性完整且无重复，diff 仅允许 set/unspecified，其余要求 unspecified。config 仅允许单一显式 autocrlf=false，拒绝缺失、重复、include/conditional include、filter、替代 attributes、worktree config、core.eol/safecrlf/worktree 等，不接受不明确语义。未知或非默认转换不尝试执行，必须降级。该模块仅判断候选子集，不证明有效源配置；尚需安全采集及前后复核、工作区归属、索引成员身份、模式、权限和用户/系统属性隔离策略。不得用作 Git 写授权，也不以此代替真实工作树变化判定。独立 Python 测试本机通过，Rust 编译与三平台测试待下一 CI；当前 #32 不含此新增模块。
