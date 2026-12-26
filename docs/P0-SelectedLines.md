@@ -79,3 +79,7 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 
 - 独立 fixture `tests/verify_worktree_raw_policy.py`（本地 Git 2.56.1，SHA-1/SHA-256 通过）用新建的受控仓库验证：属性全默认且显式 `core.autocrlf=false` 时，样例的 CRLF、LF、单 CR、UTF-8 和含 NUL 字节内容在 raw 与 built-in per-path 计算时一致；`autocrlf=true/input` 即使属性缺省也可能改写 CRLF；`text/eol`、`ident`、`working-tree-encoding` 即使 autocrlf=false 仍可改写内容。仅在受控 fixture 执行不写对象的 `hash-object --path`，未配置或运行外部 filter；文件哈希和 mtime 对比不变。生产不得把源配置交给 hash-object 执行转换。
 - 新增纯解析模块 `worktree_policy.rs`：限长、限记录数，精确 NUL 格式和原始路径，七项属性完整且无重复，diff 仅允许 set/unspecified，其余要求 unspecified。config 仅允许单一显式 autocrlf=false，拒绝缺失、重复、include/conditional include、filter、替代 attributes、worktree config、core.eol/safecrlf/worktree 等，不接受不明确语义。未知或非默认转换不尝试执行，必须降级。该模块仅判断候选子集，不证明有效源配置；尚需安全采集及前后复核、工作区归属、索引成员身份、模式、权限和用户/系统属性隔离策略。不得用作 Git 写授权，也不以此代替真实工作树变化判定。独立 Python 测试本机通过，Rust 编译与三平台测试待下一 CI；当前 #32 不含此新增模块。
+
+### CI #32 证据
+
+[CI #32](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51915072685) 的三平台实际 Rust 日志均通过 `worktree_capture::tests::{exact_bytes_missing_and_stale_recheck,rejects_protected_links_types_and_budget,replaced_parent_and_root_are_not_same_observation}` 与 `commit_file_preview_is_paged_bound_read_only_and_attribute_safe`。独立属性隔离 SHA-1/SHA-256 fixture 在三系统均成功；18 轮真实安装应用全通过缓存命中、仓库快照和卸载核验。工作区采集对已有安全限制仍只做内部观察，未接入 IPC；新的原始比较候选策略不在本次 CI，不能以这些结果推断完整工作区差异或生产写入通过。缓存延迟见 [P0-Acceptance](P0-Acceptance.md)。
