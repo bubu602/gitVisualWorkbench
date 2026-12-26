@@ -1749,11 +1749,14 @@ mod tests {
         let layout = AttestedSystemLayout::for_static_build_fixture(&install, digest);
         let binary = install.join("bin/git");
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let blocked = match std::env::var("GITDOCK_FIXTURE_MODE").unwrap().as_str() {
-            "absent" => false,
-            "source-present" => true,
+        let fixture_mode = std::env::var("GITDOCK_FIXTURE_MODE").unwrap();
+        let transition = match fixture_mode.as_str() {
+            "absent" | "source-present" => None,
+            "transition-sha1" => Some("sha1"),
+            "transition-sha256" => Some("sha256"),
             _ => panic!("invalid build fixture mode"),
         };
+        let blocked = fixture_mode == "source-present";
 
         fn snapshot(repo: &Path) -> BTreeMap<PathBuf, ([u8; 32], SystemTime)> {
             fn walk(dir: &Path, files: &mut BTreeMap<PathBuf, ([u8; 32], SystemTime)>) {
@@ -1778,6 +1781,9 @@ mod tests {
         let (_sender, cancel) = watch::channel(false);
         let git = Git::probe(binary.to_str().unwrap(), cancel.clone()).await.unwrap();
         for format in ["sha1", "sha256"] {
+            if transition.is_some_and(|only| only != format) {
+                continue;
+            }
             let temporary = tempfile::tempdir().unwrap();
             let repo = temporary.path();
             let setup = |args: &[&str]| {
@@ -1827,6 +1833,28 @@ mod tests {
             assert_eq!(page.rows[0].display_text.as_deref(), Some("worktree line"));
             assert_eq!(page.rows[0].ending, selection::LineEnding::NoFinalNewline);
             let exhausted = WorktreePreviewRequest { offset: 2, ..first };
+            if transition.is_some() {
+                // The fixture owner changes its own system source between
+                // successful pages and signals this process. The Rust test
+                // itself never writes outside its disposable repository.
+                use std::io::Write;
+                println!("GITDOCK_FIXTURE_READY_FOR_SOURCE_CHANGE");
+                std::io::stdout().flush().unwrap();
+                let mut reply = String::new();
+                std::io::stdin().read_line(&mut reply).unwrap();
+                assert_eq!(reply.trim_end(), "source changed");
+                for _ in 0..2 {
+                    assert!(matches!(
+                        Box::pin(git.continue_attested_worktree_preview(
+                            &ctx, &mut session, &exhausted, Some(&layout), cancel.clone(),
+                        )).await,
+                        Err(f) if f.code == ErrorCode::StaleContext as i32
+                    ));
+                    assert!(session.active.is_none());
+                }
+                assert_eq!(snapshot(repo), before);
+                continue;
+            }
             for manifest in [None, Some(&layout)] {
                 assert!(matches!(
                     Box::pin(git.continue_attested_worktree_preview(

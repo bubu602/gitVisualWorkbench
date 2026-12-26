@@ -9,10 +9,12 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import selectors
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 
 from verify_staged_isolation import file_snapshot
 
@@ -79,6 +81,41 @@ def build_fixture(archive, root):
     return binary, config, attributes, repo, env, fingerprint
 
 
+def verify_source_transition(command, cwd, env, source, data):
+    """Install a fixture-owned source only after a Rust continuation succeeds."""
+    ready = b"GITDOCK_FIXTURE_READY_FOR_SOURCE_CHANGE"
+    deadline = time.monotonic() + 75
+    before = bytearray()
+    # Stderr goes to a file so verbose failure output cannot block the barrier.
+    with tempfile.TemporaryFile(dir=env["TMPDIR"]) as errors, subprocess.Popen(
+        command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+    ) as child:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                while ready not in before:
+                    if not selector.select(max(0, deadline - time.monotonic())):
+                        raise TimeoutError("attested preview never reached its ready phase")
+                    block = os.read(child.stdout.fileno(), 4096)
+                    if not block:
+                        raise RuntimeError(f"attested fixture exited before ready: {before!r}")
+                    before.extend(block)
+                    if len(before) > 65536:
+                        raise RuntimeError("attested fixture startup output exceeded its budget")
+            with source.open("xb") as control:
+                control.write(data)
+            try:
+                output, _ = child.communicate(b"source changed\n", timeout=max(0.1, deadline - time.monotonic()))
+            finally:
+                source.unlink()
+            errors.seek(0)
+            return subprocess.CompletedProcess(command, child.returncode, bytes(before) + output, errors.read())
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
 def verify(archive, root, core_test=None):
     binary, config, attributes, repo, env, fingerprint = build_fixture(archive, root)
 
@@ -106,16 +143,16 @@ def verify(archive, root, core_test=None):
     assert git("check-attr", "-z", "text", "--", "tracked.txt") == b"tracked.txt\0text\0unspecified\0"
     assert file_snapshot(repo) == before
     if core_test is not None:
-        def run_core(mode):
+        def run_core(mode, transition=None):
             prepared = file_snapshot(config.parents[1])
-            result = subprocess.run(
-                [str(core_test), "--ignored", "--exact", "--nocapture",
-                 "git::tests::attested_worktree_preview_from_static_build"],
-                cwd=repo, env={**env, "GITDOCK_FIXTURE_INSTALL": str(binary.parents[1]),
-                               "GITDOCK_FIXTURE_DIGEST": fingerprint,
-                               "GITDOCK_FIXTURE_MODE": mode},
-                capture_output=True, timeout=75,
-            )
+            command = [str(core_test), "--ignored", "--exact", "--nocapture",
+                       "git::tests::attested_worktree_preview_from_static_build"]
+            test_env = {**env, "GITDOCK_FIXTURE_INSTALL": str(binary.parents[1]),
+                        "GITDOCK_FIXTURE_DIGEST": fingerprint, "GITDOCK_FIXTURE_MODE": mode}
+            if transition is None:
+                result = subprocess.run(command, cwd=repo, env=test_env, capture_output=True, timeout=75)
+            else:
+                result = verify_source_transition(command, repo, test_env, *transition)
             print(result.stdout.decode(), end="")
             if result.returncode:
                 print(result.stderr.decode(errors="replace"), end="")
@@ -132,6 +169,8 @@ def verify(archive, root, core_test=None):
                 run_core("source-present")
             finally:
                 source.unlink()
+        run_core("transition-sha1", (config, b"[fixture]\n probe=enabled\n"))
+        run_core("transition-sha256", (attributes, b"tracked.txt text\n"))
     print(f"PASS static Git {git('--version').decode().strip()}: separate literal system sources")
     print(f"Fixture executable SHA-256 {fingerprint}")
 
