@@ -23,3 +23,5 @@
 - Rust 当前实现 `core/src/task_ledger.rs` 使用相同 schema；新增单元测试和真正子进程在 queued/running 持久边界被杀的集成测试。CI 同时运行独立 Python fault probe；当前本地无 Rust 工具链，不能预先宣称 Rust 测试通过。
 - 尚需 OS 安全持久区及同用户多窗口协调机制、真实锁占用/过期计划、磁盘/低内存、推送丢回执、真实 Git 进程与现场一致性、长期日志预算和安全保留策略测试。禁止按本门禁单独开放暂存/提交/重置/推送。
 
+
+CI #25：Linux/Windows 新核心测试及独立 SQL fault probe 通过；macOS 编译成功，但 SQLite 文件打开返回扩展错误 1550（CANTOPEN_SYMLINK），临时目录含系统 /var → /private/var 路径别名。修订仅规范化已批准的父目录，不解析 DB 文件本身，Unix 确认父目录当前 UID 和 0700 隔离权限，仍保留 SQLITE_OPEN_NOFOLLOW、最终文件/链接拒绝及未知 schema 拒绝。新增父目录别名与最终文件链接拒绝的测试；需新 CI 验证，生产 Windows 持久目录 ACL 认证仍未接入。

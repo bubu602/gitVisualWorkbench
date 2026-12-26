@@ -3,7 +3,7 @@
 //! independently verified private application directory, canonical resource IDs,
 //! an exclusive recovery coordinator and actual process/repository evidence.
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
-use std::{fs::OpenOptions, path::Path, sync::atomic::{AtomicU64, Ordering}, time::Duration};
+use std::{fs::OpenOptions, path::{Path,PathBuf}, sync::atomic::{AtomicU64, Ordering}, time::Duration};
 
 const SCHEMA: &str = include_str!("task_ledger.sql");
 const APP_ID: i64 = 1195656241;
@@ -134,11 +134,35 @@ fn task(db: &Connection, id: i64) -> Result<Task> {
         .optional()?.ok_or(Error::Stale)?;
     Ok(Task { id, state: State::parse(&state)?, sequence })
 }
+fn private_db_path(path:&Path) -> Result<PathBuf> {
+    if !path.is_absolute() { return Err(Error::Invalid); }
+    let name=path.file_name().ok_or(Error::Invalid)?;
+    let parent=path.parent().ok_or(Error::Invalid)?;
+    // macOS temporary/app paths may begin with /var, a system alias for
+    // /private/var. Resolve only the already-approved PARENT before opening
+    // SQLite with NOFOLLOW. Never canonicalize a possibly linked DB file.
+    #[cfg(unix)]
+    let parent=parent.canonicalize().map_err(|e|Error::Storage(e.raw_os_error().unwrap_or(-2)))?;
+    let md=std::fs::symlink_metadata(&parent).map_err(|e|Error::Storage(e.raw_os_error().unwrap_or(-2)))?;
+    if !md.file_type().is_dir() { return Err(Error::UnknownSchema); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.uid()!=unsafe{libc::geteuid()} || md.mode()&0o077!=0 { return Err(Error::UnknownSchema); }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if md.file_attributes()&0x400!=0 { return Err(Error::UnknownSchema); }
+    }
+    Ok(parent.join(name))
+}
 impl Ledger {
     /// Path must already be bound to a verified private application directory.
     /// Never use a user-supplied repository path. No existing file is truncated,
     /// overwritten, migrated, deleted or treated as a fresh DB.
     pub fn create_private(path: &Path) -> Result<Self> {
+        let path=private_db_path(path)?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -148,11 +172,11 @@ impl Ledger {
         }
         // If initialization fails, preserve the incomplete file; reopening
         // refuses an unknown schema. No destructive automatic repair.
-        drop(options.open(path).map_err(|e| Error::Storage(e.raw_os_error().unwrap_or(-2)))?);
-        Self::open_impl(path, true)
+        drop(options.open(&path).map_err(|e| Error::Storage(e.raw_os_error().unwrap_or(-2)))?);
+        Self::open_impl(&path, true)
     }
     /// Reopen an existing DB. Never creates one or recovers by replaying tasks.
-    pub fn open_private(path: &Path) -> Result<Self> { Self::open_impl(path, false) }
+    pub fn open_private(path: &Path) -> Result<Self> { Self::open_impl(&private_db_path(path)?, false) }
     fn open_impl(path: &Path, initialize: bool) -> Result<Self> {
         let md = std::fs::symlink_metadata(path).map_err(|e| Error::Storage(e.raw_os_error().unwrap_or(-2)))?;
         if !md.file_type().is_file() || md.len() > DB_MAX as u64 { return Err(Error::UnknownSchema); }
@@ -344,6 +368,12 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn private_tempdir()->tempfile::TempDir {
+        let mut builder=tempfile::Builder::new();
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; builder.permissions(std::fs::Permissions::from_mode(0o700)); }
+        builder.tempdir().unwrap()
+    }
     fn k(n:u8)->Key { Key([n;32]) }
     fn confirmation(n:u8,resources:Vec<Key>)->Confirmation {
         Confirmation { plan:k(n),dedup:k(n+32),fingerprint:k(n+64),repository:k(255),
@@ -351,7 +381,7 @@ mod tests {
     }
     #[test]
     fn duplicate_restart_and_resource_conflict_never_create_second_ticket() {
-        let root=tempfile::tempdir().unwrap(); let path=root.path().join("task.sqlite");
+        let root=private_tempdir(); let path=root.path().join("task.sqlite");
         let mut l=Ledger::create_private(&path).unwrap();
         let a=confirmation(1,vec![k(200)]);
         let first=l.submit(&a).unwrap(); let id=first.task.id;
@@ -380,9 +410,23 @@ mod tests {
         assert_eq!(reopened.events(id).unwrap(),vec![(1,State::Queued),(2,State::Running),(3,State::CancelRequested),(4,State::Unknown),(5,State::Completed)]);
         assert!(reopened.submit(&a).unwrap().ticket.is_none());
     }
+    #[cfg(unix)]
+    #[test]
+    fn canonical_private_parent_allows_system_alias_but_database_link_is_rejected() {
+        let root=private_tempdir();
+        let aliases=private_tempdir();
+        let alias=aliases.path().join("alias");
+        std::os::unix::fs::symlink(root.path(),&alias).unwrap();
+        let actual=root.path().join("task.sqlite");
+        drop(Ledger::create_private(&alias.join("task.sqlite")).unwrap());
+        assert!(Ledger::open_private(&actual).is_ok());
+        let final_link=root.path().join("linked.sqlite");
+        std::os::unix::fs::symlink(&actual,&final_link).unwrap();
+        assert!(matches!(Ledger::open_private(&final_link),Err(Error::UnknownSchema)));
+    }
     #[test]
     fn queued_and_running_records_survive_dropped_executor_and_reject_unknown_schema() {
-        let root=tempfile::tempdir().unwrap(); let path=root.path().join("task.sqlite");
+        let root=private_tempdir(); let path=root.path().join("task.sqlite");
         let a=confirmation(3,vec![k(200)]);
         let b=confirmation(4,vec![k(201)]);
         let (queued,running);

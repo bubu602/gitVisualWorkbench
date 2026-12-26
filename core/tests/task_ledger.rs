@@ -59,7 +59,11 @@ fn kill_at(root:&std::path::Path, phase:&str) {
 
 #[test]
 fn real_process_death_never_reissues_ticket_or_releases_unknown_resources() {
-    let root=tempfile::Builder::new().prefix("gitdock-ledger-test-").tempdir().unwrap();
+    let mut builder=tempfile::Builder::new();
+    builder.prefix("gitdock-ledger-test-");
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; builder.permissions(std::fs::Permissions::from_mode(0o700)); }
+    let root=builder.tempdir().unwrap();
     let name=root.path().file_name().unwrap().to_str().unwrap();
     std::fs::write(root.path().join("fixture.guard"),name).unwrap();
     let db=root.path().join("task.sqlite");
