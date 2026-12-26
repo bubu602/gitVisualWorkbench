@@ -40,13 +40,17 @@ def extract_verified_source(archive, root):
         tar.extractall(root, filter="data")
 
 
-def build_fixture(archive, root):
+def build_fixture(archive, root, *, relocatable=False):
     extract_verified_source(archive, root)
     build = root / "git-2.56.1"
     install = root / "install"
     binary = install / "bin/git"
-    config = install / "system-config/gitconfig"
+    config_dir = root / "fixed-system-config" if relocatable else install / "system-config"
+    config = config_dir / "gitconfig"
     attributes = install / "system-attributes/gitattributes"
+    runtime_flags = (["RUNTIME_PREFIX=1", "PROCFS_EXECUTABLE_PATH=/proc/self/exe", "NO_PERL=1"]
+                     if relocatable else ["RUNTIME_PREFIX="])
+    attributes_argument = attributes.relative_to(install) if relocatable else attributes
     home = root / "home"
     repo = root / "repo"
     scratch = root / "scratch"
@@ -57,7 +61,7 @@ def build_fixture(archive, root):
         try:
             subprocess.run(
                 ["make", f"-j{min(os.cpu_count() or 1, 6)}", f"prefix={install}",
-                 f"ETC_GITCONFIG={config}", f"ETC_GITATTRIBUTES={attributes}", "RUNTIME_PREFIX=",
+                 f"ETC_GITCONFIG={config}", f"ETC_GITATTRIBUTES={attributes_argument}", *runtime_flags,
                  "NO_RUST=1", "NO_GETTEXT=1", "NO_CURL=1", "NO_EXPAT=1", "NO_OPENSSL=1",
                  "NO_ICONV=1", "CFLAGS=-O0", "LDFLAGS=-static", "git"],
                 cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240,
@@ -175,10 +179,58 @@ def verify(archive, root, core_test=None):
     print(f"Fixture executable SHA-256 {fingerprint}")
 
 
+def verify_relocation(archive, root):
+    binary, config, attributes, repo, env, fingerprint = build_fixture(archive, root, relocatable=True)
+    installed = binary.parents[1]
+    moved = root / "relocated"
+    moved_binary = moved / binary.relative_to(installed)
+    moved_attributes = moved / attributes.relative_to(installed)
+
+    def git(executable, *args):
+        return subprocess.run(
+            [str(executable), "--no-pager", *args], cwd=repo, env=env,
+            capture_output=True, check=True, timeout=15,
+        ).stdout
+
+    git(binary, "init", "--quiet", "--template=")
+    before = file_snapshot(repo)
+    assert git(binary, "var", "GIT_CONFIG_SYSTEM") == os.fsencode(config) + b"\n"
+    assert git(binary, "var", "GIT_ATTR_SYSTEM") == os.fsencode(attributes) + b"\n"
+    config.write_bytes(b"[fixture]\n probe = literal\n")
+    attributes.write_bytes(b"tracked.txt text\n")
+    config_before = file_snapshot(config.parent)
+    install_before = file_snapshot(installed)
+    installed.rename(moved)
+    assert not binary.exists()
+    assert file_snapshot(moved) == install_before
+    with moved_binary.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == fingerprint
+
+    # The absolute config path remains fixed. The same executable bytes now
+    # resolve relative system attributes from the new runtime prefix.
+    assert git(moved_binary, "var", "GIT_CONFIG_SYSTEM") == os.fsencode(config) + b"\n"
+    assert git(moved_binary, "var", "GIT_ATTR_SYSTEM") == os.fsencode(moved_attributes) + b"\n"
+    assert git(moved_binary, "config", "--system", "--get", "fixture.probe") == b"literal\n"
+    attributes.parent.mkdir(parents=True)
+    attributes.write_bytes(b"tracked.txt -text\n")
+    assert git(moved_binary, "check-attr", "-z", "text", "--", "tracked.txt") == b"tracked.txt\0text\0set\0"
+    moved_attributes.unlink()
+    assert git(moved_binary, "check-attr", "-z", "text", "--", "tracked.txt") == b"tracked.txt\0text\0unspecified\0"
+    assert file_snapshot(repo) == before and file_snapshot(config.parent) == config_before
+    assert attributes.read_bytes() == b"tracked.txt -text\n"
+    print("PASS relocated Git: binary digest unchanged, absolute config fixed, relative attributes moved")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source_tar", type=Path)
-    parser.add_argument("--core-test", type=Path, help="compiled gitdock-core library test executable")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--core-test", type=Path, help="compiled gitdock-core library test executable")
+    mode.add_argument("--relocatable", action="store_true", help="verify mixed system paths across relocation")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gitdock-build-fixture-", dir="/tmp") as temporary:
-        verify(args.source_tar, Path(temporary), args.core_test.resolve(strict=True) if args.core_test else None)
+        root = Path(temporary)
+        if args.relocatable:
+            verify_relocation(args.source_tar, root)
+        else:
+            verify(args.source_tar, root, args.core_test.resolve(strict=True) if args.core_test else None)
