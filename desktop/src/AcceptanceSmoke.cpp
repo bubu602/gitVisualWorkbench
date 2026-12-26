@@ -40,7 +40,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         maxGap = std::max(maxGap, heartbeatTime.restart());
     });
     heartbeat.start();
-    QJsonObject timing;
+    QJsonObject timing, historyPhases;
     std::string tree, head, nextParent, detailBase, previewSnapshot;
     quint64 id = 0, indexId = 0, commitCount = 0, cacheBytes = 0;
     int phase = 0;
@@ -53,7 +53,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         QJsonObject report{{"passed",ok},{"reason",reason},{"phase",phaseName},{"elapsed_ms",static_cast<double>(elapsed.elapsed())},
                            {"event_loop_gap_max_ms",static_cast<double>(maxGap)},
                            {"model_append_scroll_max_ms",static_cast<double>(maxModelAppend)},
-                           {"model_rows",model->rowCount()},{"request_ms",timing},
+                           {"model_rows",model->rowCount()},{"request_ms",timing},{"history_phase_us",historyPhases},
                            {"index_id",static_cast<double>(indexId)},{"index_commit_count",static_cast<double>(commitCount)},
                            {"index_cache_bytes",static_cast<double>(cacheBytes)}};
         QSaveFile file(reportPath);
@@ -80,7 +80,14 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     auto validPage = [&](const gitdock::v1::Response &r, unsigned offset) {
         if (!r.has_history()) return false;
         const auto &batch = r.history();
-        if (batch.tree_id()!=tree || batch.index_id()!=indexId || batch.revisions_size()!=200 || batch.next_offset()!=offset+200 || !batch.has_more()) return false;
+        if (batch.tree_id()!=tree || batch.index_id()!=indexId || batch.revisions_size()!=200 || batch.next_offset()!=offset+200 || !batch.has_more() || !batch.has_timing()) return false;
+        const auto &t=batch.timing();
+        auto us=[](quint64 v){return static_cast<double>(v);};
+        historyPhases.insert(QString::number(offset),QJsonObject{{"context_before",us(t.context_before_us())},
+            {"index_verify_before",us(t.index_verify_before_us())},{"lease_begin",us(t.lease_begin_us())},
+            {"git_query",us(t.git_query_us())},{"index_verify_after",us(t.index_verify_after_us())},
+            {"context_after",us(t.context_after_us())},{"lease_finish",us(t.lease_finish_us())},
+            {"decode",us(t.decode_us())},{"total",us(t.total_us())}});
         for (int i=0; i<batch.revisions_size(); ++i) {
             const auto &rev=batch.revisions(i);
             if (rev.parents_size()!=1 || (rev.oid().size()!=40 && rev.oid().size()!=64)) return false;

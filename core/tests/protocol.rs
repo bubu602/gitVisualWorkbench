@@ -217,6 +217,12 @@ fn private_index_linear_sha1_sha256_and_invalidation() {
         let Reply::History(first)=c.call(query("",0,5,info.index_id)) else {panic!("indexed page 1")};
         let Reply::History(second)=c.call(query("",5,7,info.index_id)) else {panic!("indexed page 2")};
         assert_eq!(first.index_id,info.index_id);assert_eq!(second.index_id,info.index_id);
+        for page in [&direct,&first,&second] {
+            let t=page.timing.as_ref().expect("history phase timing");
+            let sum=t.context_before_us+t.index_verify_before_us+t.lease_begin_us+t.git_query_us+
+                t.index_verify_after_us+t.context_after_us+t.lease_finish_us+t.decode_us;
+            assert!(t.total_us>=sum);
+        }
         assert_eq!(first.revisions.into_iter().chain(second.revisions).collect::<Vec<_>>(),direct.revisions);
         assert!(matches!(c.call(query("*",0,5,info.index_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         assert_unchanged(&before,dir);

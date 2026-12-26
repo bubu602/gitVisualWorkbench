@@ -1,7 +1,7 @@
 """Regression for CI diagnostics; no installer or real repository accessed."""
 import tempfile
 from pathlib import Path
-from package_smoke import app_failure_message, diagnostic_tail
+from package_smoke import app_failure_message, diagnostic_tail, history_phase_summary
 
 with tempfile.TemporaryDirectory(prefix="gitdock-smoke-diagnostic-") as temp:
     root = Path(temp)
@@ -20,3 +20,19 @@ with tempfile.TemporaryDirectory(prefix="gitdock-smoke-diagnostic-") as temp:
     assert tail.startswith("[truncated]") and tail.endswith("last marker")
     assert len(tail) <= 112
 print("smoke diagnostics: UTF-8, invalid bytes, missing file, bounded tail passed")
+
+# Preserve all 25 page samples and compute nearest-rank P95, without
+# inventing undocumented timing thresholds or collapsing cross-platform data.
+rows = {str(i * 200): dict(context_before=i, index_verify_before=0, lease_begin=0,
+    git_query=2*i, index_verify_after=0, context_after=0, lease_finish=0, decode=1, total=3*i+2)
+    for i in range(25)}
+summary = history_phase_summary(rows)
+assert summary["git_query"] == {"p95": 46, "max": 48}
+for bad in ({}, {**rows, "0": {**rows["0"], "total": 0}}):
+    try:
+        history_phase_summary(bad)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("missing or malformed evidence passed")
+print("history phase measurement coverage and P95 calculation passed")

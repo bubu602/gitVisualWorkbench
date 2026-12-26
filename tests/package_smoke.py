@@ -302,6 +302,27 @@ def app_failure_message(returncode, report, log):
             f"report: {diagnostic_tail(report)}; log: {diagnostic_tail(log, 4096)}")
 
 
+def history_phase_summary(rows):
+    # Exact per-page phase measurements from the installed core, not an
+    # estimate of visible input/UI latency. Reject missing/malformed evidence.
+    expected = {str(i) for i in range(0, 5000, 200)}
+    phases = ("context_before", "index_verify_before", "lease_begin", "git_query",
+              "index_verify_after", "context_after", "lease_finish", "decode", "total")
+    if not isinstance(rows, dict) or set(rows) != expected:
+        raise RuntimeError("history phase measurement coverage mismatch")
+    for row in rows.values():
+        if not isinstance(row, dict) or set(row) != set(phases) or any(
+                type(v) not in (int, float) or not (0 <= v <= 10**12) or int(v) != v for v in row.values()):
+            raise RuntimeError("invalid history phase measurements")
+        if row["total"] < sum(row[k] for k in phases[:-1]):
+            raise RuntimeError("history phase sum exceeds measured total")
+    def p95(values):
+        values = sorted(values)
+        return values[(95 * len(values) + 99) // 100 - 1]
+    return {k: {"p95": p95([r[k] for r in rows.values()]),
+                "max": max(r[k] for r in rows.values())} for k in phases}
+
+
 def sample_app(exe, git, fixture, state, env, label):
     import psutil
     report = state / f"{label}.json"
@@ -367,6 +388,7 @@ def sample_app(exe, git, fixture, state, env, label):
     data = json.loads(report.read_text(encoding="utf-8"))
     if not data["passed"]:
         raise RuntimeError(f"application smoke failed: {data}")
+    data["history_phase_summary_us"] = history_phase_summary(data.get("history_phase_us"))
     data.update(elapsed_wall_ms=round((time.monotonic()-began)*1000),
                 peak_sampled_tree_mib=round(peak_tree/MIB, 2), peak_sampled_ui_core_mib=round(peak_ui_core/MIB, 2),
                 peak_sampled_other_children_mib=round(peak_git/MIB, 2), sample_interval_ms=20)

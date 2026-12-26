@@ -2,9 +2,9 @@
 use crate::history_index::{self, PrivateIndex};
 use crate::{cache_lease, staged_index, selection};
 use crate::process_isolation;
-use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, FilePreview, FilePreviewQuery, FilePreviewLine, PreviewLineKind, PreviewLineEnding, HistoryBatch, Repository, Revision, StagedChangeKind, StagedFile, StagedList};
+use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, FilePreview, FilePreviewQuery, FilePreviewLine, PreviewLineKind, PreviewLineEnding, HistoryBatch, HistoryTiming, Repository, Revision, StagedChangeKind, StagedFile, StagedList};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, sync::Arc, time::Duration};
+use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, sync::Arc, time::{Duration,Instant}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::Command, sync::watch};
 
 const OUTPUT_LIMIT: usize = 512 * 1024;
@@ -264,17 +264,22 @@ impl Git {
     }
 
     pub async fn history(&self, ctx: &Context, q: &crate::pb::History, cancel: Cancel) -> Result<HistoryBatch> {
+        let started=Instant::now();
+        let mut timing=HistoryTiming::default();
+        let mut mark=Instant::now();
         self.check_context(ctx, &q.tree_id, &cancel).await?;
+        timing.context_before_us=elapsed_us(mark);
         if q.limit == 0 || q.limit > PAGE_MAX || q.offset >= HISTORY_MAX { return Err(invalid()); }
         let index = if q.index_id == 0 { None } else {
             let index = ctx.index.as_ref().filter(|i| i.id == q.index_id && i.scope == q.scope)
                 .ok_or_else(|| failure(ErrorCode::StaleContext, "历史索引已失效，请刷新"))?;
-            index.check()?;
+            mark=Instant::now();index.check()?;timing.index_verify_before_us=elapsed_us(mark);
             Some(index)
         };
         let roots = history_roots(ctx, &q.scope)?;
         if roots.is_empty() {
-            return Ok(HistoryBatch { revisions: vec![], next_offset: q.offset, has_more: false, tree_id: q.tree_id.clone(), index_id: q.index_id });
+            timing.total_us=elapsed_us(started);
+            return Ok(HistoryBatch { revisions: vec![], next_offset: q.offset, has_more: false, tree_id: q.tree_id.clone(), index_id: q.index_id,timing:Some(timing) });
         }
         let limit = q.limit.min(HISTORY_MAX - q.offset);
         let mut args = vec!["log".into(), "-z".into(), "--topo-order".into(),
@@ -286,21 +291,25 @@ impl Git {
             args.splice(0..0, ["-c".into(), "core.commitGraph=true".into()]);
             let mut command = self.command(Some(&ctx.cwd), &args);
             command.env("GIT_OBJECT_DIRECTORY", history_index::git_path(&index.objects())?);
-            let lease = index.begin_use()?;
+            mark=Instant::now();let lease = index.begin_use()?;timing.lease_begin_us=elapsed_us(mark);
+            mark=Instant::now();
             let (code, out) = self.run_child(command, None, cancel.clone(), Duration::from_secs(15), true, None, OUTPUT_LIMIT).await?;
+            timing.git_query_us=elapsed_us(mark);
             if code != Some(0) { return Err(failed()); }
-            index.check()?;
-            self.check_context(ctx, &q.tree_id, &cancel).await?;
-            lease.finish().map_err(|_| failed())?;
+            mark=Instant::now();index.check()?;timing.index_verify_after_us=elapsed_us(mark);
+            mark=Instant::now();self.check_context(ctx, &q.tree_id, &cancel).await?;timing.context_after_us=elapsed_us(mark);
+            mark=Instant::now();lease.finish().map_err(|_| failed())?;timing.lease_finish_us=elapsed_us(mark);
             out
         } else {
-            self.run(Some(&ctx.cwd), &args, cancel).await?
+            mark=Instant::now();let data=self.run(Some(&ctx.cwd), &args, cancel).await?;timing.git_query_us=elapsed_us(mark);data
         };
+        mark=Instant::now();
         let mut revisions = parse_revisions(&out, ctx.oid_len)?;
         let has_more = revisions.len() > limit as usize;
         revisions.truncate(limit as usize);
         let next_offset = q.offset + revisions.len() as u32;
-        Ok(HistoryBatch { revisions, next_offset, has_more, tree_id: q.tree_id.clone(), index_id: q.index_id })
+        timing.decode_us=elapsed_us(mark);timing.total_us=elapsed_us(started);
+        Ok(HistoryBatch { revisions, next_offset, has_more, tree_id: q.tree_id.clone(), index_id: q.index_id,timing:Some(timing) })
     }
 
     pub async fn prepare_history_index(&self, ctx: &mut Context, q: &crate::pb::PrepareHistoryIndex,
@@ -659,6 +668,8 @@ impl Git {
         Ok(page)
     }
 }
+
+fn elapsed_us(started:Instant)->u64 { started.elapsed().as_micros().min(u64::MAX as u128) as u64 }
 
 fn line(data: &[u8]) -> Result<String> {
     let data = data.strip_suffix(b"\n").unwrap_or(data);
