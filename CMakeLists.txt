@@ -28,7 +28,9 @@ qt_add_executable(gitdock WIN32 MACOSX_BUNDLE desktop/src/main.cpp)
 target_link_libraries(gitdock PRIVATE gitdock_ui)
 if(GITDOCK_ENABLE_ACCEPTANCE_SMOKE)
     target_sources(gitdock PRIVATE desktop/src/AcceptanceSmoke.cpp desktop/src/AcceptanceSmoke.h)
-    target_compile_definitions(gitdock PRIVATE GITDOCK_ACCEPTANCE_SMOKE)
+    # MainWindow's acceptance-only friend declaration must be identical
+    # across the UI library, MOC output and all linked consumers.
+    target_compile_definitions(gitdock_ui PUBLIC GITDOCK_ACCEPTANCE_SMOKE)
 endif()
 set_target_properties(gitdock PROPERTIES OUTPUT_NAME GitDock
     MACOSX_BUNDLE_BUNDLE_NAME GitDock MACOSX_BUNDLE_GUI_IDENTIFIER com.gitdock.workbench)

@@ -98,3 +98,9 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 ### CI #34 测试夹具修正
 
 [CI #34](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51918981623) Ubuntu 和 macOS 实际 Rust 日志均显示 staged preview fixture 最后在 `protocol.rs:708` 的 filter-ran 哨兵断言失败；前面的完整源快照和哨兵断言通过，最终 `assert_unchanged(&modified, dir)` 也通过，说明该哨兵已存在于最后一次快照前。此时 fixture 自己在恶意 live filter 配置下执行了 `git update-index --force-remove`，引入了不能归因于 core 查询的 Git 副作用。使用与 CI 相同版本的本地 Git 2.56.1、相同 fixture 配置和命令，独立重现实验中 SHA-1 与 SHA-256 都在该命令前无哨兵、命令后有哨兵，确认是 fixture 自身触发。修正为先在无 filter 时准备原始及删除后的两套真实 Git index 字节，恢复原始 index 后才安装恶意配置；变化场景仅在临时 fixture 中替换预制 index，且替换前后哨兵均必须不存在。原有 lock/属性拒绝、stale token、删除预览、最后的快照和哨兵断言全部保留。独立探针采用相同约束，本地 Git 2.56.1 SHA-1/SHA-256 已通过；待三平台 Rust、Qt 与安装验收确认，不能据此将 #34 标绿。
+
+### 常规工作区的只读暂存文件预览（待独立 CI）
+
+- 工作区选中/双击真实暂存表项进入 GD-025 只读差异页，原始 path_key 在 QByteArray UserRole 保留，HEAD 与索引目标方向明确，仍只允许独立 StagedPreviewQuery 与摘要 token；通过摘要的路径、模式、对象 ID 和返回 token 核验，继续使用有界虚拟模型和显示过滤，不读未暂存字节、不授权写入。
+- 正常返回工作区清除预览，切换导航取消旧查询；过期或 Busy 响应清除暂存摘要、已展示行和分页 token，禁止继续/重试，要求显式刷新。历史预览仍与该模式分离。
+- 安装验收继承前两页 IPC 检验，并利用已明确授权的临时 fixture 的同一核心会话，通过常规按钮进入真实响应处理/模型验证、点击返回，然后仅在测试状态构造 stale token 验证核心拒绝和 UI 清除/刷新控件。验收专用 friend 编译标志对 UI 库、MOC 与应用一致，正常构建不包含该入口。对每个安装报告新增两个必需时序字段；不放宽既有安全、完整性或性能门槛。Python 验收诊断与语法检查本机通过；Rust/Qt 编译及三系统安装尚待验证。

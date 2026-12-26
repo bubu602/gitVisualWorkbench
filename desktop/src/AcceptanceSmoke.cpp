@@ -8,6 +8,8 @@
 #include <QSaveFile>
 #include <QStackedWidget>
 #include <QTableView>
+#include <QTableWidget>
+#include <QPushButton>
 #include <QTimer>
 #include <algorithm>
 #include <utility>
@@ -22,7 +24,11 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     if (args.size() != 5) return 2;
     const auto git = utf8(args.at(2)), fixture = utf8(args.at(3));
     const auto reportPath = args.at(4);
-    CoreClient core;
+    // Use the window's own private core session, so the final steps can
+    // exercise its real staged navigation and response handler. Prior
+    // explicit requests have no MainWindow active_ job and are ignored by
+    // its handler, then ownership of request IDs is handed over below.
+    CoreClient &core=window.core_;
     QElapsedTimer elapsed; elapsed.start();
     QElapsedTimer requestTime; QElapsedTimer heartbeatTime; heartbeatTime.start();
     QTimer heartbeat; heartbeat.setInterval(20);
@@ -60,7 +66,9 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     QJsonObject timing, historyPhases;
     std::string tree, head, nextParent, detailBase, previewSnapshot, stagedSnapshot, stagedPreviewSnapshot;
     quint64 id = 0, indexId = 0, commitCount = 0, cacheBytes = 0;
-    int phase = 0;
+    int phase = 0, normalUiPhase=0;
+    gitdock::v1::Repository opened;
+    gitdock::v1::StagedList observedStaged;
     bool done = false;
     QString phaseName;
     auto finish = [&](bool ok, const QString &reason) {
@@ -138,6 +146,52 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     });
     QObject::connect(&core,&CoreClient::response,&app,[&](const gitdock::v1::Response &r) {
         if (done) return;
+        if(normalUiPhase!=0) {
+            // MainWindow::result runs first (its connection predates this
+            // test). Validate actual controls and rendered model after it
+            // processed this normal user-path request, not a fabricated page.
+            timing.insert(phaseName,static_cast<double>(requestTime.elapsed()));
+            if(r.request_id()!=window.id_||r.generation()!=window.generation_||
+                window.active_.has_value()||!window.hasRepo_||window.pages_->currentWidget()!=window.previewPage_){
+                finish(false,"workspace preview response did not reach normal UI");return;
+            }
+            if(normalUiPhase==1){
+                if(!r.has_staged_preview()||!window.previewStaged_||
+                   window.previewStagedSnapshot_!=stagedSnapshot||window.previewSnapshot_!=stagedPreviewSnapshot||
+                   window.previewOffset_!=2||window.previewTotal_!=2||previewModel->rowCount()!=1||
+                   previewModel->data(previewModel->index(0,1),Qt::DisplayRole).toString()!=QStringLiteral("− two")||
+                   previewModel->data(previewModel->index(0,3),Qt::DisplayRole).toString()!=QStringLiteral("+ staged layer")||
+                   window.previewNext_->isEnabled()||!window.previewRetry_->isEnabled()){
+                    finish(false,"normal workspace preview model/controls mismatch");return;
+                }
+                window.previewBack_->click();
+                if(window.pages_->currentWidget()!=window.workspacePage_||window.previewStaged_||
+                   previewModel->rowCount()!=0||!window.stagedPreviewOpen_->isEnabled()){
+                    finish(false,"workspace preview back navigation failed");return;
+                }
+                // Inject an expired token into test state only. The source
+                // fixture and Git index remain untouched; real core must
+                // refuse it and actual UI must clear all staged preview state.
+                window.stagedList_.set_snapshot_id(std::string(64,'0'));
+                normalUiPhase=2;phaseName=QStringLiteral("staged_workspace_stale");
+                setHeartbeatPhase(phaseName);requestTime.restart();
+                window.stagedPreviewOpen_->click();
+                if(!window.active_){finish(false,"workspace stale query not dispatched");return;}
+                return;
+            }
+            if(!r.has_failure()||r.failure().code()!=gitdock::v1::STALE_CONTEXT||
+               !window.previewStaged_||!window.previewStagedSnapshot_.empty()||
+               previewModel->rowCount()!=0||window.previewNext_->isEnabled()||window.previewRetry_->isEnabled()||
+               !window.stagedList_.snapshot_id().empty()){
+                finish(false,"workspace stale preview was not invalidated");return;
+            }
+            window.previewBack_->click();
+            if(window.pages_->currentWidget()!=window.workspacePage_||window.stagedPreviewOpen_->isEnabled()||
+                !window.stagedRefresh_->isEnabled()){
+                finish(false,"workspace stale refresh controls invalid");return;
+            }
+            finish(true,"read-only IPC, history and staged previews, normal workspace navigation and stale controls passed");return;
+        }
         if (r.request_id()!=id || r.generation()!=id) { finish(false,"response identity mismatch"); return; }
         timing.insert(phaseName,static_cast<double>(requestTime.elapsed()));
         switch(phase++) {
@@ -149,7 +203,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
             open(true,"trusted_open"); break;
         case 2:
             if(!r.has_repository() || r.repository().head_oid().empty()) { finish(false,"open failed"); return; }
-            tree=r.repository().tree_id(); head=r.repository().head_oid();
+            opened=r.repository();tree=opened.tree_id();head=opened.head_oid();
             // Display the real history table/delegate while the normal window's write controls remain disabled.
             for (QWidget *child=view; child && child->parentWidget(); child=child->parentWidget()) {
                 if (auto *stack=qobject_cast<QStackedWidget *>(child->parentWidget())) {
@@ -215,7 +269,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                r.staged().files(0).kind()!=gitdock::v1::STAGED_MODIFIED) {
                 finish(false,"staged layer summary failed");return;
             }
-            stagedSnapshot=r.staged().snapshot_id();
+            observedStaged=r.staged();stagedSnapshot=observedStaged.snapshot_id();
             {gitdock::v1::Request q;auto *p=q.mutable_file_preview();p->set_tree_id(tree);p->set_oid(head);
              p->set_base_oid(detailBase);p->set_path_key("tracked.txt");p->set_limit(1);
              send(std::move(q),"file_preview_first");}break;
@@ -246,8 +300,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                  if(auto *stack=qobject_cast<QStackedWidget *>(child->parentWidget())){stack->setCurrentWidget(child);break;}
              }
              previewView->setCurrentIndex(previewModel->locate(*anchor));}
-            // This uses the real difference model, but the normal staged
-            // workspace navigation will be wired in a separate UI increment.
+            // Direct one-line IPC paging before exercising the normal UI route.
             previewModel->clear();
             {gitdock::v1::Request q;auto *p=q.mutable_staged_preview();p->set_tree_id(tree);
              p->set_staged_snapshot_id(stagedSnapshot);p->set_path_key("tracked.txt");p->set_limit(1);
@@ -279,7 +332,22 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                !previewModel->append(p)||previewModel->rowCount()!=1){
                 finish(false,"staged preview second page/model failed");return;
             }
-            finish(true,"read-only IPC, history and staged file previews, staged summary and private indexed history checks passed");break;
+            // Handoff the already opened, explicitly trusted disposable
+            // fixture session to its MainWindow. This entrypoint is
+            // compiled only for acceptance; production open authorization
+            // is unchanged. The ordinary button, queue, protocol response,
+            // actual model and back navigation are exercised below.
+            window.repo_=opened;window.hasRepo_=true;window.handshaken_=true;
+            window.id_=id;window.generation_=id;
+            window.clearPreview();window.pages_->setCurrentWidget(window.workspacePage_);
+            window.showStaged(observedStaged);window.stagedFiles_->setCurrentCell(0,0);
+            window.updateControls();
+            if(!window.stagedPreviewOpen_->isEnabled()){finish(false,"workspace preview button disabled");return;}
+            normalUiPhase=1;phaseName=QStringLiteral("staged_workspace_entry");
+            setHeartbeatPhase(phaseName);requestTime.restart();
+            window.stagedPreviewOpen_->click();
+            if(!window.active_){finish(false,"workspace preview request not dispatched");return;}
+            break;
         }
         default: finish(false,"unexpected response"); break;
         }

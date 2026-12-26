@@ -7,6 +7,7 @@
 #include "FilePreviewModel.h"
 #include <QByteArray>
 
+class QApplication;
 class QLabel;
 class QPushButton;
 class QComboBox;
@@ -23,7 +24,10 @@ class MainWindow final : public QMainWindow {
 public:
     MainWindow();
 private:
-    enum class Kind { Hello, Open, History, Detail, Index, Staged, Preview };
+#ifdef GITDOCK_ACCEPTANCE_SMOKE
+    friend int runAcceptanceSmoke(QApplication &, MainWindow &);
+#endif
+    enum class Kind { Hello, Open, History, Detail, Index, Staged, Preview, StagedPreview };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
     void loadRecents();
@@ -46,11 +50,13 @@ private:
     void showDetail(const gitdock::v1::CommitDetail &detail);
     void clearDetail();
     void openFilePreview();
+    void openStagedPreview();
     void leavePreview();
     void selectPreviewFile();
     void loadPreviewPage();
     void clearPreview();
     void showPreview(const gitdock::v1::FilePreview &page);
+    void showStagedPreview(const gitdock::v1::StagedPreview &preview);
     void layoutPreview();
     void restorePreviewPosition(const std::optional<FilePreviewModel::Anchor> &top);
 
@@ -70,8 +76,10 @@ private:
     uint32_t offset_ = 0;
     QString gitPath_, pendingOpen_, authorizedPath_, detailOid_, baseOid_, indexScope_;
     gitdock::v1::Repository repo_;
+    gitdock::v1::StagedList stagedList_;
     QByteArray previewPath_;
-    std::string previewSnapshot_;
+    std::string previewSnapshot_, previewStagedSnapshot_;
+    bool previewStaged_=false;
     quint32 previewOffset_=0,previewTotal_=0;
     std::optional<FilePreviewModel::Anchor> previewAnchor_;
 
@@ -92,5 +100,6 @@ private:
         *cancel_ = nullptr, *moreButton_ = nullptr, *swapButton_ = nullptr,
         *copyOid_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr,
         *workspaceNav_ = nullptr, *stagedRefresh_ = nullptr, *previewOpen_=nullptr,
+        *stagedPreviewOpen_=nullptr, *previewBack_=nullptr,
         *previewNext_=nullptr, *previewRetry_=nullptr;
 };
