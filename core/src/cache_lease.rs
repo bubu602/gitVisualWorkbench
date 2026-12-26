@@ -28,7 +28,7 @@ struct State { file: File, certified: bool, active: bool, tainted: bool }
 pub(crate) struct Cache {
     // Close the lease before dropping TempDir (Windows sharing semantics).
     state: Mutex<State>,
-    dir: tempfile::TempDir,
+    dir: PrivateDir,
 }
 impl Cache {
     pub(crate) fn new(temp: &Path) -> io::Result<Self> {
@@ -41,9 +41,15 @@ impl Cache {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
+        #[cfg(unix)]
         let dir = builder.tempdir_in(temp)?;
+        #[cfg(windows)]
+        let dir = builder.keep(true).make_in(temp, owner::create_dir)?.into_file();
         let cap = Dir::open_ambient_dir(dir.path(), ambient_authority())?;
+        #[cfg(unix)]
         let lease = open_lease(&cap, true)?;
+        #[cfg(windows)]
+        let lease = owner::create_lease(dir.path())?;
         FileExt::try_lock_exclusive(&lease)?;
         let mut state = State { file: lease, certified: false, active: false, tainted: false };
         state.file.write_all(b"B\nGITDOCK-PRIVATE-INDEX-V2\n")?;
@@ -210,8 +216,8 @@ impl Layout {
         // Per-user ownership and (Unix) private mode are checked from handles,
         // not from UID/PID text or a path embedded in a marker.
         if !plain(&root_file.metadata()?) { return Err(reason("cache root reparse")); }
-        if !owner::private_root(&root_file) { return Err(reason("cache root owner or permissions")); }
-        if !owner::same_user(lease) { return Err(reason("cache lease owner")); }
+        owner::verify(&root_file, true)?;
+        owner::verify(lease, false)?;
         if !plain(&lease.metadata()?) { return Err(reason("cache lease reparse")); }
         let root_id = id(&root.dir_metadata()?);
         let lease_md = Metadata::from_file(lease)?;
@@ -304,11 +310,12 @@ fn scan(temp: &Path, protected: &[&Path], now: SystemTime, grace: Duration) -> i
 fn try_reclaim(top: &Dir, name: &str, now: SystemTime, grace: Duration) -> io::Result<()> {
     let root = checked_dir(top, name, id(&top.dir_metadata()?).0)?;
     // Before even opening a candidate marker, require a private owned root.
-    if !owner::private_root(&root.try_clone()?.into_std_file()) { return Err(rejected()); }
+    owner::verify(&root.try_clone()?.into_std_file(), true)?;
     let mut lease = open_lease(&root, false)?;
     FileExt::try_lock_exclusive(&lease)?;
     let md = lease.metadata()?;
-    if !owner::same_user(&lease) || md.len() > MAX_MARKER ||
+    owner::verify(&lease, false)?;
+    if md.len() > MAX_MARKER ||
         now.duration_since(md.modified()?).map_err(|_| rejected())? < grace { return Err(rejected()); }
     let mut stored = Vec::new();
     (&mut lease).take(MAX_MARKER + 1).read_to_end(&mut stored)?;
@@ -319,49 +326,232 @@ fn try_reclaim(top: &Dir, name: &str, now: SystemTime, grace: Duration) -> io::R
 }
 
 #[cfg(unix)]
+type PrivateDir = tempfile::TempDir;
+
+#[cfg(unix)]
 mod owner {
     use super::*;
     use std::os::unix::fs::MetadataExt;
-    pub(super) fn same_user(file: &File) -> bool {
-        file.metadata().is_ok_and(|md| md.uid() == unsafe { libc::geteuid() })
-    }
-    pub(super) fn private_root(file: &File) -> bool {
-        same_user(file) && file.metadata().is_ok_and(|md| md.is_dir() && md.mode() & 0o077 == 0)
+    pub(super) fn verify(file: &File, directory: bool) -> io::Result<()> {
+        let md = file.metadata()?;
+        if md.uid() != unsafe { libc::geteuid() } {
+            return Err(reason("cache owner UID differs"));
+        }
+        if directory && (!md.is_dir() || md.mode() & 0o077 != 0) {
+            return Err(reason("cache root permissions"));
+        }
+        if !directory && (!md.is_file() || md.mode() & 0o077 != 0) {
+            return Err(reason("cache lease permissions"));
+        }
+        Ok(())
     }
 }
+
+#[cfg(windows)]
+use owner::PrivateDir;
+
 #[cfg(windows)]
 mod owner {
     use super::*;
-    use std::{os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, ptr};
+    use std::{ffi::c_void, os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
+        path::PathBuf, ptr};
     use windows_sys::Win32::{
-        Foundation::{HANDLE, LocalFree},
-        Security::{Authorization::{GetSecurityInfo, SE_FILE_OBJECT}, EqualSid,
-            GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER, OWNER_SECURITY_INFORMATION},
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree, GENERIC_READ, GENERIC_WRITE},
+        Security::{Authorization::{GetSecurityInfo, SE_FILE_OBJECT, ConvertSidToStringSidW,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW}, EqualSid, IsValidSid, IsWellKnownSid,
+            WinLocalSystemSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+            OWNER_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, GetAce,
+            GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE, ACL, PSID},
+        Storage::FileSystem::{CreateDirectoryW, CreateFileW, ReOpenFile, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE},
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
-    pub(super) fn same_user(file: &File) -> bool {
+    // File-specific access rights and security descriptor control bits.
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
+    const PROTECTED_DACL: u16 = 0x1000;
+    const INHERIT_CHILDREN: u8 = 0x03; // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+    const ACCESS_ALLOWED: u8 = 0;
+
+    struct LocalMemory(*mut c_void);
+    impl Drop for LocalMemory {
+        fn drop(&mut self) { if !self.0.is_null() { unsafe { LocalFree(self.0); } } }
+    }
+    fn with_user<T>(f: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
         unsafe {
             let mut token: HANDLE = ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 { return false; }
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
             let token = OwnedHandle::from_raw_handle(token);
-            // Aligned and bounded: a TOKEN_USER plus its SID fits easily.
             let mut buffer = [0usize;128];
             let mut used = 0u32;
             if GetTokenInformation(token.as_raw_handle(), TokenUser, buffer.as_mut_ptr().cast(),
-                std::mem::size_of_val(&buffer) as u32, &mut used) == 0 ||
-                used < std::mem::size_of::<TOKEN_USER>() as u32 { return false; }
+                std::mem::size_of_val(&buffer) as u32, &mut used) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if used < std::mem::size_of::<TOKEN_USER>() as u32 ||
+                used as usize > std::mem::size_of_val(&buffer) { return Err(reason("token user size")); }
             let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
-            let mut owner = ptr::null_mut();
-            let mut descriptor = ptr::null_mut();
-            let status = GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
-                &mut owner, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut descriptor);
-            let same = status == 0 && !owner.is_null() && EqualSid(owner, user.User.Sid) != 0;
-            if !descriptor.is_null() { LocalFree(descriptor); }
-            same
+            if user.User.Sid.is_null() || IsValidSid(user.User.Sid) == 0 {
+                return Err(reason("token user SID invalid"));
+            }
+            // SID points into this stack buffer. Do not return or retain it.
+            f(user.User.Sid)
         }
     }
-    pub(super) fn private_root(file: &File) -> bool {
-        same_user(file) && file.metadata().is_ok_and(|md| md.is_dir() && plain(&md))
+    fn descriptor(directory: bool) -> io::Result<LocalMemory> {
+        with_user(|user| unsafe {
+            let mut sid_string = ptr::null_mut();
+            if ConvertSidToStringSidW(user, &mut sid_string) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _sid = LocalMemory(sid_string.cast());
+            let mut len = 0;
+            while len < 256 && *sid_string.add(len) != 0 { len += 1; }
+            if len == 256 { return Err(reason("SID string length")); }
+            let sid = String::from_utf16(std::slice::from_raw_parts(sid_string, len))
+                .map_err(|_| reason("SID string encoding"))?;
+            if !sid.starts_with("S-") || !sid[2..].bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                return Err(reason("SID string format"));
+            }
+            let flags = if directory { "OICI" } else { "" };
+            // Exact owner = token USER, not the token's default OWNER (which
+            // may be an Administrators group). Protected DACL; only this user
+            // and LocalSystem are granted full access. No parent inheritance.
+            let mut sddl = format!("O:{sid}D:P(A;{flags};FA;;;{sid})");
+            if IsWellKnownSid(user, WinLocalSystemSid) == 0 {
+                sddl.push_str(&format!("(A;{flags};FA;;;SY)"));
+            }
+            let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+            let mut sd = ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd,
+                ptr::null_mut()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(LocalMemory(sd))
+        })
+    }
+    fn attrs(sd: &LocalMemory) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0, bInheritHandle: 0 }
+    }
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if value.contains(&0) { return Err(reason("cache path contains NUL")); }
+        value.push(0);
+        Ok(value)
+    }
+    // tempfile's random name/retry helper calls CreateDirectoryW with our ACL
+    // atomically. A normal drop can remove this exact freshly created root.
+    pub(super) struct PrivateDir { path: Option<PathBuf>, identity: (u64,u64) }
+    impl PrivateDir {
+        pub(super) fn path(&self) -> &Path { self.path.as_deref().expect("private directory path") }
+        #[cfg(test)]
+        pub(super) fn into_path(mut self) -> PathBuf { self.path.take().expect("private directory path") }
+    }
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let Some(path) = self.path.take() else { return; };
+            let _ = (|| -> io::Result<()> {
+                let parent = path.parent().ok_or_else(rejected)?;
+                let name = path.file_name().and_then(|v| v.to_str()).ok_or_else(rejected)?;
+                let top = Dir::open_ambient_dir(parent, ambient_authority())?;
+                let root = checked_dir(&top, name, id(&top.dir_metadata()?).0)?;
+                if id(&root.dir_metadata()?) != self.identity { return Err(reason("live cache replaced")); }
+                // Only normally closing our own freshly allocated directory.
+                // Crash recovery never uses recursive removal.
+                root.remove_open_dir_all()
+            })();
+        }
+    }
+    pub(super) fn create_dir(path: &Path) -> io::Result<PrivateDir> {
+        let sd = descriptor(true)?;
+        let attr = attrs(&sd);
+        let w = wide(path)?;
+        if unsafe { CreateDirectoryW(w.as_ptr(), &attr) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| -> io::Result<PrivateDir> {
+            let parent = path.parent().ok_or_else(rejected)?;
+            let name = path.file_name().and_then(|v| v.to_str()).ok_or_else(rejected)?;
+            let top = Dir::open_ambient_dir(parent, ambient_authority())?;
+            let dir = checked_dir(&top, name, id(&top.dir_metadata()?).0)?;
+            verify(&dir.try_clone()?.into_std_file(), true)?;
+            Ok(PrivateDir { path: Some(path.to_owned()), identity: id(&dir.dir_metadata()?) })
+        })();
+        if result.is_err() { let _ = std::fs::remove_dir(path); } // empty only
+        result
+    }
+    pub(super) fn create_lease(root: &Path) -> io::Result<File> {
+        let sd = descriptor(false)?;
+        let attr = attrs(&sd);
+        let path = wide(&root.join(LEASE))?;
+        let handle = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, &attr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, ptr::null_mut()) };
+        if handle == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
+        let file = unsafe { File::from_raw_handle(handle) };
+        verify(&file, false)?;
+        Ok(file)
+    }
+    pub(super) fn verify(file: &File, directory: bool) -> io::Result<()> {
+        let md = file.metadata()?;
+        if !plain(&md) || md.is_dir() != directory || (!directory && !md.is_file()) {
+            return Err(reason("Windows cache object type"));
+        }
+        with_user(|user| unsafe {
+            // Capability directory handles may only request directory-list
+            // rights. Reopen this SAME object for explicit READ_CONTROL, not
+            // by a pathname which could reference a replacement.
+            let raw = ReOpenFile(file.as_raw_handle(), READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+            if raw == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
+            let security_handle = OwnedHandle::from_raw_handle(raw);
+            let mut owner = ptr::null_mut();
+            let mut dacl: *mut ACL = ptr::null_mut();
+            let mut sd = ptr::null_mut();
+            let status = GetSecurityInfo(security_handle.as_raw_handle(), SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner, ptr::null_mut(), &mut dacl, ptr::null_mut(), &mut sd);
+            let _sd = LocalMemory(sd);
+            if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
+            if owner.is_null() || EqualSid(owner, user) == 0 {
+                return Err(reason("Windows owner is not token user"));
+            }
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            if sd.is_null() || GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0 ||
+                control & PROTECTED_DACL == 0 || dacl.is_null() {
+                return Err(reason("Windows cache DACL is not protected"));
+            }
+            let user_is_system = IsWellKnownSid(user, WinLocalSystemSid) != 0;
+            let expected = if user_is_system { 1 } else { 2 };
+            if (*dacl).AceCount != expected { return Err(reason("Windows cache DACL ACE count")); }
+            let mut has_user = false;
+            let mut has_system = false;
+            for i in 0..u32::from(expected) {
+                let mut ace = ptr::null_mut();
+                if GetAce(dacl, i, &mut ace) == 0 || ace.is_null() {
+                    return Err(reason("Windows cache DACL ACE query"));
+                }
+                let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+                let flags = if directory { INHERIT_CHILDREN } else { 0 };
+                if ace.Header.AceType != ACCESS_ALLOWED || ace.Header.AceFlags != flags ||
+                    (ace.Header.AceSize as usize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() ||
+                    ace.Mask != FILE_ALL_ACCESS {
+                    return Err(reason("Windows cache DACL access differs"));
+                }
+                let sid = (&ace.SidStart as *const u32).cast_mut().cast::<c_void>();
+                if IsValidSid(sid) == 0 { return Err(reason("Windows cache DACL SID invalid")); }
+                if EqualSid(sid, user) != 0 && !has_user { has_user = true; }
+                else if IsWellKnownSid(sid, WinLocalSystemSid) != 0 && !has_system { has_system = true; }
+                else { return Err(reason("Windows cache DACL unknown identity")); }
+            }
+            if !has_user || (!user_is_system && !has_system) { return Err(reason("Windows cache DACL missing identity")); }
+            Ok(())
+        })
     }
 }
 
