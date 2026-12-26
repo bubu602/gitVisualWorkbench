@@ -854,7 +854,9 @@ impl Git {
                 selection::Blob::Missing=>return Err(unsupported()),
             }
         }
-        let mut args=["check-attr","--cached","-z","--stdin"].iter()
+        // The isolated Git directory can have its own filesystem default.
+        // Keep matching in the case-sensitive profile approved above.
+        let mut args=["-c","core.ignorecase=false","check-attr","--cached","-z","--stdin"].iter()
             .map(|s|s.to_string()).collect::<Vec<_>>();
         // Names are the fixed ASCII allowlist shared with the exact parser.
         args.extend(ATTRS.iter().map(|name|String::from_utf8_lossy(name).into_owned()));
@@ -1699,6 +1701,7 @@ mod tests {
             let root=tempfile::tempdir().unwrap();let dir=root.path();
             fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
             fixture_git(dir,&["config","--local","--replace-all","core.autocrlf","false"]);
+            fixture_git(dir,&["config","--local","--replace-all","core.ignorecase","false"]);
             fixture_git(dir,&["config","--local","--replace-all","core.filemode",
                 if cfg!(windows){"false"}else{"true"}]);
             fs::create_dir(dir.join("nested")).unwrap();
@@ -1875,6 +1878,7 @@ mod tests {
             let root=tempfile::tempdir().unwrap();let dir=root.path();
             fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
             fixture_git(dir,&["config","--local","--replace-all","core.autocrlf","false"]);
+            fixture_git(dir,&["config","--local","--replace-all","core.ignorecase","false"]);
             fixture_git(dir,&["config","--local","--replace-all","core.filemode",
                 if cfg!(windows){"false"}else{"true"}]);
             fs::create_dir(dir.join("nested")).unwrap();
@@ -1995,6 +1999,7 @@ mod tests {
             let temp=tempfile::tempdir().unwrap();let dir=temp.path();
             fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
             fixture_git(dir,&["config","--local","--replace-all","core.autocrlf","false"]);
+            fixture_git(dir,&["config","--local","--replace-all","core.ignorecase","false"]);
             fs::create_dir(dir.join("nested")).unwrap();
             let key="nested/-[literal] 中文.txt";
             let root_attr=dir.join(".gitattributes");
@@ -2088,15 +2093,17 @@ mod tests {
                 .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
                 .args(["init","-q","--template=","-b","main",&format!("--object-format={format}")])
                 .output().unwrap().status.success());
-            let mut cmd=FixtureCommand::new(&exe);
-            for (k,_) in std::env::vars_os(){
-                if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}
+            for key in ["core.autocrlf", "core.ignorecase"] {
+                let mut cmd=FixtureCommand::new(&exe);
+                for (k,_) in std::env::vars_os(){
+                    if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}
+                }
+                assert!(cmd.current_dir(&source)
+                    .env("GIT_CONFIG_NOSYSTEM","1")
+                    .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
+                    .args(["config","--local","--replace-all",key,"false"])
+                    .output().unwrap().status.success());
             }
-            assert!(cmd.current_dir(&source)
-                .env("GIT_CONFIG_NOSYSTEM","1")
-                .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
-                .args(["config","--local","--replace-all","core.autocrlf","false"])
-                .output().unwrap().status.success());
             let metadata=source.join(".git");let config=metadata.join("config");
             let scratch=cache_lease::Cache::new(&root).unwrap();
             let scratch_names=|| -> Vec<_> {
@@ -2125,6 +2132,7 @@ mod tests {
                 b"[core]\n autocrlf = false\0true\n".to_vec(),
                 b"[core]\n autocrlf = false\n autocrlf = false\n".to_vec(),
                 b"[core]\n autocrlf = false\n bareflag\n".to_vec(),
+                b"[core]\n autocrlf = false\n ignoreCase = true\n".to_vec(),
                 b"[core]\n autocrlf = false\n[filter \"fixture\"]\n clean = forbidden\n".to_vec(),
                 b"[core\n invalid".to_vec()]{
                 fs::write(&config,&bad).unwrap();

@@ -158,5 +158,8 @@ def verify(fmt):
 
 
 if __name__ == "__main__":
+    from verify_case_attribute_policy import verify as verify_case_policy
+
     for fmt in ("sha1", "sha256"):
         verify(fmt)
+        verify_case_policy(fmt)

@@ -27,6 +27,7 @@ pub(crate) fn check_config(records:&[u8])->Result<LocalPolicy,PolicyError>{
     if records.len()>MAX_CONFIG_BYTES{return Err(PolicyError::Limit);}
     let body=records.strip_suffix(&[0]).ok_or(PolicyError::Malformed)?;
     let mut explicit_false=false;let mut filemode=None;
+    let mut ignore_case_seen = false;
     for (i,rec) in body.split(|b|*b==0).enumerate(){
         if i>=MAX_RECORDS{return Err(PolicyError::Limit);}
         // Bare config key (implicit boolean) and unusual subsection syntax
@@ -41,6 +42,15 @@ pub(crate) fn check_config(records:&[u8])->Result<LocalPolicy,PolicyError>{
         if key==b"core.autocrlf"{
             if explicit_false||value!=b"false"{return Err(PolicyError::Unsupported);}
             explicit_false=true;
+        }
+        // Case-folding changes attribute matching, including whether a
+        // path receives conversion rules. The isolated evaluator below the
+        // policy selects the case-sensitive profile explicitly.
+        if key == b"core.ignorecase" {
+            if ignore_case_seen || value != b"false" {
+                return Err(PolicyError::Unsupported);
+            }
+            ignore_case_seen = true;
         }
         if key==b"core.filemode"{
             let value=match value{b"true"=>true,b"false"=>false,_=>return Err(PolicyError::Unsupported)};
@@ -130,6 +140,24 @@ mod tests{
             assert!(matches!(check_config(&config),Err(PolicyError::Unsupported)));
         }
     }
+    #[test]
+    fn attribute_matching_requires_case_sensitive_config() {
+        let mut config = CONFIG.to_vec();
+        config.extend_from_slice(b"core.ignorecase\nfalse\0");
+        assert!(check_config(&config).is_ok());
+        for setting in [
+            b"core.ignorecase\ntrue\0".as_slice(),
+            b"CORE.IGNORECASE\n1\0",
+            b"core.ignorecase\nyes\0",
+            b"core.ignorecase\0",
+            b"core.ignorecase\nfalse\0core.ignorecase\nfalse\0",
+        ] {
+            let mut config = CONFIG.to_vec();
+            config.extend_from_slice(setting);
+            assert!(matches!(check_config(&config), Err(PolicyError::Unsupported)));
+        }
+    }
+
     #[test]
     fn rejects_ambiguous_or_transforming_config_and_bounds(){
         let a=attrs(None);
