@@ -34,6 +34,13 @@ def verify(fmt):
         (src / "added.txt").write_bytes(b"added\n")
         (src / ".gitattributes").write_bytes(b"binary.txt -diff\n")
         git(src, "add", "--", ".")
+        # Prebuild the replacement index before configuring any live filters.
+        source_index = src / ".git/index"
+        original_index = source_index.read_bytes()
+        git(src, "update-index", "--force-remove", "--", KEY)
+        changed_index = source_index.read_bytes()
+        assert original_index != changed_index
+        source_index.write_bytes(original_index)
         (src / KEY).write_bytes(b"LIVE WORKTREE SECRET\n")
         (src / ".gitattributes").write_bytes(b"* diff filter=fixture\n")
         git(src, "config", "filter.fixture.clean", "echo unexpected > filter-ran")
@@ -74,8 +81,9 @@ def verify(fmt):
         assert hashlib.sha256((src/".git/index").read_bytes()).digest() == digest
         assert file_snapshot(src) == before and not (src / "filter-ran").exists()
         # A new copy after the fixture index changes cannot match old digest.
-        git(src, "update-index", "--force-remove", "--", KEY)
-        assert hashlib.sha256((src/".git/index").read_bytes()).digest() != digest
+        source_index.write_bytes(changed_index)
+        assert not (src / "filter-ran").exists()
+        assert hashlib.sha256(source_index.read_bytes()).digest() != digest
         print(f"PASS {fmt}: HEAD/index blob-only patches, cached attributes in bare view, "
               "literal path, no live content/filter, source bytes and mtime unchanged, stale index digest")
 

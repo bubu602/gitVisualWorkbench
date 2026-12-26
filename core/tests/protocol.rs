@@ -649,6 +649,14 @@ fn staged_file_preview_requires_exact_index_snapshot_and_never_reads_live_bytes(
         std::fs::write(dir.join("empty.txt"),b"").unwrap();
         std::fs::write(dir.join("added.txt"),b"new file\n").unwrap();
         git(dir,&["add","--","."]);
+        // Prepare both index states before installing the hostile live filter.
+        // Even fixture-side update-index may invoke a clean filter on some Git versions.
+        let source_index=dir.join(".git/index");
+        let original_index=std::fs::read(&source_index).unwrap();
+        git(dir,&["update-index","--force-remove","--",name]);
+        let changed_index=std::fs::read(&source_index).unwrap();
+        assert_ne!(original_index,changed_index);
+        std::fs::write(&source_index,&original_index).unwrap();
         // The live worktree and its attrs are intentionally different.
         // Never add/status/diff them after introducing a filter config.
         std::fs::write(dir.join(name),b"LIVE WORKTREE SECRET\n").unwrap();
@@ -698,8 +706,11 @@ fn staged_file_preview_requires_exact_index_snapshot_and_never_reads_live_bytes(
         assert!(matches!(c.call(q(name.as_bytes(),0,1,token,"")),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
         assert_unchanged(&observed,dir);std::fs::remove_file(info.join("attributes")).unwrap();
 
-        // Change only the disposable fixture's index without invoking filters.
-        git(dir,&["update-index","--force-remove","--",name]);
+        // Replace only this disposable fixture's index with the prebuilt state.
+        // No fixture-side Git process may run under the hostile filter.
+        assert!(!dir.join("filter-ran").exists());
+        std::fs::write(&source_index,&changed_index).unwrap();
+        assert!(!dir.join("filter-ran").exists());
         let modified=snapshot(dir);
         assert!(matches!(c.call(q(name.as_bytes(),1,1,token,&page.snapshot_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         let refreshed=summary(&mut c);assert_ne!(refreshed.snapshot_id,list.snapshot_id);

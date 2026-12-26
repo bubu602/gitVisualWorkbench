@@ -94,3 +94,7 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 ### CI #33 证据
 
 [CI #33](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51916600009) 三平台均通过 `worktree_policy` 两项单元测试和 SHA-1/SHA-256 原始比较策略独立 fixture（默认 raw 子集、autocrlf、text/eol、ident、encoding、重复/包含/config 拒绝；观察期间源字节及 mtime 不变）。此结果不代表真实有效配置已安全采集，也不授权生产写入。#33 不含上文 HEAD→索引文件预览 IPC 和新增安装烟测，须等待下一轮独立结果。
+
+### CI #34 测试夹具修正
+
+[CI #34](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51918981623) Ubuntu 和 macOS 实际 Rust 日志均显示 staged preview fixture 最后在 `protocol.rs:708` 的 filter-ran 哨兵断言失败；前面的完整源快照和哨兵断言通过，最终 `assert_unchanged(&modified, dir)` 也通过，说明该哨兵已存在于最后一次快照前。此时 fixture 自己在恶意 live filter 配置下执行了 `git update-index --force-remove`，引入了不能归因于 core 查询的 Git 副作用。使用与 CI 相同版本的本地 Git 2.56.1、相同 fixture 配置和命令，独立重现实验中 SHA-1 与 SHA-256 都在该命令前无哨兵、命令后有哨兵，确认是 fixture 自身触发。修正为先在无 filter 时准备原始及删除后的两套真实 Git index 字节，恢复原始 index 后才安装恶意配置；变化场景仅在临时 fixture 中替换预制 index，且替换前后哨兵均必须不存在。原有 lock/属性拒绝、stale token、删除预览、最后的快照和哨兵断言全部保留。独立探针采用相同约束，本地 Git 2.56.1 SHA-1/SHA-256 已通过；待三平台 Rust、Qt 与安装验收确认，不能据此将 #34 标绿。
