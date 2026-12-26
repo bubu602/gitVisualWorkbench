@@ -149,3 +149,25 @@ Windows 百万样例分页 P95 从 #23 最差 361 ms 降至 116 ms，但仍超 1
 | Windows | 1000000 | 29325 | 119 | 135 | 533 / 67 | 106.87 | 493.73 | 132 / startup |
 
 Windows 百万分页 P95 135/134 ms，未达到 100 ms 建议目标；macOS 跨阶段最大心跳间隔 282/351/268 ms（20k/100k/1M），仍未定位单一操作。后续暂存差异将使用私有索引与每页完整复核，不适用不可变历史缓存；必须单独测量。原源仓库安全和资源门禁不放松。
+
+## CI #35 暂存差异 IPC 与过滤器夹具修复（2026-12-26）
+
+[CI #35](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670) attempt 1、PR head `7a9e30fa6a591b42005924722ce78247843927021098c10096023e91c7fd83a8`，12/12 完成且成功。逐一核对三平台实际 checkout 核验步骤、Rust 测试日志（非仅 job 结论）、8 项 Python 探针、桌面 CTest、构建及打包；Windows/macOS/Linux Rust 测试分别 45/48/50 项通过、0 失败（23+14+6+2 / 24+16+6+2 / 26+16+6+2），含 SHA-1/SHA-256 的 staged preview 哨兵及过期索引回归，Python staged preview 双格式通过。三平台预览包分别为 EXE/DMG/DEB，9 个独立安装报告 artifact 均绑定该完整 head/attempt，报告 JSON 已从对应 job 日志逐项读取：18 轮 `passed=true`、每轮完成 25 个历史页、5000 展示行，完整指定提交数，全部到达 `staged_preview_second`；每项 `repository_unchanged=true`、`install_uninstall_verified=true`。验收实际执行 HEAD→索引文件差异的两页 IPC，确认未读取 dirty worktree、无缓存冒充及稳定分页；尚未覆盖下一提交的普通工作区导航。
+
+各列取同一规模的两轮较差值（可能来自不同轮）。历史 IPC P95 由每轮 25 个请求（first_page 加 24 个后续页）最近秩计算后取较大值；首批发生于索引完成后。历史/暂存预览为实际单行 IPC 请求，不是用户输入延迟。RSS 为 20ms 采样峰值，不是硬限额；心跳类别来自最大间隔所属分组，transition 不归因给单一操作。
+
+| 系统 | 提交数 | 索引 ms | 首批 IPC ms | 分页 P95 ms | 历史预览首/次页 ms | 暂存预览首/次页 ms | UI+core MiB | 全树 MiB | 心跳峰值 ms / 类别 | 验收 artifact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Linux | 20000 | 199 | 19 | 24 | 102 / 13 | 139 / 179 | 55.61 | 60.90 | 88 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670/artifacts/17901002662) |
+| Linux | 100000 | 794 | 21 | 24 | 100 / 14 | 135 / 168 | 55.71 | 93.47 | 82 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670/artifacts/17900803281) |
+| Linux | 1000000 | 14346 | 21 | 33 | 103 / 13 | 143 / 140 | 55.52 | 425.69 | 33 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670/artifacts/17901222825) |
+| macOS | 20000 | 473 | 65 | 65 | 252 / 32 | 302 / 517 | 123.50 | 131.55 | 490 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670/artifacts/17900469858) |
+| macOS | 100000 | 2277 | 53 | 59 | 246 / 23 | 273 / 252 | 127.88 | 166.67 | 405 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670/artifacts/17902130332) |
+| macOS | 1000000 | 18889 | 78 | 87 | 200 / 31 | 313 / 302 | 125.91 | 495.08 | 438 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670/artifacts/17901570824) |
+| Windows | 20000 | 819 | 113 | 145 | 478 / 60 | 627 / 624 | 107.41 | 130.24 | 136 / startup | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670/artifacts/17900468695) |
+| Windows | 100000 | 3800 | 163 | 202 | 714 / 73 | 782 / 762 | 107.34 | 158.94 | 176 / startup | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670/artifacts/17901960200) |
+| Windows | 1000000 | 33243 | 118 | 131 | 491 / 60 | 635 / 639 | 107.16 | 493.05 | 135 / startup | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670/artifacts/17901213250) |
+
+- 百万线性图均为 60,001,112 B，Windows 百万分页 P95 两轮 131/131 ms，100k 最坏 202 ms；仍未达 100 ms 交互建议。暂存差异每页重新复核，Windows 百万两页最坏 635/639 ms，不能以历史缓存优化推断其性能；macOS 最大心跳为 490 ms（20k、跨阶段）。
+- Windows runner 为 x64/Git 2.56.1.windows.2（4 CPU、16379 MiB RAM），macOS 为 arm64/Git 2.56.1（3 CPU、7168 MiB），Linux 为 x64/Git 2.56.1（4 CPU、15702–15984 MiB）；不同 runner 数据并非受控同机对比。仍缺真实复杂 DAG、真实交互及生产签名、写事务和恢复验证。
+- CI #34 的 Windows job 虽标 success，但实际 Rust 日志与其他平台一样在 `protocol.rs:708` 失败，默认 PowerShell 执行多条 native 命令时后续 Python 成功掩盖了 Cargo 失败。#35 已逐行确认 Windows Cargo 各 target 均 0 failed，不能把 #34 认作通过；后续 CI 使用显式 Bash + `set -euo pipefail`，保持所有原有测试、预算和三平台矩阵。对修改后的真实 workflow step 本地注入假的 Cargo 或中间 Python 命令退出 23，均立即退出 23 且不执行后续命令；成功路径全部八个 Python 探针执行。真实 Windows runner 的新 workflow 脚本待下轮。

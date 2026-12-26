@@ -104,3 +104,7 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - 工作区选中/双击真实暂存表项进入 GD-025 只读差异页，原始 path_key 在 QByteArray UserRole 保留，HEAD 与索引目标方向明确，仍只允许独立 StagedPreviewQuery 与摘要 token；通过摘要的路径、模式、对象 ID 和返回 token 核验，继续使用有界虚拟模型和显示过滤，不读未暂存字节、不授权写入。
 - 正常返回工作区清除预览，切换导航取消旧查询；过期或 Busy 响应清除暂存摘要、已展示行和分页 token，禁止继续/重试，要求显式刷新。历史预览仍与该模式分离。
 - 安装验收继承前两页 IPC 检验，并利用已明确授权的临时 fixture 的同一核心会话，通过常规按钮进入真实响应处理/模型验证、点击返回，然后仅在测试状态构造 stale token 验证核心拒绝和 UI 清除/刷新控件。验收专用 friend 编译标志对 UI 库、MOC 与应用一致，正常构建不包含该入口。对每个安装报告新增两个必需时序字段；不放宽既有安全、完整性或性能门槛。Python 验收诊断与语法检查本机通过；Rust/Qt 编译及三系统安装尚待验证。
+
+### CI #35 验证证据（HEAD→索引 IPC）
+
+[CI #35](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51919964670) attempt 1（`7a9e30fa`）全量 12/12 成功。三平台实际 Rust 日志均明确通过 `staged_file_preview_requires_exact_index_snapshot_and_never_reads_live_bytes`，包含 SHA-1/SHA-256、恶意 live filter 哨兵、源快照、锁/属性拒绝、预制临时索引变化和过期 token；未出生 HEAD 测试及 Python 双格式独立 probe 亦通过。9 项安装的 18 轮报告均真实执行到 staged_preview_second，原仓库快照不变，安装/卸载通过；不是尚未接入的未暂存工作区比较或生产写操作证明。普通导航候选在此之后，独立 CI 仍待验证。性能见 [验收报告](P0-Acceptance.md)。
