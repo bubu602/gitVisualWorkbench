@@ -48,7 +48,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         if (done) return;
         done = true;
         heartbeat.stop();
-        QJsonObject report{{"passed",ok},{"reason",reason},{"elapsed_ms",static_cast<double>(elapsed.elapsed())},
+        QJsonObject report{{"passed",ok},{"reason",reason},{"phase",phaseName},{"elapsed_ms",static_cast<double>(elapsed.elapsed())},
                            {"event_loop_gap_max_ms",static_cast<double>(maxGap)},
                            {"model_append_scroll_max_ms",static_cast<double>(maxModelAppend)},
                            {"model_rows",model->rowCount()},{"request_ms",timing},

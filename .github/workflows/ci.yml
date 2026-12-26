@@ -70,6 +70,7 @@ jobs:
           python tests/verify_backup_restore.py
           python tests/verify_staged_isolation.py
           python tests/verify_object_preview.py
+          python tests/verify_smoke_diagnostics.py
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.3'

@@ -279,6 +279,27 @@ class Installer:
                 raise RuntimeError("Debian uninstall did not remove executable")
         self.installed = False
 
+def diagnostic_tail(path, cap=16 * 1024):
+    """Read only bounded diagnostics, even for invalid UTF-8 or a missing file.
+
+    Qt writes UTF-8 JSON and may emit locale-dependent bytes to stderr.
+    Never let a diagnostic decoding error replace the actual failure.
+    """
+    try:
+        with path.open("rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - cap))
+            prefix = "[truncated] " if size > cap else ""
+            return prefix + f.read(cap).decode("utf-8", errors="replace")
+    except OSError as exc:
+        return f"[unavailable: {type(exc).__name__}]"
+
+
+def app_failure_message(returncode, report, log):
+    return (f"installed preview returned {returncode}; "
+            f"report: {diagnostic_tail(report)}; log: {diagnostic_tail(log, 4096)}")
+
+
 def sample_app(exe, git, fixture, state, env, label):
     import psutil
     report = state / f"{label}.json"
@@ -315,7 +336,7 @@ def sample_app(exe, git, fixture, state, env, label):
                     raise RuntimeError("application watchdog exceeded 120 seconds")
                 time.sleep(.02)
             if proc.returncode:
-                raise RuntimeError(f"installed preview returned {proc.returncode}; report: {report.read_text() if report.exists() else 'none'}; log: {log.read_text(errors='replace')[-2000:]}")
+                raise RuntimeError(app_failure_message(proc.returncode, report, log))
         finally:
             # Only kill processes observed as descendants of the harness-owned app.
             # Process objects carry creation time, so PID reuse is not blindly targeted.
@@ -355,7 +376,7 @@ def test(package_dir, count, report):
         raise RuntimeError("native installer smoke is restricted to dedicated GitHub Actions runners")
     os_name = platform.system()
     package = find_one(package_dir, "*" + PACKAGE_SUFFIX[os_name])
-    expected = (package_dir / "SHA256SUMS").read_text().strip().split(maxsplit=1)
+    expected = (package_dir / "SHA256SUMS").read_text(encoding="utf-8").strip().split(maxsplit=1)
     if len(expected) != 2 or expected[0] != digest(package) or expected[1].lstrip("* ") != package.name:
         raise RuntimeError("package SHA-256 mismatch")
     git = Path(shutil.which("git") or "").resolve(strict=True)
