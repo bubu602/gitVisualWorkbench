@@ -77,7 +77,7 @@ fn classify_raw_pair(index:&selection::Blob,live:&crate::worktree_capture::Obser
         _=>return Err(unsupported()),
     };
     let (live_mode,after)=match &live.body{
-        Body::Regular{mode,bytes}=>(*mode,bytes.as_slice()),
+        Body::Regular{mode,bytes,..}=>(*mode,bytes.as_slice()),
         // Neither absence of the leaf nor a missing ancestor is an empty
         // blob or authority to present a deletion.
         Body::Missing=>return Ok(RawDisposition::Metadata(RawMetadataReason::MissingOrUnresolved)),
@@ -799,6 +799,52 @@ impl Git {
         }
     }
 
+    /// Build display-only rows from a short-lived checked worktree pair.
+    async fn preview_worktree_pair(
+        &self,
+        ctx: &Context,
+        cap: &StagedCapture,
+        pair: CheckedRawPair,
+        cancel: Cancel,
+    ) -> Result<selection::RawPreview> {
+        use crate::worktree_capture::Body;
+        if pair.candidate.snapshot_id != cap.list.snapshot_id || pair.candidate.identity != cap.identity {
+            return Err(failure(ErrorCode::StaleContext, "工作区比较观察已过期，请重新读取"));
+        }
+
+        let compute_cancel = cancel.clone();
+        let (preview, pair) = tokio::task::spawn_blocking(move || {
+            let selection::Blob::Regular { bytes: before, .. } = &pair.candidate.index_blob else {
+                return Err(unsupported());
+            };
+            let Body::Regular { bytes: after, .. } = &pair.live.body else {
+                return Err(unsupported());
+            };
+            let preview = selection::RawPreview::from_bytes(before, after, || *compute_cancel.borrow())
+                .map_err(|error| match error {
+                    selection::Error::Canceled => canceled(),
+                    selection::Error::Limit => limited(),
+                    _ => unsupported(),
+                })?;
+            pair.candidate.config.0.recheck(&compute_cancel)?;
+            Ok::<_, Failure>((preview, pair))
+        }).await.map_err(|_| failed())??;
+
+        Self::verify_private_index_copy(cap, &cancel).await?;
+        self.verify_staged_capture(ctx, cap, &cancel).await?;
+        let recheck_cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            pair.reader.require_bound_identity(pair.candidate.identity)?;
+            pair.reader.recheck(&pair.candidate.key, &pair.live, &recheck_cancel)?;
+            pair.candidate.attributes.recheck(&recheck_cancel)?;
+            pair.candidate.config.0.recheck(&recheck_cancel)
+        }).await.map_err(|_| failed())??;
+        if *cancel.borrow() {
+            return Err(canceled());
+        }
+        Ok(preview)
+    }
+
     /// HEAD vs index, not a write authorization.
     pub async fn staged(&self,ctx:&Context,q:&crate::pb::StagedQuery,cancel:Cancel)->Result<StagedList> {
         Ok(self.capture_staged(ctx,&q.tree_id,cancel).await?.list)
@@ -1378,13 +1424,22 @@ mod tests {
             assert!(matches!(&pair.live.body,Body::Regular{bytes,..} if bytes.as_slice()==live_bytes.as_slice()));
             assert!(if cfg!(windows){matches!(pair.mode,RawModeEvidence::WindowsByteOnly)}
                 else{matches!(pair.mode,RawModeEvidence::VerifiedUnix)});
-            pair.reader.recheck(key.as_bytes(),&pair.live,&cancel).unwrap();
-            assert_eq!(snapshot(dir),before);
+            let preview = git.preview_worktree_pair(&ctx, &cap, pair, cancel.clone()).await.unwrap();
+            let page = preview.page(0, 4).unwrap();
+            assert_eq!(page.len(), 4);
+            assert_eq!(page[0].display_text.as_deref(), Some("old"));
+            assert_eq!(page[2].display_text.as_deref(), Some("new"));
+            assert_eq!(page[3].ending, selection::LineEnding::NoFinalNewline);
+            assert_eq!(snapshot(dir), before);
 
-            // The retained, short-lived observation is invalid after a
-            // source byte replacement, and cannot certify a fresh comparison.
-            fs::write(&file,index_bytes).unwrap();
-            assert!(pair.reader.recheck(key.as_bytes(),&pair.live,&cancel).is_err());
+            let candidate = git.observe_worktree_candidate_attributes(&ctx, &cap, key.as_bytes(), cancel.clone()).await.unwrap();
+            let comparison = git.observe_worktree_raw_comparison(&ctx, &cap, candidate, cancel.clone()).await.unwrap();
+            let RawWorktreeComparison::Text(stale_pair) = comparison else { panic!("expected raw byte pair") };
+            fs::write(&file, index_bytes).unwrap();
+            assert!(matches!(
+                git.preview_worktree_pair(&ctx, &cap, stale_pair, cancel.clone()).await,
+                Err(f) if f.code == ErrorCode::StaleContext as i32
+            ));
             let before=snapshot(dir);
             let candidate=git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await.unwrap();
             assert!(matches!(git.observe_worktree_raw_comparison(&ctx,&cap,candidate,cancel.clone()).await.unwrap(),

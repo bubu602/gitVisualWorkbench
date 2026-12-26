@@ -155,3 +155,10 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - `Git::observe_worktree_raw_comparison` 消耗前一层内部候选，仅当真实暂存行 path/OID/mode、capture token、源及私有索引、HEAD 与三个根身份仍匹配才继续。固定已批准路径的 capability reader 必须绑定同一 worktree 与 Git metadata ID；在 blocking worker 捕获实际文件（最多 4 MiB、普通单链接、no-follow、同设备/mount、双观测），前后复核该观察、config/属性缺失、源/私有 index 与 HEAD。禁止把 live 字节传给 Git，不落明文文件或新对象，不执行 filter、不生成可写选择计划、不接入 IPC。观察仍不具备原子事务/排除 ABA 的能力。
 - 初始 profile：只接受有真实普通暂存成员的单文件；要求明确无重复的本地 `core.filemode=true/false`。Unix 仅接受普通实际模式与索引 executable 位一致，拒绝特殊权限及模式不明；Windows 只有显式 false 且索引 100644 才支持 **字节比较**，不合成 live Git mode、不可授权写。缺失（含缺失祖先）仅返回不支持/元数据分类，不当作删除或空 blob；空文件为独立实际普通文件。相同字节只说明 byte-equal，不宣称 Git 状态 clean；NUL 二进制、单行超过 64 KiB 或超过 100,000 行仅元数据。仅真正文本变化暂存内存短期原始 pair 以供后续纯差异开发，不输出 raw 内容或落盘。
 - 双格式独立 probe 实测 CRLF、末尾无 LF、空/缺失、相同/不同、binary、长行与 mode 分类所需事实，完整 source/private 文件 hash/mtime 快照不变；private `hash-object --no-filters --stdin` 无 `-w`，仅 fixture 验证完整哈希，不代表生产需要对 live 数据执行 Git。新增 Rust 回归覆盖真实内部调用、字节与模式判断、过期/源快照不变；Python Git 2.56.1 SHA-1/SHA-256 通过，Rust/Qt/三平台安装仍待后续集中 CI。这不是全局/system 有效策略证明、真实未暂存工作区列表/预览 IPC、写权限或 P0 完整验收。
+
+### Index → Worktree 内存差异与分页展示
+
+- 候选对使用有界最长公共子序列逐行比较。先剥离共同前缀和后缀，再限制矩阵为 100 万单元，并对矩阵填充及回溯合计限制 32 MiB 的逐字节比较量。超预算返回资源限制，取消退出时丢弃中间结果。
+- 每页最多 200 行，沿用原始侧别、行号、行尾、控制字符转义和敏感内容启发式遮盖。展示最多 20,000 行，行结构加文本容量合计限制 2 MiB。相同输入使用固定的平局规则，重复行也能得到稳定锚点。原始字节仅在比较和复核期间保留于内存。
+- 返回展示行之前，重新核验暂存快照、私有索引、源索引、HEAD、根身份、实际文件、配置及属性。临时仓库测试验证了过期文件会使预览失败，且比较前后源文件哈希和 mtime 一致。当前使用内部入口，生产未暂存预览和写入门禁沿用原设计。
+- 修复上一候选中 `Body::Regular` 模式遗漏 `digest` 和 `identity` 导致的 E0027 编译错误。2026-12-26 在 Linux x86_64、Rust 1.101.0、Git 2.56.1 上，`cargo test --offline --manifest-path core/Cargo.toml --all-targets` 通过 65 项。配置、属性和原始字节四个独立 Python 探针分别通过 SHA-1/SHA-256。Qt 编译、Windows/macOS 及三平台安装矩阵待集中补测。

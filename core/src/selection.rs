@@ -15,7 +15,7 @@ const PREVIEW_PAGE_MAX: usize = 200;
 const DISPLAY_CHARS_MAX: usize = 240;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error { Stale, Unsupported, Limit, InvalidDiff, InvalidSelection, NoChange }
+pub enum Error { Canceled, Stale, Unsupported, Limit, InvalidDiff, InvalidSelection, NoChange }
 
 /// Stage = index -> worktree. Unstage = index -> HEAD (empty for unborn HEAD).
 /// ReadOnly is an immutable commit comparison and can never yield a write plan.
@@ -398,6 +398,245 @@ impl Snapshot {
         };
         if result == self.old { return Err(Error::NoChange); }
         Ok(Plan { binding: self.binding.clone(), result })
+    }
+}
+
+/// A preview of a verified worktree pair. It owns only presentation rows.
+pub(crate) struct RawPreview {
+    rows: Vec<PreviewLine>,
+}
+
+const RAW_DIFF_MAX_CELLS: usize = 1_000_000;
+const RAW_DIFF_MAX_COMPARED_BYTES: usize = 32 * 1024 * 1024;
+const RAW_PREVIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+impl RawPreview {
+    pub(crate) fn from_bytes(
+        before: &[u8],
+        after: &[u8],
+        mut canceled: impl FnMut() -> bool,
+    ) -> Result<Self, Error> {
+        if canceled() {
+            return Err(Error::Canceled);
+        }
+        let old = lines(before, BLOB_MAX, LINES_MAX)?;
+        let new = lines(after, BLOB_MAX, LINES_MAX)?;
+        if old.iter().chain(&new).any(|line| line.len() > LINE_MAX) {
+            return Err(Error::Limit);
+        }
+
+        let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b).count();
+        let a = &old[prefix..old.len() - suffix];
+        let b = &new[prefix..new.len() - suffix];
+        let width = b.len() + 1;
+        let cells = (a.len() + 1).checked_mul(width).ok_or(Error::Limit)?;
+        if cells > RAW_DIFF_MAX_CELLS || a.len().abs_diff(b.len()) > EDITS_MAX {
+            return Err(Error::Limit);
+        }
+
+        // Count bytes pessimistically even when an equality check exits early.
+        // This bounds repeated comparisons of distinct, equal-length long lines.
+        let mut remaining = RAW_DIFF_MAX_COMPARED_BYTES;
+        let mut equal = |a: &[u8], b: &[u8]| -> Result<bool, Error> {
+            if a.len() != b.len() {
+                return Ok(false);
+            }
+            remaining = remaining.checked_sub(a.len()).ok_or(Error::Limit)?;
+            Ok(a == b)
+        };
+        let mut lcs = vec![0u32; cells];
+        for i in (0..a.len()).rev() {
+            if canceled() {
+                return Err(Error::Canceled);
+            }
+            for j in (0..b.len()).rev() {
+                if j % 256 == 0 && canceled() {
+                    return Err(Error::Canceled);
+                }
+                let p = i * width + j;
+                lcs[p] = if equal(a[i], b[j])? {
+                    lcs[p + width + 1] + 1
+                } else {
+                    lcs[p + width].max(lcs[p + 1])
+                };
+            }
+        }
+
+        let edit_count = a.len() + b.len() - 2 * lcs[0] as usize;
+        let row_bytes = edit_count * std::mem::size_of::<PreviewLine>();
+        if edit_count > EDITS_MAX || row_bytes > RAW_PREVIEW_MAX_BYTES {
+            return Err(Error::Limit);
+        }
+        let mask_all = contains_ascii_case(before, b"private key") ||
+            contains_ascii_case(after, b"private key");
+        let mut rows = Vec::with_capacity(edit_count);
+        let mut budget = RAW_PREVIEW_MAX_BYTES - row_bytes;
+        let (mut i, mut j, mut hunk) = (0, 0, 0);
+        while i < a.len() || j < b.len() {
+            if canceled() {
+                return Err(Error::Canceled);
+            }
+            if i < a.len() && j < b.len() && equal(a[i], b[j])? {
+                i += 1;
+                j += 1;
+                continue;
+            }
+
+            let (start_i, start_j) = (i, j);
+            loop {
+                // Prefer deletion on ties, so repeated lines yield stable anchors.
+                if i < a.len() && (j == b.len() ||
+                    lcs[(i + 1) * width + j] >= lcs[i * width + j + 1])
+                {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+                if i == a.len() && j == b.len() {
+                    break;
+                }
+                if (i + j) % 256 == 0 && canceled() {
+                    return Err(Error::Canceled);
+                }
+                if i < a.len() && j < b.len() && equal(a[i], b[j])? {
+                    break;
+                }
+            }
+
+            let removed = &a[start_i..i];
+            let added = &b[start_j..j];
+            let whitespace_only = whitespace_equivalent(removed, added);
+            for (side, start, lines) in [(Side::Remove, start_i, removed), (Side::Add, start_j, added)] {
+                for (ordinal, line) in lines.iter().enumerate() {
+                    if canceled() {
+                        return Err(Error::Canceled);
+                    }
+                    let edit = Edit {
+                        id: EditId { hunk, side, ordinal: ordinal as u32 },
+                        line: prefix + start + ordinal,
+                    };
+                    let row = display_row(line, mask_all, &edit, whitespace_only);
+                    let text_bytes = row.display_text.as_ref().map_or(0, String::capacity);
+                    budget = budget.checked_sub(text_bytes).ok_or(Error::Limit)?;
+                    rows.push(row);
+                }
+            }
+            hunk += 1;
+        }
+        if canceled() {
+            return Err(Error::Canceled);
+        }
+        debug_assert_eq!(rows.len(), edit_count);
+        Ok(Self { rows })
+    }
+
+    pub(crate) fn page(&self, offset: usize, limit: usize) -> Result<&[PreviewLine], Error> {
+        if offset > self.rows.len() || limit == 0 || limit > PREVIEW_PAGE_MAX {
+            return Err(Error::Limit);
+        }
+        Ok(&self.rows[offset..(offset + limit).min(self.rows.len())])
+    }
+}
+
+#[cfg(test)]
+mod raw_preview_tests {
+    use super::*;
+
+    #[test]
+    fn pages_keep_original_lines_order_and_endings() {
+        let preview = RawPreview::from_bytes(
+            b"same\nold\r\nshared\nlast",
+            b"same\nnew\nshared\nlast\n",
+            || false,
+        ).unwrap();
+        let first = preview.page(0, 3).unwrap();
+        let tail = preview.page(3, 3).unwrap();
+        let rows: Vec<_> = first.iter().chain(tail).map(|r| (r.id.hunk, r.id.side, r.source_line, r.ending)).collect();
+        assert_eq!(rows, [
+            (0, Side::Remove, 2, LineEnding::CrLf),
+            (0, Side::Add, 2, LineEnding::Lf),
+            (1, Side::Remove, 4, LineEnding::NoFinalNewline),
+            (1, Side::Add, 4, LineEnding::Lf),
+        ]);
+        assert!(preview.page(4, 1).unwrap().is_empty());
+        assert!(matches!(preview.page(5, 1), Err(Error::Limit)));
+        assert!(matches!(preview.page(0, PREVIEW_PAGE_MAX + 1), Err(Error::Limit)));
+    }
+
+    #[test]
+    fn repeated_line_scripts_match_exhaustive_short_subsequences() {
+        let inputs: Vec<Vec<u8>> = (0..=4).flat_map(|len| {
+            (0..1usize << len).map(move |bits| (0..len)
+                .map(|i| if bits & (1 << i) == 0 { b'a' } else { b'b' }).collect())
+        }).collect();
+        for old in &inputs {
+            for new in &inputs {
+                let encode = |lines: &[u8]| lines.iter().flat_map(|&b| [b, b'\n']).collect::<Vec<_>>();
+                let result = RawPreview::from_bytes(&encode(old), &encode(new), || false).unwrap();
+                let rows = result.page(0, PREVIEW_PAGE_MAX).unwrap();
+                let longest = (0..1usize << old.len()).filter_map(|mask| {
+                    let subsequence: Vec<_> = old.iter().enumerate()
+                        .filter_map(|(i, &b)| (mask & (1 << i) != 0).then_some(b)).collect();
+                    let mut unmatched = new.iter();
+                    subsequence.iter().all(|b| unmatched.any(|n| n == b)).then_some(subsequence.len())
+                }).max().unwrap();
+                assert_eq!(rows.len(), old.len() + new.len() - 2 * longest);
+                let keep = |lines: &[u8], side| lines.iter().enumerate()
+                    .filter_map(|(i, &b)| (!rows.iter().any(|r| r.id.side == side &&
+                        r.source_line as usize == i + 1)).then_some(b)).collect::<Vec<_>>();
+                assert_eq!(keep(old, Side::Remove), keep(new, Side::Add));
+            }
+        }
+    }
+
+    #[test]
+    fn masks_entire_preview_when_private_key_marker_is_unchanged() {
+        let preview = RawPreview::from_bytes(
+            b"private key\nold\n", b"private key\nnew\n", || false,
+        ).unwrap();
+        assert!(preview.page(0, 2).unwrap().iter().all(|row|
+            row.kind == DisplayKind::Masked && row.display_text.is_none()));
+        let preview = RawPreview::from_bytes(b"auth token original\n", b"\xff\n", || false).unwrap();
+        let rows = preview.page(0, 2).unwrap();
+        assert_eq!(rows[0].kind, DisplayKind::Masked);
+        assert_eq!(rows[1].kind, DisplayKind::NonUtf8);
+    }
+
+    #[test]
+    fn limits_matrix_and_byte_comparisons_and_honors_cancellation() {
+        let old = b"old\n".repeat(1000);
+        let new = b"new\n".repeat(1000);
+        assert!(matches!(RawPreview::from_bytes(&old, &new, || false), Err(Error::Limit)));
+        let old = [vec![b'a'; 60_000], vec![b'\n']].concat().repeat(60);
+        let new = [vec![b'b'; 60_000], vec![b'\n']].concat().repeat(60);
+        assert!(matches!(RawPreview::from_bytes(&old, &new, || false), Err(Error::Limit)));
+        let mut calls = 0;
+        let result = RawPreview::from_bytes(b"old\nold\n", b"new\nnew\n", || {
+            calls += 1;
+            calls >= 3
+        });
+        assert!(matches!(result, Err(Error::Canceled)));
+    }
+
+    #[test]
+    fn bounds_retained_display_memory() {
+        let new = format!("{}\n", "中".repeat(240)).repeat(3_000);
+        assert!(matches!(RawPreview::from_bytes(b"", new.as_bytes(), || false), Err(Error::Limit)));
+    }
+
+    #[test]
+    fn trims_large_shared_edges_and_handles_an_empty_side() {
+        let prefix = b"same\n".repeat(20_000);
+        let old = [prefix.as_slice(), b"old\n"].concat();
+        let new = [prefix.as_slice(), b"new\n"].concat();
+        let result = RawPreview::from_bytes(&old, &new, || false).unwrap();
+        assert_eq!(result.page(0, 2).unwrap()[0].source_line, 20_001);
+        let empty = RawPreview::from_bytes(b"", b"line", || false).unwrap();
+        let row = &empty.page(0, 2).unwrap()[0];
+        assert_eq!((row.id.side, row.ending), (Side::Add, LineEnding::NoFinalNewline));
+        assert!(RawPreview::from_bytes(b"same", b"same", || false).unwrap().page(0, 1).unwrap().is_empty());
     }
 }
 
