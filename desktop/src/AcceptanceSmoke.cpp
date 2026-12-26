@@ -27,6 +27,15 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     QElapsedTimer requestTime; QElapsedTimer heartbeatTime; heartbeatTime.start();
     QTimer heartbeat; heartbeat.setInterval(20);
     qint64 maxGap = 0, maxModelAppend = 0;
+    // A heartbeat interval can straddle several request phases. Do not
+    // attribute that gap to whichever request happens to be active at timeout.
+    QString heartbeatPhase=QStringLiteral("startup");
+    QString lastHeartbeatPhase=heartbeatPhase;
+    quint64 heartbeatPhaseEpoch=0,lastHeartbeatEpoch=0;
+    QJsonObject heartbeatBuckets;
+    auto setHeartbeatPhase=[&](const QString &group){
+        if(group!=heartbeatPhase){heartbeatPhase=group;++heartbeatPhaseEpoch;}
+    };
     unsigned expectedOffset = 200;
     auto *model=window.findChild<HistoryModel *>();
     QTableView *view=nullptr;
@@ -37,7 +46,15 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     for(auto *candidate:window.findChildren<QTableView *>())if(candidate->model()==previewModel){previewView=candidate;break;}
     if (!model || !view || !previewModel || !previewView) return 2;
     QObject::connect(&heartbeat, &QTimer::timeout, &app, [&] {
-        maxGap = std::max(maxGap, heartbeatTime.restart());
+        const qint64 gap=heartbeatTime.restart();
+        maxGap=std::max(maxGap,gap);
+        const auto bucket=lastHeartbeatEpoch==heartbeatPhaseEpoch
+            ? lastHeartbeatPhase : QStringLiteral("transition");
+        auto record=heartbeatBuckets.value(bucket).toObject();
+        record.insert("samples",record.value("samples").toInt()+1);
+        record.insert("max_ms",std::max(record.value("max_ms").toDouble(),static_cast<double>(gap)));
+        heartbeatBuckets.insert(bucket,record);
+        lastHeartbeatPhase=heartbeatPhase;lastHeartbeatEpoch=heartbeatPhaseEpoch;
     });
     heartbeat.start();
     QJsonObject timing, historyPhases;
@@ -52,6 +69,9 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         heartbeat.stop();
         QJsonObject report{{"passed",ok},{"reason",reason},{"phase",phaseName},{"elapsed_ms",static_cast<double>(elapsed.elapsed())},
                            {"event_loop_gap_max_ms",static_cast<double>(maxGap)},
+                           {"event_loop_gap_by_phase",heartbeatBuckets},
+                           // Final, incomplete interval is separate from sampled timer gaps.
+                           {"event_loop_tail_ms",static_cast<double>(heartbeatTime.elapsed())},
                            {"model_append_scroll_max_ms",static_cast<double>(maxModelAppend)},
                            {"model_rows",model->rowCount()},{"request_ms",timing},{"history_phase_us",historyPhases},
                            {"index_id",static_cast<double>(indexId)},{"index_commit_count",static_cast<double>(commitCount)},
@@ -66,6 +86,8 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         if (done) return;
         r.set_request_id(++id); r.set_generation(id);
         phaseName = name;
+        setHeartbeatPhase(name==QStringLiteral("first_page")||name.startsWith(QStringLiteral("page_"))
+            ? QStringLiteral("history_paging") : name);
         requestTime.restart();
         if (!core.send(r)) finish(false, "send failed: " + name);
     };
@@ -228,10 +250,15 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         }
     });
     QTimer::singleShot(90'000,&app,[&] { finish(false,"acceptance watchdog expired: " + phaseName); });
+    QElapsedTimer windowShow;windowShow.start();
     window.show();
+    timing.insert("window_show_ms",static_cast<double>(windowShow.elapsed()));
     QTimer::singleShot(0,&app,[&] {
         timing.insert("window_event_loop_ms",static_cast<double>(elapsed.elapsed()));
+        setHeartbeatPhase(QStringLiteral("core_start"));
+        QElapsedTimer startCall;startCall.start();
         core.start();
+        timing.insert("core_start_call_ms",static_cast<double>(startCall.elapsed()));
     });
     return app.exec();
 }

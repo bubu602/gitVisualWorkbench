@@ -323,6 +323,34 @@ def history_phase_summary(rows):
                 "max": max(r[k] for r in rows.values())} for k in phases}
 
 
+def validate_heartbeat(data):
+    # Intervals with no observed timer callback have no bucket; transition
+    # spans mixed phases. The final partial interval is not a timer sample.
+    allowed = {"startup", "core_start", "hello", "untrusted_open", "trusted_open",
+               "prepare_history_index", "history_paging", "cap_rejection",
+               "oversize_page_rejection", "detail", "staged_summary",
+               "file_preview_first", "file_preview_second", "transition"}
+    buckets = data.get("event_loop_gap_by_phase")
+    def millis(value):
+        return type(value) in (int, float) and 0 <= value <= 120_000 and int(value) == value
+    if not isinstance(buckets, dict) or not buckets or not set(buckets) <= allowed:
+        raise RuntimeError("event loop phase coverage invalid")
+    for row in buckets.values():
+        if (not isinstance(row, dict) or set(row) != {"samples", "max_ms"}
+                or type(row["samples"]) is not int or not 1 <= row["samples"] <= 120_000
+                or not millis(row["max_ms"])):
+            raise RuntimeError("event loop phase measurements invalid")
+    maximum = data.get("event_loop_gap_max_ms")
+    if not millis(maximum) or maximum != max(x["max_ms"] for x in buckets.values()):
+        raise RuntimeError("event loop phase maximum mismatch")
+    if not millis(data.get("event_loop_tail_ms")):
+        raise RuntimeError("event loop final interval invalid")
+    timings = data.get("request_ms")
+    if not isinstance(timings, dict) or any(not millis(timings.get(k)) for k in
+            ("window_show_ms", "window_event_loop_ms", "core_start_call_ms")):
+        raise RuntimeError("event loop startup measurements invalid")
+
+
 def sample_app(exe, git, fixture, state, env, label):
     import psutil
     report = state / f"{label}.json"
@@ -389,6 +417,7 @@ def sample_app(exe, git, fixture, state, env, label):
     if not data["passed"]:
         raise RuntimeError(f"application smoke failed: {data}")
     data["history_phase_summary_us"] = history_phase_summary(data.get("history_phase_us"))
+    validate_heartbeat(data)
     data.update(elapsed_wall_ms=round((time.monotonic()-began)*1000),
                 peak_sampled_tree_mib=round(peak_tree/MIB, 2), peak_sampled_ui_core_mib=round(peak_ui_core/MIB, 2),
                 peak_sampled_other_children_mib=round(peak_git/MIB, 2), sample_interval_ms=20)
