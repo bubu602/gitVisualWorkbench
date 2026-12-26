@@ -90,3 +90,7 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - 共享既有对象差异渲染：4 MiB 单对象、512 KiB stdout、20,000 编辑行、2 MiB 展示编码预算和 200 行/页不放宽；不保留原始 blob、补丁或 staged presentation cache。索引摘要 + 原始路径生成独立预览 token，改变源索引或路径拒绝继续。它是无状态只读观察，不是锁/写许可；不能排除外部 ABA、源对象库异常、阻塞 IO 等风险，不保证真实工作区变化已识别。只读历史缓存原规则保持。
 - 新增真实 Rust IPC fixture（SHA-1/SHA-256、精确分页、不同 live 内容/属性、路径/摘要/预览 token 拒绝、未出生 HEAD、删除/新增、空文件/二进制/命名驱动降级、锁和 info 属性拒绝、索引变化拒绝）；安装烟测要求真实桌面模型载入两页，必须看到 HEAD 的 two 和 staged layer 而非 dirty worktree，明确检查非缓存。正常工作区的文件预览按钮/导航尚未接入，待此增量 CI 验证后单独实现。
 - 独立 `tests/verify_staged_preview.py` 本地 SHA-1/SHA-256 均通过，验证私有 bare --cached 属性、完整对象 ID 差异头、添加/删除、源快照字节/mtime 不变、索引摘要变化和过滤器哨兵未触发；未执行本机 Rust/Qt 编译。本次 #33 并不含这些修改，待下一 CI。
+
+### CI #33 证据
+
+[CI #33](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51916600009) 三平台均通过 `worktree_policy` 两项单元测试和 SHA-1/SHA-256 原始比较策略独立 fixture（默认 raw 子集、autocrlf、text/eol、ident、encoding、重复/包含/config 拒绝；观察期间源字节及 mtime 不变）。此结果不代表真实有效配置已安全采集，也不授权生产写入。#33 不含上文 HEAD→索引文件预览 IPC 和新增安装烟测，须等待下一轮独立结果。

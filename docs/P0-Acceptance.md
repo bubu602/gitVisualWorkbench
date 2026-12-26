@@ -129,3 +129,23 @@ Windows 百万样例分页 P95 从 #23 最差 361 ms 降至 116 ms，但仍超 1
 
 - 与 #31 相同规模的实际第二预览页、两次较差值比较：Windows 百万 397→72 ms；macOS 215→34 ms；Linux 100→13 ms。其余规模全部第二预览页也明显下降；这是不同 runner 的实际观测，不是受控同机基准，不能估算固定加速倍率或声称首批/历史分页得到同等改善。第一批仍需完整安全校验。
 - Windows 百万历史 IPC P95 为 130/197 ms（#31 为 113/103 ms），20k 最坏 152 ms；不宣称性能目标通过。Windows 最大心跳落在 startup 分组；macOS 三种规模最大间隔 535/561/496 ms 都在 transition 分组；跨阶段仍需进一步定位，不能作为真实用户输入延迟。维持原资源和完整性门禁。
+
+## CI #33 原始工作区比较候选策略（2026-12-26）
+
+[CI #33](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51916600009)（提交 `9a6dc365`）全部 12/12 成功；三平台 Rust 日志明确通过 `worktree_policy::tests::explicit_defaults_and_exact_full_attribute_coverage`、`rejects_ambiguous_or_transforming_config_and_bounds`，独立 SHA-1/SHA-256 raw policy 探针均通过。9 项独立安装的 18 轮报告均已核验 `passed`、`repository_unchanged`、`install_uninstall_verified`，每轮完成 25 页、历史差异预览第二页缓存。该模块仅判断受限原始字节比较候选，不是生产配置证据；本轮没有暂存文件差异 IPC 和未暂存内容读取。
+
+取两轮各指标较差值（不同列可能来自不同轮）。历史分页为实际 IPC P95，不等同真实交互延迟。
+
+| 系统 | 提交数 | 索引 ms | 首批 IPC ms | 分页 P95 ms | 预览首/次页 ms | UI+core MiB | 全树 MiB | 心跳峰值 ms / 类别 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Linux | 20000 | 343 | 22 | 30 | 107 / 13 | 55.24 | 62.19 | 60 / transition |
+| Linux | 100000 | 1111 | 21 | 28 | 110 / 14 | 55.12 | 93.67 | 31 / transition |
+| Linux | 1000000 | 9425 | 20 | 24 | 101 / 15 | 55.35 | 425.96 | 22 / history_paging |
+| macOS | 20000 | 323 | 32 | 48 | 174 / 16 | 124.64 | 132.00 | 282 / transition |
+| macOS | 100000 | 1620 | 39 | 50 | 166 / 16 | 123.00 | 165.12 | 351 / transition |
+| macOS | 1000000 | 16655 | 47 | 58 | 202 / 20 | 122.64 | 492.62 | 268 / transition |
+| Windows | 20000 | 593 | 95 | 98 | 434 / 61 | 106.86 | 129.59 | 203 / startup |
+| Windows | 100000 | 2538 | 99 | 120 | 543 / 59 | 107.31 | 158.82 | 197 / startup |
+| Windows | 1000000 | 29325 | 119 | 135 | 533 / 67 | 106.87 | 493.73 | 132 / startup |
+
+Windows 百万分页 P95 135/134 ms，未达到 100 ms 建议目标；macOS 跨阶段最大心跳间隔 282/351/268 ms（20k/100k/1M），仍未定位单一操作。后续暂存差异将使用私有索引与每页完整复核，不适用不可变历史缓存；必须单独测量。原源仓库安全和资源门禁不放松。

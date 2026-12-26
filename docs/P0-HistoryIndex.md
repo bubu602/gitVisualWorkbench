@@ -162,3 +162,5 @@ Windows 第一次/第二次分页 P95 为 104/361 ms，不能将第二次视为�
 | Windows | 1000000 | 196.623 | 197 | 30 |
 
 后续优化继续对启动/跨阶段进行可验证归因，同时研究安全的历史查询减少子进程方案；不删除验证步骤。完整安装报告见 [P0-Acceptance](P0-Acceptance.md)。
+
+- [CI #33](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51916600009) 12/12 验收完成，当前历史缓存保持成功；百万规模第二预览页较差值 Windows 67 ms/macOS 20 ms/Linux 15 ms；百万历史分页实际 IPC P95 135/58/24 ms。Windows 仍需优化、macOS 长间隔仍跨阶段，不能用单次 runner 数据宣称目标全部达标。见 [P0-Acceptance](P0-Acceptance.md)。
