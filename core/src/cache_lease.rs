@@ -22,6 +22,9 @@ const IDLE: u8 = b'I';
 const BUSY: u8 = b'B';
 
 fn rejected() -> io::Error { reason("unverified private cache") }
+fn step(label: &'static str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{label}: {error}"))
+}
 fn reason(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 
 struct State { file: File, certified: bool, active: bool, tainted: bool }
@@ -45,15 +48,15 @@ impl Cache {
         let dir = builder.tempdir_in(temp)?;
         #[cfg(windows)]
         let dir = builder.keep(true).make_in(temp, owner::create_dir)?.into_file();
-        let cap = Dir::open_ambient_dir(dir.path(), ambient_authority())?;
+        let cap = Dir::open_ambient_dir(dir.path(), ambient_authority()).map_err(|e| step("open new cache root", e))?;
         #[cfg(unix)]
         let lease = open_lease(&cap, true)?;
         #[cfg(windows)]
         let lease = owner::create_lease(dir.path())?;
-        FileExt::try_lock_exclusive(&lease)?;
+        FileExt::try_lock_exclusive(&lease).map_err(|e| step("lock new cache lease", e))?;
         let mut state = State { file: lease, certified: false, active: false, tainted: false };
-        state.file.write_all(b"B\nGITDOCK-PRIVATE-INDEX-V2\n")?;
-        state.file.sync_all()?;
+        state.file.write_all(b"B\nGITDOCK-PRIVATE-INDEX-V2\n").map_err(|e| step("write initial cache lease", e))?;
+        state.file.sync_all().map_err(|e| step("flush initial cache lease", e))?;
         drop(cap);
         Ok(Self { state: Mutex::new(state), dir })
     }
@@ -467,33 +470,33 @@ mod owner {
         }
     }
     pub(super) fn create_dir(path: &Path) -> io::Result<PrivateDir> {
-        let sd = descriptor(true)?;
+        let sd = descriptor(true).map_err(|e| step("build cache root descriptor", e))?;
         let attr = attrs(&sd);
         let w = wide(path)?;
         if unsafe { CreateDirectoryW(w.as_ptr(), &attr) } == 0 {
-            return Err(io::Error::last_os_error());
+            return Err(step("CreateDirectoryW cache root", io::Error::last_os_error()));
         }
         let result = (|| -> io::Result<PrivateDir> {
             let parent = path.parent().ok_or_else(rejected)?;
             let name = path.file_name().and_then(|v| v.to_str()).ok_or_else(rejected)?;
-            let top = Dir::open_ambient_dir(parent, ambient_authority())?;
-            let dir = checked_dir(&top, name, id(&top.dir_metadata()?).0)?;
-            verify(&dir.try_clone()?.into_std_file(), true)?;
+            let top = Dir::open_ambient_dir(parent, ambient_authority()).map_err(|e| step("open cache parent", e))?;
+            let dir = checked_dir(&top, name, id(&top.dir_metadata()?).0).map_err(|e| step("open cache root without links", e))?;
+            verify(&dir.try_clone()?.into_std_file(), true).map_err(|e| step("verify new cache root", e))?;
             Ok(PrivateDir { path: Some(path.to_owned()), identity: id(&dir.dir_metadata()?) })
         })();
         if result.is_err() { let _ = std::fs::remove_dir(path); } // empty only
         result
     }
     pub(super) fn create_lease(root: &Path) -> io::Result<File> {
-        let sd = descriptor(false)?;
+        let sd = descriptor(false).map_err(|e| step("build cache lease descriptor", e))?;
         let attr = attrs(&sd);
         let path = wide(&root.join(LEASE))?;
         let handle = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE, &attr, CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, ptr::null_mut()) };
-        if handle == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
+        if handle == INVALID_HANDLE_VALUE { return Err(step("CreateFileW cache lease", io::Error::last_os_error())); }
         let file = unsafe { File::from_raw_handle(handle) };
-        verify(&file, false)?;
+        verify(&file, false).map_err(|e| step("verify new cache lease", e))?;
         Ok(file)
     }
     pub(super) fn verify(file: &File, directory: bool) -> io::Result<()> {
@@ -502,21 +505,30 @@ mod owner {
             return Err(reason("Windows cache object type"));
         }
         with_user(|user| unsafe {
-            // Capability directory handles may only request directory-list
-            // rights. Reopen this SAME object for explicit READ_CONTROL, not
-            // by a pathname which could reference a replacement.
-            let raw = ReOpenFile(file.as_raw_handle(), READ_CONTROL,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
-            if raw == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
-            let security_handle = OwnedHandle::from_raw_handle(raw);
+            // Prefer querying this SAME handle. Capability directory handles
+            // may not request READ_CONTROL; if so, reopen the same object,
+            // not a pathname that could refer to a replacement.
             let mut owner = ptr::null_mut();
             let mut dacl: *mut ACL = ptr::null_mut();
             let mut sd = ptr::null_mut();
-            let status = GetSecurityInfo(security_handle.as_raw_handle(), SE_FILE_OBJECT,
+            let mut status = GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &mut owner, ptr::null_mut(), &mut dacl, ptr::null_mut(), &mut sd);
+            if status == 5 { // ERROR_ACCESS_DENIED
+                drop(LocalMemory(sd));
+                owner = ptr::null_mut(); dacl = ptr::null_mut(); sd = ptr::null_mut();
+                let raw = ReOpenFile(file.as_raw_handle(), READ_CONTROL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+                if raw == INVALID_HANDLE_VALUE {
+                    return Err(step("ReOpenFile for READ_CONTROL", io::Error::last_os_error()));
+                }
+                let security_handle = OwnedHandle::from_raw_handle(raw);
+                status = GetSecurityInfo(security_handle.as_raw_handle(), SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner, ptr::null_mut(), &mut dacl, ptr::null_mut(), &mut sd);
+            }
             let _sd = LocalMemory(sd);
-            if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
+            if status != 0 { return Err(step("GetSecurityInfo owner and DACL", io::Error::from_raw_os_error(status as i32))); }
             if owner.is_null() || EqualSid(owner, user) == 0 {
                 return Err(reason("Windows owner is not token user"));
             }
@@ -593,7 +605,7 @@ mod tests {
         assert!(path.join("objects/info/commit-graph").exists());
         let old = release_without_cleanup(active);
         assert!(try_one(root.path(), &old, SystemTime::now()).is_err());
-        assert!(try_one(root.path(), &old, future()).is_ok());
+        try_one(root.path(), &old, future()).expect("old idle cache should be reclaimed");
         assert!(!old.exists());
     }
 
