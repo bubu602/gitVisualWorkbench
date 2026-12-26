@@ -249,3 +249,8 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - 新增 `--relocatable` 对照探针。仍从同一签名源码构建静态 Git，开启 RUNTIME_PREFIX，配置使用绝对路径，属性使用相对前缀路径。在 fixture 内移动安装后，按实测二进制摘要及文件 mtime 相同，绝对系统配置未移动，相对系统属性只从新前缀读取。在旧目录创建相反属性不会改变新安装的查询结果，移除新属性后得到 unspecified。源仓库和固定系统配置快照一致。这为“必须绑定精确安装路径和两个实际查找位置”提供真实行为证据。常规静态构建的五次 Rust 端到端子测试也重跑通过。
 
 - 将搬迁后的真实 Git 构建也接入内部 Rust 预览。调用 `--relocatable --core-test <测试程序>`，分别使用新可执行位置、新相对属性地址及未变的绝对配置地址，以及搬迁前的旧清单。二进制 SHA-256 相同。新清单通过 SHA-1/SHA-256 首屏和续页，旧清单在两种对象格式均拒绝。清单来自夹具构建和实际路径复核，仅注入 test 构建，无生产准入构造器。最终常规 Linux core 72 项、既有双格式 Python 探针 12 例及受控构建两种模式的七次端到端 Rust 子测试均通过，包含 12 个对象格式场景。真实发布安装来源与三平台 Qt、安装和性能仍待补。
+
+### Debian 签名发行包的离线审计
+
+- `tests/verify_debian_git_package.py` 用 Debian trixie 稳定版发布密钥与主持机 Debian archive keyring 验证固定的 2026-11-21 InRelease。先确认解出的 Release 摘要，再按其有界大小和 SHA-256 核验 amd64 Packages.xz，最后核验索引中 Git `1:2.47.3-0+deb13u1` 的 .deb、包内版本和架构。包只解压至临时目录，不运行 Git 或 maintainer scripts。手工篡改 InRelease、截断索引和截断包的三个反例都被拒绝。
+- 实际归档包 SHA-256 为 `3e35662fd5c46add561703e54031a1d8ad9df45811927689f0a51122b13be722`。其中 `/usr/bin/git` SHA-256 为 `356db14e102d68a1a37d8a1ac577dfd678d45d46e92f468bef8b7154e7bfdc60`，单链接，ELF 解释器为 `/lib64/ld-linux-x86-64.so.2`，直接依赖 libpcre2-8.so.0、libz.so.1 和 libc.so.6，无 RPATH/RUNPATH。此处只记录签名快照中的包身份及解包后的 ELF 元数据，系统查找路径与动态库闭包需另外核验，没有注册生产安装。探针可用 `python tests/verify_debian_git_package.py InRelease Packages.xz git.deb` 复验。
