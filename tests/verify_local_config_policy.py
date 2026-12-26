@@ -15,7 +15,7 @@ LIMIT = 64 * 1024
 
 
 def isolated_parse(scratch, data):
-    return git(scratch, "config", "--file", "-", "--no-includes",
+    return git(scratch, f"--git-dir={scratch}", "config", "--file", "-", "--no-includes",
                "--null", "--list", input=data, check=False)
 
 
@@ -34,6 +34,25 @@ def verify(fmt):
         assert b"core.autocrlf\nfalse\0" in result.stdout
         assert len(result.stdout) <= LIMIT
         assert file_snapshot(src) == baseline
+
+        # A source metadata query can parse a local include. The explicit
+        # private Git directory and stdin configuration query still return
+        # the directive alone, allowing the core to reject it beforehand.
+        (src / "malformed-include.cfg").write_bytes(b"[broken\n")
+        included = good + b"\n[include]\n path = ../malformed-include.cfg\n"
+        cfg.write_bytes(included)
+        before = file_snapshot(src)
+        metadata_statuses = []
+        for args in (("rev-parse", "--path-format=absolute", "--git-path", "objects"),
+                     ("symbolic-ref", "--quiet", "HEAD")):
+            query = git(src, *args, check=False)
+            if query.returncode != 0:
+                assert query.returncode == 128 and b"malformed-include.cfg" in query.stderr
+            metadata_statuses.append(query.returncode)
+        observed = isolated_parse(scratch, included)
+        assert observed.returncode == 0 and not observed.stderr
+        assert b"include.path\n../malformed-include.cfg\0" in observed.stdout
+        assert file_snapshot(src) == before
 
         # Git can accept malformed embedded NUL and return the same record
         # as the valid value. Reject raw NUL before invoking the parser;
@@ -59,6 +78,7 @@ def verify(fmt):
         assert not list(scratch.iterdir())
         print(f"PASS {fmt}: raw-NUL Git status={raw.returncode}; "
               f"expansion {len(amplified)}B -> {len(expanded.stdout)}B; "
+              f"source include statuses={metadata_statuses}; "
               "fixture snapshots and private directory unchanged")
 
 

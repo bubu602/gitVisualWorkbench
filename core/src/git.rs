@@ -537,12 +537,7 @@ impl Git {
         }
         let objects=Path::new(&objects_line).canonicalize().map_err(|_|failed())?;
         if objects!=expected.canonicalize().map_err(|_|failed())? {return Err(unsupported());}
-        // Use only an application-created, per-user private temporary Git
-        // directory outside the source repository and both metadata roots.
-        let temp=std::env::temp_dir().canonicalize().map_err(|_|failed())?;
-        if [ctx.cwd.as_path(),Path::new(&ctx.repo.git_dir),common,objects.as_path()]
-            .iter().any(|root|temp.starts_with(root)) {return Err(unsupported());}
-        let scratch=cache_lease::Cache::new(&temp).map_err(|_|failed())?;
+        let scratch = Self::private_git_cache(ctx, Some(&objects))?;
         let private=scratch.path();
         let init_arg=format!("--object-format={}",ctx.repo.object_format);
         self.query(private,&["init","--bare","--template=","--initial-branch=main",&init_arg,"."],cancel).await?;
@@ -554,6 +549,17 @@ impl Git {
         writeln!(alternate,"{objects_line}").map_err(|_|failed())?;
         drop(alternate);
         Ok(scratch)
+    }
+
+    /// Obtain a private application directory outside the source worktree
+    /// and its metadata. Requires no Git query against the repository.
+    fn private_git_cache(ctx: &Context, objects: Option<&Path>) -> Result<cache_lease::Cache> {
+        let temp = std::env::temp_dir().canonicalize().map_err(|_| failed())?;
+        if [ctx.cwd.as_path(), Path::new(&ctx.repo.git_dir), Path::new(&ctx.repo.common_dir)]
+            .into_iter().chain(objects).any(|root| temp.starts_with(root)) {
+            return Err(unsupported());
+        }
+        cache_lease::Cache::new(&temp).map_err(|_| failed())
     }
 
     /// Refuse a preexisting index lock; never create or remove one.
@@ -650,7 +656,11 @@ impl Git {
         // config discovery. Explicit --no-includes; no credentials on argv,
         // scratch disk, logs or IPC. Independently cap the expanded output:
         // repeated long subsection names can amplify even small source files.
-        let (code,records)=self.run_child(self.command(Some(scratch.path()),&args),
+        let mut command = self.command(Some(scratch.path()), &args);
+        // Keep even incidental repository discovery inside the private
+        // directory. This invocation does not need an initialized index.
+        command.env("GIT_DIR", scratch.path());
+        let (code,records)=self.run_child(command,
             Some(bytes.to_vec()),cancel.clone(),Duration::from_secs(15),true,None,MAX_CONFIG_BYTES).await?;
         if code!=Some(0){return Err(unsupported());}
         let policy=worktree_policy::check_config(&records).map_err(|e|match e{
@@ -664,6 +674,19 @@ impl Git {
         }).await.map_err(|_|failed())??;
         if *cancel.borrow(){return Err(canceled());}
         Ok(CheckedLocalConfig(observed,policy))
+    }
+
+    async fn observe_worktree_local_config(
+        &self, ctx: &Context, scratch: &cache_lease::Cache, cancel: Cancel,
+    ) -> Result<CheckedLocalConfig> {
+        use crate::worktree_capture::LocalConfigObservation;
+        let git_dir = PathBuf::from(ctx.repo.git_dir.as_str());
+        let common = PathBuf::from(ctx.repo.common_dir.as_str());
+        let worker_cancel = cancel.clone();
+        let observed = tokio::task::spawn_blocking(move ||
+            LocalConfigObservation::capture(&git_dir, &common, &worker_cancel)
+        ).await.map_err(|_| failed())??;
+        self.check_observed_local_config(scratch, observed, cancel).await
     }
 
     /// Exact, bounded membership query over a private index. The caller
@@ -766,27 +789,34 @@ impl Git {
         Ok(TrackedIndexInventory { snapshot_id: cap.list.snapshot_id.clone(), candidates })
     }
 
-    /// Initial private attribute proof: require no applicable live or local
-    /// info attribute file. Git normally falls back to the index when a
-    /// live .gitattributes is absent. Verify each matching private index
-    /// attribute member as an ordinary stage-0 blob within a shared budget,
-    /// then ask Git for the seven exact attrs, using only the private copy.
-    /// Global/system policy remains deliberately isolated, not verified as
-    /// equivalent to ambient user Git. This is not a production read path.
-    async fn observe_worktree_candidate_attributes(&self,ctx:&Context,cap:&StagedCapture,
-        key:&[u8],cancel:Cancel)->Result<CheckedWorktreeCandidate>{
-        use crate::{worktree_capture::{AttributeAbsence,LocalConfigObservation},
+    #[cfg(test)]
+    async fn observe_worktree_candidate_attributes(&self, ctx: &Context, cap: &StagedCapture,
+        key: &[u8], cancel: Cancel) -> Result<CheckedWorktreeCandidate> {
+        let config = Box::pin(self.observe_worktree_local_config(ctx, &cap.scratch, cancel.clone())).await?;
+        Box::pin(self.observe_worktree_candidate_with_config(ctx, cap, key, config, cancel)).await
+    }
+
+    /// Initial private attribute proof. Verify each matching private index
+    /// source as an ordinary stage-0 blob under a shared budget, then query
+    /// the seven exact attributes using the private copy. The POSIX preview
+    /// entry point separately checks system/global sources.
+    async fn observe_worktree_candidate_with_config(
+        &self, ctx: &Context, cap: &StagedCapture, key: &[u8], config: CheckedLocalConfig,
+        cancel: Cancel,
+    ) -> Result<CheckedWorktreeCandidate> {
+        use crate::{worktree_capture::AttributeAbsence,
             worktree_member::{self,MemberError},worktree_policy::{self,PolicyError,MAX_ATTR_BYTES,ATTRS}};
-        if ctx.repo.bare||*cancel.borrow(){return Err(if *cancel.borrow(){canceled()}else{unsupported()});}
-        let root=PathBuf::from(ctx.repo.root.as_str());
-        let git_dir=PathBuf::from(ctx.repo.git_dir.as_str());
-        let common=PathBuf::from(ctx.repo.common_dir.as_str());
-        let local_git_dir=git_dir.clone();let local_common=common.clone();
-        let observe_cancel=cancel.clone();
-        let local=tokio::task::spawn_blocking(move ||
-            LocalConfigObservation::capture(&local_git_dir,&local_common,&observe_cancel))
-            .await.map_err(|_|failed())??;
-        let config=self.check_observed_local_config(&cap.scratch,local,cancel.clone()).await?;
+        if ctx.repo.bare || *cancel.borrow() {
+            return Err(if *cancel.borrow() { canceled() } else { unsupported() });
+        }
+        let root = PathBuf::from(ctx.repo.root.as_str());
+        let git_dir = PathBuf::from(ctx.repo.git_dir.as_str());
+        let common = PathBuf::from(ctx.repo.common_dir.as_str());
+        let worker_cancel = cancel.clone();
+        let config = tokio::task::spawn_blocking(move || {
+            config.0.recheck(&worker_cancel)?;
+            Ok::<_, Failure>(config)
+        }).await.map_err(|_| failed())??;
         Self::verify_private_index_copy(cap,&cancel).await?;
         // If the path has a staged delta, require agreement with its row.
         // Otherwise use an exact lookup over the same verified private copy.
@@ -1003,11 +1033,21 @@ impl Git {
         ->Result<(StagedCapture,CheckedRawPair)>{
         q.validate()?;
         if *cancel.borrow(){return Err(canceled());}
-        // Keep the large nested Git process futures off the caller's async
-        // stack. This is a fixed sequential chain, not unbounded task fanout.
+        if q.tree_id != ctx.repo.tree_id {
+            return Err(stale_worktree_preview());
+        }
+        // Source metadata commands can parse local include directives even
+        // when they have no reason to inspect the index or worktree. Validate
+        // the fixed config in a private directory before such a command.
+        let config_scratch = Self::private_git_cache(ctx, None)?;
+        let config = Box::pin(self.observe_worktree_local_config(ctx, &config_scratch, cancel.clone())).await?;
+        drop(config_scratch);
+
         let cap=Box::pin(self.capture_staged(ctx,q.tree_id,cancel.clone())).await?;
         if cap.list.snapshot_id!=q.staged_snapshot_id{return Err(stale_worktree_preview());}
-        let candidate=Box::pin(self.observe_worktree_candidate_attributes(ctx,&cap,q.key,cancel.clone())).await?;
+        let candidate = Box::pin(self.observe_worktree_candidate_with_config(
+            ctx, &cap, q.key, config, cancel.clone(),
+        )).await?;
         let pair=Box::pin(self.observe_worktree_raw_comparison(ctx,&cap,candidate,cancel)).await?;
         match pair {
             RawWorktreeComparison::Text(pair)=>Ok((cap,pair)),
@@ -1787,6 +1827,22 @@ mod tests {
             assert!(matches!(git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::StaleContext as i32));
             assert_eq!(snapshot(dir),changed);fs::write(&config_path,&config).unwrap();
+
+            // A Git source metadata query would fail on this included file.
+            // The private parser rejects the include before those queries.
+            let included = dir.join("malformed-include.cfg");
+            fs::write(&included, b"[broken\n").unwrap();
+            let mut with_include = config.clone();
+            with_include.extend_from_slice(b"\n[include]\n path = ../malformed-include.cfg\n");
+            fs::write(&config_path, &with_include).unwrap();
+            let changed = snapshot(dir);
+            assert!(matches!(
+                Box::pin(git.start_isolated_worktree_preview(&ctx, &first, cancel.clone())).await,
+                Err(f) if f.code == ErrorCode::Unsupported as i32
+            ));
+            assert_eq!(snapshot(dir), changed);
+            fs::write(&config_path, &config).unwrap();
+            fs::remove_file(included).unwrap();
 
             let (mut session,_)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
             let attr=dir.join("nested/.gitattributes");fs::write(&attr,b"").unwrap();let changed=snapshot(dir);

@@ -215,3 +215,9 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - Git 2.56.1 的 SHA-1 和 SHA-256 临时仓库中，`FOO.TXT text` 在 `core.ignorecase=true` 时会匹配 `foo.txt`。实际 `hash-object --path` 在 fixture 中将 CRLF 按 text 规则转换为 LF。关闭折叠后属性为 unspecified，原始 CRLF 的对象摘要保持一致。测试仅调用 Git 内置转换，未写对象，源及私有 fixture 的摘要和 mtime 一致。
 - 当前保守配置策略允许缺省或单一显式 `core.ignorecase=false`。true、其他真值拼法或重复赋值拒绝，并在私有属性查询中显式固定 false，以避免私有仓库的文件系统默认值与已核对的模式有差异。大小写折叠模式的安全支持尚待单独验证。
 - Linux core 71 项通过（47 + 16 + 6 + 2）。新增双格式 Python 探针可单独执行，也由已有私有属性探针调用。五个既有探针和新增探针的两种对象格式共 12 例通过。Windows/macOS、Qt、安装及性能未补测，工作区对应的生产 IPC 与写入口仍未启用。
+
+### 在源仓库元数据查询前验证本地配置
+
+- Git 2.56.1 的 SHA-1 和 SHA-256 临时仓库实测中，源 cwd 下的 `rev-parse --git-path objects` 与 `symbolic-ref` 均跟随本地 include。给定语法损坏的 fixture include 时，两个命令都返回 128。以显式私有 GIT_DIR 和 `config --file - --no-includes` 解析同一原始配置时返回 include 指令，因此可以先拒绝。
+- 内部未暂存预览在首次执行源元数据命令前，通过固定文件能力读取、验证本地配置。配置只经私有目录与有界 stdin 解析。随后将原观察传递给成员、属性及工作区检查，并继续复核该观察。此门禁覆盖预览调用顺序，仓库初始打开及既有独立暂存查询仍走原路径，观察间的并发修改仍可能造成瞬时竞态。
+- 双格式 Rust fixture 验证恶劣 include 在预览入口即被拒绝，源文件字节及 mtime 不变。首轮 Linux 完整测试有一项既有缓存租约回收测试返回 WouldBlock，未确定原因。单项复跑及同配置完整复跑均通过（71 项），未调整资源、等待阈值或测试逻辑。既有独立配置探针的两个对象格式通过。实际三平台验收仍待补。
