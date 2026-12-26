@@ -395,7 +395,29 @@ def run(fmt):
         # This is ONLY the disposable source fixture allocated above. The
         # restored repository cannot rely even on renamed source objects.
         assert source.parent==root and source.name=="source" and not source.is_symlink()
-        shutil.rmtree(source)
+        if os.name=="nt":
+            owned_root=source.resolve(strict=True)
+            def remove_fixture_readonly(function,name,error):
+                candidate=Path(name)
+                # Git for Windows marks loose objects read-only. Only clear
+                # that attribute on a regular, non-reparse object inside the
+                # test-owned source being intentionally destroyed. Do not
+                # swallow sharing, access, directory or unrelated errors.
+                if not isinstance(error,PermissionError) or function not in (os.unlink,os.remove):
+                    raise error
+                md=candidate.lstat()
+                if (not stat.S_ISREG(md.st_mode) or md.st_mode&stat.S_IWRITE or
+                    getattr(md,"st_file_attributes",0)&0x400 or
+                    not candidate.resolve(strict=True).is_relative_to(owned_root)):
+                    raise error
+                os.chmod(candidate,md.st_mode|stat.S_IWRITE)
+                function(name)
+            if sys.version_info>=(3,12):
+                shutil.rmtree(source,onexc=remove_fixture_readonly)
+            else:
+                shutil.rmtree(source,onerror=lambda f,n,info:remove_fixture_readonly(f,n,info[1]))
+        else:
+            shutil.rmtree(source)
         assert not source.exists()
         partial=root/"partial-restore"
         expect_failure(lambda:restore(backup2,partial,interrupt_after_file=True))

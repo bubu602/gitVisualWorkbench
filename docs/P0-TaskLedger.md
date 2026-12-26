@@ -25,3 +25,5 @@
 
 
 CI #25：Linux/Windows 新核心测试及独立 SQL fault probe 通过；macOS 编译成功，但 SQLite 文件打开返回扩展错误 1550（CANTOPEN_SYMLINK），临时目录含系统 /var → /private/var 路径别名。修订仅规范化已批准的父目录，不解析 DB 文件本身，Unix 确认父目录当前 UID 和 0700 隔离权限，仍保留 SQLITE_OPEN_NOFOLLOW、最终文件/链接拒绝及未知 schema 拒绝。新增父目录别名与最终文件链接拒绝的测试；需新 CI 验证，生产 Windows 持久目录 ACL 认证仍未接入。
+
+[CI #26](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51874251814)：三平台 Rust 核心测试成功；Windows/Linux/macOS 的任务账本单元、真实核心测试进程强杀后重开、独立 SQLite SQL fault probe 通过。macOS 父目录规范化修复有效，仍未接入真实 Git 执行事务。

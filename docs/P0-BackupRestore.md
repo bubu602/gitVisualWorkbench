@@ -24,3 +24,5 @@
 此演练仅覆盖有限、普通 fixture；未处理复杂 index（intent-to-add、split/sparse index、冲突阶段、submodules、attributes/filters、特殊模式）、worktree 共享对象、其他操作序列和不可信或并发文件系统。不传入真实仓库。实际采集必须用受限且可取消子进程、目录句柄、文件身份/无跟随原子操作、总预算、并发/TOCTOU 核对与私有备份区认证；现有 Python fixture 不具备完整生产安全性。Windows 尚缺可靠目录持久化确认；Unix fsync 也不能声称防所有断电或硬件故障。预算耗尽注入不是实际 OS 磁盘满试验。
 
 用户可见备份范围、敏感/忽略数据明确授权、独立备份保留期与删除、空间预检、真正 Git 锁/任务状态、实际变基中断恢复、在锁内重核引擎和任务证据引用尚待 Rust 实现及验收。不得根据 fixture 通过单独开放真实硬重置。
+
+CI #26：macOS/Linux 的独立 fixture 演练与三平台 Rust 测试通过。Windows Rust、SQLite fault probe 通过；备份/确认后真正重置 fixture 成功，删除已不再需要的**临时源库**时 Git for Windows 的只读 loose object 使 Python rmtree 返回 WinError 5，未到独立新目录恢复比对。修订只在该专用临时源库销毁阶段，对已经确认属于此目录、常规、非重解析点、确为只读的文件清除只读位后重试删除；不会处理共享违规、其他权限错误、目录、实际源仓库或备份文件。需在 Windows CI 重验，不能预先宣布成功。
