@@ -310,6 +310,109 @@ impl AttributeAbsence {
     }
 }
 
+/// POSIX user-scope absence for a caller-approved home directory. The
+/// environment snapshot is supplied by the caller, never queried by Git.
+/// System scope and the actual Git installation still need separate proof.
+#[cfg(unix)]
+pub(crate) struct UserSourceAbsence {
+    reader: Reader,
+    observations: [Observation; 3],
+}
+
+#[cfg(unix)]
+impl UserSourceAbsence {
+    fn check_environment(
+        approved_home: &Path,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Result<()> {
+        let mut home = None;
+        let mut xdg = None;
+        for (name, value) in environment {
+            use std::os::unix::ffi::OsStrExt;
+            let name = name.as_bytes();
+            if name.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"GIT_")) {
+                // Routing, config injection, scope disabling and installation
+                // overrides are outside this initial default profile.
+                return Err(unsupported());
+            }
+            let slot = match name {
+                b"HOME" => &mut home,
+                b"XDG_CONFIG_HOME" => &mut xdg,
+                _ => continue,
+            };
+            if slot.replace(value).is_some() {
+                return Err(unsupported());
+            }
+        }
+        if home.as_deref() != Some(approved_home.as_os_str()) {
+            return Err(unsupported());
+        }
+        let default_xdg = approved_home.join(".config");
+        if xdg.as_deref().is_some_and(|value| {
+            !value.is_empty() && value != default_xdg.as_os_str()
+        }) {
+            return Err(unsupported());
+        }
+        Ok(())
+    }
+
+    fn observe(reader: &Reader, cancel: &Cancel) -> Result<[Observation; 3]> {
+        let mut scan = 0;
+        let mut absent = |key: &[u8]| {
+            reader.read_once(key, &components(key)?, 0, true, &mut scan, cancel)
+        };
+        // Check both potential global config sources, even if one exists.
+        // Any present entry is rejected before opening its contents. The
+        // default attributes path matters even with no global config file.
+        let observations = [
+            absent(b".gitconfig")?,
+            absent(b".config/git/config")?,
+            absent(b".config/git/attributes")?,
+        ];
+        reader.root_checked()?;
+        check_cancel(cancel)?;
+        Ok(observations)
+    }
+
+    pub(crate) fn capture(
+        approved_home: &Path,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+        cancel: &Cancel,
+    ) -> Result<Self> {
+        check_cancel(cancel)?;
+        Self::check_environment(approved_home, environment)?;
+        let directory = open_root(approved_home)?;
+        let reader = Reader {
+            root: approved_home.to_path_buf(),
+            root_id: id(&directory.dir_metadata().map_err(|_| failed())?),
+            mount: dir_mount(&directory)?,
+            protected: Vec::new(),
+        };
+        let observations = Self::observe(&reader, cancel)?;
+        if Self::observe(&reader, cancel)? != observations {
+            return Err(stale());
+        }
+        Ok(Self { reader, observations })
+    }
+
+    pub(crate) fn recheck(
+        &self,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        check_cancel(cancel)?;
+        let unsupported_is_stale = |error: Failure| {
+            if error.code == ErrorCode::Unsupported as i32 { stale() } else { error }
+        };
+        Self::check_environment(&self.reader.root, environment).map_err(unsupported_is_stale)?;
+        let observe = || Self::observe(&self.reader, cancel).map_err(unsupported_is_stale);
+        if observe()? != self.observations || observe()? != self.observations {
+            return Err(stale());
+        }
+        Ok(())
+    }
+}
+
 /// Observe only the fixed local config file in an already resolved, ordinary
 /// Git metadata root. No arbitrary metadata paths, includes, Git invocation,
 /// interpretation of effective config, or authorization. Source config may
@@ -372,6 +475,73 @@ mod tests {
         let root=root.canonicalize().unwrap();let reader=Reader::open(&root,&root.join(".git"),&root.join(".git")).unwrap();
         (temp,root,reader)
     }
+    #[cfg(unix)]
+    #[test]
+    fn user_sources_are_absence_only_and_rechecked_against_environment() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("approved");
+        let outside = root.join("outside");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let (_sender, cancel) = tokio::sync::watch::channel(false);
+        let env = || vec![(OsString::from("HOME"), home.clone().into_os_string())];
+        let capture = || UserSourceAbsence::capture(&home, env(), &cancel);
+        let absent = capture().unwrap();
+        absent.recheck(env(), &cancel).unwrap();
+
+        fs::create_dir_all(home.join(".config/git")).unwrap();
+        assert!(matches!(absent.recheck(env(), &cancel), Err(f) if f.code == ErrorCode::StaleContext as i32));
+        let absent = capture().unwrap();
+        for path in [".gitconfig", ".config/git/config", ".config/git/attributes"] {
+            let leaf = home.join(path);
+            fs::write(&leaf, b"").unwrap();
+            let before = fs::metadata(&leaf).unwrap().modified().unwrap();
+            assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+            assert!(matches!(absent.recheck(env(), &cancel), Err(f) if f.code == ErrorCode::StaleContext as i32));
+            assert_eq!(fs::read(&leaf).unwrap(), b"");
+            assert_eq!(fs::metadata(&leaf).unwrap().modified().unwrap(), before);
+            fs::remove_file(leaf).unwrap();
+        }
+        let dangling_link = home.join(".gitconfig");
+        symlink(outside.join("does-not-exist"), &dangling_link).unwrap();
+        assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+        fs::remove_file(dangling_link).unwrap();
+        fs::remove_dir_all(home.join(".config")).unwrap();
+        symlink(&outside, home.join(".config")).unwrap();
+        assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+        fs::remove_file(home.join(".config")).unwrap();
+
+        for (name, value) in [
+            ("GIT_CONFIG_GLOBAL", outside.as_os_str()),
+            ("GIT_CONFIG_SYSTEM", outside.as_os_str()),
+            ("GIT_CONFIG_COUNT", OsStr::new("0")),
+            ("GIT_ATTR_NOSYSTEM", OsStr::new("0")),
+            ("git_dir", OsStr::new("")),
+            ("HOME", home.as_os_str()),
+            ("XDG_CONFIG_HOME", outside.as_os_str()),
+            ("XDG_CONFIG_HOME", OsStr::new("relative")),
+        ] {
+            let mut supplied = env();
+            supplied.push((name.into(), value.into()));
+            assert!(matches!(UserSourceAbsence::capture(&home, supplied.clone(), &cancel),
+                Err(f) if f.code == ErrorCode::Unsupported as i32));
+            assert!(matches!(absent.recheck(supplied, &cancel), Err(f) if f.code == ErrorCode::StaleContext as i32));
+        }
+        for value in [OsString::new(), home.join(".config").into_os_string()] {
+            let mut supplied = env();
+            supplied.push(("XDG_CONFIG_HOME".into(), value));
+            UserSourceAbsence::capture(&home, supplied, &cancel).unwrap();
+        }
+        assert!(matches!(
+            UserSourceAbsence::capture(&home, [("HOME".into(), outside.into_os_string())], &cancel),
+            Err(f) if f.code == ErrorCode::Unsupported as i32
+        ));
+        let (_sender, stopped) = tokio::sync::watch::channel(true);
+        assert!(matches!(absent.recheck(env(), &stopped), Err(f) if f.code == ErrorCode::Canceled as i32));
+    }
+
     #[test]
     fn absent_attributes_are_path_scoped_bounded_and_rechecked(){
         let (_temp,root,_reader)=fixture();

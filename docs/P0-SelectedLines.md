@@ -170,3 +170,10 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - 后续请求在首次 await 前消耗会话；只有整个分页成功且未过期才恢复。错误/取消/代际或路径不符、索引锁、源文件/配置/属性变更、非文本降级或超预算会使会话不可复用，要求重新从摘要读取。相同字节但替换文件身份、无害配置注释变化也会失效。没有排除外部 ABA 或完全同值、同身份的瞬间变化。真实 ambient global/system 配置及属性的有效策略尚未证明，此候选仍无生产 IPC、写操作、跨平台安装或性能验收。
 - 新增实际 Git 双对象格式的临时 fixture 回归：正常分页及 CRLF/无末尾换行、末页、不可续期、内容改变/恢复后永久失效、相同字节替换、配置注释、live 属性文件出现、错误代际/路径/树/摘要/页参数、TTL、取消、索引锁保留及真实源索引变化；每个观测场景检查源文件完整字节与 mtime 不变。首次 Linux debug 测试暴露嵌套异步 Future 的栈溢出，改为在固定顺序的内部调用边界使用 Box::pin，未提高线程栈或放宽预算；针对性复测通过。
 - 2026-12-27 本机 Linux x86_64、Rust 1.101.0、Git 2.56.1：完整 `cargo test --offline --manifest-path core/Cargo.toml --all-targets` 66 项通过（42 + 16 + 6 + 2，0 失败）；四个此前独立 Python 探针（local config、config policy、private attribute、raw worktree pair）SHA-1/SHA-256 共 8 例通过。Windows/macOS、Qt 与完整安装/性能验收仍待集中 CI，未改验收门禁，与 CI #38 的现有 11/12 结果严格区分。
+
+### 用户级 Git 配置与属性来源的缺失检查
+
+- 新增内部 POSIX 检查，接收调用方已批准的 HOME 和环境快照，对该目录内固定的 ~/.gitconfig、~/.config/git/config 与 ~/.config/git/attributes 做两遍无跟随链接的缺失观察。允许默认 XDG 路径（未设、空值或精确 HOME/.config）。自定义 XDG、重复环境条目、HOME 不匹配或任何 GIT_* 变量均保守拒绝。不会按环境值读取其他目录。保留目录身份、挂载和每个缺失位置，重新核验时要求传入新环境快照。任何配置或属性条目存在即停止，文件内容不打开。
+- Git 2.56.1 的临时仓库实验覆盖 SHA-1 和 SHA-256。默认 XDG attributes 可在无用户配置文件时影响 Git。用户 config 的 include、XDG config、系统配置和命令作用域环境参数也能选择属性文件。实际试验中 git var GIT_CONFIG_GLOBAL 和 GIT_ATTR_GLOBAL 会解析 include，git var GIT_CONFIG_SYSTEM 会解析系统配置，三者遇到对应 fixture 内的损坏配置均报错。本检查因此不在用户环境中执行 git var。所有只读 CLI 探针前后 fixture 的文件内容摘要和 mtime 一致。
+- 此内部检查覆盖 POSIX 默认用户级来源。Git 安装前缀对应的系统配置及系统属性来源、Windows 用户目录规则、受信环境采集和联合复核仍待实现。未接工作区预览调用链或生产 IPC，生产写门禁保持禁用。缺失双观测不提供事务锁或排除瞬时 ABA。
+- 2026-12-27 Linux x86_64 / Rust 1.101.0 / Git 2.56.1 的完整 core 测试 67 项通过（43 + 16 + 6 + 2），新增独立 CLI 探针双对象格式通过。Qt、Windows/macOS、安装及性能矩阵仍待集中 CI。
