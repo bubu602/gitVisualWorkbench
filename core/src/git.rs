@@ -47,10 +47,14 @@ struct TrackedIndexInventory {
 // effective configuration nor a permission to read worktree bytes or write.
 // No Debug/Clone/serialization of the observation, which can contain secrets.
 struct CheckedLocalConfig(crate::worktree_capture::LocalConfigObservation,crate::worktree_policy::LocalPolicy);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorktreeMemberOrigin { StagedDelta, Tracked }
+
 // Internal observation, not an effective-config certificate. No live target
 // bytes, no display or IPC serialization, no write authorization.
 struct CheckedWorktreeCandidate {
     key:Vec<u8>, snapshot_id:String, identity:[(u64,u64);3], index_oid:String,
+    origin: WorktreeMemberOrigin,
     index_blob:selection::Blob, config:CheckedLocalConfig,
     attributes:crate::worktree_capture::AttributeAbsence,
 }
@@ -86,6 +90,7 @@ struct WorktreePreviewRequest<'a> {
 struct RawPairSeal {
     identity: [(u64,u64);3],
     index_oid: String,
+    origin: WorktreeMemberOrigin,
     mode: RawModeEvidence,
     live_mount: u64,
     live: crate::worktree_capture::ObservationSeal,
@@ -96,7 +101,7 @@ impl CheckedRawPair {
     fn seal(&self)->RawPairSeal {
         RawPairSeal {
             identity:self.candidate.identity,index_oid:self.candidate.index_oid.clone(),
-            mode:self.mode,live_mount:self.reader.observed_mount(),live:self.live.seal(),
+            origin:self.candidate.origin,mode:self.mode,live_mount:self.reader.observed_mount(),live:self.live.seal(),
             config:self.candidate.config.0.seal(),attributes:self.candidate.attributes.seal(),
         }
     }
@@ -661,49 +666,52 @@ impl Git {
         Ok(CheckedLocalConfig(observed,policy))
     }
 
-    /// Internal candidate only: bind a regular index blob to a row from the
-    /// same private staged capture, and verify the source again around the
-    /// isolated read. Not a general tracked-file inventory, worktree reader,
-    /// IPC operation or permission to write. An unchanged tracked file may
-    /// not have a row yet; refuse it rather than guessing membership.
-    async fn observe_staged_member(&self, ctx:&Context, cap:&StagedCapture, key:&[u8],
-        cancel:Cancel)->Result<selection::Blob>{
+    /// Exact, bounded membership query over a private index. The caller
+    /// establishes the identity of the copy and rechecks it before reuse.
+    async fn lookup_private_regular_member(
+        &self, ctx: &Context, cap: &StagedCapture, key: &[u8], cancel: Cancel,
+    ) -> Result<crate::worktree_member::Member> {
         use crate::worktree_member::{self, MemberError};
-        // First cross-platform argv subset: no lossy conversion, traversal or
-        // platform-dependent separator/drive syntax. The later worktree
-        // acquisition gate must still validate the filesystem path itself.
-        if key.is_empty()||key.len()>4096||key.contains(&0)||
-            key.contains(&b'\\')||key.contains(&b':')||
-            key.split(|b|*b==b'/').any(|part|part.is_empty()||part==b"."||part==b".."||
-                part.eq_ignore_ascii_case(b".git")){
+
+        if cap.digest.is_none() || key.is_empty() || key.len() > 4096 || key.contains(&0) ||
+            key.contains(&b'\\') || key.contains(&b':') ||
+            key.split(|b| *b == b'/').any(|part| part.is_empty() || part == b"." || part == b".." ||
+                part.eq_ignore_ascii_case(b".git")) {
             return Err(unsupported());
         }
-        let path=std::str::from_utf8(key).map_err(|_|unsupported())?;
-        let row=cap.list.files.iter().find(|row|row.path_key.as_slice()==key)
+        let path = std::str::from_utf8(key).map_err(|_| unsupported())?;
+        let args = ["--literal-pathspecs", "ls-files", "--stage", "--debug", "--sparse", "-z", "--", path]
+            .map(str::to_owned);
+        let (code, raw) = self.run_child(
+            self.command(Some(cap.scratch.path()), &args), None, cancel,
+            Duration::from_secs(15), true, None, worktree_member::MAX_OUTPUT,
+        ).await?;
+        if code != Some(0) {
+            return Err(unsupported());
+        }
+        worktree_member::exact_member(key, ctx.oid_len, &raw).map_err(|error| match error {
+            MemberError::Limit => limited(),
+            _ => unsupported(),
+        })
+    }
+
+    /// Retain the independent staged row check for a staged delta.
+    async fn observe_staged_member(&self, ctx: &Context, cap: &StagedCapture, key: &[u8],
+        cancel: Cancel) -> Result<selection::Blob> {
+        let row = cap.list.files.iter().find(|row| row.path_key.as_slice() == key)
             .ok_or_else(unsupported)?;
-        if cap.digest.is_none()||!matches!(row.new_mode,0o100644|0o100755)||
-            ![StagedChangeKind::StagedAdded as i32,StagedChangeKind::StagedModified as i32]
-                .contains(&row.kind){
+        if cap.digest.is_none() || !matches!(row.new_mode, 0o100644 | 0o100755) ||
+            ![StagedChangeKind::StagedAdded as i32, StagedChangeKind::StagedModified as i32]
+                .contains(&row.kind) {
             return Err(unsupported());
         }
-        self.verify_staged_capture(ctx,cap,&cancel).await?;
-        let private=cap.scratch.path();
-        let args=["--literal-pathspecs","ls-files","--stage","--debug","--sparse","-z","--",path]
-            .iter().map(|s|s.to_string()).collect::<Vec<_>>();
-        let (code,raw)=self.run_child(self.command(Some(private),&args),None,cancel.clone(),
-            Duration::from_secs(15),true,None,worktree_member::MAX_OUTPUT).await?;
-        if code!=Some(0){return Err(unsupported());}
-        let member=worktree_member::exact_member(key,ctx.oid_len,&raw).map_err(|e|match e{
-            MemberError::Limit=>limited(),
-            _=>unsupported(),
-        })?;
-        if member.mode!=row.new_mode||member.oid.as_slice()!=row.new_oid.as_bytes(){
+        self.verify_staged_capture(ctx, cap, &cancel).await?;
+        let member = self.lookup_private_regular_member(ctx, cap, key, cancel.clone()).await?;
+        if member.mode != row.new_mode || member.oid.as_slice() != row.new_oid.as_bytes() {
             return Err(unsupported());
         }
-        // Type, length and object-format hash are verified by the same
-        // bounded object-only gate as the historical preview. No live bytes.
-        let blob=self.preview_blob(private,member.mode,&row.new_oid,&cancel).await?;
-        self.verify_staged_capture(ctx,cap,&cancel).await?;
+        let blob = self.preview_blob(cap.scratch.path(), member.mode, &row.new_oid, &cancel).await?;
+        self.verify_staged_capture(ctx, cap, &cancel).await?;
         Ok(blob)
     }
 
@@ -780,11 +788,23 @@ impl Git {
             .await.map_err(|_|failed())??;
         let config=self.check_observed_local_config(&cap.scratch,local,cancel.clone()).await?;
         Self::verify_private_index_copy(cap,&cancel).await?;
-        // Existing exact private member gate also binds the real staged
-        // change row, full OID/mode, blob hash, HEAD and source index state.
-        // Do not observe even the path-specific source attributes until this
-        // exact private membership test succeeds.
-        let index_blob=self.observe_staged_member(ctx,cap,key,cancel.clone()).await?;
+        // If the path has a staged delta, require agreement with its row.
+        // Otherwise use an exact lookup over the same verified private copy.
+        // A listing entry alone never authorizes a live file read, and the
+        // selected path need not pay the cost of a full inventory scan.
+        let staged = cap.list.files.iter().find(|row| row.path_key.as_slice() == key);
+        let (index_blob, index_oid, origin) = if let Some(row) = staged {
+            let blob = Box::pin(self.observe_staged_member(ctx, cap, key, cancel.clone())).await?;
+            (blob, row.new_oid.clone(), WorktreeMemberOrigin::StagedDelta)
+        } else {
+            self.verify_staged_capture(ctx, cap, &cancel).await?;
+            let member = Box::pin(self.lookup_private_regular_member(ctx, cap, key, cancel.clone())).await?;
+            let oid = String::from_utf8(member.oid).map_err(|_| unsupported())?;
+            let blob = self.preview_blob(cap.scratch.path(), member.mode, &oid, &cancel).await?;
+            Self::verify_private_index_copy(cap, &cancel).await?;
+            self.verify_staged_capture(ctx, cap, &cancel).await?;
+            (blob, oid, WorktreeMemberOrigin::Tracked)
+        };
         let observe_key=key.to_vec();let observe_cancel=cancel.clone();
         let attributes=tokio::task::spawn_blocking(move ||
             AttributeAbsence::capture(&root,&git_dir,&common,&observe_key,&observe_cancel))
@@ -854,14 +874,11 @@ impl Git {
             Ok::<_,Failure>((config,attributes))
         }).await.map_err(|_|failed())??;
         if *cancel.borrow(){return Err(canceled());}
-        let index_oid=cap.list.files.iter().find(|row|row.path_key.as_slice()==key)
-            .ok_or_else(unsupported)?.new_oid.clone();
         Ok(CheckedWorktreeCandidate{key:key.to_vec(),snapshot_id:cap.list.snapshot_id.clone(),
-            identity:cap.identity,index_oid,index_blob,config,attributes})
+            identity:cap.identity,index_oid,origin,index_blob,config,attributes})
     }
 
-    /// Development-only raw byte comparison for an already verified staged
-    /// candidate. No Git command interprets live bytes, no scratch file or
+    /// Development-only raw byte comparison for a verified index member. No Git command interprets live bytes, no scratch file or
     /// object is created from them, no diffs/plans are exposed to production.
     async fn observe_worktree_raw_comparison(&self,ctx:&Context,cap:&StagedCapture,
         candidate:CheckedWorktreeCandidate,cancel:Cancel)->Result<RawWorktreeComparison>{
@@ -870,11 +887,20 @@ impl Git {
         if candidate.snapshot_id!=cap.list.snapshot_id||candidate.identity!=cap.identity{
             return Err(reject());
         }
-        let row=cap.list.files.iter().find(|r|r.path_key.as_slice()==candidate.key.as_slice()).ok_or_else(||reject())?;
         let mode=match &candidate.index_blob{
             selection::Blob::Regular{mode,..}=>*mode,_=>return Err(unsupported()),
         };
-        if row.new_oid!=candidate.index_oid||row.new_mode!=mode{return Err(reject());}
+        let row = cap.list.files.iter().find(|row| row.path_key == candidate.key);
+        match candidate.origin {
+            WorktreeMemberOrigin::StagedDelta => {
+                let row = row.ok_or_else(reject)?;
+                if row.new_oid != candidate.index_oid || row.new_mode != mode {
+                    return Err(reject());
+                }
+            }
+            WorktreeMemberOrigin::Tracked if row.is_some() => return Err(reject()),
+            WorktreeMemberOrigin::Tracked => {}
+        }
         // The original observation is consumed once; it cannot silently be
         // reused with a different index capture or path.
         let check_cancel=cancel.clone();
@@ -884,6 +910,16 @@ impl Git {
         }).await.map_err(|_|failed())??;
         Self::verify_private_index_copy(cap,&cancel).await?;
         self.verify_staged_capture(ctx,cap,&cancel).await?;
+        if candidate.origin == WorktreeMemberOrigin::Tracked {
+            let member = Box::pin(self.lookup_private_regular_member(
+                ctx, cap, &candidate.key, cancel.clone(),
+            )).await?;
+            if member.mode != mode || member.oid.as_slice() != candidate.index_oid.as_bytes() {
+                return Err(reject());
+            }
+            Self::verify_private_index_copy(cap, &cancel).await?;
+            self.verify_staged_capture(ctx, cap, &cancel).await?;
+        }
         let root=PathBuf::from(ctx.repo.root.as_str());
         let git_dir=PathBuf::from(ctx.repo.git_dir.as_str());
         let common_dir=PathBuf::from(ctx.repo.common_dir.as_str());
@@ -1669,15 +1705,24 @@ mod tests {
             let key=b"nested/file.txt";let file=dir.join("nested/file.txt");
             fs::write(&file,b"old\r\nlast\n").unwrap();
             fixture_git(dir,&["--literal-pathspecs","add","--","nested/file.txt"]);
+            fixture_git(dir, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]);
             let ctx=git.open(dir.to_str().unwrap(),true,cancel.clone()).await.unwrap();
             let cap=git.capture_staged(&ctx,&ctx.repo.tree_id,cancel.clone()).await.unwrap();
+            assert!(cap.list.files.is_empty());
             let staged_snapshot_id=cap.list.snapshot_id.clone();drop(cap);
             let live=b"new\r\nlast";
             fs::write(&file,live).unwrap();
             let first=WorktreePreviewRequest{tree_id:&ctx.repo.tree_id,staged_snapshot_id:&staged_snapshot_id,
                 key,generation:42,offset:0,limit:2};
             let next=WorktreePreviewRequest{offset:2,..first};
+            fs::write(dir.join("nested/untracked"), b"untracked file").unwrap();
             let before=snapshot(dir);
+            let untracked = WorktreePreviewRequest { key: b"nested/untracked", ..first };
+            assert!(matches!(
+                Box::pin(git.start_isolated_worktree_preview(&ctx, &untracked, cancel.clone())).await,
+                Err(f) if f.code == ErrorCode::Unsupported as i32
+            ));
             #[cfg(unix)]
             {
                 // A real staged/worktree pair must still be ineligible
@@ -1697,7 +1742,9 @@ mod tests {
             let (mut session,page)=git.start_isolated_worktree_preview(&ctx,&first,cancel.clone()).await.unwrap();
             assert_eq!((page.offset,page.next_offset,page.total_rows),(0,2,4));
             assert_eq!(page.rows[0].display_text.as_deref(),Some("old"));
-            let started=session.active.as_ref().unwrap().started;
+            let active = session.active.as_ref().unwrap();
+            assert!(matches!(active.seal.origin, WorktreeMemberOrigin::Tracked));
+            let started=active.started;
             let page=git.continue_isolated_worktree_preview(&ctx,&mut session,&next,cancel.clone()).await.unwrap();
             assert_eq!((page.offset,page.next_offset,page.total_rows),(2,4,4));
             assert_eq!(page.rows[0].display_text.as_deref(),Some("new"));
