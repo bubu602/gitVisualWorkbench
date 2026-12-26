@@ -95,7 +95,10 @@ void MainWindow::buildUi() {
     historyNav_ = button(tr("◷  提交历史"),true); side->addWidget(historyNav_);
     connect(recentNav,&QPushButton::clicked,this,[this]{ pages_->setCurrentWidget(recentPage_); });
     connect(historyNav_,&QPushButton::clicked,this,[this]{ if(hasRepo_) pages_->setCurrentWidget(historyPage_); });
-    side->addWidget(blocked(tr("工作区")));
+    workspaceNav_=button(tr("▤  工作区"));side->addWidget(workspaceNav_);
+    connect(workspaceNav_,&QPushButton::clicked,this,[this]{
+        if(hasRepo_ && !repo_.bare()) {pages_->setCurrentWidget(workspacePage_);loadStaged();}
+    });
     side->addWidget(blocked(tr("引用日志"))); side->addWidget(line());
     side->addWidget(label(tr("本地分支"),"section"));
     branches_ = new QListWidget; branches_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -197,6 +200,30 @@ void MainWindow::buildUi() {
     histSplit->addWidget(histCenter);histSplit->addWidget(detailPane);histSplit->setSizes({920,398});histSplit->setStretchFactor(0,1);
     histOuter->addWidget(histSplit,1); pages_->addWidget(historyPage_);
 
+    // GD-022 / GD-219 incremental read-only preview. Do not present the
+    // not-yet-collected worktree layer as a clean or empty working tree.
+    workspacePage_=new QWidget; auto *wc=column(workspacePage_,24);
+    auto *workspaceHeader=new QHBoxLayout;
+    workspaceHeader->addWidget(label(tr("工作区"),"title"));
+    workspaceHeader->addStretch();
+    stagedRefresh_=button(tr("刷新暂存区"),true);workspaceHeader->addWidget(stagedRefresh_);
+    wc->addLayout(workspaceHeader);
+    connect(stagedRefresh_,&QPushButton::clicked,this,&MainWindow::loadStaged);
+    stagedBanner_=label(tr("尚未读取暂存区。"),"info");wc->addWidget(stagedBanner_);
+    stagedCount_=label(tr("已暂存变更"),"section");wc->addWidget(stagedCount_);
+    stagedFiles_=new QTableWidget(0,3); configureTable(stagedFiles_);
+    stagedFiles_->setAccessibleName(tr("HEAD 与索引的只读差异"));
+    stagedFiles_->setHorizontalHeaderLabels({tr("文件"),tr("状态"),tr("模式")});
+    stagedFiles_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
+    stagedFiles_->setColumnWidth(1,126);stagedFiles_->setColumnWidth(2,220);
+    wc->addWidget(stagedFiles_,1);
+    auto *workspaceInfo=label(tr("当前仅显示 HEAD 与索引的差异。未暂存及未跟踪文件尚未读取；选行、暂存、取消暂存和提交仍未开放。"),"info");
+    wc->addWidget(workspaceInfo);
+    auto *disabledActions=new QHBoxLayout;
+    disabledActions->addWidget(blocked(tr("暂存选中")));disabledActions->addWidget(blocked(tr("取消暂存")));
+    disabledActions->addStretch();disabledActions->addWidget(blocked(tr("提交")));
+    wc->addLayout(disabledActions);pages_->addWidget(workspacePage_);
+
     auto *statusBar=new QWidget; statusBar->setObjectName("statusBar"); statusBar->setMinimumHeight(56);
     auto *sl=new QHBoxLayout(statusBar);sl->setContentsMargins(20,8,20,8);
     status_=label(tr("请选择可信的本地 Git 仓库。")); sl->addWidget(status_,1);
@@ -249,7 +276,7 @@ void MainWindow::beginHello() {
     queue({Kind::Hello,std::move(request)});
 }
 void MainWindow::openTrusted(const QString &path) {
-    hasRepo_=false;more_=false;offset_=0;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();branches_->clear();
+    hasRepo_=false;more_=false;offset_=0;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();branches_->clear();
     repoName_->setText(tr("正在打开…"));branchName_->setText("—");
     pages_->setCurrentWidget(recentPage_);
     authorizedPath_=path;
@@ -296,6 +323,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             }
             if(kind==Kind::Index) historyBanner_->setText(qs(r.failure().message()));
             if(kind==Kind::Detail) detailDirection_->setText(qs(r.failure().message()));
+            if(kind==Kind::Staged) stagedBanner_->setText(qs(r.failure().message()));
         } else if(kind==Kind::Hello && r.has_hello() && r.hello().major()==1 && r.hello().read_only()) {
             handshaken_=true;gitVersion_->setText(qs(r.hello().git_version()));
             auto dir=pendingOpen_;pendingOpen_.clear();if(!dir.isEmpty()) openTrusted(dir);
@@ -326,11 +354,15 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             }
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
+        } else if(kind==Kind::Staged && r.has_staged() && r.staged().tree_id()==repo_.tree_id() &&
+                  r.staged().head_oid()==repo_.head_oid() && r.staged().snapshot_id().size()==64 && r.staged().files_size()<=1000) {
+            showStaged(r.staged());
         } else { offline(tr("响应与当前请求不匹配，请重新打开仓库。")); return; }
     } else if(!pending_) {
         setStatus(tr("旧查询已结束，结果未应用。"));
         if(kind==Kind::Hello) {offline(tr("握手已取消，请重新打开仓库。"));return;}
         if(kind==Kind::Open) repoName_->setText(tr("未打开仓库"));
+        if(kind==Kind::Staged) stagedBanner_->setText(tr("查询已结束，旧结果未应用。请刷新。"));
     }
     if(!active_ && pending_) {auto job=std::move(*pending_);pending_.reset();dispatch(std::move(job));}
     updateControls();
@@ -338,7 +370,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
 void MainWindow::offline(const QString &message) {
     core_.closeSession();
     ++generation_;active_.reset();pending_.reset();pendingOpen_.clear();handshaken_=false;hasRepo_=false;
-    cancelSent_=false;more_=false;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();branches_->clear();
+    cancelSent_=false;more_=false;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();branches_->clear();
     repoName_->setText(tr("核心离线"));branchName_->setText("—");gitVersion_->setText(tr("Git 尚未检测"));
     pages_->setCurrentWidget(recentPage_);setStatus(message);updateControls();
 }
@@ -442,6 +474,43 @@ void MainWindow::showDetail(const gitdock::v1::CommitDetail &detail) {
     }
     updateControls();
 }
+void MainWindow::clearStaged() {
+    if(!stagedFiles_) return;
+    stagedFiles_->setRowCount(0);
+    stagedCount_->setText(tr("已暂存变更"));
+    stagedBanner_->setText(tr("尚未读取暂存区。"));
+}
+void MainWindow::loadStaged() {
+    if(!hasRepo_ || repo_.bare()) return;
+    clearStaged();
+    stagedBanner_->setText(tr("正在读取 HEAD 与索引的差异…"));
+    gitdock::v1::Request r;r.mutable_staged()->set_tree_id(repo_.tree_id());
+    queue({Kind::Staged,std::move(r)});
+}
+void MainWindow::showStaged(const gitdock::v1::StagedList &list) {
+    stagedFiles_->setRowCount(list.files_size());
+    for(int i=0;i<list.files_size();++i) {
+        const auto &f=list.files(i);
+        QString status;
+        switch(f.kind()) {
+        case gitdock::v1::STAGED_ADDED: status=tr("新增");break;
+        case gitdock::v1::STAGED_MODIFIED: status=tr("修改");break;
+        case gitdock::v1::STAGED_DELETED: status=tr("删除");break;
+        case gitdock::v1::STAGED_TYPE_CHANGED: status=tr("类型变化");break;
+        case gitdock::v1::STAGED_UNMERGED: status=tr("冲突（摘要）");break;
+        default: status=tr("未知");break;
+        }
+        auto mode=[](quint32 v){return v==0?QStringLiteral("—"):QString::number(v,8);};
+        const QString modes=mode(f.old_mode())+QStringLiteral(" → ")+mode(f.new_mode());
+        stagedFiles_->setItem(i,0,new QTableWidgetItem(qs(f.display_path())));
+        stagedFiles_->setItem(i,1,new QTableWidgetItem(status));
+        stagedFiles_->setItem(i,2,new QTableWidgetItem(modes));
+    }
+    stagedCount_->setText(tr("已暂存变更  %1").arg(list.files_size()));
+    const QString msg=list.files_size()==0?tr("当前 HEAD 与索引无差异。未暂存状态未读取。"):
+        tr("已读取 %1 项索引差异（只读快照）。").arg(list.files_size());
+    stagedBanner_->setText(msg);setStatus(msg);
+}
 void MainWindow::search() {
     if(!hasRepo_) return;
     const auto row=model_.nextMatch(search_->text().trimmed(),history_->currentIndex().row());
@@ -454,6 +523,8 @@ void MainWindow::updateControls() {
     openRecent_->setEnabled(recents_->currentItem()!=nullptr);
     recentRemove_->setEnabled(recents_->currentItem()!=nullptr);
     historyNav_->setEnabled(hasRepo_);refresh_->setEnabled(hasRepo_ && handshaken_);
+    workspaceNav_->setEnabled(hasRepo_ && !repo_.bare());
+    stagedRefresh_->setEnabled(hasRepo_ && !repo_.bare() && !active_);
     cancel_->setEnabled(active_.has_value() && !cancelSent_);moreButton_->setEnabled(hasRepo_ && more_ && !active_);
     scope_->setEnabled(hasRepo_);search_->setEnabled(hasRepo_);
     indexButton_->setEnabled(hasRepo_ && !active_ && !indexId_ && !repo_.shallow() &&

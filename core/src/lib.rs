@@ -9,3 +9,4 @@ pub mod pb {
 
 pub mod selection;
 pub mod task_ledger;
+pub mod backup_manifest;

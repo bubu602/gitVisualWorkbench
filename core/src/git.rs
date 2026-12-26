@@ -1,7 +1,8 @@
 //! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
 use crate::history_index::{self, PrivateIndex};
 use crate::process_isolation;
-use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, HistoryBatch, Repository, Revision};
+use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, HistoryBatch, Repository, Revision, StagedChangeKind, StagedFile, StagedList};
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::Command, sync::watch};
 
@@ -26,7 +27,7 @@ fn unsupported() -> Failure { failure(ErrorCode::Unsupported, "当前仓库格�
 #[derive(Clone)]
 pub struct Git { exe: PathBuf, pub version: String }
 #[derive(Clone)]
-pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize, index: Option<Arc<PrivateIndex>> }
+pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String, index: Option<Arc<PrivateIndex>> }
 impl Context {
     pub(crate) fn cwd(&self) -> &Path { &self.cwd }
     pub fn discard_index(&mut self) { self.index = None; }
@@ -245,7 +246,7 @@ impl Git {
             root: path_string(&root)?, git_dir: path_string(&git_dir)?, common_dir: path_string(&common_dir)?,
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
-        Ok(Context { repo, cwd: root, oid_len, index: None })
+        Ok(Context { repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
@@ -303,6 +304,63 @@ impl Git {
         let response = index.response(ctx);
         ctx.index = Some(Arc::new(index));
         Ok(response)
+    }
+
+    async fn verify_staged_head(&self, ctx:&Context, cancel:&Cancel)->Result<()> {
+        let stale=|| failure(ErrorCode::StaleContext,"HEAD 或工作树已变化，请刷新仓库");
+        let (code,raw_ref)=self.run_status(Some(&ctx.cwd), &["symbolic-ref".into(),"--quiet".into(),"HEAD".into()],cancel.clone()).await?;
+        let head_ref=match code {
+            Some(0)=>line(&raw_ref)?,
+            Some(1)=>String::new(),
+            _=>return Err(stale()),
+        };
+        if head_ref!=ctx.head_ref_raw { return Err(stale()); }
+        let (code,out)=self.run_status(Some(&ctx.cwd), &["rev-parse".into(),"--verify".into(),"--quiet".into(),"HEAD^{commit}".into()],cancel.clone()).await?;
+        if code==Some(0) {
+            let head=line(&out)?;
+            if !is_oid(&head,ctx.oid_len)||head!=ctx.repo.head_oid { return Err(stale()); }
+        } else if code==Some(1) && ctx.repo.head_oid.is_empty() && !head_ref.is_empty() {
+            let (exists,_)=self.run_status(Some(&ctx.cwd), &["show-ref".into(),"--exists".into(),head_ref],cancel.clone()).await?;
+            if exists!=Some(2) { return Err(stale()); }
+        } else { return Err(stale()); }
+        Ok(())
+    }
+
+    /// The deliberately limited first workspace view: only HEAD vs index.
+    /// No working-tree Git status operation, clean filter, external diff, or
+    /// pathspec is used. Read results do not grant write permissions.
+    pub async fn staged(&self,ctx:&Context,q:&crate::pb::StagedQuery,cancel:Cancel)->Result<StagedList> {
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if ctx.repo.bare { return Err(unsupported()); }
+        let check_lock=|| -> Result<()> {
+            match std::fs::symlink_metadata(Path::new(&ctx.repo.git_dir).join("index.lock")) {
+                Ok(_)=>Err(failure(ErrorCode::Busy,"索引被占用；释放后请重新读取，不会自动删除锁")),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+                Err(_)=>Err(failed()),
+            }
+        };
+        check_lock()?;
+        self.verify_staged_head(ctx,&cancel).await?;
+        let mut args=vec!["diff","--cached","--raw","-z","--no-abbrev","--no-renames",
+            "--no-ext-diff","--no-textconv","--no-color","--ita-invisible-in-index","--ignore-submodules=dirty"];
+        if !ctx.repo.head_oid.is_empty() { args.push(&ctx.repo.head_oid); }
+        args.push("--");
+        let raw=self.query(&ctx.cwd,&args,&cancel).await?;
+        let files=parse_staged(&raw,ctx.oid_len)?;
+        // Two equal bounded observations plus HEAD/lock checks; not an index
+        // lock or a proof against ABA changes. Future writes must recheck the
+        // actual index bytes and worktree under a real transaction lock.
+        let repeat=self.query(&ctx.cwd,&args,&cancel).await?;
+        self.verify_staged_head(ctx,&cancel).await?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        check_lock()?;
+        if raw!=repeat { return Err(failure(ErrorCode::StaleContext,"暂存区已变化，请重新读取")); }
+        let mut digest=Sha256::new();
+        for bytes in [ctx.repo.tree_id.as_bytes(),ctx.head_ref_raw.as_bytes(),ctx.repo.head_oid.as_bytes(),raw.as_slice()] {
+            digest.update((bytes.len() as u64).to_be_bytes()); digest.update(bytes);
+        }
+        let snapshot_id=format!("{:x}",digest.finalize());
+        Ok(StagedList {tree_id:q.tree_id.clone(),head_oid:ctx.repo.head_oid.clone(),snapshot_id,files})
     }
 
     async fn revision(&self, ctx: &Context, oid: &str, cancel: &Cancel) -> Result<Revision> {
@@ -422,6 +480,41 @@ fn parse_raw(data: &[u8], oid_len: usize) -> Result<(Vec<FileStat>, Vec<String>)
     let mut objects: Vec<_> = ids.into_iter().collect();
     objects.sort_unstable();
     Ok((files, objects))
+}
+fn parse_staged(data:&[u8],oid_len:usize)->Result<Vec<StagedFile>> {
+    if data.is_empty(){return Ok(vec![]);}
+    let body=data.strip_suffix(&[0]).ok_or_else(failed)?;
+    let mut parts=body.split(|b|*b==0);
+    let mut files=Vec::new();
+    let mut paths=HashSet::new();
+    let mode=|s:&str|->Result<u32>{
+        match s {
+            "000000"|"100644"|"100755"|"120000"|"160000"=>u32::from_str_radix(s,8).map_err(|_|failed()),
+            _=>Err(unsupported()),
+        }
+    };
+    while let Some(header)=parts.next(){
+        let path=parts.next().ok_or_else(failed)?;
+        if path.is_empty()||path.len()>4096||files.len()>=1000{return Err(limited());}
+        if !paths.insert(path){return Err(failed());}
+        let text=std::str::from_utf8(header).map_err(|_|failed())?;
+        let fields:Vec<_>=text.strip_prefix(':').ok_or_else(failed)?.split_whitespace().collect();
+        if fields.len()!=5||!is_oid(fields[2],oid_len)||!is_oid(fields[3],oid_len){return Err(failed());}
+        let old_mode=mode(fields[0])?; let new_mode=mode(fields[1])?;
+        let old_zero=fields[2].bytes().all(|b|b==b'0');
+        let new_zero=fields[3].bytes().all(|b|b==b'0');
+        let kind=match fields[4]{
+            "A" if old_mode==0&&old_zero&&new_mode!=0&&!new_zero=>StagedChangeKind::StagedAdded,
+            "D" if old_mode!=0&&!old_zero&&new_mode==0&&new_zero=>StagedChangeKind::StagedDeleted,
+            "M" if old_mode!=0&&!old_zero&&new_mode!=0&&!new_zero=>StagedChangeKind::StagedModified,
+            "T" if old_mode!=0&&!old_zero&&new_mode!=0&&!new_zero=>StagedChangeKind::StagedTypeChanged,
+            "U"=>StagedChangeKind::StagedUnmerged,
+            _=>return Err(unsupported()),
+        };
+        files.push(StagedFile{path_key:path.to_vec(),display_path:path_display(path),kind:kind as i32,
+            old_mode,new_mode,old_oid:fields[2].into(),new_oid:fields[3].into()});
+    }
+    Ok(files)
 }
 fn within_blob_budget(data: &[u8], expected: usize) -> bool {
     let Ok(text) = std::str::from_utf8(data) else { return false; };

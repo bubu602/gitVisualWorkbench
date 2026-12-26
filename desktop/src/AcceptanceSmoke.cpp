@@ -173,7 +173,17 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
             if(!r.has_detail() || r.detail().revision().oid()!=head || !r.detail().stats_available()) {
                 finish(false,"detail failed"); return;
             }
-            finish(true,"read-only IPC and private indexed history checks passed"); break;
+            {gitdock::v1::Request s;s.mutable_staged()->set_tree_id(tree);
+             send(std::move(s),"staged_summary");}
+            break;
+        case 9:
+            if(!r.has_staged() || r.staged().tree_id()!=tree || r.staged().head_oid()!=head ||
+               r.staged().snapshot_id().size()!=64 || r.staged().files_size()!=1 ||
+               r.staged().files(0).path_key()!="tracked.txt" ||
+               r.staged().files(0).kind()!=gitdock::v1::STAGED_MODIFIED) {
+                finish(false,"staged layer summary failed");return;
+            }
+            finish(true,"read-only IPC, staged summary and private indexed history checks passed"); break;
         default: finish(false,"unexpected response"); break;
         }
     });

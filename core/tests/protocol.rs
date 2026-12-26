@@ -1,6 +1,6 @@
 // Real core subprocess, real local disposable Git repositories, no network.
 use gitdock_core::pb::{request::Action, response::Result as Reply, Cancel, Detail, ErrorCode,
-    Hello, History, Open, PrepareHistoryIndex, Request, Response};
+    Hello, History, Open, PrepareHistoryIndex, Request, Response, StagedQuery, StagedChangeKind};
 use prost::Message;
 use std::{io::{Read, Write}, path::{Path, PathBuf}, process::{Child, Command, Stdio}};
 use tempfile::TempDir;
@@ -379,4 +379,91 @@ fn expired_idle_cache_recovered_after_real_core_crash() {
     next.close_cleanly();
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(),0);
     assert_unchanged(&before,d.path());
+}
+
+#[test]
+fn staged_summary_unborn_sha1_sha256_and_stale_head_are_read_only() {
+    for format in ["sha1","sha256"] {
+        let d=TempDir::new().unwrap();
+        let dir=d.path();
+        git(dir,&["init","-q","-b","main",&format!("--object-format={format}")]);
+        git(dir,&["config","user.name","Fixture"]);
+        git(dir,&["config","user.email","fixture@example.invalid"]);
+        git(dir,&["config","commit.gpgsign","false"]);
+        git(dir,&["config","core.autocrlf","false"]);
+        let path="中文 - space.txt";
+        std::fs::write(dir.join(path),b"staged\r\n").unwrap();
+        git(dir,&["add","--",path]);
+        // Different worktree bytes and an untracked file must not be presented
+        // as part of index-vs-HEAD. A configured worktree clean filter must
+        // never execute for this purely cached raw query.
+        std::fs::write(dir.join(path),b"dirty worktree without LF").unwrap();
+        std::fs::write(dir.join("untracked.txt"),b"not staged").unwrap();
+        std::fs::write(dir.join("intent.txt"),b"intent only").unwrap();
+        git(dir,&["add","-N","--","intent.txt"]);
+        std::fs::write(dir.join(".gitattributes"),b"*.txt filter=forbidden\n").unwrap();
+        git(dir,&["config","filter.forbidden.clean","echo unexpected > forbidden-filter-ran"]);
+        git(dir,&["config","filter.forbidden.required","true"]);
+        let before=snapshot(dir);
+        let mut c=Client::new(); c.hello();
+        let Reply::Repository(repo)=c.open(dir,true) else {panic!("unborn open")};
+        let query=||Action::Staged(StagedQuery{tree_id:repo.tree_id.clone()});
+        let Reply::Staged(first)=c.call(query()) else {panic!("staged list failed")};
+        let len=if format=="sha1"{40}else{64};
+        assert!(first.head_oid.is_empty());
+        assert_eq!(first.files.len(),1);
+        assert_eq!(first.files[0].path_key,path.as_bytes());
+        assert_eq!(first.files[0].kind,StagedChangeKind::StagedAdded as i32);
+        assert_eq!(first.files[0].old_mode,0); assert_eq!(first.files[0].new_mode,0o100644);
+        assert_eq!(first.files[0].new_oid.len(),len);
+        assert_eq!(first.snapshot_id.len(),64);
+        let Reply::Staged(repeated)=c.call(query()) else {panic!("repeat staged list failed")};
+        assert_eq!(first,repeated);
+        assert!(!dir.join("forbidden-filter-ran").exists());
+        assert_unchanged(&before,dir);
+        let lock=dir.join(".git/index.lock");
+        std::fs::write(&lock,b"external fixture lock").unwrap();
+        let locked=snapshot(dir);
+        assert!(matches!(c.call(query()),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
+        assert_unchanged(&locked,dir);
+        std::fs::remove_file(lock).unwrap();
+        assert_unchanged(&before,dir);
+        // Fixture write commands can perform their own worktree stat/filter
+        // checks, so remove the test filter before any such operation.
+        git(dir,&["config","--unset","filter.forbidden.clean"]);
+        git(dir,&["config","--unset","filter.forbidden.required"]);
+        // Commit the staged layer, not the dirty worktree.
+        git(dir,&["commit","-qm","first"]);
+        assert!(matches!(c.call(query()),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let Reply::Repository(now)=c.open(dir,true) else {panic!("born open")};
+        let Reply::Staged(empty)=c.call(Action::Staged(StagedQuery{tree_id:now.tree_id.clone()})) else {panic!("born list")};
+        assert!(empty.files.is_empty());
+        assert_eq!(empty.head_oid,now.head_oid);
+        assert!(!dir.join("forbidden-filter-ran").exists());
+        // New staged binary is independent of worktree filter *.txt.
+        std::fs::write(dir.join("staged.bin"),b"binary\0").unwrap();
+        git(dir,&["add","--","staged.bin"]);
+        // Remove original tracked file from index without changing dirty worktree.
+        git(dir,&["rm","--cached","--",path]);
+        let before=snapshot(dir);
+        let Reply::Staged(changed)=c.call(Action::Staged(StagedQuery{tree_id:now.tree_id})) else {panic!("changed index list")};
+        assert_ne!(changed.snapshot_id,empty.snapshot_id);
+        assert_eq!(changed.files.len(),2);
+        assert!(changed.files.iter().any(|f| f.path_key==b"staged.bin" && f.kind==StagedChangeKind::StagedAdded as i32));
+        assert!(changed.files.iter().any(|f| f.path_key==path.as_bytes() && f.kind==StagedChangeKind::StagedDeleted as i32));
+        assert_unchanged(&before,dir);
+        assert!(!dir.join("forbidden-filter-ran").exists());
+    }
+}
+#[test]
+fn staged_summary_is_bounded_and_rejects_other_tree() {
+    let d=fixture(); let dir=d.path();
+    for i in 0..1001 {std::fs::write(dir.join(format!("f{i:04}")),b"x").unwrap();}
+    git(dir,&["add","--","."]);
+    let before=snapshot(dir);
+    let mut c=Client::new(); c.hello();
+    let Reply::Repository(repo)=c.open(dir,true) else {panic!("open large fixture")};
+    assert!(matches!(c.call(Action::Staged(StagedQuery{tree_id:"unrelated".into()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+    assert!(matches!(c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id})),Reply::Failure(f) if f.code==ErrorCode::ResourceLimit as i32));
+    assert_unchanged(&before,dir);
 }

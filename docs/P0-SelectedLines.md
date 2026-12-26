@@ -24,3 +24,12 @@
 3. 事务需 P0-03/04：持久任务 ID、索引锁协调、在锁内重检现场、不会改工作区、确认写后现场、失败/结果未知不自动重放、独立恢复备份。全部门禁及人工验收前禁止真实仓库写入口。
 
 [CI #23](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51872048036)：Windows、macOS、Linux 核心测试全部成功；本模块三组测试通过（真实临时 SHA-1/SHA-256 Git 索引验证、过期/错误选区及 EOF 拼接拒绝、二进制/预算/模式/损坏差异拒绝）。这不是交互选区或真实用户仓库写事务验收；写入口仍禁止。
+
+## 工作区第一阶段：实际 HEAD → 索引只读摘要（待后续 CI）
+
+新增受限 IPC `StagedQuery/StagedList`，桌面“工作区”显示真正的暂存变更路径、状态和模式，支持显式刷新；裸库禁用。明确提示未暂存/未跟踪层尚未读取，不能据此表示工作区干净，更不开放选行、暂存、取消暂存或提交。切换上下文时清空旧结果，仍使用已有请求代次与取消机制。没有执行用户传入的路径或命令。
+
+- 采用 `git diff --cached --raw -z --no-abbrev --no-renames --no-ext-diff --no-textconv --ita-invisible-in-index --ignore-submodules=dirty`，以已打开的完整 HEAD OID（未出生时空树）为基准。仅比较索引，不调用 `git status` 或工作区 diff；避免因读取工作区触发 clean filter。未出生、SHA-1/SHA-256、添加/修改/删除/类型/未合并摘要、原始路径字节，显示文本单独转义。未暂存、意图新增、重命名检测与完整冲突阶段仍不在本视图。
+- 查询前后核验工作树路径、真实 HEAD 分支/提交及 index.lock，两次受限 raw 观察必须一致。锁存在明确 busy，不删除锁；HEAD/差异不一致提示刷新。返回快照摘要仅为观察身份，不是锁内一致性保证或写入证书，无法排除外部 ABA 变化。
+- 单次 Git stdout 512 KiB、1000 项路径、每路径 4096 字节、既有 1 MiB IPC cap 与子进程资源/取消约束。超预算时整体拒绝，不能把部分清单误显示为完整暂存区。真实大型文件数、多个工作树状态、过滤器/属性及锁内完整字节核对待验证。
+- 本地 Git 2.56.1 fixture 小样：未出生实际 staged raw、intent-to-add 不列入、配置 clean filter 未执行、提交后空暂存、取消暂存目标为 staged 删除，均通过。新 Rust IPC 测试包含两种对象格式、外部 index.lock、过期 HEAD、过滤器哨兵、1001 路径预算及源仓库全文件快照；安装烟测新增实际读取一个暂存修改、工作区另有 dirty 和 untracked。Rust/Qt/安装验收待 CI，不提前标注通过。

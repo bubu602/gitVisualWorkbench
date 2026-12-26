@@ -13,6 +13,7 @@ message Request {
     Detail detail = 13;
     Cancel cancel = 14;
     PrepareHistoryIndex prepare_history_index = 15;
+    StagedQuery staged = 16;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -33,6 +34,8 @@ message Detail {
   // Empty = first parent (or empty tree for a root); other full commit OID = comparison.
   string base_oid = 3;
 }
+// Read-only HEAD -> index path summary. Snapshot identity is NOT a write plan.
+message StagedQuery { string tree_id = 1; }
 message Cancel { uint64 target_request_id = 1; }
 message Response {
   uint64 request_id = 1;
@@ -45,6 +48,7 @@ message Response {
     CancelAccepted cancel = 14;
     Failure failure = 15;
     HistoryIndex history_index = 16;
+    StagedList staged = 17;
   }
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
@@ -84,6 +88,24 @@ message CommitDetail {
   string tree_id = 4;
   bool stats_available = 5;
   string notice = 6;
+}
+enum StagedChangeKind {
+  STAGED_UNSPECIFIED = 0;
+  STAGED_ADDED = 1; STAGED_MODIFIED = 2; STAGED_DELETED = 3;
+  STAGED_TYPE_CHANGED = 4; STAGED_UNMERGED = 5;
+}
+message StagedFile {
+  bytes path_key = 1;
+  string display_path = 2;
+  StagedChangeKind kind = 3;
+  uint32 old_mode = 4; uint32 new_mode = 5;
+  string old_oid = 6; string new_oid = 7;
+}
+message StagedList {
+  string tree_id = 1;
+  string head_oid = 2;
+  string snapshot_id = 3;
+  repeated StagedFile files = 4;
 }
 message CancelAccepted { uint64 target_request_id = 1; bool accepted = 2; }
 enum ErrorCode {

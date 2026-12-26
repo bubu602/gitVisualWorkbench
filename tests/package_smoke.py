@@ -102,6 +102,8 @@ def make_fixture(root, git, count, env):
             log.seek(0)
             raise RuntimeError(f"fast-import failed: {log.read(4096).decode(errors='replace')}")
     call("checkout", "-q", "main")
+    (root / "tracked.txt").write_bytes(b"staged layer\n")
+    call("add", "--", "tracked.txt")
     (root / "tracked.txt").write_bytes(b"dirty worktree\n")
     (root / "中文 untracked.txt").write_bytes(b"must survive\n")
     assert int(call("rev-list", "--count", "HEAD", capture=True).stdout) == count
