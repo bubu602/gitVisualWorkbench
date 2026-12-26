@@ -64,3 +64,7 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - 绑定规范化工作树及 Git/Common metadata 根目录的文件身份；逐段目录能力 + `open_dir_nofollow`，需要原始名称确实存在于目录项（拒绝短名/大小写/归一化别名），拒绝 Git 元数据身份、符号链接、Windows reparse point、跨设备路径、硬链接、FIFO/其他特殊文件。Linux 使用 `statx` mount ID 拒绝同设备 bind mount，缺失 mount ID 不回退。非 Linux 仅使用该平台可用的设备/链接/重解析点检查；尚需额外挂载和网络文件系统风险评估。
 - 每份最多 4 MiB、32 KiB 读取块、路径最多 64 层及 50,000 个目录项扫描预算（每次观察）；缺失与零字节常规文件区分。两次从根能力重读，比较完整字节、SHA-256、实际模式（Unix）及目录/文件身份和原始路径；与旧观察不符为 stale。Windows 不猜测 Git 可执行位。检查取消，但阻塞 I/O 延迟仍需外层受监督采集；读取可能更新 OS atime，不能排除外部 ABA。观察不等于事务锁或备份证明。
 - 单元测试使用专用临时目录：中文空格路径、CRLF/非 UTF-8 文件内容、缺失与空文件、相同长度且恢复 mtime 的修改、范围/预算、取消、硬链接、特殊文件、Unix 链接/FIFO、Linux 原始非 UTF-8 文件名、Windows 路径别名、父目录与根替换。Linux 本地独立临时 fixture 的 `O_NOFOLLOW` 与 `statx` mount ID 探针通过；Rust 单元测试须在下一轮三平台 CI 验证。
+
+### 属性采集先行实验（Git fixture）
+
+`tests/verify_worktree_attributes.py` 在 SHA-1/SHA-256 临时源库与独立私有工作树验证：只复制有界 fixture 的 index 和相关 `.gitattributes`、`info/attributes`，对象目录只读 alternate；`git check-attr -z --stdin` 分别验证目标提交、索引、当前文件层属性，缺失工作区属性时索引回退，info 属性优先。路径含空格/方括号，已配置恶意 clean filter 哨兵未执行；无源文件内容复制、源文件字节/mtime 不变。`filter/text/eol/working-tree-encoding/ident/crlf` 非默认及 diff 二进制/驱动均保守降级；即使属性通过，`core.autocrlf` 等真实有效配置仍需单独核验。此实验不采集生产配置或给出写授权；需接入上面的能力采集、预算与 index/HEAD 复核后，才能开放工作区内容差异。
