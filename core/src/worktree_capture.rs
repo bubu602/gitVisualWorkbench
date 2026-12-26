@@ -1,0 +1,285 @@
+//! P0-02 acquisition primitive: observe exactly one already-authorized raw
+//! index path in a worktree. No Git execution, filters, copy, write, traversal
+//! through links, or IPC endpoint. This is not a transaction certificate.
+//! A future caller must establish exact index membership, HEAD/index identity,
+//! configuration/attribute support and resource/cancel supervision first.
+use crate::{backup_manifest::{self, Platform}, git::{self, Cancel}, pb::{ErrorCode, Failure}};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt as CapMetadataExt, OpenOptionsFollowExt};
+use cap_std::{ambient_authority, fs::{Dir, Metadata, OpenOptions}};
+use sha2::{Digest, Sha256};
+use std::{ffi::{OsStr, OsString}, fmt, fs, io::Read, path::{Path, PathBuf}};
+
+const MAX_BYTES: u64=4*1024*1024;
+const MAX_ENTRIES_SCANNED: usize=50_000;
+type Result<T>=std::result::Result<T,Failure>;
+type Identity=(u64,u64);
+fn unsupported()->Failure{git::failure(ErrorCode::Unsupported,"工作区路径、链接、权限或文件类型暂不支持")}
+fn stale()->Failure{git::failure(ErrorCode::StaleContext,"工作区观察期间发生变化，请重新读取")}
+fn failed()->Failure{git::failure(ErrorCode::GitFailed,"无法安全采集工作区文件")}
+fn limited()->Failure{git::failure(ErrorCode::ResourceLimit,"工作区文件或路径观察超过安全预算")}
+fn check_cancel(cancel:&Cancel)->Result<()> {
+    if *cancel.borrow(){Err(git::failure(ErrorCode::Canceled,"查询已取消"))}else{Ok(())}
+}
+fn id(m:&Metadata)->Identity {(CapMetadataExt::dev(m),CapMetadataExt::ino(m))}
+fn plain(m:&fs::Metadata)->bool {
+    if m.file_type().is_symlink(){return false;}
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes()&0x400!=0{return false;}
+    }
+    true
+}
+fn regular(m:&Metadata,root:Identity)->bool {
+    m.is_file()&&CapMetadataExt::nlink(m)==1&&id(m).0==root.0
+}
+fn same(a:&Metadata,b:&Metadata,root:Identity)->bool {
+    regular(a,root)&&regular(b,root)&&id(a)==id(b)&&a.len()==b.len()&&
+        a.modified().ok().zip(b.modified().ok()).is_some_and(|(x,y)|x==y)
+}
+// Linux same-device bind mounts must not be mistaken for ordinary children.
+// A missing mount ID is unsupported, never a fallback to device alone.
+#[cfg(target_os="linux")]
+fn mount_id(file:&fs::File)->Result<u64>{
+    use std::os::fd::AsRawFd;
+    let mut data=std::mem::MaybeUninit::<libc::statx>::zeroed();
+    let rc=unsafe{libc::statx(file.as_raw_fd(),b"\0".as_ptr().cast(),libc::AT_EMPTY_PATH|libc::AT_STATX_SYNC_AS_STAT,
+        libc::STATX_MNT_ID,data.as_mut_ptr())};
+    if rc!=0{return Err(unsupported());}
+    let data=unsafe{data.assume_init()};
+    if data.stx_mask&libc::STATX_MNT_ID==0{return Err(unsupported());}
+    Ok(data.stx_mnt_id)
+}
+#[cfg(not(target_os="linux"))]
+fn mount_id(_file:&fs::File)->Result<u64>{Ok(0)}
+fn dir_mount(dir:&Dir)->Result<u64>{mount_id(&dir.try_clone().map_err(|_|failed())?.into_std_file())}
+
+fn components(key:&[u8])->Result<Vec<OsString>>{
+    let platform=if cfg!(windows){Platform::Windows}else{Platform::Unix};
+    backup_manifest::validate_path(key,platform).map_err(|e|if e==backup_manifest::Error::Limit{limited()}else{unsupported()})?;
+    let mut out=Vec::new();
+    for part in key.split(|b|*b==b'/'){
+        #[cfg(unix)]
+        {use std::os::unix::ffi::OsStringExt;out.push(OsString::from_vec(part.to_vec()));}
+        #[cfg(windows)]
+        {
+            // Reject potential DOS short-name aliases; the exact-name scan
+            // below additionally rejects alternate spellings and case aliases.
+            if part.contains(&b'~'){return Err(unsupported());}
+            out.push(OsString::from(std::str::from_utf8(part).map_err(|_|unsupported())?));
+        }
+    }
+    Ok(out)
+}
+fn exact_name(dir:&Dir,name:&OsStr,scan:&mut usize,cancel:&Cancel)->Result<bool>{
+    // An OS may resolve alternate case, short name or Unicode normalization.
+    // Require a literal directory entry with the exact requested raw name.
+    // Budget the scan globally across all path components.
+    for entry in dir.entries().map_err(|_|failed())?{
+        check_cancel(cancel)?;
+        *scan+=1;if *scan>MAX_ENTRIES_SCANNED{return Err(limited());}
+        let entry=entry.map_err(|_|failed())?;
+        if entry.file_name().as_os_str()==name{return Ok(true);}
+    }
+    Ok(false)
+}
+fn open_root(path:&Path)->Result<Dir>{
+    if !path.is_absolute()||path.canonicalize().map_err(|_|stale())?!=path{return Err(stale());}
+    // An entire volume as worktree is deliberately unsupported; we need a
+    // parent capability from which to open the exact root without following.
+    let name=path.file_name().ok_or_else(unsupported)?;
+    let parent=Dir::open_ambient_dir(path.parent().ok_or_else(unsupported)?,ambient_authority()).map_err(|_|failed())?;
+    let before=parent.symlink_metadata(name).map_err(|_|stale())?;
+    if !before.is_dir(){return Err(unsupported());}
+    let root=parent.open_dir_nofollow(name).map_err(|_|unsupported())?;
+    let actual=root.dir_metadata().map_err(|_|failed())?;
+    if !actual.is_dir()||id(&actual)!=id(&before)||
+        !plain(&root.try_clone().map_err(|_|failed())?.into_std_file().metadata().map_err(|_|failed())?){return Err(stale());}
+    Ok(root)
+}
+
+/// Internal content and identity only. Debug intentionally omits bytes, paths,
+/// hashes, and OS identity. A missing path is not a present empty file.
+#[derive(Clone,PartialEq,Eq)]
+pub(crate) enum Body { Missing, Regular{bytes:Vec<u8>,digest:[u8;32],mode:Option<u32>,identity:Identity} }
+#[derive(Clone,PartialEq,Eq)]
+pub(crate) struct Observation { pub(crate) body:Body, key:Vec<u8>, chain:Vec<Identity>, missing_at:Option<usize> }
+impl fmt::Debug for Observation {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
+        let bytes=match &self.body{Body::Missing=>None,Body::Regular{bytes,..}=>Some(bytes.len())};
+        f.debug_struct("Observation").field("byte_count",&bytes).field("depth",&self.chain.len()).finish_non_exhaustive()
+    }
+}
+
+/// Pin the already resolved worktree and both metadata roots. No filesystem
+/// matching against displayed paths; use only an index-derived relative key.
+/// Ordinary same-device directories are allowed, but metadata directories,
+/// reparse points and (Linux) mount crossings are rejected.
+pub(crate) struct Reader {root:PathBuf,root_id:Identity,mount:u64,protected:Vec<(PathBuf,Identity)>}
+impl Reader {
+    pub(crate) fn open(root:&Path,git_dir:&Path,common_dir:&Path)->Result<Self>{
+        let dir=open_root(root)?;let root_id=id(&dir.dir_metadata().map_err(|_|failed())?);
+        let mount=dir_mount(&dir)?;
+        let mut protected:Vec<(PathBuf,Identity)>=Vec::new();
+        for path in [git_dir,common_dir]{
+            let d=open_root(path)?;let identity=id(&d.dir_metadata().map_err(|_|failed())?);
+            if identity==root_id{return Err(unsupported());}
+            if !protected.iter().any(|(p,_)|p.as_path()==path){protected.push((path.to_path_buf(),identity));}
+        }
+        Ok(Self{root:root.to_path_buf(),root_id,mount,protected})
+    }
+    fn root_checked(&self)->Result<Dir>{
+        let dir=open_root(&self.root)?;
+        if id(&dir.dir_metadata().map_err(|_|failed())?)!=self.root_id||dir_mount(&dir)?!=self.mount{return Err(stale());}
+        for (path,expected) in &self.protected{
+            if id(&open_root(path)?.dir_metadata().map_err(|_|failed())?)!=*expected{return Err(stale());}
+        }
+        Ok(dir)
+    }
+    fn is_protected(&self,identity:Identity)->bool{self.protected.iter().any(|(_,x)|*x==identity)}
+    fn read_once(&self,key:&[u8],parts:&[OsString],cancel:&Cancel)->Result<Observation>{
+        check_cancel(cancel)?;
+        let mut dir=self.root_checked()?;let mut chain=vec![self.root_id];let mut scan=0;
+        for (i,name) in parts.iter().enumerate(){
+            check_cancel(cancel)?;
+            let before=match dir.symlink_metadata(name){
+                Ok(m)=>m,
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Observation{body:Body::Missing,key:key.to_vec(),chain,missing_at:Some(i)}),
+                Err(_)=>return Err(failed()),
+            };
+            if !exact_name(&dir,name,&mut scan,cancel)?||self.is_protected(id(&before))||id(&before).0!=self.root_id.0{return Err(unsupported());}
+            if i+1!=parts.len(){
+                if !before.is_dir(){return Err(unsupported());}
+                let child=dir.open_dir_nofollow(name).map_err(|_|unsupported())?;
+                let actual=child.dir_metadata().map_err(|_|failed())?;
+                if !actual.is_dir()||id(&before)!=id(&actual)||self.is_protected(id(&actual))||dir_mount(&child)?!=self.mount||
+                    !plain(&child.try_clone().map_err(|_|failed())?.into_std_file().metadata().map_err(|_|failed())?){return Err(unsupported());}
+                chain.push(id(&actual));dir=child;continue;
+            }
+            if !regular(&before,self.root_id){return Err(unsupported());}
+            if before.len()>MAX_BYTES{return Err(limited());}
+            let mut opts=OpenOptions::new();opts.read(true).follow(FollowSymlinks::No);
+            #[cfg(unix)]
+            {use cap_std::fs::OpenOptionsExt;opts.custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);}
+            let mut file=dir.open_with(name,&opts).map_err(|_|unsupported())?;
+            let opened=file.metadata().map_err(|_|failed())?;
+            if !same(&before,&opened,self.root_id){return Err(stale());}
+            let standard=file.try_clone().map_err(|_|failed())?.into_std();
+            let md=standard.metadata().map_err(|_|failed())?;
+            if !plain(&md)||mount_id(&standard)?!=self.mount{return Err(unsupported());}
+            #[cfg(unix)]
+            let mode={use std::os::unix::fs::PermissionsExt;Some(md.permissions().mode()&0o7777)};
+            #[cfg(windows)]
+            let mode=None; // do not synthesize Git executable bits from NTFS
+            let mut bytes=Vec::with_capacity(opened.len() as usize);let mut hash=Sha256::new();let mut buf=[0u8;32*1024];
+            loop{
+                check_cancel(cancel)?;
+                let n=file.read(&mut buf).map_err(|_|failed())?;if n==0{break;}
+                if bytes.len()+n>MAX_BYTES as usize{return Err(limited());}
+                bytes.extend_from_slice(&buf[..n]);hash.update(&buf[..n]);
+            }
+            if bytes.len() as u64!=opened.len()||!same(&opened,&file.metadata().map_err(|_|failed())?,self.root_id)||
+                !same(&opened,&dir.symlink_metadata(name).map_err(|_|stale())?,self.root_id){return Err(stale());}
+            check_cancel(cancel)?;
+            return Ok(Observation{body:Body::Regular{bytes,digest:hash.finalize().into(),mode,identity:id(&opened)},key:key.to_vec(),chain,missing_at:None});
+        }
+        Err(unsupported())
+    }
+    /// Double observation via freshly opened capabilities; compare exact
+    /// bytes, identity, mode and parent IDs, not timestamps/digests alone.
+    /// This detects common concurrent edits/replacements but cannot exclude
+    /// external ABA or provide write-lock semantics. Reads may update atime.
+    pub(crate) fn capture(&self,key:&[u8],cancel:&Cancel)->Result<Observation>{
+        let parts=components(key)?;let first=self.read_once(key,&parts,cancel)?;
+        let again=self.read_once(key,&parts,cancel)?;if first!=again{return Err(stale());}
+        self.root_checked()?;check_cancel(cancel)?;Ok(first)
+    }
+    pub(crate) fn recheck(&self,key:&[u8],observed:&Observation,cancel:&Cancel)->Result<()> {
+        if key!=observed.key.as_slice()||self.capture(key,cancel)?!=*observed{return Err(stale());}Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture()->(tempfile::TempDir,PathBuf,Reader){
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().join("repo");
+        fs::create_dir(&root).unwrap();fs::create_dir(root.join(".git")).unwrap();
+        let root=root.canonicalize().unwrap();let reader=Reader::open(&root,&root.join(".git"),&root.join(".git")).unwrap();
+        (temp,root,reader)
+    }
+    #[test]
+    fn exact_bytes_missing_and_stale_recheck(){
+        let (_temp,root,reader)=fixture();let (sender,cancel)=tokio::sync::watch::channel(false);
+        let relative="中文 space/file.txt";let file=root.join(relative);fs::create_dir(file.parent().unwrap()).unwrap();
+        let missing=reader.capture(relative.as_bytes(),&cancel).unwrap();assert!(matches!(&missing.body,Body::Missing));
+        assert!(matches!(reader.recheck("中文 space/other-missing.txt".as_bytes(),&missing,&cancel),Err(f) if f.code==ErrorCode::StaleContext as i32));
+        fs::write(&file,b"").unwrap();let empty=reader.capture(relative.as_bytes(),&cancel).unwrap();
+        assert!(matches!(&empty.body,Body::Regular{bytes,..} if bytes.is_empty()));assert_ne!(empty,missing);
+        assert!(reader.recheck(relative.as_bytes(),&missing,&cancel).is_err());
+        fs::write(&file,b"secret fixture\r\nlast\xff").unwrap();let modified=fs::metadata(&file).unwrap().modified().unwrap();
+        let before=reader.capture(relative.as_bytes(),&cancel).unwrap();
+        let expected:[u8;32]=Sha256::digest(b"secret fixture\r\nlast\xff").into();
+        assert!(matches!(&before.body,Body::Regular{bytes,digest,..} if bytes==b"secret fixture\r\nlast\xff" && *digest==expected));
+        assert!(!format!("{before:?}").contains("secret fixture"));
+        reader.recheck(relative.as_bytes(),&before,&cancel).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(),modified);
+        fs::write(&file,b"edited fixture\r\nlast\xff").unwrap();
+        fs::OpenOptions::new().write(true).open(&file).unwrap().set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        assert!(matches!(reader.recheck(relative.as_bytes(),&before,&cancel),Err(f) if f.code==ErrorCode::StaleContext as i32));
+        fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(MAX_BYTES+1).unwrap();
+        assert!(matches!(reader.capture(relative.as_bytes(),&cancel),Err(f) if f.code==ErrorCode::ResourceLimit as i32));
+        sender.send(true).unwrap();assert!(matches!(reader.capture(relative.as_bytes(),&cancel),Err(f) if f.code==ErrorCode::Canceled as i32));
+    }
+    #[test]
+    fn rejects_protected_links_types_and_budget(){
+        let (_temp,root,reader)=fixture();let outside=tempfile::tempdir().unwrap();
+        let sentinel=outside.path().join("sentinel");fs::write(&sentinel,b"outside fixture").unwrap();
+        let (_sender,cancel)=tokio::sync::watch::channel(false);
+        fs::hard_link(&sentinel,root.join("hard")).unwrap();
+        assert!(matches!(reader.capture(b"hard",&cancel),Err(f) if f.code==ErrorCode::Unsupported as i32));
+        assert_eq!(fs::read(&sentinel).unwrap(),b"outside fixture");
+        for key in [b"../sentinel".as_slice(),b".git/config",b"nested/.Git/config",b"/root",b"x//y",b"x\\y",b"x:stream"]{
+            assert!(reader.capture(key,&cancel).is_err());
+        }
+        fs::write(root.join("file"),b"not a directory").unwrap();fs::create_dir(root.join("dir")).unwrap();
+        assert!(reader.capture(b"file/child",&cancel).is_err());assert!(reader.capture(b"dir",&cancel).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&sentinel,root.join("file-link")).unwrap();
+            symlink(outside.path(),root.join("dir-link")).unwrap();
+            symlink(root.join(".git"),root.join("metadata-link")).unwrap();
+            assert!(reader.capture(b"file-link",&cancel).is_err());assert!(reader.capture(b"dir-link/sentinel",&cancel).is_err());
+            assert!(reader.capture(b"metadata-link/config",&cancel).is_err());
+            use std::os::unix::ffi::OsStrExt;
+            let fifo=root.join("fifo");let c=std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
+            assert!(reader.capture(b"fifo",&cancel).is_err());
+            #[cfg(target_os="linux")]
+            {let raw=OsStr::from_bytes(b"non-utf8-\xff");fs::write(root.join(raw),b"literal").unwrap();
+             assert!(matches!(reader.capture(b"non-utf8-\xff",&cancel).unwrap().body,Body::Regular{bytes,..} if bytes==b"literal"));}
+        }
+        #[cfg(windows)]
+        {
+            for key in [b"CON.txt".as_slice(),b"name.",b"name ",b"GITDOC~1",b"non-utf8-\xff"]{assert!(reader.capture(key,&cancel).is_err());}
+            fs::write(root.join("CaseSensitive.txt"),b"literal").unwrap();
+            // On a case-insensitive volume the alias resolves but can't be
+            // read as the original path; on case-sensitive it is absent.
+            if let Ok(v)=reader.capture(b"casesensitive.txt",&cancel){assert!(matches!(v.body,Body::Missing));}
+        }
+        let dir=reader.root_checked().unwrap();let mut scanned=MAX_ENTRIES_SCANNED;
+        assert!(matches!(exact_name(&dir,OsStr::new("file"),&mut scanned,&cancel),Err(f) if f.code==ErrorCode::ResourceLimit as i32));
+    }
+    #[test]
+    fn replaced_parent_and_root_are_not_same_observation(){
+        let (temp,root,reader)=fixture();let (_sender,cancel)=tokio::sync::watch::channel(false);
+        fs::create_dir(root.join("sub")).unwrap();fs::write(root.join("sub/file"),b"same bytes").unwrap();
+        let original=reader.capture(b"sub/file",&cancel).unwrap();
+        fs::rename(root.join("sub"),root.join("old-sub")).unwrap();fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"),b"same bytes").unwrap();
+        assert!(matches!(reader.recheck(b"sub/file",&original,&cancel),Err(f) if f.code==ErrorCode::StaleContext as i32));
+        fs::rename(&root,temp.path().join("old-repo")).unwrap();fs::create_dir(&root).unwrap();fs::create_dir(root.join(".git")).unwrap();
+        assert!(matches!(reader.capture(b"sub/file",&cancel),Err(f) if f.code==ErrorCode::StaleContext as i32));
+    }
+}

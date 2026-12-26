@@ -125,7 +125,7 @@ fn reference(name:&[u8])->bool {
 /// Initial cross-platform safe subset. A filename that this code cannot
 /// represent is unsupported, never silently dropped. Windows reserved names,
 /// lossy encoding, separators and potential drive/ADS syntax are rejected.
-fn validate_path(path:&[u8], platform: Platform)->Result<Vec<u8>,Error> {
+pub(crate) fn validate_path(path:&[u8], platform: Platform)->Result<Vec<u8>,Error> {
     if path.is_empty() || path.len()>PATH_MAX { return Err(Error::Limit); }
     let mut depth=0;
     let mut folded=Vec::with_capacity(path.len());
