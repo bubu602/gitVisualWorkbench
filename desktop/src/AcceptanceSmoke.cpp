@@ -58,7 +58,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     });
     heartbeat.start();
     QJsonObject timing, historyPhases;
-    std::string tree, head, nextParent, detailBase, previewSnapshot;
+    std::string tree, head, nextParent, detailBase, previewSnapshot, stagedSnapshot, stagedPreviewSnapshot;
     quint64 id = 0, indexId = 0, commitCount = 0, cacheBytes = 0;
     int phase = 0;
     bool done = false;
@@ -215,6 +215,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                r.staged().files(0).kind()!=gitdock::v1::STAGED_MODIFIED) {
                 finish(false,"staged layer summary failed");return;
             }
+            stagedSnapshot=r.staged().snapshot_id();
             {gitdock::v1::Request q;auto *p=q.mutable_file_preview();p->set_tree_id(tree);p->set_oid(head);
              p->set_base_oid(detailBase);p->set_path_key("tracked.txt");p->set_limit(1);
              send(std::move(q),"file_preview_first");}break;
@@ -245,7 +246,41 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                  if(auto *stack=qobject_cast<QStackedWidget *>(child->parentWidget())){stack->setCurrentWidget(child);break;}
              }
              previewView->setCurrentIndex(previewModel->locate(*anchor));}
-            finish(true,"read-only IPC, file preview, staged summary and private indexed history checks passed"); break;
+            // This uses the real difference model, but the normal staged
+            // workspace navigation will be wired in a separate UI increment.
+            previewModel->clear();
+            {gitdock::v1::Request q;auto *p=q.mutable_staged_preview();p->set_tree_id(tree);
+             p->set_staged_snapshot_id(stagedSnapshot);p->set_path_key("tracked.txt");p->set_limit(1);
+             send(std::move(q),"staged_preview_first");}break;
+        case 12: {
+            if(!r.has_staged_preview()||r.staged_preview().staged_snapshot_id()!=stagedSnapshot||
+               !r.staged_preview().has_page()){finish(false,"missing or mismatched staged preview");return;}
+            const auto &p=r.staged_preview().page();
+            if(p.metadata_only()||p.cached_page()||p.tree_id()!=tree||!p.oid().empty()||
+               p.base_oid()!=head||!p.has_change()||p.change().path_key()!="tracked.txt"||
+               p.offset()!=0||p.next_offset()!=1||p.total_edits()!=2||p.lines_size()!=1||
+               p.lines(0).added()||p.lines(0).display_text()!="two"||!previewModel->append(p)){
+                finish(false,"staged preview first page failed");return;
+            }
+            stagedPreviewSnapshot=p.snapshot_id();
+            gitdock::v1::Request q;auto *next=q.mutable_staged_preview();next->set_tree_id(tree);
+            next->set_staged_snapshot_id(stagedSnapshot);next->set_path_key("tracked.txt");next->set_limit(1);
+            next->set_offset(1);next->set_snapshot_id(stagedPreviewSnapshot);
+            send(std::move(q),"staged_preview_second");break;
+        }
+        case 13: {
+            if(!r.has_staged_preview()||r.staged_preview().staged_snapshot_id()!=stagedSnapshot||
+               !r.staged_preview().has_page()){finish(false,"missing staged preview continuation");return;}
+            const auto &p=r.staged_preview().page();
+            if(p.metadata_only()||p.cached_page()||p.tree_id()!=tree||!p.oid().empty()||
+               p.base_oid()!=head||!p.has_change()||p.change().path_key()!="tracked.txt"||
+               p.snapshot_id()!=stagedPreviewSnapshot||p.offset()!=1||p.next_offset()!=2||p.total_edits()!=2||
+               p.lines_size()!=1||!p.lines(0).added()||p.lines(0).display_text()!="staged layer"||
+               !previewModel->append(p)||previewModel->rowCount()!=1){
+                finish(false,"staged preview second page/model failed");return;
+            }
+            finish(true,"read-only IPC, history and staged file previews, staged summary and private indexed history checks passed");break;
+        }
         default: finish(false,"unexpected response"); break;
         }
     });

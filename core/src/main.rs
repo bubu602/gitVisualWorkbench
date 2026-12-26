@@ -49,6 +49,9 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>, cancel: git
         Some(Action::Staged(q)) if git.is_some() && ctx.is_some() => {
             git.unwrap().staged(&ctx.unwrap(), &q, cancel).await.map(Reply::Staged)
         },
+        Some(Action::StagedPreview(q)) if git.is_some() && ctx.is_some() => {
+            git.unwrap().staged_preview(&ctx.unwrap(),&q,cancel).await.map(Reply::StagedPreview)
+        },
         Some(Action::FilePreview(q)) if git.is_some() && ctx.is_some() => {
             let mut c=ctx.unwrap();
             git.unwrap().file_preview(&mut c,&q,cancel).await.map(|page|{
@@ -132,7 +135,7 @@ async fn main() -> std::io::Result<()> {
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::Detail(_)|Action::Staged(_)|Action::PrepareHistoryIndex(_))) {
+                    matches!(&r.action,Some(Action::Detail(_)|Action::Staged(_)|Action::StagedPreview(_)|Action::PrepareHistoryIndex(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}
                 }
                 if matches!(&r.action, Some(Action::PrepareHistoryIndex(_))) {

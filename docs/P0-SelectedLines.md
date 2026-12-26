@@ -83,3 +83,10 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 ### CI #32 证据
 
 [CI #32](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51915072685) 的三平台实际 Rust 日志均通过 `worktree_capture::tests::{exact_bytes_missing_and_stale_recheck,rejects_protected_links_types_and_budget,replaced_parent_and_root_are_not_same_observation}` 与 `commit_file_preview_is_paged_bound_read_only_and_attribute_safe`。独立属性隔离 SHA-1/SHA-256 fixture 在三系统均成功；18 轮真实安装应用全通过缓存命中、仓库快照和卸载核验。工作区采集对已有安全限制仍只做内部观察，未接入 IPC；新的原始比较候选策略不在本次 CI，不能以这些结果推断完整工作区差异或生产写入通过。缓存延迟见 [P0-Acceptance](P0-Acceptance.md)。
+
+### HEAD→索引文件差异 IPC（下一增量，尚未接入常规界面）
+
+- 新增独立的 `StagedPreviewQuery/StagedPreview`，必须提交当前暂存摘要完整 token 和其中原始路径；不接受对象 ID、命令参数或任意工作区路径。page.base_oid=HEAD（未出生为空），page.oid 为空表示索引目标而非虚构提交。查询前在新建私有 bare 目录解释不超过 32 MiB 的源索引副本；路径和完整 blob ID 只来自该私有视图，源库对象只读 alternate。每页重新采集源 HEAD、索引、锁和工作树/Git/Common OS 目录身份，读取对象后再次复核，不复用历史展示缓存、不读取未暂存工作区数据、不执行 clean filter/textconv；切换该查询失效历史预览缓存。已有锁拒绝，不删除；拆分索引不回退。源 info/attributes 存在或 info 目录为链接/重解析点则保守拒绝。仅按目标索引中已暂存 .gitattributes 的 diff 属性判断二进制/自定义驱动降级，未知配置与系统/用户属性不称为已完整支持。
+- 共享既有对象差异渲染：4 MiB 单对象、512 KiB stdout、20,000 编辑行、2 MiB 展示编码预算和 200 行/页不放宽；不保留原始 blob、补丁或 staged presentation cache。索引摘要 + 原始路径生成独立预览 token，改变源索引或路径拒绝继续。它是无状态只读观察，不是锁/写许可；不能排除外部 ABA、源对象库异常、阻塞 IO 等风险，不保证真实工作区变化已识别。只读历史缓存原规则保持。
+- 新增真实 Rust IPC fixture（SHA-1/SHA-256、精确分页、不同 live 内容/属性、路径/摘要/预览 token 拒绝、未出生 HEAD、删除/新增、空文件/二进制/命名驱动降级、锁和 info 属性拒绝、索引变化拒绝）；安装烟测要求真实桌面模型载入两页，必须看到 HEAD 的 two 和 staged layer 而非 dirty worktree，明确检查非缓存。正常工作区的文件预览按钮/导航尚未接入，待此增量 CI 验证后单独实现。
+- 独立 `tests/verify_staged_preview.py` 本地 SHA-1/SHA-256 均通过，验证私有 bare --cached 属性、完整对象 ID 差异头、添加/删除、源快照字节/mtime 不变、索引摘要变化和过滤器哨兵未触发；未执行本机 Rust/Qt 编译。本次 #33 并不含这些修改，待下一 CI。

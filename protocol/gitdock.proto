@@ -15,6 +15,7 @@ message Request {
     PrepareHistoryIndex prepare_history_index = 15;
     StagedQuery staged = 16;
     FilePreviewQuery file_preview = 17;
+    StagedPreviewQuery staged_preview = 18;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -51,6 +52,7 @@ message Response {
     HistoryIndex history_index = 16;
     StagedList staged = 17;
     FilePreview file_preview = 18;
+    StagedPreview staged_preview = 19;
   }
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
@@ -123,6 +125,21 @@ message FilePreviewQuery {
   string tree_id = 1; string oid = 2; string base_oid = 3;
   bytes path_key = 4; uint32 offset = 5; uint32 limit = 6;
   string snapshot_id = 7; // required beyond the first page
+}
+// A distinct read-only HEAD -> index request. Requires the exact staged
+// summary token and a raw path from that summary; never accepts blob IDs.
+// Every page re-observes HEAD/index (no mutable-index presentation cache).
+message StagedPreviewQuery {
+  string tree_id = 1;
+  string staged_snapshot_id = 2;
+  bytes path_key = 3;
+  uint32 offset = 4; uint32 limit = 5;
+  string snapshot_id = 6;
+}
+message StagedPreview {
+  string staged_snapshot_id = 1;
+  // Target is the index (page.oid is empty); page.base_oid is the observed HEAD.
+  FilePreview page = 2;
 }
 enum PreviewLineKind {
   PREVIEW_KIND_UNSPECIFIED = 0;

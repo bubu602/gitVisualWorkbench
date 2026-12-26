@@ -628,3 +628,104 @@ fn commit_file_preview_is_paged_bound_read_only_and_attribute_safe() {
              Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
     }
 }
+
+#[test]
+fn staged_file_preview_requires_exact_index_snapshot_and_never_reads_live_bytes() {
+    use gitdock_core::pb::StagedPreviewQuery;
+    for format in ["sha1","sha256"] {
+        let d=TempDir::new().unwrap();let dir=d.path();
+        git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
+        git(dir,&["config","user.name","Fixture"]);git(dir,&["config","user.email","fixture@example.invalid"]);
+        git(dir,&["config","commit.gpgsign","false"]);git(dir,&["config","core.autocrlf","false"]);
+        let name="中文 - [literal].txt";
+        std::fs::write(dir.join(name),b"head line\n").unwrap();
+        std::fs::write(dir.join("binary.txt"),b"head binary\n").unwrap();
+        std::fs::write(dir.join("driver.txt"),b"head driver\n").unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","first"]);
+        std::fs::write(dir.join(name),b"staged line\n").unwrap();
+        std::fs::write(dir.join("binary.txt"),b"staged binary\n").unwrap();
+        std::fs::write(dir.join("driver.txt"),b"staged driver\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"),b"binary.txt -diff\ndriver.txt diff=fixture\n").unwrap();
+        std::fs::write(dir.join("empty.txt"),b"").unwrap();
+        std::fs::write(dir.join("added.txt"),b"new file\n").unwrap();
+        git(dir,&["add","--","."]);
+        // The live worktree and its attrs are intentionally different.
+        // Never add/status/diff them after introducing a filter config.
+        std::fs::write(dir.join(name),b"LIVE WORKTREE SECRET\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"),b"* diff filter=fixture\n").unwrap();
+        git(dir,&["config","filter.fixture.clean","echo unexpected > filter-ran"]);
+        git(dir,&["config","filter.fixture.required","true"]);
+        git(dir,&["config","diff.fixture.textconv","false"]);
+        let before=snapshot(dir);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true) else{panic!("staged preview open")};
+        let summary=|c:&mut Client| match c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id.clone()})){
+            Reply::Staged(list)=>list,_=>panic!("staged summary")};
+        let list=summary(&mut c);
+        let q=|key:&[u8],offset:u32,limit:u32,staged:&str,preview:&str|Action::StagedPreview(StagedPreviewQuery{
+            tree_id:repo.tree_id.clone(),staged_snapshot_id:staged.into(),path_key:key.to_vec(),
+            offset,limit,snapshot_id:preview.into()});
+        let token=&list.snapshot_id;
+        let Reply::StagedPreview(p)=c.call(q(name.as_bytes(),0,1,token,"")) else{panic!("staged first")};
+        assert_eq!(&p.staged_snapshot_id,token);let page=p.page.unwrap();
+        assert!(!page.metadata_only&&!page.cached_page);assert_eq!(page.base_oid,repo.head_oid);
+        assert!(page.oid.is_empty());assert_eq!(page.total_edits,2);assert_eq!(page.next_offset,1);
+        assert_eq!(page.change.as_ref().unwrap().path_key,name.as_bytes());assert_eq!(page.lines[0].display_text,"head line");
+        assert!(!page.lines[0].added);
+        let Reply::StagedPreview(p)=c.call(q(name.as_bytes(),1,1,token,&page.snapshot_id)) else{panic!("staged second")};
+        let p=p.page.unwrap();assert_eq!(p.snapshot_id,page.snapshot_id);assert_eq!(p.next_offset,2);
+        assert!(!p.cached_page&&p.lines[0].added);assert_eq!(p.lines[0].display_text,"staged line");
+        assert!(matches!(c.call(q(name.as_bytes(),1,1,token,"")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(q(name.as_bytes(),0,1,&"0".repeat(64),"")),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(q(name.as_bytes(),0,1,token,&"0".repeat(64))),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(q(b"../.git/config",0,1,token,"")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(q(b"added.txt",0,1,token,&page.snapshot_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        for key in [b"binary.txt".as_slice(),b"driver.txt",b"empty.txt"]{
+            let Reply::StagedPreview(r)=c.call(q(key,0,200,token,"")) else{panic!("staged metadata")};
+            let p=r.page.unwrap();assert!(p.metadata_only&&p.lines.is_empty()&&!p.notice.is_empty());
+        }
+        let Reply::StagedPreview(r)=c.call(q(b"added.txt",0,200,token,"")) else{panic!("staged added")};
+        let p=r.page.unwrap();assert_eq!(p.lines[0].display_text,"new file");assert!(p.lines[0].added);
+        assert_unchanged(&before,dir);assert!(!dir.join("filter-ran").exists());
+
+        // Never remove a user's lock, or evaluate info/attributes.
+        let lock=dir.join(".git/index.lock");std::fs::write(&lock,b"fixture lock").unwrap();
+        assert!(matches!(c.call(q(name.as_bytes(),0,1,token,"")),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
+        assert_eq!(std::fs::read(&lock).unwrap(),b"fixture lock");std::fs::remove_file(lock).unwrap();
+        let info=dir.join(".git/info");std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("attributes"),b"* -diff\n").unwrap();
+        let observed=snapshot(dir);
+        assert!(matches!(c.call(q(name.as_bytes(),0,1,token,"")),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        assert_unchanged(&observed,dir);std::fs::remove_file(info.join("attributes")).unwrap();
+
+        // Change only the disposable fixture's index without invoking filters.
+        git(dir,&["update-index","--force-remove","--",name]);
+        let modified=snapshot(dir);
+        assert!(matches!(c.call(q(name.as_bytes(),1,1,token,&page.snapshot_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let refreshed=summary(&mut c);assert_ne!(refreshed.snapshot_id,list.snapshot_id);
+        let Reply::StagedPreview(r)=c.call(q(name.as_bytes(),0,1,&refreshed.snapshot_id,"")) else{panic!("staged delete")};
+        let p=r.page.unwrap();assert_eq!(p.lines[0].display_text,"head line");assert!(!p.lines[0].added);
+        assert_unchanged(&modified,dir);assert!(!dir.join("filter-ran").exists());
+        c.close_cleanly();
+    }
+}
+
+#[test]
+fn staged_file_preview_supports_unborn_head_without_using_worktree(){
+    use gitdock_core::pb::StagedPreviewQuery;
+    let d=fixture();let dir=d.path();
+    std::fs::write(dir.join("new.txt"),b"new index blob\n").unwrap();
+    git(dir,&["add","--","new.txt"]);
+    std::fs::write(dir.join("new.txt"),b"dirty\n").unwrap();
+    let before=snapshot(dir);
+    let mut c=Client::new();c.hello();
+    let Reply::Repository(repo)=c.open(dir,true) else {panic!("unborn open")};
+    assert!(repo.head_oid.is_empty());
+    let Reply::Staged(list)=c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id.clone()})) else{panic!("unborn staged")};
+    let Reply::StagedPreview(r)=c.call(Action::StagedPreview(StagedPreviewQuery{
+        tree_id:repo.tree_id.clone(),staged_snapshot_id:list.snapshot_id,path_key:b"new.txt".to_vec(),
+        offset:0,limit:200,snapshot_id:String::new()})) else{panic!("unborn preview")};
+    let p=r.page.unwrap();assert!(p.oid.is_empty()&&p.base_oid.is_empty());
+    assert!(!p.metadata_only&&p.lines[0].added);assert_eq!(p.lines[0].display_text,"new index blob");
+    assert_unchanged(&before,dir);c.close_cleanly();
+}

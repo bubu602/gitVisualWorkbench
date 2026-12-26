@@ -2,7 +2,7 @@
 use crate::history_index::{self, PrivateIndex};
 use crate::{cache_lease, staged_index, selection};
 use crate::process_isolation;
-use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, FilePreview, FilePreviewQuery, FilePreviewLine, PreviewLineKind, PreviewLineEnding, HistoryBatch, HistoryTiming, Repository, Revision, StagedChangeKind, StagedFile, StagedList};
+use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, FilePreview, FilePreviewQuery, FilePreviewLine, PreviewLineKind, PreviewLineEnding, HistoryBatch, HistoryTiming, Repository, Revision, StagedChangeKind, StagedFile, StagedList, StagedPreview, StagedPreviewQuery};
 use sha2::{Digest, Sha256};
 use prost::Message;
 use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, sync::Arc, time::{Duration,Instant}};
@@ -32,6 +32,11 @@ fn unsupported() -> Failure { failure(ErrorCode::Unsupported, "当前仓库格�
 pub struct Git { exe: PathBuf, pub version: String }
 #[derive(Clone)]
 pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String, index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>> }
+// Short-lived, private index observation; never stored in Context.
+struct StagedCapture {
+    scratch:cache_lease::Cache, list:StagedList, digest:Option<[u8;32]>, identity:[(u64,u64);3],
+}
+enum PreviewContent { Rows(Vec<FilePreviewLine>), Metadata(&'static str) }
 // One immutable, presentation-only cache per open context. FilePreviewLine
 // contains masked/truncated display content, never raw blob bytes or a patch.
 // Do not derive Debug or serialize the cache as a whole.
@@ -398,20 +403,38 @@ impl Git {
         Ok(scratch)
     }
 
-    /// The deliberately limited first workspace view: only HEAD vs index.
-    /// No working-tree Git status operation, clean filter, external diff, or
-    /// pathspec is used. Read results do not grant write permissions.
-    pub async fn staged(&self,ctx:&Context,q:&crate::pb::StagedQuery,cancel:Cancel)->Result<StagedList> {
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
+    /// Refuse a preexisting index lock; never create or remove one.
+    fn staged_lock_free(ctx:&Context)->Result<()> {
+        match std::fs::symlink_metadata(Path::new(&ctx.repo.git_dir).join("index.lock")) {
+            Ok(_)=>Err(failure(ErrorCode::Busy,"索引被占用；释放后请重新读取，不会自动删除锁")),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+            Err(_)=>Err(failed()),
+        }
+    }
+    async fn verify_staged_capture(&self,ctx:&Context,cap:&StagedCapture,cancel:&Cancel)->Result<()> {
+        Self::staged_lock_free(ctx)?;
+        let source_path=PathBuf::from(ctx.repo.git_dir.as_str());
+        let observe_cancel=cancel.clone();
+        let repeated=tokio::task::spawn_blocking(move ||
+            staged_index::capture(&source_path,None,&observe_cancel))
+            .await.map_err(|_|failed())??;
+        self.verify_staged_head(ctx,cancel).await?;
+        self.check_context(ctx,&cap.list.tree_id,cancel).await?;
+        Self::staged_lock_free(ctx)?;
+        if cap.digest!=repeated||preview_context_identity(ctx)?!=cap.identity{
+            return Err(failure(ErrorCode::StaleContext,"暂存区或工作树已变化，请重新读取"));
+        }
+        if *cancel.borrow(){return Err(canceled());}
+        Ok(())
+    }
+    /// Read a bounded index copy and interpret it exclusively in our private
+    /// Git directory. Preserve the digest and directory identities for a
+    /// second observation after the caller finishes reading.
+    async fn capture_staged(&self,ctx:&Context,tree_id:&str,cancel:Cancel)->Result<StagedCapture> {
+        self.check_context(ctx,tree_id,&cancel).await?;
         if ctx.repo.bare { return Err(unsupported()); }
-        let check_lock=|| -> Result<()> {
-            match std::fs::symlink_metadata(Path::new(&ctx.repo.git_dir).join("index.lock")) {
-                Ok(_)=>Err(failure(ErrorCode::Busy,"索引被占用；释放后请重新读取，不会自动删除锁")),
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
-                Err(_)=>Err(failed()),
-            }
-        };
-        check_lock()?;
+        let identity=preview_context_identity(ctx)?;
+        Self::staged_lock_free(ctx)?;
         self.verify_staged_head(ctx,&cancel).await?;
         // Git can freshen sharedindex.* even with optional locks disabled.
         // Never interpret the source index in its original Git directory.
@@ -436,15 +459,6 @@ impl Git {
             return Err(failure(ErrorCode::Unsupported,"私有索引快照无法读取；拆分索引等格式暂不支持，未回退到源库"));
         }
         let files=parse_staged(&raw,ctx.oid_len)?;
-        let source_path=source.to_path_buf();
-        let observe_cancel=cancel.clone();
-        let repeated=tokio::task::spawn_blocking(move ||
-            staged_index::capture(&source_path,None,&observe_cancel))
-            .await.map_err(|_|failed())??;
-        self.verify_staged_head(ctx,&cancel).await?;
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
-        check_lock()?;
-        if captured!=repeated { return Err(failure(ErrorCode::StaleContext,"暂存区已变化，请重新读取")); }
         let mut digest=Sha256::new();
         for bytes in [ctx.repo.tree_id.as_bytes(),ctx.head_ref_raw.as_bytes(),ctx.repo.head_oid.as_bytes(),raw.as_slice()] {
             digest.update((bytes.len() as u64).to_be_bytes()); digest.update(bytes);
@@ -452,7 +466,83 @@ impl Git {
         if let Some(index_digest)=captured {digest.update([1]);digest.update(index_digest);}
         else {digest.update([0]);}
         let snapshot_id=format!("{:x}",digest.finalize());
-        Ok(StagedList {tree_id:q.tree_id.clone(),head_oid:ctx.repo.head_oid.clone(),snapshot_id,files})
+        let list=StagedList {tree_id:tree_id.into(),head_oid:ctx.repo.head_oid.clone(),snapshot_id,files};
+        let cap=StagedCapture{scratch,list,digest:captured,identity};
+        self.verify_staged_capture(ctx,&cap,&cancel).await?;
+        Ok(cap)
+    }
+
+    /// HEAD vs index, not a write authorization.
+    pub async fn staged(&self,ctx:&Context,q:&crate::pb::StagedQuery,cancel:Cancel)->Result<StagedList> {
+        Ok(self.capture_staged(ctx,&q.tree_id,cancel).await?.list)
+    }
+
+    /// A separately keyed, stateless HEAD -> index preview. Each page
+    /// captures and rechecks the current index; raw blobs are never cached.
+    /// The destination attribute source is the copied stage-0 index, not
+    /// the worktree; local info/attributes are not evaluated and for now
+    /// their presence is an explicit conservative rejection.
+    pub async fn staged_preview(&self,ctx:&Context,q:&StagedPreviewQuery,cancel:Cancel)->Result<StagedPreview>{
+        if q.limit==0||q.limit>PAGE_MAX||q.offset>20_000||q.path_key.is_empty()||q.path_key.len()>4096||
+            q.path_key.contains(&0)||!is_oid(&q.staged_snapshot_id,64)||
+            (q.offset!=0&&q.snapshot_id.is_empty())||(!q.snapshot_id.is_empty()&&!is_oid(&q.snapshot_id,64)){
+            return Err(invalid());
+        }
+        let info_absent=||->Result<()>{
+            for dir in [&ctx.repo.git_dir,&ctx.repo.common_dir]{
+                let info=Path::new(dir).join("info");
+                match std::fs::symlink_metadata(&info){
+                    Ok(md) if md.is_dir()&&!md.file_type().is_symlink()=>{
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::fs::MetadataExt;
+                            if md.file_attributes()&0x400!=0{return Err(unsupported());}
+                        }
+                    },
+                    Ok(_)=>return Err(unsupported()),
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
+                    Err(_)=>return Err(failed()),
+                }
+                match std::fs::symlink_metadata(info.join("attributes")){
+                    Ok(_)=>return Err(failure(ErrorCode::Unsupported,"本地 info/attributes 尚未支持；未读取源属性或执行过滤器")),
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                    Err(_)=>return Err(failed()),
+                }
+            }
+            Ok(())
+        };
+        let cap=self.capture_staged(ctx,&q.tree_id,cancel.clone()).await?;
+        if cap.list.snapshot_id!=q.staged_snapshot_id{
+            return Err(failure(ErrorCode::StaleContext,"暂存区已变化，请刷新暂存摘要"));
+        }
+        info_absent()?;
+        let change=cap.list.files.iter().find(|f|f.path_key==q.path_key).ok_or_else(invalid)?.clone();
+        let mut digest=Sha256::new();
+        for v in [b"gitdock-staged-preview-v1".as_slice(),q.staged_snapshot_id.as_bytes(),q.path_key.as_slice()]{
+            digest.update((v.len() as u64).to_be_bytes());digest.update(v);
+        }
+        let snapshot_id=format!("{:x}",digest.finalize());
+        if !q.snapshot_id.is_empty()&&q.snapshot_id!=snapshot_id{
+            return Err(failure(ErrorCode::StaleContext,"暂存文件差异快照不匹配，请重新读取"));
+        }
+        let content=self.preview_content(ctx,cap.scratch.path(),&change,&snapshot_id,"--cached",cancel.clone()).await?;
+        self.verify_staged_capture(ctx,&cap,&cancel).await?;
+        info_absent()?;
+        let mut page=FilePreview{tree_id:q.tree_id.clone(),base_oid:cap.list.head_oid.clone(),
+            change:Some(change),snapshot_id,offset:q.offset,..Default::default()};
+        match content {
+            PreviewContent::Metadata(notice)=>{
+                if q.offset!=0{return Err(failure(ErrorCode::StaleContext,"无法继续原差异，请重新读取"));}
+                page.metadata_only=true;page.notice=notice.into();
+            },
+            PreviewContent::Rows(rows)=>{
+                let start=q.offset as usize;if start>=rows.len(){return Err(invalid());}
+                let end=(start+q.limit as usize).min(rows.len());
+                page.total_edits=rows.len() as u32;page.next_offset=end as u32;
+                page.lines=rows[start..end].to_vec();
+            },
+        }
+        Ok(StagedPreview{staged_snapshot_id:q.staged_snapshot_id.clone(),page:Some(page)})
     }
 
     async fn revision(&self, ctx: &Context, oid: &str, cancel: &Cancel) -> Result<Revision> {
@@ -584,34 +674,48 @@ impl Git {
         let nonce=private.file_name().and_then(|s|s.to_str()).ok_or_else(failed)?;
         digest.update(nonce.as_bytes());
         let snapshot_id = format!("{:x}",digest.finalize());
-        let mut page = FilePreview { tree_id:q.tree_id.clone(), oid:revision.oid.clone(), base_oid:base,
-            change:Some(change.clone()),snapshot_id:snapshot_id.clone(),offset:q.offset,..Default::default() };
-        let metadata = |mut p: FilePreview, notice: &str| -> Result<FilePreview> {
-            if p.offset != 0 { return Err(failure(ErrorCode::StaleContext,"无法继续原差异，请重新读取")); }
-            p.metadata_only=true; p.notice=notice.into(); Ok(p)
+        let mut page=FilePreview {tree_id:q.tree_id.clone(),oid:revision.oid.clone(),base_oid:base,
+            change:Some(change.clone()),snapshot_id:snapshot_id.clone(),offset:q.offset,..Default::default()};
+        let attr_arg=format!("--source={}",revision.oid);
+        let content=self.preview_content(ctx,private,&change,&snapshot_id,&attr_arg,cancel.clone()).await?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+        let rows=match content{
+            PreviewContent::Metadata(notice)=>{
+                if q.offset!=0{return Err(failure(ErrorCode::StaleContext,"无法继续原差异，请重新读取"));}
+                page.metadata_only=true;page.notice=notice.into();return Ok(page);
+            },
+            PreviewContent::Rows(rows)=>rows,
         };
+        page.total_edits=rows.len() as u32;
+        let cached=Arc::new(PreviewCache{header:page,requested_base:q.base_oid.clone(),rows,identity});
+        let first=cached.page(q,false)?;ctx.preview=Some(cached);Ok(first)
+    }
+
+    /// Shared object-only rendering: exact raw record, checked OIDs, private
+    /// attributes, no caller-provided path to Git or filesystem. Caller must
+    /// verify context and (for staged) full index state before publication.
+    async fn preview_content(&self,ctx:&Context,private:&Path,change:&StagedFile,
+        snapshot_id:&str,attr_arg:&str,cancel:Cancel)->Result<PreviewContent>{
         // Don't materialize symlinks, submodules, conflicts or mode changes.
         if ![change.old_mode,change.new_mode].iter().all(|m|matches!(*m,0|0o100644|0o100755)) ||
             (change.old_mode != 0 && change.new_mode != 0 && change.old_mode != change.new_mode) ||
             change.kind == StagedChangeKind::StagedUnmerged as i32 {
-            self.check_context(ctx,&q.tree_id,&cancel).await?;
-            return metadata(page,"特殊对象或权限变更：仅显示元数据。");
+            return Ok(PreviewContent::Metadata("特殊对象或权限变更：仅显示元数据。"));
         }
-        // Git's committed diff attribute can mark a text-looking blob binary
+        // The destination's committed or staged diff attribute can mark a text-looking blob binary
         // or specify a driver. A named driver is deliberately metadata-only;
         // never load the source config or execute textconv/external diff.
         let mut input = change.path_key.clone(); input.push(0);
-        let attr_arg=format!("--source={}",revision.oid);
         let (code,attrs)=self.run_input(Some(private),
-            &["check-attr".into(),attr_arg,"-z".into(),"--stdin".into(),"diff".into()],
+            &["check-attr".into(),attr_arg.into(),"-z".into(),"--stdin".into(),"diff".into()],
             Some(input),cancel.clone()).await?;
         if code!=Some(0) {return Err(failed());}
         let body=attrs.strip_suffix(&[0]).ok_or_else(failed)?;
         let fields:Vec<_>=body.split(|b|*b==0).collect();
         if fields.len()!=3 || fields[0]!=change.path_key.as_slice() || fields[1]!=b"diff" {return Err(failed());}
         if fields[2]!=b"set" && fields[2]!=b"unspecified" {
-            self.check_context(ctx,&q.tree_id,&cancel).await?;
-            return metadata(page,"二进制属性或自定义差异驱动：仅显示元数据。");
+            return Ok(PreviewContent::Metadata("二进制属性或自定义差异驱动：仅显示元数据。"));
         }
         let capture = async {
             let old=self.preview_blob(private,change.old_mode,&change.old_oid,&cancel).await?;
@@ -621,8 +725,7 @@ impl Git {
         let (old,new)=match capture {
             Ok(v)=>v,
             Err(e) if [ErrorCode::ResourceLimit as i32,ErrorCode::Unsupported as i32].contains(&e.code)=>{
-                self.check_context(ctx,&q.tree_id,&cancel).await?;
-                return metadata(page,"对象过大、缺失或类型不支持：仅显示元数据。");
+                return Ok(PreviewContent::Metadata("对象过大、缺失或类型不支持：仅显示元数据。"));
             },
             Err(e)=>return Err(e),
         };
@@ -631,8 +734,7 @@ impl Git {
         }
         if bytes(&old)==bytes(&new) || bytes(&old).contains(&0) || bytes(&new).contains(&0) ||
             [&old,&new].iter().any(|b|bytes(b).split_inclusive(|c|*c==b'\n').any(|l|l.len()>64*1024)) {
-            self.check_context(ctx,&q.tree_id,&cancel).await?;
-            return metadata(page,"二进制、空文件存在性变化或超长行：仅显示元数据。");
+            return Ok(PreviewContent::Metadata("二进制、空文件存在性变化或超长行：仅显示元数据。"));
         }
         if *cancel.borrow() {return Err(canceled());}
         // Compare by full blob IDs in the private bare repo, not by writing
@@ -654,8 +756,7 @@ impl Git {
             Ok((Some(1),v))=>v,
             Ok(_)=>return Err(failed()),
             Err(e) if e.code==ErrorCode::ResourceLimit as i32=>{
-                self.check_context(ctx,&q.tree_id,&cancel).await?;
-                return metadata(page,"补丁超过安全预算：仅显示元数据。");
+                return Ok(PreviewContent::Metadata("补丁超过安全预算：仅显示元数据。"));
             },
             Err(e)=>return Err(e),
         };
@@ -665,18 +766,16 @@ impl Git {
         let header=format!("diff --git a/{before} b/{after}\nindex {before}..{after} 100644\n--- a/{before}\n+++ b/{after}\n");
         let Some(body)=raw_patch.strip_prefix(header.as_bytes()) else {
             // Git may classify non-NUL content as binary; never force text.
-            self.check_context(ctx,&q.tree_id,&cancel).await?;
-            return metadata(page,"Git 未生成受支持的文本差异：仅显示元数据。");
+            return Ok(PreviewContent::Metadata("Git 未生成受支持的文本差异：仅显示元数据。"));
         };
         let mut patch=format!("diff --git a/old b/new\nindex {before}..{after} 100644\n--- a/old\n+++ b/new\n").into_bytes();
         patch.extend_from_slice(body);
-        let binding=selection::Binding{repository:q.tree_id.clone(),snapshot:snapshot_id,
-            generation:0,path_key:q.path_key.clone(),intent:selection::Intent::ReadOnly};
+        let binding=selection::Binding{repository:ctx.repo.tree_id.clone(),snapshot:snapshot_id.into(),
+            generation:0,path_key:change.path_key.clone(),intent:selection::Intent::ReadOnly};
         let snapshot=match selection::Snapshot::parse(binding.clone(),old,new,&patch) {
             Ok(s)=>s,
             Err(selection::Error::Limit|selection::Error::Unsupported|selection::Error::NoChange)=>{
-                self.check_context(ctx,&q.tree_id,&cancel).await?;
-                return metadata(page,"差异不支持或超过行预算：仅显示元数据。");
+                return Ok(PreviewContent::Metadata("差异不支持或超过行预算：仅显示元数据。"));
             },
             Err(_)=>return Err(failed()),
         };
@@ -699,14 +798,9 @@ impl Git {
         }).collect();
         let encoded=rows.iter().try_fold(0usize,|n,row|n.checked_add(row.encoded_len()));
         if encoded.is_none_or(|n|n>PREVIEW_PRESENTATION_LIMIT){
-            self.check_context(ctx,&q.tree_id,&cancel).await?;
-            return metadata(page,"差异展示缓存超过 2 MiB 编码预算：仅显示元数据。");
+            return Ok(PreviewContent::Metadata("差异展示超过 2 MiB 编码预算：仅显示元数据。"));
         }
-        page.total_edits=rows.len() as u32;
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
-        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
-        let cached=Arc::new(PreviewCache{header:page,requested_base:q.base_oid.clone(),rows,identity});
-        let first=cached.page(q,false)?;ctx.preview=Some(cached);Ok(first)
+        Ok(PreviewContent::Rows(rows))
     }
 }
 
