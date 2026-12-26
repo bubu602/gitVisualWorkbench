@@ -40,6 +40,14 @@ struct StagedCapture {
 // effective configuration nor a permission to read worktree bytes or write.
 // No Debug/Clone/serialization of the observation, which can contain secrets.
 struct CheckedLocalConfig(crate::worktree_capture::LocalConfigObservation);
+// Internal observation, not an effective-config certificate. No live target
+// bytes, no display or IPC serialization, no write authorization.
+struct CheckedWorktreeCandidate {
+    key:Vec<u8>, snapshot_id:String, identity:[(u64,u64);3],
+    index_blob:selection::Blob, config:CheckedLocalConfig,
+    attributes:crate::worktree_capture::AttributeAbsence,
+}
+
 enum PreviewContent { Rows(Vec<FilePreviewLine>), Metadata(&'static str) }
 // One immutable, presentation-only cache per open context. FilePreviewLine
 // contains masked/truncated display content, never raw blob bytes or a patch.
@@ -563,6 +571,126 @@ impl Git {
         Ok(blob)
     }
 
+    async fn verify_private_index_copy(cap:&StagedCapture,cancel:&Cancel)->Result<()>{
+        let path=cap.scratch.path().to_path_buf();let expected=cap.digest.ok_or_else(unsupported)?;
+        let observe_cancel=cancel.clone();
+        let actual=tokio::task::spawn_blocking(move ||{
+            let lock_free=||match std::fs::symlink_metadata(path.join("index.lock")){
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+                Ok(_)=>Err(failure(ErrorCode::Busy,"私有索引被占用")),
+                Err(_)=>Err(failed()),
+            };
+            lock_free()?;
+            let digest=staged_index::capture(&path,None,&observe_cancel)?;
+            lock_free()?;Ok::<_,Failure>(digest)
+        }).await.map_err(|_|failed())??;
+        if actual!=Some(expected){
+            return Err(failure(ErrorCode::StaleContext,"私有索引副本发生变化，请重新读取"));
+        }
+        if *cancel.borrow(){return Err(canceled());}
+        Ok(())
+    }
+
+    /// Initial private attribute proof: require no applicable live or local
+    /// info attribute file. Git normally falls back to the index when a
+    /// live .gitattributes is absent. Verify each matching private index
+    /// attribute member as an ordinary stage-0 blob within a shared budget,
+    /// then ask Git for the seven exact attrs, using only the private copy.
+    /// Global/system policy remains deliberately isolated, not verified as
+    /// equivalent to ambient user Git. This is not a production read path.
+    async fn observe_worktree_candidate_attributes(&self,ctx:&Context,cap:&StagedCapture,
+        key:&[u8],cancel:Cancel)->Result<CheckedWorktreeCandidate>{
+        use crate::{worktree_capture::{AttributeAbsence,LocalConfigObservation},
+            worktree_member::{self,MemberError},worktree_policy::{self,PolicyError,MAX_ATTR_BYTES,ATTRS}};
+        if ctx.repo.bare||*cancel.borrow(){return Err(if *cancel.borrow(){canceled()}else{unsupported()});}
+        let root=PathBuf::from(ctx.repo.root.as_str());
+        let git_dir=PathBuf::from(ctx.repo.git_dir.as_str());
+        let common=PathBuf::from(ctx.repo.common_dir.as_str());
+        let local_git_dir=git_dir.clone();let local_common=common.clone();
+        let observe_cancel=cancel.clone();
+        let local=tokio::task::spawn_blocking(move ||
+            LocalConfigObservation::capture(&local_git_dir,&local_common,&observe_cancel))
+            .await.map_err(|_|failed())??;
+        let config=self.check_observed_local_config(&cap.scratch,local,cancel.clone()).await?;
+        Self::verify_private_index_copy(cap,&cancel).await?;
+        // Existing exact private member gate also binds the real staged
+        // change row, full OID/mode, blob hash, HEAD and source index state.
+        // Do not observe even the path-specific source attributes until this
+        // exact private membership test succeeds.
+        let index_blob=self.observe_staged_member(ctx,cap,key,cancel.clone()).await?;
+        let observe_key=key.to_vec();let observe_cancel=cancel.clone();
+        let attributes=tokio::task::spawn_blocking(move ||
+            AttributeAbsence::capture(&root,&git_dir,&common,&observe_key,&observe_cancel))
+            .await.map_err(|_|failed())??;
+        let private=cap.scratch.path();
+        let private_info_absent=||->Result<()>{
+            let info=private.join("info");
+            match std::fs::symlink_metadata(&info){
+                Ok(md) if md.is_dir()&&!md.file_type().is_symlink()=>{
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        if md.file_attributes()&0x400!=0{return Err(unsupported());}
+                    }
+                },
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),
+                Ok(_)=>return Err(unsupported()),
+                Err(_)=>return Err(failed()),
+            }
+            match std::fs::symlink_metadata(info.join("attributes")){
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+                Ok(_)=>Err(unsupported()),Err(_)=>Err(failed()),
+            }
+        };
+        private_info_absent()?;
+        let mut remaining=MAX_ATTR_BYTES;
+        for attribute_path in attributes.keys(){
+            let path=std::str::from_utf8(attribute_path).map_err(|_|unsupported())?;
+            let args=["--literal-pathspecs","ls-files","--stage","--debug","--sparse","-z","--",path]
+                .iter().map(|s|s.to_string()).collect::<Vec<_>>();
+            let (code,raw)=self.run_child(self.command(Some(private),&args),None,cancel.clone(),
+                Duration::from_secs(15),true,None,worktree_member::MAX_OUTPUT).await?;
+            if code!=Some(0){return Err(unsupported());}
+            if raw.is_empty(){continue;}
+            let member=worktree_member::exact_member(attribute_path,ctx.oid_len,&raw).map_err(|e|match e{
+                MemberError::Limit=>limited(),_=>unsupported(),
+            })?;
+            let oid=std::str::from_utf8(&member.oid).map_err(|_|unsupported())?;
+            // A bounded, hash-verified blob read verifies the input source
+            // before Git's attribute evaluator. Do not materialize it to
+            // disk. NULs are ambiguous and rejected, not silently ignored.
+            match self.preview_blob_bounded(private,member.mode,oid,remaining,&cancel).await?{
+                selection::Blob::Regular{bytes,..}=>{
+                    if bytes.contains(&0){return Err(unsupported());}
+                    remaining=remaining.checked_sub(bytes.len()).ok_or_else(limited)?;
+                },
+                selection::Blob::Missing=>return Err(unsupported()),
+            }
+        }
+        let mut args=["check-attr","--cached","-z","--stdin"].iter()
+            .map(|s|s.to_string()).collect::<Vec<_>>();
+        // Names are the fixed ASCII allowlist shared with the exact parser.
+        args.extend(ATTRS.iter().map(|name|String::from_utf8_lossy(name).into_owned()));
+        let mut input=key.to_vec();input.push(0);
+        let (code,records)=self.run_child(self.command(Some(private),&args),Some(input),cancel.clone(),
+            Duration::from_secs(15),true,None,MAX_ATTR_BYTES).await?;
+        if code!=Some(0){return Err(unsupported());}
+        worktree_policy::check_attributes(key,&records).map_err(|e|match e{
+            PolicyError::Limit=>limited(),_=>unsupported(),
+        })?;
+        private_info_absent()?;
+        Self::verify_private_index_copy(cap,&cancel).await?;
+        self.verify_staged_capture(ctx,cap,&cancel).await?;
+        let check_cancel=cancel.clone();
+        let (config,attributes)=tokio::task::spawn_blocking(move ||{
+            config.0.recheck(&check_cancel)?;attributes.recheck(&check_cancel)?;
+            Ok::<_,Failure>((config,attributes))
+        }).await.map_err(|_|failed())??;
+        if *cancel.borrow(){return Err(canceled());}
+        Ok(CheckedWorktreeCandidate{key:key.to_vec(),snapshot_id:cap.list.snapshot_id.clone(),
+            identity:cap.identity,index_blob,config,attributes})
+    }
+
     /// HEAD vs index, not a write authorization.
     pub async fn staged(&self,ctx:&Context,q:&crate::pb::StagedQuery,cancel:Cancel)->Result<StagedList> {
         Ok(self.capture_staged(ctx,&q.tree_id,cancel).await?.list)
@@ -694,6 +822,11 @@ impl Git {
     /// and object hash check detect corruption or changes during capture.
     async fn preview_blob(&self, private: &Path, mode: u32, oid: &str, cancel: &Cancel)
         -> Result<selection::Blob> {
+        self.preview_blob_bounded(private,mode,oid,PREVIEW_BLOB_LIMIT,cancel).await
+    }
+    async fn preview_blob_bounded(&self, private:&Path, mode:u32, oid:&str, limit:usize, cancel:&Cancel)
+        ->Result<selection::Blob>{
+        if limit>PREVIEW_BLOB_LIMIT{return Err(limited());}
         if mode == 0 { return Ok(selection::Blob::Missing); }
         let (code, meta) = self.run_input(Some(private),
             &["cat-file".into(), "--batch-check=%(objecttype) %(objectsize)".into()],
@@ -701,7 +834,7 @@ impl Git {
         if code != Some(0) { return Err(failed()); }
         let size = line(&meta)?.strip_prefix("blob ").and_then(|v| v.parse::<usize>().ok())
             .ok_or_else(unsupported)?;
-        if size > PREVIEW_BLOB_LIMIT { return Err(limited()); }
+        if size > limit { return Err(limited()); }
         let args = ["cat-file".into(), "blob".into(), oid.into()];
         let (code, bytes) = self.run_child(self.command(Some(private), &args), None,
             cancel.clone(), Duration::from_secs(15), false, None, size).await?;
@@ -1079,6 +1212,112 @@ mod tests {
         assert!(is_oid(&"0".repeat(64), 64));
         assert!(!is_oid("--all", 40));
         assert!(!is_oid(&"a".repeat(40), 64));
+    }
+
+    #[tokio::test]
+    async fn worktree_candidate_attributes_bind_absence_and_private_members(){
+        use std::{collections::BTreeMap,fs,process::Command as FixtureCommand,time::SystemTime};
+        let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d|d.join(if cfg!(windows){"git.exe"}else{"git"}))
+            .find(|p|p.is_file()).unwrap().canonicalize().unwrap();
+        let fixture_git=|root:&Path,args:&[&str]|{
+            let mut cmd=FixtureCommand::new(&exe);
+            for (k,_) in std::env::vars_os(){
+                if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}
+            }
+            assert!(cmd.current_dir(root).args(["-c","maintenance.auto=false","-c","gc.auto=0"])
+                .env("GIT_CONFIG_NOSYSTEM","1")
+                .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
+                .env("GIT_ATTR_NOSYSTEM","1").env("GIT_OPTIONAL_LOCKS","0")
+                .args(args).output().unwrap().status.success());
+        };
+        type Snapshot=BTreeMap<PathBuf,Option<(Vec<u8>,SystemTime)>>;
+        fn snapshot(root:&Path)->Snapshot{
+            fn walk(root:&Path,dir:&Path,out:&mut Snapshot){
+                for e in fs::read_dir(dir).unwrap(){
+                    let e=e.unwrap();let path=e.path();
+                    let rel=path.strip_prefix(root).unwrap().to_path_buf();
+                    if e.file_type().unwrap().is_dir(){out.insert(rel,None);walk(root,&path,out);}
+                    else{out.insert(rel,Some((fs::read(&path).unwrap(),fs::metadata(&path).unwrap().modified().unwrap())));}
+                }
+            }
+            let mut out=Snapshot::new();walk(root,root,&mut out);out
+        }
+        let (_sender,cancel)=watch::channel(false);
+        let git=Git::probe(exe.to_str().unwrap(),cancel.clone()).await.unwrap();
+        for format in ["sha1","sha256"]{
+            let temp=tempfile::tempdir().unwrap();let dir=temp.path();
+            fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
+            fixture_git(dir,&["config","--local","--replace-all","core.autocrlf","false"]);
+            fs::create_dir(dir.join("nested")).unwrap();
+            let key="nested/-[literal] 中文.txt";
+            let root_attr=dir.join(".gitattributes");
+            let nested_attr=dir.join("nested/.gitattributes");
+            fs::write(dir.join(key),b"index bytes\n").unwrap();
+            fs::write(&root_attr,b"*.txt diff\n").unwrap();
+            fs::write(&nested_attr,b"*.other text\n").unwrap();
+            fixture_git(dir,&["--literal-pathspecs","add","--",key,".gitattributes","nested/.gitattributes"]);
+            // No live attrs: native Git may fall back to the private index.
+            fs::remove_file(&root_attr).unwrap();fs::remove_file(&nested_attr).unwrap();
+            fs::write(dir.join(key),b"live target is deliberately different\n").unwrap();
+            let ctx=git.open(dir.to_str().unwrap(),true,cancel.clone()).await.unwrap();
+            let cap=git.capture_staged(&ctx,&ctx.repo.tree_id,cancel.clone()).await.unwrap();
+            let before=snapshot(dir);
+            let candidate=git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await.unwrap();
+            assert_eq!(candidate.key.as_slice(),key.as_bytes());
+            assert_eq!(candidate.snapshot_id,cap.list.snapshot_id);
+            assert_eq!(candidate.identity,cap.identity);
+            assert!(matches!(&candidate.index_blob,selection::Blob::Regular{mode:0o100644,bytes}
+                if bytes==b"index bytes\n"));
+            candidate.config.0.recheck(&cancel).unwrap();candidate.attributes.recheck(&cancel).unwrap();
+            assert_eq!(snapshot(dir),before);
+            // A tampered private index cannot be accepted as the previous
+            // capture merely because the source digest remains unchanged.
+            let private_index=cap.scratch.path().join("index");
+            let private_bytes=fs::read(&private_index).unwrap();
+            let mut changed_private=private_bytes.clone();changed_private[0]^=1;
+            fs::write(&private_index,&changed_private).unwrap();
+            assert!(matches!(git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await,
+                Err(f) if f.code==ErrorCode::StaleContext as i32));
+            assert_eq!(snapshot(dir),before);fs::write(&private_index,&private_bytes).unwrap();
+            for relative in [".gitattributes","nested/.gitattributes",".git/info/attributes"]{
+                let path=dir.join(relative);fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let before_restore=snapshot(dir);
+                fs::write(&path,b"* text eol=lf\n").unwrap();let changed=snapshot(dir);
+                assert!(matches!(git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await,
+                    Err(f) if f.code==ErrorCode::Unsupported as i32));
+                assert!(candidate.attributes.recheck(&cancel).is_err());
+                assert_eq!(snapshot(dir),changed);fs::remove_file(path).unwrap();
+                assert_eq!(snapshot(dir),before_restore);
+            }
+            // Change only the disposable fixture's index. Even with live
+            // files absent, a staged conversion rule defeats this subset.
+            fs::write(&root_attr,b"*.txt text eol=lf\n").unwrap();
+            fixture_git(dir,&["--literal-pathspecs","add","--",".gitattributes"]);fs::remove_file(&root_attr).unwrap();
+            let changed_cap=git.capture_staged(&ctx,&ctx.repo.tree_id,cancel.clone()).await.unwrap();
+            let changed=snapshot(dir);
+            assert!(matches!(git.observe_worktree_candidate_attributes(&ctx,&changed_cap,key.as_bytes(),cancel.clone()).await,
+                Err(f) if f.code==ErrorCode::Unsupported as i32));
+            assert_eq!(snapshot(dir),changed);
+            assert!(git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await.is_err());
+            // Nonzero flags and oversized staged attribute blobs are not
+            // evidence for an ordinary, bounded index attribute source.
+            fs::write(&root_attr,b"*.txt diff\n").unwrap();
+            fixture_git(dir,&["--literal-pathspecs","add","--",".gitattributes"]);
+            fixture_git(dir,&["update-index","--skip-worktree","--",".gitattributes"]);fs::remove_file(&root_attr).unwrap();
+            let flagged=git.capture_staged(&ctx,&ctx.repo.tree_id,cancel.clone()).await.unwrap();
+            let before=snapshot(dir);
+            assert!(git.observe_worktree_candidate_attributes(&ctx,&flagged,key.as_bytes(),cancel.clone()).await.is_err());
+            assert_eq!(snapshot(dir),before);
+            fixture_git(dir,&["update-index","--no-skip-worktree","--",".gitattributes"]);
+            fs::write(&root_attr,vec![b'#';crate::worktree_policy::MAX_ATTR_BYTES+1]).unwrap();
+            fixture_git(dir,&["--literal-pathspecs","add","--",".gitattributes"]);fs::remove_file(&root_attr).unwrap();
+            let big=git.capture_staged(&ctx,&ctx.repo.tree_id,cancel.clone()).await.unwrap();
+            let before=snapshot(dir);
+            assert!(matches!(git.observe_worktree_candidate_attributes(&ctx,&big,key.as_bytes(),cancel.clone()).await,
+                Err(f) if f.code==ErrorCode::ResourceLimit as i32));
+            assert_eq!(snapshot(dir),before);
+        }
     }
 
     #[tokio::test]

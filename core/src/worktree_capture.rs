@@ -12,6 +12,9 @@ use std::{ffi::{OsStr, OsString}, fmt, fs, io::Read, path::{Path, PathBuf}};
 const MAX_BYTES: u64=4*1024*1024;
 const MAX_LOCAL_CONFIG_BYTES:u64=64*1024;
 const MAX_ENTRIES_SCANNED: usize=50_000;
+// Initial path-scoped attribute observation: a bounded root-to-parent
+// chain, not recursive traversal of the worktree.
+const MAX_ATTRIBUTE_DEPTH:usize=16;
 type Result<T>=std::result::Result<T,Failure>;
 type Identity=(u64,u64);
 fn unsupported()->Failure{git::failure(ErrorCode::Unsupported,"工作区路径、链接、权限或文件类型暂不支持")}
@@ -138,9 +141,10 @@ impl Reader {
         Ok(dir)
     }
     fn is_protected(&self,identity:Identity)->bool{self.protected.iter().any(|(_,x)|*x==identity)}
-    fn read_once(&self,key:&[u8],parts:&[OsString],byte_limit:u64,cancel:&Cancel)->Result<Observation>{
+    fn read_once(&self,key:&[u8],parts:&[OsString],byte_limit:u64,absent_only:bool,
+        scan:&mut usize,cancel:&Cancel)->Result<Observation>{
         check_cancel(cancel)?;
-        let mut dir=self.root_checked()?;let mut chain=vec![self.root_id];let mut scan=0;
+        let mut dir=self.root_checked()?;let mut chain=vec![self.root_id];
         for (i,name) in parts.iter().enumerate(){
             check_cancel(cancel)?;
             let before=match dir.symlink_metadata(name){
@@ -148,7 +152,10 @@ impl Reader {
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Observation{body:Body::Missing,key:key.to_vec(),chain,missing_at:Some(i)}),
                 Err(_)=>return Err(failed()),
             };
-            if !exact_name(&dir,name,&mut scan,cancel)?||self.is_protected(id(&before))||id(&before).0!=self.root_id.0{return Err(unsupported());}
+            // Absence-only observations must never open or read a present
+            // attribute file, including an empty file, alias or special type.
+            if absent_only&&i+1==parts.len(){return Err(unsupported());}
+            if !exact_name(&dir,name,scan,cancel)?||self.is_protected(id(&before))||id(&before).0!=self.root_id.0{return Err(unsupported());}
             if i+1!=parts.len(){
                 if !before.is_dir(){return Err(unsupported());}
                 let child=dir.open_dir_nofollow(name).map_err(|_|unsupported())?;
@@ -191,8 +198,10 @@ impl Reader {
     /// This detects common concurrent edits/replacements but cannot exclude
     /// external ABA or provide write-lock semantics. Reads may update atime.
     fn capture_with_limit(&self,key:&[u8],byte_limit:u64,cancel:&Cancel)->Result<Observation>{
-        let parts=components(key)?;let first=self.read_once(key,&parts,byte_limit,cancel)?;
-        let again=self.read_once(key,&parts,byte_limit,cancel)?;if first!=again{return Err(stale());}
+        let parts=components(key)?;
+        let mut scan=0;let first=self.read_once(key,&parts,byte_limit,false,&mut scan,cancel)?;
+        let mut scan=0;let again=self.read_once(key,&parts,byte_limit,false,&mut scan,cancel)?;
+        if first!=again{return Err(stale());}
         self.root_checked()?;check_cancel(cancel)?;Ok(first)
     }
     pub(crate) fn capture(&self,key:&[u8],cancel:&Cancel)->Result<Observation>{
@@ -200,6 +209,72 @@ impl Reader {
     }
     pub(crate) fn recheck(&self,key:&[u8],observed:&Observation,cancel:&Cancel)->Result<()> {
         if key!=observed.key.as_slice()||self.capture(key,cancel)?!=*observed{return Err(stale());}Ok(())
+    }
+}
+
+/// First supported source-attribute profile: every applicable live
+/// .gitattributes and local info/attributes is absent. A missing live
+/// attribute file can fall back to the index; this evidence alone is not
+/// policy success. The caller must independently verify exact private index
+/// attribute sources, evaluate all relevant attrs and recheck this evidence.
+/// Do not read, copy or interpret any present live attribute file.
+pub(crate) struct AttributeAbsence {
+    worktree:Reader, metadata:Reader,
+    keys:Vec<Vec<u8>>, observations:Vec<Observation>,
+}
+impl AttributeAbsence {
+    fn keys_for(key:&[u8])->Result<Vec<Vec<u8>>>{
+        components(key)?;
+        let parts=key.split(|b|*b==b'/').collect::<Vec<_>>();
+        if parts.len()>MAX_ATTRIBUTE_DEPTH{return Err(limited());}
+        if parts.last().is_some_and(|p|p.eq_ignore_ascii_case(b".gitattributes")){
+            return Err(unsupported());
+        }
+        let mut keys=vec![b".gitattributes".to_vec()];let mut prefix=Vec::new();
+        for part in &parts[..parts.len()-1]{
+            prefix.extend_from_slice(part);prefix.push(b'/');
+            let mut next=prefix.clone();next.extend_from_slice(b".gitattributes");
+            components(&next)?;keys.push(next);
+        }
+        Ok(keys)
+    }
+    fn pass(worktree:&Reader,metadata:&Reader,keys:&[Vec<u8>],cancel:&Cancel)
+        ->Result<Vec<Observation>>{
+        // One shared scan budget per pass across all ancestors and metadata;
+        // repeated deep paths cannot each consume a fresh directory budget.
+        let mut scan=0;let mut observations=Vec::with_capacity(keys.len()+2);
+        for key in keys{
+            let parts=components(key)?;
+            observations.push(worktree.read_once(key,&parts,0,true,&mut scan,cancel)?);
+        }
+        // Fixed metadata names only; no arbitrary .git content access.
+        for key in [b"info/attributes".as_slice(),b"commondir"]{
+            let parts=components(key)?;
+            observations.push(metadata.read_once(key,&parts,0,true,&mut scan,cancel)?);
+        }
+        worktree.root_checked()?;metadata.root_checked()?;check_cancel(cancel)?;
+        Ok(observations)
+    }
+    pub(crate) fn capture(root:&Path,git_dir:&Path,common_dir:&Path,key:&[u8],cancel:&Cancel)
+        ->Result<Self>{
+        if git_dir!=common_dir{return Err(unsupported());}
+        let keys=Self::keys_for(key)?;
+        let worktree=Reader::open(root,git_dir,common_dir)?;
+        let dir=open_root(git_dir)?;
+        let root_id=id(&dir.dir_metadata().map_err(|_|failed())?);
+        let metadata=Reader{root:git_dir.to_path_buf(),root_id,mount:dir_mount(&dir)?,protected:Vec::new()};
+        let observations=Self::pass(&worktree,&metadata,&keys,cancel)?;
+        if Self::pass(&worktree,&metadata,&keys,cancel)?!=observations{return Err(stale());}
+        Ok(Self{worktree,metadata,keys,observations})
+    }
+    pub(crate) fn keys(&self)->&[Vec<u8>]{&self.keys}
+    pub(crate) fn recheck(&self,cancel:&Cancel)->Result<()>{
+        // An unsupported replacement after proven absence is stale evidence,
+        // not a reason to fall back to reading the replacement.
+        let pass=||Self::pass(&self.worktree,&self.metadata,&self.keys,cancel)
+            .map_err(|e|if e.code==ErrorCode::Unsupported as i32{stale()}else{e});
+        if pass()?!=self.observations||pass()?!=self.observations{return Err(stale());}
+        Ok(())
     }
 }
 
@@ -262,6 +337,51 @@ mod tests {
         let root=root.canonicalize().unwrap();let reader=Reader::open(&root,&root.join(".git"),&root.join(".git")).unwrap();
         (temp,root,reader)
     }
+    #[test]
+    fn absent_attributes_are_path_scoped_bounded_and_rechecked(){
+        let (_temp,root,_reader)=fixture();
+        let metadata=root.join(".git");
+        let (_sender,cancel)=tokio::sync::watch::channel(false);
+        fs::create_dir_all(root.join("nested/deep")).unwrap();
+        let key=b"nested/deep/file.txt";
+        let capture=||AttributeAbsence::capture(&root,&metadata,&metadata,key,&cancel);
+        let observed=capture().unwrap();
+        assert_eq!(observed.keys(),&[b".gitattributes".to_vec(),
+            b"nested/.gitattributes".to_vec(),b"nested/deep/.gitattributes".to_vec()]);
+        observed.recheck(&cancel).unwrap();
+        for relative in [".gitattributes","nested/.gitattributes","nested/deep/.gitattributes",".git/info/attributes"]{
+            let path=root.join(relative);fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let baseline=capture().unwrap();
+            // Even an empty live file may suppress index fallback.
+            fs::write(&path,b"").unwrap();
+            assert!(matches!(capture(),Err(f) if f.code==ErrorCode::Unsupported as i32));
+            assert!(matches!(baseline.recheck(&cancel),Err(f) if f.code==ErrorCode::StaleContext as i32));
+            assert!(path.is_file());fs::remove_file(&path).unwrap();
+        }
+        // Empty, unrelated directories/files are not materialized or read.
+        fs::create_dir(root.join("unrelated")).unwrap();
+        fs::write(root.join("unrelated/.gitattributes"),b"* text").unwrap();
+        capture().unwrap();
+        let baseline=capture().unwrap();
+        fs::rename(root.join("nested/deep"),root.join("nested/previous")).unwrap();
+        fs::create_dir(root.join("nested/deep")).unwrap();
+        assert!(baseline.recheck(&cancel).is_err());
+        assert!(AttributeAbsence::capture(&root,&metadata,&root,key,&cancel).is_err());
+        assert!(AttributeAbsence::capture(&root,&metadata,&metadata,b".git/config",&cancel).is_err());
+        assert!(AttributeAbsence::capture(&root,&metadata,&metadata,b".gitattributes",&cancel).is_err());
+        let too_deep=format!("{}file.txt","nested/".repeat(MAX_ATTRIBUTE_DEPTH));
+        assert!(matches!(AttributeAbsence::capture(&root,&metadata,&metadata,too_deep.as_bytes(),&cancel),
+            Err(f) if f.code==ErrorCode::ResourceLimit as i32));
+        #[cfg(unix)]
+        {
+            let target=root.join("unrelated/.gitattributes");
+            std::os::unix::fs::symlink(&target,root.join(".gitattributes")).unwrap();
+            assert!(capture().is_err());
+            assert!(root.join(".gitattributes").symlink_metadata().unwrap().file_type().is_symlink());
+            fs::remove_file(root.join(".gitattributes")).unwrap();
+        }
+    }
+
     #[test]
     fn local_config_fixed_path_bound_and_fail_closed(){
         let (_temp,root,_reader)=fixture();

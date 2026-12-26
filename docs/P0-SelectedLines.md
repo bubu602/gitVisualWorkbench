@@ -142,3 +142,10 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 
 - 内部 `Git::check_observed_local_config` 只接收已固定的 `LocalConfigObservation` 及应用私有 cache，在既有受监督的 Git 子进程上用固定 `config --file - --no-includes --null --list` 命令解析内存字节，拒绝警告/非成功、超时/资源异常；独立 64 KiB 输入和输出门禁，不传 source 路径、不加载 include 目标或源有效配置、不将内容写入私有文件、报告或 IPC。通过纯 `check_config` 才返回不可序列化、短期内部观察，前后在 blocking worker 完整复核文件/根身份、锁及字节，取消不降级。它不证明整体有效配置、属性、index 与工作树一致性；未接入任何生产 IPC 或写操作。
 - 本机 Git 2.56.1 独立实测发现原始 `autocrlf = false\0true` 输入成功退出和 `autocrlf = false` 产生相同 `--null` 记录，因此在执行 Git 之前拒绝全部原始 NUL。另有长 subsection 名重复放大，SHA-1 1883 B -> 92633 B、SHA-256 1919 B -> 92664 B；仅限制源文件大小不足。新增独立双格式 Python probe 和 Rust 临时 fixture 测试（正常、含 NUL、include、重复/无值、filter、语法错误、输出超限、过期及取消），原源仓库快照和私有目录无变更。Python 本机两种对象格式通过；没有 Rust/Qt 工具链，未编译 Rust 或执行安装验收。等当前配置采集候选通过完整 CI 后，再按实际 head 验证/重建后继草稿，单独运行下一轮 CI，不能提前开放未暂存读取或生产写入。
+
+### 私有索引属性候选与源属性缺失证明（开发草稿，待补测）
+
+- `AttributeAbsence` 仅观察实际索引路径对应的根至父目录各层 `.gitattributes` 和固定 Git metadata `info/attributes`、`commondir` 的缺失状态。16 层路径上限、每次完整观察共享 50,000 目录项预算；复用既有 capability/no-follow、身份、同设备/挂载、取消、两次完整观察及复核。任何实际存在的 live 属性文件（包括空文件、链接/目录）均拒绝，绝不打开、读取或复制。特殊元数据布局不支持；缺失不是永久保证，变化/替换须重新采集。
+- `Git::observe_worktree_candidate_attributes` 先在私有 cache 核验固定 local config 策略与真实暂存行/精确 index member、完整对象哈希和长度，之后才观察该真实路径的源属性。每个可能回退到私有 index 的属性文件须是精确普通 stage-0、flags=0 的成员，拒绝冲突/ITA/skip/assume/特殊模式；以已复用的类型/长度/hash 校验读 blob，所有属性源字节合计 64 KiB，拒绝 NUL。固定 `check-attr --cached -z --stdin` 查询七项准确属性，独立 64 KiB 输出、受监督限时及警告拒绝；私有 info/attributes 不允许存在。对私有 index 副本及源 index hash、HEAD、目录身份和 source config/属性观察前后复核。仅返回内存中的内部候选及其已核验 index blob，不读 live 目标文件，也不接入 IPC/写接口。
+- 双格式独立 CLI 实测：live 属性缺失时普通 Git 回退 index，私有 `--cached` 结果相同；live 空文件会覆盖回退，本地 info/attributes 可覆盖私有属性，故必须保守拒绝二者；回退转换属性、非零 flags、64 KiB 对象超限及 filter 属性均安全降级，未执行 filter，源 fixture 全量文件 hash/mtime 不变。新增 Rust 临时样例回归覆盖缺失/路径替换/层数、真实字节/成员、私有 index 篡改、上述属性优先级和预算。Git 2.56.1 本机 Python SHA-1/SHA-256 probe 通过，三平台 Rust/Qt 与安装 CI 待补测。
+- 此证据只证明隔离配置下的保守候选，仍不等价于实际用户环境的 global/system config 及属性（当前 Git wrapper 显式屏蔽它们）或事务锁/写权限。尚需联合 worktree 字节与文件模式复核、真实变更清单、完整有效策略与安全恢复门禁；生产未暂存读取及写操作继续关闭。

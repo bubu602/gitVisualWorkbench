@@ -7,8 +7,8 @@
 
 const MAX_RECORDS:usize=2048;
 pub(crate) const MAX_CONFIG_BYTES:usize=64*1024;
-const MAX_ATTR_BYTES:usize=64*1024;
-const ATTRS:[&[u8];7]=[b"diff",b"filter",b"text",b"eol",b"working-tree-encoding",b"ident",b"crlf"];
+pub(crate) const MAX_ATTR_BYTES:usize=64*1024;
+pub(crate) const ATTRS:[&[u8];7]=[b"diff",b"filter",b"text",b"eol",b"working-tree-encoding",b"ident",b"crlf"];
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(crate) enum PolicyError { Malformed, Limit, Unsupported }
@@ -49,7 +49,7 @@ pub(crate) fn check_config(records:&[u8])->Result<(),PolicyError>{
 
 /// Require the exact raw path and one distinct result for every requested
 /// attribute. A missing/unknown value is never silently treated as default.
-fn check_attributes(raw_key:&[u8],records:&[u8])->Result<(),PolicyError>{
+pub(crate) fn check_attributes(raw_key:&[u8],records:&[u8])->Result<(),PolicyError>{
     if records.len()>MAX_ATTR_BYTES||raw_key.len()>4096{return Err(PolicyError::Limit);}
     if raw_key.is_empty()||raw_key.contains(&0){return Err(PolicyError::Malformed);}
     let body=records.strip_suffix(&[0]).ok_or(PolicyError::Malformed)?;
