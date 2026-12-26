@@ -1,11 +1,15 @@
-//! Narrow index-member candidate parser, not an index reader or authorization.
-//! Accept only the complete successful bounded response of an isolated
-//! `git --literal-pathspecs ls-files --stage --debug --sparse -z -- <key>`
-//! query over a verified private index copy. The debug grammar is explicitly
-//! version-sensitive: reject any unrecognized output. Do not run against the
-//! source index, infer effective attributes, or use this as write permission.
+//! Parse complete, bounded results from private-index `ls-files` queries.
+//! Both exact-key and inventory queries use `--stage --debug --sparse -z`.
+//! Require the recognized version-sensitive debug grammar and a successful
+//! command. The callers verify their private and source index observations.
+//! Candidate headers carry neither filesystem authority nor write permission.
+
+use crate::backup_manifest::{validate_path, Platform};
+use std::collections::BTreeMap;
 
 pub(crate) const MAX_OUTPUT: usize = 16 * 1024;
+pub(crate) const MAX_INVENTORY_OUTPUT: usize = 512 * 1024;
+const MAX_INVENTORY_RECORDS: usize = 4_096;
 const MAX_KEY: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,31 +30,47 @@ fn pair(line: &[u8], prefix: &[u8], separator: &[u8]) -> bool {
     decimal(&body[..i]) && decimal(&body[i + separator.len()..])
 }
 
-pub(crate) fn exact_member(key: &[u8], oid_len: usize, output: &[u8]) -> Result<Member, MemberError> {
-    if key.len() > MAX_KEY || output.len() > MAX_OUTPUT { return Err(MemberError::Limit); }
-    if key.is_empty() || key.contains(&0) ||
-        key.split(|b| *b == b'/').any(|c| c.is_empty() || c == b"." || c == b"..") ||
-        !matches!(oid_len, 40 | 64) { return Err(MemberError::Malformed); }
-    if output.is_empty() { return Err(MemberError::Missing); }
+struct IndexRecord<'a> {
+    key: &'a [u8],
+    mode: u32,
+    oid: &'a [u8],
+    stage: u8,
+    flags: &'a [u8],
+}
+
+fn index_record(output: &[u8], oid_len: usize) -> Result<(IndexRecord<'_>, &[u8]), MemberError> {
+    if !matches!(oid_len, 40 | 64) {
+        return Err(MemberError::Malformed);
+    }
     let end = output.iter().position(|b| *b == 0).ok_or(MemberError::Malformed)?;
     let record = &output[..end];
     let tab = record.iter().position(|b| *b == b'\t').ok_or(MemberError::Malformed)?;
-    if &record[tab + 1..] != key { return Err(MemberError::Unsupported); }
+    let key = &record[tab + 1..];
     let mut fields = record[..tab].split(|b| *b == b' ');
     let mode = match fields.next() {
         Some(b"100644") => 0o100644,
         Some(b"100755") => 0o100755,
+        Some(b"120000") => 0o120000,
+        Some(b"160000") => 0o160000,
+        Some(b"040000") => 0o040000,
         _ => return Err(MemberError::Unsupported),
     };
     let oid = fields.next().ok_or(MemberError::Malformed)?;
     if oid.len() != oid_len || !oid.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) ||
-        oid.iter().all(|b| *b == b'0') { return Err(MemberError::Malformed); }
-    if fields.next() != Some(b"0".as_slice()) { return Err(MemberError::Unsupported); }
-    if fields.next().is_some() { return Err(MemberError::Malformed); }
+        oid.iter().all(|b| *b == b'0') {
+        return Err(MemberError::Malformed);
+    }
+    let stage = match fields.next() {
+        Some([stage @ b'0'..=b'3']) => *stage - b'0',
+        _ => return Err(MemberError::Unsupported),
+    };
+    if fields.next().is_some() {
+        return Err(MemberError::Malformed);
+    }
 
-    // The raw path ends at NUL, so path Tabs/newlines cannot spoof the
-    // following five debug lines. Require all five and nothing else.
-    let mut lines = output[end + 1..].split(|b| *b == b'\n');
+    // NUL terminates the raw path. The five newline-terminated debug lines
+    // that follow are required even when an entry cannot become a candidate.
+    let mut lines = output[end + 1..].splitn(6, |b| *b == b'\n');
     for (prefix, separator) in [
         (b"  ctime: ".as_slice(), b":".as_slice()),
         (b"  mtime: ", b":"),
@@ -65,13 +85,100 @@ pub(crate) fn exact_member(key: &[u8], oid_len: usize, output: &[u8]) -> Result<
     let body = flags_line.strip_prefix(b"  size: ").ok_or(MemberError::Malformed)?;
     let separator = b"\tflags: ";
     let i = body.windows(separator.len()).position(|w| w == separator).ok_or(MemberError::Malformed)?;
-    if !decimal(&body[..i]) { return Err(MemberError::Malformed); }
-    // Reject ALL nonzero flags, including intent-to-add, skip-worktree,
-    // assume-unchanged and unknown future flags. Never infer ITA from empty
-    // blob IDs or stat metadata, since actual tracked empty files are valid.
-    if &body[i + separator.len()..] != b"0" { return Err(MemberError::Unsupported); }
-    if lines.next() != Some(b"".as_slice()) || lines.next().is_some() { return Err(MemberError::Malformed); }
-    Ok(Member { mode, oid: oid.to_vec() })
+    if !decimal(&body[..i]) {
+        return Err(MemberError::Malformed);
+    }
+    let flags = &body[i + separator.len()..];
+    if flags.is_empty() || flags.len() > 8 ||
+        !flags.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
+        return Err(MemberError::Unsupported);
+    }
+    let rest = lines.next().ok_or(MemberError::Malformed)?;
+    Ok((IndexRecord { key, mode, oid, stage, flags }, rest))
+}
+
+impl IndexRecord<'_> {
+    fn regular_candidate(&self) -> bool {
+        matches!(self.mode, 0o100644 | 0o100755) && self.stage == 0 && self.flags == b"0"
+    }
+
+    fn member(&self) -> Member {
+        Member { mode: self.mode, oid: self.oid.to_vec() }
+    }
+}
+
+pub(crate) fn exact_member(key: &[u8], oid_len: usize, output: &[u8]) -> Result<Member, MemberError> {
+    if key.len() > MAX_KEY || output.len() > MAX_OUTPUT {
+        return Err(MemberError::Limit);
+    }
+    if key.is_empty() || key.contains(&0) ||
+        key.split(|b| *b == b'/').any(|c| c.is_empty() || c == b"." || c == b"..") ||
+        !matches!(oid_len, 40 | 64) {
+        return Err(MemberError::Malformed);
+    }
+    if output.is_empty() {
+        return Err(MemberError::Missing);
+    }
+    let (record, remaining) = index_record(output, oid_len)?;
+    if record.key != key || !record.regular_candidate() {
+        return Err(MemberError::Unsupported);
+    }
+    if !remaining.is_empty() {
+        return Err(MemberError::Malformed);
+    }
+    Ok(record.member())
+}
+
+/// A raw key and index header from a verified private index. The caller must
+/// still verify its exact membership, blob and worktree policy before use.
+pub(crate) struct TrackedCandidate {
+    pub(crate) key: Vec<u8>,
+    pub(crate) member: Member,
+}
+
+pub(crate) fn tracked_candidates(
+    mut output: &[u8],
+    oid_len: usize,
+    platform: Platform,
+) -> Result<Vec<TrackedCandidate>, MemberError> {
+    if output.len() > MAX_INVENTORY_OUTPUT {
+        return Err(MemberError::Limit);
+    }
+    if !matches!(oid_len, 40 | 64) {
+        return Err(MemberError::Malformed);
+    }
+    let mut groups = BTreeMap::new();
+    for _ in 0..MAX_INVENTORY_RECORDS {
+        if output.is_empty() {
+            break;
+        }
+        let (record, remaining) = index_record(output, oid_len)?;
+        output = remaining;
+        if record.key.is_empty() {
+            return Err(MemberError::Malformed);
+        }
+        if record.key.len() > MAX_KEY {
+            return Err(MemberError::Limit);
+        }
+        let bit = 1u8 << record.stage;
+        let (seen, candidate) = groups.entry(record.key).or_insert((0u8, None));
+        // It is unsafe to pick a regular entry from an ambiguous key.
+        // Conflict groups contain only distinct nonzero stages.
+        if *seen & bit != 0 || (*seen != 0 && (*seen & 1 != 0 || bit == 1)) {
+            return Err(MemberError::Malformed);
+        }
+        *seen |= bit;
+        if record.regular_candidate() && std::str::from_utf8(record.key).is_ok() &&
+            validate_path(record.key, platform).is_ok() {
+            *candidate = Some(record.member());
+        }
+    }
+    if !output.is_empty() {
+        return Err(MemberError::Limit);
+    }
+    Ok(groups.into_iter().filter_map(|(key, (_, member))|
+        member.map(|member| TrackedCandidate { key: key.to_vec(), member })
+    ).collect())
 }
 
 #[cfg(test)]
@@ -101,6 +208,36 @@ mod tests {
                 assert!(matches!(exact_member(b"nested", len, &r), Err(MemberError::Unsupported)));
             }
         }
+    }
+
+    #[test]
+    fn inventory_filters_non_candidates_and_rejects_ambiguous_frames() {
+        for oid_len in [40, 64] {
+            let normal = record(b"nested/tab\tline\nfile", oid_len, "100644", 0, "0");
+            let flagged = record(b"intent", oid_len, "100644", 0, "20004000");
+            let sparse = record(b"sparse/", oid_len, "040000", 0, "40004000");
+            let symlink = record(b"symlink", oid_len, "120000", 0, "0");
+            let conflict1 = record(b"conflict", oid_len, "100644", 1, "1000");
+            let conflict2 = record(b"conflict", oid_len, "100644", 2, "2000");
+            let invalid_key = record(b"nested/../escape", oid_len, "100644", 0, "0");
+            let output = [normal.as_slice(), &flagged, &sparse, &symlink, &conflict1,
+                &conflict2, &invalid_key].concat();
+            let entries = tracked_candidates(&output, oid_len, Platform::Unix).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].key, b"nested/tab\tline\nfile");
+            assert_eq!(entries[0].member.oid.len(), oid_len);
+            for malformed in [
+                [normal.as_slice(), &normal].concat(),
+                [record(b"conflict", oid_len, "100644", 0, "0"), conflict1].concat(),
+                output[..output.len() - 1].to_vec(),
+            ] {
+                assert!(tracked_candidates(&malformed, oid_len, Platform::Unix).is_err());
+            }
+        }
+        assert!(matches!(
+            tracked_candidates(&vec![0; MAX_INVENTORY_OUTPUT + 1], 40, Platform::Unix),
+            Err(MemberError::Limit)
+        ));
     }
 
     #[test]

@@ -36,6 +36,13 @@ pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize, head_re
 struct StagedCapture {
     scratch:cache_lease::Cache, list:StagedList, digest:Option<[u8;32]>, identity:[(u64,u64);3],
 }
+// A listing of possible tracked worktree entries for one verified index.
+// No target file or object bytes are read while making this listing.
+struct TrackedIndexInventory {
+    snapshot_id: String,
+    candidates: Vec<crate::worktree_member::TrackedCandidate>,
+}
+
 // Local config grammar/policy evidence only. This is neither the
 // effective configuration nor a permission to read worktree bytes or write.
 // No Debug/Clone/serialization of the observation, which can contain secrets.
@@ -718,6 +725,37 @@ impl Git {
         }
         if *cancel.borrow(){return Err(canceled());}
         Ok(())
+    }
+
+    async fn observe_tracked_inventory(
+        &self,
+        ctx: &Context,
+        cap: &StagedCapture,
+        cancel: Cancel,
+    ) -> Result<TrackedIndexInventory> {
+        use crate::backup_manifest::Platform;
+        use crate::worktree_member::{self, MemberError};
+
+        self.verify_staged_capture(ctx, cap, &cancel).await?;
+        Self::verify_private_index_copy(cap, &cancel).await?;
+        let args = ["ls-files", "--stage", "--debug", "--sparse", "-z"]
+            .map(str::to_owned);
+        let (code, output) = self.run_child(
+            self.command(Some(cap.scratch.path()), &args), None, cancel.clone(),
+            Duration::from_secs(15), true, None, worktree_member::MAX_INVENTORY_OUTPUT,
+        ).await?;
+        if code != Some(0) {
+            return Err(unsupported());
+        }
+        let platform = if cfg!(windows) { Platform::Windows } else { Platform::Unix };
+        let candidates = worktree_member::tracked_candidates(&output, ctx.oid_len, platform)
+            .map_err(|error| match error {
+                MemberError::Limit => limited(),
+                _ => unsupported(),
+            })?;
+        Self::verify_private_index_copy(cap, &cancel).await?;
+        self.verify_staged_capture(ctx, cap, &cancel).await?;
+        Ok(TrackedIndexInventory { snapshot_id: cap.list.snapshot_id.clone(), candidates })
     }
 
     /// Initial private attribute proof: require no applicable live or local
@@ -2116,6 +2154,12 @@ mod tests {
             let root=tempfile::tempdir().unwrap();let dir=root.path();
             fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
             fixture_git(dir,&["config","core.autocrlf","false"]);
+            fs::write(dir.join("committed"), b"committed index bytes\n").unwrap();
+            fixture_git(dir, &["add", "--", "committed"]);
+            fixture_git(dir, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]);
+            fs::write(dir.join("committed"), b"unstaged only\n").unwrap();
+            fs::write(dir.join("untracked"), b"untracked\n").unwrap();
             let name="-[literal] 中文.txt";
             for key in [name,"empty","assume","skip","intent"]{
                 fs::write(dir.join(key),if key=="empty"{b"".as_slice()}else{b"staged bytes\n".as_slice()}).unwrap();
@@ -2137,6 +2181,28 @@ mod tests {
             let before=snapshot(dir);
             let ctx=git.open(dir.to_str().unwrap(),true,cancel.clone()).await.unwrap();
             let mut cap=git.capture_staged(&ctx,&ctx.repo.tree_id,cancel.clone()).await.unwrap();
+            assert!(cap.list.files.iter().all(|row| row.path_key != b"committed"));
+            let private_before = snapshot(cap.scratch.path());
+            let inventory = Box::pin(git.observe_tracked_inventory(&ctx, &cap, cancel.clone()))
+                .await.unwrap();
+            assert_eq!(inventory.snapshot_id, cap.list.snapshot_id);
+            let keys = inventory.candidates.iter().map(|entry| entry.key.as_slice()).collect::<Vec<_>>();
+            assert_eq!(keys, [name.as_bytes(), b"committed", b"empty"]);
+            let private_member = inventory.candidates.iter().find(|entry| entry.key == b"committed").unwrap();
+            assert_eq!(private_member.member.mode, 0o100644);
+            assert_eq!(private_member.member.oid.len(), if format == "sha1" { 40 } else { 64 });
+            assert_eq!(snapshot(cap.scratch.path()), private_before);
+            assert_eq!(snapshot(dir), before);
+            assert!(!dir.join("forbidden-filter-ran").exists());
+
+            let private_index = cap.scratch.path().join("index");
+            fs::write(&private_index, &removed).unwrap();
+            assert!(matches!(
+                Box::pin(git.observe_tracked_inventory(&ctx, &cap, cancel.clone())).await,
+                Err(f) if f.code == ErrorCode::StaleContext as i32
+            ));
+            fs::write(&private_index, &original).unwrap();
+            assert_eq!(snapshot(dir), before);
             assert!(matches!(git.observe_staged_member(&ctx,&cap,name.as_bytes(),cancel.clone()).await,
                 Ok(selection::Blob::Regular{mode:0o100644,bytes}) if bytes==b"staged bytes\n"));
             assert!(matches!(git.observe_staged_member(&ctx,&cap,b"empty",cancel.clone()).await,
@@ -2163,6 +2229,10 @@ mod tests {
             // Replace only disposable fixture bytes, not by invoking Git.
             fs::write(&index,&removed).unwrap();
             let changed=snapshot(dir);
+            assert!(matches!(
+                Box::pin(git.observe_tracked_inventory(&ctx, &cap, cancel.clone())).await,
+                Err(f) if f.code == ErrorCode::StaleContext as i32
+            ));
             assert!(matches!(git.observe_staged_member(&ctx,&cap,name.as_bytes(),cancel.clone()).await,
                 Err(f) if f.code==ErrorCode::StaleContext as i32));
             assert_eq!(snapshot(dir),changed);assert!(!dir.join("forbidden-filter-ran").exists());
