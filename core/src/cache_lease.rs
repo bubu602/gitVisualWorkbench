@@ -21,7 +21,8 @@ const GRAPH_MAX: u64 = 128 * 1024 * 1024;
 const IDLE: u8 = b'I';
 const BUSY: u8 = b'B';
 
-fn rejected() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "unverified private cache") }
+fn rejected() -> io::Error { reason("unverified private cache") }
+fn reason(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 
 struct State { file: File, certified: bool, active: bool, tainted: bool }
 pub(crate) struct Cache {
@@ -31,7 +32,16 @@ pub(crate) struct Cache {
 }
 impl Cache {
     pub(crate) fn new(temp: &Path) -> io::Result<Self> {
-        let dir = tempfile::Builder::new().prefix(PREFIX).rand_bytes(16).tempdir_in(temp)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(PREFIX).rand_bytes(16);
+        // tempfile directories otherwise inherit 0777 & umask, commonly 0755.
+        // Set the private mode at creation, not by chmod after a visible mkdir.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir_in(temp)?;
         let cap = Dir::open_ambient_dir(dir.path(), ambient_authority())?;
         let lease = open_lease(&cap, true)?;
         FileExt::try_lock_exclusive(&lease)?;
@@ -45,8 +55,8 @@ impl Cache {
 
     // Only certify at the end of a successful build. An unfamiliar Git init
     // layout/owner is supported for session use, but never for crash recovery.
-    pub(crate) fn seal(&self) {
-        let Ok(mut state) = self.state.lock() else { return; };
+    pub(crate) fn seal(&self) -> io::Result<()> {
+        let mut state = self.state.lock().map_err(|_| rejected())?;
         let result = (|| -> io::Result<()> {
             let root = Dir::open_ambient_dir(self.path(), ambient_authority())?;
             let name = self.path().file_name().and_then(|n| n.to_str()).ok_or_else(rejected)?;
@@ -62,6 +72,7 @@ impl Cache {
         })();
         state.certified = result.is_ok();
         if !state.certified { state.tainted = true; }
+        result
     }
 
     pub(crate) fn begin(&self) -> io::Result<Use<'_>> {
@@ -140,23 +151,23 @@ fn id(md: &Metadata) -> (u64, u64) {
 }
 fn checked_dir(parent: &Dir, name: &str, device: u64) -> io::Result<Dir> {
     let observed = parent.symlink_metadata(name)?;
-    if !observed.is_dir() { return Err(rejected()); }
+    if !observed.is_dir() { return Err(reason("cache directory type")); }
     let dir = parent.open_dir_nofollow(name)?;
     let actual = dir.dir_metadata()?;
     if id(&actual) != id(&observed) || id(&actual).0 != device ||
-        !plain(&dir.try_clone()?.into_std_file().metadata()?) { return Err(rejected()); }
+        !plain(&dir.try_clone()?.into_std_file().metadata()?) { return Err(reason("cache directory identity")); }
     Ok(dir)
 }
 fn exact(dir: &Dir, expected: &[&str]) -> io::Result<()> {
     let mut found = Vec::new();
     for entry in dir.entries()? {
-        if found.len() >= expected.len() { return Err(rejected()); }
+        if found.len() >= expected.len() { return Err(reason("cache layout contains extra entries")); }
         let entry = entry?;
         let name = entry.file_name().into_string().map_err(|_| rejected())?;
-        if !expected.contains(&name.as_str()) || found.contains(&name) { return Err(rejected()); }
+        if !expected.contains(&name.as_str()) || found.contains(&name) { return Err(reason("unknown cache layout entry")); }
         found.push(name);
     }
-    if found.len() != expected.len() { return Err(rejected()); }
+    if found.len() != expected.len() { return Err(reason("missing cache layout entry")); }
     Ok(())
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -165,7 +176,7 @@ fn regular(dir: &Dir, name: &str, device: u64, limit: u64) -> io::Result<Stamp> 
     let observed = dir.symlink_metadata(name)?;
     if !observed.is_file() || observed.len() == 0 || observed.len() > limit ||
         CapMetadataExt::nlink(&observed) != 1 || id(&observed).0 != device {
-        return Err(rejected());
+        return Err(reason("cache file type, size, link count or device"));
     }
     let mut opts = OpenOptions::new();
     opts.read(true).follow(FollowSymlinks::No);
@@ -178,7 +189,7 @@ fn regular(dir: &Dir, name: &str, device: u64, limit: u64) -> io::Result<Stamp> 
     let actual = file.metadata()?;
     if id(&actual) != id(&observed) || !actual.is_file() ||
         actual.len() != observed.len() || CapMetadataExt::nlink(&actual) != 1 ||
-        !plain(&file.into_std().metadata()?) { return Err(rejected()); }
+        !plain(&file.into_std().metadata()?) { return Err(reason("cache file identity")); }
     Ok(Stamp { device, inode: id(&actual).1, bytes: actual.len() })
 }
 fn remove_regular(dir: &Dir, name: &str, stamp: Stamp) -> io::Result<()> {
@@ -194,20 +205,20 @@ struct Layout {
 }
 impl Layout {
     fn open(root: Dir, lease: &File, name: &str) -> io::Result<Self> {
-        if !valid_name(name) { return Err(rejected()); }
+        if !valid_name(name) { return Err(reason("cache name")); }
         let root_file = root.try_clone()?.into_std_file();
         // Per-user ownership and (Unix) private mode are checked from handles,
         // not from UID/PID text or a path embedded in a marker.
-        if !plain(&root_file.metadata()?) || !owner::private_root(&root_file) ||
-            !owner::same_user(lease) || !plain(&lease.metadata()?) {
-            return Err(rejected());
-        }
+        if !plain(&root_file.metadata()?) { return Err(reason("cache root reparse")); }
+        if !owner::private_root(&root_file) { return Err(reason("cache root owner or permissions")); }
+        if !owner::same_user(lease) { return Err(reason("cache lease owner")); }
+        if !plain(&lease.metadata()?) { return Err(reason("cache lease reparse")); }
         let root_id = id(&root.dir_metadata()?);
         let lease_md = Metadata::from_file(lease)?;
         let lease_id = id(&lease_md);
         if !lease_md.is_file() || CapMetadataExt::nlink(&lease_md) != 1 ||
             lease_id.0 != root_id.0 || id(&root.symlink_metadata(LEASE)?) != lease_id {
-            return Err(rejected());
+            return Err(reason("cache lease identity"));
         }
         let dev = root_id.0;
         exact(&root, &[LEASE, "HEAD", "config", "objects", "refs"])?;
@@ -370,8 +381,7 @@ mod tests {
             ("objects/info/commit-graph", b"synthetic graph".as_slice())] {
             fs::write(cache.path().join(name), data).unwrap();
         }
-        cache.seal();
-        assert!(cache.state.lock().unwrap().certified, "test filesystem could not certify its own cache");
+        cache.seal().expect("test filesystem could not certify its own cache");
         cache
     }
     fn release_without_cleanup(cache: Cache) -> PathBuf {

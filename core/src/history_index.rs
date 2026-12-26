@@ -253,6 +253,6 @@ pub(crate) async fn prepare(git: &Git, ctx: &Context, q: &PrepareHistoryIndex,
     git.check_context(ctx,&q.tree_id,&cancel).await?;
     remaining()?;
     if *cancel.borrow() { return Err(git::failure(ErrorCode::Canceled,"私有索引已取消")); }
-    result.dir.seal();
+    let _ = result.dir.seal();
     Ok(result)
 }
