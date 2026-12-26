@@ -524,6 +524,12 @@ impl Git {
     /// The leases use the same private ACL and conservative BUSY cleanup
     /// policy as the history cache; never seal/auto-reclaim scratch content.
     async fn private_object_view(&self,ctx:&Context,cancel:&Cancel)->Result<cache_lease::Cache> {
+        self.private_object_view_with_cache(ctx, None, cancel).await
+    }
+
+    async fn private_object_view_with_cache(
+        &self, ctx: &Context, prepared: Option<cache_lease::Cache>, cancel: &Cancel,
+    ) -> Result<cache_lease::Cache> {
         let raw_objects=self.query(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","objects"],cancel).await?;
         let objects_line=line(&raw_objects)?;
         if objects_line.is_empty()||objects_line.len()>8192||
@@ -537,7 +543,15 @@ impl Git {
         }
         let objects=Path::new(&objects_line).canonicalize().map_err(|_|failed())?;
         if objects!=expected.canonicalize().map_err(|_|failed())? {return Err(unsupported());}
-        let scratch = Self::private_git_cache(ctx, Some(&objects))?;
+        let scratch = match prepared {
+            // A worktree preflight uses a fresh application cache only as a
+            // parser cwd. Initialize that same cache here for this page.
+            Some(cache) => {
+                Self::require_private_git_location(ctx, cache.path(), Some(&objects))?;
+                cache
+            }
+            None => Self::private_git_cache(ctx, Some(&objects))?,
+        };
         let private=scratch.path();
         let init_arg=format!("--object-format={}",ctx.repo.object_format);
         self.query(private,&["init","--bare","--template=","--initial-branch=main",&init_arg,"."],cancel).await?;
@@ -555,11 +569,16 @@ impl Git {
     /// and its metadata. Requires no Git query against the repository.
     fn private_git_cache(ctx: &Context, objects: Option<&Path>) -> Result<cache_lease::Cache> {
         let temp = std::env::temp_dir().canonicalize().map_err(|_| failed())?;
+        Self::require_private_git_location(ctx, &temp, objects)?;
+        cache_lease::Cache::new(&temp).map_err(|_| failed())
+    }
+
+    fn require_private_git_location(ctx: &Context, path: &Path, objects: Option<&Path>) -> Result<()> {
         if [ctx.cwd.as_path(), Path::new(&ctx.repo.git_dir), Path::new(&ctx.repo.common_dir)]
-            .into_iter().chain(objects).any(|root| temp.starts_with(root)) {
+            .into_iter().chain(objects).any(|root| path.starts_with(root)) {
             return Err(unsupported());
         }
-        cache_lease::Cache::new(&temp).map_err(|_| failed())
+        Ok(())
     }
 
     /// Refuse a preexisting index lock; never create or remove one.
@@ -590,6 +609,12 @@ impl Git {
     /// Git directory. Preserve the digest and directory identities for a
     /// second observation after the caller finishes reading.
     async fn capture_staged(&self,ctx:&Context,tree_id:&str,cancel:Cancel)->Result<StagedCapture> {
+        self.capture_staged_with_cache(ctx, tree_id, None, cancel).await
+    }
+
+    async fn capture_staged_with_cache(
+        &self, ctx: &Context, tree_id: &str, prepared: Option<cache_lease::Cache>, cancel: Cancel,
+    ) -> Result<StagedCapture> {
         self.check_context(ctx,tree_id,&cancel).await?;
         if ctx.repo.bare { return Err(unsupported()); }
         let identity=preview_context_identity(ctx)?;
@@ -597,7 +622,7 @@ impl Git {
         self.verify_staged_head(ctx,&cancel).await?;
         // Git can freshen sharedindex.* even with optional locks disabled.
         // Never interpret the source index in its original Git directory.
-        let scratch=self.private_object_view(ctx,&cancel).await?;
+        let scratch = self.private_object_view_with_cache(ctx, prepared, &cancel).await?;
         let private=scratch.path();
         let source=Path::new(&ctx.repo.git_dir);
         let source_path=source.to_path_buf();
@@ -1041,9 +1066,9 @@ impl Git {
         // the fixed config in a private directory before such a command.
         let config_scratch = Self::private_git_cache(ctx, None)?;
         let config = Box::pin(self.observe_worktree_local_config(ctx, &config_scratch, cancel.clone())).await?;
-        drop(config_scratch);
-
-        let cap=Box::pin(self.capture_staged(ctx,q.tree_id,cancel.clone())).await?;
+        let cap = Box::pin(self.capture_staged_with_cache(
+            ctx, q.tree_id, Some(config_scratch), cancel.clone(),
+        )).await?;
         if cap.list.snapshot_id!=q.staged_snapshot_id{return Err(stale_worktree_preview());}
         let candidate = Box::pin(self.observe_worktree_candidate_with_config(
             ctx, &cap, q.key, config, cancel.clone(),
@@ -1751,7 +1776,19 @@ mod tests {
             fixture_git(dir, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                 "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]);
             let ctx=git.open(dir.to_str().unwrap(),true,cancel.clone()).await.unwrap();
-            let cap=git.capture_staged(&ctx,&ctx.repo.tree_id,cancel.clone()).await.unwrap();
+            let prepared = Git::private_git_cache(&ctx, None).unwrap();
+            let cache_path = prepared.path().to_path_buf();
+            let before_prepare = snapshot(dir);
+            let temporary_files = snapshot(&cache_path);
+            let config = Box::pin(git.observe_worktree_local_config(&ctx, &prepared, cancel.clone()))
+                .await.unwrap();
+            assert_eq!(snapshot(&cache_path), temporary_files);
+            let cap = Box::pin(git.capture_staged_with_cache(
+                &ctx, &ctx.repo.tree_id, Some(prepared), cancel.clone(),
+            )).await.unwrap();
+            assert_eq!(cap.scratch.path(), cache_path.as_path());
+            assert_eq!(snapshot(dir), before_prepare);
+            config.0.recheck(&cancel).unwrap();
             assert!(cap.list.files.is_empty());
             let staged_snapshot_id=cap.list.snapshot_id.clone();drop(cap);
             let live=b"new\r\nlast";
