@@ -30,6 +30,14 @@
 新增受限 IPC `StagedQuery/StagedList`，桌面“工作区”显示真正的暂存变更路径、状态和模式，支持显式刷新；裸库禁用。明确提示未暂存/未跟踪层尚未读取，不能据此表示工作区干净，更不开放选行、暂存、取消暂存或提交。切换上下文时清空旧结果，仍使用已有请求代次与取消机制。没有执行用户传入的路径或命令。
 
 - 采用 `git diff --cached --raw -z --no-abbrev --no-renames --no-ext-diff --no-textconv --ita-invisible-in-index --ignore-submodules=dirty`，以已打开的完整 HEAD OID（未出生时空树）为基准。仅比较索引，不调用 `git status` 或工作区 diff；避免因读取工作区触发 clean filter。未出生、SHA-1/SHA-256、添加/修改/删除/类型/未合并摘要、原始路径字节，显示文本单独转义。未暂存、意图新增、重命名检测与完整冲突阶段仍不在本视图。
-- 查询前后核验工作树路径、真实 HEAD 分支/提交及 index.lock，两次受限 raw 观察必须一致。锁存在明确 busy，不删除锁；HEAD/差异不一致提示刷新。返回快照摘要仅为观察身份，不是锁内一致性保证或写入证书，无法排除外部 ABA 变化。
+- 查询前后核验工作树路径、真实 HEAD 分支/提交及 index.lock，源索引完整字节摘要必须一致。锁存在明确 busy，不删除锁；HEAD/差异不一致提示刷新。返回快照摘要仅为观察身份，不是锁内一致性保证或写入证书，无法排除外部 ABA 变化。
 - 单次 Git stdout 512 KiB、1000 项路径、每路径 4096 字节、既有 1 MiB IPC cap 与子进程资源/取消约束。超预算时整体拒绝，不能把部分清单误显示为完整暂存区。真实大型文件数、多个工作树状态、过滤器/属性及锁内完整字节核对待验证。
 - 本地 Git 2.56.1 fixture 小样：未出生实际 staged raw、intent-to-add 不列入、配置 clean filter 未执行、提交后空暂存、取消暂存目标为 staged 删除，均通过。新 Rust IPC 测试包含两种对象格式、外部 index.lock、过期 HEAD、过滤器哨兵、1001 路径预算及源仓库全文件快照；安装烟测新增实际读取一个暂存修改、工作区另有 dirty 和 untracked。Rust/Qt/安装验收待 CI，不提前标注通过。
+
+### 私有 Git 目录隔离索引解析（新增安全修订，待 CI）
+
+Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git diff --cached` 会刷新 split-index 的源 `sharedindex.*` mtime；`core.splitIndex=false`、`splitIndex.sharedIndexExpire=never` 以及仅指定私有 `GIT_INDEX_FILE` 都不能可靠避免访问源共享索引。该行为不符合只读目标。
+
+因此现在通过目录能力和 nofollow 常规文件句柄复制源索引（至多 32 MiB、32 KiB 块），校验身份、长度、mtime、关闭前完整 SHA-256，然后仅在新建、权限隔离的私有 bare Git 目录解释索引，源对象目录作为只读 alternate。以已观察完整 HEAD OID 为基准，差异进程不读取源工作区配置、过滤器或源共享索引。私有 Git 目录不复制 sharedindex 文件，拆分索引若需要它则明确拒绝，不回退原库。索引不存在单独表示，不将损坏文件误当空索引。结束前重新采集源索引完整摘要及 HEAD/锁，差异拒绝。源对象库可信、外部并发与 ABA 风险仍未完全排除；不是写许可。索引复制仅在用户临时目录、源工作树/元数据外创建，复用已验证的私有 ACL 与 BUSY 租约，正常退出清理；异常崩溃可能保留私有快照，不按名字自动删除。32 MiB/请求不是所有缓存累计磁盘上限，待补安全留存策略；索引文件读取在阻塞线程中执行、块间检查取消；单个 OS 文件读阻塞不能保证及时中断，网络文件系统与大型索引延迟亦待验收。
+
+本地可复现脚本 `python tests/verify_staged_isolation.py` 已通过：真实 Git 测试已证明私有 bare 目录配合对象 alternate 在 SHA-1/SHA-256 的未出生、已出生索引上给出相同 raw 差异；拆分索引明确失败且源 sharedindex mtime 不变。新增 Rust IPC fixture 对 SHA-1/SHA-256 的拆分索引真实操作及源 mtime/文件树不变执行回归，另测不跟随链接、读取预算、缺失、复制与取消；编译及平台验证仍待 CI。

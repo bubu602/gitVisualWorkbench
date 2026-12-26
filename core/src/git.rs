@@ -1,5 +1,6 @@
 //! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
 use crate::history_index::{self, PrivateIndex};
+use crate::{cache_lease, staged_index};
 use crate::process_isolation;
 use crate::pb::{Branch, CommitDetail, ErrorCode, Failure, FileStat, HistoryBatch, Repository, Revision, StagedChangeKind, StagedFile, StagedList};
 use sha2::{Digest, Sha256};
@@ -341,24 +342,71 @@ impl Git {
         };
         check_lock()?;
         self.verify_staged_head(ctx,&cancel).await?;
+        // Git can freshen sharedindex.* even with optional locks disabled.
+        // Never interpret the source index in its original Git directory.
+        let raw_objects=self.query(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","objects"],&cancel).await?;
+        let objects_line=line(&raw_objects)?;
+        if objects_line.is_empty()||objects_line.len()>8192||
+            objects_line.chars().any(|c| matches!(c,'\r'|'\n'|'\0'))||!Path::new(&objects_line).is_absolute() {
+            return Err(unsupported());
+        }
+        let common=Path::new(&ctx.repo.common_dir);
+        let expected=common.join("objects");
+        if !std::fs::symlink_metadata(&expected).map_err(|_|unsupported())?.file_type().is_dir() {
+            return Err(unsupported());
+        }
+        let objects=Path::new(&objects_line).canonicalize().map_err(|_|failed())?;
+        if objects!=expected.canonicalize().map_err(|_|failed())? {return Err(unsupported());}
+        // Use only an application-created, per-user private temporary Git
+        // directory outside the source repository and both metadata roots.
+        let temp=std::env::temp_dir().canonicalize().map_err(|_|failed())?;
+        if [ctx.cwd.as_path(),Path::new(&ctx.repo.git_dir),common,objects.as_path()]
+            .iter().any(|root|temp.starts_with(root)) {return Err(unsupported());}
+        let scratch=cache_lease::Cache::new(&temp).map_err(|_|failed())?;
+        let private=scratch.path();
+        let init_arg=format!("--object-format={}",ctx.repo.object_format);
+        self.query(private,&["init","--bare","--template=","--initial-branch=main",&init_arg,"."],&cancel).await?;
+        // Private objects are the primary namespace; the source object
+        // directory is an alternate used only for reading immutable objects.
+        use std::io::Write;
+        let mut alternate=std::fs::OpenOptions::new().create_new(true).write(true)
+            .open(private.join("objects/info/alternates")).map_err(|_|failed())?;
+        writeln!(alternate,"{objects_line}").map_err(|_|failed())?;
+        drop(alternate);
+        let source=Path::new(&ctx.repo.git_dir);
+        let source_path=source.to_path_buf();
+        let private_index=private.join("index");
+        let observe_cancel=cancel.clone();
+        let captured=tokio::task::spawn_blocking(move ||
+            staged_index::capture(&source_path,Some(&private_index),&observe_cancel))
+            .await.map_err(|_|failed())??;
         let mut args=vec!["diff","--cached","--raw","-z","--no-abbrev","--no-renames",
             "--no-ext-diff","--no-textconv","--no-color","--ita-invisible-in-index","--ignore-submodules=dirty"];
         if !ctx.repo.head_oid.is_empty() { args.push(&ctx.repo.head_oid); }
         args.push("--");
-        let raw=self.query(&ctx.cwd,&args,&cancel).await?;
+        // Split indexes require sharedindex.* from their own Git directory;
+        // none is copied. Such a query must fail closed, not fall back to the
+        // source directory or reconstruct partial data.
+        let (code,raw)=self.run_status(Some(private),&args.iter().map(|x|x.to_string()).collect::<Vec<_>>(),cancel.clone()).await?;
+        if code!=Some(0) {
+            return Err(failure(ErrorCode::Unsupported,"私有索引快照无法读取；拆分索引等格式暂不支持，未回退到源库"));
+        }
         let files=parse_staged(&raw,ctx.oid_len)?;
-        // Two equal bounded observations plus HEAD/lock checks; not an index
-        // lock or a proof against ABA changes. Future writes must recheck the
-        // actual index bytes and worktree under a real transaction lock.
-        let repeat=self.query(&ctx.cwd,&args,&cancel).await?;
+        let source_path=source.to_path_buf();
+        let observe_cancel=cancel.clone();
+        let repeated=tokio::task::spawn_blocking(move ||
+            staged_index::capture(&source_path,None,&observe_cancel))
+            .await.map_err(|_|failed())??;
         self.verify_staged_head(ctx,&cancel).await?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         check_lock()?;
-        if raw!=repeat { return Err(failure(ErrorCode::StaleContext,"暂存区已变化，请重新读取")); }
+        if captured!=repeated { return Err(failure(ErrorCode::StaleContext,"暂存区已变化，请重新读取")); }
         let mut digest=Sha256::new();
         for bytes in [ctx.repo.tree_id.as_bytes(),ctx.head_ref_raw.as_bytes(),ctx.repo.head_oid.as_bytes(),raw.as_slice()] {
             digest.update((bytes.len() as u64).to_be_bytes()); digest.update(bytes);
         }
+        if let Some(index_digest)=captured {digest.update([1]);digest.update(index_digest);}
+        else {digest.update([0]);}
         let snapshot_id=format!("{:x}",digest.finalize());
         Ok(StagedList {tree_id:q.tree_id.clone(),head_oid:ctx.repo.head_oid.clone(),snapshot_id,files})
     }

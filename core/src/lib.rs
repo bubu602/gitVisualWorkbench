@@ -1,6 +1,7 @@
 mod cache_lease;
 mod process_isolation;
 mod history_index;
+mod staged_index;
 pub mod git;
 pub mod framing;
 pub mod pb {

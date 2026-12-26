@@ -467,3 +467,36 @@ fn staged_summary_is_bounded_and_rejects_other_tree() {
     assert!(matches!(c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id})),Reply::Failure(f) if f.code==ErrorCode::ResourceLimit as i32));
     assert_unchanged(&before,dir);
 }
+
+#[test]
+fn staged_summary_never_freshens_source_split_index() {
+    use std::time::{Duration,SystemTime};
+    for format in ["sha1","sha256"] {
+        let d=TempDir::new().unwrap();let dir=d.path();
+        git(dir,&["init","-q","-b","main",&format!("--object-format={format}")]);
+        git(dir,&["config","user.name","Fixture"]);git(dir,&["config","user.email","fixture@example.invalid"]);
+        git(dir,&["config","core.autocrlf","false"]);git(dir,&["config","commit.gpgsign","false"]);
+        std::fs::write(dir.join("file"),b"base\n").unwrap();
+        git(dir,&["add","file"]);git(dir,&["commit","-qm","base"]);
+        std::fs::write(dir.join("file"),b"staged\n").unwrap();git(dir,&["add","file"]);
+        git(dir,&["update-index","--split-index"]);
+        let mut shared=Vec::new();
+        for entry in std::fs::read_dir(dir.join(".git")).unwrap() {
+            let path=entry.unwrap().path();
+            if path.file_name().unwrap().to_string_lossy().starts_with("sharedindex.") {
+                let f=std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH+Duration::from_secs(1_600_000_000))).unwrap();
+                shared.push((path.clone(),std::fs::metadata(&path).unwrap().modified().unwrap()));
+            }
+        }
+        assert!(!shared.is_empty());
+        let before=snapshot(dir);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true) else {panic!("split open")};
+        assert!(matches!(c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id})),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        for (p,modified) in shared {
+            assert_eq!(std::fs::metadata(p).unwrap().modified().unwrap(),modified,"source shared index was freshened");
+        }
+        assert_unchanged(&before,dir);
+    }
+}
