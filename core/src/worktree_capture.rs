@@ -310,6 +310,26 @@ impl AttributeAbsence {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XdgSelection {
+    Unset,
+    Empty,
+    ExplicitDefault,
+}
+
+#[cfg(unix)]
+fn ambient_override(name: &[u8]) -> bool {
+    // Reject the presence of Git and loader overrides, including empty
+    // values. This list describes our supported initial environment profile.
+    // The installation still requires trusted loader and dependency state.
+    [b"GIT_".as_slice(), b"LD_", b"DYLD_", b"_RLD", b"LDR_"]
+        .iter().any(|prefix| name.get(..prefix.len())
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(prefix)))
+        || [b"LIBPATH".as_slice(), b"SHLIB_PATH", b"GLIBC_TUNABLES"]
+            .iter().any(|key| name.eq_ignore_ascii_case(key))
+}
+
 /// POSIX user-scope absence for a caller-approved home directory. The
 /// environment snapshot is supplied by the caller, never queried by Git.
 /// System scope and the actual Git installation still need separate proof.
@@ -324,15 +344,13 @@ impl UserSourceAbsence {
     fn check_environment(
         approved_home: &Path,
         environment: impl IntoIterator<Item = (OsString, OsString)>,
-    ) -> Result<()> {
+    ) -> Result<XdgSelection> {
         let mut home = None;
         let mut xdg = None;
         for (name, value) in environment {
             use std::os::unix::ffi::OsStrExt;
             let name = name.as_bytes();
-            if name.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"GIT_")) {
-                // Routing, config injection, scope disabling and installation
-                // overrides are outside this initial default profile.
+            if ambient_override(name) {
                 return Err(unsupported());
             }
             let slot = match name {
@@ -348,12 +366,12 @@ impl UserSourceAbsence {
             return Err(unsupported());
         }
         let default_xdg = approved_home.join(".config");
-        if xdg.as_deref().is_some_and(|value| {
-            !value.is_empty() && value != default_xdg.as_os_str()
-        }) {
-            return Err(unsupported());
+        match xdg.as_deref() {
+            None => Ok(XdgSelection::Unset),
+            Some(value) if value.is_empty() => Ok(XdgSelection::Empty),
+            Some(value) if value == default_xdg.as_os_str() => Ok(XdgSelection::ExplicitDefault),
+            Some(_) => Err(unsupported()),
         }
-        Ok(())
     }
 
     fn observe(reader: &Reader, cancel: &Cancel) -> Result<[Observation; 3]> {
@@ -381,6 +399,10 @@ impl UserSourceAbsence {
     ) -> Result<Self> {
         check_cancel(cancel)?;
         Self::check_environment(approved_home, environment)?;
+        Self::capture_home(approved_home, cancel)
+    }
+
+    fn capture_home(approved_home: &Path, cancel: &Cancel) -> Result<Self> {
         let directory = open_root(approved_home)?;
         let reader = Reader {
             root: approved_home.to_path_buf(),
@@ -401,11 +423,12 @@ impl UserSourceAbsence {
         cancel: &Cancel,
     ) -> Result<()> {
         check_cancel(cancel)?;
-        let unsupported_is_stale = |error: Failure| {
-            if error.code == ErrorCode::Unsupported as i32 { stale() } else { error }
-        };
-        Self::check_environment(&self.reader.root, environment).map_err(unsupported_is_stale)?;
-        let observe = || Self::observe(&self.reader, cancel).map_err(unsupported_is_stale);
+        Self::check_environment(&self.reader.root, environment).map_err(ambient_stale)?;
+        self.recheck_home(cancel)
+    }
+
+    fn recheck_home(&self, cancel: &Cancel) -> Result<()> {
+        let observe = || Self::observe(&self.reader, cancel).map_err(ambient_stale);
         if observe()? != self.observations || observe()? != self.observations {
             return Err(stale());
         }
@@ -647,6 +670,82 @@ impl SystemSourceAbsence {
     }
 }
 
+#[cfg(unix)]
+fn ambient_stale(error: Failure) -> Failure {
+    if error.code == ErrorCode::Unsupported as i32 { stale() } else { error }
+}
+
+/// Combined absence evidence for an approved home and an independently
+/// attested Git installation. A trusted internal caller supplies a new
+/// environment snapshot at each invocation of the sampler. Do not persist the
+/// snapshot or expose its values. The filesystem checks use the same accepted
+/// environment selection and recheck it at both ends of each observation.
+/// This evidence still needs the repository-specific policy and observations.
+#[cfg(unix)]
+pub(crate) struct AmbientSourceAbsence {
+    user: UserSourceAbsence,
+    system: SystemSourceAbsence,
+    xdg: XdgSelection,
+}
+
+#[cfg(unix)]
+impl AmbientSourceAbsence {
+    pub(crate) fn capture<I>(
+        approved_home: &Path,
+        executable: &Path,
+        layout: Option<&AttestedSystemLayout>,
+        mut sample: impl FnMut() -> I,
+        cancel: &Cancel,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = (OsString, OsString)>,
+    {
+        check_cancel(cancel)?;
+        let layout = layout.ok_or_else(unsupported)?;
+        if executable.as_os_str() != layout.executable.as_os_str() {
+            return Err(unsupported());
+        }
+        let xdg = UserSourceAbsence::check_environment(approved_home, sample())?;
+        let user = UserSourceAbsence::capture_home(approved_home, cancel)?;
+        let system = SystemSourceAbsence::capture(executable, Some(layout), cancel)?;
+        user.recheck_home(cancel)?;
+        let proof = Self { user, system, xdg };
+        proof.check_sample(sample(), cancel)?;
+        Ok(proof)
+    }
+
+    fn check_sample(
+        &self,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        check_cancel(cancel)?;
+        let xdg = UserSourceAbsence::check_environment(&self.user.reader.root, environment)
+            .map_err(ambient_stale)?;
+        if xdg != self.xdg {
+            return Err(stale());
+        }
+        check_cancel(cancel)
+    }
+
+    pub(crate) fn recheck<I>(
+        &self,
+        executable: &Path,
+        layout: Option<&AttestedSystemLayout>,
+        mut sample: impl FnMut() -> I,
+        cancel: &Cancel,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (OsString, OsString)>,
+    {
+        self.check_sample(sample(), cancel)?;
+        self.user.recheck_home(cancel)?;
+        self.system.recheck(executable, layout, cancel)?;
+        self.user.recheck_home(cancel)?;
+        self.check_sample(sample(), cancel)
+    }
+}
+
 /// Observe only the fixed local config file in an already resolved, ordinary
 /// Git metadata root. No arbitrary metadata paths, includes, Git invocation,
 /// interpretation of effective config, or authorization. Source config may
@@ -840,6 +939,85 @@ mod tests {
 
         let (_sender, stopped) = tokio::sync::watch::channel(true);
         assert!(matches!(proof.recheck(&binary, Some(&layout), &stopped),
+            Err(f) if f.code == ErrorCode::Canceled as i32));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambient_sources_require_stable_environment_and_both_absence_scopes() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let system = root.join("system");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&system).unwrap();
+        let executable = root.join("git");
+        let bytes = b"fixture executable identity";
+        fs::write(&executable, bytes).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let layout = AttestedSystemLayout {
+            executable: executable.clone(),
+            executable_sha256: Sha256::digest(bytes).into(),
+            config: SystemSourcePath { anchor: system.clone(), key: b"gitconfig".to_vec() },
+            attributes: SystemSourcePath { anchor: system.clone(), key: b"gitattributes".to_vec() },
+        };
+        let (_sender, cancel) = tokio::sync::watch::channel(false);
+        let sample = || vec![("HOME".into(), home.clone().into_os_string())];
+        let with_var = |name: &str, value: OsString| {
+            let mut env = sample();
+            env.push((name.into(), value));
+            env
+        };
+        let capture = || AmbientSourceAbsence::capture(&home, &executable, Some(&layout), sample, &cancel);
+        let mtime = fs::metadata(&executable).unwrap().modified().unwrap();
+        let proof = capture().unwrap();
+        proof.recheck(&executable, Some(&layout), sample, &cancel).unwrap();
+        assert_eq!(fs::read(&executable).unwrap(), bytes);
+        assert_eq!(fs::metadata(&executable).unwrap().modified().unwrap(), mtime);
+
+        assert!(matches!(AmbientSourceAbsence::capture(&home, &executable, None, sample, &cancel),
+            Err(f) if f.code == ErrorCode::Unsupported as i32));
+        for key in ["GIT_CONFIG_COUNT", "LD_PRELOAD", "dyld_insert_libraries",
+            "LIBPATH", "SHLIB_PATH", "GLIBC_TUNABLES"] {
+            let inject = || with_var(key, OsString::new());
+            assert!(matches!(AmbientSourceAbsence::capture(&home, &executable, Some(&layout),
+                inject, &cancel), Err(f) if f.code == ErrorCode::Unsupported as i32));
+            assert!(matches!(proof.recheck(&executable, Some(&layout), inject, &cancel),
+                Err(f) if f.code == ErrorCode::StaleContext as i32));
+        }
+
+        // An equivalent default XDG directory selected differently is a
+        // change to the original snapshot, including during final sampling.
+        let mut calls = 0;
+        let changing = || {
+            calls += 1;
+            if calls == 1 { sample() } else {
+                with_var("XDG_CONFIG_HOME", home.join(".config").into_os_string())
+            }
+        };
+        assert!(matches!(AmbientSourceAbsence::capture(&home, &executable, Some(&layout),
+            changing, &cancel), Err(f) if f.code == ErrorCode::StaleContext as i32));
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        assert!(matches!(proof.recheck(&executable, Some(&layout), || {
+            calls += 1;
+            if calls == 1 { sample() } else { with_var("LD_LIBRARY_PATH", OsString::new()) }
+        }, &cancel), Err(f) if f.code == ErrorCode::StaleContext as i32));
+        assert_eq!(calls, 2);
+
+        for path in [home.join(".gitconfig"), system.join("gitattributes")] {
+            fs::write(&path, b"fixture").unwrap();
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
+            assert!(matches!(proof.recheck(&executable, Some(&layout), sample, &cancel),
+                Err(f) if f.code == ErrorCode::StaleContext as i32));
+            assert_eq!(fs::read(&path).unwrap(), b"fixture");
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+            fs::remove_file(path).unwrap();
+        }
+        let (_sender, stopped) = tokio::sync::watch::channel(true);
+        assert!(matches!(proof.recheck(&executable, Some(&layout), sample, &stopped),
             Err(f) if f.code == ErrorCode::Canceled as i32));
     }
 
