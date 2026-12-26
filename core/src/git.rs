@@ -39,15 +39,68 @@ struct StagedCapture {
 // Local config grammar/policy evidence only. This is neither the
 // effective configuration nor a permission to read worktree bytes or write.
 // No Debug/Clone/serialization of the observation, which can contain secrets.
-struct CheckedLocalConfig(crate::worktree_capture::LocalConfigObservation);
+struct CheckedLocalConfig(crate::worktree_capture::LocalConfigObservation,crate::worktree_policy::LocalPolicy);
 // Internal observation, not an effective-config certificate. No live target
 // bytes, no display or IPC serialization, no write authorization.
 struct CheckedWorktreeCandidate {
-    key:Vec<u8>, snapshot_id:String, identity:[(u64,u64);3],
+    key:Vec<u8>, snapshot_id:String, identity:[(u64,u64);3], index_oid:String,
     index_blob:selection::Blob, config:CheckedLocalConfig,
     attributes:crate::worktree_capture::AttributeAbsence,
 }
 
+// Byte comparisons only under the isolated candidate profile. In particular,
+// equal bytes do not mean Git's ambient status is clean. Never use these
+// internal results as a selection/write plan or publish raw bytes via IPC.
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum RawModeEvidence { VerifiedUnix, WindowsByteOnly }
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum RawMetadataReason { MissingOrUnresolved, Mode, Binary, OversizedLines }
+struct CheckedRawPair {
+    candidate:CheckedWorktreeCandidate,
+    reader:crate::worktree_capture::Reader,
+    live:crate::worktree_capture::Observation,
+    mode:RawModeEvidence,
+}
+enum RawWorktreeComparison {
+    EqualBytes(RawModeEvidence),
+    MetadataOnly(RawMetadataReason),
+    Text(CheckedRawPair),
+}
+enum RawDisposition {
+    Equal(RawModeEvidence), Metadata(RawMetadataReason), Text(RawModeEvidence),
+}
+fn classify_raw_pair(index:&selection::Blob,live:&crate::worktree_capture::Observation,
+    policy:crate::worktree_policy::LocalPolicy)->Result<RawDisposition>{
+    use crate::worktree_capture::Body;
+    let (index_mode,before)=match index{
+        selection::Blob::Regular{mode,bytes} if matches!(*mode,0o100644|0o100755)=>(*mode,bytes.as_slice()),
+        _=>return Err(unsupported()),
+    };
+    let (live_mode,after)=match &live.body{
+        Body::Regular{mode,bytes}=>(*mode,bytes.as_slice()),
+        // Neither absence of the leaf nor a missing ancestor is an empty
+        // blob or authority to present a deletion.
+        Body::Missing=>return Ok(RawDisposition::Metadata(RawMetadataReason::MissingOrUnresolved)),
+    };
+    let mode=match (policy.filemode,live_mode){
+        (Some(_),Some(m)) if m&0o7000==0&&(m&0o111==0||m&0o100!=0)&&
+            (if m&0o100!=0{0o100755}else{0o100644})==index_mode=>RawModeEvidence::VerifiedUnix,
+        // Never infer executable mode on Windows. Only a regular 100644
+        // index object with explicit local filemode=false permits a byte-only
+        // observation. No synthetic live mode or write intent is produced.
+        (Some(false),None) if cfg!(windows)&&index_mode==0o100644=>RawModeEvidence::WindowsByteOnly,
+        _=>return Ok(RawDisposition::Metadata(RawMetadataReason::Mode)),
+    };
+    if before==after{return Ok(RawDisposition::Equal(mode));}
+    if before.contains(&0)||after.contains(&0){
+        return Ok(RawDisposition::Metadata(RawMetadataReason::Binary));
+    }
+    if [before,after].iter().any(|b|b.split_inclusive(|c|*c==b'\n').enumerate()
+        .any(|(i,line)|i>=100_000||line.len()>64*1024)){
+        return Ok(RawDisposition::Metadata(RawMetadataReason::OversizedLines));
+    }
+    Ok(RawDisposition::Text(mode))
+}
 enum PreviewContent { Rows(Vec<FilePreviewLine>), Metadata(&'static str) }
 // One immutable, presentation-only cache per open context. FilePreviewLine
 // contains masked/truncated display content, never raw blob bytes or a patch.
@@ -512,7 +565,7 @@ impl Git {
         let (code,records)=self.run_child(self.command(Some(scratch.path()),&args),
             Some(bytes.to_vec()),cancel.clone(),Duration::from_secs(15),true,None,MAX_CONFIG_BYTES).await?;
         if code!=Some(0){return Err(unsupported());}
-        worktree_policy::check_config(&records).map_err(|e|match e{
+        let policy=worktree_policy::check_config(&records).map_err(|e|match e{
             PolicyError::Limit=>limited(),
             _=>unsupported(),
         })?;
@@ -522,7 +575,7 @@ impl Git {
             Ok::<_,Failure>(observed)
         }).await.map_err(|_|failed())??;
         if *cancel.borrow(){return Err(canceled());}
-        Ok(CheckedLocalConfig(observed))
+        Ok(CheckedLocalConfig(observed,policy))
     }
 
     /// Internal candidate only: bind a regular index blob to a row from the
@@ -687,8 +740,63 @@ impl Git {
             Ok::<_,Failure>((config,attributes))
         }).await.map_err(|_|failed())??;
         if *cancel.borrow(){return Err(canceled());}
+        let index_oid=cap.list.files.iter().find(|row|row.path_key.as_slice()==key)
+            .ok_or_else(unsupported)?.new_oid.clone();
         Ok(CheckedWorktreeCandidate{key:key.to_vec(),snapshot_id:cap.list.snapshot_id.clone(),
-            identity:cap.identity,index_blob,config,attributes})
+            identity:cap.identity,index_oid,index_blob,config,attributes})
+    }
+
+    /// Development-only raw byte comparison for an already verified staged
+    /// candidate. No Git command interprets live bytes, no scratch file or
+    /// object is created from them, no diffs/plans are exposed to production.
+    async fn observe_worktree_raw_comparison(&self,ctx:&Context,cap:&StagedCapture,
+        candidate:CheckedWorktreeCandidate,cancel:Cancel)->Result<RawWorktreeComparison>{
+        use crate::worktree_capture::Reader;
+        let reject=||failure(ErrorCode::StaleContext,"工作区比较观察已过期，请重新读取");
+        if candidate.snapshot_id!=cap.list.snapshot_id||candidate.identity!=cap.identity{
+            return Err(reject());
+        }
+        let row=cap.list.files.iter().find(|r|r.path_key.as_slice()==candidate.key.as_slice()).ok_or_else(||reject())?;
+        let mode=match &candidate.index_blob{
+            selection::Blob::Regular{mode,..}=>*mode,_=>return Err(unsupported()),
+        };
+        if row.new_oid!=candidate.index_oid||row.new_mode!=mode{return Err(reject());}
+        // The original observation is consumed once; it cannot silently be
+        // reused with a different index capture or path.
+        let check_cancel=cancel.clone();
+        let candidate=tokio::task::spawn_blocking(move ||{
+            candidate.config.0.recheck(&check_cancel)?;candidate.attributes.recheck(&check_cancel)?;
+            Ok::<_,Failure>(candidate)
+        }).await.map_err(|_|failed())??;
+        Self::verify_private_index_copy(cap,&cancel).await?;
+        self.verify_staged_capture(ctx,cap,&cancel).await?;
+        let root=PathBuf::from(ctx.repo.root.as_str());
+        let git_dir=PathBuf::from(ctx.repo.git_dir.as_str());
+        let common_dir=PathBuf::from(ctx.repo.common_dir.as_str());
+        let observe_cancel=cancel.clone();
+        let (candidate,reader,live)=tokio::task::spawn_blocking(move ||{
+            candidate.config.0.recheck(&observe_cancel)?;candidate.attributes.recheck(&observe_cancel)?;
+            let reader=Reader::open(&root,&git_dir,&common_dir)?;
+            reader.require_bound_identity(candidate.identity)?;
+            let live=reader.capture(&candidate.key,&observe_cancel)?;
+            candidate.config.0.recheck(&observe_cancel)?;candidate.attributes.recheck(&observe_cancel)?;
+            Ok::<_,Failure>((candidate,reader,live))
+        }).await.map_err(|_|failed())??;
+        Self::verify_private_index_copy(cap,&cancel).await?;
+        self.verify_staged_capture(ctx,cap,&cancel).await?;
+        let check_cancel=cancel.clone();
+        let (candidate,reader,live)=tokio::task::spawn_blocking(move ||{
+            reader.require_bound_identity(candidate.identity)?;
+            reader.recheck(&candidate.key,&live,&check_cancel)?;
+            candidate.config.0.recheck(&check_cancel)?;candidate.attributes.recheck(&check_cancel)?;
+            Ok::<_,Failure>((candidate,reader,live))
+        }).await.map_err(|_|failed())??;
+        if *cancel.borrow(){return Err(canceled());}
+        match classify_raw_pair(&candidate.index_blob,&live,candidate.config.1)?{
+            RawDisposition::Equal(mode)=>Ok(RawWorktreeComparison::EqualBytes(mode)),
+            RawDisposition::Metadata(reason)=>Ok(RawWorktreeComparison::MetadataOnly(reason)),
+            RawDisposition::Text(mode)=>Ok(RawWorktreeComparison::Text(CheckedRawPair{candidate,reader,live,mode})),
+        }
     }
 
     /// HEAD vs index, not a write authorization.
@@ -1212,6 +1320,118 @@ mod tests {
         assert!(is_oid(&"0".repeat(64), 64));
         assert!(!is_oid("--all", 40));
         assert!(!is_oid(&"a".repeat(40), 64));
+    }
+
+    #[tokio::test]
+    async fn raw_worktree_comparison_reads_only_verified_bytes_and_degrades(){
+        use crate::worktree_capture::Body;
+        use std::{collections::BTreeMap,fs,process::Command as FixtureCommand,time::SystemTime};
+        let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d|d.join(if cfg!(windows){"git.exe"}else{"git"}))
+            .find(|p|p.is_file()).unwrap().canonicalize().unwrap();
+        let fixture_git=|root:&Path,args:&[&str]|{
+            let mut cmd=FixtureCommand::new(&exe);
+            for (k,_) in std::env::vars_os(){
+                if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}
+            }
+            assert!(cmd.current_dir(root).args(["-c","maintenance.auto=false","-c","gc.auto=0"])
+                .env("GIT_CONFIG_NOSYSTEM","1")
+                .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
+                .env("GIT_ATTR_NOSYSTEM","1").env("GIT_OPTIONAL_LOCKS","0")
+                .args(args).output().unwrap().status.success());
+        };
+        type Snapshot=BTreeMap<PathBuf,Option<(Vec<u8>,SystemTime)>>;
+        fn snapshot(root:&Path)->Snapshot{
+            fn walk(root:&Path,dir:&Path,out:&mut Snapshot){
+                for e in fs::read_dir(dir).unwrap(){
+                    let e=e.unwrap();let path=e.path();
+                    let rel=path.strip_prefix(root).unwrap().to_path_buf();
+                    if e.file_type().unwrap().is_dir(){out.insert(rel,None);walk(root,&path,out);}
+                    else{out.insert(rel,Some((fs::read(&path).unwrap(),fs::metadata(&path).unwrap().modified().unwrap())));}
+                }
+            }
+            let mut out=Snapshot::new();walk(root,root,&mut out);out
+        }
+        let (_sender,cancel)=watch::channel(false);
+        let git=Git::probe(exe.to_str().unwrap(),cancel.clone()).await.unwrap();
+        for format in ["sha1","sha256"]{
+            let root=tempfile::tempdir().unwrap();let dir=root.path();
+            fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
+            fixture_git(dir,&["config","--local","--replace-all","core.autocrlf","false"]);
+            fixture_git(dir,&["config","--local","--replace-all","core.filemode",
+                if cfg!(windows){"false"}else{"true"}]);
+            fs::create_dir(dir.join("nested")).unwrap();
+            let key="nested/-[literal] 中文.txt";let file=dir.join(key);
+            let index_bytes=b"old\r\nlast\n";
+            fs::write(&file,index_bytes).unwrap();
+            fixture_git(dir,&["--literal-pathspecs","add","--",key]);
+            let ctx=git.open(dir.to_str().unwrap(),true,cancel.clone()).await.unwrap();
+            let cap=git.capture_staged(&ctx,&ctx.repo.tree_id,cancel.clone()).await.unwrap();
+            let live_bytes=b"new\r\nlast";
+            fs::write(&file,live_bytes).unwrap();
+            let before=snapshot(dir);
+            let candidate=git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await.unwrap();
+            let comparison=git.observe_worktree_raw_comparison(&ctx,&cap,candidate,cancel.clone()).await.unwrap();
+            let RawWorktreeComparison::Text(pair)=comparison else{panic!("expected raw byte pair")};
+            assert!(matches!(&pair.candidate.index_blob,selection::Blob::Regular{mode:0o100644,bytes}
+                if bytes.as_slice()==index_bytes.as_slice()));
+            assert!(matches!(&pair.live.body,Body::Regular{bytes,..} if bytes.as_slice()==live_bytes.as_slice()));
+            assert!(if cfg!(windows){matches!(pair.mode,RawModeEvidence::WindowsByteOnly)}
+                else{matches!(pair.mode,RawModeEvidence::VerifiedUnix)});
+            pair.reader.recheck(key.as_bytes(),&pair.live,&cancel).unwrap();
+            assert_eq!(snapshot(dir),before);
+
+            // The retained, short-lived observation is invalid after a
+            // source byte replacement, and cannot certify a fresh comparison.
+            fs::write(&file,index_bytes).unwrap();
+            assert!(pair.reader.recheck(key.as_bytes(),&pair.live,&cancel).is_err());
+            let before=snapshot(dir);
+            let candidate=git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await.unwrap();
+            assert!(matches!(git.observe_worktree_raw_comparison(&ctx,&cap,candidate,cancel.clone()).await.unwrap(),
+                RawWorktreeComparison::EqualBytes(_)));
+            assert_eq!(snapshot(dir),before);
+
+            for (payload,reason) in [(b"binary\0value".to_vec(),RawMetadataReason::Binary),
+                (vec![b'x';64*1024+1],RawMetadataReason::OversizedLines)]{
+                fs::write(&file,&payload).unwrap();let before=snapshot(dir);
+                let candidate=git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await.unwrap();
+                assert!(matches!(git.observe_worktree_raw_comparison(&ctx,&cap,candidate,cancel.clone()).await.unwrap(),
+                    RawWorktreeComparison::MetadataOnly(r) if r==reason));
+                assert_eq!(snapshot(dir),before);
+            }
+            fs::remove_file(&file).unwrap();let before=snapshot(dir);
+            let candidate=git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await.unwrap();
+            assert!(matches!(git.observe_worktree_raw_comparison(&ctx,&cap,candidate,cancel.clone()).await.unwrap(),
+                RawWorktreeComparison::MetadataOnly(RawMetadataReason::MissingOrUnresolved)));
+            assert_eq!(snapshot(dir),before);
+
+            fs::write(&file,b"").unwrap();let before=snapshot(dir);
+            let candidate=git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await.unwrap();
+            assert!(matches!(git.observe_worktree_raw_comparison(&ctx,&cap,candidate,cancel.clone()).await.unwrap(),
+                RawWorktreeComparison::Text(pair) if matches!(&pair.live.body,Body::Regular{bytes,..} if bytes.is_empty())));
+            assert_eq!(snapshot(dir),before);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&file,fs::Permissions::from_mode(0o755)).unwrap();
+                let before=snapshot(dir);
+                let candidate=git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await.unwrap();
+                assert!(matches!(git.observe_worktree_raw_comparison(&ctx,&cap,candidate,cancel.clone()).await.unwrap(),
+                    RawWorktreeComparison::MetadataOnly(RawMetadataReason::Mode)));
+                assert_eq!(snapshot(dir),before);
+                assert_eq!(fs::metadata(&file).unwrap().permissions().mode()&0o7777,0o755);
+                fs::set_permissions(&file,fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            // The checked source config must still be the same before
+            // acquiring the live file; failed evidence cannot be reused.
+            let candidate=git.observe_worktree_candidate_attributes(&ctx,&cap,key.as_bytes(),cancel.clone()).await.unwrap();
+            let path=dir.join(".git/config");let mut config=fs::read(&path).unwrap();
+            config.extend_from_slice(b"\n[core]\n autocrlf = true\n");fs::write(&path,&config).unwrap();
+            let before=snapshot(dir);
+            assert!(matches!(git.observe_worktree_raw_comparison(&ctx,&cap,candidate,cancel.clone()).await,
+                Err(f) if f.code==ErrorCode::StaleContext as i32));
+            assert_eq!(snapshot(dir),before);
+        }
     }
 
     #[tokio::test]

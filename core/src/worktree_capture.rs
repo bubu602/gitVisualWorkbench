@@ -140,6 +140,13 @@ impl Reader {
         }
         Ok(dir)
     }
+    /// A future raw comparison must be pinned to the same ordinary root
+    /// and single metadata identity as its verified staged capture.
+    pub(crate) fn require_bound_identity(&self,expected:[(u64,u64);3])->Result<()>{
+        if expected[1]!=expected[2]||self.root_id!=expected[0]||self.protected.len()!=1||
+            self.protected[0].1!=expected[1]{return Err(stale());}
+        self.root_checked()?;Ok(())
+    }
     fn is_protected(&self,identity:Identity)->bool{self.protected.iter().any(|(_,x)|*x==identity)}
     fn read_once(&self,key:&[u8],parts:&[OsString],byte_limit:u64,absent_only:bool,
         scan:&mut usize,cancel:&Cancel)->Result<Observation>{

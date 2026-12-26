@@ -13,15 +13,20 @@ pub(crate) const ATTRS:[&[u8];7]=[b"diff",b"filter",b"text",b"eol",b"working-tre
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(crate) enum PolicyError { Malformed, Limit, Unsupported }
 
+/// Local-only explicit mode setting. Absent is not inferred from platform
+/// defaults or ignored global/system settings.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) struct LocalPolicy { pub(crate) filemode:Option<bool> }
+
 /// Interpret only NUL records from a *verified isolated* config observation
 /// equivalent to `git config --local --no-includes --null --list`. This
 /// intentionally rejects even a repeated identical autocrlf value, no explicit
 /// false value, include/if directives, alternate attributes, and conversion
 /// settings. It does not guess the effect of ignored user/system configs.
-pub(crate) fn check_config(records:&[u8])->Result<(),PolicyError>{
+pub(crate) fn check_config(records:&[u8])->Result<LocalPolicy,PolicyError>{
     if records.len()>MAX_CONFIG_BYTES{return Err(PolicyError::Limit);}
     let body=records.strip_suffix(&[0]).ok_or(PolicyError::Malformed)?;
-    let mut explicit_false=false;
+    let mut explicit_false=false;let mut filemode=None;
     for (i,rec) in body.split(|b|*b==0).enumerate(){
         if i>=MAX_RECORDS{return Err(PolicyError::Limit);}
         // Bare config key (implicit boolean) and unusual subsection syntax
@@ -37,6 +42,10 @@ pub(crate) fn check_config(records:&[u8])->Result<(),PolicyError>{
             if explicit_false||value!=b"false"{return Err(PolicyError::Unsupported);}
             explicit_false=true;
         }
+        if key==b"core.filemode"{
+            let value=match value{b"true"=>true,b"false"=>false,_=>return Err(PolicyError::Unsupported)};
+            if filemode.replace(value).is_some(){return Err(PolicyError::Unsupported);}
+        }
         if matches!(key.as_slice(),b"core.attributesfile"|b"core.eol"|b"core.safecrlf"|
             b"extensions.worktreeconfig"|b"core.worktree")||key.starts_with(b"include.")||
             key.starts_with(b"includeif.")||key.starts_with(b"filter."){
@@ -44,7 +53,7 @@ pub(crate) fn check_config(records:&[u8])->Result<(),PolicyError>{
         }
     }
     if !explicit_false{return Err(PolicyError::Unsupported);}
-    Ok(())
+    Ok(LocalPolicy{filemode})
 }
 
 /// Require the exact raw path and one distinct result for every requested
@@ -105,6 +114,20 @@ mod tests{
             (b"text",b"set"),(b"eol",b"lf"),(b"ident",b"set"),(b"crlf",b"auto"),
             (b"working-tree-encoding",b"UTF-16LE")]{
             assert_eq!(raw_candidate(KEY,CONFIG,&attrs(Some((attr,value)))),Err(PolicyError::Unsupported));
+        }
+    }
+    #[test]
+    fn local_filemode_must_be_explicit_and_unambiguous(){
+        assert!(check_config(CONFIG).ok().is_some_and(|p|p.filemode.is_none()));
+        for pair in [ (b"true".as_slice(),true),(b"false".as_slice(),false) ]{
+            let mut config=CONFIG.to_vec();config.extend_from_slice(b"core.filemode\n");
+            config.extend_from_slice(pair.0);config.push(0);
+            assert!(check_config(&config).ok().is_some_and(|p|p.filemode==Some(pair.1)));
+        }
+        for bad in [b"core.filemode\ntrue\0core.filemode\ntrue\0".as_slice(),
+            b"core.filemode\nfalse\0core.filemode\ntrue\0",b"core.filemode\n1\0"]{
+            let mut config=CONFIG.to_vec();config.extend_from_slice(bad);
+            assert!(matches!(check_config(&config),Err(PolicyError::Unsupported)));
         }
     }
     #[test]

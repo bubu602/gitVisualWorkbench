@@ -82,6 +82,7 @@ jobs:
           python tests/verify_local_config.py
           python tests/verify_local_config_policy.py
           python tests/verify_private_attribute_candidate.py
+          python tests/verify_raw_worktree_pair.py
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.3'
