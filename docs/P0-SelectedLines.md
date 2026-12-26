@@ -119,3 +119,14 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - 先在独立临时 SHA-1/SHA-256 fixture 观察实际 Git `ls-files --stage --debug --sparse -z`：intent-to-add 和真实暂存空文件拥有相同空 blob ID，不能仅凭 mode、OID 或 stage 0 推断成员可用；assume-unchanged、skip-worktree 同样须排除。只查询复制到私有 bare 目录的索引，源对象只读 alternate；使用 literal pathspec，检查完整原始路径；真实冲突有多条记录。恶意 live filter 哨兵未执行，源文件字节及 mtime 不变。独立 `tests/verify_worktree_member.py` 本机双格式通过并进入三平台 CI。
 - 新增纯解析 `core/src/worktree_member.rs`，仅接受已成功取得、完整且有界的单条精确路径记录：40/64 位小写十六进制非零 OID、常规 100644/100755、stage 0、五行已知 debug 结构、flags 精确为 0。拒绝 ITA、skip-worktree、assume-unchanged、任何未知 flags、冲突、多记录、缺失、特殊模式、路径不符及格式变化。不从空 blob 或缓存 stat 推断当前文件。debug 格式不是稳定 Git 协议，未知版本/格式必须降级而非猜测。单次原始路径 4096 B、响应 16 KiB；单元测试覆盖原始 Tab/LF/非 UTF-8 名、两种 OID 长度、截断、重复、非零 flags 与错误模式。
 - 这只是内部纯解析门禁：调用方仍必须先完成私有索引归属/状态、锁及 HEAD 前后复核，受监督的有界子进程取得精确成功输出；确保稀疏/拆分索引、权限/配置/属性、对象存在性/类型和工作树模式安全，且将路径来源绑定真实清单。缺失不等于工作区删除，成功不等于工作区字节安全或写授权。没有加入任何 IPC、读取实际工作区文件或生产写入；本机未安装 Rust/Qt 工具链，等待下一轮完整 CI。
+
+
+### CI #37 验证证据（私有索引精确成员解析）
+
+[CI #37](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352)（`30632bb4`、attempt 1）12/12 成功，三平台实际 Rust 日志两项成员解析测试与 SHA-1/SHA-256 独立 Git 探针均明确通过；9 组安装 18 轮继续通过正常暂存工作区导航、过期清除、快照不变及卸载。完整实测见 [P0-Acceptance](P0-Acceptance.md)。这仍不是完整工作树策略或生产写入验收。
+
+### 将精确成员门禁连接到私有暂存快照（待 CI）
+
+- 新增内部 `Git::observe_staged_member`，只接受同一次 `StagedCapture` 的真实普通新增/修改行、32 MiB 有界私有索引副本及完整原始 key；初始跨平台 argv 子集仅无损 UTF-8、无空/点/点点/.git 成分及反斜杠、冒号。不是通用已跟踪文件清单；缺失行、未改变文件、特殊类型或非 UTF-8 路径拒绝，不把缺失当删除。命令用固定 argv 和 literal pathspec，私有目录运行，不将源索引交给 Git；16 KiB stdout、15 秒受监督取消及错误/警告拒绝。成员 mode/OID 与真实行必须精确匹配，再复用既有对象类型、4 MiB 长度及 SHA-1/SHA-256 对象哈希验证。前后复核 index digest、HEAD、目录身份和锁；只返回短期内部对象字节，不读 live worktree、不缓存/序列化，不开放 IPC 或写入。
+- 新增 Rust 测试使用独立临时 SHA-1/SHA-256 未出生仓库：带前导短横和 literal 特殊字符的中文路径、真实空文件、ITA/assume-unchanged/skip-worktree、恶意 live filter、不同的有效 OID 替换、锁保留、预制 index 改变后 stale、完整文件字节/mtime 不变。仍缺工作树捕获与实际有效配置/属性连接、一般已跟踪文件清单、对象与工作树联合复核、授权和事务恢复。本地没有 Rust/Qt 工具链，编译与新 Rust 测试待 CI。
+- 独立 `verify_worktree_member.py` 延伸：实际私有 diff 行 OID/mode 与精确成员匹配、取 blob 验证类型及无过滤哈希、真实空字节和不同 live 字节不混淆；Git 2.56.1 本地 SHA-1/SHA-256 均通过，源快照字节/mtime 不变及 filter 哨兵未执行。保留原有冲突、flags 和 ITA 测试。下一步须先实现受限的实际配置/属性采集与全路径安全验证，再组合原始工作区比较，始终禁写。

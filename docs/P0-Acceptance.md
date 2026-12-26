@@ -193,3 +193,27 @@ Windows 百万分页 P95 135/134 ms，未达到 100 ms 建议目标；macOS 跨�
 
 - 同平台三个规模的报告包 SHA-256 一致：Linux `bce61f6e98e2cc20f609da11b603072f48093910823b3fa448910f29e70b0911`，macOS `0dfecb83276827d0b00c3cb660fd874e41efef9bca2fc60415df14ac4ac6ab17`，Windows `c7a947b9943022edd3771136724d00fffea5771f515b65dd465ba97d5ff0db33`。报告属于特定 runner 架构（Linux/Windows x64、macOS arm64）。
 - Windows 百万 IPC P95 119 ms，20k 217 ms；macOS 百万 147 ms、最长心跳 593 ms（20k transition）。仍未达 100 ms 交互建议值；不能宣称真实输入、复杂 DAG、正式签名、升级回滚、完整 P0 性能/恢复或写事务通过。
+
+
+## CI #37 私有索引精确成员解析门禁（2026-12-26）
+
+[CI #37](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352) PR head `30632bb4bca034f20852037ff747076e2eebbcb00cdf8cc83d34bd25d83211de`，attempt 1 全量 12/12 success。逐项读实际 job 日志核对 checkout 目标、Rust 各 target、Python 探针、Qt/CTest、打包与独立安装；Windows/macOS/Linux Rust 分别 47/50/52 项通过、0 失败（25+14+6+2 / 26+16+6+2 / 28+16+6+2），三平台 CTest 均 1/1 通过。新增 `worktree_member::tests::raw_key_regular_stage_zero_and_full_object_format` 与 `rejects_missing_flags_conflicts_modes_and_ambiguous_output` 均实际通过；独立 SHA-1/SHA-256 CLI probe 在每平台均输出 PASS（真实空 blob、ITA、flags、冲突、字节/mtime 不变及 filter 哨兵）。该门禁是纯解析及独立 fixture 的证明，尚未接入实际工作区读取。
+
+9 个独立安装均有同一完整 head、attempt 1 的未过期报告 artifact，逐一解析安装 job 实际输出的报告 JSON：18 轮全部 `passed=true`，指定完整 commit count、25 实际历史页请求、5000 展示行、正常工作区入口/过期时序并达到 `staged_workspace_stale`；9/9 `repository_unchanged=true`、`install_uninstall_verified=true`。三个预览包 artifact 均存在，同平台三个规模报告的实际包 SHA-256 相同。
+
+以下为同一规模两轮各指标最差值；分页 P95 为 25 次实际 IPC 最近秩后取两轮较大者。RSS 是采样峰值，心跳类别仅作区分，不推断单一原因。UI entry/stale 是安装烟测驱动时序，不等同真实用户输入延迟。
+
+| 系统 | 提交数 | 索引 ms | 首批 IPC ms | 分页 P95 ms | 历史预览首/次页 ms | 暂存预览首/次页 ms | 常规入口/过期 ms | UI+core MiB | 全树 MiB | 心跳峰值 ms / 类别 | 验收 artifact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Linux | 20000 | 198 | 21 | 25 | 100 / 14 | 135 / 139 | 143 / 67 | 55.68 | 61.84 | 25 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352/artifacts/17910672199) |
+| Linux | 100000 | 783 | 22 | 24 | 99 / 13 | 133 / 138 | 136 / 67 | 55.90 | 93.56 | 72 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352/artifacts/17911390170) |
+| Linux | 1000000 | 9377 | 20 | 28 | 100 / 14 | 139 / 171 | 140 / 68 | 55.74 | 425.99 | 89 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352/artifacts/17910458798) |
+| macOS | 20000 | 348 | 39 | 88 | 226 / 30 | 297 / 279 | 332 / 144 | 128.05 | 130.38 | 362 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352/artifacts/17911021658) |
+| macOS | 100000 | 1294 | 31 | 58 | 196 / 14 | 202 / 181 | 205 / 115 | 127.62 | 164.59 | 360 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352/artifacts/17910683206) |
+| macOS | 1000000 | 21842 | 101 | 101 | 254 / 35 | 337 / 303 | 289 / 138 | 126.88 | 505.98 | 536 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352/artifacts/17911201733) |
+| Windows | 20000 | 1012 | 267 | 173 | 600 / 73 | 766 / 772 | 748 / 352 | 107.76 | 129.75 | 177 / startup | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352/artifacts/17909869520) |
+| Windows | 100000 | 3459 | 120 | 125 | 542 / 71 | 1113 / 683 | 691 / 329 | 107.64 | 159.40 | 210 / startup | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352/artifacts/17910588287) |
+| Windows | 1000000 | 35510 | 116 | 132 | 476 / 62 | 637 / 648 | 642 / 305 | 107.27 | 492.20 | 160 / startup | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51943909352/artifacts/17911246531) |
+
+- 实际安装包 SHA-256：Linux `0e409247bd35a43d08557b1eb593885ec4eba24b11186c2037e092eae68bd915`，macOS `2825d36cf9664af090be599386e3eb8c10a1c43510d7c39da0331d56cd6358d7`，Windows `81a229d387d576324422d02f1de2a81c01ba89df4adf153923c1d51aff96ab0e`。Git 2.56.1（Windows 2.56.1.windows.2）、Linux/Windows x64、macOS arm64。
+- Windows 20k/100k/1M 分页 P95 分别 173/125/132 ms，macOS 1M 为 101 ms，仍超过 100 ms 交互建议；macOS 1M 最大心跳 536 ms，跨阶段。真实复杂 DAG、实际交互、写事务/恢复、生产签名均未验收。本轮不更改任何现有预算或安全门槛。

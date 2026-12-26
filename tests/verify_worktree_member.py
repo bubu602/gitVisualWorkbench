@@ -39,7 +39,7 @@ def verify(fmt):
         src, scratch = Path(source), Path(private)
         git(src, "init", "-q", "--template=", "-b", "main", f"--object-format={fmt}")
         git(src, "config", "core.autocrlf", "false")
-        names = ["[literal] 中文.txt", "empty", "intent", "assume", "skip", "executable"]
+        names = ["-[literal] 中文.txt", "empty", "intent", "assume", "skip", "executable"]
         for name in names:
             (src / name).write_bytes(b"" if name == "empty" else b"fixture\n")
         git(src, "add", "--", *[n for n in names if n not in ("intent", names[0])])
@@ -52,6 +52,7 @@ def verify(fmt):
         oid = git(src, "hash-object", "-w", "--stdin", input=b"conflict\n").stdout.strip()
         git(src, "update-index", "--index-info", input=b"100644 " + oid +
             b" 1\tconflict\n100644 " + oid + b" 2\tconflict\n100644 " + oid + b" 3\tconflict\n")
+        (src / names[0]).write_bytes(b"LIVE SECRET\n")
         (src / ".gitattributes").write_bytes(b"* filter=forbidden\n")
         git(src, "config", "filter.forbidden.clean", "echo unexpected > forbidden-filter-ran")
         git(src, "config", "filter.forbidden.required", "true")
@@ -71,6 +72,24 @@ def verify(fmt):
         intent = one_record(query("intent"), "intent", width)
         assert normal[0] == empty[0] == b"100644"
         assert normal[2:] == empty[2:] == (b"0", 0)
+        # Match the source of the Rust caller's staged row in the same
+        # private snapshot, not an arbitrary object ID or live path.
+        staged = git(scratch, "diff", "--cached", "--raw", "-z", "--no-abbrev",
+                     "--no-renames", "--no-ext-diff", "--no-textconv",
+                     "--no-color", "--ita-invisible-in-index",
+                     "--ignore-submodules=dirty", "--").stdout.split(b"\0")
+        for name, member, data in ((names[0], normal, b"fixture\n"), ("empty", empty, b"")):
+            key = name.encode("utf-8")
+            rows = [h for h, k in zip(staged[0::2], staged[1::2]) if k == key]
+            assert len(rows) == 1
+            fields = rows[0].split()
+            assert fields[1] == member[0] and fields[3] == member[1]
+            oid_text = member[1].decode("ascii")
+            assert git(scratch, "cat-file", "-t", oid_text).stdout.strip() == b"blob"
+            contents = git(scratch, "cat-file", "blob", oid_text).stdout
+            assert contents == data
+            assert git(scratch, "hash-object", "--stdin", input=contents).stdout.strip() == member[1]
+
         # ITA has same empty blob as a real tracked empty file; flags matter.
         assert intent[1] == empty[1] and intent[2] == b"0" and intent[3] & 0x20000000
         assert one_record(query("assume"), "assume", width)[3] & 0x8000
@@ -81,7 +100,7 @@ def verify(fmt):
         assert conflict.count(b"\tconflict\0") == 3
         assert file_snapshot(src) == before and not (src / "forbidden-filter-ran").exists()
         print(f"PASS {fmt}: exact private index membership, empty vs intent, flags, conflict, "
-              "source hashes/mtimes unchanged, filter not executed")
+              "staged row/blob hash binding, source hashes/mtimes unchanged, filter not executed")
 
 
 if __name__ == "__main__":

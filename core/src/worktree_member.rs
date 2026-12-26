@@ -5,7 +5,7 @@
 //! version-sensitive: reject any unrecognized output. Do not run against the
 //! source index, infer effective attributes, or use this as write permission.
 
-const MAX_OUTPUT: usize = 16 * 1024;
+pub(crate) const MAX_OUTPUT: usize = 16 * 1024;
 const MAX_KEY: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

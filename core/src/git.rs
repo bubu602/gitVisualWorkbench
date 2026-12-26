@@ -472,6 +472,52 @@ impl Git {
         Ok(cap)
     }
 
+    /// Internal candidate only: bind a regular index blob to a row from the
+    /// same private staged capture, and verify the source again around the
+    /// isolated read. Not a general tracked-file inventory, worktree reader,
+    /// IPC operation or permission to write. An unchanged tracked file may
+    /// not have a row yet; refuse it rather than guessing membership.
+    async fn observe_staged_member(&self, ctx:&Context, cap:&StagedCapture, key:&[u8],
+        cancel:Cancel)->Result<selection::Blob>{
+        use crate::worktree_member::{self, MemberError};
+        // First cross-platform argv subset: no lossy conversion, traversal or
+        // platform-dependent separator/drive syntax. The later worktree
+        // acquisition gate must still validate the filesystem path itself.
+        if key.is_empty()||key.len()>4096||key.contains(&0)||
+            key.contains(&b'\\')||key.contains(&b':')||
+            key.split(|b|*b==b'/').any(|part|part.is_empty()||part==b"."||part==b".."||
+                part.eq_ignore_ascii_case(b".git")){
+            return Err(unsupported());
+        }
+        let path=std::str::from_utf8(key).map_err(|_|unsupported())?;
+        let row=cap.list.files.iter().find(|row|row.path_key.as_slice()==key)
+            .ok_or_else(unsupported)?;
+        if cap.digest.is_none()||!matches!(row.new_mode,0o100644|0o100755)||
+            ![StagedChangeKind::StagedAdded as i32,StagedChangeKind::StagedModified as i32]
+                .contains(&row.kind){
+            return Err(unsupported());
+        }
+        self.verify_staged_capture(ctx,cap,&cancel).await?;
+        let private=cap.scratch.path();
+        let args=["--literal-pathspecs","ls-files","--stage","--debug","--sparse","-z","--",path]
+            .iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let (code,raw)=self.run_child(self.command(Some(private),&args),None,cancel.clone(),
+            Duration::from_secs(15),true,None,worktree_member::MAX_OUTPUT).await?;
+        if code!=Some(0){return Err(unsupported());}
+        let member=worktree_member::exact_member(key,ctx.oid_len,&raw).map_err(|e|match e{
+            MemberError::Limit=>limited(),
+            _=>unsupported(),
+        })?;
+        if member.mode!=row.new_mode||member.oid.as_slice()!=row.new_oid.as_bytes(){
+            return Err(unsupported());
+        }
+        // Type, length and object-format hash are verified by the same
+        // bounded object-only gate as the historical preview. No live bytes.
+        let blob=self.preview_blob(private,member.mode,&row.new_oid,&cancel).await?;
+        self.verify_staged_capture(ctx,cap,&cancel).await?;
+        Ok(blob)
+    }
+
     /// HEAD vs index, not a write authorization.
     pub async fn staged(&self,ctx:&Context,q:&crate::pb::StagedQuery,cancel:Cancel)->Result<StagedList> {
         Ok(self.capture_staged(ctx,&q.tree_id,cancel).await?.list)
@@ -988,5 +1034,96 @@ mod tests {
         assert!(is_oid(&"0".repeat(64), 64));
         assert!(!is_oid("--all", 40));
         assert!(!is_oid(&"a".repeat(40), 64));
+    }
+
+    #[tokio::test]
+    async fn staged_member_candidate_is_bounded_exact_and_snapshot_bound(){
+        use std::{collections::BTreeMap,fs,process::Command as FixtureCommand,time::SystemTime};
+        let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d|d.join(if cfg!(windows){"git.exe"}else{"git"}))
+            .find(|p|p.is_file()).unwrap().canonicalize().unwrap();
+        // This helper never takes a real repository from the user. All Git
+        // writes below target a separately allocated disposable test root.
+        let fixture_git=|root:&Path,args:&[&str]|{
+            let mut cmd=FixtureCommand::new(&exe);
+            for (k,_) in std::env::vars_os(){
+                if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}
+            }
+            let output=cmd.current_dir(root).args(["-c","maintenance.auto=false","-c","gc.auto=0"])
+                .args(args).env("GIT_CONFIG_NOSYSTEM","1")
+                .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
+                .env("GIT_ATTR_NOSYSTEM","1").env("GIT_OPTIONAL_LOCKS","0")
+                .output().unwrap();
+            assert!(output.status.success(),"fixture setup failed");
+        };
+        type Snapshot=BTreeMap<PathBuf,Option<(Vec<u8>,SystemTime)>>;
+        fn snapshot(root:&Path)->Snapshot{
+            fn walk(root:&Path,dir:&Path,out:&mut Snapshot){
+                for item in fs::read_dir(dir).unwrap(){
+                    let item=item.unwrap();let path=item.path();
+                    let rel=path.strip_prefix(root).unwrap().to_path_buf();
+                    if item.file_type().unwrap().is_dir(){out.insert(rel,None);walk(root,&path,out);}
+                    else{out.insert(rel,Some((fs::read(&path).unwrap(),fs::metadata(&path).unwrap().modified().unwrap())));}
+                }
+            }
+            let mut out=Snapshot::new();walk(root,root,&mut out);out
+        }
+        let (_sender,cancel)=watch::channel(false);
+        let git=Git::probe(exe.to_str().unwrap(),cancel.clone()).await.unwrap();
+        for format in ["sha1","sha256"]{
+            let root=tempfile::tempdir().unwrap();let dir=root.path();
+            fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
+            fixture_git(dir,&["config","core.autocrlf","false"]);
+            let name="-[literal] 中文.txt";
+            for key in [name,"empty","assume","skip","intent"]{
+                fs::write(dir.join(key),if key=="empty"{b"".as_slice()}else{b"staged bytes\n".as_slice()}).unwrap();
+            }
+            fixture_git(dir,&["--literal-pathspecs","add","--",name,"empty","assume","skip"]);
+            fixture_git(dir,&["add","-N","--","intent"]);
+            fixture_git(dir,&["update-index","--assume-unchanged","--","assume"]);
+            fixture_git(dir,&["update-index","--skip-worktree","--","skip"]);
+            let index=dir.join(".git/index");let original=fs::read(&index).unwrap();
+            fixture_git(dir,&["--literal-pathspecs","update-index","--force-remove","--",name]);
+            let removed=fs::read(&index).unwrap();assert_ne!(original,removed);
+            fs::write(&index,&original).unwrap();
+            // Never run a fixture-side Git command that can interpret the
+            // live worktree after installing this hostile filter.
+            fs::write(dir.join(name),b"LIVE SECRET\n").unwrap();
+            fs::write(dir.join(".gitattributes"),b"* filter=forbidden\n").unwrap();
+            fixture_git(dir,&["config","filter.forbidden.clean","echo unexpected > forbidden-filter-ran"]);
+            fixture_git(dir,&["config","filter.forbidden.required","true"]);
+            let before=snapshot(dir);
+            let ctx=git.open(dir.to_str().unwrap(),true,cancel.clone()).await.unwrap();
+            let mut cap=git.capture_staged(&ctx,&ctx.repo.tree_id,cancel.clone()).await.unwrap();
+            assert!(matches!(git.observe_staged_member(&ctx,&cap,name.as_bytes(),cancel.clone()).await,
+                Ok(selection::Blob::Regular{mode:0o100644,bytes}) if bytes==b"staged bytes\n"));
+            assert!(matches!(git.observe_staged_member(&ctx,&cap,b"empty",cancel.clone()).await,
+                Ok(selection::Blob::Regular{mode:0o100644,bytes}) if bytes.is_empty()));
+            for key in [b"assume".as_slice(),b"skip",b"intent",b"absent",b"../.git/index",b":(glob)*",b"bad\\path",b"\xff"]{
+                assert!(matches!(git.observe_staged_member(&ctx,&cap,key,cancel.clone()).await,
+                    Err(f) if f.code==ErrorCode::Unsupported as i32));
+            }
+            // A mismatched row from the same capture must not substitute a
+            // different valid blob ID for the exact private member.
+            let empty_oid=cap.list.files.iter().find(|r|r.path_key==b"empty").unwrap().new_oid.clone();
+            let row=cap.list.files.iter_mut().find(|r|r.path_key==name.as_bytes()).unwrap();
+            let actual=std::mem::replace(&mut row.new_oid,empty_oid);
+            assert!(matches!(git.observe_staged_member(&ctx,&cap,name.as_bytes(),cancel.clone()).await,
+                Err(f) if f.code==ErrorCode::Unsupported as i32));
+            cap.list.files.iter_mut().find(|r|r.path_key==name.as_bytes()).unwrap().new_oid=actual;
+            assert_eq!(snapshot(dir),before);
+            assert!(!dir.join("forbidden-filter-ran").exists());
+            let lock=dir.join(".git/index.lock");fs::write(&lock,b"fixture lock").unwrap();
+            let locked=snapshot(dir);
+            assert!(matches!(git.observe_staged_member(&ctx,&cap,name.as_bytes(),cancel.clone()).await,
+                Err(f) if f.code==ErrorCode::Busy as i32));
+            assert_eq!(snapshot(dir),locked);fs::remove_file(lock).unwrap();
+            // Replace only disposable fixture bytes, not by invoking Git.
+            fs::write(&index,&removed).unwrap();
+            let changed=snapshot(dir);
+            assert!(matches!(git.observe_staged_member(&ctx,&cap,name.as_bytes(),cancel.clone()).await,
+                Err(f) if f.code==ErrorCode::StaleContext as i32));
+            assert_eq!(snapshot(dir),changed);assert!(!dir.join("forbidden-filter-ran").exists());
+        }
     }
 }
