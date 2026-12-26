@@ -36,6 +36,10 @@ pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize, head_re
 struct StagedCapture {
     scratch:cache_lease::Cache, list:StagedList, digest:Option<[u8;32]>, identity:[(u64,u64);3],
 }
+// Local config grammar/policy evidence only. This is neither the
+// effective configuration nor a permission to read worktree bytes or write.
+// No Debug/Clone/serialization of the observation, which can contain secrets.
+struct CheckedLocalConfig(crate::worktree_capture::LocalConfigObservation);
 enum PreviewContent { Rows(Vec<FilePreviewLine>), Metadata(&'static str) }
 // One immutable, presentation-only cache per open context. FilePreviewLine
 // contains masked/truncated display content, never raw blob bytes or a patch.
@@ -470,6 +474,47 @@ impl Git {
         let cap=StagedCapture{scratch,list,digest:captured,identity};
         self.verify_staged_capture(ctx,&cap,&cancel).await?;
         Ok(cap)
+    }
+
+    /// Internal-only local config policy. The caller must supply an observed
+    /// fixed source config and an application-owned private cache outside
+    /// the source roots; no source Git lookup or arbitrary config path here.
+    /// The observation remains short-lived and must be rechecked alongside
+    /// repo/index/attribute evidence before any future raw comparison.
+    async fn check_observed_local_config(&self, scratch:&cache_lease::Cache,
+        observed:crate::worktree_capture::LocalConfigObservation, cancel:Cancel)
+        ->Result<CheckedLocalConfig>{
+        use crate::worktree_policy::{self,PolicyError,MAX_CONFIG_BYTES};
+        let verify_cancel=cancel.clone();
+        let observed=tokio::task::spawn_blocking(move ||{
+            observed.recheck(&verify_cancel)?;
+            Ok::<_,Failure>(observed)
+        }).await.map_err(|_|failed())??;
+        let bytes=observed.bytes()?;
+        if bytes.len()>MAX_CONFIG_BYTES{return Err(limited());}
+        // Git 2.56.1 accepts embedded NULs in source values and can silently
+        // truncate them in --null output. Reject ambiguity before parsing.
+        if bytes.is_empty()||bytes.contains(&0){return Err(unsupported());}
+        let args=["config","--file","-","--no-includes","--null","--list"]
+            .iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        // --file - receives only in-memory bytes, no source path or source
+        // config discovery. Explicit --no-includes; no credentials on argv,
+        // scratch disk, logs or IPC. Independently cap the expanded output:
+        // repeated long subsection names can amplify even small source files.
+        let (code,records)=self.run_child(self.command(Some(scratch.path()),&args),
+            Some(bytes.to_vec()),cancel.clone(),Duration::from_secs(15),true,None,MAX_CONFIG_BYTES).await?;
+        if code!=Some(0){return Err(unsupported());}
+        worktree_policy::check_config(&records).map_err(|e|match e{
+            PolicyError::Limit=>limited(),
+            _=>unsupported(),
+        })?;
+        let verify_cancel=cancel.clone();
+        let observed=tokio::task::spawn_blocking(move ||{
+            observed.recheck(&verify_cancel)?;
+            Ok::<_,Failure>(observed)
+        }).await.map_err(|_|failed())??;
+        if *cancel.borrow(){return Err(canceled());}
+        Ok(CheckedLocalConfig(observed))
     }
 
     /// Internal candidate only: bind a regular index blob to a row from the
@@ -1034,6 +1079,103 @@ mod tests {
         assert!(is_oid(&"0".repeat(64), 64));
         assert!(!is_oid("--all", 40));
         assert!(!is_oid(&"a".repeat(40), 64));
+    }
+
+    #[tokio::test]
+    async fn local_config_policy_uses_fixed_stdin_bounded_and_rechecks(){
+        use crate::worktree_capture::LocalConfigObservation;
+        use std::{fs,process::Command as FixtureCommand};
+        let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d|d.join(if cfg!(windows){"git.exe"}else{"git"}))
+            .find(|p|p.is_file()).unwrap().canonicalize().unwrap();
+        let (_sender,cancel)=watch::channel(false);
+        let git=Git::probe(exe.to_str().unwrap(),cancel.clone()).await.unwrap();
+        for format in ["sha1","sha256"]{
+            let temp=tempfile::tempdir().unwrap();
+            let root=temp.path().canonicalize().unwrap();
+            let source=root.join("source");fs::create_dir(&source).unwrap();
+            let mut cmd=FixtureCommand::new(&exe);
+            for (k,_) in std::env::vars_os(){
+                if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}
+            }
+            assert!(cmd.current_dir(&source)
+                .env("GIT_CONFIG_NOSYSTEM","1")
+                .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
+                .args(["init","-q","--template=","-b","main",&format!("--object-format={format}")])
+                .output().unwrap().status.success());
+            let mut cmd=FixtureCommand::new(&exe);
+            for (k,_) in std::env::vars_os(){
+                if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}
+            }
+            assert!(cmd.current_dir(&source)
+                .env("GIT_CONFIG_NOSYSTEM","1")
+                .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
+                .args(["config","--local","--replace-all","core.autocrlf","false"])
+                .output().unwrap().status.success());
+            let metadata=source.join(".git");let config=metadata.join("config");
+            let scratch=cache_lease::Cache::new(&root).unwrap();
+            let scratch_names=|| -> Vec<_> {
+                let mut names=fs::read_dir(scratch.path()).unwrap().map(|e|e.unwrap().file_name()).collect::<Vec<_>>();
+                names.sort();names
+            };
+            let private_before=scratch_names();
+            // Rewrite only the disposable fixture, before each independent
+            // observation. Never load the mutated source config via Git.
+            let valid=fs::read(&config).unwrap();
+            let before=fs::metadata(&config).unwrap().modified().unwrap();
+            let observation=LocalConfigObservation::capture(&metadata,&metadata,&cancel).unwrap();
+            let checked=git.check_observed_local_config(&scratch,observation,cancel.clone()).await.unwrap();
+            checked.0.recheck(&cancel).unwrap();
+            assert_eq!(fs::read(&config).unwrap(),valid);
+            assert_eq!(fs::metadata(&config).unwrap().modified().unwrap(),before);
+            // An include target containing invalid syntax would make Git
+            // config fail if loaded. The policy rejects the preserved
+            // include directive, not a source discovery attempt.
+            let poison=source.join("poison.cfg");fs::write(&poison,b"[broken section\n").unwrap();
+            let mut with_include=valid.clone();
+            let include=poison.to_str().unwrap().replace('\\',"/");
+            assert!(!include.contains('"'));
+            with_include.extend_from_slice(format!("\n[include]\n path = \"{include}\"\n").as_bytes());
+            for bad in [with_include,
+                b"[core]\n autocrlf = false\0true\n".to_vec(),
+                b"[core]\n autocrlf = false\n autocrlf = false\n".to_vec(),
+                b"[core]\n autocrlf = false\n bareflag\n".to_vec(),
+                b"[core]\n autocrlf = false\n[filter \"fixture\"]\n clean = forbidden\n".to_vec(),
+                b"[core\n invalid".to_vec()]{
+                fs::write(&config,&bad).unwrap();
+                let before=fs::metadata(&config).unwrap().modified().unwrap();
+                let observation=LocalConfigObservation::capture(&metadata,&metadata,&cancel).unwrap();
+                assert!(matches!(git.check_observed_local_config(&scratch,observation,cancel.clone()).await,
+                    Err(f) if [ErrorCode::Unsupported as i32,ErrorCode::GitFailed as i32].contains(&f.code)));
+                assert_eq!(fs::read(&config).unwrap(),bad);
+                assert_eq!(fs::metadata(&config).unwrap().modified().unwrap(),before);
+            }
+            // Under 64 KiB input, but over 64 KiB expanded key/value output.
+            let mut amplified=valid.clone();
+            amplified.extend_from_slice(format!("[remote \"{}\"]\n","x".repeat(500)).as_bytes());
+            amplified.extend_from_slice(b" url=x\n".repeat(180).as_slice());
+            assert!(amplified.len()<crate::worktree_policy::MAX_CONFIG_BYTES);
+            fs::write(&config,&amplified).unwrap();
+            let observation=LocalConfigObservation::capture(&metadata,&metadata,&cancel).unwrap();
+            assert!(matches!(git.check_observed_local_config(&scratch,observation,cancel.clone()).await,
+                Err(f) if f.code==ErrorCode::ResourceLimit as i32));
+            assert_eq!(fs::read(&config).unwrap(),amplified);
+            fs::write(&config,&valid).unwrap();
+            let observation=LocalConfigObservation::capture(&metadata,&metadata,&cancel).unwrap();
+            fs::write(&config,b"[core]\n autocrlf = true\n").unwrap();
+            let changed=fs::read(&config).unwrap();
+            assert!(matches!(git.check_observed_local_config(&scratch,observation,cancel.clone()).await,
+                Err(f) if f.code==ErrorCode::StaleContext as i32));
+            assert_eq!(fs::read(&config).unwrap(),changed);
+            assert_eq!(fs::read(&poison).unwrap(),b"[broken section\n");
+            fs::write(&config,&valid).unwrap();
+            let observation=LocalConfigObservation::capture(&metadata,&metadata,&cancel).unwrap();
+            let (_cancel_sender,already_canceled)=watch::channel(true);
+            assert!(matches!(git.check_observed_local_config(&scratch,observation,already_canceled).await,
+                Err(f) if f.code==ErrorCode::Canceled as i32));
+            assert_eq!(fs::read(&config).unwrap(),valid);
+            assert_eq!(scratch_names(),private_before);
+        }
     }
 
     #[tokio::test]

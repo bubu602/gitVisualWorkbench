@@ -6,7 +6,7 @@
 //! Never execute a filter to determine eligibility.
 
 const MAX_RECORDS:usize=2048;
-const MAX_CONFIG_BYTES:usize=64*1024;
+pub(crate) const MAX_CONFIG_BYTES:usize=64*1024;
 const MAX_ATTR_BYTES:usize=64*1024;
 const ATTRS:[&[u8];7]=[b"diff",b"filter",b"text",b"eol",b"working-tree-encoding",b"ident",b"crlf"];
 
@@ -18,7 +18,7 @@ pub(crate) enum PolicyError { Malformed, Limit, Unsupported }
 /// intentionally rejects even a repeated identical autocrlf value, no explicit
 /// false value, include/if directives, alternate attributes, and conversion
 /// settings. It does not guess the effect of ignored user/system configs.
-fn check_config(records:&[u8])->Result<(),PolicyError>{
+pub(crate) fn check_config(records:&[u8])->Result<(),PolicyError>{
     if records.len()>MAX_CONFIG_BYTES{return Err(PolicyError::Limit);}
     let body=records.strip_suffix(&[0]).ok_or(PolicyError::Malformed)?;
     let mut explicit_false=false;

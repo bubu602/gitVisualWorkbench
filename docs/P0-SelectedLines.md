@@ -137,3 +137,8 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - 在既有不跟随链接的 capability reader 内增加 `LocalConfigObservation`，仅开放已解析且相同的 Git/Common metadata root 内固定 `config` 文件；独立 64 KiB 源字节预算，固定名称、单链接普通文件、根/文件身份、同设备与 Linux mount、两次完整字节观察及显式复核沿用现有读取门禁。拒绝不存在/空配置、链接、特殊或超预算文件、不同 Git/Common root、`config.worktree`、`commondir`，已有 `config.lock` 只返回 Busy、不删除。观察原始内容只在内存中，不能输出到日志、IPC 或当作有效配置/写许可。仍可能存在 ABA、atime 及阻塞 IO 等既有边界。
 - 新增 Rust 临时目录回归：固定路径、实际字节、mtime 保持、同 mtime 更改导致 stale、lock 及可选配置文件拒绝且不删除、64 KiB 限制、硬链接/Unix symlink 拒绝、取消。原 4 MiB 工作树文件限制及已有测试不变。
 - Git 2.56.1 本地独立 SHA-1/SHA-256 probe `verify_local_config.py` 验证下一阶段可用 `git config --file - --no-includes --null --list` 从内存 stdin 解析固定观察字节：不复制敏感配置到磁盘，不传源路径，不加载 include 目标；保留 include 指令、重复值、无值记录，拒绝 malformed，源文件字节/mtime 不变，源修改使观察仍为旧数据。此 probe 不证明 Rust/Qt 实现或有效全局/系统配置；Rust 采集候选与三平台测试待 CI。尚未连接实际属性采集、工作树 IPC 或任何写入。
+
+### 本地配置 stdin 策略门禁（后继草稿，需先验证采集基线）
+
+- 内部 `Git::check_observed_local_config` 只接收已固定的 `LocalConfigObservation` 及应用私有 cache，在既有受监督的 Git 子进程上用固定 `config --file - --no-includes --null --list` 命令解析内存字节，拒绝警告/非成功、超时/资源异常；独立 64 KiB 输入和输出门禁，不传 source 路径、不加载 include 目标或源有效配置、不将内容写入私有文件、报告或 IPC。通过纯 `check_config` 才返回不可序列化、短期内部观察，前后在 blocking worker 完整复核文件/根身份、锁及字节，取消不降级。它不证明整体有效配置、属性、index 与工作树一致性；未接入任何生产 IPC 或写操作。
+- 本机 Git 2.56.1 独立实测发现原始 `autocrlf = false\0true` 输入成功退出和 `autocrlf = false` 产生相同 `--null` 记录，因此在执行 Git 之前拒绝全部原始 NUL。另有长 subsection 名重复放大，SHA-1 1883 B -> 92633 B、SHA-256 1919 B -> 92664 B；仅限制源文件大小不足。新增独立双格式 Python probe 和 Rust 临时 fixture 测试（正常、含 NUL、include、重复/无值、filter、语法错误、输出超限、过期及取消），原源仓库快照和私有目录无变更。Python 本机两种对象格式通过；没有 Rust/Qt 工具链，未编译 Rust 或执行安装验收。等当前配置采集候选通过完整 CI 后，再按实际 head 验证/重建后继草稿，单独运行下一轮 CI，不能提前开放未暂存读取或生产写入。
