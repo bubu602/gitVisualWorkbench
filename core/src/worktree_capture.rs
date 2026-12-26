@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{ffi::{OsStr, OsString}, fmt, fs, io::Read, path::{Path, PathBuf}};
 
 const MAX_BYTES: u64=4*1024*1024;
+const MAX_LOCAL_CONFIG_BYTES:u64=64*1024;
 const MAX_ENTRIES_SCANNED: usize=50_000;
 type Result<T>=std::result::Result<T,Failure>;
 type Identity=(u64,u64);
@@ -137,7 +138,7 @@ impl Reader {
         Ok(dir)
     }
     fn is_protected(&self,identity:Identity)->bool{self.protected.iter().any(|(_,x)|*x==identity)}
-    fn read_once(&self,key:&[u8],parts:&[OsString],cancel:&Cancel)->Result<Observation>{
+    fn read_once(&self,key:&[u8],parts:&[OsString],byte_limit:u64,cancel:&Cancel)->Result<Observation>{
         check_cancel(cancel)?;
         let mut dir=self.root_checked()?;let mut chain=vec![self.root_id];let mut scan=0;
         for (i,name) in parts.iter().enumerate(){
@@ -157,7 +158,7 @@ impl Reader {
                 chain.push(id(&actual));dir=child;continue;
             }
             if !regular(&before,self.root_id){return Err(unsupported());}
-            if before.len()>MAX_BYTES{return Err(limited());}
+            if before.len()>byte_limit{return Err(limited());}
             let mut opts=OpenOptions::new();opts.read(true).follow(FollowSymlinks::No);
             #[cfg(unix)]
             {use cap_std::fs::OpenOptionsExt;opts.custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);}
@@ -175,7 +176,7 @@ impl Reader {
             loop{
                 check_cancel(cancel)?;
                 let n=file.read(&mut buf).map_err(|_|failed())?;if n==0{break;}
-                if bytes.len()+n>MAX_BYTES as usize{return Err(limited());}
+                if bytes.len()+n>byte_limit as usize{return Err(limited());}
                 bytes.extend_from_slice(&buf[..n]);hash.update(&buf[..n]);
             }
             if bytes.len() as u64!=opened.len()||!same(&opened,&file.metadata().map_err(|_|failed())?,self.root_id)||
@@ -189,13 +190,66 @@ impl Reader {
     /// bytes, identity, mode and parent IDs, not timestamps/digests alone.
     /// This detects common concurrent edits/replacements but cannot exclude
     /// external ABA or provide write-lock semantics. Reads may update atime.
-    pub(crate) fn capture(&self,key:&[u8],cancel:&Cancel)->Result<Observation>{
-        let parts=components(key)?;let first=self.read_once(key,&parts,cancel)?;
-        let again=self.read_once(key,&parts,cancel)?;if first!=again{return Err(stale());}
+    fn capture_with_limit(&self,key:&[u8],byte_limit:u64,cancel:&Cancel)->Result<Observation>{
+        let parts=components(key)?;let first=self.read_once(key,&parts,byte_limit,cancel)?;
+        let again=self.read_once(key,&parts,byte_limit,cancel)?;if first!=again{return Err(stale());}
         self.root_checked()?;check_cancel(cancel)?;Ok(first)
+    }
+    pub(crate) fn capture(&self,key:&[u8],cancel:&Cancel)->Result<Observation>{
+        self.capture_with_limit(key,MAX_BYTES,cancel)
     }
     pub(crate) fn recheck(&self,key:&[u8],observed:&Observation,cancel:&Cancel)->Result<()> {
         if key!=observed.key.as_slice()||self.capture(key,cancel)?!=*observed{return Err(stale());}Ok(())
+    }
+}
+
+/// Observe only the fixed local config file in an already resolved, ordinary
+/// Git metadata root. No arbitrary metadata paths, includes, Git invocation,
+/// interpretation of effective config, or authorization. Source config may
+/// contain credentials: keep its bytes internal and never format or persist
+/// them in a report. A future caller must establish trust, recheck repo/index
+/// identity and separately account for global/system/attribute configuration.
+pub(crate) struct LocalConfigObservation {reader:Reader,observed:Observation}
+
+impl LocalConfigObservation {
+    fn guard(reader:&Reader,cancel:&Cancel)->Result<()>{
+        check_cancel(cancel)?;
+        let dir=reader.root_checked()?;
+        for name in ["config.lock","config.worktree","commondir"]{
+            match dir.symlink_metadata(name){
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                Ok(_) if name=="config.lock"=>return Err(git::failure(ErrorCode::Busy,"Git 配置被占用；不会自动移除锁")),
+                Ok(_)=>return Err(unsupported()),
+                Err(_)=>return Err(failed()),
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn capture(git_dir:&Path,common_dir:&Path,cancel:&Cancel)->Result<Self>{
+        // Initial implementation excludes linked worktrees and per-worktree
+        // configs entirely. Never infer defaults from an absent config.
+        check_cancel(cancel)?;
+        if git_dir!=common_dir{return Err(unsupported());}
+        let dir=open_root(git_dir)?;
+        let root_id=id(&dir.dir_metadata().map_err(|_|failed())?);
+        let mount=dir_mount(&dir)?;
+        // This capability and its generic reader stay private to this
+        // wrapper. Only fixed "config" can be read through this API.
+        let reader=Reader{root:git_dir.to_path_buf(),root_id,mount,protected:Vec::new()};
+        Self::guard(&reader,cancel)?;
+        let observed=reader.capture_with_limit(b"config",MAX_LOCAL_CONFIG_BYTES,cancel)?;
+        if !matches!(&observed.body,Body::Regular{bytes,..} if !bytes.is_empty()){return Err(unsupported());}
+        Self::guard(&reader,cancel)?;
+        Ok(Self{reader,observed})
+    }
+    pub(crate) fn bytes(&self)->Result<&[u8]>{
+        match &self.observed.body{Body::Regular{bytes,..}=>Ok(bytes),Body::Missing=>Err(unsupported())}
+    }
+    pub(crate) fn recheck(&self,cancel:&Cancel)->Result<()>{
+        Self::guard(&self.reader,cancel)?;
+        let current=self.reader.capture_with_limit(b"config",MAX_LOCAL_CONFIG_BYTES,cancel)?;
+        if current!=self.observed{return Err(stale());}
+        Self::guard(&self.reader,cancel)
     }
 }
 
@@ -207,6 +261,47 @@ mod tests {
         fs::create_dir(&root).unwrap();fs::create_dir(root.join(".git")).unwrap();
         let root=root.canonicalize().unwrap();let reader=Reader::open(&root,&root.join(".git"),&root.join(".git")).unwrap();
         (temp,root,reader)
+    }
+    #[test]
+    fn local_config_fixed_path_bound_and_fail_closed(){
+        let (_temp,root,_reader)=fixture();
+        let git_dir=root.join(".git");
+        let config=git_dir.join("config");
+        let (sender,cancel)=tokio::sync::watch::channel(false);
+        let capture=||LocalConfigObservation::capture(&git_dir,&git_dir,&cancel);
+        assert!(capture().is_err());
+        fs::write(&config,b"[core]\n autocrlf = false\n").unwrap();
+        let before=fs::metadata(&config).unwrap().modified().unwrap();
+        let observation=capture().unwrap();
+        assert_eq!(observation.bytes().unwrap(),b"[core]\n autocrlf = false\n");
+        observation.recheck(&cancel).unwrap();
+        assert_eq!(fs::metadata(&config).unwrap().modified().unwrap(),before);
+        assert!(LocalConfigObservation::capture(&git_dir,&root,&cancel).is_err());
+        for name in ["config.lock","config.worktree","commondir"]{
+            let sentinel=git_dir.join(name);fs::write(&sentinel,b"never delete").unwrap();
+            let code=if name=="config.lock"{ErrorCode::Busy}else{ErrorCode::Unsupported};
+            assert!(matches!(capture(),Err(f) if f.code==code as i32));
+            assert!(matches!(observation.recheck(&cancel),Err(f) if f.code==code as i32));
+            assert_eq!(fs::read(&sentinel).unwrap(),b"never delete");fs::remove_file(sentinel).unwrap();
+        }
+        fs::write(&config,b"[core]\n autocrlf = true \n").unwrap();
+        fs::OpenOptions::new().write(true).open(&config).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(before)).unwrap();
+        assert!(matches!(observation.recheck(&cancel),Err(f) if f.code==ErrorCode::StaleContext as i32));
+        fs::OpenOptions::new().write(true).open(&config).unwrap().set_len(MAX_LOCAL_CONFIG_BYTES+1).unwrap();
+        assert!(matches!(capture(),Err(f) if f.code==ErrorCode::ResourceLimit as i32));
+        fs::remove_file(&config).unwrap();
+        let outside=root.join("outside-config");fs::write(&outside,b"outside").unwrap();
+        fs::hard_link(&outside,&config).unwrap();assert!(capture().is_err());
+        fs::remove_file(&config).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside,&config).unwrap();assert!(capture().is_err());
+            fs::remove_file(&config).unwrap();
+        }
+        assert_eq!(fs::read(&outside).unwrap(),b"outside");
+        sender.send(true).unwrap();
+        assert!(matches!(capture(),Err(f) if f.code==ErrorCode::Canceled as i32));
     }
     #[test]
     fn exact_bytes_missing_and_stale_recheck(){

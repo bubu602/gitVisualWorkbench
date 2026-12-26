@@ -130,3 +130,10 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 - 新增内部 `Git::observe_staged_member`，只接受同一次 `StagedCapture` 的真实普通新增/修改行、32 MiB 有界私有索引副本及完整原始 key；初始跨平台 argv 子集仅无损 UTF-8、无空/点/点点/.git 成分及反斜杠、冒号。不是通用已跟踪文件清单；缺失行、未改变文件、特殊类型或非 UTF-8 路径拒绝，不把缺失当删除。命令用固定 argv 和 literal pathspec，私有目录运行，不将源索引交给 Git；16 KiB stdout、15 秒受监督取消及错误/警告拒绝。成员 mode/OID 与真实行必须精确匹配，再复用既有对象类型、4 MiB 长度及 SHA-1/SHA-256 对象哈希验证。前后复核 index digest、HEAD、目录身份和锁；只返回短期内部对象字节，不读 live worktree、不缓存/序列化，不开放 IPC 或写入。
 - 新增 Rust 测试使用独立临时 SHA-1/SHA-256 未出生仓库：带前导短横和 literal 特殊字符的中文路径、真实空文件、ITA/assume-unchanged/skip-worktree、恶意 live filter、不同的有效 OID 替换、锁保留、预制 index 改变后 stale、完整文件字节/mtime 不变。仍缺工作树捕获与实际有效配置/属性连接、一般已跟踪文件清单、对象与工作树联合复核、授权和事务恢复。本地没有 Rust/Qt 工具链，编译与新 Rust 测试待 CI。
 - 独立 `verify_worktree_member.py` 延伸：实际私有 diff 行 OID/mode 与精确成员匹配、取 blob 验证类型及无过滤哈希、真实空字节和不同 live 字节不混淆；Git 2.56.1 本地 SHA-1/SHA-256 均通过，源快照字节/mtime 不变及 filter 哨兵未执行。保留原有冲突、flags 和 ITA 测试。下一步须先实现受限的实际配置/属性采集与全路径安全验证，再组合原始工作区比较，始终禁写。
+
+
+### 固定本地配置文件的保守观察（下一增量候选，未接入 IPC）
+
+- 在既有不跟随链接的 capability reader 内增加 `LocalConfigObservation`，仅开放已解析且相同的 Git/Common metadata root 内固定 `config` 文件；独立 64 KiB 源字节预算，固定名称、单链接普通文件、根/文件身份、同设备与 Linux mount、两次完整字节观察及显式复核沿用现有读取门禁。拒绝不存在/空配置、链接、特殊或超预算文件、不同 Git/Common root、`config.worktree`、`commondir`，已有 `config.lock` 只返回 Busy、不删除。观察原始内容只在内存中，不能输出到日志、IPC 或当作有效配置/写许可。仍可能存在 ABA、atime 及阻塞 IO 等既有边界。
+- 新增 Rust 临时目录回归：固定路径、实际字节、mtime 保持、同 mtime 更改导致 stale、lock 及可选配置文件拒绝且不删除、64 KiB 限制、硬链接/Unix symlink 拒绝、取消。原 4 MiB 工作树文件限制及已有测试不变。
+- Git 2.56.1 本地独立 SHA-1/SHA-256 probe `verify_local_config.py` 验证下一阶段可用 `git config --file - --no-includes --null --list` 从内存 stdin 解析固定观察字节：不复制敏感配置到磁盘，不传源路径，不加载 include 目标；保留 include 指令、重复值、无值记录，拒绝 malformed，源文件字节/mtime 不变，源修改使观察仍为旧数据。此 probe 不证明 Rust/Qt 实现或有效全局/系统配置；Rust 采集候选与三平台测试待 CI。尚未连接实际属性采集、工作树 IPC 或任何写入。
