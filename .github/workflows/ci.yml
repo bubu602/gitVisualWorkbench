@@ -180,11 +180,12 @@ jobs:
   installed-preview:
     needs: test
     # Even if one package fails, verify the available packages on the other platforms.
+    # Linux and Windows keep one job per selected scale. macOS scales share one runner below.
     if: ${{ always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: [ubuntu-24.04, windows-2025]
         # One set of native packages, independent size-specific installation jobs.
         # Unlabeled PRs/main keep the normal 20k smoke; the label opts into the full gate.
         fixture_commits: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.fixture_commits)) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'p0-performance-gate') && fromJSON('["20000","100000","1000000"]') || fromJSON('["20000"]')) }}
@@ -219,5 +220,122 @@ jobs:
         with:
           name: GitDock-acceptance-${{ matrix.os }}-${{ matrix.fixture_commits }}-${{ github.run_attempt }}
           path: acceptance/report.json
+          if-no-files-found: warn
+          retention-days: 30
+  installed-preview-macos:
+    needs: test
+    # One macos-15 runner runs the selected scales in sequence so concurrent
+    # macOS acceptance jobs cannot starve each other while waiting for a machine.
+    if: ${{ always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped' }}
+    name: installed-preview (macos-15)
+    runs-on: macos-15
+    # Three 20-minute scales plus download and report upload.
+    timeout-minutes: 60
+    env:
+      FIXTURE_COMMITS_JSON: ${{ toJSON(github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.fixture_commits)) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'p0-performance-gate') && fromJSON('["20000","100000","1000000"]') || fromJSON('["20000"]'))) }}
+    steps:
+      # Separate runner. No checkout, Qt SDK, Protobuf SDK, Rust, vcpkg or build toolchain setup.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: GitDock-preview-macos-15
+          path: preview
+      - name: Acceptance harness dependency
+        run: python -m pip install psutil==7.0.0
+      - name: Installed preview acceptance (macOS, sequential scales)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          raw = os.environ.get("FIXTURE_COMMITS_JSON", "")
+          try:
+              scales = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              raise SystemExit(f"Invalid macOS fixture scale list: {exc}")
+          allowed = ("20000", "100000", "1000000")
+          if not isinstance(scales, list) or not scales:
+              raise SystemExit(f"macOS fixture scale list must be a non-empty JSON array, got: {raw!r}")
+          selected = []
+          for scale in scales:
+              value = str(scale)
+              if value not in allowed:
+                  raise SystemExit(f"Unexpected macOS fixture scale: {value}")
+              if value not in selected:
+                  selected.append(value)
+
+          passed = []
+          failed = []
+          missing = []
+          for commits in selected:
+              print(f"::group::installed-preview (macos-15, {commits} commits)", flush=True)
+              report = Path("acceptance") / commits / "report.json"
+              report.parent.mkdir(parents=True, exist_ok=True)
+              result = subprocess.run(
+                  [
+                      sys.executable,
+                      "preview/package_smoke.py",
+                      "--package-dir",
+                      "preview",
+                      "--commits",
+                      commits,
+                      "--report",
+                      str(report),
+                  ],
+                  check=False,
+              )
+              if result.returncode == 0:
+                  print(f"macOS installed-preview {commits} commits: passed", flush=True)
+                  passed.append(commits)
+              else:
+                  print(f"macOS installed-preview {commits} commits: failed", flush=True)
+                  failed.append(commits)
+                  if not report.is_file():
+                      missing.append(commits)
+              print("::endgroup::", flush=True)
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          lines = [
+              "### macOS installed-preview scales",
+              "",
+              f"- Selected: {' '.join(selected)}",
+              f"- Passed: {' '.join(passed) if passed else 'none'}",
+              f"- Failed: {' '.join(failed) if failed else 'none'}",
+          ]
+          if missing:
+              lines.append(f"- Failed without report: {' '.join(missing)}")
+          text = "\n".join(lines) + "\n"
+          print(text, end="")
+          if summary:
+              Path(summary).write_text(text, encoding="utf-8")
+          if failed:
+              print(f"::error::macOS installed-preview failed for scale(s): {' '.join(failed)}")
+              raise SystemExit(1)
+          PY
+      - name: Upload acceptance report (20000 commits)
+        if: always() && hashFiles('acceptance/20000/report.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-acceptance-macos-15-20000-${{ github.run_attempt }}
+          path: acceptance/20000/report.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Upload acceptance report (100000 commits)
+        if: always() && hashFiles('acceptance/100000/report.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-acceptance-macos-15-100000-${{ github.run_attempt }}
+          path: acceptance/100000/report.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Upload acceptance report (1000000 commits)
+        if: always() && hashFiles('acceptance/1000000/report.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-acceptance-macos-15-1000000-${{ github.run_attempt }}
+          path: acceptance/1000000/report.json
           if-no-files-found: warn
           retention-days: 30
