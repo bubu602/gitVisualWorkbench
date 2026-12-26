@@ -1732,6 +1732,114 @@ mod tests {
         assert!(!is_oid(&"a".repeat(40), 64));
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run with tests/verify_attested_git_fixture.py and pinned Git source"]
+    async fn attested_worktree_preview_from_static_build() {
+        use crate::worktree_capture::AttestedSystemLayout;
+        use std::{collections::BTreeMap, fs, process::Command as FixtureCommand, time::SystemTime};
+
+        let install = PathBuf::from(std::env::var_os("GITDOCK_FIXTURE_INSTALL").unwrap());
+        let hexadecimal = std::env::var("GITDOCK_FIXTURE_DIGEST").unwrap();
+        assert!(is_oid(&hexadecimal, 64));
+        let mut digest = [0u8; 32];
+        for (index, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hexadecimal[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        let layout = AttestedSystemLayout::for_static_build_fixture(&install, digest);
+        let binary = install.join("bin/git");
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let blocked = match std::env::var("GITDOCK_FIXTURE_MODE").unwrap().as_str() {
+            "absent" => false,
+            "source-present" => true,
+            _ => panic!("invalid build fixture mode"),
+        };
+
+        fn snapshot(repo: &Path) -> BTreeMap<PathBuf, ([u8; 32], SystemTime)> {
+            fn walk(dir: &Path, files: &mut BTreeMap<PathBuf, ([u8; 32], SystemTime)>) {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if entry.file_type().unwrap().is_dir() {
+                        walk(&path, files);
+                    } else {
+                        files.insert(path.clone(), (
+                            Sha256::digest(fs::read(&path).unwrap()).into(),
+                            fs::metadata(&path).unwrap().modified().unwrap(),
+                        ));
+                    }
+                }
+            }
+            let mut files = BTreeMap::new();
+            walk(repo, &mut files);
+            files
+        }
+
+        let (_sender, cancel) = watch::channel(false);
+        let git = Git::probe(binary.to_str().unwrap(), cancel.clone()).await.unwrap();
+        for format in ["sha1", "sha256"] {
+            let temporary = tempfile::tempdir().unwrap();
+            let repo = temporary.path();
+            let setup = |args: &[&str]| {
+                let output = FixtureCommand::new(&binary).current_dir(repo)
+                    .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
+                    .args(args).output().unwrap();
+                assert!(output.status.success(), "fixture Git failed for {args:?}");
+            };
+            setup(&["init", "-q", "--template=", "-b", "main", &format!("--object-format={format}")]);
+            for (key, value) in [("core.autocrlf", "false"), ("core.ignorecase", "false"),
+                ("core.filemode", "true")] {
+                setup(&["config", "--local", "--replace-all", key, value]);
+            }
+            let path = repo.join("tracked.txt");
+            fs::write(&path, b"index line\r\n").unwrap();
+            setup(&["add", "--", "tracked.txt"]);
+            setup(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]);
+            fs::write(&path, b"worktree line").unwrap();
+
+            let before = snapshot(repo);
+            let ctx = git.open(repo.to_str().unwrap(), true, cancel.clone()).await.unwrap();
+            let cap = Box::pin(git.capture_staged(&ctx, &ctx.repo.tree_id, cancel.clone())).await.unwrap();
+            assert!(cap.list.files.is_empty());
+            let snapshot_id = cap.list.snapshot_id.clone();
+            drop(cap);
+            let first = WorktreePreviewRequest {
+                tree_id: &ctx.repo.tree_id, staged_snapshot_id: &snapshot_id,
+                key: b"tracked.txt", generation: 1, offset: 0, limit: 1,
+            };
+            let first_page = Box::pin(git.start_attested_worktree_preview(
+                &ctx, &first, &home, Some(&layout), cancel.clone(),
+            )).await;
+            if blocked {
+                assert!(matches!(first_page, Err(f) if f.code == ErrorCode::Unsupported as i32));
+                assert_eq!(snapshot(repo), before);
+                continue;
+            }
+            let (mut session, page) = first_page.unwrap();
+            assert_eq!((page.offset, page.next_offset, page.total_rows), (0, 1, 2));
+            assert_eq!(page.rows[0].display_text.as_deref(), Some("index line"));
+            let next = WorktreePreviewRequest { offset: 1, ..first };
+            let page = Box::pin(git.continue_attested_worktree_preview(
+                &ctx, &mut session, &next, Some(&layout), cancel.clone(),
+            )).await.unwrap();
+            assert_eq!((page.offset, page.next_offset, page.total_rows), (1, 2, 2));
+            assert_eq!(page.rows[0].display_text.as_deref(), Some("worktree line"));
+            assert_eq!(page.rows[0].ending, selection::LineEnding::NoFinalNewline);
+            let exhausted = WorktreePreviewRequest { offset: 2, ..first };
+            for manifest in [None, Some(&layout)] {
+                assert!(matches!(
+                    Box::pin(git.continue_attested_worktree_preview(
+                        &ctx, &mut session, &exhausted, manifest, cancel.clone(),
+                    )).await,
+                    Err(f) if f.code == ErrorCode::StaleContext as i32
+                ));
+                assert!(session.active.is_none());
+            }
+            assert_eq!(snapshot(repo), before);
+        }
+    }
+
     #[tokio::test]
     async fn worktree_preview_sessions_never_reuse_stale_pages() {
         use std::{collections::BTreeMap,fs,process::Command as FixtureCommand,time::SystemTime};

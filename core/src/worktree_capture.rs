@@ -454,6 +454,26 @@ pub(crate) struct AttestedSystemLayout {
     attributes: SystemSourcePath,
 }
 
+// This constructor is compiled only into the Linux test harness. The
+// Python fixture builder supplies its fresh install root and binary digest.
+#[cfg(all(test, target_os = "linux"))]
+impl AttestedSystemLayout {
+    pub(crate) fn for_static_build_fixture(install: &Path, digest: [u8; 32]) -> Self {
+        Self {
+            executable: install.join("bin/git"),
+            executable_sha256: digest,
+            config: SystemSourcePath {
+                anchor: install.join("system-config"),
+                key: b"gitconfig".to_vec(),
+            },
+            attributes: SystemSourcePath {
+                anchor: install.join("system-attributes"),
+                key: b"gitattributes".to_vec(),
+            },
+        }
+    }
+}
+
 #[cfg(unix)]
 #[derive(Clone, PartialEq, Eq)]
 struct SystemSourcePath {

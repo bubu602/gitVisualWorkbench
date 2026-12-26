@@ -79,7 +79,7 @@ def build_fixture(archive, root):
     return binary, config, attributes, repo, env, fingerprint
 
 
-def verify(archive, root):
+def verify(archive, root, core_test=None):
     binary, config, attributes, repo, env, fingerprint = build_fixture(archive, root)
 
     def git(*args):
@@ -105,6 +105,33 @@ def verify(archive, root):
     attributes.unlink()
     assert git("check-attr", "-z", "text", "--", "tracked.txt") == b"tracked.txt\0text\0unspecified\0"
     assert file_snapshot(repo) == before
+    if core_test is not None:
+        def run_core(mode):
+            prepared = file_snapshot(config.parents[1])
+            result = subprocess.run(
+                [str(core_test), "--ignored", "--exact", "--nocapture",
+                 "git::tests::attested_worktree_preview_from_static_build"],
+                cwd=repo, env={**env, "GITDOCK_FIXTURE_INSTALL": str(binary.parents[1]),
+                               "GITDOCK_FIXTURE_DIGEST": fingerprint,
+                               "GITDOCK_FIXTURE_MODE": mode},
+                capture_output=True, timeout=75,
+            )
+            print(result.stdout.decode(), end="")
+            if result.returncode:
+                print(result.stderr.decode(errors="replace"), end="")
+                result.check_returncode()
+            assert (b"running 1 test" in result.stdout
+                    and b"attested_worktree_preview_from_static_build ... ok" in result.stdout)
+            assert file_snapshot(repo) == before and file_snapshot(config.parents[1]) == prepared
+
+        run_core("absent")
+        for source, data in [(config, b"[fixture]\n probe=enabled\n"),
+                             (attributes, b"tracked.txt text\n")]:
+            source.write_bytes(data)
+            try:
+                run_core("source-present")
+            finally:
+                source.unlink()
     print(f"PASS static Git {git('--version').decode().strip()}: separate literal system sources")
     print(f"Fixture executable SHA-256 {fingerprint}")
 
@@ -112,6 +139,7 @@ def verify(archive, root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source_tar", type=Path)
+    parser.add_argument("--core-test", type=Path, help="compiled gitdock-core library test executable")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gitdock-build-fixture-", dir="/tmp") as temporary:
-        verify(args.source_tar, Path(temporary))
+        verify(args.source_tar, Path(temporary), args.core_test.resolve(strict=True) if args.core_test else None)
