@@ -171,3 +171,25 @@ Windows 百万分页 P95 135/134 ms，未达到 100 ms 建议目标；macOS 跨�
 - 百万线性图均为 60,001,112 B，Windows 百万分页 P95 两轮 131/131 ms，100k 最坏 202 ms；仍未达 100 ms 交互建议。暂存差异每页重新复核，Windows 百万两页最坏 635/639 ms，不能以历史缓存优化推断其性能；macOS 最大心跳为 490 ms（20k、跨阶段）。
 - Windows runner 为 x64/Git 2.56.1.windows.2（4 CPU、16379 MiB RAM），macOS 为 arm64/Git 2.56.1（3 CPU、7168 MiB），Linux 为 x64/Git 2.56.1（4 CPU、15702–15984 MiB）；不同 runner 数据并非受控同机对比。仍缺真实复杂 DAG、真实交互及生产签名、写事务和恢复验证。
 - CI #34 的 Windows job 虽标 success，但实际 Rust 日志与其他平台一样在 `protocol.rs:708` 失败，默认 PowerShell 执行多条 native 命令时后续 Python 成功掩盖了 Cargo 失败。#35 已逐行确认 Windows Cargo 各 target 均 0 failed，不能把 #34 认作通过；后续 CI 使用显式 Bash + `set -euo pipefail`，保持所有原有测试、预算和三平台矩阵。对修改后的真实 workflow step 本地注入假的 Cargo 或中间 Python 命令退出 23，均立即退出 23 且不执行后续命令；成功路径全部八个 Python 探针执行。真实 Windows runner 的新 workflow 脚本待下轮。
+
+
+## CI #36 常规工作区暂存预览与过期清除（2026-12-26）
+
+[CI #36](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51926682081) PR head `02e6a014c2c942483e7ffe337ee8f9a2c2e61ab3d2d2f89ca29a89ab3c991b7d`，attempt 1 为 11/12（macOS 20k 取消，API 无步骤、日志 BlobNotFound、无验收报告；无证据表明应用失败）。仅重跑该 job；attempt 2 全部 12/12 success，保留原三平台构建及八组成功报告，补齐 macOS 20k（job 160598399835、artifact 17909802941），同一完整 head、同一 macOS DMG SHA-256。实际三平台 Rust 日志分别 Windows 45、macOS 48、Linux 50 项通过、0 失败，CTest 1/1 各自通过，显式 Bash fail-fast 的 Git/core 测试步成功；9 项独立安装均已逐项解析 job 中的报告 JSON。18 轮皆 `passed=true`、25 页实际请求、5000 展示行、指定完整 index_commit_count，最终 phase 为 `staged_workspace_stale`，两个普通工作区验收时序存在；9/9 `repository_unchanged=true`、`install_uninstall_verified=true`。真实普通界面入口/返回与 stale token 清除/刷新门禁由此验收，未读取未暂存内容且不开放生产写入。
+
+以下各列为两轮较差值，可来自不同轮。分页 P95 为 25 个实际 IPC 请求的最近秩；UI entry/stale 为安装烟测驱动的工作区导航及过期处理时序，非真实用户输入延迟。RSS 为采样峰值，心跳类别仅说明阶段/跨阶段，不作具体归因。
+
+| 系统 | 提交数 | 索引 ms | 首批 IPC ms | 分页 P95 ms | 历史预览首/次页 ms | 暂存预览首/次页 ms | 常规入口/过期 ms | UI+core MiB | 全树 MiB | 心跳峰值 ms / 类别 | 验收 artifact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Linux | 20000 | 299 | 22 | 32 | 107 / 14 | 148 / 148 | 150 / 74 | 55.54 | 62.29 | 28 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51926682081/artifacts/17904356417) |
+| Linux | 100000 | 829 | 21 | 24 | 102 / 13 | 138 / 168 | 141 / 66 | 56.10 | 93.50 | 85 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51926682081/artifacts/17903828624) |
+| Linux | 1000000 | 12505 | 22 | 32 | 105 / 14 | 143 / 143 | 148 / 71 | 55.98 | 426.30 | 38 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51926682081/artifacts/17904485843) |
+| macOS | 20000 | 363 | 47 | 53 | 211 / 29 | 359 / 247 | 553 / 141 | 129.11 | 133.47 | 593 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51926682081/artifacts/17909802941) |
+| macOS | 100000 | 1218 | 31 | 50 | 208 / 22 | 257 / 271 | 275 / 152 | 129.52 | 164.00 | 297 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51926682081/artifacts/17903534349) |
+| macOS | 1000000 | 28070 | 363 | 147 | 290 / 43 | 388 / 410 | 378 / 200 | 128.61 | 493.45 | 511 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51926682081/artifacts/17904259061) |
+| Windows | 20000 | 1805 | 227 | 217 | 513 / 63 | 820 / 936 | 749 / 436 | 108.00 | 130.12 | 241 / transition | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51926682081/artifacts/17903547846) |
+| Windows | 100000 | 2921 | 115 | 143 | 583 / 62 | 641 / 635 | 656 / 294 | 108.06 | 158.71 | 247 / startup | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51926682081/artifacts/17904461011) |
+| Windows | 1000000 | 28135 | 101 | 119 | 1098 / 58 | 607 / 771 | 623 / 406 | 107.86 | 493.64 | 131 / startup | [报告](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51926682081/artifacts/17903644722) |
+
+- 同平台三个规模的报告包 SHA-256 一致：Linux `bce61f6e98e2cc20f609da11b603072f48093910823b3fa448910f29e70b0911`，macOS `0dfecb83276827d0b00c3cb660fd874e41efef9bca2fc60415df14ac4ac6ab17`，Windows `c7a947b9943022edd3771136724d00fffea5771f515b65dd465ba97d5ff0db33`。报告属于特定 runner 架构（Linux/Windows x64、macOS arm64）。
+- Windows 百万 IPC P95 119 ms，20k 217 ms；macOS 百万 147 ms、最长心跳 593 ms（20k transition）。仍未达 100 ms 交互建议值；不能宣称真实输入、复杂 DAG、正式签名、升级回滚、完整 P0 性能/恢复或写事务通过。

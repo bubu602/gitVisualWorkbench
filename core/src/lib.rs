@@ -4,6 +4,7 @@ mod history_index;
 mod staged_index;
 mod worktree_capture;
 mod worktree_policy;
+mod worktree_member;
 pub mod git;
 pub mod framing;
 pub mod pb {
