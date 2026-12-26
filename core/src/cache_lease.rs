@@ -27,7 +27,12 @@ fn step(label: &'static str, error: io::Error) -> io::Error {
 }
 fn reason(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 
-struct State { file: File, certified: bool, active: bool, tainted: bool }
+struct State {
+    file: File, certified: bool, active: bool, tainted: bool,
+    // True only after a successful BUSY sync and until ANY attempt to publish
+    // IDLE. Consecutive pages can reuse that durable barrier.
+    durable_busy: bool,
+}
 pub(crate) struct Cache {
     // Close the lease before dropping TempDir (Windows sharing semantics).
     state: Mutex<State>,
@@ -54,9 +59,10 @@ impl Cache {
         #[cfg(windows)]
         let lease = owner::create_lease(dir.path())?;
         FileExt::try_lock_exclusive(&lease).map_err(|e| step("lock new cache lease", e))?;
-        let mut state = State { file: lease, certified: false, active: false, tainted: false };
+        let mut state = State { file: lease, certified: false, active: false, tainted: false, durable_busy: false };
         state.file.write_all(b"B\nGITDOCK-PRIVATE-INDEX-V2\n").map_err(|e| step("write initial cache lease", e))?;
         state.file.sync_all().map_err(|e| step("flush initial cache lease", e))?;
+        state.durable_busy = true;
         drop(cap);
         Ok(Self { state: Mutex::new(state), dir })
     }
@@ -70,14 +76,16 @@ impl Cache {
             let root = Dir::open_ambient_dir(self.path(), ambient_authority())?;
             let name = self.path().file_name().and_then(|n| n.to_str()).ok_or_else(rejected)?;
             let layout = Layout::open(root, &state.file, name)?;
+            state.durable_busy = false; // certificate rewrite must reestablish BUSY
             state.file.seek(SeekFrom::Start(0))?;
             state.file.set_len(0)?;
-            // Publish the full certificate while BUSY, flush it, THEN mark
-            // idle. No malformed or incomplete certificate is reclaimable.
+            // Publish the full certificate while BUSY and flush. Defer an
+            // IDLE transition until a verified quiescent period.
             state.file.write_all(&[BUSY])?;
             state.file.write_all(&layout.certificate)?;
             state.file.sync_all()?;
-            set_state(&mut state.file, IDLE)
+            state.durable_busy = true;
+            Ok(())
         })();
         state.certified = result.is_ok();
         if !state.certified { state.tainted = true; }
@@ -90,9 +98,31 @@ impl Cache {
         // Never spawn a Git process until BUSY is durable, even if a failed
         // seal may have written an idle byte before a flush error. Uncertified
         // or tainted leases are never restored to IDLE.
-        set_state(&mut state.file, BUSY)?;
+        if !state.durable_busy {
+            if let Err(error) = set_state(&mut state.file, BUSY) {
+                state.tainted = true;
+                return Err(error);
+            }
+            state.durable_busy = true;
+        }
         state.active = true;
         Ok(Use { cache: self, done: false })
+    }
+
+    // A quiet period offers recovery of a crash-idle cache without flushing
+    // twice for EVERY page in a continuous scroll. No background operation
+    // may publish IDLE while any Git use is active or the session is tainted.
+    pub(crate) fn mark_idle(&self) -> io::Result<()> {
+        let mut state = self.state.lock().map_err(|_| rejected())?;
+        if !state.certified || state.active || state.tainted || !state.durable_busy { return Ok(()); }
+        // Clear BEFORE attempting a write: if an IDLE byte reached disk but
+        // sync failed, the next begin must still establish a new BUSY barrier.
+        state.durable_busy = false;
+        if let Err(error) = set_state(&mut state.file, IDLE) {
+            state.tainted = true;
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -100,7 +130,7 @@ pub(crate) struct Use<'a> { cache: &'a Cache, done: bool }
 impl Use<'_> {
     pub(crate) fn finish(mut self) -> io::Result<()> {
         let mut state = self.cache.state.lock().map_err(|_| rejected())?;
-        if state.certified && !state.tainted { set_state(&mut state.file, IDLE)?; }
+        // Leave the durable BUSY marker intact across consecutive uses.
         state.active = false;
         self.done = true;
         Ok(())
@@ -584,6 +614,7 @@ mod tests {
             fs::write(cache.path().join(name), data).unwrap();
         }
         cache.seal().expect("test filesystem could not certify its own cache");
+        cache.mark_idle().unwrap();
         cache
     }
     fn release_without_cleanup(cache: Cache) -> PathBuf {
@@ -610,11 +641,39 @@ mod tests {
     }
 
     #[test]
+    fn continuous_use_stays_busy_until_quiescent() {
+        fn marker(cache: &Cache) -> u8 {
+            // Read via the SAME locked handle (Windows mandatory byte locks).
+            let mut state = cache.state.lock().unwrap();
+            state.file.seek(SeekFrom::Start(0)).unwrap();
+            let mut byte = [0u8;1];
+            state.file.read_exact(&mut byte).unwrap();
+            byte[0]
+        }
+        let root = tempfile::tempdir().unwrap();
+        let cache = cache(root.path());
+        assert_eq!(marker(&cache), IDLE);
+        let first=cache.begin().unwrap();
+        assert_eq!(marker(&cache), BUSY);
+        cache.mark_idle().unwrap(); // cannot publish while a Git use is active
+        assert_eq!(marker(&cache), BUSY);
+        first.finish().unwrap();
+        assert_eq!(marker(&cache), BUSY);
+        cache.begin().unwrap().finish().unwrap();
+        assert_eq!(marker(&cache), BUSY);
+        cache.mark_idle().unwrap();
+        assert_eq!(marker(&cache), IDLE);
+        cache.begin().unwrap().finish().unwrap();
+        assert_eq!(marker(&cache), BUSY);
+    }
+
+    #[test]
     fn abandoned_use_permanently_taints_lease() {
         let root = tempfile::tempdir().unwrap();
         let cache = cache(root.path());
         drop(cache.begin().unwrap());
         cache.begin().unwrap().finish().unwrap();
+        cache.mark_idle().unwrap();
         let path = release_without_cleanup(cache);
         assert_eq!(fs::read(path.join(LEASE)).unwrap()[0], BUSY);
         assert!(try_one(root.path(), &path, future()).is_err());

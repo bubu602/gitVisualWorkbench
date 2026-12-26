@@ -44,6 +44,7 @@ impl PrivateIndex {
     pub(crate) fn begin_use(&self) -> Result<cache_lease::Use<'_>> {
         self.dir.begin().map_err(|_| resource("无法安全更新私有索引使用状态"))
     }
+    pub(crate) fn mark_idle(&self) { let _ = self.dir.mark_idle(); }
     pub(crate) fn objects(&self) -> PathBuf { self.dir.path().join("objects") }
     pub(crate) fn response(&self, ctx: &Context) -> HistoryIndex {
         HistoryIndex { index_id: self.id, tree_id: ctx.repo.tree_id.clone(), scope: self.scope.clone(),

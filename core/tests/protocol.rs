@@ -360,8 +360,13 @@ fn expired_idle_cache_recovered_after_real_core_crash() {
     assert!(matches!(c.call(Action::History(History{tree_id:repo.tree_id, scope:String::new(),
         offset:0,limit:1,index_id:index.index_id})),Reply::History(_)));
     let cache=std::fs::read_dir(temp.path()).unwrap().next().unwrap().unwrap().path();
-    c.child.kill().unwrap(); c.child.wait().unwrap();
     let lease=cache.join(".gitdock-cache-lease-v2");
+    // Continuous paging stays BUSY. The real core must become idle through
+    // its quiet-period worker. Do not read the still-locked lease through a
+    // second handle (Windows mandatory locks); check only after termination.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(c.child.try_wait().unwrap().is_none(),"core exited before crash fixture");
+    c.child.kill().unwrap(); c.child.wait().unwrap();
     assert_eq!(std::fs::read(&lease).unwrap()[0],b'I',"expected certified idle lease");
     let file=std::fs::OpenOptions::new().write(true).open(&lease).unwrap();
     file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now()-Duration::from_secs(25*3600))).unwrap();

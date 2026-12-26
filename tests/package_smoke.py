@@ -134,6 +134,8 @@ class Installer:
         self.os = platform.system()
         self.root = temp / "Installed GitDock"
         self.installed = False
+        self.payload = []
+        self.uninstall_report = None
     def install(self):
         if self.os == "Windows":
             self.root.mkdir()
@@ -143,6 +145,10 @@ class Installer:
             command = subprocess.list2cmdline([str(self.package), "/S"]) + " /D=" + str(self.root)
             subprocess.run(command, check=True, timeout=120)
             exe = self.root / "bin/GitDock.exe"
+            # Record installed files before the unrelated sentinel is added.
+            self.payload = sorted(p.relative_to(self.root) for p in self.root.rglob("*") if p.is_file() or p.is_symlink())
+            if len(self.payload) > 4096:
+                raise RuntimeError("unexpectedly large Windows package manifest")
             # A package uninstaller must not recursively delete unrelated user files.
             (self.root / "unrelated-sentinel.txt").write_bytes(b"not part of GitDock")
             if not exe.with_name("Qt6Core.dll").is_file():
@@ -181,12 +187,85 @@ class Installer:
             uninstallers = [p for p in self.root.glob("*.exe") if p.name.lower().startswith("uninstall")]
             if len(uninstallers) != 1:
                 raise RuntimeError("uninstaller missing")
-            execute([uninstallers[0], "/S"])
-            deadline = time.monotonic() + 30
-            while (exe.exists() or uninstallers[0].exists()) and time.monotonic() < deadline:
-                time.sleep(.25)
-            if exe.exists() or uninstallers[0].exists():
-                raise RuntimeError("uninstall did not remove executable/uninstaller")
+            # NSIS may launch a temporary uninstaller copy and return from
+            # its launcher before the real uninstall completes. Use a unique
+            # harness-owned TEMP for this invocation, observe the actual
+            # process tree, and require removal of every installed payload
+            # file, not just the UI executable. Do not manually remove files
+            # or treat a second cleanup attempt as a successful first one.
+            import psutil
+            nsis_temp = Path(tempfile.mkdtemp(prefix="nsis-uninstall-", dir=self.temp))
+            env = dict(os.environ, TEMP=str(nsis_temp), TMP=str(nsis_temp), TMPDIR=str(nsis_temp))
+            began = time.monotonic()
+            wall_start = time.time()
+            parent = psutil.Popen([str(uninstallers[0]), "/S"], cwd=self.temp, env=env)
+            observed = set()
+            children = set()
+            payload = set(self.payload) | {exe.relative_to(self.root), uninstallers[0].relative_to(self.root),
+                                         Path("bin/gitdock-core.exe")}
+            last_scan = 0.0
+            remaining = sorted(payload)
+            alive = []
+            try:
+                deadline = began + 60
+                while True:
+                    code = parent.poll()
+                    if code is None:
+                        try:
+                            descendants = parent.children(recursive=True)
+                            children.update(descendants)
+                            observed.update(descendants)
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
+                    else:
+                        if code:
+                            raise RuntimeError(f"NSIS uninstaller launcher exited {code}")
+                    # A fast launcher can disappear before process-tree
+                    # sampling catches the child. Check only binaries born
+                    # during this invocation under its unique temporary path.
+                    now = time.monotonic()
+                    if now-last_scan >= .5:
+                        last_scan = now
+                        for proc in psutil.process_iter(["exe","create_time"]):
+                            try:
+                                image = proc.info["exe"]
+                                born = proc.info["create_time"]
+                                if image and born and born >= wall_start-1 and Path(image).resolve().is_relative_to(nsis_temp.resolve()):
+                                    observed.add(proc)
+                            except (OSError, psutil.NoSuchProcess, psutil.AccessDenied):
+                                pass
+                    alive = []
+                    for proc in observed:
+                        try:
+                            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                                alive.append(proc)
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
+                    remaining = sorted(p for p in payload if os.path.lexists(self.root / p))
+                    if code == 0 and not alive and not remaining:
+                        break
+                    if now >= deadline:
+                        raise RuntimeError("NSIS uninstall incomplete after 60s: "
+                                           f"launcher_exit={code}, active_observed={len(alive)}, "
+                                           f"remaining={len(remaining)} {', '.join(str(p) for p in remaining[:12])}")
+                    time.sleep(.1)
+            finally:
+                self.uninstall_report = {"elapsed_ms":round((time.monotonic()-began)*1000),
+                    "launcher_exit":parent.poll(), "observed_children":len(observed),
+                    "active_observed":len(alive), "remaining_count":len(remaining),
+                    "remaining_sample":[p.as_posix() for p in remaining[:12]]}
+                # Only direct/observed descendants of the invocation may be
+                # terminated at the watchdog boundary. No PID/name-wide kill.
+                for proc in [parent, *children]:
+                    try:
+                        if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                            proc.kill()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+                try:
+                    parent.wait(timeout=5)
+                except (psutil.NoSuchProcess, psutil.TimeoutExpired):
+                    pass
             sentinel = self.root / "unrelated-sentinel.txt"
             if sentinel.read_bytes() != b"not part of GitDock":
                 raise RuntimeError("uninstall altered unrelated installation-directory data")
@@ -308,12 +387,16 @@ def test(package_dir, count, report):
             # Verify removal separately from normal application exit.
             # Upgrade/rollback between different signed releases is intentionally not claimed.
             installer.uninstall()
+            if installer.uninstall_report is not None:
+                result["uninstall"] = installer.uninstall_report
             assert original == snapshot(fixture), "uninstall changed external fixture"
             result["repository_unchanged"] = True
             result["install_uninstall_verified"] = True
             result["passed"] = True
         except Exception as exc:
             result["error"] = str(exc)
+            if installer.uninstall_report is not None:
+                result["uninstall"] = installer.uninstall_report
             raise
         finally:
             # Only the dedicated hosted runner's preview install can be removed.

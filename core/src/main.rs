@@ -76,15 +76,26 @@ async fn main() -> std::io::Result<()> {
     let mut ctx: Option<Context> = None;
     let mut active: Option<Active> = None;
     let mut last_id = 0;
+    let mut idle_pending = false;
     loop {
-        enum Event { Request(Option<Request>), Complete(std::result::Result<Completion, tokio::task::JoinError>) }
+        enum Event { IdleIndex, Request(Option<Request>), Complete(std::result::Result<Completion, tokio::task::JoinError>) }
         let event = if let Some(a) = active.as_mut() {
             tokio::select! {
                 request = rx.recv() => Event::Request(request),
                 result = &mut a.worker => Event::Complete(result)
             }
+        } else if idle_pending {
+            tokio::select! {
+                biased;
+                request = rx.recv() => Event::Request(request),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => Event::IdleIndex
+            }
         } else { Event::Request(rx.recv().await) };
         match event {
+            Event::IdleIndex => {
+                idle_pending = false;
+                if let Some(c) = ctx.as_ref() { c.schedule_index_idle(); }
+            },
             Event::Request(None) => {
                 if let Some(a) = active.take() {
                     let _ = a.cancel.send(true);
@@ -121,6 +132,7 @@ async fn main() -> std::io::Result<()> {
             },
             Event::Complete(result) => {
                 let a = active.take().expect("active worker");
+                idle_pending = true;
                 let completion = match result {
                     Ok(c) => c,
                     Err(_) => {

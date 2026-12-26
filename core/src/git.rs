@@ -30,6 +30,15 @@ pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize, index: 
 impl Context {
     pub(crate) fn cwd(&self) -> &Path { &self.cwd }
     pub fn discard_index(&mut self) { self.index = None; }
+    /// Main loop calls only after a quiet interval. The worker holds a clone
+    /// of this specific index; it cannot affect a newly opened context.
+    pub fn schedule_index_idle(&self) {
+        if let Some(index) = self.index.clone() {
+            // Disk sync may block. Keep the IPC event loop responsive. The
+            // lease mutex serializes this with begin; active uses reject IDLE.
+            let _ = tokio::task::spawn_blocking(move || index.mark_idle());
+        }
+    }
 }
 
 pub(crate) fn history_roots(ctx: &Context, scope: &str) -> Result<Vec<String>> {
