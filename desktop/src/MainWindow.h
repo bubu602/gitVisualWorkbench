@@ -62,6 +62,7 @@ private:
 
     void loadStaged();
     void clearStaged();
+    void filterStagedFiles();
     void showStaged(const gitdock::v1::StagedList &list);
     void search();
     void setStatus(const QString &text);
@@ -93,7 +94,7 @@ private:
            *previewTitle_=nullptr, *previewStatus_=nullptr, *previewObjects_=nullptr;
     QComboBox *scope_ = nullptr, *parents_ = nullptr, *previewMode_=nullptr;
     QCheckBox *previewHideWhitespace_=nullptr;
-    QLineEdit *search_ = nullptr;
+    QLineEdit *search_ = nullptr, *stagedFilter_ = nullptr;
     QTableView *history_ = nullptr, *previewView_=nullptr;
     QTableWidget *files_ = nullptr, *stagedFiles_ = nullptr;
     QPushButton *openRecent_ = nullptr, *recentRemove_ = nullptr, *refresh_ = nullptr,

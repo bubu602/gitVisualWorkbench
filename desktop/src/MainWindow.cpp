@@ -251,13 +251,22 @@ void MainWindow::buildUi() {
     connect(stagedRefresh_,&QPushButton::clicked,this,&MainWindow::loadStaged);
     stagedBanner_=label(tr("尚未读取暂存区。"),"info");wc->addWidget(stagedBanner_);
     stagedCount_=label(tr("已暂存变更"),"section");wc->addWidget(stagedCount_);
+    stagedFilter_ = new QLineEdit;
+    stagedFilter_->setObjectName("stagedFileFilter");
+    stagedFilter_->setAccessibleName(tr("筛选暂存文件"));
+    stagedFilter_->setPlaceholderText(tr("按路径筛选暂存文件"));
+    stagedFilter_->setClearButtonEnabled(true);
+    stagedFilter_->setMaxLength(4096);
+    wc->addWidget(stagedFilter_);
     stagedFiles_=new QTableWidget(0,3); configureTable(stagedFiles_);
+    stagedFiles_->setObjectName("stagedFiles");
     stagedFiles_->setAccessibleName(tr("HEAD 与索引的只读差异"));
     stagedFiles_->setHorizontalHeaderLabels({tr("文件"),tr("状态"),tr("模式")});
     stagedFiles_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
     stagedFiles_->setColumnWidth(1,126);stagedFiles_->setColumnWidth(2,220);
     stagedFiles_->setSelectionMode(QAbstractItemView::SingleSelection);
     wc->addWidget(stagedFiles_,1);
+    connect(stagedFilter_, &QLineEdit::textChanged, this, &MainWindow::filterStagedFiles);
     stagedPreviewOpen_=button(tr("查看已暂存差异"),true);wc->addWidget(stagedPreviewOpen_);
     connect(stagedPreviewOpen_,&QPushButton::clicked,this,&MainWindow::openStagedPreview);
     connect(stagedFiles_,&QTableWidget::cellDoubleClicked,this,[this](int,int){openStagedPreview();});
@@ -282,7 +291,8 @@ void MainWindow::buildUi() {
     connect(worktreeOpen, &QPushButton::clicked, this, [this, worktreePage, worktreePane] {
         if (!hasRepo_ || repo_.bare() || pages_->currentWidget() != workspacePage_)
             return;
-        const auto *path = stagedFiles_->item(stagedFiles_->currentRow(), 0);
+        const int row = stagedFiles_->currentRow();
+        const auto *path = row >= 0 && !stagedFiles_->isRowHidden(row) ? stagedFiles_->item(row, 0) : nullptr;
         if (path && stagedList_.tree_id() == repo_.tree_id() && stagedList_.head_oid() == repo_.head_oid()) {
             worktreePane->select({QByteArray::fromStdString(repo_.tree_id()),
                 QByteArray::fromStdString(stagedList_.snapshot_id()),
@@ -349,7 +359,7 @@ void MainWindow::beginHello() {
     queue({Kind::Hello,std::move(request)});
 }
 void MainWindow::openTrusted(const QString &path) {
-    hasRepo_=false;more_=false;offset_=0;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();branches_->clear();
+    hasRepo_=false;more_=false;offset_=0;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
     repoName_->setText(tr("正在打开…"));branchName_->setText("—");
     pages_->setCurrentWidget(recentPage_);
     authorizedPath_=path;
@@ -460,7 +470,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
 void MainWindow::offline(const QString &message) {
     core_.closeSession();
     ++generation_;active_.reset();pending_.reset();pendingOpen_.clear();handshaken_=false;hasRepo_=false;
-    cancelSent_=false;more_=false;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();branches_->clear();
+    cancelSent_=false;more_=false;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
     repoName_->setText(tr("核心离线"));branchName_->setText("—");gitVersion_->setText(tr("Git 尚未检测"));
     pages_->setCurrentWidget(recentPage_);setStatus(message);updateControls();
 }
@@ -599,19 +609,23 @@ void MainWindow::openStagedPreview() {
     const int selected=stagedFiles_->currentRow();
     if(!hasRepo_||repo_.bare()||active_||pages_->currentWidget()!=workspacePage_||
        stagedList_.tree_id()!=repo_.tree_id()||stagedList_.head_oid()!=repo_.head_oid()||
-       stagedList_.snapshot_id().size()!=64||selected<0||!stagedFiles_->item(selected,0))return;
+       stagedList_.snapshot_id().size()!=64||selected<0||stagedFiles_->isRowHidden(selected)||
+       !stagedFiles_->item(selected,0))return;
     clearPreview();
     previewStaged_=true;previewStagedSnapshot_=stagedList_.snapshot_id();
     previewBack_->setText(tr("返回工作区"));
     previewVersions_->setText(tr("原版本：%1\n新版本：已暂存索引（只读快照，每页重新核对）")
         .arg(repo_.head_oid().empty()?tr("空树（未出生 HEAD）"):qs(repo_.head_oid())));
     {QSignalBlocker block(previewFiles_);
+        int previewRow = -1;
         for(int i=0;i<stagedFiles_->rowCount();++i){
-            const auto *path=stagedFiles_->item(i,0);if(!path)continue;
+            const auto *path=stagedFiles_->item(i,0);
+            if (!path || stagedFiles_->isRowHidden(i)) continue;
+            if (i == selected) previewRow = previewFiles_->count();
             auto *item=new QListWidgetItem(path->text());item->setData(Qt::UserRole,path->data(Qt::UserRole));
             previewFiles_->addItem(item);
         }
-        previewFiles_->setCurrentRow(selected);
+        previewFiles_->setCurrentRow(previewRow);
     }
     pages_->setCurrentWidget(previewPage_);selectPreviewFile();
 }
@@ -706,6 +720,29 @@ void MainWindow::showPreview(const gitdock::v1::FilePreview &page) {
         .arg(previewOffset_).arg(previewTotal_));
     restorePreviewPosition(top);setStatus(tr("已读取只读文件差异"));
 }
+void MainWindow::filterStagedFiles() {
+    const QString needle = stagedFilter_->text();
+    const QSignalBlocker blocker(stagedFiles_);
+    const int selected = stagedFiles_->currentRow();
+    const int total = stagedFiles_->rowCount();
+    int visible = 0;
+    for (int row = 0; row < total; ++row) {
+        const auto *path = stagedFiles_->item(row, 0);
+        const bool matches = path && path->text().contains(needle, Qt::CaseInsensitive);
+        stagedFiles_->setRowHidden(row, !matches);
+        visible += matches;
+    }
+    if (selected >= 0 && stagedFiles_->isRowHidden(selected)) {
+        stagedFiles_->clearSelection();
+        stagedFiles_->setCurrentCell(-1, -1);
+    }
+    if (total || !stagedList_.snapshot_id().empty()) {
+        stagedCount_->setText(needle.isEmpty() ? tr("已暂存变更  %1").arg(total)
+                                             : tr("匹配 %1 / %2 个暂存文件").arg(visible).arg(total));
+    }
+    updateControls();
+}
+
 void MainWindow::clearStaged() {
     if(!stagedFiles_) return;
     stagedList_.Clear();{QSignalBlocker block(stagedFiles_);stagedFiles_->setRowCount(0);}
@@ -747,7 +784,7 @@ void MainWindow::showStaged(const gitdock::v1::StagedList &list) {
         stagedFiles_->setItem(i,1,new QTableWidgetItem(status));
         stagedFiles_->setItem(i,2,new QTableWidgetItem(modes));
     }
-    stagedCount_->setText(tr("已暂存变更  %1").arg(list.files_size()));
+    filterStagedFiles();
     const QString msg=list.files_size()==0?tr("当前 HEAD 与索引无差异。未暂存状态未读取。"):
         tr("已读取 %1 项索引差异（只读快照）。").arg(list.files_size());
     stagedBanner_->setText(msg);setStatus(msg);updateControls();
@@ -769,7 +806,7 @@ void MainWindow::updateControls() {
     if(stagedPreviewOpen_)stagedPreviewOpen_->setEnabled(hasRepo_&&!repo_.bare()&&!active_&&
         stagedList_.snapshot_id().size()==64&&stagedList_.tree_id()==repo_.tree_id()&&
         stagedList_.head_oid()==repo_.head_oid()&&stagedFiles_->currentRow()>=0&&
-        stagedFiles_->item(stagedFiles_->currentRow(),0));
+        !stagedFiles_->isRowHidden(stagedFiles_->currentRow())&&stagedFiles_->item(stagedFiles_->currentRow(),0));
     cancel_->setEnabled(active_.has_value() && !cancelSent_);moreButton_->setEnabled(hasRepo_ && more_ && !active_);
     scope_->setEnabled(hasRepo_);search_->setEnabled(hasRepo_);
     indexButton_->setEnabled(hasRepo_ && !active_ && !indexId_ && !repo_.shallow() &&

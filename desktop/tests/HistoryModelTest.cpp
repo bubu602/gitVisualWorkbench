@@ -1,10 +1,14 @@
 #include <QtTest/QtTest>
 #include "HistoryModel.h"
+#include "MainWindow.h"
 #include "FilePreviewModel.h"
 #include "WorktreePreviewPane.h"
+#include <QComboBox>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPushButton>
 #include <QTableView>
+#include <QTableWidget>
 
 class HistoryModelTest : public QObject {
     Q_OBJECT
@@ -67,7 +71,9 @@ private slots:
         pane.fail(second, 1, WorktreePreviewPane::Error::Stale);
         QCOMPARE(view->model()->rowCount(), 0);
         QVERIFY(status->text().contains(QStringLiteral("过期")));
+        QVERIFY(!pane.start(request, stop));
 
+        QVERIFY(pane.select({"/fixture/.git", QByteArray(64, 'a'), "other.txt"}, "same label"));
         QVERIFY(pane.start(request, stop));
         const auto third = requests.last().first;
         pane.hide();
@@ -92,6 +98,58 @@ private slots:
         QCOMPARE(requests, 1);
         QCOMPARE(cancellations, 1);
         QVERIFY(!pane.isVisible());
+    }
+    void trackedPickerRetiresSelectionOnChange() {
+        WorktreePreviewPane pane;
+        pane.show();
+        auto *files = pane.findChild<QComboBox *>("worktreeTrackedFiles");
+        auto *open = pane.findChild<QPushButton *>("worktreeOpenTracked");
+        QVERIFY(files && open);
+        QVector<QByteArray> requested;
+        QVector<quint64> canceled;
+        const auto request = [&](const WorktreePreviewPane::Selection &selection, quint64, int) {
+            requested.append(selection.pathKey);
+        };
+        const auto cancel = [&](quint64 generation) { canceled.append(generation); };
+        const QByteArray first("file-\xff", 6);
+        QVERIFY(pane.offerTrackedFiles("/fixture/.git", QByteArray(64, 'a'),
+            {{first, "same label"}, {"second.txt", "same label"}}, request, cancel));
+        files->setCurrentIndex(0);
+        open->click();
+        files->setCurrentIndex(1);
+        QCOMPARE(canceled.size(), 1);
+        open->click();
+        QCOMPARE(requested, (QVector<QByteArray>{first, "second.txt"}));
+        files->setCurrentIndex(-1);
+        QCOMPARE(canceled.size(), 2);
+        QVERIFY(canceled[0] < canceled[1]);
+        QVERIFY(!open->isEnabled());
+        QVERIFY(!pane.offerTrackedFiles("/fixture/.git", QByteArray(64, 'a'),
+            {{first, "one"}, {first, "two"}}, request, cancel));
+        QCOMPARE(files->count(), 0);
+    }
+    void stagedPathFilterClearsHiddenSelection() {
+        MainWindow window;
+        auto *filter = window.findChild<QLineEdit *>("stagedFileFilter");
+        auto *files = window.findChild<QTableWidget *>("stagedFiles");
+        QVERIFY(filter && files);
+        files->setRowCount(3);
+        files->setItem(0, 0, new QTableWidgetItem(QStringLiteral("src/Alpha.cpp")));
+        files->setItem(1, 0, new QTableWidgetItem(QStringLiteral("docs/alpha.md")));
+        files->setItem(2, 0, new QTableWidgetItem(QStringLiteral("README.md")));
+        files->item(0, 0)->setData(Qt::UserRole, QByteArray("src/Alpha.cpp"));
+        files->setCurrentCell(2, 0);
+        filter->setText(QStringLiteral("ALPHA"));
+        QVERIFY(!files->isRowHidden(0) && !files->isRowHidden(1) && files->isRowHidden(2));
+        QCOMPARE(files->currentRow(), -1);
+        QVERIFY(files->selectedItems().isEmpty());
+        files->setCurrentCell(0, 0);
+        filter->setText(QStringLiteral("src/"));
+        QCOMPARE(files->currentRow(), 0);
+        QCOMPARE(files->item(0, 0)->data(Qt::UserRole).toByteArray(), QByteArray("src/Alpha.cpp"));
+        QVERIFY(files->isRowHidden(1) && files->isRowHidden(2));
+        filter->clear();
+        QVERIFY(!files->isRowHidden(0) && !files->isRowHidden(1) && !files->isRowHidden(2));
     }
     void topologyAcrossBatches() {
         HistoryModel m;

@@ -2,6 +2,7 @@
 #include "WorktreePreviewPane.h"
 
 #include <QApplication>
+#include <QComboBox>
 #include <QPushButton>
 #include <QTableView>
 
@@ -30,7 +31,9 @@ int main(int argc, char **argv) {
         const WorktreePreviewPane::Selection selected{QByteArray::fromHex(metadata[7].toLatin1()),
             metadata[8].toLatin1(), QByteArray::fromHex(metadata[9].toLatin1())};
         CHECK(selected.pathKey == "tracked.txt");
-        CHECK(pane.select(selected, QStringLiteral("tracked.txt")));
+        auto *files = pane.findChild<QComboBox *>("worktreeTrackedFiles");
+        auto *open = pane.findChild<QPushButton *>("worktreeOpenTracked");
+        CHECK(files && open);
         const auto request = [&](const WorktreePreviewPane::Selection &bound, quint64 g, int offset) {
             CHECK(bound.treeId == selected.treeId && bound.stagedSnapshotId == selected.stagedSnapshotId);
             CHECK(bound.pathKey == selected.pathKey);
@@ -38,12 +41,21 @@ int main(int argc, char **argv) {
             requested = offset;
         };
         const auto stop = [&](quint64 g) { canceled = g; };
-        CHECK(pane.start(request, stop));
-        CHECK(requested == 0);
+        const auto offer = [&] {
+            return pane.offerTrackedFiles(selected.treeId, selected.stagedSnapshotId,
+                {{selected.pathKey, QStringLiteral("tracked.txt")}}, request, stop);
+        };
+        CHECK(offer());
+        CHECK(files->count() == 1 && !open->isEnabled() && requested == -1);
+        files->setCurrentIndex(0);
+        CHECK(open->isEnabled() && requested == -1);
+        open->click();
+        CHECK(!open->isEnabled() && requested == 0);
         const quint64 oldGeneration = generation;
         cancel->click();
         CHECK(canceled == oldGeneration);
-        CHECK(pane.start(request, stop));
+        CHECK(open->isEnabled());
+        open->click();
         CHECK(generation > oldGeneration && requested == 0);
         for (int expected = 0; expected < 2; ++expected) {
             const auto fields = args[expected + 2].split(u'\t');
@@ -74,7 +86,10 @@ int main(int argc, char **argv) {
         CHECK(display->data(display->index(1, 2), Qt::DisplayRole) == QStringLiteral("worktree line"));
         CHECK(display->data(display->index(0, 2), Qt::ToolTipRole) == QStringLiteral("CRLF"));
         CHECK(display->anchor(display->index(1, 2))->added);
-        CHECK(!next->isEnabled() && !cancel->isEnabled());
+        CHECK(!next->isEnabled() && !cancel->isEnabled() && open->isEnabled());
+        open->click();
+        pane.fail(generation, 0, WorktreePreviewPane::Error::Stale);
+        CHECK(files->count() == 0 && !open->isEnabled() && display->rowCount() == 0);
         return 0;
     }
     const Model::Line before{{9, false}, Model::Kind::Text, Model::Ending::CrLf, QStringLiteral("old")};
