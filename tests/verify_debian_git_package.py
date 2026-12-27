@@ -28,6 +28,8 @@ INDEX_PATH = "main/binary-amd64/Packages.xz"
 SOURCE_INDEX_PATH = "main/source/Sources.xz"
 SOURCE_ARCHIVES = ("git_2.47.3.orig.tar.xz", "git_2.47.3-0+deb13u1.debian.tar.xz")
 RUNTIME_PACKAGES = ("base-files", "libc6", "libpcre2-8-0", "zlib1g")
+LOADER = "/lib64/ld-linux-x86-64.so.2"
+GIT_EXECUTABLE = "/usr/bin/git"
 GIT_VERSION = "1:2.47.3-0+deb13u1"
 GIT_PATH = "pool/main/g/git/git_2.47.3-0+deb13u1_amd64.deb"
 DEBIAN_KEYRING = Path("/usr/share/keyrings/debian-archive-keyring.pgp")
@@ -203,19 +205,17 @@ def run_in_fixture(root, env, *args, test_env=None):
     ], {**env, "HOME": "/tmp/home", **(test_env or {})})
 
 
-def verify_runtime(extracted, env, expected):
-    temp = extracted / "tmp"
-    home, repo = (temp / name for name in ("home", "repo"))
-    dev = extracted / "dev"
-    for path in (home, repo, dev):
-        path.mkdir(parents=True, exist_ok=True)
-    (dev / "null").touch(exist_ok=False)
-    (dev / "urandom").touch(exist_ok=False)
-    interpreter = "/lib64/ld-linux-x86-64.so.2"
-    if (expected["interpreters"] != [interpreter] or expected["search_paths"] or
-            expected["executable_nlink"] != 1):
-        raise ValueError("unexpected Git runtime layout")
-    listed = run_in_fixture(extracted, env, interpreter, "--list", "/usr/bin/git")
+def check_loader_inputs(root):
+    for path in ("etc/ld.so.preload", "etc/ld.so.cache"):
+        try:
+            (root / path).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError(f"unexpected loader input: /{path}")
+
+
+def observe_loader(extracted, env, needed, *options):
+    listed = run_in_fixture(extracted, env, LOADER, *options, "--list", GIT_EXECUTABLE)
     resolved = {}
     for line in listed.splitlines():
         line = line.strip()
@@ -236,11 +236,29 @@ def verify_runtime(extracted, env, expected):
             "resolved_path": "/" + file.relative_to(extracted).as_posix(),
             "sha256": file_digest(file),
         }
-    if resolved.keys() != {interpreter, *expected["needed"]}:
+    if resolved.keys() != {LOADER, *needed}:
         raise ValueError("loader opened an unexpected library")
+    return resolved
+
+
+def verify_runtime(extracted, env, expected):
+    temp = extracted / "tmp"
+    home, repo = (temp / name for name in ("home", "repo"))
+    dev = extracted / "dev"
+    for path in (home, repo, dev):
+        path.mkdir(parents=True, exist_ok=True)
+    (dev / "null").touch(exist_ok=False)
+    (dev / "urandom").touch(exist_ok=False)
+    if (expected["interpreters"] != [LOADER] or expected["search_paths"] or
+            expected["executable_nlink"] != 1):
+        raise ValueError("unexpected Git runtime layout")
+    check_loader_inputs(extracted)
+    resolved = observe_loader(extracted, env, expected["needed"])
+    if resolved != observe_loader(extracted, env, expected["needed"], "--inhibit-cache"):
+        raise ValueError("loader paths differ when the cache is inhibited")
 
     def git(*args):
-        return run_in_fixture(extracted, env, "/usr/bin/git", "-C", "/tmp/repo", *args)
+        return run_in_fixture(extracted, env, GIT_EXECUTABLE, "-C", "/tmp/repo", *args)
 
     git("init", "-q", "--template=", "-b", "main")
     before = file_snapshot(repo)
@@ -272,7 +290,11 @@ def verify_runtime(extracted, env, expected):
     if (git("check-attr", "-z", "text", "--", "tracked.txt") != "tracked.txt\0text\0unspecified\0" or
             before != file_snapshot(repo)):
         raise ValueError("unexpected change in the repository or attribute fallback")
-    return {"loader_closure": resolved, "literal_system_sources": literals}
+    check_loader_inputs(extracted)
+    if resolved != observe_loader(extracted, env, expected["needed"]):
+        raise ValueError("loader paths changed during the runtime probe")
+    return {"loader_closure": resolved, "literal_system_sources": literals,
+            "loader_cache_and_preload": "absent", "inhibit_cache_matches": True}
 
 
 def verify_core_preview(root, env, core_test, evidence):
@@ -290,6 +312,7 @@ def verify_core_preview(root, env, core_test, evidence):
         "GITDOCK_FIXTURE_SYSTEM_ATTRIBUTES": sources["attributes"],
     }
     observations = {}
+    check_loader_inputs(root)
     for scope in ("absent", "config", "attributes"):
         source = None
         if scope != "absent":
@@ -306,6 +329,7 @@ def verify_core_preview(root, env, core_test, evidence):
                 raise ValueError("expected core preview test was not executed")
             if before != file_snapshot(root / "etc"):
                 raise ValueError("preview modified the fixture system files")
+            check_loader_inputs(root)
             observations[scope] = "passed for SHA-1 and SHA-256"
         except subprocess.CalledProcessError as error:
             raise ValueError(f"core preview failed for {scope}:\n{error.stdout}{error.stderr}") from error
@@ -348,7 +372,7 @@ def audit(in_release, packages_index, package, root, dependencies=None, core_tes
         "package": record["Filename"],
         "version": record["Version"],
         "package_sha256": record["SHA256"],
-        "executable": "/usr/bin/git",
+        "executable": GIT_EXECUTABLE,
         "executable_sha256": file_digest(executable),
         "executable_nlink": metadata.st_nlink,
         "build_ids": re.findall(r"Build ID: ([0-9a-f]+)", notes),
