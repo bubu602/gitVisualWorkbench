@@ -1918,7 +1918,7 @@ mod tests {
                 assert_eq!((first_page.offset, first_page.next_offset, first_page.total_rows), (0, 1, 2));
                 assert_eq!(first_page.rows[0].display_text.as_deref(), Some("index line"));
                 let replacement = WorktreePreviewRequest { generation: 2, ..first };
-                Box::pin(flow.select(&replacement, Some(&layout), cancel.clone())).await.unwrap();
+                let replacement_page = Box::pin(flow.select(&replacement, Some(&layout), cancel.clone())).await.unwrap();
                 flow.cancel(1);
                 assert!(matches!(Box::pin(flow.next(1, 1, Some(&layout), cancel.clone())).await,
                     Err(f) if f.code == ErrorCode::StaleContext as i32));
@@ -1929,6 +1929,18 @@ mod tests {
                 let second = Box::pin(flow.next(2, 1, Some(&layout), cancel.clone())).await.unwrap();
                 assert_eq!((second.offset, second.next_offset, second.total_rows), (1, 2, 2));
                 assert_eq!(second.rows[0].display_text.as_deref(), Some("worktree line"));
+                if std::env::var_os("GITDOCK_FIXTURE_QT_PAGES").is_some() {
+                    for page in [&replacement_page, &second] {
+                        let line = &page.rows[0];
+                        assert_eq!(page.rows.len(), 1);
+                        assert!(line.kind == selection::DisplayKind::Text);
+                        let text = line.display_text.as_deref().unwrap();
+                        assert!(matches!(text, "index line" | "worktree line"));
+                        println!("GITDOCK_QT_PAGE\t{format}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{text}",
+                            page.offset, page.next_offset, page.total_rows, line.source_line,
+                            u8::from(line.id.side == selection::Side::Add), line.ending);
+                    }
+                }
                 assert!(flow.active.is_none());
                 let third = WorktreePreviewRequest { generation: 3, ..first };
                 Box::pin(flow.select(&third, Some(&layout), cancel.clone())).await.unwrap();

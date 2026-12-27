@@ -8,6 +8,28 @@ int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     using Model = WorktreePreviewModel;
     Model model;
+    const auto args = app.arguments();
+    if (args.size() > 1) {
+        CHECK(args.size() == 4 && args[1] == QStringLiteral("--fixture-pages"));
+        CHECK(model.select(2));
+        for (int expected = 0; expected < 2; ++expected) {
+            const auto fields = args[expected + 2].split(u'\t');
+            CHECK(fields.size() == 7);
+            CHECK(fields[0] == QString::number(expected) && fields[1] == QString::number(expected + 1));
+            CHECK(fields[2] == QStringLiteral("2") && fields[3] == QStringLiteral("1"));
+            CHECK(fields[4] == QString::number(expected));
+            CHECK(fields[5] == (expected == 0 ? QStringLiteral("CrLf") : QStringLiteral("NoFinalNewline")));
+            const auto ending = expected == 0 ? Model::Ending::CrLf : Model::Ending::NoFinalNewline;
+            CHECK(model.append({2, fields[0].toInt(), fields[1].toInt(), fields[2].toInt(),
+                {{{fields[3].toUInt(), fields[4] == QStringLiteral("1")}, Model::Kind::Text, ending, fields[6]}}}));
+        }
+        CHECK(model.rowCount() == 2);
+        CHECK(model.data(model.index(0, 2), Qt::DisplayRole) == QStringLiteral("index line"));
+        CHECK(model.data(model.index(1, 2), Qt::DisplayRole) == QStringLiteral("worktree line"));
+        CHECK(model.data(model.index(0, 2), Qt::ToolTipRole) == QStringLiteral("CRLF"));
+        CHECK(model.anchor(model.index(1, 2))->added);
+        return 0;
+    }
     const Model::Line before{{9, false}, Model::Kind::Text, Model::Ending::CrLf, QStringLiteral("old")};
     const Model::Line masked{{11, true}, Model::Kind::Masked, Model::Ending::NoFinalNewline, {}};
 

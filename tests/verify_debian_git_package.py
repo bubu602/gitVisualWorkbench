@@ -329,7 +329,7 @@ def verify_runtime(extracted, env, expected, members):
             "loader_cache_and_preload": "absent", "inhibit_cache_matches": True}
 
 
-def verify_core_preview(root, env, core_test, evidence):
+def verify_core_preview(root, env, core_test, evidence, qt_model_test=None):
     binary = root / "tmp/core-preview-tests"
     digest, _ = copy_input(core_test, binary, 64 * 1024 * 1024)
     binary.chmod(0o500)
@@ -344,6 +344,8 @@ def verify_core_preview(root, env, core_test, evidence):
         "GITDOCK_FIXTURE_SYSTEM_ATTRIBUTES": sources["attributes"],
     }
     observations = {}
+    if qt_model_test is not None:
+        test_env["GITDOCK_FIXTURE_QT_PAGES"] = "1"
     check_loader_inputs(root)
     for scope in ("absent", "config", "attributes"):
         source = None
@@ -354,7 +356,7 @@ def verify_core_preview(root, env, core_test, evidence):
         before = file_snapshot(root / "etc")
         try:
             output = run_in_fixture(
-                root, env, "/tmp/core-preview-tests", "--ignored", "--exact", test,
+                root, env, "/tmp/core-preview-tests", "--ignored", "--show-output", "--exact", test,
                 test_env={**test_env, "GITDOCK_FIXTURE_MODE": "absent" if source is None else "source-present"},
             )
             if f"test {test} ... ok" not in output.splitlines() or "running 1 test" not in output.splitlines():
@@ -363,6 +365,18 @@ def verify_core_preview(root, env, core_test, evidence):
                 raise ValueError("preview modified the fixture system files")
             check_loader_inputs(root)
             observations[scope] = "passed for SHA-1 and SHA-256"
+            if qt_model_test is not None and scope == "absent":
+                pages = {}
+                for frame in output.splitlines():
+                    if frame.startswith("GITDOCK_QT_PAGE\t"):
+                        _, object_format, row = frame.split("\t", 2)
+                        pages.setdefault(object_format, []).append(row)
+                if set(pages) != {"sha1", "sha256"} or any(len(rows) != 2 for rows in pages.values()):
+                    raise ValueError("missing or unexpected Qt fixture pages")
+                for rows in pages.values():
+                    subprocess.run([str(qt_model_test.resolve(strict=True)), "--fixture-pages", *rows],
+                                   check=True, timeout=10)
+                observations["qt_model"] = "passed for SHA-1 and SHA-256"
         except subprocess.CalledProcessError as error:
             raise ValueError(f"core preview failed for {scope}:\n{error.stdout}{error.stderr}") from error
         finally:
@@ -371,7 +385,10 @@ def verify_core_preview(root, env, core_test, evidence):
     return {"test_binary_sha256": digest, "results": observations}
 
 
-def audit(in_release, packages_index, package, root, dependencies=None, core_test=None, source_inputs=None):
+def audit(in_release, packages_index, package, root, dependencies=None, core_test=None, source_inputs=None,
+          qt_model_test=None):
+    if qt_model_test is not None and core_test is None:
+        raise ValueError("the Qt model test requires --core-test")
     env = {"PATH": os.defpath, "HOME": str(root), "LC_ALL": "C"}
     release = verify_release(in_release, root, env)
     packages = root / "Packages.xz"
@@ -422,7 +439,7 @@ def audit(in_release, packages_index, package, root, dependencies=None, core_tes
             for name in runtime_packages
         }
     if core_test is not None:
-        evidence["core_preview"] = verify_core_preview(extracted, env, core_test, evidence)
+        evidence["core_preview"] = verify_core_preview(extracted, env, core_test, evidence, qt_model_test)
         check_loader_inputs(extracted)
         if (file_digest(executable) != evidence["executable_sha256"] or
                 observe_loader(extracted, env, evidence["needed"]) != evidence["fixture_runtime"]["loader_closure"]):
@@ -444,10 +461,12 @@ if __name__ == "__main__":
                         help="verify runtime inside a fresh namespace using signed-index dependency archives")
     parser.add_argument("--core-test", type=Path,
                         help="run a trusted locally compiled core test binary in the audit namespace")
+    parser.add_argument("--qt-model-test", type=Path,
+                        help="feed fixture-only core pages to the locally compiled Qt model test")
     parser.add_argument("--source-inputs", type=Path, nargs=3, metavar=("SOURCES_XZ", "ORIG_TAR_XZ", "DEBIAN_TAR_XZ"),
                         help="verify signed source archives and inspect their build recipes")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gitdock-debian-package-audit-", dir="/tmp") as temporary:
         evidence = audit(args.in_release, args.packages_index, args.package, Path(temporary),
-                         args.dependencies, args.core_test, args.source_inputs)
+                         args.dependencies, args.core_test, args.source_inputs, args.qt_model_test)
     print(json.dumps(evidence, indent=2, sort_keys=True))
