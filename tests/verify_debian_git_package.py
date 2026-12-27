@@ -30,6 +30,12 @@ SOURCE_ARCHIVES = ("git_2.47.3.orig.tar.xz", "git_2.47.3-0+deb13u1.debian.tar.xz
 RUNTIME_PACKAGES = ("base-files", "libc6", "libpcre2-8-0", "zlib1g")
 LOADER = "/lib64/ld-linux-x86-64.so.2"
 GIT_EXECUTABLE = "/usr/bin/git"
+RUNTIME_MEMBERS = {
+    LOADER: ("libc6", "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+    "libc.so.6": ("libc6", "usr/lib/x86_64-linux-gnu/libc.so.6"),
+    "libpcre2-8.so.0": ("libpcre2-8-0", "usr/lib/x86_64-linux-gnu/libpcre2-8.so.0.14.0"),
+    "libz.so.1": ("zlib1g", "usr/lib/x86_64-linux-gnu/libz.so.1.3.1"),
+}
 GIT_VERSION = "1:2.47.3-0+deb13u1"
 GIT_PATH = "pool/main/g/git/git_2.47.3-0+deb13u1_amd64.deb"
 DEBIAN_KEYRING = Path("/usr/share/keyrings/debian-archive-keyring.pgp")
@@ -241,7 +247,32 @@ def observe_loader(extracted, env, needed, *options):
     return resolved
 
 
-def verify_runtime(extracted, env, expected):
+def read_signed_runtime_members(root, env):
+    members = {}
+    for package in sorted({package for package, _ in RUNTIME_MEMBERS.values()}):
+        archive = root / (package + ".deb")
+        isolated_package = root / ("members-" + package)
+        command_output(["dpkg-deb", "--extract", str(archive), str(isolated_package)], env)
+        for label, (owner, path) in RUNTIME_MEMBERS.items():
+            if owner != package:
+                continue
+            member = isolated_package / path
+            if member.resolve(strict=True) != member or not stat.S_ISREG(member.lstat().st_mode):
+                raise ValueError("expected a regular member from the signed runtime package")
+            members[label] = {"package": owner, "resolved_path": "/" + path, "sha256": file_digest(member)}
+    return members
+
+
+def confirm_runtime_members(observed, members):
+    if observed.keys() != members.keys():
+        raise ValueError("loader dependencies do not match the signed package members")
+    for label, expected in members.items():
+        for field in ("resolved_path", "sha256"):
+            if observed[label][field] != expected[field]:
+                raise ValueError(f"loader dependency differs from its signed package member: {label}")
+
+
+def verify_runtime(extracted, env, expected, members):
     temp = extracted / "tmp"
     home, repo = (temp / name for name in ("home", "repo"))
     dev = extracted / "dev"
@@ -254,6 +285,7 @@ def verify_runtime(extracted, env, expected):
         raise ValueError("unexpected Git runtime layout")
     check_loader_inputs(extracted)
     resolved = observe_loader(extracted, env, expected["needed"])
+    confirm_runtime_members(resolved, members)
     if resolved != observe_loader(extracted, env, expected["needed"], "--inhibit-cache"):
         raise ValueError("loader paths differ when the cache is inhibited")
 
@@ -382,13 +414,19 @@ def audit(in_release, packages_index, package, root, dependencies=None, core_tes
                          if "(RPATH)" in line or "(RUNPATH)" in line],
     }
     if dependencies is not None:
-        evidence["fixture_runtime"] = verify_runtime(extracted, env, evidence)
+        members = read_signed_runtime_members(root, env)
+        evidence["fixture_runtime"] = verify_runtime(extracted, env, evidence, members)
+        evidence["fixture_runtime"]["signed_members"] = members
         evidence["runtime_packages"] = {
             name: {"version": records[name]["Version"], "sha256": records[name]["SHA256"]}
             for name in runtime_packages
         }
     if core_test is not None:
         evidence["core_preview"] = verify_core_preview(extracted, env, core_test, evidence)
+        check_loader_inputs(extracted)
+        if (file_digest(executable) != evidence["executable_sha256"] or
+                observe_loader(extracted, env, evidence["needed"]) != evidence["fixture_runtime"]["loader_closure"]):
+            raise ValueError("packaged Git runtime changed during core preview")
     if source_inputs is not None:
         evidence["source_recipes"] = verify_source_inputs(source_inputs, root, release, record)
         if (dependencies is not None and evidence["source_recipes"]["recipe_defaults"] !=
