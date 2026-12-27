@@ -1,0 +1,44 @@
+#pragma once
+
+#include <QAbstractTableModel>
+#include <QString>
+#include <QVector>
+#include <optional>
+
+// Internal display model. Its inputs carry presentation rows only.
+class WorktreePreviewModel final : public QAbstractTableModel {
+public:
+    enum class Kind { Text, Masked, NonUtf8 };
+    enum class Ending { Lf, CrLf, NoFinalNewline };
+    struct Anchor { quint32 sourceLine; bool added; };
+    struct Line {
+        Anchor anchor;
+        Kind kind;
+        Ending ending;
+        QString text;
+    };
+    struct Page {
+        quint64 generation;
+        int offset;
+        int nextOffset;
+        int total;
+        QVector<Line> lines;
+    };
+
+    using QAbstractTableModel::QAbstractTableModel;
+    int rowCount(const QModelIndex &parent = {}) const override;
+    int columnCount(const QModelIndex &parent = {}) const override;
+    QVariant data(const QModelIndex &index, int role) const override;
+    std::optional<Anchor> anchor(const QModelIndex &index) const;
+    bool select(quint64 generation);
+    bool append(Page page);
+    void retire(quint64 generation);
+
+private:
+    void reset(bool accepting);
+    std::optional<quint64> generation_;
+    bool accepting_ = false;
+    int total_ = -1;
+    qsizetype textBytes_ = 0;
+    QVector<Line> lines_;
+};

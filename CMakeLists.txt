@@ -21,6 +21,7 @@ add_library(gitdock_ui STATIC
     desktop/src/CoreClient.cpp desktop/src/CoreClient.h
     desktop/src/HistoryModel.cpp desktop/src/HistoryModel.h
     desktop/src/FilePreviewModel.cpp desktop/src/FilePreviewModel.h
+    desktop/src/WorktreePreviewModel.cpp desktop/src/WorktreePreviewModel.h
     desktop/src/MainWindow.cpp desktop/src/MainWindow.h)
 target_link_libraries(gitdock_ui PUBLIC Qt6::Widgets gitdock_protocol)
 target_include_directories(gitdock_ui PUBLIC desktop/src)
@@ -108,5 +109,8 @@ if(BUILD_TESTING)
     add_executable(history_model_test desktop/tests/HistoryModelTest.cpp)
     target_link_libraries(history_model_test PRIVATE gitdock_ui Qt6::Test)
     add_test(NAME history_model COMMAND history_model_test)
+    add_executable(worktree_preview_model_test desktop/tests/WorktreePreviewModelTest.cpp)
+    target_link_libraries(worktree_preview_model_test PRIVATE gitdock_ui)
+    add_test(NAME worktree_preview_model COMMAND worktree_preview_model_test)
     set_tests_properties(history_model PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
