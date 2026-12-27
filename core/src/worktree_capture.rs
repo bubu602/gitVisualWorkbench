@@ -326,7 +326,8 @@ fn ambient_override(name: &[u8]) -> bool {
     [b"GIT_".as_slice(), b"LD_", b"DYLD_", b"_RLD", b"LDR_"]
         .iter().any(|prefix| name.get(..prefix.len())
             .is_some_and(|actual| actual.eq_ignore_ascii_case(prefix)))
-        || [b"LIBPATH".as_slice(), b"SHLIB_PATH", b"GLIBC_TUNABLES"]
+        // glibc can load character-set conversion modules after startup.
+        || [b"LIBPATH".as_slice(), b"SHLIB_PATH", b"GLIBC_TUNABLES", b"GCONV_PATH"]
             .iter().any(|key| name.eq_ignore_ascii_case(key))
 }
 
@@ -1005,7 +1006,7 @@ mod tests {
         assert!(matches!(AmbientSourceAbsence::capture(&home, &executable, None, sample, &cancel),
             Err(f) if f.code == ErrorCode::Unsupported as i32));
         for key in ["GIT_CONFIG_COUNT", "LD_PRELOAD", "dyld_insert_libraries",
-            "LIBPATH", "SHLIB_PATH", "GLIBC_TUNABLES"] {
+            "LIBPATH", "SHLIB_PATH", "GLIBC_TUNABLES", "GCONV_PATH", "gconv_path"] {
             let inject = || with_var(key, OsString::new());
             assert!(matches!(AmbientSourceAbsence::capture(&home, &executable, Some(&layout),
                 inject, &cancel), Err(f) if f.code == ErrorCode::Unsupported as i32));
@@ -1025,12 +1026,14 @@ mod tests {
         assert!(matches!(AmbientSourceAbsence::capture(&home, &executable, Some(&layout),
             changing, &cancel), Err(f) if f.code == ErrorCode::StaleContext as i32));
         assert_eq!(calls, 2);
-        let mut calls = 0;
-        assert!(matches!(proof.recheck(&executable, Some(&layout), || {
-            calls += 1;
-            if calls == 1 { sample() } else { with_var("LD_LIBRARY_PATH", OsString::new()) }
-        }, &cancel), Err(f) if f.code == ErrorCode::StaleContext as i32));
-        assert_eq!(calls, 2);
+        for override_key in ["LD_LIBRARY_PATH", "GCONV_PATH"] {
+            let mut calls = 0;
+            assert!(matches!(proof.recheck(&executable, Some(&layout), || {
+                calls += 1;
+                if calls == 1 { sample() } else { with_var(override_key, OsString::new()) }
+            }, &cancel), Err(f) if f.code == ErrorCode::StaleContext as i32));
+            assert_eq!(calls, 2);
+        }
 
         for path in [home.join(".gitconfig"), system.join("gitattributes")] {
             fs::write(&path, b"fixture").unwrap();
