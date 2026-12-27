@@ -43,7 +43,7 @@ else()
 endif()
 add_custom_target(gitdock_core ALL
     COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${CORE_TARGET}"
-        "${CARGO_EXECUTABLE}" build --release --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/core/Cargo.toml"
+        "${CARGO_EXECUTABLE}" build --locked --release --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/core/Cargo.toml"
     BYPRODUCTS "${CORE_BIN}" USES_TERMINAL VERBATIM)
 add_dependencies(gitdock gitdock_core)
 add_custom_command(TARGET gitdock POST_BUILD
