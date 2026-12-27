@@ -1,7 +1,7 @@
 name: GitDock P0 build and tests
 on:
   push:
-    branches: [main]
+    branches: [main, ci/linux-fast]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
@@ -20,11 +20,14 @@ permissions:
   contents: read
 concurrency:
   # Suppress obsolete runs after a new commit on the same PR/ref.
-  group: gitdock-ci-${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'linux-fast' && 'fast' || 'native' }}-${{ github.event.action == 'labeled' && github.event.label.name != 'p0-performance-gate' && github.run_id || github.event.pull_request.number || github.ref }}
+  group: gitdock-ci-${{ (github.ref == 'refs/heads/ci/linux-fast' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'linux-fast')) && 'fast' || 'native' }}-${{ github.event.action == 'labeled' && github.event.label.name != 'p0-performance-gate' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   linux-fast:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'linux-fast'
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/ci/linux-fast') ||
+      (github.event_name == 'workflow_dispatch' &&
+      (inputs.mode == 'linux-fast' || github.ref == 'refs/heads/ci/linux-fast'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -68,6 +71,9 @@ jobs:
           if [[ ${ImageVersion:-} =~ ^[0-9][0-9.]+$ ]]; then
             echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
           fi
+      - name: Verify tracked Rust dependency lock
+        shell: bash
+        run: git ls-files --error-unmatch -- core/Cargo.lock
       - name: Reuse crate archives only
         if: steps.image.outputs.version != ''
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -89,6 +95,7 @@ jobs:
   test:
     # Only same-repository PRs use named head refs; never execute a fork branch by its name.
     if: >-
+      github.ref != 'refs/heads/ci/linux-fast' &&
       (github.event_name != 'workflow_dispatch' || inputs.mode != 'linux-fast') &&
       (github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
