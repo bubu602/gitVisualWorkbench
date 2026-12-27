@@ -6,21 +6,93 @@ on:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'Native build and acceptance, or Linux core feedback only'
+        type: choice
+        default: native
+        options: [native, linux-fast]
       fixture_commits:
-        description: 'Synthetic history size (preview acceptance only)'
+        description: 'Synthetic history size for native acceptance. Select all for the formal gate.'
         type: choice
         default: '20000'
-        options: ['20000', '100000', '1000000']
+        options: ['20000', '100000', '1000000', 'all']
 permissions:
   contents: read
 concurrency:
   # Suppress obsolete runs after a new commit on the same PR/ref.
-  group: gitdock-ci-${{ github.event.action == 'labeled' && github.event.label.name != 'p0-performance-gate' && github.run_id || github.event.pull_request.number || github.ref }}
+  group: gitdock-ci-${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'linux-fast' && 'fast' || 'native' }}-${{ github.event.action == 'labeled' && github.event.label.name != 'p0-performance-gate' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  linux-fast:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'linux-fast'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Detect repository object format
+        id: object_format
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          case "$EXPECTED_COMMIT" in
+            *[!0-9a-f]*|'') echo "Invalid event commit ID"; exit 1 ;;
+          esac
+          case "${#EXPECTED_COMMIT}" in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) echo "Unsupported event commit ID length"; exit 1 ;;
+          esac
+          echo "format=$format" >> "$GITHUB_OUTPUT"
+          echo "Repository object format: $format"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify checked out commit
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse --show-object-format)" = "${{ steps.object_format.outputs.format }}" || { echo "Checkout object format mismatch"; exit 1; }
+          actual="$(git rev-parse HEAD)"
+          test "$actual" = "$EXPECTED_COMMIT" || { echo "Checkout differs from event commit; refusing to test the wrong revision"; exit 1; }
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "1.101.0"
+      - name: Record runner image identity
+        id: image
+        shell: bash
+        run: |
+          if [[ ${ImageVersion:-} =~ ^[0-9][0-9.]+$ ]]; then
+            echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Reuse crate archives only
+        if: steps.image.outputs.version != ''
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        continue-on-error: true
+        with:
+          path: ~/.cargo/registry/cache
+          key: gitdock-fast-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}-rust1.101.0-${{ hashFiles('core/Cargo.lock') }}
+      - name: Locked Linux core and preview probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git --version
+          time cargo test --locked --manifest-path core/Cargo.toml --all-targets
+          time python tests/verify_staged_isolation.py
+          time python tests/verify_local_config_policy.py
+          time python tests/verify_private_attribute_candidate.py
+          time python tests/verify_raw_worktree_pair.py
+          time python tests/verify_ambient_user_sources.py
   test:
     # Only same-repository PRs use named head refs; never execute a fork branch by its name.
-    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'labeled' || github.event.label.name == 'p0-performance-gate'))
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.mode != 'linux-fast') &&
+      (github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'labeled' || github.event.label.name == 'p0-performance-gate')))
     strategy:
       fail-fast: false
       matrix:
@@ -83,6 +155,9 @@ jobs:
           python tests/verify_local_config_policy.py
           python tests/verify_private_attribute_candidate.py
           python tests/verify_raw_worktree_pair.py
+      - name: Verify ambient Git sources on Linux
+        if: runner.os == 'Linux'
+        run: python tests/verify_ambient_user_sources.py
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.3'
@@ -184,14 +259,15 @@ jobs:
   installed-preview:
     needs: test
     # Even if one package fails, verify the available packages on the other platforms.
+    # Linux and Windows keep one job per selected scale. macOS scales share one runner below.
     if: ${{ always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: [ubuntu-24.04, windows-2025]
         # One set of native packages, independent size-specific installation jobs.
         # Unlabeled PRs/main keep the normal 20k smoke; the label opts into the full gate.
-        fixture_commits: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.fixture_commits)) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'p0-performance-gate') && fromJSON('["20000","100000","1000000"]') || fromJSON('["20000"]')) }}
+        fixture_commits: ${{ github.event_name == 'workflow_dispatch' && inputs.fixture_commits == 'all' && fromJSON('["20000","100000","1000000"]') || github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.fixture_commits)) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'p0-performance-gate') && fromJSON('["20000","100000","1000000"]') || fromJSON('["20000"]')) }}
     name: installed-preview (${{ matrix.os }}, ${{ matrix.fixture_commits }} commits)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -213,7 +289,7 @@ jobs:
       - name: Installed preview acceptance (Linux X11)
         if: runner.os == 'Linux'
         run: xvfb-run -a python preview/package_smoke.py --package-dir preview --commits "$FIXTURE_COMMITS" --report acceptance/report.json
-      - name: Installed preview acceptance (Windows and macOS)
+      - name: Installed preview acceptance (Windows)
         if: runner.os != 'Linux'
         shell: bash
         run: python preview/package_smoke.py --package-dir preview --commits "$FIXTURE_COMMITS" --report acceptance/report.json
@@ -223,5 +299,122 @@ jobs:
         with:
           name: GitDock-acceptance-${{ matrix.os }}-${{ matrix.fixture_commits }}-${{ github.run_attempt }}
           path: acceptance/report.json
+          if-no-files-found: warn
+          retention-days: 30
+  installed-preview-macos:
+    needs: test
+    # One macos-15 runner runs the selected scales in sequence so concurrent
+    # macOS acceptance jobs cannot starve each other while waiting for a machine.
+    if: ${{ always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped' }}
+    name: installed-preview (macos-15)
+    runs-on: macos-15
+    # Allow three 20-minute scales plus download and report upload.
+    timeout-minutes: 65
+    env:
+      FIXTURE_COMMITS_JSON: ${{ toJSON(github.event_name == 'workflow_dispatch' && inputs.fixture_commits == 'all' && fromJSON('["20000","100000","1000000"]') || github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.fixture_commits)) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'p0-performance-gate') && fromJSON('["20000","100000","1000000"]') || fromJSON('["20000"]'))) }}
+    steps:
+      # Separate runner. No checkout, Qt SDK, Protobuf SDK, Rust, vcpkg or build toolchain setup.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: GitDock-preview-macos-15
+          path: preview
+      - name: Acceptance harness dependency
+        run: python -m pip install psutil==7.0.0
+      - name: Installed preview acceptance (macOS, sequential scales)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          raw = os.environ.get("FIXTURE_COMMITS_JSON", "")
+          try:
+              scales = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              raise SystemExit(f"Invalid macOS fixture scale list: {exc}")
+          allowed = ("20000", "100000", "1000000")
+          if not isinstance(scales, list) or not scales:
+              raise SystemExit(f"macOS fixture scale list must be a non-empty JSON array, got: {raw!r}")
+          selected = []
+          for scale in scales:
+              value = str(scale)
+              if value not in allowed:
+                  raise SystemExit(f"Unexpected macOS fixture scale: {value}")
+              if value not in selected:
+                  selected.append(value)
+
+          passed = []
+          failed = []
+          missing = []
+          for commits in selected:
+              print(f"::group::installed-preview (macos-15, {commits} commits)", flush=True)
+              report = Path("acceptance") / commits / "report.json"
+              report.parent.mkdir(parents=True, exist_ok=True)
+              result = subprocess.run(
+                  [
+                      sys.executable,
+                      "preview/package_smoke.py",
+                      "--package-dir",
+                      "preview",
+                      "--commits",
+                      commits,
+                      "--report",
+                      str(report),
+                  ],
+                  check=False,
+              )
+              if result.returncode == 0 and report.is_file():
+                  print(f"macOS installed-preview {commits} commits: passed", flush=True)
+                  passed.append(commits)
+              else:
+                  print(f"macOS installed-preview {commits} commits: failed", flush=True)
+                  failed.append(commits)
+                  if not report.is_file():
+                      missing.append(commits)
+              print("::endgroup::", flush=True)
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          lines = [
+              "### macOS installed-preview scales",
+              "",
+              f"- Selected: {' '.join(selected)}",
+              f"- Passed: {' '.join(passed) if passed else 'none'}",
+              f"- Failed: {' '.join(failed) if failed else 'none'}",
+          ]
+          if missing:
+              lines.append(f"- Failed without report: {' '.join(missing)}")
+          text = "\n".join(lines) + "\n"
+          print(text, end="")
+          if summary:
+              Path(summary).write_text(text, encoding="utf-8")
+          if failed:
+              print(f"::error::macOS installed-preview failed for scale(s): {' '.join(failed)}")
+              raise SystemExit(1)
+          PY
+      - name: Upload acceptance report (20000 commits)
+        if: always() && hashFiles('acceptance/20000/report.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-acceptance-macos-15-20000-${{ github.run_attempt }}
+          path: acceptance/20000/report.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Upload acceptance report (100000 commits)
+        if: always() && hashFiles('acceptance/100000/report.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-acceptance-macos-15-100000-${{ github.run_attempt }}
+          path: acceptance/100000/report.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Upload acceptance report (1000000 commits)
+        if: always() && hashFiles('acceptance/1000000/report.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-acceptance-macos-15-1000000-${{ github.run_attempt }}
+          path: acceptance/1000000/report.json
           if-no-files-found: warn
           retention-days: 30
