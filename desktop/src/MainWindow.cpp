@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "WorktreePreviewPane.h"
 #include <QApplication>
 #include <QClipboard>
 #include <QCheckBox>
@@ -267,6 +268,24 @@ void MainWindow::buildUi() {
     disabledActions->addWidget(blocked(tr("暂存选中")));disabledActions->addWidget(blocked(tr("取消暂存")));
     disabledActions->addStretch();disabledActions->addWidget(blocked(tr("提交")));
     wc->addLayout(disabledActions);pages_->addWidget(workspacePage_);
+
+    auto *worktreePage = new QWidget;
+    auto *worktreeLayout = column(worktreePage, 24);
+    auto *worktreeBack = button(tr("返回工作区"));
+    worktreeLayout->addWidget(worktreeBack, 0, Qt::AlignLeft);
+    worktreeLayout->addWidget(label(tr("未暂存差异"), "title"));
+    worktreeLayout->addWidget(new WorktreePreviewPane(worktreePage), 1);
+    pages_->addWidget(worktreePage);
+    auto *worktreeOpen = button(tr("未暂存差异"));
+    workspaceHeader->addWidget(worktreeOpen);
+    connect(worktreeOpen, &QPushButton::clicked, this, [this, worktreePage] {
+        if (hasRepo_ && !repo_.bare() && pages_->currentWidget() == workspacePage_)
+            pages_->setCurrentWidget(worktreePage);
+    });
+    connect(worktreeBack, &QPushButton::clicked, this, [this] {
+        pages_->setCurrentWidget(workspacePage_);
+    });
+
 
     auto *statusBar=new QWidget; statusBar->setObjectName("statusBar"); statusBar->setMinimumHeight(56);
     auto *sl=new QHBoxLayout(statusBar);sl->setContentsMargins(20,8,20,8);

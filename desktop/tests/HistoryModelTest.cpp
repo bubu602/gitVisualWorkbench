@@ -1,10 +1,65 @@
 #include <QtTest/QtTest>
 #include "HistoryModel.h"
 #include "FilePreviewModel.h"
+#include "WorktreePreviewPane.h"
+#include <QLabel>
+#include <QPushButton>
+#include <QTableView>
 
 class HistoryModelTest : public QObject {
     Q_OBJECT
 private slots:
+    void worktreePaneRetiresLateResponses() {
+        WorktreePreviewPane pane;
+        pane.show();
+        auto *status = pane.findChild<QLabel *>("worktreePreviewStatus");
+        auto *next = pane.findChild<QPushButton *>("worktreePreviewNext");
+        auto *cancel = pane.findChild<QPushButton *>("worktreePreviewCancel");
+        auto *view = pane.findChild<QTableView *>();
+        QVERIFY(status && next && cancel && view);
+        QVERIFY(!next->isEnabled());
+        QVERIFY(!cancel->isEnabled());
+        QVERIFY(!pane.start({}, {}));
+
+        QVector<QPair<quint64,int>> requests;
+        QVector<quint64> canceled;
+        const auto request = [&](quint64 generation, int offset) { requests.append({generation, offset}); };
+        const auto stop = [&](quint64 generation) { canceled.append(generation); };
+        const WorktreePreviewModel::Line row{{1, true}, WorktreePreviewModel::Kind::Text,
+            WorktreePreviewModel::Ending::Lf, QStringLiteral("fixture")};
+        QVERIFY(pane.start(request, stop));
+        QCOMPARE(requests.size(), 1);
+        const auto first = requests[0].first;
+        pane.receive({first, 0, 1, 2, {row}});
+        QCOMPARE(view->model()->rowCount(), 1);
+        QVERIFY(next->isEnabled());
+        next->click();
+        QCOMPARE(requests.last().second, 1);
+        QVERIFY(!next->isEnabled());
+        pane.fail(first, 0, WorktreePreviewPane::Error::Failed);
+        QCOMPARE(view->model()->rowCount(), 1);
+        cancel->click();
+        QCOMPARE(canceled, QVector<quint64>{first});
+        pane.receive({first, 1, 2, 2, {row}});
+        QCOMPARE(view->model()->rowCount(), 0);
+
+        QVERIFY(pane.start(request, stop));
+        const auto second = requests.last().first;
+        pane.fail(first, 0, WorktreePreviewPane::Error::Stale);
+        pane.receive({second, 0, 1, 2, {row}});
+        QCOMPARE(view->model()->rowCount(), 1);
+        next->click();
+        pane.fail(second, 1, WorktreePreviewPane::Error::Stale);
+        QCOMPARE(view->model()->rowCount(), 0);
+        QVERIFY(status->text().contains(QStringLiteral("过期")));
+
+        QVERIFY(pane.start(request, stop));
+        const auto third = requests.last().first;
+        pane.hide();
+        QCOMPARE(canceled.last(), third);
+        pane.receive({third, 0, 1, 1, {row}});
+        QCOMPARE(view->model()->rowCount(), 0);
+    }
     void topologyAcrossBatches() {
         HistoryModel m;
         gitdock::v1::HistoryBatch batch;

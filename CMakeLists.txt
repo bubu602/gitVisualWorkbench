@@ -22,6 +22,7 @@ add_library(gitdock_ui STATIC
     desktop/src/HistoryModel.cpp desktop/src/HistoryModel.h
     desktop/src/FilePreviewModel.cpp desktop/src/FilePreviewModel.h
     desktop/src/WorktreePreviewModel.cpp desktop/src/WorktreePreviewModel.h
+    desktop/src/WorktreePreviewPane.cpp desktop/src/WorktreePreviewPane.h
     desktop/src/MainWindow.cpp desktop/src/MainWindow.h)
 target_link_libraries(gitdock_ui PUBLIC Qt6::Widgets gitdock_protocol)
 target_include_directories(gitdock_ui PUBLIC desktop/src)
