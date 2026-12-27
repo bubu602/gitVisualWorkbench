@@ -1,17 +1,39 @@
 #include "WorktreePreviewModel.h"
+#include "WorktreePreviewPane.h"
 
-#include <QCoreApplication>
+#include <QApplication>
+#include <QPushButton>
+#include <QTableView>
 
 #define CHECK(condition) do { if (!(condition)) qFatal("Check failed at line %d: %s", __LINE__, #condition); } while (false)
 
 int main(int argc, char **argv) {
-    QCoreApplication app(argc, argv);
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication app(argc, argv);
     using Model = WorktreePreviewModel;
     Model model;
     const auto args = app.arguments();
     if (args.size() > 1) {
         CHECK(args.size() == 4 && args[1] == QStringLiteral("--fixture-pages"));
-        CHECK(model.select(2));
+        WorktreePreviewPane pane;
+        auto *next = pane.findChild<QPushButton *>("worktreePreviewNext");
+        auto *cancel = pane.findChild<QPushButton *>("worktreePreviewCancel");
+        auto *view = pane.findChild<QTableView *>();
+        CHECK(next && cancel && view);
+        auto *display = static_cast<WorktreePreviewModel *>(view->model());
+        quint64 generation = 0;
+        quint64 canceled = 0;
+        int requested = -1;
+        const auto request = [&](quint64 g, int offset) { generation = g; requested = offset; };
+        const auto stop = [&](quint64 g) { canceled = g; };
+        CHECK(pane.start(request, stop));
+        CHECK(requested == 0);
+        const quint64 oldGeneration = generation;
+        cancel->click();
+        CHECK(canceled == oldGeneration);
+        CHECK(pane.start(request, stop));
+        CHECK(generation > oldGeneration && requested == 0);
         for (int expected = 0; expected < 2; ++expected) {
             const auto fields = args[expected + 2].split(u'\t');
             CHECK(fields.size() == 7);
@@ -20,14 +42,27 @@ int main(int argc, char **argv) {
             CHECK(fields[4] == QString::number(expected));
             CHECK(fields[5] == (expected == 0 ? QStringLiteral("CrLf") : QStringLiteral("NoFinalNewline")));
             const auto ending = expected == 0 ? Model::Ending::CrLf : Model::Ending::NoFinalNewline;
-            CHECK(model.append({2, fields[0].toInt(), fields[1].toInt(), fields[2].toInt(),
-                {{{fields[3].toUInt(), fields[4] == QStringLiteral("1")}, Model::Kind::Text, ending, fields[6]}}}));
+            Model::Page page{oldGeneration, fields[0].toInt(), fields[1].toInt(), fields[2].toInt(),
+                {{{fields[3].toUInt(), fields[4] == QStringLiteral("1")}, Model::Kind::Text, ending, fields[6]}}};
+            pane.receive(page);
+            CHECK(display->rowCount() == expected);
+            CHECK(requested == expected);
+            page.generation = generation;
+            pane.receive(page);
+            CHECK(display->rowCount() == expected + 1);
+            if (expected == 0) {
+                CHECK(next->isEnabled());
+                next->click();
+                CHECK(!next->isEnabled());
+            }
+
         }
-        CHECK(model.rowCount() == 2);
-        CHECK(model.data(model.index(0, 2), Qt::DisplayRole) == QStringLiteral("index line"));
-        CHECK(model.data(model.index(1, 2), Qt::DisplayRole) == QStringLiteral("worktree line"));
-        CHECK(model.data(model.index(0, 2), Qt::ToolTipRole) == QStringLiteral("CRLF"));
-        CHECK(model.anchor(model.index(1, 2))->added);
+        CHECK(display->rowCount() == 2);
+        CHECK(display->data(display->index(0, 2), Qt::DisplayRole) == QStringLiteral("index line"));
+        CHECK(display->data(display->index(1, 2), Qt::DisplayRole) == QStringLiteral("worktree line"));
+        CHECK(display->data(display->index(0, 2), Qt::ToolTipRole) == QStringLiteral("CRLF"));
+        CHECK(display->anchor(display->index(1, 2))->added);
+        CHECK(!next->isEnabled() && !cancel->isEnabled());
         return 0;
     }
     const Model::Line before{{9, false}, Model::Kind::Text, Model::Ending::CrLf, QStringLiteral("old")};
