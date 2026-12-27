@@ -111,19 +111,22 @@ def make_fixture(root, git, count, env):
     assert int(call("rev-list", "--count", "HEAD", capture=True).stdout) == count
 
 def audit_linux(exe, env):
-    for binary in (exe, exe.with_name("gitdock-core")):
+    install_root = Path("/opt/gitdock-preview")
+    xcb = install_root / "plugins/platforms/libqxcb.so"
+    if not xcb.is_file() or not xcb.resolve().is_relative_to(install_root):
+        raise RuntimeError("missing bundled Qt xcb platform plugin")
+    for binary in (exe, exe.with_name("gitdock-core"), xcb):
         deps = execute(["ldd", binary], capture=True, env=env).stdout.decode()
         if "not found" in deps:
             raise RuntimeError(f"missing runtime library: {deps}")
-        if binary == exe:
-            # Reject a false pass caused by preinstalled developer libraries on a hosted image.
-            for line in deps.splitlines():
-                if re.search(r"lib(?:Qt6|protobuf)[^ ]*\s+=>\s+", line):
-                    resolved = Path(line.split("=>", 1)[1].strip().split()[0]).resolve()
-                    if not resolved.is_relative_to(Path("/opt/gitdock-preview")):
-                        raise RuntimeError(f"private dependency resolved outside package: {line}")
-            if "libQt6Core" not in deps:
-                raise RuntimeError("Qt runtime not detected")
+        # A bundled plugin can otherwise silently link against the runner SDK.
+        for line in deps.splitlines():
+            if re.search(r"lib(?:Qt6|protobuf)[^ ]*\s+=>\s+", line):
+                resolved = Path(line.split("=>", 1)[1].strip().split()[0]).resolve()
+                if not resolved.is_relative_to(install_root):
+                    raise RuntimeError(f"private dependency resolved outside package: {line}")
+        if binary == exe and "libQt6Core" not in deps:
+            raise RuntimeError("Qt runtime not detected")
     # Actual xcb plugin is exercised by the QApplication smoke under Xvfb.
 
 def find_one(root, pattern):

@@ -305,3 +305,8 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 | 1,000,000 | 16.33 / 13.85 s | 420.21 / 420.23 MiB | 64 / 50 ms |
 
 - 100k、1M 原始报告 SHA-256 分别为 `e3434ac4e6ab63a4ef2ae39f09ff87de59b27a95ba28a7738b6de8496ecc7a45`、`559fbae622ef3d980496457b2476adbf0fbaaac8abec96434651a877c0d725c9`。这两组数据来自 Qt offscreen 下的源码构建，正式 Linux 安装包 X11、Windows、macOS 和安装卸载仍须分别验收。
+
+### Linux 安装包的 X11 插件门禁
+
+- 用同一源码和隔离 Debian Qt 6.8.2 工具链实际生成 DEB。该 SDK 的 Qt 部署生成清单为空，虽然 SDK 中有 `libqxcb.so`，产出的 DEB 仍遗漏该插件。Qt Widgets、Gui、Core 和 Protobuf 可从临时解包目录解析，Qt DBus 则解析到了宿主。同一包在独立 dpkg 根目录解包和清除成功，宿主未安装。
+- Linux 预览打包立即拒绝缺失的 xcb 插件。安装后审计检查该插件确实位于安装目录内，并将其运行依赖纳入与 UI、core 相同的校验，拒绝缺库或从宿主借用 Qt/Protobuf。前述不完整包在改动后复现 CPack 明确失败，CTest 两项及新增审计回归通过。隔离环境的 Xvfb 本地套接字未能建立，真实 X11 启动与完整安装验收仍需正式 runner。当前已验证范围保留为本地打包拒绝路径与隔离 dpkg 解包和清除。
