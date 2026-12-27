@@ -142,16 +142,17 @@ def extract_package(package, verified, record, extracted, env):
                    env=env, check=True, timeout=30)
 
 
-def run_in_fixture(root, env, *args):
+def run_in_fixture(root, env, *args, test_env=None):
     # Enter a separate user/network/mount/PID namespace. The fixture sees no
-    # host paths other than the null device mounted in its own namespace.
+    # host paths other than the two character devices mounted in its own namespace.
     return command_output([
         "/usr/bin/unshare", "--user", "--map-root-user", "--net", "--mount", "--pid",
         "--fork", "--kill-child", "--propagation", "private", "/bin/sh", "-c",
         'root=$1; shift; /usr/bin/mount --bind /dev/null "$root/dev/null" '
+        '&& /usr/bin/mount --bind /dev/urandom "$root/dev/urandom" '
         '&& exec /usr/sbin/chroot "$root" "$@"',
         "sh", str(root), *args,
-    ], {**env, "HOME": "/tmp/home"})
+    ], {**env, "HOME": "/tmp/home", **(test_env or {})})
 
 
 def verify_runtime(extracted, env, expected):
@@ -161,6 +162,7 @@ def verify_runtime(extracted, env, expected):
     for path in (home, repo, dev):
         path.mkdir(parents=True, exist_ok=True)
     (dev / "null").touch(exist_ok=False)
+    (dev / "urandom").touch(exist_ok=False)
     interpreter = "/lib64/ld-linux-x86-64.so.2"
     if (expected["interpreters"] != [interpreter] or expected["search_paths"] or
             expected["executable_nlink"] != 1):
@@ -225,19 +227,64 @@ def verify_runtime(extracted, env, expected):
     return {"loader_closure": resolved, "literal_system_sources": literals}
 
 
-def audit(in_release, packages_index, package, root, dependencies=None):
+def verify_core_preview(root, env, core_test, evidence):
+    binary = root / "tmp/core-preview-tests"
+    digest, _ = copy_input(core_test, binary, 64 * 1024 * 1024)
+    binary.chmod(0o500)
+    test = "git::tests::attested_worktree_preview_from_static_build"
+    sources = evidence["fixture_runtime"]["literal_system_sources"]
+    git = evidence["executable"]
+    test_env = {
+        "GITDOCK_FIXTURE_EXECUTABLE": git,
+        "GITDOCK_FIXTURE_ATTESTED_PATH": git,
+        "GITDOCK_FIXTURE_DIGEST": evidence["executable_sha256"],
+        "GITDOCK_FIXTURE_SYSTEM_CONFIG": sources["config"],
+        "GITDOCK_FIXTURE_SYSTEM_ATTRIBUTES": sources["attributes"],
+    }
+    observations = {}
+    for scope in ("absent", "config", "attributes"):
+        source = None
+        if scope != "absent":
+            source = root / sources[scope].removeprefix("/")
+            with source.open("xb") as file:
+                file.write(b"[fixture]\n probe=enabled\n" if scope == "config" else b"tracked.txt text\n")
+        before = file_snapshot(root / "etc")
+        try:
+            output = run_in_fixture(
+                root, env, "/tmp/core-preview-tests", "--ignored", "--exact", test,
+                test_env={**test_env, "GITDOCK_FIXTURE_MODE": "absent" if source is None else "source-present"},
+            )
+            if f"test {test} ... ok" not in output.splitlines() or "running 1 test" not in output.splitlines():
+                raise ValueError("expected core preview test was not executed")
+            if before != file_snapshot(root / "etc"):
+                raise ValueError("preview modified the fixture system files")
+            observations[scope] = "passed for SHA-1 and SHA-256"
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"core preview failed for {scope}:\n{error.stdout}{error.stderr}") from error
+        finally:
+            if source is not None:
+                source.unlink()
+    return {"test_binary_sha256": digest, "results": observations}
+
+
+def audit(in_release, packages_index, package, root, dependencies=None, core_test=None):
     env = {"PATH": os.defpath, "HOME": str(root), "LC_ALL": "C"}
     release = verify_release(in_release, root, env)
     packages = root / "Packages.xz"
     verified_copy(packages_index, packages, *index_entry(release, INDEX_PATH))
-    names = ("git", *RUNTIME_PACKAGES) if dependencies is not None else ("git",)
+    runtime_packages = RUNTIME_PACKAGES if dependencies is not None else ()
+    if core_test is not None:
+        if dependencies is None:
+            raise ValueError("the core preview requires verified runtime packages")
+        runtime_packages += ("libgcc-s1",)
+    names = ("git", *runtime_packages)
     records = read_package_records(packages, names)
     record = records["git"]
     if (record["Version"], record["Filename"]) != (GIT_VERSION, GIT_PATH):
         raise ValueError("unexpected git release package")
     extracted = root / "extracted"
     if dependencies is not None:
-        for name in RUNTIME_PACKAGES:
+        for name in runtime_packages:
             extract_package(dependencies / (name + ".deb"), root / (name + ".deb"),
                             records[name], extracted, env)
     extract_package(package, root / "git.deb", record, extracted, env)
@@ -266,8 +313,10 @@ def audit(in_release, packages_index, package, root, dependencies=None):
         evidence["fixture_runtime"] = verify_runtime(extracted, env, evidence)
         evidence["runtime_packages"] = {
             name: {"version": records[name]["Version"], "sha256": records[name]["SHA256"]}
-            for name in RUNTIME_PACKAGES
+            for name in runtime_packages
         }
+    if core_test is not None:
+        evidence["core_preview"] = verify_core_preview(extracted, env, core_test, evidence)
     return evidence
 
 
@@ -278,7 +327,10 @@ if __name__ == "__main__":
     parser.add_argument("package", type=Path)
     parser.add_argument("--dependencies", type=Path,
                         help="verify runtime inside a fresh namespace using signed-index dependency archives")
+    parser.add_argument("--core-test", type=Path,
+                        help="run a trusted locally compiled core test binary in the audit namespace")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gitdock-debian-package-audit-", dir="/tmp") as temporary:
-        evidence = audit(args.in_release, args.packages_index, args.package, Path(temporary), args.dependencies)
+        evidence = audit(args.in_release, args.packages_index, args.package, Path(temporary),
+                         args.dependencies, args.core_test)
     print(json.dumps(evidence, indent=2, sort_keys=True))

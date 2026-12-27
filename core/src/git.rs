@@ -1796,7 +1796,8 @@ mod tests {
                 let output = FixtureCommand::new(&binary).current_dir(repo)
                     .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
                     .args(args).output().unwrap();
-                assert!(output.status.success(), "fixture Git failed for {args:?}");
+                assert!(output.status.success(), "fixture Git failed for {args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr));
             };
             setup(&["init", "-q", "--template=", "-b", "main", &format!("--object-format={format}")]);
             for (key, value) in [("core.autocrlf", "false"), ("core.ignorecase", "false"),
