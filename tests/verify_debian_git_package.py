@@ -16,6 +16,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 
 from verify_staged_isolation import file_snapshot
@@ -24,6 +25,8 @@ RELEASE_KEY = "41587F7DB8C774BCCF131416762F67A0B2C39DE4"
 RELEASE_SHA256 = "4a04448a82727a76452dbe2473b50f3d1f9ec5421fe7f3457b2b03b8673b1e8d"
 RELEASE_DATE = "Sat, 21 Nov 2026 09:15:44 UTC"
 INDEX_PATH = "main/binary-amd64/Packages.xz"
+SOURCE_INDEX_PATH = "main/source/Sources.xz"
+SOURCE_ARCHIVES = ("git_2.47.3.orig.tar.xz", "git_2.47.3-0+deb13u1.debian.tar.xz")
 RUNTIME_PACKAGES = ("base-files", "libc6", "libpcre2-8-0", "zlib1g")
 GIT_VERSION = "1:2.47.3-0+deb13u1"
 GIT_PATH = "pool/main/g/git/git_2.47.3-0+deb13u1_amd64.deb"
@@ -94,7 +97,7 @@ def index_entry(text, path):
     return found[0]
 
 
-def read_package_records(index, names):
+def read_package_records(index, names, *, architecture=None, multiline=()):
     total, paragraph, matches = 0, [], {}
     wanted = {f"Package: {name}\n".encode(): name for name in names}
     with lzma.open(index, "rb") as stream:
@@ -114,19 +117,64 @@ def read_package_records(index, names):
                 if name in matches:
                     raise ValueError("duplicate signed package record")
                 fields = {}
+                key = None
                 for data in paragraph:
-                    if not data.startswith((b" ", b"\t")):
-                        key, delimiter, value = data.decode("utf-8").rstrip("\n").partition(": ")
-                        if not delimiter or key in fields:
-                            raise ValueError("malformed package metadata")
-                        fields[key] = value
-                if fields["Architecture"] != "amd64":
+                    if data.startswith((b" ", b"\t")):
+                        if key in multiline:
+                            fields[key] += "\n" + data.decode("utf-8").strip()
+                        continue
+                    key, delimiter, value = data.decode("utf-8").rstrip("\n").partition(":")
+                    if not delimiter or key in fields or (value and not value.startswith(" ")):
+                        raise ValueError("malformed package metadata")
+                    fields[key] = value.removeprefix(" ")
+                if architecture is not None and fields["Architecture"] != architecture:
                     raise ValueError("unexpected binary architecture")
                 matches[name] = fields
             paragraph.clear()
     if paragraph or matches.keys() != set(names):
         raise ValueError("missing expected package record")
     return matches
+
+
+def archive_recipe(archive, path):
+    with tarfile.open(archive, "r:xz") as tar:
+        matches = [member for member in tar if member.name == path]
+        if len(matches) != 1 or not matches[0].isfile() or not 0 < matches[0].size <= 512 * 1024:
+            raise ValueError("unexpected source recipe member")
+        with tar.extractfile(matches[0]) as member:
+            return member.read().decode("utf-8")
+
+
+def verify_source_inputs(inputs, root, release, binary):
+    index = root / "Sources.xz"
+    verified_copy(inputs[0], index, *index_entry(release, SOURCE_INDEX_PATH))
+    source = read_package_records(index, ("git",), multiline=("Checksums-Sha256",))["git"]
+    if (binary.get("Source", "git") != "git" or source["Version"] != binary["Version"] or
+            source["Directory"] != "pool/main/g/git"):
+        raise ValueError("source does not match the signed binary index")
+    archives = {}
+    for name, input_path in zip(SOURCE_ARCHIVES, inputs[1:], strict=True):
+        entries = [line.split() for line in source["Checksums-Sha256"].splitlines() if line.endswith(" " + name)]
+        if len(entries) != 1 or len(entries[0]) != 3 or entries[0][2] != name:
+            raise ValueError("missing or ambiguous source archive checksum")
+        digest, size, _ = entries[0]
+        verified_copy(input_path, root / name, digest, int(size))
+        archives[name] = {"sha256": digest, "bytes": int(size)}
+
+    makefile = archive_recipe(root / SOURCE_ARCHIVES[0], "git-2.47.3/Makefile")
+    rules = archive_recipe(root / SOURCE_ARCHIVES[1], "debian/rules")
+    if ("OPTS =NO_OPENSSL=1 prefix=/usr gitexecdir=/usr/lib/git-core \\" not in rules.splitlines() or
+            "\t$(MAKE) all $(OPTS)" not in rules.splitlines() or
+            "ifeq ($(prefix),/usr)\nsysconfdir = /etc\n" not in makefile or
+            not {"ETC_GITCONFIG = $(sysconfdir)/gitconfig",
+                 "ETC_GITATTRIBUTES = $(sysconfdir)/gitattributes"}.issubset(makefile.splitlines())):
+        raise ValueError("packaged source recipes differ from the audited layout")
+    return {
+        "version": source["Version"],
+        "archives": archives,
+        "recipe_prefix": "/usr",
+        "recipe_defaults": {"config": "/etc/gitconfig", "attributes": "/etc/gitattributes"},
+    }
 
 
 def command_output(args, env):
@@ -267,7 +315,7 @@ def verify_core_preview(root, env, core_test, evidence):
     return {"test_binary_sha256": digest, "results": observations}
 
 
-def audit(in_release, packages_index, package, root, dependencies=None, core_test=None):
+def audit(in_release, packages_index, package, root, dependencies=None, core_test=None, source_inputs=None):
     env = {"PATH": os.defpath, "HOME": str(root), "LC_ALL": "C"}
     release = verify_release(in_release, root, env)
     packages = root / "Packages.xz"
@@ -278,7 +326,7 @@ def audit(in_release, packages_index, package, root, dependencies=None, core_tes
             raise ValueError("the core preview requires verified runtime packages")
         runtime_packages += ("libgcc-s1",)
     names = ("git", *runtime_packages)
-    records = read_package_records(packages, names)
+    records = read_package_records(packages, names, architecture="amd64")
     record = records["git"]
     if (record["Version"], record["Filename"]) != (GIT_VERSION, GIT_PATH):
         raise ValueError("unexpected git release package")
@@ -317,6 +365,11 @@ def audit(in_release, packages_index, package, root, dependencies=None, core_tes
         }
     if core_test is not None:
         evidence["core_preview"] = verify_core_preview(extracted, env, core_test, evidence)
+    if source_inputs is not None:
+        evidence["source_recipes"] = verify_source_inputs(source_inputs, root, release, record)
+        if (dependencies is not None and evidence["source_recipes"]["recipe_defaults"] !=
+                evidence["fixture_runtime"]["literal_system_sources"]):
+            raise ValueError("source recipe defaults disagree with observed runtime paths")
     return evidence
 
 
@@ -329,8 +382,10 @@ if __name__ == "__main__":
                         help="verify runtime inside a fresh namespace using signed-index dependency archives")
     parser.add_argument("--core-test", type=Path,
                         help="run a trusted locally compiled core test binary in the audit namespace")
+    parser.add_argument("--source-inputs", type=Path, nargs=3, metavar=("SOURCES_XZ", "ORIG_TAR_XZ", "DEBIAN_TAR_XZ"),
+                        help="verify signed source archives and inspect their build recipes")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gitdock-debian-package-audit-", dir="/tmp") as temporary:
         evidence = audit(args.in_release, args.packages_index, args.package, Path(temporary),
-                         args.dependencies, args.core_test)
+                         args.dependencies, args.core_test, args.source_inputs)
     print(json.dumps(evidence, indent=2, sort_keys=True))
