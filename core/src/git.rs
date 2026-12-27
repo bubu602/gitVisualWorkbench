@@ -127,6 +127,97 @@ struct WorktreePreviewPage {
     total_rows: usize,
     rows: Vec<selection::PreviewLine>,
 }
+
+/// Owns one selected file for an internal reader. The reader supplies a
+/// trusted selection generation and receives only bounded display pages.
+#[cfg(unix)]
+struct WorktreePreviewFlow<'a> {
+    git: &'a Git,
+    ctx: &'a Context,
+    approved_home: &'a Path,
+    generation: Option<u64>,
+    active: Option<FlowSelection>,
+}
+
+#[cfg(unix)]
+struct FlowSelection {
+    snapshot_id: String,
+    key: Vec<u8>,
+    limit: usize,
+    next_offset: usize,
+    session: AttestedWorktreePreviewSession,
+}
+
+#[cfg(unix)]
+impl<'a> WorktreePreviewFlow<'a> {
+    fn new(git: &'a Git, ctx: &'a Context, approved_home: &'a Path) -> Self {
+        Self { git, ctx, approved_home, generation: None, active: None }
+    }
+
+    async fn select(
+        &mut self,
+        request: &WorktreePreviewRequest<'_>,
+        layout: Option<&crate::worktree_capture::AttestedSystemLayout>,
+        cancel: Cancel,
+    ) -> Result<WorktreePreviewPage> {
+        if self.generation.is_some_and(|current| request.generation <= current) {
+            return Err(stale_worktree_preview());
+        }
+        self.generation = Some(request.generation);
+        self.active = None;
+        let (session, page) = Box::pin(self.git.start_attested_worktree_preview(
+            self.ctx, request, self.approved_home, layout, cancel,
+        )).await?;
+        if page.next_offset < page.total_rows {
+            self.active = Some(FlowSelection {
+                snapshot_id: request.staged_snapshot_id.into(),
+                key: request.key.to_vec(),
+                limit: request.limit,
+                next_offset: page.next_offset,
+                session,
+            });
+        }
+        Ok(page)
+    }
+
+    async fn next(
+        &mut self,
+        generation: u64,
+        offset: usize,
+        layout: Option<&crate::worktree_capture::AttestedSystemLayout>,
+        cancel: Cancel,
+    ) -> Result<WorktreePreviewPage> {
+        if self.generation != Some(generation)
+            || self.active.as_ref().map(|selection| selection.next_offset) != Some(offset)
+        {
+            return Err(stale_worktree_preview());
+        }
+        let mut active = self.active.take().ok_or_else(stale_worktree_preview)?;
+        let request = WorktreePreviewRequest {
+            tree_id: &self.ctx.repo.tree_id,
+            staged_snapshot_id: &active.snapshot_id,
+            key: &active.key,
+            generation,
+            offset,
+            limit: active.limit,
+        };
+        let page = Box::pin(self.git.continue_attested_worktree_preview(
+            self.ctx, &mut active.session, &request, layout, cancel,
+        )).await?;
+        if page.next_offset < page.total_rows {
+            active.next_offset = page.next_offset;
+            self.active = Some(active);
+        }
+        Ok(page)
+    }
+
+    fn cancel(&mut self, generation: u64) {
+        if self.generation == Some(generation) {
+            self.active = None;
+        }
+    }
+}
+
 fn stale_worktree_preview()->Failure {
     failure(ErrorCode::StaleContext,"工作区预览会话已过期，请重新读取")
 }
@@ -1821,6 +1912,37 @@ mod tests {
                 tree_id: &ctx.repo.tree_id, staged_snapshot_id: &snapshot_id,
                 key: b"tracked.txt", generation: 1, offset: 0, limit: 1,
             };
+            if !blocked && transition.is_none() {
+                let mut flow = WorktreePreviewFlow::new(&git, &ctx, &home);
+                let first_page = Box::pin(flow.select(&first, Some(&layout), cancel.clone())).await.unwrap();
+                assert_eq!((first_page.offset, first_page.next_offset, first_page.total_rows), (0, 1, 2));
+                assert_eq!(first_page.rows[0].display_text.as_deref(), Some("index line"));
+                let replacement = WorktreePreviewRequest { generation: 2, ..first };
+                Box::pin(flow.select(&replacement, Some(&layout), cancel.clone())).await.unwrap();
+                flow.cancel(1);
+                assert!(matches!(Box::pin(flow.next(1, 1, Some(&layout), cancel.clone())).await,
+                    Err(f) if f.code == ErrorCode::StaleContext as i32));
+                assert!(matches!(Box::pin(flow.select(&first, Some(&layout), cancel.clone())).await,
+                    Err(f) if f.code == ErrorCode::StaleContext as i32));
+                assert!(matches!(Box::pin(flow.next(2, 0, Some(&layout), cancel.clone())).await,
+                    Err(f) if f.code == ErrorCode::StaleContext as i32));
+                let second = Box::pin(flow.next(2, 1, Some(&layout), cancel.clone())).await.unwrap();
+                assert_eq!((second.offset, second.next_offset, second.total_rows), (1, 2, 2));
+                assert_eq!(second.rows[0].display_text.as_deref(), Some("worktree line"));
+                assert!(flow.active.is_none());
+                let third = WorktreePreviewRequest { generation: 3, ..first };
+                Box::pin(flow.select(&third, Some(&layout), cancel.clone())).await.unwrap();
+                let (_stop, canceled) = watch::channel(true);
+                assert!(matches!(Box::pin(flow.next(3, 1, Some(&layout), canceled)).await,
+                    Err(f) if f.code == ErrorCode::Canceled as i32));
+                assert!(flow.active.is_none());
+                let fourth = WorktreePreviewRequest { generation: 4, ..first };
+                Box::pin(flow.select(&fourth, Some(&layout), cancel.clone())).await.unwrap();
+                flow.cancel(4);
+                assert!(matches!(Box::pin(flow.next(4, 1, Some(&layout), cancel.clone())).await,
+                    Err(f) if f.code == ErrorCode::StaleContext as i32));
+                assert_eq!(snapshot(repo), before);
+            }
             let first_page = Box::pin(git.start_attested_worktree_preview(
                 &ctx, &first, &home, Some(&layout), cancel.clone(),
             )).await;
