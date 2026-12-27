@@ -76,6 +76,23 @@ private slots:
         pane.receive({third, 0, 1, 1, {row}});
         QCOMPARE(view->model()->rowCount(), 0);
     }
+    void cancelCallbackCanClosePreviewDuringRestart() {
+        WorktreePreviewPane pane;
+        pane.show();
+        int requests = 0;
+        int cancellations = 0;
+        const auto request = [&](const WorktreePreviewPane::Selection &, quint64, int) { ++requests; };
+        const auto stop = [&](quint64) {
+            ++cancellations;
+            pane.hide();
+        };
+        QVERIFY(pane.select({"/fixture/.git", QByteArray(64, 'a'), "tracked.txt"}, "tracked.txt"));
+        QVERIFY(pane.start(request, stop));
+        QVERIFY(!pane.start(request, stop));
+        QCOMPARE(requests, 1);
+        QCOMPARE(cancellations, 1);
+        QVERIFY(!pane.isVisible());
+    }
     void topologyAcrossBatches() {
         HistoryModel m;
         gitdock::v1::HistoryBatch batch;

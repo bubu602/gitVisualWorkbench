@@ -66,7 +66,16 @@ bool WorktreePreviewPane::select(Selection selection, const QString &displayPath
 bool WorktreePreviewPane::start(Request request, Cancel cancel) {
     if (!selection_ || !request || !cancel || generation_ == std::numeric_limits<quint64>::max())
         return false;
+    const auto selection = *selection_;
+    const auto generation = generation_;
     retire(tr("正在切换预览…"));
+    // The cancellation callback can navigate away or start another selection.
+    if (!selection_ || generation_ != generation ||
+        selection_->treeId != selection.treeId ||
+        selection_->stagedSnapshotId != selection.stagedSnapshotId ||
+        selection_->pathKey != selection.pathKey)
+        return false;
+
     model_.select(++generation_);
     nextOffset_ = 0;
     request_ = std::move(request);
