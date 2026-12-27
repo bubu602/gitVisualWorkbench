@@ -274,13 +274,23 @@ void MainWindow::buildUi() {
     auto *worktreeBack = button(tr("返回工作区"));
     worktreeLayout->addWidget(worktreeBack, 0, Qt::AlignLeft);
     worktreeLayout->addWidget(label(tr("未暂存差异"), "title"));
-    worktreeLayout->addWidget(new WorktreePreviewPane(worktreePage), 1);
+    auto *worktreePane = new WorktreePreviewPane(worktreePage);
+    worktreeLayout->addWidget(worktreePane, 1);
     pages_->addWidget(worktreePage);
     auto *worktreeOpen = button(tr("未暂存差异"));
     workspaceHeader->addWidget(worktreeOpen);
-    connect(worktreeOpen, &QPushButton::clicked, this, [this, worktreePage] {
-        if (hasRepo_ && !repo_.bare() && pages_->currentWidget() == workspacePage_)
-            pages_->setCurrentWidget(worktreePage);
+    connect(worktreeOpen, &QPushButton::clicked, this, [this, worktreePage, worktreePane] {
+        if (!hasRepo_ || repo_.bare() || pages_->currentWidget() != workspacePage_)
+            return;
+        const auto *path = stagedFiles_->item(stagedFiles_->currentRow(), 0);
+        if (path && stagedList_.tree_id() == repo_.tree_id() && stagedList_.head_oid() == repo_.head_oid()) {
+            worktreePane->select({QByteArray::fromStdString(repo_.tree_id()),
+                QByteArray::fromStdString(stagedList_.snapshot_id()),
+                path->data(Qt::UserRole).toByteArray()}, path->text());
+        } else {
+            worktreePane->select({}, {});
+        }
+        pages_->setCurrentWidget(worktreePage);
     });
     connect(worktreeBack, &QPushButton::clicked, this, [this] {
         pages_->setCurrentWidget(workspacePage_);

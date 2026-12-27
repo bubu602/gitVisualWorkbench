@@ -25,7 +25,18 @@ int main(int argc, char **argv) {
         quint64 generation = 0;
         quint64 canceled = 0;
         int requested = -1;
-        const auto request = [&](quint64 g, int offset) { generation = g; requested = offset; };
+        const auto metadata = args[2].split(u'\t');
+        CHECK(metadata.size() == 10);
+        const WorktreePreviewPane::Selection selected{QByteArray::fromHex(metadata[7].toLatin1()),
+            metadata[8].toLatin1(), QByteArray::fromHex(metadata[9].toLatin1())};
+        CHECK(selected.pathKey == "tracked.txt");
+        CHECK(pane.select(selected, QStringLiteral("tracked.txt")));
+        const auto request = [&](const WorktreePreviewPane::Selection &bound, quint64 g, int offset) {
+            CHECK(bound.treeId == selected.treeId && bound.stagedSnapshotId == selected.stagedSnapshotId);
+            CHECK(bound.pathKey == selected.pathKey);
+            generation = g;
+            requested = offset;
+        };
         const auto stop = [&](quint64 g) { canceled = g; };
         CHECK(pane.start(request, stop));
         CHECK(requested == 0);
@@ -36,7 +47,8 @@ int main(int argc, char **argv) {
         CHECK(generation > oldGeneration && requested == 0);
         for (int expected = 0; expected < 2; ++expected) {
             const auto fields = args[expected + 2].split(u'\t');
-            CHECK(fields.size() == 7);
+            CHECK(fields.size() == 10);
+            CHECK(fields.mid(7) == metadata.mid(7));
             CHECK(fields[0] == QString::number(expected) && fields[1] == QString::number(expected + 1));
             CHECK(fields[2] == QStringLiteral("2") && fields[3] == QStringLiteral("1"));
             CHECK(fields[4] == QString::number(expected));

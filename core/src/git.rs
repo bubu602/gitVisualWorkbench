@@ -1907,10 +1907,20 @@ mod tests {
             let cap = Box::pin(git.capture_staged(&ctx, &ctx.repo.tree_id, cancel.clone())).await.unwrap();
             assert!(cap.list.files.is_empty());
             let snapshot_id = cap.list.snapshot_id.clone();
+            let qt_fixture = std::env::var_os("GITDOCK_FIXTURE_QT_PAGES").is_some() && !blocked;
+            let key = if qt_fixture {
+                let inventory = Box::pin(git.observe_tracked_inventory(&ctx, &cap, cancel.clone())).await.unwrap();
+                assert_eq!(inventory.snapshot_id, snapshot_id);
+                assert_eq!(inventory.candidates.len(), 1);
+                inventory.candidates.into_iter().next().unwrap().key
+            } else {
+                b"tracked.txt".to_vec()
+            };
+            assert_eq!(key, b"tracked.txt");
             drop(cap);
             let first = WorktreePreviewRequest {
                 tree_id: &ctx.repo.tree_id, staged_snapshot_id: &snapshot_id,
-                key: b"tracked.txt", generation: 1, offset: 0, limit: 1,
+                key: &key, generation: 1, offset: 0, limit: 1,
             };
             if !blocked && transition.is_none() {
                 let mut flow = WorktreePreviewFlow::new(&git, &ctx, &home);
@@ -1929,14 +1939,17 @@ mod tests {
                 let second = Box::pin(flow.next(2, 1, Some(&layout), cancel.clone())).await.unwrap();
                 assert_eq!((second.offset, second.next_offset, second.total_rows), (1, 2, 2));
                 assert_eq!(second.rows[0].display_text.as_deref(), Some("worktree line"));
-                if std::env::var_os("GITDOCK_FIXTURE_QT_PAGES").is_some() {
+                if qt_fixture {
+                    let hex = |input: &[u8]| input.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                    let tree = hex(first.tree_id.as_bytes());
+                    let key = hex(first.key);
                     for page in [&replacement_page, &second] {
                         let line = &page.rows[0];
                         assert_eq!(page.rows.len(), 1);
                         assert!(line.kind == selection::DisplayKind::Text);
                         let text = line.display_text.as_deref().unwrap();
                         assert!(matches!(text, "index line" | "worktree line"));
-                        println!("GITDOCK_QT_PAGE\t{format}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{text}",
+                        println!("GITDOCK_QT_PAGE\t{format}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{text}\t{tree}\t{snapshot_id}\t{key}",
                             page.offset, page.next_offset, page.total_rows, line.source_line,
                             u8::from(line.id.side == selection::Side::Add), line.ending);
                     }

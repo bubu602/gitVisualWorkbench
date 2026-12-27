@@ -7,13 +7,18 @@
 #include <QPushButton>
 #include <QTableView>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <limits>
 #include <utility>
 
 WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
-    : QWidget(parent), status_(new QLabel(this)), next_(new QPushButton(tr("加载下一批"), this)),
+    : QWidget(parent), file_(new QLabel(this)), status_(new QLabel(this)), next_(new QPushButton(tr("加载下一批"), this)),
       cancel_(new QPushButton(tr("取消预览"), this)) {
     auto *layout = new QVBoxLayout(this);
+    file_->setTextFormat(Qt::PlainText);
+    file_->setWordWrap(true);
+    file_->hide();
+    layout->addWidget(file_);
     status_->setObjectName("worktreePreviewStatus");
     status_->setTextFormat(Qt::PlainText);
     status_->setWordWrap(true);
@@ -38,8 +43,28 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     connect(cancel_, &QPushButton::clicked, this, &WorktreePreviewPane::cancelSelection);
 }
 
+bool WorktreePreviewPane::select(Selection selection, const QString &displayPath) {
+    selection_.reset();
+    file_->clear();
+    file_->hide();
+    retire(tr("当前环境尚未启用未暂存预览。"));
+    const auto &snapshot = selection.stagedSnapshotId;
+    if (selection.treeId.isEmpty() || selection.treeId.contains('\0') ||
+        selection.pathKey.isEmpty() || selection.pathKey.size() > 4096 ||
+        selection.pathKey.contains('\0') || snapshot.size() != 64 ||
+        !std::all_of(snapshot.begin(), snapshot.end(), [](char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        }))
+        return false;
+
+    selection_ = std::move(selection);
+    file_->setText(displayPath);
+    file_->setVisible(!displayPath.isEmpty());
+    return true;
+}
+
 bool WorktreePreviewPane::start(Request request, Cancel cancel) {
-    if (!request || !cancel || generation_ == std::numeric_limits<quint64>::max())
+    if (!selection_ || !request || !cancel || generation_ == std::numeric_limits<quint64>::max())
         return false;
     retire(tr("正在切换预览…"));
     model_.select(++generation_);
@@ -58,7 +83,8 @@ void WorktreePreviewPane::requestPage() {
     next_->setEnabled(false);
     status_->setText(tr("正在读取未暂存差异…"));
     const auto request = request_;
-    request(generation_, nextOffset_);
+    const auto selection = *selection_;
+    request(selection, generation_, nextOffset_);
 }
 
 void WorktreePreviewPane::receive(WorktreePreviewModel::Page page) {
@@ -109,6 +135,9 @@ void WorktreePreviewPane::cancelSelection() {
 }
 
 void WorktreePreviewPane::hideEvent(QHideEvent *event) {
+    selection_.reset();
+    file_->clear();
+    file_->hide();
     retire(tr("当前环境尚未启用未暂存预览。"));
     QWidget::hideEvent(event);
 }

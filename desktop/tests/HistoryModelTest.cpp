@@ -23,18 +23,31 @@ private slots:
 
         QVector<QPair<quint64,int>> requests;
         QVector<quint64> canceled;
-        const auto request = [&](quint64 generation, int offset) { requests.append({generation, offset}); };
+        QVector<QByteArray> requestedKeys;
+        const auto request = [&](const WorktreePreviewPane::Selection &selection, quint64 generation, int offset) {
+            QCOMPARE(selection.treeId, QByteArray("/fixture/.git"));
+            QCOMPARE(selection.stagedSnapshotId, QByteArray(64, 'a'));
+            requestedKeys.append(selection.pathKey);
+            requests.append({generation, offset});
+        };
         const auto stop = [&](quint64 generation) { canceled.append(generation); };
         const WorktreePreviewModel::Line row{{1, true}, WorktreePreviewModel::Kind::Text,
             WorktreePreviewModel::Ending::Lf, QStringLiteral("fixture")};
+        QVERIFY(!pane.start(request, stop));
+        QVERIFY(!pane.select({"/fixture/.git", QByteArray(64, 'a'), QByteArray("x\0y", 3)}, "same label"));
+        QVERIFY(!pane.start(request, stop));
+        const QByteArray firstKey("file-\xff", 6);
+        QVERIFY(pane.select({"/fixture/.git", QByteArray(64, 'a'), firstKey}, "same label"));
         QVERIFY(pane.start(request, stop));
         QCOMPARE(requests.size(), 1);
+        QCOMPARE(requestedKeys.last(), firstKey);
         const auto first = requests[0].first;
         pane.receive({first, 0, 1, 2, {row}});
         QCOMPARE(view->model()->rowCount(), 1);
         QVERIFY(next->isEnabled());
         next->click();
         QCOMPARE(requests.last().second, 1);
+        QCOMPARE(requestedKeys.last(), firstKey);
         QVERIFY(!next->isEnabled());
         pane.fail(first, 0, WorktreePreviewPane::Error::Failed);
         QCOMPARE(view->model()->rowCount(), 1);
@@ -43,7 +56,9 @@ private slots:
         pane.receive({first, 1, 2, 2, {row}});
         QCOMPARE(view->model()->rowCount(), 0);
 
+        QVERIFY(pane.select({"/fixture/.git", QByteArray(64, 'a'), "other.txt"}, "same label"));
         QVERIFY(pane.start(request, stop));
+        QCOMPARE(requestedKeys.last(), QByteArray("other.txt"));
         const auto second = requests.last().first;
         pane.fail(first, 0, WorktreePreviewPane::Error::Stale);
         pane.receive({second, 0, 1, 2, {row}});
@@ -56,6 +71,7 @@ private slots:
         QVERIFY(pane.start(request, stop));
         const auto third = requests.last().first;
         pane.hide();
+        QVERIFY(!pane.start(request, stop));
         QCOMPARE(canceled.last(), third);
         pane.receive({third, 0, 1, 1, {row}});
         QCOMPARE(view->model()->rowCount(), 0);
