@@ -1,8 +1,9 @@
-"""Audit one pinned Debian Git package offline, without executing its Git.
+"""Audit one pinned Debian Git package offline.
 
 Inputs are the signed trixie InRelease, its amd64 Packages.xz, and the Git
 .deb identified in that index. Use the Debian archive keyring installed by
 the audit host. All extraction is into a disposable audit directory.
+Optionally run the verified Git with verified libraries in a fresh Linux fixture.
 """
 
 import argparse
@@ -17,10 +18,13 @@ import stat
 import subprocess
 import tempfile
 
+from verify_staged_isolation import file_snapshot
+
 RELEASE_KEY = "41587F7DB8C774BCCF131416762F67A0B2C39DE4"
 RELEASE_SHA256 = "4a04448a82727a76452dbe2473b50f3d1f9ec5421fe7f3457b2b03b8673b1e8d"
 RELEASE_DATE = "Sat, 21 Nov 2026 09:15:44 UTC"
 INDEX_PATH = "main/binary-amd64/Packages.xz"
+RUNTIME_PACKAGES = ("base-files", "libc6", "libpcre2-8-0", "zlib1g")
 GIT_VERSION = "1:2.47.3-0+deb13u1"
 GIT_PATH = "pool/main/g/git/git_2.47.3-0+deb13u1_amd64.deb"
 DEBIAN_KEYRING = Path("/usr/share/keyrings/debian-archive-keyring.pgp")
@@ -90,8 +94,9 @@ def index_entry(text, path):
     return found[0]
 
 
-def read_git_record(index):
-    total, paragraph, matches = 0, [], []
+def read_package_records(index, names):
+    total, paragraph, matches = 0, [], {}
+    wanted = {f"Package: {name}\n".encode(): name for name in names}
     with lzma.open(index, "rb") as stream:
         while line := stream.readline(1024 * 1024 + 1):
             total += len(line)
@@ -102,7 +107,12 @@ def read_git_record(index):
                 if len(paragraph) > 4096:
                     raise ValueError("index paragraph exceeded budget")
                 continue
-            if b"Package: git\n" in paragraph:
+            for raw in (line for line in paragraph if line.startswith(b"Package: ")):
+                name = wanted.get(raw)
+                if name is None:
+                    continue
+                if name in matches:
+                    raise ValueError("duplicate signed package record")
                 fields = {}
                 for data in paragraph:
                     if not data.startswith((b" ", b"\t")):
@@ -110,34 +120,127 @@ def read_git_record(index):
                         if not delimiter or key in fields:
                             raise ValueError("malformed package metadata")
                         fields[key] = value
-                matches.append(fields)
+                if fields["Architecture"] != "amd64":
+                    raise ValueError("unexpected binary architecture")
+                matches[name] = fields
             paragraph.clear()
-    if (paragraph or len(matches) != 1 or
-            any(matches[0].get(k) != v for k, v in {
-                "Package": "git", "Architecture": "amd64", "Version": GIT_VERSION, "Filename": GIT_PATH,
-            }.items())):
-        raise ValueError("missing or unexpected git package record")
-    return matches[0]
+    if paragraph or matches.keys() != set(names):
+        raise ValueError("missing expected package record")
+    return matches
 
 
 def command_output(args, env):
     return subprocess.run(args, env=env, capture_output=True, text=True, check=True, timeout=30).stdout
 
 
-def audit(in_release, packages_index, package, root):
-    env = {"PATH": os.defpath, "HOME": str(root), "LC_ALL": "C"}
-    release = verify_release(in_release, root, env)
-    packages = root / "Packages.xz"
-    verified_copy(packages_index, packages, *index_entry(release, INDEX_PATH))
-    record = read_git_record(packages)
-    verified = root / "git.deb"
+def extract_package(package, verified, record, extracted, env):
     verified_copy(package, verified, record["SHA256"], int(record["Size"]))
     for key in ("Package", "Version", "Architecture"):
         if command_output(["dpkg-deb", "--field", str(verified), key], env).strip() != record[key]:
             raise ValueError("binary package identity does not match signed index")
-    extracted = root / "extracted"
     subprocess.run(["dpkg-deb", "--extract", str(verified), str(extracted)],
                    env=env, check=True, timeout=30)
+
+
+def run_in_fixture(root, env, *args):
+    # Enter a separate user/network/mount/PID namespace. The fixture sees no
+    # host paths other than the null device mounted in its own namespace.
+    return command_output([
+        "/usr/bin/unshare", "--user", "--map-root-user", "--net", "--mount", "--pid",
+        "--fork", "--kill-child", "--propagation", "private", "/bin/sh", "-c",
+        'root=$1; shift; /usr/bin/mount --bind /dev/null "$root/dev/null" '
+        '&& exec /usr/sbin/chroot "$root" "$@"',
+        "sh", str(root), *args,
+    ], {**env, "HOME": "/tmp/home"})
+
+
+def verify_runtime(extracted, env, expected):
+    temp = extracted / "tmp"
+    home, repo = (temp / name for name in ("home", "repo"))
+    dev = extracted / "dev"
+    for path in (home, repo, dev):
+        path.mkdir(parents=True, exist_ok=True)
+    (dev / "null").touch(exist_ok=False)
+    interpreter = "/lib64/ld-linux-x86-64.so.2"
+    if (expected["interpreters"] != [interpreter] or expected["search_paths"] or
+            expected["executable_nlink"] != 1):
+        raise ValueError("unexpected Git runtime layout")
+    listed = run_in_fixture(extracted, env, interpreter, "--list", "/usr/bin/git")
+    resolved = {}
+    for line in listed.splitlines():
+        line = line.strip()
+        if line.startswith("linux-vdso.so.1 "):
+            continue
+        match = re.fullmatch(r"(?:(\S+) => )?(/\S*) \(0x[0-9a-f]+\)", line)
+        if match is None:
+            raise ValueError("unrecognized loader dependency listing")
+        name, literal = match.groups()
+        label = name or literal
+        if label in resolved:
+            raise ValueError("ambiguous loader dependency")
+        file = (extracted / literal.removeprefix("/")).resolve(strict=True)
+        if not file.is_relative_to(extracted) or not file.is_file():
+            raise ValueError("loader path outside verified fixture")
+        resolved[label] = {
+            "literal_path": literal,
+            "resolved_path": "/" + file.relative_to(extracted).as_posix(),
+            "sha256": file_digest(file),
+        }
+    if resolved.keys() != {interpreter, *expected["needed"]}:
+        raise ValueError("loader opened an unexpected library")
+
+    def git(*args):
+        return run_in_fixture(extracted, env, "/usr/bin/git", "-C", "/tmp/repo", *args)
+
+    git("init", "-q", "--template=", "-b", "main")
+    before = file_snapshot(repo)
+    literals = dict(config="/etc/gitconfig", attributes="/etc/gitattributes")
+    config, attributes = (extracted / p.removeprefix("/") for p in literals.values())
+    if (git("var", "GIT_CONFIG_SYSTEM").strip() != literals["config"] or
+            git("var", "GIT_ATTR_SYSTEM").strip() != literals["attributes"]):
+        raise ValueError("unexpected packaged Git system source paths")
+    with config.open("xb") as file:
+        file.write(b"[fixture]\n probe=enabled\n")
+    with attributes.open("xb") as file:
+        file.write(b"tracked.txt text\n")
+    files = (config, attributes)
+    observations = [(file_digest(p), p.stat().st_mtime_ns) for p in files]
+    if (git("config", "--system", "--get", "fixture.probe") != "enabled\n" or
+            git("check-attr", "-z", "text", "--", "tracked.txt") != "tracked.txt\0text\0set\0"):
+        raise ValueError("confirmed system sources did not take effect")
+    if observations != [(file_digest(p), p.stat().st_mtime_ns) for p in files]:
+        raise ValueError("system fixture changed during read")
+    for path in files:
+        path.unlink()
+    try:
+        git("config", "--get", "fixture.probe")
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1 or error.stdout or error.stderr:
+            raise
+    else:
+        raise ValueError("system config value survived removal")
+    if (git("check-attr", "-z", "text", "--", "tracked.txt") != "tracked.txt\0text\0unspecified\0" or
+            before != file_snapshot(repo)):
+        raise ValueError("unexpected change in the repository or attribute fallback")
+    return {"loader_closure": resolved, "literal_system_sources": literals}
+
+
+def audit(in_release, packages_index, package, root, dependencies=None):
+    env = {"PATH": os.defpath, "HOME": str(root), "LC_ALL": "C"}
+    release = verify_release(in_release, root, env)
+    packages = root / "Packages.xz"
+    verified_copy(packages_index, packages, *index_entry(release, INDEX_PATH))
+    names = ("git", *RUNTIME_PACKAGES) if dependencies is not None else ("git",)
+    records = read_package_records(packages, names)
+    record = records["git"]
+    if (record["Version"], record["Filename"]) != (GIT_VERSION, GIT_PATH):
+        raise ValueError("unexpected git release package")
+    extracted = root / "extracted"
+    if dependencies is not None:
+        for name in RUNTIME_PACKAGES:
+            extract_package(dependencies / (name + ".deb"), root / (name + ".deb"),
+                            records[name], extracted, env)
+    extract_package(package, root / "git.deb", record, extracted, env)
     executable = extracted / "usr/bin/git"
     metadata = executable.lstat()
     if not stat.S_ISREG(metadata.st_mode) or not executable.resolve().is_relative_to(extracted):
@@ -145,7 +248,7 @@ def audit(in_release, packages_index, package, root):
     program = command_output(["readelf", "-lW", str(executable)], env)
     dynamic = command_output(["readelf", "-dW", str(executable)], env)
     notes = command_output(["readelf", "-nW", str(executable)], env)
-    return {
+    evidence = {
         "release_date": RELEASE_DATE,
         "package": record["Filename"],
         "version": record["Version"],
@@ -159,6 +262,13 @@ def audit(in_release, packages_index, package, root):
         "search_paths": [line.strip() for line in dynamic.splitlines()
                          if "(RPATH)" in line or "(RUNPATH)" in line],
     }
+    if dependencies is not None:
+        evidence["fixture_runtime"] = verify_runtime(extracted, env, evidence)
+        evidence["runtime_packages"] = {
+            name: {"version": records[name]["Version"], "sha256": records[name]["SHA256"]}
+            for name in RUNTIME_PACKAGES
+        }
+    return evidence
 
 
 if __name__ == "__main__":
@@ -166,7 +276,9 @@ if __name__ == "__main__":
     parser.add_argument("in_release", type=Path)
     parser.add_argument("packages_index", type=Path)
     parser.add_argument("package", type=Path)
+    parser.add_argument("--dependencies", type=Path,
+                        help="verify runtime inside a fresh namespace using signed-index dependency archives")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gitdock-debian-package-audit-", dir="/tmp") as temporary:
-        evidence = audit(args.in_release, args.packages_index, args.package, Path(temporary))
+        evidence = audit(args.in_release, args.packages_index, args.package, Path(temporary), args.dependencies)
     print(json.dumps(evidence, indent=2, sort_keys=True))

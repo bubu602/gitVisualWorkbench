@@ -254,3 +254,6 @@ Git 2.56.1 实际 fixture 复现：即使禁用 optional locks，直接 `git dif
 
 - `tests/verify_debian_git_package.py` 用 Debian trixie 稳定版发布密钥与主持机 Debian archive keyring 验证固定的 2026-11-21 InRelease。先确认解出的 Release 摘要，再按其有界大小和 SHA-256 核验 amd64 Packages.xz，最后核验索引中 Git `1:2.47.3-0+deb13u1` 的 .deb、包内版本和架构。包只解压至临时目录，不运行 Git 或 maintainer scripts。手工篡改 InRelease、截断索引和截断包的三个反例都被拒绝。
 - 实际归档包 SHA-256 为 `3e35662fd5c46add561703e54031a1d8ad9df45811927689f0a51122b13be722`。其中 `/usr/bin/git` SHA-256 为 `356db14e102d68a1a37d8a1ac577dfd678d45d46e92f468bef8b7154e7bfdc60`，单链接，ELF 解释器为 `/lib64/ld-linux-x86-64.so.2`，直接依赖 libpcre2-8.so.0、libz.so.1 和 libc.so.6，无 RPATH/RUNPATH。此处只记录签名快照中的包身份及解包后的 ELF 元数据，系统查找路径与动态库闭包需另外核验，没有注册生产安装。探针可用 `python tests/verify_debian_git_package.py InRelease Packages.xz git.deb` 复验。
+
+- 可选 `--dependencies <目录>` 从同一签名索引核验 base-files、libc6、libpcre2-8-0 和 zlib1g，再解包到临时根目录。Linux 用户、网络、挂载和 PID 命名空间隔离真实 Git 查询，只绑定 /dev/null，使用空 HOME，不运行包脚本。实测解释器与三个库的字面路径、解析路径和 SHA-256 均可记录，库未超出该临时安装目录。
+- 在该临时根目录实测系统配置 `/etc/gitconfig` 和系统属性 `/etc/gitattributes`，分别放入已知值再移除，得到预期配置及属性结果，临时仓库字节与 mtime 一致。默认静态审计和隔离运行两模式均通过，截断的 libc6 包在执行前被拒绝。加载器列表仅记录这次受控启动观察的依赖。实时安装与运行时额外加载源仍待独立验证。
