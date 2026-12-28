@@ -245,6 +245,17 @@ def verify_relocation(archive, root, core_test=None):
         moved_layout = FixtureLayout(moved_binary, fingerprint, config, moved_attributes)
         old_layout = FixtureLayout(binary, fingerprint, config, attributes)
         run_core_case(core_test, repo, env, moved_layout, "absent")
+        for source, data in [(config, b"[fixture]\n probe=enabled\n"),
+                             (moved_attributes, b"tracked.txt text\n")]:
+            source.write_bytes(data)
+            try:
+                run_core_case(core_test, repo, env, moved_layout, "source-present")
+            finally:
+                source.unlink()
+        run_core_case(core_test, repo, env, moved_layout, "transition-sha1",
+                      transition=(config, b"[fixture]\n probe=enabled\n"))
+        run_core_case(core_test, repo, env, moved_layout, "transition-sha256",
+                      transition=(moved_attributes, b"tracked.txt text\n"))
         run_core_case(core_test, repo, env, old_layout, "layout-mismatch", actual_binary=moved_binary)
 
 

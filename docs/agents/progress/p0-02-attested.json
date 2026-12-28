@@ -1,0 +1,9 @@
+{
+  "base": "643e7919c764861ddaca63f0ec10a96d762449a8343ff7bc6593ec87a71e5b4f",
+  "done": "固定与可重定位两种 Git 2.56.1 静态测试安装均完成工作区读取验收。夹具测试补上未注册安装、缺清单和摘要不符的拒绝；可重定位安装补齐系统来源出现与会话中途变化。证据见 docs/agents/evidence/p0-02-attested.md。",
+  "tested": "Linux x86_64，Rust 1.101.0。源码 tar 大小与 SHA-256 匹配固定值，GnuPG VALIDSIG 对应既定主密钥与签名子密钥。cargo test --locked --manifest-path core/Cargo.toml --lib --no-run 通过。固定与 --relocatable 两条 python3 tests/verify_attested_git_fixture.py 均通过，覆盖 SHA-1/SHA-256。PATH 使用本次构建的 Git 2.56.1 后，其余 lib 测试 60 通过。系统 Git 2.43.0 不能满足 2.45 下限。未测 Qt、Windows/macOS、真实发行安装与生产注册。",
+  "next": "集成者复核夹具范围与证据。生产安装清单注册、三平台与桌面流程仍待后续任务。",
+  "owner": "gork",
+  "claim": "dc0f7ddbb19136a9",
+  "state": "review"
+}
