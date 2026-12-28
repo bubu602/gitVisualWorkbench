@@ -1972,6 +1972,7 @@ mod tests {
             &fixture_path("GITDOCK_FIXTURE_SYSTEM_ATTRIBUTES"),
         );
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(git.worktree_source.is_none());
         let fixture_mode = std::env::var("GITDOCK_FIXTURE_MODE").unwrap();
         let transition = match fixture_mode.as_str() {
             "absent" | "source-present" | "layout-mismatch" => None,
@@ -2050,6 +2051,74 @@ mod tests {
                 tree_id: &ctx.repo.tree_id, staged_snapshot_id: &snapshot_id,
                 key: &key, generation: 1, offset: 0, limit: 1,
             };
+            // The same fixture binary stays unregistered until a test-only
+            // layout is injected. Client query flags cannot grant live reads.
+            let index_only = crate::pb::TrackedQuery {
+                tree_id: ctx.repo.tree_id.clone(), staged_snapshot_id: snapshot_id.clone(),
+                include_untracked: false, use_repository_ignores: false,
+            };
+            let (unregistered, state) = Box::pin(git.tracked(
+                &ctx, index_only.clone(), 10, cancel.clone(),
+            )).await.unwrap();
+            assert_eq!(unregistered.files.len(), 1);
+            assert_eq!(unregistered.files[0].path_key, key);
+            assert!(!unregistered.preview_available && !unregistered.untracked_available);
+            assert!(!unregistered.untracked_checked && unregistered.status_limit == 0);
+            assert!(unregistered.untracked.is_empty() && state.is_none());
+            for query in [
+                crate::pb::TrackedQuery { include_untracked: true, ..index_only.clone() },
+                crate::pb::TrackedQuery {
+                    include_untracked: true, use_repository_ignores: true, ..index_only
+                },
+            ] {
+                assert!(matches!(
+                    Box::pin(git.tracked(&ctx, query, 11, cancel.clone())).await,
+                    Err(e) if e.code == ErrorCode::Unsupported as i32
+                ));
+            }
+            let unregistered_page = crate::pb::WorktreePreviewQuery {
+                tree_id: ctx.repo.tree_id.clone(), staged_snapshot_id: snapshot_id.clone(),
+                path_key: key.clone(), inventory_request_id: 10,
+                selection_id: 1, offset: 0, limit: 1,
+            };
+            let unregistered_status = crate::pb::WorktreeStatusQuery {
+                tree_id: ctx.repo.tree_id.clone(), staged_snapshot_id: snapshot_id.clone(),
+                inventory_request_id: 10, selection_id: 2, path_keys: vec![key.clone()],
+            };
+            assert!(matches!(
+                Box::pin(git.worktree_preview(
+                    &ctx, None, unregistered_page, cancel.clone(),
+                )).await,
+                Err(e) if e.code == ErrorCode::Unsupported as i32
+            ));
+            assert!(matches!(
+                Box::pin(git.worktree_status(
+                    &ctx, None, unregistered_status, cancel.clone(),
+                )).await,
+                Err(e) if e.code == ErrorCode::Unsupported as i32
+            ));
+            assert!(matches!(
+                Box::pin(git.start_attested_worktree_preview(
+                    &ctx, &first, &home, None, cancel.clone(),
+                )).await,
+                Err(f) if f.code == ErrorCode::Unsupported as i32
+            ));
+            if !blocked {
+                let mut wrong = digest;
+                wrong[0] ^= 0xff;
+                let mismatched = AttestedSystemLayout::for_static_build_fixture(
+                    expected.clone(), wrong,
+                    &fixture_path("GITDOCK_FIXTURE_SYSTEM_CONFIG"),
+                    &fixture_path("GITDOCK_FIXTURE_SYSTEM_ATTRIBUTES"),
+                );
+                assert!(matches!(
+                    Box::pin(git.start_attested_worktree_preview(
+                        &ctx, &first, &home, Some(&mismatched), cancel.clone(),
+                    )).await,
+                    Err(f) if f.code == ErrorCode::Unsupported as i32
+                ));
+            }
+            assert_eq!(snapshot(repo), before);
             if !blocked && transition.is_none() {
                 // Exercise the same typed boundary as the private dispatcher.
                 // Only this signed-installation fixture can supply a layout.

@@ -1,8 +1,8 @@
 {
   "base": "643e7919c764861ddaca63f0ec10a96d762449a8343ff7bc6593ec87a71e5b4f",
-  "done": "已认领，尚未修改代码",
-  "tested": "未运行",
-  "next": "先确认 Linux 上有已核验的 Git 2.56.1 源码 tar 和静态构建依赖。缺少材料时保留阻塞原因，选择其他可做任务。检查被默认跳过的 attested_worktree_preview_from_static_build。",
+  "done": "已在固定构建夹具测试中补上未注册安装拒绝、缺清单拒绝和摘要不符拒绝；可重定位安装补齐系统来源出现与会话中途变化用例。",
+  "tested": "尚未集中运行 cargo 与 attested fixture",
+  "next": "编译 core 库测试后，用已核验的 Git 2.56.1 源码分别跑固定与可重定位 fixture",
   "owner": "gork",
   "claim": "dc0f7ddbb19136a9",
   "state": "active"
