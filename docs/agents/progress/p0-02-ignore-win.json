@@ -1,9 +1,9 @@
 {
   "base": "12027fddd456981a36afd8910460d7d36117e77027bb9c79a026c0523f0bf123",
   "done": "CI #41 的 Windows 错误 123 来自测试创建非法文件名。names.rs 仅在 Unix 落盘包含星号、问号或尾随空格的样例，所有平台保留字节匹配、真实 Git 清单和仓库快照对照，补充带空格的否定规则与字面通配符反例。未修改产品行为及 CI 配置。",
-  "tested": "Windows x64、Git 2.55.0.windows.2、Rust 1.101.0 GNU。cargo test --locked --manifest-path core/Cargo.toml --all-targets 中 worktree_capture::names 的 4 项已通过，包含 SHA-1、SHA-256。其余测试仍在运行。",
-  "next": "等待 Windows 全量核心测试，完成本地验证后提交 review，推送 ci/native 并核对三平台构建、预览包和安装验收。",
+  "tested": "Windows x64，Git 2.55.0.windows.2，Rust 1.101.0 GNU。cargo test --locked --manifest-path core/Cargo.toml --all-targets 共 91 项通过，0 失败、0 跳过。包括 SHA-1 与 SHA-256 的真实 Git 对照和全部 4 项 names 测试。未在本机运行 Linux、macOS、Qt 或安装验收。",
+  "next": "按本交付提交查询 GitHub Actions 的 ci/native 构建，核对三平台核心、Qt、打包及 2 万提交安装验收。仅在全部通过且 dev 可快进时整合。",
   "owner": "codex",
   "claim": "e4c4e61cdfbea7bc",
-  "state": "active"
+  "state": "review"
 }
