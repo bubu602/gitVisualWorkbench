@@ -1,0 +1,9 @@
+{
+  "base": "3f6f0a55211ce0c80492fbc6406a4bdec10a214620fe38fb8412b3284ba168ed",
+  "done": "已认领，尚未修改代码",
+  "tested": "未运行",
+  "next": "从 Rule::parse 和 explicit_repository_ignores_match_git_without_opening_untracked_files 入手。先用临时 Git 仓库对照转义空格、字面星号、问号和反斜杠，再扩展有限语法。",
+  "owner": "gork",
+  "claim": "4116eed60ec0b35b",
+  "state": "active"
+}
