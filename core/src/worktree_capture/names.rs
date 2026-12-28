@@ -220,65 +220,123 @@ mod tests {
                  protected: Vec::new() }
     }
 
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+        fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)>) {
+            for item in fs::read_dir(dir).unwrap() {
+                let path = item.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if meta.is_dir() { walk(&path, out); }
+                else if meta.is_file() {
+                    out.insert(path.clone(), (fs::read(&path).unwrap(), meta.modified().unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, &mut out);
+        out
+    }
+
+    fn write_name(root: &Path, key: &[u8]) {
+        let mut path = root.to_path_buf();
+        for part in key.split(|b| *b == b'/') {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                path.push(OsStr::from_bytes(part));
+            }
+            #[cfg(not(unix))]
+            {
+                path.push(std::str::from_utf8(part).unwrap());
+            }
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"never open").unwrap();
+    }
+
     #[test]
     fn explicit_repository_ignores_match_git_without_opening_untracked_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("repo");
-        let home = tmp.path().join("home");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&home).unwrap();
-        let root = root.canonicalize().unwrap();
-        let home = directory(home.canonicalize().unwrap());
-        let git = |args: &[&str]| {
-            let mut cmd = std::process::Command::new("git");
-            for (key, _) in std::env::vars_os() {
-                if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") { cmd.env_remove(key); }
+        for object_format in ["sha1", "sha256"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("repo");
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&root).unwrap();
+            fs::create_dir_all(&home).unwrap();
+            let root = root.canonicalize().unwrap();
+            let home = directory(home.canonicalize().unwrap());
+            let git = |args: &[&str]| {
+                let mut cmd = std::process::Command::new("git");
+                for (key, _) in std::env::vars_os() {
+                    if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") { cmd.env_remove(key); }
+                }
+                let out = cmd.current_dir(&root)
+                    .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_ATTR_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+                    .env("HOME", &home.root).env("XDG_CONFIG_HOME", home.root.join(".config"))
+                    .args(["-c", "core.ignorecase=false", "-c", "core.autocrlf=false"])
+                    .args(args).output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                out.stdout
+            };
+            git(&["init", "-q", "--template=", "-b", "main", &format!("--object-format={object_format}")]);
+            fs::create_dir_all(root.join(".git/info")).unwrap();
+            fs::create_dir_all(root.join("src")).unwrap();
+            let meta = directory(root.join(".git"));
+            let reader = Reader::open(&root, &meta.root, &meta.root).unwrap();
+            let (_, cancel) = tokio::sync::watch::channel(false);
+            fs::write(meta.root.join("info/exclude"), b"# ignored\n*.local\n*.skip\nfoo\\ bar\n").unwrap();
+            fs::write(root.join(".gitignore"),
+                concat!(
+                    "!allow.local\n/target/\nlogs/**/tmp?\n*.log\n!keep.log\n\\#secret\nprivate/**\n!private/keep\n",
+                    "\\*.txt\n\\?.x\nfoo\\\\bar\nliteral\\*star\nkeep\\ \ntrail   \n\\!bang\n\\[ab\\]\n中文\\ 名\nmy\\ dir/\n/anchored\\ space\n",
+                    "\\*.esc\n!keep\\*.esc\n",
+                )).unwrap();
+            fs::write(root.join("src/.gitignore"),
+                b"!/keep.skip\n*.txt\n!readme.txt\n!keep\\*.esc\nfoo\\ bar\nescaped\\ space\n").unwrap();
+            git(&["add", "--", ".gitignore", "src/.gitignore"]);
+            let tracked = HashSet::from([b".gitignore".to_vec(), b"src/.gitignore".to_vec()]);
+            let keys: Vec<&[u8]> = vec![
+                b"allow.local", b"private/keep", b"private/no", b"private/inner/item", b"hide.local",
+                b"target/ignored", b"src/target/visible", b"logs/tmp1", b"logs/a/b/tmp2", b"logs/a/tmp",
+                b"src/keep.skip", b"src/sub/keep.skip", b"src/other.skip", b"src/main.txt", b"src/readme.txt",
+                "src/中文.log".as_bytes(), b"keep.log", b"docs/keep.log", "docs/中文.txt".as_bytes(), b"#secret",
+                b"visible", b"foo bar", b"src/foo bar", b"*.txt", b"star.txt", b"?.x", b"q.x", b"literal*star",
+                b"keep ", b"keep", b"trail", b"trail ", b"!bang", b"[ab]", "中文 名".as_bytes(), "中文名".as_bytes(),
+                b"my dir/nested", b"anchored space", b"src/anchored space", b"*.esc", b"keep*.esc",
+                b"src/keep*.esc", b"src/escaped space", b"src/visible.txt",
+            ];
+            for key in keys {
+                write_name(&root, key);
             }
-            let out = cmd.current_dir(&root)
-                .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_ATTR_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
-                .env("HOME", &home.root).env("XDG_CONFIG_HOME", home.root.join(".config"))
-                .args(["-c", "core.ignorecase=false", "-c", "core.autocrlf=false"])
-                .args(args).output().unwrap();
-            assert!(out.status.success());
-            out.stdout
-        };
-        git(&["init", "-q", "--template=", "-b", "main"]);
-        fs::create_dir_all(root.join(".git/info")).unwrap();
-        fs::create_dir_all(root.join("src")).unwrap();
-        let meta = directory(root.join(".git"));
-        let reader = Reader::open(&root, &meta.root, &meta.root).unwrap();
-        let (_, cancel) = tokio::sync::watch::channel(false);
-        fs::write(meta.root.join("info/exclude"), b"# ignored\n*.local\n*.skip\n").unwrap();
-        fs::write(root.join(".gitignore"), b"!allow.local\n/target/\nlogs/**/tmp?\n*.log\n!keep.log\n\\#secret\nprivate/**\n!private/keep\n").unwrap();
-        fs::write(root.join("src/.gitignore"), b"!/keep.skip\n*.txt\n!readme.txt\n").unwrap();
-        git(&["add", "--", ".gitignore", "src/.gitignore"]);
-        let tracked = HashSet::from([b".gitignore".to_vec(), b"src/.gitignore".to_vec()]);
-        for key in ["allow.local", "private/keep", "private/no", "private/inner/item", "hide.local",
-            "target/ignored", "src/target/visible", "logs/tmp1", "logs/a/b/tmp2", "logs/a/tmp",
-            "src/keep.skip", "src/sub/keep.skip", "src/other.skip", "src/main.txt", "src/readme.txt",
-            "src/中文.log", "keep.log", "docs/keep.log", "docs/中文.txt", "#secret", "visible"] {
-            let path = root.join(key);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, b"never open").unwrap();
+            let before = snapshot(&root);
+            let expected = git(&["ls-files", "--others", "--exclude-standard", "-z"]);
+            let mut names: Vec<_> = expected.split(|b| *b == 0).filter(|s| !s.is_empty()).map(<[u8]>::to_vec).collect();
+            names.sort();
+            assert!(names.contains(&b"src/keep.skip".to_vec()));
+            assert!(!names.contains(&b"private/no".to_vec()));
+            assert!(names.contains(&b"keep*.esc".to_vec()));
+            assert!(!names.contains(&b"*.esc".to_vec()));
+            assert!(names.contains(&"src/keep*.esc".as_bytes().to_vec()));
+            assert!(!names.contains(&b"foo bar".to_vec()));
+            assert!(names.contains(&b"trail ".to_vec()));
+            assert!(!names.contains(&b"trail".to_vec()));
+            assert!(names.contains(&b"keep".to_vec()));
+            assert!(!names.contains(&b"keep ".to_vec()));
+            let run = || collect(&reader, &meta, &home, &tracked, true, &cancel);
+            assert_eq!(run().unwrap(), names, "{object_format}");
+            assert_eq!(snapshot(&root), before);
+            assert!(collect(&reader, &meta, &home, &tracked, false, &cancel).is_err());
+            fs::File::create(root.join("docs/.gitignore")).unwrap().set_len(MAX_BYTES + 1).unwrap();
+            assert!(matches!(run(), Err(e) if e.code == ErrorCode::Unsupported as i32));
+            fs::remove_file(root.join("docs/.gitignore")).unwrap();
+            fs::write(root.join("src/.gitignore"), b"[a-z]*").unwrap();
+            assert!(matches!(run(), Err(e) if e.code == ErrorCode::Unsupported as i32));
+            fs::write(root.join("src/.gitignore"), b"foo\\\n").unwrap();
+            assert!(matches!(run(), Err(e) if e.code == ErrorCode::Unsupported as i32));
+            fs::write(root.join("src/.gitignore"), b"# only comment\n").unwrap();
+            fs::create_dir_all(home.root.join(".config/git")).unwrap();
+            fs::write(home.root.join(".config/git/ignore"), b"visible").unwrap();
+            assert!(matches!(run(), Err(e) if e.code == ErrorCode::Unsupported as i32));
         }
-        let expected = git(&["ls-files", "--others", "--exclude-standard", "-z"]);
-        let mut names: Vec<_> = expected.split(|b| *b == 0).filter(|s| !s.is_empty()).map(<[u8]>::to_vec).collect();
-        names.sort();
-        assert!(names.contains(&b"src/keep.skip".to_vec()));
-        assert!(!names.contains(&b"private/no".to_vec()));
-        let run = || collect(&reader, &meta, &home, &tracked, true, &cancel);
-        assert_eq!(run().unwrap(), names);
-        assert!(collect(&reader, &meta, &home, &tracked, false, &cancel).is_err());
-        fs::File::create(root.join("docs/.gitignore")).unwrap().set_len(MAX_BYTES + 1).unwrap();
-        assert!(matches!(run(), Err(e) if e.code == ErrorCode::Unsupported as i32));
-        fs::remove_file(root.join("docs/.gitignore")).unwrap();
-        fs::write(root.join("src/.gitignore"), b"[a-z]*").unwrap();
-        assert!(matches!(run(), Err(e) if e.code == ErrorCode::Unsupported as i32));
-        fs::write(root.join("src/.gitignore"), b"# only comment\n").unwrap();
-        fs::create_dir_all(home.root.join(".config/git")).unwrap();
-        fs::write(home.root.join(".config/git/ignore"), b"visible").unwrap();
-        assert!(matches!(run(), Err(e) if e.code == ErrorCode::Unsupported as i32));
     }
 
     #[test]
