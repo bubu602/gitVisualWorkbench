@@ -1972,7 +1972,6 @@ mod tests {
             &fixture_path("GITDOCK_FIXTURE_SYSTEM_ATTRIBUTES"),
         );
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        assert!(git.worktree_source.is_none());
         let fixture_mode = std::env::var("GITDOCK_FIXTURE_MODE").unwrap();
         let transition = match fixture_mode.as_str() {
             "absent" | "source-present" | "layout-mismatch" => None,
@@ -2006,6 +2005,7 @@ mod tests {
 
         let (_sender, cancel) = watch::channel(false);
         let git = Git::probe(binary.to_str().unwrap(), cancel.clone()).await.unwrap();
+        assert!(git.worktree_source.is_none());
         for format in ["sha1", "sha256"] {
             if transition.is_some_and(|only| only != format) {
                 continue;
