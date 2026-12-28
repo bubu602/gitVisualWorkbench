@@ -257,3 +257,17 @@ Windows x64 源码构建，Qt 6.12.1、MinGW、Rust 1.101.0、Git 2.55.0.windows
 | 返回清单并恢复选择 | 1,249 ms | 1,236 ms |
 
 本轮较早的构建曾在单侧选行核对阶段观察到一次 1,083 ms 的心跳间隔，同组第二次运行最大间隔为 47 ms。上表两轮未复现，原因尚未确定。草稿核对仍需两秒左右，以上数据不代表真实键鼠交互、签名安装或全量性能门槛已通过。
+
+## 2026-12-28 工作区模块三平台 CI #40
+
+[GitHub Actions #40](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52203201811) 核对的提交为 [`14997da78a0a5fdec2394491eddf6235ed439a10f113513db60b904231278c73`](https://github.com/bubu602/gitVisualWorkbench/commit/14997da78a0a5fdec2394491eddf6235ed439a10f113513db60b904231278c73)。使用 Qt 6.8.3、Rust 1.101.0、Git 2.56.1（Windows 2.56.1.windows.2）。三平台在独立安装作业中各运行两轮，均读到完整的 20,000 条提交，工作区草稿核对、清单跳转及过期检查通过，原仓内容不变，临时索引已清除，卸载成功。
+
+| 平台 | Rust 通过 | Qt CTest | 两轮总耗时（秒） | 核心分页 P95（毫秒） | 最大心跳间隔（毫秒） | 进程树抽样峰值（MiB） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Ubuntu 24.04 x64](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52203201811/job/161446676633) | 98，另跳过 1 | 4/4 | 3.093 / 5.033 | 27.7 / 27.5 | 44 / 30 | 65.12 / 65.32 |
+| [Windows 2025 x64](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52203201811/job/161446676645) | 90 | 4/4 | 16.328 / 15.484 | 126.2 / 165.2 | 217 / 68 | 132.04 / 131.62 |
+| [macOS 15 ARM64](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52203201811/job/161453446863) | 96 | 4/4 | 6.742 / 4.852 | 56.8 / 50.1 | 434 / 223 | 132.72 / 135.30 |
+
+- 本轮只触发一条工作流。macOS ARM64 两次因托管运行器容量不足未分配到机器，分别影响首轮构建和第二轮安装。首轮安装因此找不到 DMG。第三次尝试补齐安装，三次使用同一提交。这里采用各平台最后一次有效验收。
+- Linux 预览包通过 xcb 依赖审计和 X11 启动。需要指定 Git 源码的 `attested_worktree_preview_from_static_build` 仍按配置跳过，后续任务见 `p0-02-attested`。Windows 核心分页 P95 仍超过 100 ms 的交互建议值，macOS 的最大心跳间隔出现在阶段切换期间。此次未跑 100,000 或 1,000,000 提交规模。
+- 安装包 SHA-256 为 Linux `2796c802e25fccd4fe8987b48e441b9769b4e651907a174f24c7ff3e13ccbf58`、Windows `93fe0adea3270db0365f7281648246e62d57c834dcd851a0b32aaf1d5a5a1c23`、macOS `0b013b14254ea66695477ad32c362c657f4c5eb6c55b6dabdded712ed3a5c79f`。这些摘要对应安装文件，外层 GitHub ZIP 另有摘要。

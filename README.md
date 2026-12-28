@@ -2,6 +2,17 @@
 
 基于 V3 高保真设计（235 屏）与开发 SPEC 的跨平台本地 Git 桌面客户端。工程架构采用 Qt 6 Widgets / C++、独立 Rust / Tokio 核心、Protobuf 私有本地管道、用户本机 Git CLI。已确认的完整架构见 [Architecture](docs/Architecture.md)，开发基线见 [SPEC](docs/design/SPEC.md)。
 
+## 协作开发
+
+使用 **`dev` 分支**。初次接手读 [AGENTS.md](AGENTS.md) 和[当前开发进度](docs/LOCAL-HANDOFF.md)。[云端接手指令](docs/agents/GORK.md)可直接交给 gork。[多 Agent 协作说明](docs/agents/README.md)包含任务分工、认领、交接和集成流程。
+
+```sh
+python3 tools/tasks.py list --fetch
+python3 tools/tasks.py show p0-02-ignore
+```
+
+每个任务使用独立的 `task/<任务号>` 分支，交接记录与代码一起推送。整合完整模块后集中验证。最近通过三平台安装验收的代码基线为 [`14997da` 的 CI #40](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52203201811)，[验收记录](docs/P0-Acceptance.md)列出范围与限制。
+
 ## 目前：0.1.0 P0 只读纵向切片
 
 - GD-010：选择本地目录、明确确认 Git 可执行文件和仓库信任、最近记录；核心识别工作树、裸库、对象格式、HEAD、浅历史与未完成序列。

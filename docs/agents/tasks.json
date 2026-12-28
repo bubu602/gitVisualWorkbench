@@ -1,0 +1,119 @@
+[
+  {
+    "id": "p0-02-ignore",
+    "title": "Linux 工作区清单支持有转义的忽略规则",
+    "needs": [],
+    "write": [
+      "core/src/worktree_capture/names.rs",
+      "core/src/worktree_capture/names/ignore.rs"
+    ],
+    "read": ["docs/P0-SelectedLines.md", "docs/design/qa/flows.md"],
+    "next": "从 Rule::parse 和 explicit_repository_ignores_match_git_without_opening_untracked_files 入手。先用临时 Git 仓库对照转义空格、字面星号、问号和反斜杠，再扩展有限语法。",
+    "accept": [
+      "GD-021、GD-022。与真实 git ls-files --others --exclude-standard -z 按原始路径字节比对。覆盖根目录与子目录、否定规则、尾随空格、中文路径和两种 Git 对象格式。",
+      "保留未开启忽略选项时的拒绝行为。未支持的字符组、悬空转义和不明确语法必须停止，不能悄悄放行。保留总字节、规则数和匹配步数限制。",
+      "只枚举名称，不打开未跟踪文件内容，不放宽已跟踪忽略文件或安装来源要求。原仓文件内容与修改时间不变。"
+    ],
+    "test": ["Linux 原生环境", "cargo test --locked --manifest-path core/Cargo.toml --lib worktree_capture::names"]
+  },
+  {
+    "id": "p0-03-receipt",
+    "title": "用本地模拟远端演练首次发布丢回执",
+    "needs": [],
+    "write": ["core/tests/push_receipt.rs"],
+    "read": ["docs/P0-TaskLedger.md", "docs/design/qa/flows.md", "core/src/task_ledger.rs", "core/tests/task_ledger.rs"],
+    "next": "新增独立 Rust 集成测试，使用 Intent::Push、两个临时本地仓库和可计数的测试适配器，模拟服务端接受更新后客户端没有拿到成功回执。",
+    "accept": [
+      "FLOW-02、GD-226、GD-230、GD-231。仅用临时目录内的 file 传输，隔离 Git 配置、钩子及凭据。禁止接收用户路径、真实网络地址或调用产品推送。",
+      "分别演练目标相同、目标前移和无法核实。重开账本后只读查询完整对象 ID，结果不确定时保留占用，重复确认不得签发第二张许可。",
+      "SHA-1 与 SHA-256 均断言整个场景只有一次发布，未暂存内容未变，核对成功与上游配置分开。禁止增加生产写入口。"
+    ],
+    "test": ["Rust 与 Git", "cargo test --locked --manifest-path core/Cargo.toml --test push_receipt --test task_ledger"]
+  },
+  {
+    "id": "p0-04-restore",
+    "title": "独立恢复在各写入阶段复核目标身份",
+    "needs": [],
+    "write": ["core/src/index_transaction/restore.rs", "core/tests/index_transaction.rs"],
+    "read": ["docs/P0-BackupRestore.md", "core/src/index_transaction.rs", "core/src/backup_archive.rs"],
+    "next": "检查 restore_independent 与测试适配器 NewRepository。在导入历史、写索引、创建工作文件和回读的交界注入目标身份变化，并验证后续调用被截断。",
+    "accept": [
+      "FLOW-07、GD-210 至 GD-214。任何身份不匹配、无法核实或取消都终止恢复，不签发 IndependentImage 或执行许可。用调用计数证明后续目标阶段没有继续写入。",
+      "覆盖两种对象格式、空文件、不同层同名内容及目录变化。原归档和源仓库不变，改用全新目录可重试并通过 git fsck --full --strict。",
+      "维持测试专用写适配器和有界流式读取，说明阶段检查无法排除的瞬时替换。"
+    ],
+    "test": ["Rust 与 Git", "cargo test --locked --manifest-path core/Cargo.toml --test index_transaction"]
+  },
+  {
+    "id": "p0-02-keys",
+    "title": "文件状态清单的键盘操作与焦点恢复",
+    "needs": [],
+    "write": [
+      "desktop/src/WorktreePreviewPane.cpp", "desktop/src/WorktreePreviewPane.h",
+      "desktop/src/TrackedFilesModel.cpp", "desktop/src/TrackedFilesModel.h",
+      "desktop/tests/WorkspaceTest.cpp"
+    ],
+    "read": ["docs/design/SPEC.md", "docs/P0-SelectedLines.md", "desktop/src/Workspace.cpp"],
+    "next": "从 WorktreePreviewPane 的筛选、焦点和状态提示入手。为筛选框、分组、文件表和可用操作补齐实际键盘导航与可读状态，不增加新 IPC。",
+    "accept": [
+      "GD-021、GD-022、GD-025。仅用键盘可遍历筛选、选择可见项和进入可用的暂存差异。输入法组合期、失效状态、禁用操作不得触发请求。",
+      "覆盖同显示名不同原始键、过滤隐藏当前行、外部锁、结果过期和取消。恢复焦点不选中同位置的其他文件，不自动读取工作树。",
+      "使用 Qt Test 的键盘事件验证正向和反向焦点顺序、可访问名称、恢复与迟到响应。"
+    ],
+    "test": ["Qt 开发环境，先按 README 配置 build", "cmake --build build --config Release --target workspace_test", "ctest --test-dir build -C Release -R ^workspace$ --output-on-failure"]
+  },
+  {
+    "id": "p0-01-graph",
+    "title": "验证复杂提交图的跨页连线和降级恢复",
+    "needs": [],
+    "write": ["desktop/src/HistoryModel.cpp", "desktop/src/HistoryModel.h", "desktop/tests/HistoryModelTest.cpp"],
+    "read": ["docs/P0-HistoryIndex.md", "docs/design/pages/GD-001/SPEC.md", "protocol/gitdock.proto"],
+    "next": "扩展 topologyAcrossBatches 和 topologyBudget。用相同的多父合并、交叉合并和多根 DAG，在不同页边界加载并逐行对照 GraphRow。",
+    "accept": [
+      "GD-001、GD-060。合法输入分批与一次性加载的连线、节点列及顺序一致。超过车道预算时有明确降级，禁止虚构父节点。",
+      "覆盖重复或无效批次拒绝时原状态不变、清空模型后不残留车道和选择、两种对象 ID 长度。保留 5,000 行及 32 车道上限。",
+      "有证据的差异才修改模型实现，保留读路径与协议。"
+    ],
+    "test": ["Qt 开发环境，先按 README 配置 build", "cmake --build build --config Release --target history_model_test", "ctest --test-dir build -C Release -R ^history_model$ --output-on-failure"]
+  },
+  {
+    "id": "p0-05-report",
+    "title": "离线汇总安装验收中分页耗时与心跳异常",
+    "needs": [],
+    "write": ["tools/acceptance_report.py", "tests/test_acceptance_report.py"],
+    "read": ["docs/P0-Acceptance.md", "tests/package_smoke.py", "tests/verify_smoke_diagnostics.py"],
+    "next": "基于 package_smoke.py 的 report.json 结构，写一个只读的 Python 标准库工具。先用合成输入覆盖成功和残缺报告，不依赖下载 CI 产物。",
+    "accept": [
+      "按平台、架构、提交规模和两轮运行分别展示历史分页各阶段 P95、最大心跳所在阶段、草稿核对、进程树峰值与仓库完整性。区分计时单位和缺失数据。",
+      "拒绝将未完成、计数不符、指标类型错误、缺少卸载或仓库不变证据的报告判为成功。覆盖异常数据、UTF-8、不同平台和重复报告。",
+      "不访问网络，不输出敏感路径和原始日志，不改变现有验收程序或阈值。"
+    ],
+    "test": ["只需 Python 3.10+", "python3 -m unittest discover -s tests -p test_acceptance_report.py"]
+  },
+  {
+    "id": "p0-02-attested",
+    "title": "验证固定 Linux Git 来源下的工作区读取",
+    "needs": ["p0-02-ignore"],
+    "write": ["tests/verify_attested_git_fixture.py", "core/src/git.rs", "docs/agents/evidence/p0-02-attested.md"],
+    "read": ["docs/P0-SelectedLines.md", "core/src/git/workspace.rs", "core/src/git/workspace/status.rs"],
+    "next": "先确认 Linux 上有已核验的 Git 2.56.1 源码 tar 和静态构建依赖。缺少材料时保留阻塞原因，选择其他可做任务。检查被默认跳过的 attested_worktree_preview_from_static_build。",
+    "accept": [
+      "GD-021、GD-025。固定和可重定位两种测试安装分别核对系统路径、安装替换、暂存清单绑定、按需枚举、批量读取、分页及旧代际拒绝。保留未注册安装的拒绝路径。",
+      "记录构建来源、命令、两种对象格式的结果及剩余限制。禁止改固定摘要、用客户端参数代替信任、提交源码 tar 或在生产中注册测试安装。"
+    ],
+    "test": ["Linux 原生环境，GIT_SOURCE_TAR 指向已核验的未压缩源码，CORE_TEST 指向下列命令输出的库测试程序", "cargo test --locked --manifest-path core/Cargo.toml --lib --no-run", "python3 tests/verify_attested_git_fixture.py \"$GIT_SOURCE_TAR\" --core-test \"$CORE_TEST\"", "python3 tests/verify_attested_git_fixture.py \"$GIT_SOURCE_TAR\" --core-test \"$CORE_TEST\" --relocatable"]
+  },
+  {
+    "id": "p0-02-flow",
+    "title": "在真实桌面流程中串联筛选、锁重查和键盘返回",
+    "needs": ["p0-02-keys"],
+    "write": ["desktop/tests/WorkspaceFlowTest.cpp", "desktop/src/Workspace.cpp", "desktop/src/WorktreePreviewPane.cpp"],
+    "read": ["docs/design/qa/flows.md", "docs/P0-SelectedLines.md", "desktop/tests/WorkspaceTest.cpp"],
+    "next": "复用 WorkspaceFlowTest 的 MainWindow、私有管道和可丢弃仓库，以键盘驱动从文件清单进入暂存差异、遇锁重查、返回和刷新。",
+    "accept": [
+      "GD-021、GD-025、GD-233。选择和焦点跟随原始路径，旧快照不能重用。离开页面后不得发起下一阶段或自动重试。",
+      "覆盖输入法、筛选为空、外部锁和外部索引修改。核对原始工作文件和测试锁，不打开真实用户仓库。"
+    ],
+    "test": ["Qt、Rust 与 Git，先按 README 配置 build", "cmake --build build --config Release --target workspace_flow_test workspace_test", "ctest --test-dir build -C Release -R ^workspace --output-on-failure"]
+  }
+]

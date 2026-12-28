@@ -1,9 +1,13 @@
-# GitDock 本地开发交接（2026-12-28）
+# GitDock 开发交接（2026-12-28）
+
+[多 Agent 任务与分支](agents/README.md) · [云端 gork 接手](agents/GORK.md) · [仓库开发入口](../AGENTS.md)
+
+在最新 `dev` 克隆运行 `python3 tools/tasks.py list --fetch` 查看任务状态。云端应从 GitHub 的任务分支获取最新代码和交接记录，无需访问任何个人电脑的 `build/` 目录。下方记录已合入的产品功能和待解决的技术问题。
 
 ## 当前状态
 
 - 产品基线：V3，21 个模块、235 屏，705 条逐屏用例与 15 个跨页场景；现处 0.1.0 P0 只读功能基础开发阶段，未达正式发布条件。
-- 本轮工作区模块从 `dev` 的 `afed974fb1495506c5590e5b6fcbd16baa804813c1d9fa3a88c1065ef6c4688d` 开始开发。历史交接点为 `9f0e3fe9`。PR #1 已关闭。
+- 最近验收的工作区模块为 [`14997da78a0a5fdec2394491eddf6235ed439a10f113513db60b904231278c73`](https://github.com/bubu602/gitVisualWorkbench/commit/14997da78a0a5fdec2394491eddf6235ed439a10f113513db60b904231278c73)。[CI #40](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52203201811) 三平台构建及 20,000 提交的安装、两轮读取、卸载均已通过。开发时从最新 `origin/dev` 起步，接力时跟随已认领的任务分支。
 - 参考 [开发规格](design/SPEC.md)、[全部界面清单](design/data/pages.csv)、[P0 进度](P0.md)、[架构](Architecture.md)、[验收矩阵](P0-Acceptance.md)。
 
 ## 已实现及本轮收尾
@@ -21,9 +25,9 @@
 
 Windows 源码构建在本轮模块回归中通过 90 项 Rust 测试（53 项单元、7 项选行事务、22 项管道、6 项选行、2 项账本）、Qt CTest 4/4 和 14 个独立 Python 探针。Linux x86_64 的 Rust 全目标交叉检查通过。受信安装正向用例需在 Linux 用固定 Git 源码单独运行，默认 CI 不包含它。验证范围见 [选行与差异](P0-SelectedLines.md)及[验收记录](P0-Acceptance.md)。
 
-历史基线 `9f0e3fe9` 通过本地 Linux 应用增量构建、CTest 2/2、SHA-1/SHA-256 临时仓 Qt 选择与分页验证。先前 Linux 源码构建在合成百万提交样例双轮历史读取约 16/14 秒，峰值约 420 MiB。Linux 预览打包的 xcb 和依赖闭包问题仍待解决。其他进度见 [任务账本](P0-TaskLedger.md)、[备份恢复](P0-BackupRestore.md)、[历史索引](P0-HistoryIndex.md)。
+历史基线 `9f0e3fe9` 通过本地 Linux 增量构建及双对象格式的 Qt 验证。先前 Linux 源码构建在合成百万提交样例双轮历史读取约 16/14 秒，峰值约 420 MiB。隔离 Debian SDK 曾遗漏 xcb 插件，CI #40 的 Ubuntu 预览包已通过 xcb 依赖检查和 X11 启动，其他 SDK 仍需单独核验。其他进度见 [任务账本](P0-TaskLedger.md)、[备份恢复](P0-BackupRestore.md)、[历史索引](P0-HistoryIndex.md)。
 
-## 本地接续优先顺序
+## 后续技术方向
 
 1. 核对 Linux 原生测试中的受信安装、清单绑定、未跟踪枚举及分页证据。补充生产安装来源注册、运行时依赖、并发替换与配置复核。不要把客户端开关或环境变量作为安装证明。
 2. 在受控 Linux 环境已有的 1–16 项显式核对与有限忽略规则基础上，扩展复杂索引、链接工作树和跨平台路径支持。未确认来源的安装仍只展示索引与暂存摘要。
