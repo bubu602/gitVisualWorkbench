@@ -1,0 +1,279 @@
+#include "MainWindow.h"
+#include "WorkspaceInventory.h"
+
+#include <QListWidget>
+#include <QSignalBlocker>
+#include <QLabel>
+#include <QPushButton>
+#include <QStackedWidget>
+#include <QTableWidget>
+
+namespace {
+using Pane = WorktreePreviewPane;
+using Model = WorktreePreviewModel;
+
+std::optional<Model::Disposition> disposition(int value) {
+    using namespace gitdock::v1;
+    switch (value) {
+    case WORKTREE_TEXT: return Model::Disposition::Text;
+    case WORKTREE_EQUAL_BYTES: return Model::Disposition::EqualBytes;
+    case WORKTREE_MISSING_OR_UNRESOLVED: return Model::Disposition::Missing;
+    case WORKTREE_MODE_UNVERIFIED: return Model::Disposition::Mode;
+    case WORKTREE_BINARY: return Model::Disposition::Binary;
+    case WORKTREE_LINE_LIMIT: return Model::Disposition::LineLimit;
+    default: return std::nullopt;
+    }
+}
+}
+
+void MainWindow::openInventoryStaged(const QByteArray &key) {
+    if (!hasRepo_ || repo_.bare() || pages_->currentWidget() != worktreePage_ ||
+        stagedList_.tree_id() != repo_.tree_id() || stagedList_.head_oid() != repo_.head_oid() ||
+        stagedList_.snapshot_id().size() != 64) return;
+    for (const auto &file : stagedList_.files()) {
+        if (file.path_key() != key.toStdString() || file.kind() == gitdock::v1::STAGED_UNMERGED) continue;
+        clearPreview();
+        workspaceView_ = worktreePane_->viewState();
+        previewStaged_ = true;
+        previewStagedSnapshot_ = stagedList_.snapshot_id();
+        previewBack_->setText(tr("返回文件状态"));
+        {
+            const QSignalBlocker block(previewFiles_);
+            auto *item = new QListWidgetItem(QString::fromStdString(file.display_path()));
+            item->setData(Qt::UserRole, key);
+            previewFiles_->addItem(item);
+            previewFiles_->setCurrentRow(0);
+        }
+        pages_->setCurrentWidget(previewPage_);
+        selectPreviewFile();
+        return;
+    }
+}
+
+void MainWindow::backFromPreview() {
+    const auto view = workspaceView_;
+    const bool restore = view && previewStaged_ && !previewStagedSnapshot_.empty() &&
+        previewStagedSnapshot_ == stagedList_.snapshot_id() && pages_->currentWidget() == previewPage_;
+    leavePreview();
+    if (!restore || !hasRepo_) return;
+    // Preview navigation invalidates the old core inventory. Rebind it
+    // without implicitly repeating any worktree read or name enumeration.
+    workspaceView_ = view;
+    pages_->setCurrentWidget(worktreePage_);
+    loadTrackedFiles(false);
+}
+
+void MainWindow::openTrackedFiles() {
+    if (!hasRepo_ || repo_.bare() || active_ || pages_->currentWidget() != workspacePage_ ||
+        stagedList_.tree_id() != repo_.tree_id() || stagedList_.head_oid() != repo_.head_oid() ||
+        stagedList_.snapshot_id().size() != 64) return;
+    workspaceView_.reset();
+    pages_->setCurrentWidget(worktreePage_);
+    loadTrackedFiles(false);
+}
+
+void MainWindow::refreshInventory() {
+    if (!hasRepo_ || repo_.bare() || active_ || pages_->currentWidget() != worktreePage_) return;
+    // Retrying a failed refresh must not replace the saved selection with
+    // the empty loading state. Never reuse the old observations or snapshot.
+    const auto view = workspaceView_ ? *workspaceView_ : worktreePane_->viewState();
+    clearStaged();
+    workspaceView_ = view;
+    untrackedOpen_->hide();
+    worktreePane_->resetInventory(tr("正在重新读取 HEAD 和暂存摘要…"));
+    gitdock::v1::Request request;
+    request.mutable_staged()->set_tree_id(repo_.tree_id());
+    queue({Kind::RefreshInventory, std::move(request)});
+}
+
+void MainWindow::loadTrackedFiles(bool includeUntracked) {
+    if (pages_->currentWidget() != worktreePage_ || (active_ && !cancelSent_) || !hasRepo_ ||
+        (includeUntracked && !untrackedOpen_->isVisible())) return;
+    if (includeUntracked) workspaceView_ = worktreePane_->viewState();
+    untrackedOpen_->hide();
+    worktreePane_->resetInventory(includeUntracked ? tr("正在核对忽略规则并检查未跟踪路径…") :
+        tr("正在核对索引并读取已跟踪文件清单…"));
+    gitdock::v1::Request r;
+    auto *q = r.mutable_tracked();
+    q->set_tree_id(repo_.tree_id());
+    q->set_staged_snapshot_id(stagedList_.snapshot_id());
+    q->set_include_untracked(includeUntracked);
+    q->set_use_repository_ignores(includeUntracked);
+    queue({Kind::Tracked, std::move(r)});
+}
+
+void MainWindow::cancelWorktreeRead(quint64 selectionId) {
+    const auto matches = [selectionId](const Job &job) {
+        if (job.kind == Kind::Tracked || job.kind == Kind::RefreshInventory) return selectionId == 0;
+        if (job.kind == Kind::WorktreeStatus)
+            return !selectionId || job.request.worktree_status().selection_id() == selectionId;
+        return job.kind == Kind::WorktreePreview &&
+            (!selectionId || job.request.worktree_preview().selection_id() == selectionId);
+    };
+    if (pending_ && matches(*pending_)) {
+        pending_.reset();
+        ++generation_;
+    }
+    if (active_ && matches(*active_) && !cancelSent_) {
+        if (!pending_) ++generation_;
+        cancelActive();
+    }
+    updateControls();
+}
+
+void MainWindow::showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 inventoryId, bool includeUntracked) {
+    const auto invalid = [this] { offline(tr("已跟踪文件清单与当前索引不一致，请重新打开仓库。")); };
+    if (pages_->currentWidget() != worktreePage_ || !inventoryId || !hasRepo_ ||
+        list.tree_id() != repo_.tree_id() || list.untracked_checked() != includeUntracked ||
+        list.repository_ignores_checked() != includeUntracked) return invalid();
+    auto inventory = WorkspaceInventory::merge(stagedList_, list, repo_.object_format() == "sha256" ? 64 : 40);
+    if (!inventory) return invalid();
+    const int row = stagedFiles_->currentRow();
+    const auto *focus = row >= 0 && !stagedFiles_->isRowHidden(row) ? stagedFiles_->item(row, 0) : nullptr;
+    Pane::Request request;
+    Pane::Cancel cancel;
+    Pane::BatchRequest batch;
+    if (list.preview_available()) {
+        request = [this, inventoryId](const Pane::Selection &selection, quint64 generation, int offset) {
+            if (pages_->currentWidget() != worktreePage_ || !hasRepo_ ||
+                selection.treeId.toStdString() != repo_.tree_id() ||
+                selection.stagedSnapshotId.toStdString() != stagedList_.snapshot_id()) {
+                worktreePane_->fail(generation, offset, Pane::Error::Stale);
+                return;
+            }
+            gitdock::v1::Request r;
+            auto *q = r.mutable_worktree_preview();
+            q->set_tree_id(selection.treeId.toStdString());
+            q->set_staged_snapshot_id(selection.stagedSnapshotId.toStdString());
+            q->set_path_key(selection.pathKey.toStdString());
+            q->set_inventory_request_id(inventoryId);
+            q->set_selection_id(generation);
+            q->set_offset(offset);
+            q->set_limit(200);
+            queue({Kind::WorktreePreview, std::move(r)});
+        };
+        if (list.status_limit()) {
+            batch = [this, inventoryId, tree = list.tree_id(), snapshot = list.staged_snapshot_id()]
+                    (const QVector<QByteArray> &keys, quint64 generation) {
+                if (pages_->currentWidget() != worktreePage_ || !hasRepo_ || tree != repo_.tree_id() ||
+                    snapshot != stagedList_.snapshot_id()) {
+                    worktreePane_->failStatus(generation, Pane::Error::Stale);
+                    return;
+                }
+                gitdock::v1::Request r;
+                auto *q = r.mutable_worktree_status();
+                q->set_tree_id(tree);
+                q->set_staged_snapshot_id(snapshot);
+                q->set_inventory_request_id(inventoryId);
+                q->set_selection_id(generation);
+                for (const auto &key : keys) q->add_path_keys(key.toStdString());
+                queue({Kind::WorktreeStatus, std::move(r)});
+            };
+        }
+        cancel = [this](quint64 generation) { cancelWorktreeRead(generation); };
+    }
+    const auto count = inventory->files.size();
+    const auto focusKey = workspaceView_ ? workspaceView_->focus :
+        (focus ? focus->data(Qt::UserRole).toByteArray() : QByteArray{});
+    if (!worktreePane_->offerTrackedFiles(QByteArray::fromStdString(list.tree_id()),
+        QByteArray::fromStdString(list.staged_snapshot_id()), std::move(inventory->files),
+        std::move(request), std::move(cancel), inventory->omitted, focusKey, includeUntracked,
+        int(list.status_limit()), std::move(batch),
+        [this](const QByteArray &key) { openInventoryStaged(key); })) return invalid();
+    if (workspaceView_) {
+        worktreePane_->restoreView(*workspaceView_);
+        workspaceView_.reset();
+    }
+    untrackedOpen_->setText(includeUntracked ? tr("重新检查未跟踪路径") : tr("按忽略规则检查未跟踪路径"));
+    untrackedOpen_->setVisible(list.untracked_available());
+    setStatus(includeUntracked ? tr("已核对忽略规则。共 %1 条路径，包含 %2 条未跟踪路径，未读取未跟踪文件内容。")
+        .arg(count).arg(list.untracked_size()) :
+        tr("已核对 %1 条路径的索引状态，尚未读取工作树文件内容。").arg(count));
+}
+
+void MainWindow::showWorktreePreview(const gitdock::v1::WorktreePreview &page,
+                                     const gitdock::v1::WorktreePreviewQuery &q) {
+    using namespace gitdock::v1;
+    const auto invalid = [this] { offline(tr("未暂存差异与当前文件或分页不符，请重新打开仓库。")); };
+    if (pages_->currentWidget() != worktreePage_ || !page.has_selection() ||
+        page.selection().SerializeAsString() != q.SerializeAsString() ||
+        q.tree_id() != repo_.tree_id() || q.staged_snapshot_id() != stagedList_.snapshot_id() ||
+        page.total_rows() > 20000 || page.next_offset() > page.total_rows() ||
+        page.lines_size() > int(q.limit()) || page.next_offset() != q.offset() + page.lines_size() ||
+        (page.lines_size() == 0 && page.total_rows() != 0)) return invalid();
+    Model::Page rows{q.selection_id(), int(q.offset()), int(page.next_offset()), int(page.total_rows()), {}};
+    const auto result = disposition(page.disposition());
+    if (!result) return invalid();
+    rows.disposition = *result;
+    if ((page.disposition() == WORKTREE_TEXT) != (page.total_rows() != 0)) return invalid();
+    for (const auto &line : page.lines()) {
+        if (!line.source_line() || line.source_line() > 100000 || line.display_text().size() > 1024 ||
+            (line.kind() != PREVIEW_TEXT && (!line.display_text().empty() ||
+                line.truncated() || line.escaped_controls()))) return invalid();
+        Model::Line row;
+        row.anchor = {line.source_line(), line.added()};
+        switch (line.kind()) {
+        case PREVIEW_TEXT: row.kind = Model::Kind::Text; break;
+        case PREVIEW_MASKED: row.kind = Model::Kind::Masked; break;
+        case PREVIEW_NON_UTF8: row.kind = Model::Kind::NonUtf8; break;
+        default: return invalid();
+        }
+        switch (line.ending()) {
+        case PREVIEW_LF: row.ending = Model::Ending::Lf; break;
+        case PREVIEW_CRLF: row.ending = Model::Ending::CrLf; break;
+        case PREVIEW_NO_FINAL_NEWLINE: row.ending = Model::Ending::NoFinalNewline; break;
+        default: return invalid();
+        }
+        row.text = QString::fromStdString(line.display_text());
+        row.truncated = line.truncated();
+        row.escapedControls = line.escaped_controls();
+        rows.lines.append(std::move(row));
+    }
+    worktreePane_->receive(std::move(rows));
+    setStatus(tr("已检查所选文件的索引与工作树状态。"));
+}
+
+void MainWindow::showWorktreeStatus(const gitdock::v1::WorktreeStatus &status,
+                                    const gitdock::v1::WorktreeStatusQuery &q) {
+    const auto invalid = [this] { offline(tr("工作树检查结果与所选文件不一致，请重新打开仓库。")); };
+    if (pages_->currentWidget() != worktreePage_ || !status.has_selection() ||
+        status.selection().SerializeAsString() != q.SerializeAsString() ||
+        q.tree_id() != repo_.tree_id() || q.staged_snapshot_id() != stagedList_.snapshot_id() ||
+        q.path_keys_size() == 0 || q.path_keys_size() > 16 || status.results_size() != q.path_keys_size())
+        return invalid();
+    QVector<QByteArray> keys;
+    QVector<Model::Disposition> results;
+    for (int i = 0; i < q.path_keys_size(); ++i) {
+        const auto result = disposition(status.results(i));
+        if (!result) return invalid();
+        keys.append(QByteArray::fromStdString(q.path_keys(i)));
+        results.append(*result);
+    }
+    worktreePane_->receiveStatus(q.selection_id(), keys, results);
+    setStatus(tr("已核对所选的 %1 个普通文件。").arg(keys.size()));
+}
+
+void MainWindow::worktreeFailure(const Job &job, const gitdock::v1::Failure &failure) {
+    const bool busy = failure.code() == gitdock::v1::BUSY;
+    const bool loading = job.kind == Kind::Tracked || job.kind == Kind::RefreshInventory;
+    const bool stale = failure.code() == gitdock::v1::STALE_CONTEXT || (busy && loading);
+    const auto error = stale ? Pane::Error::Stale : busy ? Pane::Error::Busy :
+        failure.code() == gitdock::v1::UNSUPPORTED ? Pane::Error::Unavailable : Pane::Error::Failed;
+    if (stale) {
+        const auto view = workspaceView_ ? *workspaceView_ : worktreePane_->viewState();
+        clearStaged();
+        workspaceView_ = view;
+        stagedBanner_->setText(tr("索引或工作区可能已经变化，请重新刷新暂存区。"));
+    }
+    if (loading) {
+        const QString hint = busy ? tr(" 请等待其他操作完成，再点击「刷新文件状态」。") :
+            job.kind == Kind::RefreshInventory && stale ? tr(" 请从顶部工具栏刷新仓库。") :
+            tr(" 可点击「刷新文件状态」重新读取索引。");
+        worktreePane_->resetInventory(QString::fromStdString(failure.message()) + hint);
+    } else if (job.kind == Kind::WorktreeStatus) {
+        worktreePane_->failStatus(job.request.worktree_status().selection_id(), error);
+    } else {
+        const auto &q = job.request.worktree_preview();
+        worktreePane_->fail(q.selection_id(), int(q.offset()), error);
+    }
+}

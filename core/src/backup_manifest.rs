@@ -4,7 +4,7 @@
 //! private capability directories and validate the actual repository state.
 use prost::Message;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io::{self, Read}};
+use std::{collections::BTreeMap, io::{self, Read, Write}};
 
 pub const MANIFEST_MAX: usize = 4 * 1024 * 1024;
 pub const ENTRIES_MAX: usize = 10_000;
@@ -111,7 +111,8 @@ pub struct VerifiedContent {
 }
 
 fn hex_oid(oid:&[u8],len:usize)->bool {
-    oid.len()==len && oid.iter().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(b))
+    oid.len()==len && oid.iter().any(|b|*b!=b'0') &&
+        oid.iter().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(b))
 }
 fn key(bytes:&[u8])->bool { bytes.len()==32 }
 
@@ -166,7 +167,7 @@ pub(crate) fn validate_path(path:&[u8], platform: Platform)->Result<Vec<u8>,Erro
 fn parents(path:&[u8])->impl Iterator<Item=&[u8]> {
     path.iter().enumerate().filter(|(_,b)|**b==b'/').map(move |(i,_)|&path[..i])
 }
-type Objects=BTreeMap<[u8;32],ContentRef>;
+pub(crate) type Objects=BTreeMap<[u8;32],ContentRef>;
 fn register(objects:&mut Objects, total:&mut u64, content:&ContentRef, limit:u64)->Result<(),Error> {
     let digest: [u8;32]=content.digest.as_slice().try_into().map_err(|_|Error::Invalid)?;
     if content.length>limit { return Err(Error::Limit); }
@@ -185,10 +186,26 @@ fn sorted(previous:&mut Option<Vec<u8>>,current:&[u8])->Result<(),Error> {
     Ok(())
 }
 impl Manifest {
-    fn objects(&self)->Result<(Objects,u64),Error> {
-        if self.version!=1 || !key(&self.repository_key)||!key(&self.plan_key)||!key(&self.fingerprint) {
+    pub(crate) fn objects(&self)->Result<(Objects,u64),Error> {
+        if !key(&self.repository_key)||!key(&self.plan_key)||!key(&self.fingerprint) {
             return Err(Error::Invalid);
         }
+        let (mut objects,mut total)=self.layer_objects()?;
+        let bundle=self.bundle.as_ref().ok_or(Error::Invalid)?;
+        if bundle.length==0 { return Err(Error::Invalid); }
+        register(&mut objects,&mut total,bundle,BUNDLE_MAX)?;
+        Ok((objects,total))
+    }
+    /// Canonical logical catalog for comparing independently rebuilt layers.
+    /// A catalog has no transaction binding or bundle and is not a backup.
+    pub(crate) fn encode_layers(&self)->Result<Vec<u8>,Error> {
+        if !self.repository_key.is_empty() || !self.plan_key.is_empty() ||
+            !self.fingerprint.is_empty() || self.bundle.is_some() { return Err(Error::Invalid); }
+        self.layer_objects()?;
+        Ok(self.encode_to_vec())
+    }
+    fn layer_objects(&self)->Result<(Objects,u64),Error> {
+        if self.version!=1 { return Err(Error::Invalid); }
         let oid_len=match ObjectFormat::try_from(self.object_format) {
             Ok(ObjectFormat::Sha1)=>40, Ok(ObjectFormat::Sha256)=>64, _=>return Err(Error::Unsupported)
         };
@@ -209,11 +226,13 @@ impl Manifest {
             }
         }
         if !head_found { return Err(Error::Invalid); }
+        // A branch cannot also be the parent directory of another branch.
+        for state in &self.refs {
+            if parents(&state.name).any(|parent| self.refs.binary_search_by(
+                |r|r.name.as_slice().cmp(parent)).is_ok()) { return Err(Error::Invalid); }
+        }
         let mut objects=Objects::new();
         let mut total=0;
-        let bundle=self.bundle.as_ref().ok_or(Error::Invalid)?;
-        if bundle.length==0 { return Err(Error::Invalid); }
-        register(&mut objects,&mut total,bundle,BUNDLE_MAX)?;
         let mut index_paths=BTreeMap::new();
         previous=None;
         for entry in &self.index {
@@ -280,30 +299,38 @@ impl Manifest {
         mut canceled:impl FnMut()->bool)->Result<VerifiedContent,Error> {
         if canceled() { return Err(Error::Canceled); }
         let (objects,total)=self.objects()?;
-        for (digest,reference) in &objects {
+        for reference in objects.values() {
             if canceled() { return Err(Error::Canceled); }
-            let mut reader=open(reference).map_err(|_|Error::Io)?;
-            let mut hasher=Sha256::new();
-            let mut remaining=reference.length;
-            let mut buf=[0u8;32*1024];
-            while remaining>0 {
-                if canceled() { return Err(Error::Canceled); }
-                let cap=remaining.min(buf.len() as u64) as usize;
-                let read=reader.read(&mut buf[..cap]).map_err(|_|Error::Io)?;
-                if read==0 || read>cap { return Err(Error::DigestMismatch); }
-                hasher.update(&buf[..read]);
-                remaining-=read as u64;
-            }
-            if canceled() { return Err(Error::Canceled); }
-            if reader.read(&mut buf[..1]).map_err(|_|Error::Io)?!=0 {
-                return Err(Error::DigestMismatch);
-            }
-            let actual:[u8;32]=hasher.finalize().into();
-            if &actual!=digest { return Err(Error::DigestMismatch); }
+            let reader=open(reference).map_err(|_|Error::Io)?;
+            copy_checked(reference,reader,&mut io::sink(),&mut canceled)?;
         }
         let manifest_digest=Sha256::digest(self.encode_to_vec()).into();
         Ok(VerifiedContent{manifest_digest,unique_objects:objects.len(),total_bytes:total})
     }
+}
+
+/// A failed copy may have written unverified bytes. Callers must only use
+/// private scratch outputs and discard them on any error.
+pub(crate) fn copy_checked(reference: &ContentRef, mut reader: impl Read,
+    out: &mut impl Write, canceled: &mut impl FnMut() -> bool) -> Result<(), Error> {
+    let mut hasher = Sha256::new();
+    let mut remaining = reference.length;
+    let mut buf = [0u8; 32 * 1024];
+    while remaining > 0 {
+        if canceled() { return Err(Error::Canceled); }
+        let cap = remaining.min(buf.len() as u64) as usize;
+        let read = reader.read(&mut buf[..cap]).map_err(|_| Error::Io)?;
+        if read == 0 || read > cap { return Err(Error::DigestMismatch); }
+        hasher.update(&buf[..read]);
+        out.write_all(&buf[..read]).map_err(|_| Error::Io)?;
+        remaining -= read as u64;
+    }
+    if canceled() { return Err(Error::Canceled); }
+    if reader.read(&mut buf[..1]).map_err(|_| Error::Io)? != 0 ||
+        &hasher.finalize()[..] != reference.digest.as_slice() {
+        return Err(Error::DigestMismatch);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,6 +371,12 @@ mod tests {
     }
     #[test]
     fn rejects_traversal_duplicate_path_link_ancestors_and_bad_lengths() {
+        let mut m=manifest(); m.target_oid.fill(b'0');
+        assert!(m.encode_checked().is_err());
+        let mut m=manifest(); m.index[0].oid.fill(b'0');
+        assert!(m.encode_checked().is_err());
+        let mut m=manifest(); m.refs.push(RefState{name:b"refs/heads/main/topic".to_vec(),oid:m.head_oid.clone()});
+        assert!(m.encode_checked().is_err());
         let mut m=manifest(); m.index[0].path_key=b"../escape".to_vec();
         assert!(m.encode_checked().is_err());
         let mut m=manifest(); m.worktree[1].path_key=b"dir/.Git/file".to_vec();

@@ -68,6 +68,42 @@ impl Cache {
     }
     pub(crate) fn path(&self) -> &Path { self.dir.path() }
 
+    // A second handle cannot read an exclusively locked lease on Windows.
+    // Test the entire private fixture, including its marker bytes and mtime,
+    // through the original handle without dropping the lock or changing its cursor.
+    #[cfg(test)]
+    pub(crate) fn fixture_snapshot(&self)
+        -> std::collections::BTreeMap<std::path::PathBuf, Option<(Vec<u8>, SystemTime)>> {
+        let mut files = std::collections::BTreeMap::new();
+        let root = self.path();
+        let mut pending = vec![root.to_path_buf()];
+        let mut state = self.state.lock().unwrap();
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let key = path.strip_prefix(root).unwrap().to_path_buf();
+                let md = entry.metadata().unwrap();
+                if md.is_dir() {
+                    pending.push(path);
+                    files.insert(key, None);
+                    continue;
+                }
+                assert!(md.is_file());
+                let bytes = if key == Path::new(LEASE) {
+                    let offset = state.file.stream_position().unwrap();
+                    state.file.rewind().unwrap();
+                    let mut bytes = Vec::new();
+                    state.file.read_to_end(&mut bytes).unwrap();
+                    state.file.seek(SeekFrom::Start(offset)).unwrap();
+                    bytes
+                } else { std::fs::read(path).unwrap() };
+                files.insert(key, Some((bytes, md.modified().unwrap())));
+            }
+        }
+        files
+    }
+
     // Only certify at the end of a successful build. An unfamiliar Git init
     // layout/owner is supported for session use, but never for crash recovery.
     pub(crate) fn seal(&self) -> io::Result<()> {
@@ -233,6 +269,10 @@ fn regular(dir: &Dir, name: &str, device: u64, limit: u64) -> io::Result<Stamp> 
 }
 fn remove_regular(dir: &Dir, name: &str, stamp: Stamp) -> io::Result<()> {
     if regular(dir, name, stamp.device, stamp.bytes)? != stamp { return Err(rejected()); }
+    #[cfg(windows)]
+    if dir.symlink_metadata(name)?.permissions().readonly() {
+        return owner::remove_readonly(dir, name, stamp);
+    }
     dir.remove_file(name)
 }
 
@@ -484,6 +524,58 @@ mod owner {
         #[cfg(test)]
         pub(super) fn into_path(mut self) -> PathBuf { self.path.take().expect("private directory path") }
     }
+
+    // Git for Windows creates read-only commit graphs and loose objects.
+    // Delete the verified file by its own handle without changing attributes
+    // (which could otherwise affect another directory entry via a hard link).
+    pub(super) fn remove_readonly(dir: &Dir, name: &str, stamp: Stamp) -> io::Result<()> {
+        use cap_std::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            SetFileInformationByHandle, FileDispositionInfoEx, FILE_DISPOSITION_INFO_EX,
+            FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+            FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, DELETE, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE,
+        };
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No)
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ);
+        let file = dir.open_with(name, &options).map_err(|e| step("open read-only artifact", e))?;
+        let actual = file.metadata()?;
+        let file = file.into_std();
+        if id(&actual) != (stamp.device, stamp.inode) || !actual.is_file() ||
+            actual.len() != stamp.bytes || CapMetadataExt::nlink(&actual) != 1 ||
+            !plain(&file.metadata()?) {
+            return Err(rejected());
+        }
+        let disposition = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        };
+        // SAFETY: file owns this open handle throughout the synchronous call.
+        // The input is a FILE_DISPOSITION_INFO_EX with its exact byte size.
+        if unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfoEx,
+            (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(), std::mem::size_of_val(&disposition) as u32) } == 0 {
+            return Err(step("remove read-only artifact", io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    fn remove_git_artifacts(root: &Dir, device: u64) {
+        let Ok(objects) = checked_dir(root, "objects", device) else { return; };
+        // Fixed private outputs only. The two loose object names are Git's
+        // SHA-1 and SHA-256 IDs of the empty blob used for added/deleted files.
+        for (subdir, name, limit) in [
+            ("info", "commit-graph", GRAPH_MAX),
+            ("e6", "9de29bb2d1d6434b8b29ae775ad8c2e48c5391", 1024),
+            ("47", "3a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813", 1024),
+        ] {
+            let Ok(dir) = checked_dir(&objects, subdir, device) else { continue; };
+            if let Ok(stamp) = regular(&dir, name, device, limit) {
+                let _ = remove_regular(&dir, name, stamp);
+            }
+        }
+    }
+
     impl Drop for PrivateDir {
         fn drop(&mut self) {
             let Some(path) = self.path.take() else { return; };
@@ -493,6 +585,7 @@ mod owner {
                 let top = Dir::open_ambient_dir(parent, ambient_authority())?;
                 let root = checked_dir(&top, name, id(&top.dir_metadata()?).0)?;
                 if id(&root.dir_metadata()?) != self.identity { return Err(reason("live cache replaced")); }
+                remove_git_artifacts(&root, self.identity.0);
                 // Only normally closing our own freshly allocated directory.
                 // Crash recovery never uses recursive removal.
                 root.remove_open_dir_all()
@@ -661,6 +754,27 @@ mod tests {
         try_one(root.path(), &old, future()).expect("completed release should allow reclaim");
         assert!(!old.exists());
         drop(inherited);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn readonly_git_graph_is_removed_only_from_our_verified_cache() {
+        let parent = tempfile::tempdir().unwrap();
+        for normal_exit in [false, true] {
+            let active = cache(parent.path());
+            let path = active.path().to_owned();
+            let graph = path.join("objects/info/commit-graph");
+            let mut permissions = fs::metadata(&graph).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&graph, permissions).unwrap();
+            if normal_exit {
+                drop(active);
+            } else {
+                let old = release_without_cleanup(active);
+                try_one(parent.path(), &old, future()).unwrap();
+            }
+            assert!(!path.exists());
+        }
     }
 
     #[test]

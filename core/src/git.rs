@@ -1,4 +1,8 @@
 //! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
+mod unstage;
+mod workspace;
+pub use workspace::WorkspaceRead;
+use crate::pb::WorktreeDisposition;
 use crate::history_index::{self, PrivateIndex};
 use crate::{cache_lease, staged_index, selection};
 use crate::process_isolation;
@@ -29,9 +33,18 @@ fn invalid() -> Failure { failure(ErrorCode::InvalidRequest, "请求参数无效
 fn unsupported() -> Failure { failure(ErrorCode::Unsupported, "当前仓库格式或路径暂不支持") }
 
 #[derive(Clone)]
-pub struct Git { exe: PathBuf, pub version: String }
+pub struct Git {
+    exe: PathBuf,
+    pub version: String,
+    #[cfg(unix)]
+    worktree_source: Option<Arc<workspace::ApprovedSource>>,
+}
 #[derive(Clone)]
-pub struct Context { pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String, index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>> }
+pub struct Context {
+    pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String,
+    index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>>,
+    unstage: Option<unstage::Cursor>,
+}
 // Short-lived, private index observation; never stored in Context.
 struct StagedCapture {
     scratch:cache_lease::Cache, list:StagedList, digest:Option<[u8;32]>, identity:[(u64,u64);3],
@@ -41,6 +54,8 @@ struct StagedCapture {
 struct TrackedIndexInventory {
     snapshot_id: String,
     candidates: Vec<crate::worktree_member::TrackedCandidate>,
+    excluded: u32,
+    exceptions: Vec<crate::worktree_member::Exception>,
 }
 
 // Local config grammar/policy evidence only. This is neither the
@@ -72,10 +87,17 @@ struct CheckedRawPair {
     live:crate::worktree_capture::Observation,
     mode:RawModeEvidence,
 }
-// Development-only, opaque preview session. No source bytes, config values,
+// The batch reader needs to recheck metadata-only and equal results as
+// well as text. Consume this immediately, retaining no contents per key.
+struct CheckedWorktreeTarget {
+    candidate: CheckedWorktreeCandidate,
+    reader: crate::worktree_capture::Reader,
+    live: crate::worktree_capture::Observation,
+    disposition: RawDisposition,
+}
+// Internal, opaque preview session. No source bytes, config values,
 // cached display rows, private directory, or file handles survive a page.
-// The UI/core generation will eventually be supplied by a trusted caller;
-// this is deliberately not a protocol message or an IPC endpoint.
+// The dispatcher binds the selection to a single approved inventory.
 const WORKTREE_PREVIEW_TTL: Duration = Duration::from_secs(60);
 #[derive(Clone,Copy)]
 struct WorktreePreviewRequest<'a> {
@@ -122,6 +144,7 @@ struct AttestedWorktreePreviewSession {
     active: Option<(WorktreePreviewSession, Arc<crate::worktree_capture::AmbientSourceAbsence>)>,
 }
 struct WorktreePreviewPage {
+    disposition: WorktreeDisposition,
     offset: usize,
     next_offset: usize,
     total_rows: usize,
@@ -245,6 +268,26 @@ enum RawWorktreeComparison {
     MetadataOnly(RawMetadataReason),
     Text(CheckedRawPair),
 }
+impl RawWorktreeComparison {
+    fn into_text(self) -> std::result::Result<CheckedRawPair, WorktreeDisposition> {
+        match self {
+            Self::Text(pair) => Ok(pair),
+            Self::EqualBytes(_) => Err(WorktreeDisposition::WorktreeEqualBytes),
+            Self::MetadataOnly(reason) => Err(reason.disposition()),
+        }
+    }
+}
+impl RawMetadataReason {
+    fn disposition(self) -> WorktreeDisposition {
+        use WorktreeDisposition::*;
+        match self {
+            Self::MissingOrUnresolved => WorktreeMissingOrUnresolved,
+            Self::Mode => WorktreeModeUnverified,
+            Self::Binary => WorktreeBinary,
+            Self::OversizedLines => WorktreeLineLimit,
+        }
+    }
+}
 enum RawDisposition {
     Equal(RawModeEvidence), Metadata(RawMetadataReason), Text(RawModeEvidence),
 }
@@ -281,6 +324,15 @@ fn classify_raw_pair(index:&selection::Blob,live:&crate::worktree_capture::Obser
     Ok(RawDisposition::Text(mode))
 }
 enum PreviewContent { Rows(Vec<FilePreviewLine>), Metadata(&'static str) }
+// Exists only during a query. Neither the patch nor the blobs enter Context.
+enum ObjectDiff {
+    Text { old: selection::Blob, new: selection::Blob, patch: Vec<u8> },
+    Metadata(&'static str),
+}
+enum DiffAttributes<'a> {
+    Display(&'a str), // --cached or a specific --source commit
+    Unstage,          // full conversion policy on both layers
+}
 // One immutable, presentation-only cache per open context. FilePreviewLine
 // contains masked/truncated display content, never raw blob bytes or a patch.
 // Do not derive Debug or serialize the cache as a whole.
@@ -303,6 +355,7 @@ impl Context {
     pub(crate) fn cwd(&self) -> &Path { &self.cwd }
     pub fn discard_index(&mut self) { self.index = None; }
     pub fn discard_preview(&mut self){self.preview=None;}
+    pub fn discard_unstage(&mut self) { self.unstage = None; }
     /// Main loop calls only after a quiet interval. The worker holds a clone
     /// of this specific index; it cannot affect a newly opened context.
     pub fn schedule_index_idle(&self) {
@@ -353,7 +406,12 @@ impl Git {
             return Err(failure(ErrorCode::GitUnavailable, "Windows 仅支持 Git EXE 文件"));
         }
         let exe = path.canonicalize().map_err(|_| failure(ErrorCode::GitUnavailable, "无法定位 Git"))?;
-        let mut git = Self { exe, version: String::new() };
+        let mut git = Self {
+            exe, version: String::new(),
+            // Probing a user-selected executable never attests a Git install.
+            #[cfg(unix)]
+            worktree_source: None,
+        };
         let bytes = git.run(None, &["--version".into()], cancel).await?;
         let version = std::str::from_utf8(&bytes).map_err(|_| failed())?.trim();
         let number = version.strip_prefix("git version ").ok_or_else(failed)?;
@@ -521,7 +579,7 @@ impl Git {
             root: path_string(&root)?, git_dir: path_string(&git_dir)?, common_dir: path_string(&common_dir)?,
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
-        Ok(Context { repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None })
+        Ok(Context { repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
@@ -855,7 +913,12 @@ impl Git {
     }
 
     async fn verify_private_index_copy(cap:&StagedCapture,cancel:&Cancel)->Result<()>{
-        let path=cap.scratch.path().to_path_buf();let expected=cap.digest.ok_or_else(unsupported)?;
+        if cap.digest.is_none() { return Err(unsupported()); }
+        Self::verify_private_index_state(cap, cancel).await
+    }
+
+    async fn verify_private_index_state(cap:&StagedCapture,cancel:&Cancel)->Result<()>{
+        let path=cap.scratch.path().to_path_buf();
         let observe_cancel=cancel.clone();
         let actual=tokio::task::spawn_blocking(move ||{
             let lock_free=||match std::fs::symlink_metadata(path.join("index.lock")){
@@ -867,7 +930,7 @@ impl Git {
             let digest=staged_index::capture(&path,None,&observe_cancel)?;
             lock_free()?;Ok::<_,Failure>(digest)
         }).await.map_err(|_|failed())??;
-        if actual!=Some(expected){
+        if actual!=cap.digest{
             return Err(failure(ErrorCode::StaleContext,"私有索引副本发生变化，请重新读取"));
         }
         if *cancel.borrow(){return Err(canceled());}
@@ -895,14 +958,17 @@ impl Git {
             return Err(unsupported());
         }
         let platform = if cfg!(windows) { Platform::Windows } else { Platform::Unix };
-        let candidates = worktree_member::tracked_candidates(&output, ctx.oid_len, platform)
+        let inventory = worktree_member::tracked_candidates(&output, ctx.oid_len, platform)
             .map_err(|error| match error {
                 MemberError::Limit => limited(),
                 _ => unsupported(),
             })?;
         Self::verify_private_index_copy(cap, &cancel).await?;
         self.verify_staged_capture(ctx, cap, &cancel).await?;
-        Ok(TrackedIndexInventory { snapshot_id: cap.list.snapshot_id.clone(), candidates })
+        Ok(TrackedIndexInventory {
+            snapshot_id: cap.list.snapshot_id.clone(), candidates: inventory.candidates,
+            excluded: inventory.excluded, exceptions: inventory.exceptions,
+        })
     }
 
     #[cfg(test)]
@@ -956,26 +1022,7 @@ impl Git {
             AttributeAbsence::capture(&root,&git_dir,&common,&observe_key,&observe_cancel))
             .await.map_err(|_|failed())??;
         let private=cap.scratch.path();
-        let private_info_absent=||->Result<()>{
-            let info=private.join("info");
-            match std::fs::symlink_metadata(&info){
-                Ok(md) if md.is_dir()&&!md.file_type().is_symlink()=>{
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::fs::MetadataExt;
-                        if md.file_attributes()&0x400!=0{return Err(unsupported());}
-                    }
-                },
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),
-                Ok(_)=>return Err(unsupported()),
-                Err(_)=>return Err(failed()),
-            }
-            match std::fs::symlink_metadata(info.join("attributes")){
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
-                Ok(_)=>Err(unsupported()),Err(_)=>Err(failed()),
-            }
-        };
-        private_info_absent()?;
+        Self::check_info_attributes(private)?;
         let mut remaining=MAX_ATTR_BYTES;
         for attribute_path in attributes.keys(){
             let path=std::str::from_utf8(attribute_path).map_err(|_|unsupported())?;
@@ -1013,7 +1060,7 @@ impl Git {
         worktree_policy::check_attributes(key,&records).map_err(|e|match e{
             PolicyError::Limit=>limited(),_=>unsupported(),
         })?;
-        private_info_absent()?;
+        Self::check_info_attributes(private)?;
         Self::verify_private_index_copy(cap,&cancel).await?;
         self.verify_staged_capture(ctx,cap,&cancel).await?;
         let check_cancel=cancel.clone();
@@ -1030,6 +1077,17 @@ impl Git {
     /// object is created from them, no diffs/plans are exposed to production.
     async fn observe_worktree_raw_comparison(&self,ctx:&Context,cap:&StagedCapture,
         candidate:CheckedWorktreeCandidate,cancel:Cancel)->Result<RawWorktreeComparison>{
+        let CheckedWorktreeTarget { candidate, reader, live, disposition } =
+            Box::pin(self.observe_worktree_target(ctx, cap, candidate, cancel)).await?;
+        match disposition {
+            RawDisposition::Equal(mode)=>Ok(RawWorktreeComparison::EqualBytes(mode)),
+            RawDisposition::Metadata(reason)=>Ok(RawWorktreeComparison::MetadataOnly(reason)),
+            RawDisposition::Text(mode)=>Ok(RawWorktreeComparison::Text(CheckedRawPair{candidate,reader,live,mode})),
+        }
+    }
+
+    async fn observe_worktree_target(&self,ctx:&Context,cap:&StagedCapture,
+        candidate:CheckedWorktreeCandidate,cancel:Cancel)->Result<CheckedWorktreeTarget>{
         use crate::worktree_capture::Reader;
         let reject=||failure(ErrorCode::StaleContext,"工作区比较观察已过期，请重新读取");
         if candidate.snapshot_id!=cap.list.snapshot_id||candidate.identity!=cap.identity{
@@ -1090,11 +1148,8 @@ impl Git {
             Ok::<_,Failure>((candidate,reader,live))
         }).await.map_err(|_|failed())??;
         if *cancel.borrow(){return Err(canceled());}
-        match classify_raw_pair(&candidate.index_blob,&live,candidate.config.1)?{
-            RawDisposition::Equal(mode)=>Ok(RawWorktreeComparison::EqualBytes(mode)),
-            RawDisposition::Metadata(reason)=>Ok(RawWorktreeComparison::MetadataOnly(reason)),
-            RawDisposition::Text(mode)=>Ok(RawWorktreeComparison::Text(CheckedRawPair{candidate,reader,live,mode})),
-        }
+        let disposition = classify_raw_pair(&candidate.index_blob, &live, candidate.config.1)?;
+        Ok(CheckedWorktreeTarget { candidate, reader, live, disposition })
     }
 
     /// Build display-only rows from a short-lived checked worktree pair.
@@ -1146,7 +1201,7 @@ impl Git {
     /// Fresh capture for every internal worktree page. A staged snapshot
     /// match is mandatory before reading candidate attributes or live bytes.
     async fn worktree_page_pair(&self,ctx:&Context,q:&WorktreePreviewRequest<'_>,cancel:Cancel)
-        ->Result<(StagedCapture,CheckedRawPair)>{
+        ->Result<(StagedCapture,RawWorktreeComparison)>{
         q.validate()?;
         if *cancel.borrow(){return Err(canceled());}
         if q.tree_id != ctx.repo.tree_id {
@@ -1165,12 +1220,7 @@ impl Git {
             ctx, &cap, q.key, config, cancel.clone(),
         )).await?;
         let pair=Box::pin(self.observe_worktree_raw_comparison(ctx,&cap,candidate,cancel)).await?;
-        match pair {
-            RawWorktreeComparison::Text(pair)=>Ok((cap,pair)),
-            // No deletion/empty/synthetic mode or textual rows for a
-            // different classification. Caller must refresh the observation.
-            _=>Err(unsupported()),
-        }
+        Ok((cap,pair))
     }
 
     fn worktree_display_page(preview:selection::RawPreview,q:&WorktreePreviewRequest<'_>)
@@ -1178,14 +1228,29 @@ impl Git {
         let total_rows=preview.len();
         if q.offset>total_rows{return Err(invalid());}
         let rows=preview.page(q.offset,q.limit).map_err(|_|limited())?.to_vec();
-        Ok(WorktreePreviewPage{offset:q.offset,next_offset:q.offset+rows.len(),total_rows,rows})
+        Ok(WorktreePreviewPage{disposition:WorktreeDisposition::WorktreeText,
+            offset:q.offset,next_offset:q.offset+rows.len(),total_rows,rows})
     }
 
     async fn start_isolated_worktree_preview(&self,ctx:&Context,q:&WorktreePreviewRequest<'_>,cancel:Cancel)
         ->Result<(WorktreePreviewSession,WorktreePreviewPage)>{
         if q.offset!=0{return Err(invalid());}
         let started=Instant::now();
-        let (cap,pair)=Box::pin(self.worktree_page_pair(ctx,q,cancel.clone())).await?;
+        let (cap,comparison)=Box::pin(self.worktree_page_pair(ctx,q,cancel.clone())).await?;
+        let pair = match comparison.into_text() {
+            Ok(pair) => pair,
+            Err(disposition) => {
+                // The raw comparison already rechecked the live file,
+                // attributes and config. Reconfirm the index before sending
+                // this one-shot classification, never an empty diff cursor.
+                Self::verify_private_index_copy(&cap,&cancel).await?;
+                self.verify_staged_capture(ctx,&cap,&cancel).await?;
+                if started.elapsed() >= WORKTREE_PREVIEW_TTL { return Err(stale_worktree_preview()); }
+                return Ok((WorktreePreviewSession { active: None }, WorktreePreviewPage {
+                    disposition, offset: 0, next_offset: 0, total_rows: 0, rows: Vec::new(),
+                }));
+            }
+        };
         let active=ActiveWorktreePreview{started,tree_id:q.tree_id.into(),
             staged_snapshot_id:q.staged_snapshot_id.into(),key:q.key.to_vec(),
             generation:q.generation,seal:pair.seal()};
@@ -1205,8 +1270,9 @@ impl Git {
         let active=session.active.take().ok_or_else(stale_worktree_preview)?;
         q.validate()?;
         active.check(ctx,q,&cancel)?;
-        let (cap,pair)=Box::pin(self.worktree_page_pair(ctx,q,cancel.clone())).await
+        let (cap,comparison)=Box::pin(self.worktree_page_pair(ctx,q,cancel.clone())).await
             .map_err(|e|if e.code==ErrorCode::Unsupported as i32{stale_worktree_preview()}else{e})?;
+        let RawWorktreeComparison::Text(pair) = comparison else { return Err(stale_worktree_preview()); };
         if pair.seal()!=active.seal{return Err(stale_worktree_preview());}
         active.check(ctx,q,&cancel)?;
         let preview=Box::pin(self.preview_worktree_pair(ctx,&cap,pair,cancel.clone())).await?;
@@ -1232,6 +1298,20 @@ impl Git {
         }).await.map_err(|_| failed())?
     }
 
+    #[cfg(unix)]
+    async fn capture_preview_ambient(&self, home: &Path,
+        layout: &crate::worktree_capture::AttestedSystemLayout, cancel: Cancel)
+        -> Result<Arc<crate::worktree_capture::AmbientSourceAbsence>> {
+        let executable = self.exe.clone();
+        let home = home.to_path_buf();
+        let layout = layout.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::worktree_capture::AmbientSourceAbsence::capture(
+                &home, &executable, Some(&layout), std::env::vars_os, &cancel,
+            ).map(Arc::new)
+        }).await.map_err(|_| failed())?
+    }
+
     /// Internal entry point intended for a trusted installation provider.
     /// The caller must supply an approved HOME and a currently registered
     /// layout. Both are application inputs and stay outside the protocol.
@@ -1253,21 +1333,18 @@ impl Git {
         }
         let started = Instant::now();
         let layout = layout.ok_or_else(unsupported)?;
-        let executable = self.exe.clone();
-        let approved_home = approved_home.to_path_buf();
-        let layout_for_worker = layout.clone();
-        let worker_cancel = cancel.clone();
-        let sources = Arc::new(tokio::task::spawn_blocking(move || {
-            crate::worktree_capture::AmbientSourceAbsence::capture(
-                &approved_home, &executable, Some(&layout_for_worker),
-                std::env::vars_os, &worker_cancel,
-            )
-        }).await.map_err(|_| failed())??);
+        let sources = self.capture_preview_ambient(approved_home, layout, cancel.clone()).await?;
         if started.elapsed() >= WORKTREE_PREVIEW_TTL {
             return Err(stale_worktree_preview());
         }
         let (mut preview, page) =
             Box::pin(self.start_isolated_worktree_preview(ctx, q, cancel.clone())).await?;
+        if page.disposition != WorktreeDisposition::WorktreeText {
+            self.recheck_preview_ambient(sources, layout, cancel.clone()).await?;
+            if *cancel.borrow() { return Err(canceled()); }
+            if started.elapsed() >= WORKTREE_PREVIEW_TTL { return Err(stale_worktree_preview()); }
+            return Ok((AttestedWorktreePreviewSession { active: None }, page));
+        }
         let active = preview.active.as_mut().ok_or_else(stale_worktree_preview)?;
         active.started = started;
         active.check(ctx, q, &cancel)?;
@@ -1305,46 +1382,60 @@ impl Git {
         Ok(self.capture_staged(ctx,&q.tree_id,cancel).await?.list)
     }
 
-    /// A separately keyed, stateless HEAD -> index preview. Each page
-    /// captures and rechecks the current index; raw blobs are never cached.
-    /// The destination attribute source is the copied stage-0 index, not
-    /// the worktree; local info/attributes are not evaluated and for now
-    /// their presence is an explicit conservative rejection.
-    pub async fn staged_preview(&self,ctx:&Context,q:&StagedPreviewQuery,cancel:Cancel)->Result<StagedPreview>{
+    fn validate_staged_page(q: &StagedPreviewQuery) -> Result<()> {
         if q.limit==0||q.limit>PAGE_MAX||q.offset>20_000||q.path_key.is_empty()||q.path_key.len()>4096||
             q.path_key.contains(&0)||!is_oid(&q.staged_snapshot_id,64)||
             (q.offset!=0&&q.snapshot_id.is_empty())||(!q.snapshot_id.is_empty()&&!is_oid(&q.snapshot_id,64)){
             return Err(invalid());
         }
-        let info_absent=||->Result<()>{
-            for dir in [&ctx.repo.git_dir,&ctx.repo.common_dir]{
-                let info=Path::new(dir).join("info");
-                match std::fs::symlink_metadata(&info){
-                    Ok(md) if md.is_dir()&&!md.file_type().is_symlink()=>{
-                        #[cfg(windows)]
-                        {
-                            use std::os::windows::fs::MetadataExt;
-                            if md.file_attributes()&0x400!=0{return Err(unsupported());}
-                        }
-                    },
-                    Ok(_)=>return Err(unsupported()),
-                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
-                    Err(_)=>return Err(failed()),
-                }
-                match std::fs::symlink_metadata(info.join("attributes")){
-                    Ok(_)=>return Err(failure(ErrorCode::Unsupported,"本地 info/attributes 尚未支持；未读取源属性或执行过滤器")),
-                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-                    Err(_)=>return Err(failed()),
+        Ok(())
+    }
+
+    fn require_no_info_attributes(ctx: &Context) -> Result<()> {
+        Self::check_info_attributes(Path::new(&ctx.repo.git_dir))?;
+        if ctx.repo.common_dir != ctx.repo.git_dir {
+            Self::check_info_attributes(Path::new(&ctx.repo.common_dir))?;
+        }
+        Ok(())
+    }
+
+    fn check_info_attributes(dir: &Path) -> Result<()> {
+        let info = dir.join("info");
+        match std::fs::symlink_metadata(&info) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if md.file_attributes() & 0x400 != 0 { return Err(unsupported()); }
                 }
             }
-            Ok(())
-        };
-        let cap=self.capture_staged(ctx,&q.tree_id,cancel.clone()).await?;
-        if cap.list.snapshot_id!=q.staged_snapshot_id{
+            Ok(_) => return Err(unsupported()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(failed()),
+        }
+        match std::fs::symlink_metadata(info.join("attributes")) {
+            Ok(_) => Err(failure(ErrorCode::Unsupported,"本地 info/attributes 尚未支持；未读取源属性或执行过滤器")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(failed()),
+        }
+    }
+
+    async fn staged_file(&self, ctx: &Context, tree: &str, staged: &str, key: &[u8],
+        cancel: Cancel) -> Result<(StagedCapture, StagedFile)> {
+        let cap=self.capture_staged(ctx,tree,cancel).await?;
+        if cap.list.snapshot_id!=staged{
             return Err(failure(ErrorCode::StaleContext,"暂存区已变化，请刷新暂存摘要"));
         }
-        info_absent()?;
-        let change=cap.list.files.iter().find(|f|f.path_key==q.path_key).ok_or_else(invalid)?.clone();
+        Self::require_no_info_attributes(ctx)?;
+        let change=cap.list.files.iter().find(|f|f.path_key==key).ok_or_else(invalid)?.clone();
+        Ok((cap, change))
+    }
+
+    /// A separately keyed, stateless HEAD -> index preview. Each page
+    /// captures and rechecks the current index; raw blobs are never cached.
+    pub async fn staged_preview(&self,ctx:&Context,q:&StagedPreviewQuery,cancel:Cancel)->Result<StagedPreview>{
+        Self::validate_staged_page(q)?;
+        let (cap,change)=self.staged_file(ctx,&q.tree_id,&q.staged_snapshot_id,&q.path_key,cancel.clone()).await?;
         let mut digest=Sha256::new();
         for v in [b"gitdock-staged-preview-v1".as_slice(),q.staged_snapshot_id.as_bytes(),q.path_key.as_slice()]{
             digest.update((v.len() as u64).to_be_bytes());digest.update(v);
@@ -1355,9 +1446,13 @@ impl Git {
         }
         let content=self.preview_content(ctx,cap.scratch.path(),&change,&snapshot_id,"--cached",cancel.clone()).await?;
         self.verify_staged_capture(ctx,&cap,&cancel).await?;
-        info_absent()?;
-        let mut page=FilePreview{tree_id:q.tree_id.clone(),base_oid:cap.list.head_oid.clone(),
+        Self::require_no_info_attributes(ctx)?;
+        let page=FilePreview{tree_id:q.tree_id.clone(),base_oid:cap.list.head_oid.clone(),
             change:Some(change),snapshot_id,offset:q.offset,..Default::default()};
+        Self::staged_page(q, page, content)
+    }
+
+    fn staged_page(q: &StagedPreviewQuery, mut page: FilePreview, content: PreviewContent) -> Result<StagedPreview> {
         match content {
             PreviewContent::Metadata(notice)=>{
                 if q.offset!=0{return Err(failure(ErrorCode::StaleContext,"无法继续原差异，请重新读取"));}
@@ -1530,25 +1625,45 @@ impl Git {
     /// verify context and (for staged) full index state before publication.
     async fn preview_content(&self,ctx:&Context,private:&Path,change:&StagedFile,
         snapshot_id:&str,attr_arg:&str,cancel:Cancel)->Result<PreviewContent>{
-        // Don't materialize symlinks, submodules, conflicts or mode changes.
-        if ![change.old_mode,change.new_mode].iter().all(|m|matches!(*m,0|0o100644|0o100755)) ||
-            (change.old_mode != 0 && change.new_mode != 0 && change.old_mode != change.new_mode) ||
-            change.kind == StagedChangeKind::StagedUnmerged as i32 {
-            return Ok(PreviewContent::Metadata("特殊对象或权限变更：仅显示元数据。"));
-        }
+        let diff = self.object_diff(ctx,private,change,DiffAttributes::Display(attr_arg),cancel).await?;
+        Self::present_diff(ctx, change, snapshot_id, diff)
+    }
+
+    async fn display_attributes(&self,private:&Path,change:&StagedFile,
+        attr_arg:&str,cancel:Cancel)->Result<bool>{
         // The destination's committed or staged diff attribute can mark a text-looking blob binary
         // or specify a driver. A named driver is deliberately metadata-only;
         // never load the source config or execute textconv/external diff.
         let mut input = change.path_key.clone(); input.push(0);
         let (code,attrs)=self.run_input(Some(private),
             &["check-attr".into(),attr_arg.into(),"-z".into(),"--stdin".into(),"diff".into()],
-            Some(input),cancel.clone()).await?;
+            Some(input),cancel).await?;
         if code!=Some(0) {return Err(failed());}
         let body=attrs.strip_suffix(&[0]).ok_or_else(failed)?;
         let fields:Vec<_>=body.split(|b|*b==0).collect();
         if fields.len()!=3 || fields[0]!=change.path_key.as_slice() || fields[1]!=b"diff" {return Err(failed());}
-        if fields[2]!=b"set" && fields[2]!=b"unspecified" {
-            return Ok(PreviewContent::Metadata("二进制属性或自定义差异驱动：仅显示元数据。"));
+        Ok(fields[2]==b"set" || fields[2]==b"unspecified")
+    }
+
+    async fn object_diff(&self,ctx:&Context,private:&Path,change:&StagedFile,
+        attributes:DiffAttributes<'_>,cancel:Cancel)->Result<ObjectDiff>{
+        // Don't materialize symlinks, submodules, conflicts or mode changes.
+        if ![change.old_mode,change.new_mode].iter().all(|m|matches!(*m,0|0o100644|0o100755)) ||
+            (change.old_mode != 0 && change.new_mode != 0 && change.old_mode != change.new_mode) ||
+            change.kind == StagedChangeKind::StagedUnmerged as i32 {
+            return Ok(ObjectDiff::Metadata("特殊对象或权限变更：仅显示元数据。"));
+        }
+        match attributes {
+            DiffAttributes::Display(source) => {
+                if !self.display_attributes(private, change, source, cancel.clone()).await? {
+                    return Ok(ObjectDiff::Metadata("二进制属性或自定义差异驱动：仅显示元数据。"));
+                }
+            }
+            DiffAttributes::Unstage => {
+                if !self.unstage_attributes(private, &change.path_key, &ctx.repo.head_oid, &cancel).await? {
+                    return Ok(ObjectDiff::Metadata("HEAD 或索引含二进制、驱动或内容转换属性，无法按行核对。"));
+                }
+            }
         }
         let capture = async {
             let old=self.preview_blob(private,change.old_mode,&change.old_oid,&cancel).await?;
@@ -1558,7 +1673,7 @@ impl Git {
         let (old,new)=match capture {
             Ok(v)=>v,
             Err(e) if [ErrorCode::ResourceLimit as i32,ErrorCode::Unsupported as i32].contains(&e.code)=>{
-                return Ok(PreviewContent::Metadata("对象过大、缺失或类型不支持：仅显示元数据。"));
+                return Ok(ObjectDiff::Metadata("对象过大、缺失或类型不支持：仅显示元数据。"));
             },
             Err(e)=>return Err(e),
         };
@@ -1567,7 +1682,7 @@ impl Git {
         }
         if bytes(&old)==bytes(&new) || bytes(&old).contains(&0) || bytes(&new).contains(&0) ||
             [&old,&new].iter().any(|b|bytes(b).split_inclusive(|c|*c==b'\n').any(|l|l.len()>64*1024)) {
-            return Ok(PreviewContent::Metadata("二进制、空文件存在性变化或超长行：仅显示元数据。"));
+            return Ok(ObjectDiff::Metadata("二进制、空文件存在性变化或超长行：仅显示元数据。"));
         }
         if *cancel.borrow() {return Err(canceled());}
         // Compare by full blob IDs in the private bare repo, not by writing
@@ -1589,7 +1704,7 @@ impl Git {
             Ok((Some(1),v))=>v,
             Ok(_)=>return Err(failed()),
             Err(e) if e.code==ErrorCode::ResourceLimit as i32=>{
-                return Ok(PreviewContent::Metadata("补丁超过安全预算：仅显示元数据。"));
+                return Ok(ObjectDiff::Metadata("补丁超过安全预算：仅显示元数据。"));
             },
             Err(e)=>return Err(e),
         };
@@ -1599,10 +1714,19 @@ impl Git {
         let header=format!("diff --git a/{before} b/{after}\nindex {before}..{after} 100644\n--- a/{before}\n+++ b/{after}\n");
         let Some(body)=raw_patch.strip_prefix(header.as_bytes()) else {
             // Git may classify non-NUL content as binary; never force text.
-            return Ok(PreviewContent::Metadata("Git 未生成受支持的文本差异：仅显示元数据。"));
+            return Ok(ObjectDiff::Metadata("Git 未生成受支持的文本差异：仅显示元数据。"));
         };
         let mut patch=format!("diff --git a/old b/new\nindex {before}..{after} 100644\n--- a/old\n+++ b/new\n").into_bytes();
         patch.extend_from_slice(body);
+        Ok(ObjectDiff::Text { old, new, patch })
+    }
+
+    fn present_diff(ctx: &Context, change: &StagedFile, snapshot_id: &str,
+        diff: ObjectDiff) -> Result<PreviewContent> {
+        let (old, new, patch) = match diff {
+            ObjectDiff::Metadata(notice) => return Ok(PreviewContent::Metadata(notice)),
+            ObjectDiff::Text { old, new, patch } => (old, new, patch),
+        };
         let binding=selection::Binding{repository:ctx.repo.tree_id.clone(),snapshot:snapshot_id.into(),
             generation:0,path_key:change.path_key.clone(),intent:selection::Intent::ReadOnly};
         let snapshot=match selection::Snapshot::parse(binding.clone(),old,new,&patch) {
@@ -1613,8 +1737,17 @@ impl Git {
             Err(_)=>return Err(failed()),
         };
         let edits=snapshot.into_presentation().map_err(|_|failed())?;
-        drop(patch);drop(raw_patch); // raw content must not enter the cache
-        let rows:Vec<_>=edits.into_iter().map(|v|FilePreviewLine{
+        drop(patch); // raw content must not enter the cache
+        let rows:Vec<_>=edits.into_iter().map(Self::display_row).collect();
+        let encoded=rows.iter().try_fold(0usize,|n,row|n.checked_add(row.encoded_len()));
+        if encoded.is_none_or(|n|n>PREVIEW_PRESENTATION_LIMIT){
+            return Ok(PreviewContent::Metadata("差异展示超过 2 MiB 编码预算：仅显示元数据。"));
+        }
+        Ok(PreviewContent::Rows(rows))
+    }
+
+    fn display_row(v: selection::PreviewLine) -> FilePreviewLine {
+        FilePreviewLine {
             hunk:v.id.hunk, added:v.id.side==selection::Side::Add,ordinal:v.id.ordinal,
             source_line:v.source_line, ending:match v.ending {
                 selection::LineEnding::Lf=>PreviewLineEnding::PreviewLf,
@@ -1628,12 +1761,7 @@ impl Git {
             } as i32,
             display_text:v.display_text.unwrap_or_default(),truncated:v.truncated,
             escaped_controls:v.escaped_controls,whitespace_only_hunk:v.whitespace_only_hunk,
-        }).collect();
-        let encoded=rows.iter().try_fold(0usize,|n,row|n.checked_add(row.encoded_len()));
-        if encoded.is_none_or(|n|n>PREVIEW_PRESENTATION_LIMIT){
-            return Ok(PreviewContent::Metadata("差异展示超过 2 MiB 编码预算：仅显示元数据。"));
         }
-        Ok(PreviewContent::Rows(rows))
     }
 }
 
@@ -1923,6 +2051,54 @@ mod tests {
                 key: &key, generation: 1, offset: 0, limit: 1,
             };
             if !blocked && transition.is_none() {
+                // Exercise the same typed boundary as the private dispatcher.
+                // Only this signed-installation fixture can supply a layout.
+                let mut approved = git.clone();
+                approved.worktree_source = Some(Arc::new(workspace::ApprovedSource {
+                    home: home.clone(), layout: layout.clone(),
+                }));
+                let query = crate::pb::TrackedQuery {
+                    tree_id: ctx.repo.tree_id.clone(), staged_snapshot_id: snapshot_id.clone(),
+                    include_untracked: true, use_repository_ignores: true,
+                };
+                let (list, state) = Box::pin(approved.tracked(&ctx, query, 10, cancel.clone())).await.unwrap();
+                assert!(list.preview_available && list.untracked_available && list.untracked_checked);
+                assert!(list.repository_ignores_checked && list.status_limit == 16);
+                assert_eq!(list.files.len(), 1);
+                assert!(list.untracked.is_empty());
+                let wire = crate::pb::WorktreePreviewQuery {
+                    tree_id: list.tree_id, staged_snapshot_id: list.staged_snapshot_id,
+                    path_key: list.files[0].path_key.clone(), inventory_request_id: 10,
+                    selection_id: 1, offset: 0, limit: 1,
+                };
+                let (page, state) = Box::pin(approved.worktree_preview(&ctx, state, wire.clone(), cancel.clone())).await.unwrap();
+                assert_eq!(page.selection.as_ref(), Some(&wire));
+                assert_eq!(page.disposition(), WorktreeDisposition::WorktreeText);
+                assert_eq!(page.lines[0].display_text, "index line");
+                let next = crate::pb::WorktreePreviewQuery { offset: 1, ..wire.clone() };
+                assert!(matches!(Box::pin(approved.worktree_preview(
+                    &ctx, Some(state.retire_page(1)), next.clone(), cancel.clone()
+                )).await, Err(e) if e.code == ErrorCode::StaleContext as i32));
+                let (page, state) = Box::pin(approved.worktree_preview(
+                    &ctx, Some(state), next, cancel.clone()
+                )).await.unwrap();
+                assert_eq!((page.next_offset, page.total_rows), (2, 2));
+                assert_eq!(page.lines[0].display_text, "worktree line");
+                let check = crate::pb::WorktreeStatusQuery {
+                    tree_id: wire.tree_id.clone(), staged_snapshot_id: wire.staged_snapshot_id.clone(),
+                    inventory_request_id: 10, selection_id: 2, path_keys: vec![wire.path_key.clone()],
+                };
+                let (status, state) = Box::pin(approved.worktree_status(
+                    &ctx, Some(state), check.clone(), cancel.clone(),
+                )).await.unwrap();
+                assert_eq!(status.selection.as_ref(), Some(&check));
+                assert_eq!(status.results, [WorktreeDisposition::WorktreeText as i32]);
+                assert!(matches!(Box::pin(approved.worktree_status(
+                    &ctx, Some(state.retire_page(2)), check, cancel.clone(),
+                )).await, Err(e) if e.code == ErrorCode::StaleContext as i32));
+                assert!(matches!(Box::pin(approved.worktree_preview(
+                    &ctx, Some(state), wire, cancel.clone()
+                )).await, Err(e) if e.code == ErrorCode::StaleContext as i32));
                 let mut flow = WorktreePreviewFlow::new(&git, &ctx, &home);
                 let first_page = Box::pin(flow.select(&first, Some(&layout), cancel.clone())).await.unwrap();
                 assert_eq!((first_page.offset, first_page.next_offset, first_page.total_rows), (0, 1, 2));
@@ -2053,7 +2229,7 @@ mod tests {
         let (_sender,cancel)=watch::channel(false);
         let git=Git::probe(exe.to_str().unwrap(),cancel.clone()).await.unwrap();
         for format in ["sha1","sha256"] {
-            let root=tempfile::tempdir().unwrap();let dir=root.path();
+            let root=crate::test_repository::TempDir::new().unwrap();let dir=root.path();
             fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
             fixture_git(dir,&["config","--local","--replace-all","core.autocrlf","false"]);
             fixture_git(dir,&["config","--local","--replace-all","core.ignorecase","false"]);
@@ -2069,10 +2245,10 @@ mod tests {
             let prepared = Git::private_git_cache(&ctx, None).unwrap();
             let cache_path = prepared.path().to_path_buf();
             let before_prepare = snapshot(dir);
-            let temporary_files = snapshot(&cache_path);
+            let temporary_files = prepared.fixture_snapshot();
             let config = Box::pin(git.observe_worktree_local_config(&ctx, &prepared, cancel.clone()))
                 .await.unwrap();
-            assert_eq!(snapshot(&cache_path), temporary_files);
+            assert_eq!(prepared.fixture_snapshot(), temporary_files);
             let cap = Box::pin(git.capture_staged_with_cache(
                 &ctx, &ctx.repo.tree_id, Some(prepared), cancel.clone(),
             )).await.unwrap();
@@ -2258,7 +2434,7 @@ mod tests {
         let (_sender,cancel)=watch::channel(false);
         let git=Git::probe(exe.to_str().unwrap(),cancel.clone()).await.unwrap();
         for format in ["sha1","sha256"]{
-            let root=tempfile::tempdir().unwrap();let dir=root.path();
+            let root=crate::test_repository::TempDir::new().unwrap();let dir=root.path();
             fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
             fixture_git(dir,&["config","--local","--replace-all","core.autocrlf","false"]);
             fixture_git(dir,&["config","--local","--replace-all","core.ignorecase","false"]);
@@ -2379,7 +2555,7 @@ mod tests {
         let (_sender,cancel)=watch::channel(false);
         let git=Git::probe(exe.to_str().unwrap(),cancel.clone()).await.unwrap();
         for format in ["sha1","sha256"]{
-            let temp=tempfile::tempdir().unwrap();let dir=temp.path();
+            let temp=crate::test_repository::TempDir::new().unwrap();let dir=temp.path();
             fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
             fixture_git(dir,&["config","--local","--replace-all","core.autocrlf","false"]);
             fixture_git(dir,&["config","--local","--replace-all","core.ignorecase","false"]);
@@ -2464,7 +2640,7 @@ mod tests {
         let (_sender,cancel)=watch::channel(false);
         let git=Git::probe(exe.to_str().unwrap(),cancel.clone()).await.unwrap();
         for format in ["sha1","sha256"]{
-            let temp=tempfile::tempdir().unwrap();
+            let temp=crate::test_repository::TempDir::new().unwrap();
             let root=temp.path().canonicalize().unwrap();
             let source=root.join("source");fs::create_dir(&source).unwrap();
             let mut cmd=FixtureCommand::new(&exe);
@@ -2589,7 +2765,7 @@ mod tests {
         let (_sender,cancel)=watch::channel(false);
         let git=Git::probe(exe.to_str().unwrap(),cancel.clone()).await.unwrap();
         for format in ["sha1","sha256"]{
-            let root=tempfile::tempdir().unwrap();let dir=root.path();
+            let root=crate::test_repository::TempDir::new().unwrap();let dir=root.path();
             fixture_git(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
             fixture_git(dir,&["config","core.autocrlf","false"]);
             fs::write(dir.join("committed"), b"committed index bytes\n").unwrap();
@@ -2620,7 +2796,7 @@ mod tests {
             let ctx=git.open(dir.to_str().unwrap(),true,cancel.clone()).await.unwrap();
             let mut cap=git.capture_staged(&ctx,&ctx.repo.tree_id,cancel.clone()).await.unwrap();
             assert!(cap.list.files.iter().all(|row| row.path_key != b"committed"));
-            let private_before = snapshot(cap.scratch.path());
+            let private_before = cap.scratch.fixture_snapshot();
             let inventory = Box::pin(git.observe_tracked_inventory(&ctx, &cap, cancel.clone()))
                 .await.unwrap();
             assert_eq!(inventory.snapshot_id, cap.list.snapshot_id);
@@ -2629,7 +2805,7 @@ mod tests {
             let private_member = inventory.candidates.iter().find(|entry| entry.key == b"committed").unwrap();
             assert_eq!(private_member.member.mode, 0o100644);
             assert_eq!(private_member.member.oid.len(), if format == "sha1" { 40 } else { 64 });
-            assert_eq!(snapshot(cap.scratch.path()), private_before);
+            assert_eq!(cap.scratch.fixture_snapshot(), private_before);
             assert_eq!(snapshot(dir), before);
             assert!(!dir.join("forbidden-filter-ran").exists());
 

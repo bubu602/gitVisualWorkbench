@@ -7,26 +7,36 @@
 - GD-010：选择本地目录、明确确认 Git 可执行文件和仓库信任、最近记录；核心识别工作树、裸库、对象格式、HEAD、浅历史与未完成序列。
 - GD-001：固定打开时的提交对象范围（HEAD / 本地分支），分批历史模型与拓扑连线、定位已加载记录、切换范围取消旧查询。
 - GD-060：完整对象标识、作者/提交者、父级、方向性变化统计、双选比较和反向比较；超大或不可用对象降级为路径摘要。
-- 工作区只读预览（GD-022/219）：HEAD 与索引的路径、状态及模式摘要；未暂存/未跟踪状态尚未收集，不开放写入（新增功能待 CI）。
+- 工作区（GD-021/022/025/219/233）支持按路径和状态筛选、查看暂存差异、按行或按完整变更块核对取消暂存草稿。遇到索引锁时可保留选区并手动重查。
+- 「查看文件状态」合并暂存摘要和索引清单，显示普通文件、精确改名、冲突阶段、特殊索引项、模式及对象 ID。普通安装不读取工作树内容，未核对的状态显示为「未检查」。
 - 核心握手、版本拒绝、请求标识与代次、单查询执行、取消受理和实际结果、帧与输出上限、核心离线状态。
 - 无通用 Shell、无网络命令、无写操作；不自动重试、不修改安全设置、不传输代码。所有写功能在工程验证完成前保持关闭。
 
 这不是全部 235 屏的完成版。尚未提供实际提交、暂存、推送、重置、恢复、真实 Git 执行事务、完整补丁编辑或正式安装包。详见 [P0 验证矩阵](docs/P0.md)。
+
+### 试用工作区
+
+1. 打开可信仓库，进入「工作区」，选择一个已有暂存变更的文本文件，点击「查看已暂存差异」。
+2. 勾选「按行预演取消暂存」。新视图按索引 → HEAD 排列，左侧勾选要移除的索引行，右侧勾选要从 HEAD 恢复的行。也可先定位一行，再点击「选择本块」。跨页块需要先加载完整。
+3. 用「只看已选」复核所有选中行，点击「核对草稿」查看预计的行数、字节数和对象 ID。切换文件或方向会清空选择。若索引已变化，返回工作区刷新后重新选行。
+4. 如核对草稿或加载后续页时索引被占用，等其他操作结束后点击「重新检查索引」。重查通过会保留勾选和分页位置。核对草稿需再次点击，应用不会移除外部锁。
+5. 返回工作区，打开「查看文件状态」。即使没有暂存变更也可以查看索引清单。选择一项已暂存文件，可从此处查看其差异。返回时会重新核对清单，并恢复原来的路径筛选和定位。
+6. 在其他程序里修改暂存区后，点击「刷新文件状态」。刷新会重新获取暂存摘要和索引，保留筛选条件及仍然可见的原选项。遇到索引锁时，等其他操作结束后再手动刷新。显示「未检查」时，无法据此判断工作树是否干净。
 
 ## 开发构建
 
 开发机需要 Qt 6.5+（Widgets、Test）、CMake 3.21+、C++17 编译器、Protobuf 编译器和 C++ 库、Rust/Cargo（CI 锁定 Rust 1.101.0 开发工具链；最终用户不需要），以及 Git 2.45+。这些是开发依赖，不是最终用户的额外运行时要求。P0-05 的预览包验收验证 Qt / Protobuf / 核心及运行库随包部署。正式发布仍需通过完整验收。
 
 ```sh
-cargo test --manifest-path core/Cargo.toml --all-targets
+cargo test --locked --manifest-path core/Cargo.toml --all-targets
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Linux 单配置构建启动 `build/GitDock`；macOS 为 `build/GitDock.app`；Windows 多配置构建为 `build/Release/GitDock.exe`。CMake 将核心复制为应用同目录程序。Windows 如使用 vcpkg 安装 protobuf，配置时传入 vcpkg toolchain。Git 可执行文件位置需经用户确认。
+Linux 单配置构建启动 `build/GitDock`，macOS 为 `build/GitDock.app`，Windows 多配置构建为 `build/Release/GitDock.exe`。CMake 会在增量构建时同步同目录的核心程序。Windows 如使用 vcpkg 安装 protobuf，配置时传入 vcpkg toolchain。Rust 构建默认使用锁定依赖中的 protoc。如果该程序无法在本机启动，可将环境变量 `PROTOC` 指向开发环境中可用的 protoc 绝对路径。Git 可执行文件位置需经用户确认。
 
-Windows CI 采用 `cmake/triplets/x64-windows-gitdock-release.cmake`，仅构建 Release 依赖，通过 vcpkg 二进制缓存跨运行复用；不改变应用本身的 Protobuf 协议或最终用户运行依赖。如需 Debug，请使用标准 `x64-windows` triplet。CI 在 PR 和 main 分支运行，避免同一次提交同时触发 push 和 PR 两套构建。
+Windows CI 使用 Release 专用的 `cmake/triplets/x64-windows-gitdock-release.cmake` 和 vcpkg 二进制缓存。Debug 构建可使用标准 `x64-windows` triplet。PR 和 main 会运行三平台构建。开发分支可在完成一个模块后将同一提交快进推送到 `ci/native`，按需运行三平台构建、测试及 20,000 提交的安装验收。`ci/linux-fast` 只验证 Linux 核心。常规 `dev` 推送不触发构建。
 
 ```sh
 cmake --install build --config Release --prefix out
@@ -52,7 +62,7 @@ cpack --config build/CPackConfig.cmake -C Release -B dist
 
 新增实验性 [私有历史索引](docs/P0-HistoryIndex.md)：提交历史页可主动建立独立临时索引、加速固定范围的分页，不改原仓库。CI #18 已在三平台通过百万样例安装/读/卸载矩阵，后续安全强化版本仍待完整重验。
 
-独立 [SQLite 持久任务账本](docs/P0-TaskLedger.md)（CI #26 三平台核心通过）、[选行纯计算](docs/P0-SelectedLines.md)（CI #23 三平台核心通过）及 [独立备份恢复门禁](docs/P0-BackupRestore.md) 正在逐步实现；均未开放真实仓库写入。
+[选行计划](docs/P0-SelectedLines.md)、[SQLite 任务账本](docs/P0-TaskLedger.md)和[独立备份恢复](docs/P0-BackupRestore.md)已在临时仓事务中串联。核心可生成并校验单文件备份、在独立目录重建仓库、按回执核对中断任务。只有测试程序提供写入适配器，正常桌面和私有管道保持只读。
 
 ## 文档与组件
 

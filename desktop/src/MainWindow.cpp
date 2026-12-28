@@ -88,6 +88,12 @@ void MainWindow::buildUi() {
     for (const auto &name : {tr("抓取"),tr("拉取"),tr("推送"),tr("贮藏"),tr("合并")}) top->addWidget(blocked(name));
     cancel_ = button(tr("取消查询")); top->addWidget(cancel_);
     connect(cancel_, &QPushButton::clicked, this, [this] {
+        if(drafting()) resetPreviewRows();
+        if(pages_->currentWidget()==worktreePage_) {
+            if(active_ && (active_->kind==Kind::Tracked || active_->kind==Kind::RefreshInventory))
+                worktreePane_->resetInventory(tr("已取消查询。点击「刷新文件状态」可重新读取。"));
+            else worktreePane_->cancelSelection();
+        }
         pending_.reset(); ++generation_; cancelActive(); updateControls();
     });
     outer->addWidget(toolbar);
@@ -213,8 +219,14 @@ void MainWindow::buildUi() {
     previewPage_=new QWidget;auto *pv=column(previewPage_,20);
     auto *pvHeader=new QHBoxLayout;
     previewBack_=button(tr("返回提交历史"));pvHeader->addWidget(previewBack_);
-    connect(previewBack_,&QPushButton::clicked,this,&MainWindow::leavePreview);
+    connect(previewBack_,&QPushButton::clicked,this,&MainWindow::backFromPreview);
     pvHeader->addWidget(label(tr("版本差异"),"title"));pvHeader->addStretch();
+    draftMode_=new QCheckBox(tr("按行预演取消暂存"));
+    draftMode_->setToolTip(tr("重新读取索引 → HEAD 的差异。切换方向会清空选区，不写入仓库。"));
+    pvHeader->addWidget(draftMode_);
+    connect(draftMode_,&QCheckBox::toggled,this,[this] {
+        if(previewStaged_) selectPreviewFile();
+    });
     previewMode_=new QComboBox;previewMode_->setAccessibleName(tr("对照模式"));
     previewMode_->addItem(tr("并排"),true);previewMode_->addItem(tr("统一"),false);pvHeader->addWidget(previewMode_);
     previewHideWhitespace_=new QCheckBox(tr("隐藏纯空白变更"));pvHeader->addWidget(previewHideWhitespace_);
@@ -233,9 +245,34 @@ void MainWindow::buildUi() {
     previewView_->setAccessibleName(tr("只读差异内容"));previewView_->setSelectionBehavior(QAbstractItemView::SelectItems);
     previewView_->setSelectionMode(QAbstractItemView::SingleSelection);previewView_->setWordWrap(false);
     previewView_->verticalHeader()->setDefaultSectionSize(28);pr->addWidget(previewView_,1);
+    auto *draftActions=new QHBoxLayout;
+    draftCount_=label();draftActions->addWidget(draftCount_,1);
+    draftReview_=new QCheckBox(tr("只看已选"));
+    draftReview_->setToolTip(tr("临时显示所有选中行，包含被隐藏的空白变更。退出后可继续修改选区。"));
+    draftActions->addWidget(draftReview_);
+    draftHunk_=button(tr("选择本块"));draftActions->addWidget(draftHunk_);
+    draftClear_=button(tr("清空选行"));draftActions->addWidget(draftClear_);
+    draftVerify_=button(tr("核对草稿"),true);draftActions->addWidget(draftVerify_);
+    pr->addLayout(draftActions);
+    draftResult_=label({},"info");pr->addWidget(draftResult_);
+    connect(draftReview_,&QCheckBox::toggled,this,[this]{layoutPreview();updateControls();});
+    connect(draftHunk_,&QPushButton::clicked,this,[this]{
+        previewModel_.toggleHunk(previewView_->currentIndex());
+    });
+    connect(previewView_->selectionModel(),&QItemSelectionModel::currentChanged,this,[this]{
+        updateDraftControls();
+    });
+    connect(draftClear_,&QPushButton::clicked,&previewModel_,&FilePreviewModel::clearChecks);
+    connect(draftVerify_,&QPushButton::clicked,this,&MainWindow::verifyDraft);
+    connect(&previewModel_,&FilePreviewModel::checksChanged,this,[this] {
+        draftResult_->clear();
+        draftReview_->setChecked(false);
+        if(!active_) setStatus(tr("选区已更新，草稿尚未核对。"));
+        updateDraftControls();
+    });
     auto *pvActions=new QHBoxLayout;previewRetry_=button(tr("重新读取"));pvActions->addWidget(previewRetry_);
     pvActions->addStretch();previewNext_=button(tr("加载下一批"),true);pvActions->addWidget(previewNext_);pr->addLayout(pvActions);
-    connect(previewRetry_,&QPushButton::clicked,this,&MainWindow::selectPreviewFile);
+    connect(previewRetry_,&QPushButton::clicked,this,&MainWindow::retryPreview);
     connect(previewNext_,&QPushButton::clicked,this,&MainWindow::loadPreviewPage);
     pvSplit->addWidget(pvLeft);pvSplit->addWidget(pvRight);pvSplit->setSizes({300,980});pvSplit->setStretchFactor(1,1);
     pv->addWidget(pvSplit,1);pages_->addWidget(previewPage_);layoutPreview();
@@ -271,38 +308,40 @@ void MainWindow::buildUi() {
     connect(stagedPreviewOpen_,&QPushButton::clicked,this,&MainWindow::openStagedPreview);
     connect(stagedFiles_,&QTableWidget::cellDoubleClicked,this,[this](int,int){openStagedPreview();});
     connect(stagedFiles_,&QTableWidget::itemSelectionChanged,this,&MainWindow::updateControls);
-    auto *workspaceInfo=label(tr("当前仅显示 HEAD 与索引的差异。未暂存及未跟踪文件尚未读取；选行、暂存、取消暂存和提交仍未开放。"),"info");
+    auto *workspaceInfo=label(tr("打开已暂存差异后，可按行预演取消暂存。草稿只做核对，不改动索引或文件。未暂存及未跟踪内容尚未读取。"),"info");
     wc->addWidget(workspaceInfo);
     auto *disabledActions=new QHBoxLayout;
     disabledActions->addWidget(blocked(tr("暂存选中")));disabledActions->addWidget(blocked(tr("取消暂存")));
     disabledActions->addStretch();disabledActions->addWidget(blocked(tr("提交")));
     wc->addLayout(disabledActions);pages_->addWidget(workspacePage_);
 
-    auto *worktreePage = new QWidget;
-    auto *worktreeLayout = column(worktreePage, 24);
-    auto *worktreeBack = button(tr("返回工作区"));
-    worktreeLayout->addWidget(worktreeBack, 0, Qt::AlignLeft);
-    worktreeLayout->addWidget(label(tr("未暂存差异"), "title"));
-    auto *worktreePane = new WorktreePreviewPane(worktreePage);
-    worktreeLayout->addWidget(worktreePane, 1);
-    pages_->addWidget(worktreePage);
-    auto *worktreeOpen = button(tr("未暂存差异"));
-    workspaceHeader->addWidget(worktreeOpen);
-    connect(worktreeOpen, &QPushButton::clicked, this, [this, worktreePage, worktreePane] {
-        if (!hasRepo_ || repo_.bare() || pages_->currentWidget() != workspacePage_)
-            return;
-        const int row = stagedFiles_->currentRow();
-        const auto *path = row >= 0 && !stagedFiles_->isRowHidden(row) ? stagedFiles_->item(row, 0) : nullptr;
-        if (path && stagedList_.tree_id() == repo_.tree_id() && stagedList_.head_oid() == repo_.head_oid()) {
-            worktreePane->select({QByteArray::fromStdString(repo_.tree_id()),
-                QByteArray::fromStdString(stagedList_.snapshot_id()),
-                path->data(Qt::UserRole).toByteArray()}, path->text());
-        } else {
-            worktreePane->select({}, {});
-        }
-        pages_->setCurrentWidget(worktreePage);
+    worktreePage_ = new QWidget;
+    auto *worktreeLayout = column(worktreePage_, 24);
+    auto *worktreeHeader = new QHBoxLayout;
+    worktreeBack_ = button(tr("返回工作区"));
+    worktreeHeader->addWidget(worktreeBack_);
+    worktreeHeader->addWidget(label(tr("文件状态与未暂存差异"), "title"), 1);
+    inventoryRefresh_ = button(tr("刷新文件状态"));
+    inventoryRefresh_->setToolTip(tr("重新读取暂存摘要与索引清单。保留匹配的路径选择，不自动检查工作树和未跟踪文件。"));
+    worktreeHeader->addWidget(inventoryRefresh_);
+    connect(inventoryRefresh_, &QPushButton::clicked, this, &MainWindow::refreshInventory);
+    untrackedOpen_ = button(tr("检查未跟踪路径"));
+    untrackedOpen_->hide();
+    untrackedOpen_->setToolTip(tr("核对完整索引、已跟踪的 .gitignore 和仓库 info/exclude，只列出未跟踪路径。遇到不支持的规则时停止。"));
+    worktreeHeader->addWidget(untrackedOpen_);
+    worktreeLayout->addLayout(worktreeHeader);
+    connect(untrackedOpen_, &QPushButton::clicked, this, [this] { loadTrackedFiles(true); });
+    worktreePane_ = new WorktreePreviewPane(worktreePage_);
+    worktreeLayout->addWidget(worktreePane_, 1);
+    pages_->addWidget(worktreePage_);
+    worktreeOpen_ = button(tr("查看文件状态"));
+    workspaceHeader->addWidget(worktreeOpen_);
+    connect(worktreeOpen_, &QPushButton::clicked, this, &MainWindow::openTrackedFiles);
+    connect(pages_, &QStackedWidget::currentChanged, this, [this] {
+        if(pages_->currentWidget()!=worktreePage_) cancelWorktreeRead();
     });
-    connect(worktreeBack, &QPushButton::clicked, this, [this] {
+    connect(worktreeBack_, &QPushButton::clicked, this, [this] {
+        workspaceView_.reset();
         pages_->setCurrentWidget(workspacePage_);
     });
 
@@ -393,7 +432,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         return;
     }
     if(!active_ || r.request_id()!=active_->request.request_id()) return;
-    const auto kind=active_->kind;active_.reset();cancelSent_=false;
+    const auto finished=std::move(*active_);
+    const auto kind=finished.kind;active_.reset();cancelSent_=false;
     const bool current=r.generation()==generation_;
     if(current) {
         if(r.has_failure()) {
@@ -407,12 +447,19 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(kind==Kind::Index) historyBanner_->setText(qs(r.failure().message()));
             if(kind==Kind::Detail) detailDirection_->setText(qs(r.failure().message()));
             if(kind==Kind::Staged) stagedBanner_->setText(qs(r.failure().message()));
-            if(kind==Kind::Preview||kind==Kind::StagedPreview) {
-                if(kind==Kind::StagedPreview||r.failure().code()==gitdock::v1::STALE_CONTEXT){
-                    previewModel_.clear();previewSnapshot_.clear();previewOffset_=previewTotal_=0;
-                    previewAnchor_.reset();previewObjects_->clear();
-                }
-                if(kind==Kind::StagedPreview&&(r.failure().code()==gitdock::v1::STALE_CONTEXT||
+            if(kind==Kind::RefreshInventory || kind==Kind::Tracked || kind==Kind::WorktreePreview || kind==Kind::WorktreeStatus)
+                worktreeFailure(finished,r.failure());
+            const bool canSuspend=kind==Kind::UnstageDraft || kind==Kind::UnstageRecheck ||
+                (kind==Kind::StagedPreview && finished.request.has_unstage_preview() &&
+                 finished.request.unstage_preview().offset()!=0);
+            if(canSuspend && r.failure().code()==gitdock::v1::BUSY && currentDraft() && previewModel_.suspendDraft()) {
+                draftResult_->clear();
+                previewStatus_->setText(tr("索引被占用，已保留当前选区。请等待其他操作结束，再点击「重新检查索引」。不会自动移除锁。"));
+            } else if(kind==Kind::UnstageDraft && r.failure().code()==gitdock::v1::INVALID_REQUEST) {
+                draftResult_->setText(qs(r.failure().message()));
+            } else if(kind==Kind::Preview||kind==Kind::StagedPreview||kind==Kind::UnstageDraft||kind==Kind::UnstageRecheck) {
+                if(kind!=Kind::Preview||r.failure().code()==gitdock::v1::STALE_CONTEXT) resetPreviewRows();
+                if(kind!=Kind::Preview&&(r.failure().code()==gitdock::v1::STALE_CONTEXT||
                         r.failure().code()==gitdock::v1::BUSY)){
                     clearStaged();previewStagedSnapshot_.clear();
                     previewStatus_->setText(qs(r.failure().message())+tr("。请返回工作区重新刷新。"));
@@ -450,18 +497,34 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
         } else if(kind==Kind::Preview && r.has_file_preview() && !previewStaged_) {
             showPreview(r.file_preview());
-        } else if(kind==Kind::StagedPreview && r.has_staged_preview() && previewStaged_) {
+        } else if(kind==Kind::StagedPreview && r.has_staged_preview() && previewStaged_ && !drafting()) {
             showStagedPreview(r.staged_preview());
-        } else if(kind==Kind::Staged && r.has_staged() && r.staged().tree_id()==repo_.tree_id() &&
+        } else if(kind==Kind::StagedPreview && r.has_unstage_preview() && drafting()) {
+            showStagedPreview(r.unstage_preview());
+        } else if(kind==Kind::UnstageDraft && r.has_unstage_draft() && drafting()) {
+            showDraft(r.unstage_draft());
+        } else if(kind==Kind::UnstageRecheck && r.has_unstage_rechecked() && drafting()) {
+            showDraftRecheck(r.unstage_rechecked(),finished.request.unstage_recheck());
+        } else if(kind==Kind::Tracked && r.has_tracked()) {
+            showTrackedFiles(r.tracked(),r.request_id(),finished.request.tracked().include_untracked());
+        } else if(kind==Kind::WorktreePreview && r.has_worktree_preview()) {
+            showWorktreePreview(r.worktree_preview(),finished.request.worktree_preview());
+        } else if(kind==Kind::WorktreeStatus && r.has_worktree_status()) {
+            showWorktreeStatus(r.worktree_status(),finished.request.worktree_status());
+        } else if((kind==Kind::Staged || kind==Kind::RefreshInventory) &&
+                  r.has_staged() && r.staged().tree_id()==repo_.tree_id() &&
                   r.staged().head_oid()==repo_.head_oid() && r.staged().snapshot_id().size()==64 && r.staged().files_size()<=1000) {
             showStaged(r.staged());
+            if(kind==Kind::RefreshInventory && hasRepo_ && pages_->currentWidget()==worktreePage_)
+                loadTrackedFiles(false);
         } else { offline(tr("响应与当前请求不匹配，请重新打开仓库。")); return; }
     } else if(!pending_) {
         setStatus(tr("旧查询已结束，结果未应用。"));
         if(kind==Kind::Hello) {offline(tr("握手已取消，请重新打开仓库。"));return;}
         if(kind==Kind::Open) repoName_->setText(tr("未打开仓库"));
-        if(kind==Kind::Staged) stagedBanner_->setText(tr("查询已结束，旧结果未应用。请刷新。"));
-        if((kind==Kind::Preview||kind==Kind::StagedPreview)&&pages_->currentWidget()==previewPage_)
+        if(kind==Kind::Staged || kind==Kind::RefreshInventory)
+            stagedBanner_->setText(tr("查询已结束，旧结果未应用。请刷新。"));
+        if((kind==Kind::Preview||kind==Kind::StagedPreview||kind==Kind::UnstageDraft||kind==Kind::UnstageRecheck)&&pages_->currentWidget()==previewPage_)
             previewStatus_->setText(tr("查询已取消，旧结果未应用。"));
     }
     if(!active_ && pending_) {auto job=std::move(*pending_);pending_.reset();dispatch(std::move(job));}
@@ -576,18 +639,29 @@ void MainWindow::showDetail(const gitdock::v1::CommitDetail &detail) {
     }
     updateControls();
 }
+bool MainWindow::drafting() const {
+    return previewStaged_ && draftMode_->isChecked();
+}
+void MainWindow::resetPreviewRows() {
+    {QSignalBlocker block(draftReview_);draftReview_->setChecked(false);}
+    previewModel_.clear(drafting());
+    previewSnapshot_.clear();previewAnchor_.reset();previewOffset_=previewTotal_=0;
+    previewObjects_->clear();draftResult_->clear();
+}
 void MainWindow::clearPreview() {
+    workspaceView_.reset();
     if(!previewFiles_)return;
     {QSignalBlocker block(previewFiles_);previewFiles_->clear();}
-    previewModel_.clear();previewPath_.clear();previewSnapshot_.clear();previewAnchor_.reset();
+    {QSignalBlocker block(draftMode_);draftMode_->setChecked(false);}
     previewStaged_=false;previewStagedSnapshot_.clear();previewBack_->setText(tr("返回提交历史"));
-    previewOffset_=previewTotal_=0;previewVersions_->clear();previewTitle_->clear();previewObjects_->clear();
+    resetPreviewRows();previewPath_.clear();previewVersions_->clear();previewTitle_->clear();
     previewStatus_->setText(tr("请选择文件。"));
 }
 void MainWindow::leavePreview() {
     if(!previewPage_||pages_->currentWidget()!=previewPage_)return;
     const bool staged=previewStaged_;
-    auto isPreview=[](Kind kind){return kind==Kind::Preview||kind==Kind::StagedPreview;};
+    auto isPreview=[](Kind kind){return kind==Kind::Preview||kind==Kind::StagedPreview||
+        kind==Kind::UnstageDraft||kind==Kind::UnstageRecheck;};
     if((active_&&isPreview(active_->kind))||(pending_&&isPreview(pending_->kind))) {
         pending_.reset();++generation_;cancelActive();
     }
@@ -614,8 +688,6 @@ void MainWindow::openStagedPreview() {
     clearPreview();
     previewStaged_=true;previewStagedSnapshot_=stagedList_.snapshot_id();
     previewBack_->setText(tr("返回工作区"));
-    previewVersions_->setText(tr("原版本：%1\n新版本：已暂存索引（只读快照，每页重新核对）")
-        .arg(repo_.head_oid().empty()?tr("空树（未出生 HEAD）"):qs(repo_.head_oid())));
     {QSignalBlocker block(previewFiles_);
         int previewRow = -1;
         for(int i=0;i<stagedFiles_->rowCount();++i){
@@ -631,13 +703,52 @@ void MainWindow::openStagedPreview() {
 }
 void MainWindow::selectPreviewFile() {
     if(!hasRepo_||pages_->currentWidget()!=previewPage_)return;
-    const auto *item=previewFiles_->currentItem();if(!item)return;
-    previewModel_.clear();previewAnchor_.reset();previewSnapshot_.clear();previewOffset_=previewTotal_=0;
+    const auto *item=previewFiles_->currentItem();
+    resetPreviewRows();
+    if(!item) {
+        previewPath_.clear();previewTitle_->clear();
+        previewStatus_->setText(tr("请选择文件。"));
+        pending_.reset();++generation_;cancelActive();updateControls();return;
+    }
+    if(previewStaged_) {
+        const auto head=repo_.head_oid().empty()?tr("空树（尚无提交）"):qs(repo_.head_oid());
+        previewVersions_->setText(drafting()
+            ? tr("索引 → HEAD（%1）\n勾选或按空格选择变更行。核对草稿不会写入索引或工作区。").arg(head)
+            : tr("原版本：%1\n新版本：已暂存索引（只读快照，每页重新核对）").arg(head));
+    }
     previewPath_=item->data(Qt::UserRole).toByteArray();previewTitle_->setText(item->text());previewObjects_->clear();
     loadPreviewPage();updateControls();
 }
+void MainWindow::retryPreview() {
+    if(active_) return;
+    if(!previewModel_.draftSuspended()) {selectPreviewFile();return;}
+    if(!currentDraft()) return;
+    gitdock::v1::Request r;
+    auto *q=r.mutable_unstage_recheck();
+    q->set_tree_id(repo_.tree_id());
+    q->set_staged_snapshot_id(previewStagedSnapshot_);
+    q->set_path_key(previewPath_.toStdString());
+    q->set_previous_snapshot_id(previewSnapshot_);
+    q->set_shown(previewOffset_);
+    q->set_total(previewTotal_);
+    previewStatus_->setText(tr("正在重新检查索引、HEAD 和原始差异…"));
+    queue({Kind::UnstageRecheck,std::move(r)});
+}
+void MainWindow::showDraftRecheck(const gitdock::v1::UnstageRechecked &result,
+                                  const gitdock::v1::UnstageRecheckQuery &query) {
+    if(!currentDraft() || !result.has_previous() || result.previous().SerializeAsString()!=query.SerializeAsString() ||
+       query.staged_snapshot_id()!=previewStagedSnapshot_ || query.previous_snapshot_id()!=previewSnapshot_ ||
+       query.shown()!=previewOffset_ || query.total()!=previewTotal_ || !previewModel_.resumeDraft(result)) {
+        offline(tr("索引重查响应与原差异不一致，请重新打开仓库。"));return;
+    }
+    previewSnapshot_=result.snapshot_id();
+    draftResult_->clear();
+    previewStatus_->setText(tr("原差异未变，已恢复 %1 / %2 条变更行。请复核选区后再点击「核对草稿」。")
+                            .arg(previewOffset_).arg(previewTotal_));
+    setStatus(tr("选区已恢复，草稿尚未核对。"));
+}
 void MainWindow::loadPreviewPage() {
-    if(!hasRepo_||pages_->currentWidget()!=previewPage_||previewPath_.isEmpty()||
+    if(!hasRepo_||pages_->currentWidget()!=previewPage_||previewPath_.isEmpty()||previewModel_.draftSuspended()||
         (previewOffset_>0&&(previewSnapshot_.empty()||previewOffset_>=previewTotal_)))return;
     const std::string path(previewPath_.constData(),static_cast<size_t>(previewPath_.size()));
     gitdock::v1::Request r;
@@ -647,7 +758,9 @@ void MainWindow::loadPreviewPage() {
             previewStatus_->setText(tr("暂存快照已失效，请返回工作区刷新。"));return;
         }
         previewStatus_->setText(tr("正在重新核对 HEAD 与暂存索引快照…"));
-        auto *q=r.mutable_staged_preview();q->set_tree_id(repo_.tree_id());
+        draftResult_->clear();
+        auto *q=drafting()?r.mutable_unstage_preview():r.mutable_staged_preview();
+        q->set_tree_id(repo_.tree_id());
         q->set_staged_snapshot_id(previewStagedSnapshot_);q->set_path_key(path);
         q->set_offset(previewOffset_);q->set_limit(200);q->set_snapshot_id(previewSnapshot_);
         queue({Kind::StagedPreview,std::move(r)});
@@ -668,13 +781,15 @@ void MainWindow::layoutPreview() {
     if(!previewView_)return;
     const auto top=previewModel_.anchor(previewView_->indexAt(QPoint(10,2)));
     if(auto anchor=previewModel_.anchor(previewView_->currentIndex()))previewAnchor_=anchor;
-    previewModel_.setLayout(previewMode_->currentData().toBool(),previewHideWhitespace_->isChecked());
+    previewModel_.setLayout(previewMode_->currentData().toBool(),previewHideWhitespace_->isChecked(),
+                            draftReview_->isChecked());
     auto *hh=previewView_->horizontalHeader();hh->setSectionResizeMode(QHeaderView::Interactive);
     if(previewModel_.split()) {
         hh->setSectionResizeMode(1,QHeaderView::Stretch);hh->setSectionResizeMode(3,QHeaderView::Stretch);
         previewView_->setColumnWidth(0,64);previewView_->setColumnWidth(2,64);
     } else {hh->setSectionResizeMode(2,QHeaderView::Stretch);previewView_->setColumnWidth(0,64);previewView_->setColumnWidth(1,64);}
     restorePreviewPosition(top);
+    updateDraftControls();
 }
 void MainWindow::showStagedPreview(const gitdock::v1::StagedPreview &preview) {
     if(!previewStaged_||previewStagedSnapshot_.size()!=64||
@@ -685,15 +800,23 @@ void MainWindow::showStagedPreview(const gitdock::v1::StagedPreview &preview) {
     const auto &change=preview.page().change();
     const auto &files=stagedList_.files();
     const auto it=std::find_if(files.begin(),files.end(),[&](const auto &f){return f.path_key()==change.path_key();});
-    if(it==files.end()||it->kind()!=change.kind()||it->old_mode()!=change.old_mode()||
-       it->new_mode()!=change.new_mode()||it->old_oid()!=change.old_oid()||it->new_oid()!=change.new_oid()){
+    const bool reverse=drafting();
+    auto kind=change.kind();
+    if(reverse && kind==gitdock::v1::STAGED_ADDED) kind=gitdock::v1::STAGED_DELETED;
+    else if(reverse && kind==gitdock::v1::STAGED_DELETED) kind=gitdock::v1::STAGED_ADDED;
+    if(it==files.end() || it->kind()!=kind ||
+       it->old_mode()!=(reverse?change.new_mode():change.old_mode()) ||
+       it->new_mode()!=(reverse?change.old_mode():change.new_mode()) ||
+       it->old_oid()!=(reverse?change.new_oid():change.old_oid()) ||
+       it->new_oid()!=(reverse?change.old_oid():change.new_oid())){
         offline(tr("暂存差异对象与摘要不一致，请重新打开仓库。"));return;
     }
     showPreview(preview.page());
 }
 void MainWindow::showPreview(const gitdock::v1::FilePreview &page) {
     const std::string path(previewPath_.constData(),static_cast<size_t>(previewPath_.size()));
-    const bool versions=previewStaged_?(page.oid().empty()&&page.base_oid()==repo_.head_oid()):
+    const bool versions=drafting()?(page.base_oid().empty()&&page.oid()==repo_.head_oid()):
+        previewStaged_?(page.oid().empty()&&page.base_oid()==repo_.head_oid()):
         (page.oid()==utf8(detailOid_)&&page.base_oid()==utf8(baseOid_));
     if(pages_->currentWidget()!=previewPage_||page.tree_id()!=repo_.tree_id()||!versions||
        !page.has_change()||page.change().path_key()!=path||
@@ -720,6 +843,92 @@ void MainWindow::showPreview(const gitdock::v1::FilePreview &page) {
         .arg(previewOffset_).arg(previewTotal_));
     restorePreviewPosition(top);setStatus(tr("已读取只读文件差异"));
 }
+void MainWindow::updateDraftControls() {
+    const bool available=previewStaged_ && previewStagedSnapshot_.size()==64 &&
+        stagedList_.snapshot_id()==previewStagedSnapshot_;
+    const bool verifying=active_ && active_->kind==Kind::UnstageDraft;
+    const bool suspended=previewModel_.draftSuspended();
+    const bool reviewing=drafting() && draftReview_->isChecked();
+    draftMode_->setVisible(previewStaged_);
+    draftMode_->setEnabled(available);
+    previewView_->setEnabled(!verifying);
+    previewView_->setAccessibleName(suspended?tr("索引待重新检查，选区只读"):reviewing?tr("草稿已选行，只读"):
+        drafting()?tr("取消暂存草稿，空格勾选变更行"):tr("只读差异内容"));
+    previewHideWhitespace_->setEnabled(!reviewing);
+    const bool visible=drafting() && available && previewModel_.loaded()>0;
+    draftCount_->setVisible(visible);
+    draftReview_->setVisible(visible);
+    draftHunk_->setVisible(visible && !reviewing);
+    draftClear_->setVisible(visible);
+    draftVerify_->setVisible(visible);
+    draftResult_->setVisible(visible && !draftResult_->text().isEmpty());
+    const auto counts=previewModel_.selection();
+    const int selected=counts.removed+counts.restored;
+    const auto h=previewModel_.hunkSelection(previewView_->currentIndex());
+    draftHunk_->setEnabled(visible && h && h->complete && !verifying);
+    draftHunk_->setText(!h ? tr("选择本块") : !h->complete ? tr("本块未读完") :
+        h->checked==h->end-h->first ? tr("取消本块选择") : tr("选择本块（%1 行）").arg(h->end-h->first));
+    draftHunk_->setToolTip(h && !h->complete ? tr("请加载下一批，读完整个变更块后再选择。") :
+        tr("先定位一行，再选择此变更块中的全部移除行和恢复行。"));
+    draftReview_->setEnabled(visible && selected);
+    draftClear_->setEnabled(visible && selected && !verifying && !suspended);
+    draftVerify_->setEnabled(visible && selected && !active_ && !suspended && !previewSnapshot_.empty());
+    QString text=tr("已选 %1 行 · 移除 %2 · 恢复 %3").arg(selected).arg(counts.removed).arg(counts.restored);
+    if(counts.hidden) text+=tr(" · 含隐藏行 %1").arg(counts.hidden);
+    if(counts.limited) text+=tr(" · 显示受限 %1").arg(counts.limited);
+    draftCount_->setText(text);
+}
+bool MainWindow::currentDraft() const {
+    const auto *item=previewFiles_->currentItem();
+    return drafting() && hasRepo_ && pages_->currentWidget()==previewPage_ &&
+        item && item->data(Qt::UserRole).toByteArray()==previewPath_ &&
+        previewStagedSnapshot_.size()==64 && previewStagedSnapshot_==stagedList_.snapshot_id() &&
+        previewSnapshot_.size()==64 && stagedList_.tree_id()==repo_.tree_id() &&
+        stagedList_.head_oid()==repo_.head_oid();
+}
+bool MainWindow::fillDraft(gitdock::v1::UnstageDraftQuery &q) const {
+    if(!currentDraft()) return false;
+    q.set_tree_id(repo_.tree_id());
+    q.set_staged_snapshot_id(previewStagedSnapshot_);
+    q.set_path_key(previewPath_.toStdString());
+    q.set_snapshot_id(previewSnapshot_);
+    return previewModel_.fillDraft(q);
+}
+void MainWindow::verifyDraft() {
+    gitdock::v1::Request r;
+    if(active_ || !fillDraft(*r.mutable_unstage_draft())) return;
+    draftResult_->setText(tr("正在重新核对 HEAD、索引和选区…"));
+    queue({Kind::UnstageDraft,std::move(r)});
+}
+void MainWindow::showDraft(const gitdock::v1::UnstageDraft &draft) {
+    gitdock::v1::UnstageDraftQuery current;
+    if(!draft.has_selection() || !fillDraft(current) ||
+       draft.selection().SerializeAsString()!=current.SerializeAsString()) {
+        offline(tr("草稿响应与当前选区不一致，请重新打开仓库。"));return;
+    }
+    const auto &files=stagedList_.files();
+    const auto file=std::find_if(files.begin(),files.end(),[&](const auto &f){return f.path_key()==current.path_key();});
+    const auto &oid=draft.result_oid();
+    const bool all=static_cast<quint32>(current.selected_size())==previewTotal_;
+    const auto mode=draft.result_mode();
+    const bool regular=(mode==0100644 || mode==0100755) &&
+        oid.size()==(repo_.object_format()=="sha256"?64u:40u) &&
+        oid.find_first_not_of("0123456789abcdef")==std::string::npos &&
+        oid.find_first_not_of('0')!=std::string::npos &&
+        draft.result_bytes()<=4*1024*1024 && draft.result_lines()<=100000 &&
+        draft.result_lines()<=draft.result_bytes() && (draft.result_lines()==0)==(draft.result_bytes()==0);
+    const bool missing=!mode && oid.empty() && !draft.result_bytes() && !draft.result_lines();
+    if(file==files.end() || (!missing && !regular) ||
+       mode!=(all || !file->new_mode()?file->old_mode():file->new_mode()) ||
+       (all && mode && oid!=file->old_oid()) || (mode && oid==file->new_oid())) {
+        offline(tr("草稿结果与当前文件不一致，请重新打开仓库。"));return;
+    }
+    draftResult_->setText(missing
+        ? tr("草稿已核对 · 预计从索引移除此文件。索引和工作区均未改动。")
+        : tr("草稿已核对 · 预计索引内容为 %1 行，%2 字节 · 未写入\n对象 %3")
+            .arg(draft.result_lines()).arg(draft.result_bytes()).arg(qs(oid)));
+    setStatus(tr("已核对取消暂存草稿，索引和工作区均未改动"));
+}
 void MainWindow::filterStagedFiles() {
     const QString needle = stagedFilter_->text();
     const QSignalBlocker blocker(stagedFiles_);
@@ -744,6 +953,7 @@ void MainWindow::filterStagedFiles() {
 }
 
 void MainWindow::clearStaged() {
+    workspaceView_.reset();
     if(!stagedFiles_) return;
     stagedList_.Clear();{QSignalBlocker block(stagedFiles_);stagedFiles_->setRowCount(0);}
     stagedCount_->setText(tr("已暂存变更"));
@@ -803,6 +1013,11 @@ void MainWindow::updateControls() {
     historyNav_->setEnabled(hasRepo_);refresh_->setEnabled(hasRepo_ && handshaken_);
     workspaceNav_->setEnabled(hasRepo_ && !repo_.bare());
     stagedRefresh_->setEnabled(hasRepo_ && !repo_.bare() && !active_);
+    inventoryRefresh_->setEnabled(hasRepo_ && !repo_.bare() && !active_ && pages_->currentWidget()==worktreePage_);
+    worktreeOpen_->setEnabled(hasRepo_ && !repo_.bare() && !active_ &&
+        stagedList_.snapshot_id().size()==64 && stagedList_.tree_id()==repo_.tree_id() &&
+        stagedList_.head_oid()==repo_.head_oid());
+    untrackedOpen_->setEnabled(worktreeOpen_->isEnabled() && pages_->currentWidget()==worktreePage_);
     if(stagedPreviewOpen_)stagedPreviewOpen_->setEnabled(hasRepo_&&!repo_.bare()&&!active_&&
         stagedList_.snapshot_id().size()==64&&stagedList_.tree_id()==repo_.tree_id()&&
         stagedList_.head_oid()==repo_.head_oid()&&stagedFiles_->currentRow()>=0&&
@@ -816,8 +1031,13 @@ void MainWindow::updateControls() {
     if(previewOpen_)previewOpen_->setEnabled(hasRepo_&&!detailOid_.isEmpty()&&files_->currentRow()>=0&&files_->item(files_->currentRow(),0));
     const bool previewReady=hasRepo_&&!active_&&pages_->currentWidget()==previewPage_&&
         (!previewStaged_||(previewStagedSnapshot_.size()==64&&stagedList_.snapshot_id()==previewStagedSnapshot_));
-    if(previewNext_)previewNext_->setEnabled(previewReady&&!previewSnapshot_.empty()&&previewOffset_<previewTotal_);
-    if(previewRetry_)previewRetry_->setEnabled(previewReady&&!previewPath_.isEmpty());
+    if(previewNext_)previewNext_->setEnabled(previewReady&&!previewModel_.draftSuspended()&&!draftReview_->isChecked()&&
+        !previewSnapshot_.empty()&&previewOffset_<previewTotal_);
+    if(previewRetry_) {
+        previewRetry_->setText(previewModel_.draftSuspended()?tr("重新检查索引"):tr("重新读取"));
+        previewRetry_->setEnabled(previewReady&&!previewPath_.isEmpty());
+    }
+    updateDraftControls();
     const auto n=history_->selectionModel()->selectedRows().size();
     parents_->setEnabled(n==1 && !detailOid_.isEmpty() && parents_->count()>1);
     swapButton_->setEnabled(n==2 && hasRepo_);

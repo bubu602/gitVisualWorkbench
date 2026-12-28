@@ -2,6 +2,10 @@
 #include "CoreClient.h"
 #include "MainWindow.h"
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QLabel>
+#include <QLineEdit>
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -66,7 +70,9 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     QJsonObject timing, historyPhases;
     std::string tree, head, nextParent, detailBase, previewSnapshot, stagedSnapshot, stagedPreviewSnapshot;
     quint64 id = 0, indexId = 0, commitCount = 0, cacheBytes = 0;
-    int phase = 0, normalUiPhase=0;
+    enum class Workspace { Inactive, Forward, Reverse, Partial, Full, Tracked, Inspect, Restored, Stale };
+    int phase = 0;
+    auto normalUiPhase=Workspace::Inactive;
     gitdock::v1::Repository opened;
     gitdock::v1::StagedList observedStaged;
     bool done = false;
@@ -146,16 +152,18 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     });
     QObject::connect(&core,&CoreClient::response,&app,[&](const gitdock::v1::Response &r) {
         if (done) return;
-        if(normalUiPhase!=0) {
+        if(normalUiPhase!=Workspace::Inactive) {
             // MainWindow::result runs first (its connection predates this
             // test). Validate actual controls and rendered model after it
             // processed this normal user-path request, not a fabricated page.
             timing.insert(phaseName,static_cast<double>(requestTime.elapsed()));
             if(r.request_id()!=window.id_||r.generation()!=window.generation_||
-                window.active_.has_value()||!window.hasRepo_||window.pages_->currentWidget()!=window.previewPage_){
+                window.active_.has_value()||!window.hasRepo_||
+                window.pages_->currentWidget()!=((normalUiPhase==Workspace::Tracked || normalUiPhase==Workspace::Restored) ?
+                    window.worktreePage_ : window.previewPage_)){
                 finish(false,"workspace preview response did not reach normal UI");return;
             }
-            if(normalUiPhase==1){
+            if(normalUiPhase==Workspace::Forward){
                 if(!r.has_staged_preview()||!window.previewStaged_||
                    window.previewStagedSnapshot_!=stagedSnapshot||window.previewSnapshot_!=stagedPreviewSnapshot||
                    window.previewOffset_!=2||window.previewTotal_!=2||previewModel->rowCount()!=1||
@@ -164,16 +172,149 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                    window.previewNext_->isEnabled()||!window.previewRetry_->isEnabled()){
                     finish(false,"normal workspace preview model/controls mismatch");return;
                 }
+                normalUiPhase=Workspace::Reverse;phaseName=QStringLiteral("unstage_preview");
+                setHeartbeatPhase(phaseName);requestTime.restart();
+                window.draftMode_->click();
+                if(!window.active_ || previewModel->loaded()!=0 || window.draftVerify_->isEnabled()) {
+                    finish(false,"reverse preview did not retire forward rows");return;
+                }
+                return;
+            }
+            if(normalUiPhase==Workspace::Reverse) {
+                if(!r.has_unstage_preview() || window.previewSnapshot_==stagedPreviewSnapshot ||
+                   previewModel->data(previewModel->index(0,1),Qt::DisplayRole).toString()!=QStringLiteral("− staged layer") ||
+                   previewModel->data(previewModel->index(0,3),Qt::DisplayRole).toString()!=QStringLiteral("+ two") ||
+                   !previewModel->setData(previewModel->index(0,1),Qt::Checked,Qt::CheckStateRole) ||
+                   !window.draftVerify_->isEnabled()) {
+                    finish(false,"index to HEAD anchors are not selectable");return;
+                }
+                normalUiPhase=Workspace::Partial;phaseName=QStringLiteral("unstage_partial");
+                setHeartbeatPhase(phaseName);requestTime.restart();
+                window.draftVerify_->click();
+                if(!window.active_){finish(false,"partial draft not dispatched");return;}
+                return;
+            }
+            if(normalUiPhase==Workspace::Partial) {
+                const auto &d=r.unstage_draft();
+                if(!r.has_unstage_draft() || d.selection().selected_size()!=1 ||
+                   d.result_mode()!=0100644 || d.result_bytes()!=0 || d.result_lines()!=0 ||
+                   d.result_oid().size()!=head.size() || !window.draftResult_->isVisible() ||
+                   !window.draftResult_->text().contains(QString::fromStdString(d.result_oid()))) {
+                    finish(false,"removing the index line must yield a present empty blob");return;
+                }
+                window.draftReview_->click();
+                if(previewModel->rowCount()!=1 || previewModel->anchor(previewModel->index(0,3)) ||
+                   !previewModel->anchor(previewModel->index(0,1)) || !window.draftResult_->isVisible()) {
+                    finish(false,"review widened the checked side of a replacement");return;
+                }
+                window.draftReview_->click();
+                previewView->setCurrentIndex(previewModel->index(0,1));
+                window.draftHunk_->click();
+                if(previewModel->selection().restored!=1 || !window.draftResult_->text().isEmpty()) {
+                    finish(false,"changed selection retained a stale result");return;
+                }
+                normalUiPhase=Workspace::Full;phaseName=QStringLiteral("unstage_full");
+                setHeartbeatPhase(phaseName);requestTime.restart();
+                window.draftVerify_->click();
+                if(!window.active_){finish(false,"full draft not dispatched");return;}
+                return;
+            }
+            if(normalUiPhase==Workspace::Full) {
+                const auto &d=r.unstage_draft();
+                if(!r.has_unstage_draft() || d.selection().selected_size()!=2 ||
+                   d.result_oid()!=observedStaged.files(0).old_oid() || d.result_bytes()!=4 ||
+                   d.result_lines()!=1 || !window.draftResult_->text().contains(QString::fromStdString(d.result_oid()))) {
+                    finish(false,"both edits must restore the HEAD blob");return;
+                }
                 window.previewBack_->click();
                 if(window.pages_->currentWidget()!=window.workspacePage_||window.previewStaged_||
-                   previewModel->rowCount()!=0||!window.stagedPreviewOpen_->isEnabled()){
+                   previewModel->rowCount()!=0||!window.stagedPreviewOpen_->isEnabled()||
+                   window.draftMode_->isChecked()||!window.draftResult_->text().isEmpty()||window.draftVerify_->isEnabled()){
                     finish(false,"workspace preview back navigation failed");return;
+                }
+                normalUiPhase=Workspace::Tracked;phaseName=QStringLiteral("workspace_tracked");
+                setHeartbeatPhase(phaseName);requestTime.restart();
+                window.worktreeOpen_->click();
+                if(!window.active_ || window.pages_->currentWidget()!=window.worktreePage_) {
+                    finish(false,"tracked index browser not dispatched");return;
+                }
+                return;
+            }
+            if(normalUiPhase==Workspace::Tracked) {
+                auto *files=window.worktreePage_->findChild<QTableView *>("worktreeTrackedFiles");
+                auto *filter=window.worktreePage_->findChild<QLineEdit *>("trackedFileFilter");
+                auto *open=window.worktreePage_->findChild<QPushButton *>("worktreeOpenTracked");
+                auto *inspect=window.worktreePage_->findChild<QPushButton *>("worktreeOpenStaged");
+                auto *check=window.worktreePage_->findChild<QPushButton *>("worktreeCheckSelected");
+                auto *group=window.worktreePage_->findChild<QComboBox *>("worktreeStatusFilter");
+                auto *details=window.worktreePage_->findChild<QLabel *>("worktreeFileDetails");
+                if(!r.has_tracked() || r.tracked().staged_snapshot_id()!=stagedSnapshot ||
+                   r.tracked().preview_available() || r.tracked().untracked_checked() ||
+                   r.tracked().untracked_size() || window.untrackedOpen_->isVisible() ||
+                   !inspect || !inspect->isEnabled() || !group || !details || !check || check->isEnabled() ||
+                   !details->text().contains(QString::fromStdString(observedStaged.files(0).old_oid())) ||
+                   !details->text().contains(QString::fromStdString(observedStaged.files(0).new_oid())) ||
+                   !files || !filter || !open || open->isEnabled() || files->model()->rowCount()!=1 ||
+                   files->currentIndex().data(Qt::UserRole).toByteArray()!="tracked.txt" ||
+                   files->model()->index(0,2).data().toString()!=QStringLiteral("未检查") ||
+                   files->model()->index(0,4).data().toString()!=QString::fromStdString(observedStaged.files(0).new_oid())) {
+                    finish(false,"tracked picker must bind the index without enabling live reads");return;
+                }
+                filter->setText(QStringLiteral("untracked"));
+                if(files->model()->rowCount() || files->currentIndex().isValid()) {
+                    finish(false,"a filtered key stayed selected");return;
+                }
+                filter->setText(QStringLiteral("TRACKED."));
+                group->setCurrentIndex(group->findData(int(TrackedFilesModel::Filter::Staged)));
+                if(files->model()->rowCount()!=1 || inspect->isEnabled()) {
+                    finish(false,"hidden selection was silently restored");return;
+                }
+                files->setCurrentIndex(files->model()->index(0,0));
+                normalUiPhase=Workspace::Inspect;phaseName=QStringLiteral("workspace_inspect");
+                setHeartbeatPhase(phaseName);requestTime.restart();
+                inspect->click();
+                if(!window.active_ || window.pages_->currentWidget()!=window.previewPage_ ||
+                   files->model()->rowCount()!=0) {
+                    finish(false,"staged preview from inventory not dispatched");return;
+                }
+                return;
+            }
+            if(normalUiPhase==Workspace::Inspect) {
+                if(!r.has_staged_preview() || !window.workspaceView_ || !window.previewStaged_ ||
+                   window.previewPath_!="tracked.txt" || window.previewStagedSnapshot_!=stagedSnapshot ||
+                   previewModel->rowCount()!=1 || window.draftMode_->isChecked()) {
+                    finish(false,"staged inspection lost path or snapshot");return;
+                }
+                normalUiPhase=Workspace::Restored;phaseName=QStringLiteral("workspace_restore");
+                setHeartbeatPhase(phaseName);requestTime.restart();
+                window.previewBack_->click();
+                if(!window.active_ || window.pages_->currentWidget()!=window.worktreePage_) {
+                    finish(false,"inventory recheck not dispatched");return;
+                }
+                return;
+            }
+            if(normalUiPhase==Workspace::Restored) {
+                auto *files=window.worktreePage_->findChild<QTableView *>("worktreeTrackedFiles");
+                auto *filter=window.worktreePage_->findChild<QLineEdit *>("trackedFileFilter");
+                auto *group=window.worktreePage_->findChild<QComboBox *>("worktreeStatusFilter");
+                if(!r.has_tracked() || r.tracked().untracked_checked() || r.tracked().repository_ignores_checked() ||
+                   !files || !filter || !group || filter->text()!=QStringLiteral("TRACKED.") ||
+                   group->currentData().toInt()!=int(TrackedFilesModel::Filter::Staged) ||
+                   files->currentIndex().data(Qt::UserRole).toByteArray()!="tracked.txt" ||
+                   files->selectionModel()->selectedRows().size()!=1 || window.workspaceView_ ||
+                   previewModel->rowCount()!=0) {
+                    finish(false,"inventory filter or raw selection lost on return");return;
+                }
+                window.worktreeBack_->click();
+                if(window.pages_->currentWidget()!=window.workspacePage_ || files->model()->rowCount() ||
+                   !window.stagedPreviewOpen_->isEnabled()) {
+                    finish(false,"index inventory survived navigation");return;
                 }
                 // Inject an expired token into test state only. The source
                 // fixture and Git index remain untouched; real core must
                 // refuse it and actual UI must clear all staged preview state.
                 window.stagedList_.set_snapshot_id(std::string(64,'0'));
-                normalUiPhase=2;phaseName=QStringLiteral("staged_workspace_stale");
+                normalUiPhase=Workspace::Stale;phaseName=QStringLiteral("staged_workspace_stale");
                 setHeartbeatPhase(phaseName);requestTime.restart();
                 window.stagedPreviewOpen_->click();
                 if(!window.active_){finish(false,"workspace stale query not dispatched");return;}
@@ -343,7 +484,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
             window.showStaged(observedStaged);window.stagedFiles_->setCurrentCell(0,0);
             window.updateControls();
             if(!window.stagedPreviewOpen_->isEnabled()){finish(false,"workspace preview button disabled");return;}
-            normalUiPhase=1;phaseName=QStringLiteral("staged_workspace_entry");
+            normalUiPhase=Workspace::Forward;phaseName=QStringLiteral("staged_workspace_entry");
             setHeartbeatPhase(phaseName);requestTime.restart();
             window.stagedPreviewOpen_->click();
             if(!window.active_){finish(false,"workspace preview request not dispatched");return;}

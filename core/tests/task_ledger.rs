@@ -80,14 +80,14 @@ fn real_process_death_never_reissues_ticket_or_releases_unknown_resources() {
     let running=ledger.submit(&confirmation(2)).unwrap();
     assert!(running.ticket.is_none());
     assert_eq!(running.task.state,State::Running);
-    ledger.reconcile_after_verification(running.task.id,Outcome::Unknown).unwrap();
+    let unknown = ledger.reconcile_after_verification(running.task,Outcome::Unknown).unwrap();
     let contender=ledger.submit(&confirmation(3)).unwrap();
     assert!(ledger.claim(contender.ticket.unwrap()).is_err());
     assert!(ledger.submit(&confirmation(3)).unwrap().ticket.is_none());
     assert_eq!(ledger.get(running.task.id).unwrap().state,State::Unknown);
     // Test-only evidence reference standing for the full future real-world
     // process/repository verification. It is not actual Git proof.
-    ledger.reconcile_after_verification(running.task.id,Outcome::Completed(Key([201;32]))).unwrap();
+    ledger.reconcile_after_verification(unknown,Outcome::Completed(Key([201;32]))).unwrap();
     let new=ledger.submit(&confirmation(4)).unwrap();
     assert!(ledger.claim(new.ticket.unwrap()).is_ok());
 }

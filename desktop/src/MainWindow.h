@@ -5,6 +5,7 @@
 #include "CoreClient.h"
 #include "HistoryModel.h"
 #include "FilePreviewModel.h"
+#include "WorktreePreviewPane.h"
 #include <QByteArray>
 
 class QApplication;
@@ -24,10 +25,12 @@ class MainWindow final : public QMainWindow {
 public:
     MainWindow();
 private:
+    friend class WorkspaceFlowTest;
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
 #endif
-    enum class Kind { Hello, Open, History, Detail, Index, Staged, Preview, StagedPreview };
+    enum class Kind { Hello, Open, History, Detail, Index, Staged, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+                      RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
     void loadRecents();
@@ -53,8 +56,17 @@ private:
     void openStagedPreview();
     void leavePreview();
     void selectPreviewFile();
+    void retryPreview();
     void loadPreviewPage();
     void clearPreview();
+    void resetPreviewRows();
+    bool drafting() const;
+    bool currentDraft() const;
+    void updateDraftControls();
+    bool fillDraft(gitdock::v1::UnstageDraftQuery &query) const;
+    void verifyDraft();
+    void showDraftRecheck(const gitdock::v1::UnstageRechecked &result, const gitdock::v1::UnstageRecheckQuery &query);
+    void showDraft(const gitdock::v1::UnstageDraft &draft);
     void showPreview(const gitdock::v1::FilePreview &page);
     void showStagedPreview(const gitdock::v1::StagedPreview &preview);
     void layoutPreview();
@@ -64,6 +76,18 @@ private:
     void clearStaged();
     void filterStagedFiles();
     void showStaged(const gitdock::v1::StagedList &list);
+    void openTrackedFiles();
+    void refreshInventory();
+    void openInventoryStaged(const QByteArray &key);
+    void backFromPreview();
+    void loadTrackedFiles(bool includeUntracked);
+    void cancelWorktreeRead(quint64 selectionId=0);
+    void showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 inventoryId, bool includeUntracked);
+    void showWorktreePreview(const gitdock::v1::WorktreePreview &page,
+                             const gitdock::v1::WorktreePreviewQuery &query);
+    void showWorktreeStatus(const gitdock::v1::WorktreeStatus &status,
+                            const gitdock::v1::WorktreeStatusQuery &query);
+    void worktreeFailure(const Job &job, const gitdock::v1::Failure &failure);
     void search();
     void setStatus(const QString &text);
     void updateControls();
@@ -83,9 +107,14 @@ private:
     bool previewStaged_=false;
     quint32 previewOffset_=0,previewTotal_=0;
     std::optional<FilePreviewModel::Anchor> previewAnchor_;
+    std::optional<WorktreePreviewPane::ViewState> workspaceView_;
 
     QStackedWidget *pages_ = nullptr;
     QWidget *recentPage_ = nullptr, *historyPage_ = nullptr, *workspacePage_ = nullptr, *previewPage_ = nullptr;
+    QWidget *worktreePage_ = nullptr;
+    WorktreePreviewPane *worktreePane_ = nullptr;
+    QPushButton *worktreeOpen_ = nullptr, *worktreeBack_ = nullptr, *inventoryRefresh_ = nullptr;
+    QPushButton *untrackedOpen_ = nullptr;
     QListWidget *recents_ = nullptr, *branches_ = nullptr, *previewFiles_ = nullptr;
     QLabel *status_ = nullptr, *repoName_ = nullptr, *branchName_ = nullptr, *gitVersion_ = nullptr;
     QLabel *recentPath_ = nullptr, *historyBanner_ = nullptr, *detailTitle_ = nullptr,
@@ -93,7 +122,9 @@ private:
            *stagedBanner_ = nullptr, *stagedCount_ = nullptr, *previewVersions_=nullptr,
            *previewTitle_=nullptr, *previewStatus_=nullptr, *previewObjects_=nullptr;
     QComboBox *scope_ = nullptr, *parents_ = nullptr, *previewMode_=nullptr;
-    QCheckBox *previewHideWhitespace_=nullptr;
+    QCheckBox *previewHideWhitespace_=nullptr, *draftMode_=nullptr, *draftReview_=nullptr;
+    QLabel *draftCount_=nullptr, *draftResult_=nullptr;
+    QPushButton *draftHunk_=nullptr, *draftClear_=nullptr, *draftVerify_=nullptr;
     QLineEdit *search_ = nullptr, *stagedFilter_ = nullptr;
     QTableView *history_ = nullptr, *previewView_=nullptr;
     QTableWidget *files_ = nullptr, *stagedFiles_ = nullptr;

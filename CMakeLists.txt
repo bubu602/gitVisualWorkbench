@@ -22,7 +22,10 @@ add_library(gitdock_ui STATIC
     desktop/src/HistoryModel.cpp desktop/src/HistoryModel.h
     desktop/src/FilePreviewModel.cpp desktop/src/FilePreviewModel.h
     desktop/src/WorktreePreviewModel.cpp desktop/src/WorktreePreviewModel.h
+    desktop/src/TrackedFilesModel.cpp desktop/src/TrackedFilesModel.h
     desktop/src/WorktreePreviewPane.cpp desktop/src/WorktreePreviewPane.h
+    desktop/src/WorkspaceInventory.cpp desktop/src/WorkspaceInventory.h
+    desktop/src/Workspace.cpp
     desktop/src/MainWindow.cpp desktop/src/MainWindow.h)
 target_link_libraries(gitdock_ui PUBLIC Qt6::Widgets gitdock_protocol)
 target_include_directories(gitdock_ui PUBLIC desktop/src)
@@ -45,10 +48,11 @@ endif()
 add_custom_target(gitdock_core ALL
     COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${CORE_TARGET}"
         "${CARGO_EXECUTABLE}" build --locked --release --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/core/Cargo.toml"
+    # Also refresh the sibling process on a Rust-only incremental build.
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:gitdock>"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CORE_BIN}" "$<TARGET_FILE_DIR:gitdock>"
     BYPRODUCTS "${CORE_BIN}" USES_TERMINAL VERBATIM)
 add_dependencies(gitdock gitdock_core)
-add_custom_command(TARGET gitdock POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CORE_BIN}" "$<TARGET_FILE_DIR:gitdock>")
 include(GNUInstallDirs)
 if(UNIX AND NOT APPLE)
     set_target_properties(gitdock PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
@@ -121,5 +125,21 @@ if(BUILD_TESTING)
     add_executable(worktree_preview_model_test desktop/tests/WorktreePreviewModelTest.cpp)
     target_link_libraries(worktree_preview_model_test PRIVATE gitdock_ui)
     add_test(NAME worktree_preview_model COMMAND worktree_preview_model_test)
-    set_tests_properties(history_model PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_executable(workspace_test desktop/tests/WorkspaceTest.cpp)
+    target_link_libraries(workspace_test PRIVATE gitdock_ui Qt6::Test)
+    add_test(NAME workspace COMMAND workspace_test)
+    add_executable(workspace_flow_test desktop/tests/WorkspaceFlowTest.cpp)
+    target_link_libraries(workspace_flow_test PRIVATE gitdock_ui Qt6::Test)
+    add_dependencies(workspace_flow_test gitdock_core)
+    if(APPLE)
+        # The application has its own .app directory, the test is a plain executable.
+        add_custom_target(workspace_test_core
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CORE_BIN}" "$<TARGET_FILE_DIR:workspace_flow_test>"
+            VERBATIM)
+        add_dependencies(workspace_test_core gitdock_core)
+        add_dependencies(workspace_flow_test workspace_test_core)
+    endif()
+    add_test(NAME workspace_flow COMMAND workspace_flow_test)
+    set_tests_properties(workspace_flow PROPERTIES TIMEOUT 180)
+    set_tests_properties(history_model workspace workspace_flow PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

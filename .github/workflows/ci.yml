@@ -1,7 +1,8 @@
 name: GitDock P0 build and tests
 on:
   push:
-    branches: [main, ci/linux-fast]
+    # Explicitly advance ci/native for one full run without enabling every dev push.
+    branches: [main, ci/linux-fast, ci/native]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:

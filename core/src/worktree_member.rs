@@ -136,11 +136,27 @@ pub(crate) struct TrackedCandidate {
     pub(crate) member: Member,
 }
 
+/// Metadata only. A group with no stage zero must not be turned into a
+/// candidate by choosing "ours" or "theirs", even for a one-sided conflict.
+pub(crate) struct Exception {
+    pub(crate) key: Vec<u8>,
+    pub(crate) kind: crate::pb::IndexExceptionKind,
+    pub(crate) stages: Vec<(u8, Member)>,
+}
+
+#[derive(Default)]
+pub(crate) struct Inventory {
+    pub(crate) candidates: Vec<TrackedCandidate>,
+    pub(crate) excluded: u32,
+    pub(crate) exceptions: Vec<Exception>,
+}
+
 pub(crate) fn tracked_candidates(
     mut output: &[u8],
     oid_len: usize,
     platform: Platform,
-) -> Result<Vec<TrackedCandidate>, MemberError> {
+) -> Result<Inventory, MemberError> {
+    use crate::pb::IndexExceptionKind::*;
     if output.len() > MAX_INVENTORY_OUTPUT {
         return Err(MemberError::Limit);
     }
@@ -161,24 +177,47 @@ pub(crate) fn tracked_candidates(
             return Err(MemberError::Limit);
         }
         let bit = 1u8 << record.stage;
-        let (seen, candidate) = groups.entry(record.key).or_insert((0u8, None));
+        let (seen, records) = groups.entry(record.key).or_insert_with(|| (0u8, Vec::new()));
         // It is unsafe to pick a regular entry from an ambiguous key.
         // Conflict groups contain only distinct nonzero stages.
         if *seen & bit != 0 || (*seen != 0 && (*seen & 1 != 0 || bit == 1)) {
             return Err(MemberError::Malformed);
         }
         *seen |= bit;
-        if record.regular_candidate() && std::str::from_utf8(record.key).is_ok() &&
-            validate_path(record.key, platform).is_ok() {
-            *candidate = Some(record.member());
-        }
+        records.push(record);
     }
     if !output.is_empty() {
         return Err(MemberError::Limit);
     }
-    Ok(groups.into_iter().filter_map(|(key, (_, member))|
-        member.map(|member| TrackedCandidate { key: key.to_vec(), member })
-    ).collect())
+    let mut inventory = Inventory::default();
+    for (key, (_, mut records)) in groups {
+        if std::str::from_utf8(key).is_err() || validate_path(key, platform).is_err() ||
+            records.iter().any(|record| record.mode == 0o040000) {
+            inventory.excluded += 1;
+            continue;
+        }
+        let entry = &records[0];
+        if entry.regular_candidate() {
+            inventory.candidates.push(TrackedCandidate { key: key.to_vec(), member: entry.member() });
+            continue;
+        }
+        inventory.excluded += 1;
+        let kind = match (entry.stage, entry.mode, entry.flags) {
+            (1..=3, _, _) => IndexConflict,
+            (_, 0o120000, _) => IndexSymlink,
+            (_, 0o160000, _) => IndexSubmodule,
+            (_, _, b"20004000") => IndexIntentToAdd,
+            (_, _, b"40004000") => IndexSkipWorktree,
+            (_, _, b"8000") => IndexAssumeUnchanged,
+            _ => IndexOtherFlags,
+        };
+        records.sort_unstable_by_key(|record| record.stage);
+        inventory.exceptions.push(Exception {
+            key: key.to_vec(), kind,
+            stages: records.iter().map(|record| (record.stage, record.member())).collect(),
+        });
+    }
+    Ok(inventory)
 }
 
 #[cfg(test)]
@@ -222,7 +261,17 @@ mod tests {
             let invalid_key = record(b"nested/../escape", oid_len, "100644", 0, "0");
             let output = [normal.as_slice(), &flagged, &sparse, &symlink, &conflict1,
                 &conflict2, &invalid_key].concat();
-            let entries = tracked_candidates(&output, oid_len, Platform::Unix).unwrap();
+            let inventory = tracked_candidates(&output, oid_len, Platform::Unix).unwrap();
+            let entries = inventory.candidates;
+            assert_eq!(inventory.excluded, 5);
+            let exceptions = inventory.exceptions;
+            use crate::pb::IndexExceptionKind::*;
+            assert_eq!(exceptions.len(), 3);
+            assert_eq!(exceptions[0].kind, IndexConflict);
+            assert_eq!(exceptions[0].key, b"conflict");
+            assert_eq!(exceptions[0].stages.iter().map(|(stage, _)| *stage).collect::<Vec<_>>(), [1, 2]);
+            assert_eq!(exceptions[1].kind, IndexIntentToAdd);
+            assert_eq!(exceptions[2].kind, IndexSymlink);
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].key, b"nested/tab\tline\nfile");
             assert_eq!(entries[0].member.oid.len(), oid_len);

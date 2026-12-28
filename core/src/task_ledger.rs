@@ -34,6 +34,16 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Key(pub [u8;32]);
 impl Key {
+    fn parse(value: &str) -> Result<Self> {
+        if value.len() != 64 || !value.as_bytes().iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
+            return Err(Error::Invariant);
+        }
+        let mut bytes = [0; 32];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).map_err(|_| Error::Invariant)?;
+        }
+        Ok(Self(bytes))
+    }
     fn hex(self) -> String {
         const DIGITS: &[u8] = b"0123456789abcdef";
         let mut out = String::with_capacity(64);
@@ -44,6 +54,11 @@ impl Key {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Intent { Stage, Unstage, Commit, Branch, Checkout, Merge, Rebase, Reset, Push }
 impl Intent {
+    fn parse(value: &str) -> Result<Self> {
+        [Self::Stage, Self::Unstage, Self::Commit, Self::Branch, Self::Checkout,
+            Self::Merge, Self::Rebase, Self::Reset, Self::Push].into_iter()
+            .find(|intent| intent.name() == value).ok_or(Error::Invariant)
+    }
     fn name(self) -> &'static str {
         match self {
             Self::Stage => "stage", Self::Unstage => "unstage", Self::Commit => "commit",
@@ -82,6 +97,11 @@ impl State {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Task { pub id: i64, pub state: State, pub sequence: i64 }
+
+/// A lookup hint for an independently stored receipt. No resource lease,
+/// confirmation, running capability or permission to retry is returned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Unresolved { pub task: Task, pub plan: Key, pub intent: Intent }
 
 /// Not Clone, not Serialize, private fields. Fresh only after commit succeeds.
 /// Dropping it intentionally strands the queued record; never reconstruct from DB.
@@ -244,11 +264,54 @@ impl Ledger {
         }
         // No privilege can be reconstituted by reopening a DB, even if an
         // earlier connection of this process still holds a live ticket.
-        let instance = INSTANCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        let instance = INSTANCE.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::Limit)?;
         Ok(Self { db, instance })
     }
     pub fn get(&self, id: i64) -> Result<Task> { task(&self.db, id) }
+    /// Keyset pagination is scoped to a single repository. Other connections
+    /// may finish tasks between pages. Always re-check identity and current
+    /// state before reconciliation, even for a just-read entry.
+    pub fn unresolved(&self, repository: Key, after_id: i64, limit: usize) -> Result<Vec<Unresolved>> {
+        if after_id < 0 || !(1..=100).contains(&limit) { return Err(Error::Invalid); }
+        let mut statement = self.db.prepare(
+            "SELECT id, state, sequence, plan_key, intent FROM task
+             WHERE repository_key=?1 AND id>?2
+               AND state IN ('queued','running','cancel_requested','paused','partial','unknown')
+             ORDER BY id LIMIT ?3")?;
+        let mut rows = statement.query(params![repository.hex(), after_id, limit as i64])?;
+        let mut result = Vec::with_capacity(limit);
+        while let Some(row) = rows.next()? {
+            result.push(Unresolved {
+                task: Task { id: row.get(0)?, state: State::parse(&row.get::<_, String>(1)?)?, sequence: row.get(2)? },
+                plan: Key::parse(&row.get::<_, String>(3)?)?,
+                intent: Intent::parse(&row.get::<_, String>(4)?)?,
+            });
+        }
+        Ok(result)
+    }
+    pub(crate) fn current_claim(&self, running: &Running) -> Result<Task> {
+        if running.instance != self.instance { return Err(Error::NoPermit); }
+        self.get(running.task_id)
+    }
+    /// Check the immutable identity of a persisted task before reconciliation.
+    /// In particular, a missing record must never be "looked up" via submit:
+    /// that would insert a new task and mint a ticket.
+    pub fn verify_identity(&self, id: i64, confirmation: &Confirmation) -> Result<Task> {
+        let mut keys = confirmation.resources.iter().copied().map(Key::hex).collect::<Vec<_>>();
+        if keys.is_empty() || keys.len() > RESOURCE_MAX { return Err(Error::Invalid); }
+        keys.sort_unstable();
+        let mut query = self.db.prepare(
+            "SELECT r.resource_key FROM task t JOIN task_resource r ON t.id=r.task_id
+             WHERE t.id=?1 AND t.plan_key=?2 AND t.dedup_key=?3 AND t.fingerprint=?4
+             AND t.repository_key=?5 AND t.intent=?6 AND t.resource_count=?7
+             ORDER BY r.resource_key LIMIT 9")?;
+        let persisted = query.query_map(params![id, confirmation.plan.hex(), confirmation.dedup.hex(),
+            confirmation.fingerprint.hex(), confirmation.repository.hex(), confirmation.intent.name(),
+            keys.len() as i64], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if persisted != keys { return Err(Error::Conflict); }
+        self.get(id)
+    }
     pub fn events(&self, id: i64) -> Result<Vec<(i64,State)>> {
         let mut statement = self.db.prepare("SELECT sequence,state FROM task_event WHERE task_id=?1 ORDER BY sequence LIMIT 17")?;
         let mut rows = statement.query([id])?;
@@ -336,23 +399,29 @@ impl Ledger {
     /// Explicitly abandon a queued plan that cannot be claimed anymore. It
     /// never launched through this adapter; a replacement requires a new plan.
     pub fn abandon_queued(&mut self, id: i64) -> Result<Task> {
-        self.transition(id, &[State::Queued], State::Abandoned, None)
+        self.transition(id, None, &[State::Queued], State::Abandoned, None)
     }
     pub fn record_outcome(&mut self, running: Running, outcome: Outcome) -> Result<Task> {
         if running.instance != self.instance { return Err(Error::NoPermit); }
         let (state,evidence) = outcome.fields();
-        self.transition(running.task_id,&[State::Running,State::CancelRequested],state,evidence)
+        self.transition(running.task_id,None,&[State::Running,State::CancelRequested],state,evidence)
     }
     /// Call ONLY after a separate coordinator confirms that the original
     /// executor is no longer able to write. UNKNOWN holds all reservations.
     /// No recovery transition can ever return a ticket or Running capability.
-    pub fn reconcile_after_verification(&mut self, id: i64, outcome: Outcome) -> Result<Task> {
+    /// Pass the exact task read before the external observation. Re-read it in
+    /// the write transaction to fence off late results from another window.
+    pub fn reconcile_after_verification(&mut self, observed: Task, outcome: Outcome) -> Result<Task> {
         let (state,evidence) = outcome.fields();
-        self.transition(id,&[State::Running,State::CancelRequested,State::Paused,State::Unknown,State::Partial],state,evidence)
+        self.transition(observed.id, Some(observed),
+            &[State::Running, State::CancelRequested, State::Paused, State::Unknown, State::Partial], state, evidence)
     }
-    fn transition(&mut self,id:i64,allowed:&[State],next:State,evidence:Option<String>) -> Result<Task> {
+    fn transition(&mut self,id:i64,observed:Option<Task>,allowed:&[State],next:State,evidence:Option<String>) -> Result<Task> {
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !allowed.contains(&task(&tx,id)?.state) { return Err(Error::Stale); }
+        let current=task(&tx,id)?;
+        if !allowed.contains(&current.state) || observed.is_some_and(|old| current != old) {
+            return Err(Error::Stale);
+        }
         tx.execute("UPDATE task SET state=?1,sequence=sequence+1,evidence=?2 WHERE id=?3",
             params![next.name(),evidence,id])?;
         let status=task(&tx,id)?;
@@ -380,6 +449,48 @@ mod tests {
             intent:Intent::Stage,resources }
     }
     #[test]
+    fn unresolved_is_repository_scoped_read_only_and_paginated_by_id() {
+        let root = private_tempdir();
+        let path = root.path().join("tasks.sqlite");
+        let mut db = Ledger::create_private(&path).unwrap();
+        let mut other = confirmation(2, vec![k(101)]);
+        other.repository = k(254);
+        let queued = db.submit(&confirmation(1, vec![k(100)])).unwrap().task;
+        let foreign = db.submit(&other).unwrap().task;
+        let abandoned = db.submit(&confirmation(3, vec![k(102)])).unwrap().task;
+        db.abandon_queued(abandoned.id).unwrap();
+        let mut action = confirmation(4, vec![k(103)]);
+        action.intent = Intent::Unstage;
+        let submission = db.submit(&action).unwrap();
+        let running = db.claim(submission.ticket.unwrap()).unwrap();
+        let id = running.task_id();
+        db.request_cancel(id).unwrap();
+        let second = Ledger::open_private(&path).unwrap();
+        for (after, limit) in [(-1, 1), (0, 0), (0, 101)] {
+            assert_eq!(second.unresolved(k(255), after, limit), Err(Error::Invalid));
+        }
+        assert_eq!(second.unresolved(k(254), 0, 100).unwrap()[0].task, foreign);
+        let first = second.unresolved(k(255), 0, 1).unwrap();
+        assert_eq!(first, [Unresolved { task: queued, plan: k(1), intent: Intent::Stage }]);
+        db.abandon_queued(queued.id).unwrap();
+        let remaining = second.unresolved(k(255), first[0].task.id, 100).unwrap();
+        assert_eq!(remaining, [Unresolved { task: db.get(id).unwrap(), plan: k(4), intent: Intent::Unstage }]);
+        assert_eq!(remaining[0].task.state, State::CancelRequested);
+        assert!(second.unresolved(k(255), id, 1).unwrap().is_empty());
+        db.record_outcome(running, Outcome::Unknown).unwrap();
+        let current = second.unresolved(k(255), 0, 100).unwrap()[0].task;
+        assert_eq!(current.state, State::Unknown);
+        let events = db.events(id).unwrap();
+        for stale in [remaining[0].task, Task { sequence: current.sequence - 1, ..current }] {
+            assert_eq!(db.reconcile_after_verification(stale, Outcome::Completed(k(88))), Err(Error::Stale));
+            assert_eq!(db.events(id).unwrap(), events);
+            assert_eq!(scalar(&db.db, "SELECT count(*) FROM reservation").unwrap(), 1);
+        }
+        db.reconcile_after_verification(current, Outcome::Completed(k(88))).unwrap();
+        assert!(second.unresolved(k(255), 0, 100).unwrap().is_empty());
+        assert!(db.submit(&action).unwrap().ticket.is_none());
+    }
+    #[test]
     fn duplicate_restart_and_resource_conflict_never_create_second_ticket() {
         let root=private_tempdir(); let path=root.path().join("task.sqlite");
         let mut l=Ledger::create_private(&path).unwrap();
@@ -405,7 +516,8 @@ mod tests {
         let mut reopened=Ledger::open_private(&path).unwrap();
         assert!(reopened.submit(&a).unwrap().ticket.is_none());
         assert_eq!(scalar(&reopened.db,"SELECT count(*) FROM reservation").unwrap(),1);
-        assert_eq!(reopened.reconcile_after_verification(id,Outcome::Completed(k(220))).unwrap().state,State::Completed);
+        let unknown = reopened.get(id).unwrap();
+        assert_eq!(reopened.reconcile_after_verification(unknown,Outcome::Completed(k(220))).unwrap().state,State::Completed);
         assert_eq!(scalar(&reopened.db,"SELECT count(*) FROM reservation").unwrap(),0);
         assert_eq!(reopened.events(id).unwrap(),vec![(1,State::Queued),(2,State::Running),(3,State::CancelRequested),(4,State::Unknown),(5,State::Completed)]);
         assert!(reopened.submit(&a).unwrap().ticket.is_none());

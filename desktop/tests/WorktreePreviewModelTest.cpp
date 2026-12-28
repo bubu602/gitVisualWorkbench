@@ -2,7 +2,6 @@
 #include "WorktreePreviewPane.h"
 
 #include <QApplication>
-#include <QComboBox>
 #include <QPushButton>
 #include <QTableView>
 
@@ -20,7 +19,7 @@ int main(int argc, char **argv) {
         WorktreePreviewPane pane;
         auto *next = pane.findChild<QPushButton *>("worktreePreviewNext");
         auto *cancel = pane.findChild<QPushButton *>("worktreePreviewCancel");
-        auto *view = pane.findChild<QTableView *>();
+        auto *view = pane.findChild<QTableView *>("worktreeDiff");
         CHECK(next && cancel && view);
         auto *display = static_cast<WorktreePreviewModel *>(view->model());
         quint64 generation = 0;
@@ -31,7 +30,7 @@ int main(int argc, char **argv) {
         const WorktreePreviewPane::Selection selected{QByteArray::fromHex(metadata[7].toLatin1()),
             metadata[8].toLatin1(), QByteArray::fromHex(metadata[9].toLatin1())};
         CHECK(selected.pathKey == "tracked.txt");
-        auto *files = pane.findChild<QComboBox *>("worktreeTrackedFiles");
+        auto *files = pane.findChild<QTableView *>("worktreeTrackedFiles");
         auto *open = pane.findChild<QPushButton *>("worktreeOpenTracked");
         CHECK(files && open);
         const auto request = [&](const WorktreePreviewPane::Selection &bound, quint64 g, int offset) {
@@ -46,8 +45,8 @@ int main(int argc, char **argv) {
                 {{selected.pathKey, QStringLiteral("tracked.txt")}}, request, stop);
         };
         CHECK(offer());
-        CHECK(files->count() == 1 && !open->isEnabled() && requested == -1);
-        files->setCurrentIndex(0);
+        CHECK(files->model()->rowCount() == 1 && !open->isEnabled() && requested == -1);
+        files->setCurrentIndex(files->model()->index(0, 0));
         CHECK(open->isEnabled() && requested == -1);
         open->click();
         CHECK(!open->isEnabled() && requested == 0);
@@ -89,7 +88,7 @@ int main(int argc, char **argv) {
         CHECK(!next->isEnabled() && !cancel->isEnabled() && open->isEnabled());
         open->click();
         pane.fail(generation, 0, WorktreePreviewPane::Error::Stale);
-        CHECK(files->count() == 0 && !open->isEnabled() && display->rowCount() == 0);
+        CHECK(files->model()->rowCount() == 0 && !open->isEnabled() && display->rowCount() == 0);
         return 0;
     }
     const Model::Line before{{9, false}, Model::Kind::Text, Model::Ending::CrLf, QStringLiteral("old")};

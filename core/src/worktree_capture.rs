@@ -9,6 +9,9 @@ use cap_std::{ambient_authority, fs::{Dir, Metadata, OpenOptions}};
 use sha2::{Digest, Sha256};
 use std::{ffi::{OsStr, OsString}, fmt, fs, io::Read, path::{Path, PathBuf}};
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod names;
+
 const MAX_BYTES: u64=4*1024*1024;
 const MAX_LOCAL_CONFIG_BYTES:u64=64*1024;
 const MAX_ENTRIES_SCANNED: usize=50_000;
@@ -943,7 +946,7 @@ mod tests {
         assert!(matches!(capture(), Err(f) if f.code == ErrorCode::Unsupported as i32));
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let proof = capture().unwrap();
+        capture().unwrap();
         let file = fs::OpenOptions::new().write(true).open(&binary).unwrap();
         file.set_len(MAX_SYSTEM_EXECUTABLE_BYTES + 1).unwrap();
         drop(file);

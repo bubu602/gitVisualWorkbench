@@ -16,6 +16,13 @@ message Request {
     StagedQuery staged = 16;
     FilePreviewQuery file_preview = 17;
     StagedPreviewQuery staged_preview = 18;
+    // Separate action so an older core cannot silently serve forward rows.
+    StagedPreviewQuery unstage_preview = 19;
+    UnstageDraftQuery unstage_draft = 20;
+    TrackedQuery tracked = 21;
+    WorktreePreviewQuery worktree_preview = 22;
+    WorktreeStatusQuery worktree_status = 23;
+    UnstageRecheckQuery unstage_recheck = 24;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -53,6 +60,12 @@ message Response {
     StagedList staged = 17;
     FilePreview file_preview = 18;
     StagedPreview staged_preview = 19;
+    StagedPreview unstage_preview = 20;
+    UnstageDraft unstage_draft = 21;
+    TrackedList tracked = 22;
+    WorktreePreview worktree_preview = 23;
+    WorktreeStatus worktree_status = 24;
+    UnstageRechecked unstage_rechecked = 25;
   }
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
@@ -119,6 +132,108 @@ message StagedList {
   string snapshot_id = 3;
   repeated StagedFile files = 4;
 }
+// Inventory of index entries. It makes no claim about
+// unstaged changes, ignored paths, or the cleanliness of a worktree.
+message TrackedQuery {
+  string tree_id = 1;
+  string staged_snapshot_id = 2;
+  // A separate, explicit user action. The ordinary inventory never walks
+  // the worktree, even when the installation supports such a request.
+  bool include_untracked = 3;
+  // Explicitly permit reading the tracked .gitignore files and the
+  // repository's info/exclude while listing names. No arbitrary sources.
+  bool use_repository_ignores = 4;
+}
+message TrackedFile {
+  bytes path_key = 1;
+  string display_path = 2;
+  uint32 mode = 3;
+  string oid = 4;
+}
+message TrackedList {
+  string tree_id = 1;
+  string staged_snapshot_id = 2;
+  repeated TrackedFile files = 3;
+  uint32 excluded_paths = 4;
+  // The core alone decides whether the installation is eligible. False
+  // still permits browsing the index, never reading a live target file.
+  bool preview_available = 5;
+  bool untracked_available = 6;
+  bool untracked_checked = 7;
+  repeated UntrackedPath untracked = 8;
+  // A subset of excluded_paths. Never valid for live file requests.
+  repeated IndexException exceptions = 9;
+  // Display-only links between existing staged deletion and addition rows.
+  repeated StagedRename renames = 10;
+  // Zero on an older or unregistered core. Applies to files only.
+  uint32 status_limit = 11;
+  bool repository_ignores_checked = 12;
+}
+message StagedRename { bytes old_key = 1; bytes new_key = 2; }
+enum IndexExceptionKind {
+  INDEX_UNSPECIFIED = 0;
+  INDEX_CONFLICT = 1;
+  INDEX_SYMLINK = 2;
+  INDEX_SUBMODULE = 3;
+  INDEX_INTENT_TO_ADD = 4;
+  INDEX_SKIP_WORKTREE = 5;
+  INDEX_ASSUME_UNCHANGED = 6;
+  INDEX_OTHER_FLAGS = 7;
+}
+message IndexStage {
+  uint32 stage = 1;
+  uint32 mode = 2;
+  string oid = 3;
+}
+message IndexException {
+  bytes path_key = 1;
+  string display_path = 2;
+  IndexExceptionKind kind = 3;
+  repeated IndexStage stages = 4;
+}
+message UntrackedPath { bytes path_key = 1; string display_path = 2; }
+message WorktreePreviewQuery {
+  string tree_id = 1;
+  string staged_snapshot_id = 2;
+  bytes path_key = 3;
+  uint64 inventory_request_id = 4;
+  uint64 selection_id = 5;
+  uint32 offset = 6;
+  uint32 limit = 7;
+}
+message WorktreePreview {
+  WorktreePreviewQuery selection = 1;
+  uint32 next_offset = 2;
+  uint32 total_rows = 3;
+  repeated FilePreviewLine lines = 4;
+  WorktreeDisposition disposition = 5;
+}
+// One explicit, bounded selection from the last eligible inventory.
+// Shares the preview generation. No continuation, bytes, or diff rows.
+message WorktreeStatusQuery {
+  string tree_id = 1;
+  string staged_snapshot_id = 2;
+  uint64 inventory_request_id = 3;
+  uint64 selection_id = 4;
+  repeated bytes path_keys = 5;
+}
+message WorktreeStatus {
+  WorktreeStatusQuery selection = 1;
+  // Exactly one result per unique requested key, in request order, or
+  // a failure for the entire request. Never merge partial observations.
+  repeated WorktreeDisposition results = 2;
+}
+// Only WORKTREE_TEXT can have preview rows or a continuation.
+// Missing does not prove a Git deletion.
+enum WorktreeDisposition {
+  WORKTREE_UNSPECIFIED = 0;
+  WORKTREE_TEXT = 1;
+  WORKTREE_EQUAL_BYTES = 2;
+  WORKTREE_MISSING_OR_UNRESOLVED = 3;
+  WORKTREE_MODE_UNVERIFIED = 4;
+  WORKTREE_BINARY = 5;
+  WORKTREE_LINE_LIMIT = 6;
+}
 // Immutable commit-to-commit preview. The raw path must occur in the exact
 // comparison; the client cannot supply blobs, arbitrary Git options or paths.
 message FilePreviewQuery {
@@ -126,7 +241,7 @@ message FilePreviewQuery {
   bytes path_key = 4; uint32 offset = 5; uint32 limit = 6;
   string snapshot_id = 7; // required beyond the first page
 }
-// A distinct read-only HEAD -> index request. Requires the exact staged
+// Read-only HEAD -> index or index -> HEAD. Requires the exact staged
 // summary token and a raw path from that summary; never accepts blob IDs.
 // Every page re-observes HEAD/index (no mutable-index presentation cache).
 message StagedPreviewQuery {
@@ -138,8 +253,47 @@ message StagedPreviewQuery {
 }
 message StagedPreview {
   string staged_snapshot_id = 1;
-  // Target is the index (page.oid is empty); page.base_oid is the observed HEAD.
+  // The index OID is empty. For unstage_preview the index is the base,
+  // HEAD is the target, and change and all row anchors follow that order.
   FilePreview page = 2;
+}
+// Only anchors already returned in this index -> HEAD preview are eligible.
+// No raw text, user patch, result bytes, write authority or execution action.
+message UnstageEdit {
+  enum Side { UNSPECIFIED = 0; REMOVE_INDEX = 1; RESTORE_HEAD = 2; }
+  uint32 hunk = 1;
+  Side side = 2;
+  uint32 ordinal = 3;
+}
+message UnstageDraftQuery {
+  string tree_id = 1;
+  string staged_snapshot_id = 2;
+  bytes path_key = 3;
+  string snapshot_id = 4;
+  repeated UnstageEdit selected = 5;
+}
+message UnstageDraft {
+  UnstageDraftQuery selection = 1;
+  // Mode 0 and empty OID mean absent, distinct from a present empty blob.
+  uint32 result_mode = 2;
+  string result_oid = 3;
+  uint32 result_bytes = 4;
+  uint32 result_lines = 5;
+}
+// A busy index freezes the old cursor. A user-requested recheck must
+// reproduce the identical original comparison before re-binding its rows.
+// It never repeats a draft request and carries no execution permission.
+message UnstageRecheckQuery {
+  string tree_id = 1;
+  string staged_snapshot_id = 2;
+  bytes path_key = 3;
+  string previous_snapshot_id = 4;
+  uint32 shown = 5;
+  uint32 total = 6;
+}
+message UnstageRechecked {
+  UnstageRecheckQuery previous = 1;
+  string snapshot_id = 2;
 }
 enum PreviewLineKind {
   PREVIEW_KIND_UNSPECIFIED = 0;

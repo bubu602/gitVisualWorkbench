@@ -1,4 +1,4 @@
-use gitdock_core::{framing, git::{self, Context, Git}, pb::{
+use gitdock_core::{framing, git::{self, Context, Git, WorkspaceRead}, pb::{
     request::Action, response::Result as Reply, CancelAccepted, ErrorCode, HelloResult,
     Request, Response,
 }};
@@ -6,7 +6,7 @@ use prost::Message;
 use tokio::{io, sync::{mpsc, watch}, task::JoinHandle};
 
 const MAJOR: u32 = 1;
-enum Update { None, Git(Git), Repository(Context) }
+enum Update { None, Git(Git), Repository(Context), Workspace(Option<WorkspaceRead>) }
 struct Completion { response: Response, update: Update }
 struct Active { id: u64, cancel: watch::Sender<bool>, worker: JoinHandle<Completion> }
 
@@ -17,7 +17,8 @@ fn error(r: &Request, code: ErrorCode, message: &str) -> Response {
     reply(r, Reply::Failure(git::failure(code, message)))
 }
 
-async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>, cancel: git::Cancel) -> Completion {
+async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
+    workspace: Option<WorkspaceRead>, cancel: git::Cancel) -> Completion {
     let mut update = Update::None;
     let result = match r.action.clone() {
         Some(Action::Hello(h)) if git.is_none() => {
@@ -49,8 +50,54 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>, cancel: git
         Some(Action::Staged(q)) if git.is_some() && ctx.is_some() => {
             git.unwrap().staged(&ctx.unwrap(), &q, cancel).await.map(Reply::Staged)
         },
+        Some(Action::Tracked(q)) if git.is_some() && ctx.is_some() => {
+            git.unwrap().tracked(&ctx.unwrap(), q, r.request_id, cancel).await.map(|(list, state)| {
+                update = Update::Workspace(state);
+                Reply::Tracked(list)
+            })
+        },
+        Some(Action::WorktreePreview(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().worktree_preview(&ctx.unwrap(), workspace, q, cancel)).await.map(|(page, state)| {
+                update = Update::Workspace(Some(state));
+                Reply::WorktreePreview(page)
+            })
+        },
+        Some(Action::WorktreeStatus(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().worktree_status(&ctx.unwrap(), workspace, q, cancel)).await.map(|(result, state)| {
+                update = Update::Workspace(Some(state));
+                Reply::WorktreeStatus(result)
+            })
+        },
         Some(Action::StagedPreview(q)) if git.is_some() && ctx.is_some() => {
             git.unwrap().staged_preview(&ctx.unwrap(),&q,cancel).await.map(Reply::StagedPreview)
+        },
+        Some(Action::UnstagePreview(q)) if git.is_some() && ctx.is_some() => {
+            let mut c = ctx.unwrap();
+            let page = git.unwrap().unstage_preview(&mut c, &q, r.request_id, cancel).await;
+            if page.is_ok() || (q.offset > 0 && matches!(&page, Err(e) if e.code == ErrorCode::Busy as i32)) {
+                if page.is_err() { c.suspend_unstage(); }
+                update = Update::Repository(c);
+            }
+            page.map(Reply::UnstagePreview)
+        },
+        Some(Action::UnstageRecheck(q)) if git.is_some() && ctx.is_some() => {
+            let mut c = ctx.unwrap();
+            let rechecked = Box::pin(git.unwrap().unstage_recheck(&mut c, q, r.request_id, cancel)).await;
+            if rechecked.is_ok() || matches!(&rechecked, Err(e) if e.code == ErrorCode::Busy as i32) {
+                update = Update::Repository(c);
+            }
+            rechecked.map(Reply::UnstageRechecked)
+        },
+        Some(Action::UnstageDraft(q)) if git.is_some() && ctx.is_some() => {
+            let mut c = ctx.unwrap();
+            let draft = git.unwrap().unstage_draft(&c, q, cancel).await;
+            if matches!(&draft, Err(e) if e.code == ErrorCode::Busy as i32) {
+                c.suspend_unstage();
+                update = Update::Repository(c);
+            } else if draft.is_ok() || matches!(&draft, Err(e) if e.code == ErrorCode::InvalidRequest as i32) {
+                update = Update::Repository(c);
+            }
+            draft.map(Reply::UnstageDraft)
         },
         Some(Action::FilePreview(q)) if git.is_some() && ctx.is_some() => {
             let mut c=ctx.unwrap();
@@ -86,6 +133,7 @@ async fn main() -> std::io::Result<()> {
     let mut out = io::stdout();
     let mut git: Option<Git> = None;
     let mut ctx: Option<Context> = None;
+    let mut workspace: Option<WorkspaceRead> = None;
     let mut active: Option<Active> = None;
     let mut last_id = 0;
     let mut idle_pending = false;
@@ -135,7 +183,9 @@ async fn main() -> std::io::Result<()> {
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::Detail(_)|Action::Staged(_)|Action::StagedPreview(_)|Action::PrepareHistoryIndex(_))) {
+                    matches!(&r.action,Some(Action::Detail(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                        Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
+                        Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}
                 }
                 if matches!(&r.action, Some(Action::PrepareHistoryIndex(_))) {
@@ -143,7 +193,23 @@ async fn main() -> std::io::Result<()> {
                 }
                 let (cancel, receiver) = watch::channel(false);
                 let id = r.request_id;
-                let worker = tokio::spawn(execute(r, git.clone(), ctx.clone(), receiver));
+                // BUSY can retain a frozen cursor for explicit rechecking.
+                // A canceled request, navigation or a new first page retires it.
+                let mut worker_ctx = ctx.clone();
+                if let Some(c) = ctx.as_mut() { c.discard_unstage(); }
+                if !matches!(&r.action, Some(Action::UnstageDraft(_)|Action::UnstageRecheck(_))) &&
+                    !matches!(&r.action, Some(Action::UnstagePreview(q)) if q.offset != 0) {
+                    if let Some(c) = worker_ctx.as_mut() { c.discard_unstage(); }
+                }
+                let selection_id = match &r.action {
+                    Some(Action::WorktreePreview(q)) => Some(q.selection_id),
+                    Some(Action::WorktreeStatus(q)) => Some(q.selection_id),
+                    _ => None,
+                };
+                let worker_workspace = workspace.take().filter(|_| selection_id.is_some());
+                workspace = worker_workspace.as_ref().zip(selection_id)
+                    .map(|(state, generation)| state.retire_page(generation));
+                let worker = tokio::spawn(execute(r, git.clone(), worker_ctx, worker_workspace, receiver));
                 active = Some(Active { id, cancel, worker });
             },
             Event::Complete(result) => {
@@ -166,7 +232,8 @@ async fn main() -> std::io::Result<()> {
                 match completion.update {
                     Update::None => {},
                     Update::Git(value) => git = Some(value),
-                    Update::Repository(value) => ctx = Some(value)
+                    Update::Repository(value) => ctx = Some(value),
+                    Update::Workspace(state) => workspace = state,
                 }
                 send(&mut out, completion.response).await?;
             }

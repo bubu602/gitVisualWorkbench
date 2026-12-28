@@ -333,7 +333,9 @@ def validate_heartbeat(data):
                "prepare_history_index", "history_paging", "cap_rejection",
                "oversize_page_rejection", "detail", "staged_summary",
                "file_preview_first", "file_preview_second", "staged_preview_first",
-               "staged_preview_second", "staged_workspace_entry", "staged_workspace_stale", "transition"}
+               "staged_preview_second", "staged_workspace_entry", "staged_workspace_stale",
+               "unstage_preview", "unstage_partial", "unstage_full", "workspace_tracked",
+               "workspace_inspect", "workspace_restore", "transition"}
     buckets = data.get("event_loop_gap_by_phase")
     def millis(value):
         return type(value) in (int, float) and 0 <= value <= 120_000 and int(value) == value
@@ -426,7 +428,9 @@ def sample_app(exe, git, fixture, state, env, label):
             type(data["request_ms"].get(key)) not in (int, float) or
             not 0 <= data["request_ms"][key] <= 120_000
             for key in ("staged_preview_first", "staged_preview_second",
-                        "staged_workspace_entry", "staged_workspace_stale")):
+                        "staged_workspace_entry", "staged_workspace_stale",
+                        "unstage_preview", "unstage_partial", "unstage_full", "workspace_tracked",
+                        "workspace_inspect", "workspace_restore")):
         raise RuntimeError("staged preview and workspace navigation coverage mismatch")
     data.update(elapsed_wall_ms=round((time.monotonic()-began)*1000),
                 peak_sampled_tree_mib=round(peak_tree/MIB, 2), peak_sampled_ui_core_mib=round(peak_ui_core/MIB, 2),

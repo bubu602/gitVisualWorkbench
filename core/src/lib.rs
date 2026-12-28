@@ -5,6 +5,9 @@ mod staged_index;
 mod worktree_capture;
 mod worktree_policy;
 mod worktree_member;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_repository;
 pub mod git;
 pub mod framing;
 pub mod pb {
@@ -14,3 +17,5 @@ pub mod pb {
 pub mod selection;
 pub mod task_ledger;
 pub mod backup_manifest;
+pub mod backup_archive;
+pub mod index_transaction;

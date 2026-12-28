@@ -16,7 +16,10 @@ pub(crate) enum PolicyError { Malformed, Limit, Unsupported }
 /// Local-only explicit mode setting. Absent is not inferred from platform
 /// defaults or ignored global/system settings.
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(crate) struct LocalPolicy { pub(crate) filemode:Option<bool> }
+pub(crate) struct LocalPolicy {
+    pub(crate) filemode:Option<bool>,
+    pub(crate) allow_name_inventory: bool,
+}
 
 /// Interpret only NUL records from a *verified isolated* config observation
 /// equivalent to `git config --local --no-includes --null --list`. This
@@ -28,6 +31,7 @@ pub(crate) fn check_config(records:&[u8])->Result<LocalPolicy,PolicyError>{
     let body=records.strip_suffix(&[0]).ok_or(PolicyError::Malformed)?;
     let mut explicit_false=false;let mut filemode=None;
     let mut ignore_case_seen = false;
+    let mut allow_name_inventory = true;
     for (i,rec) in body.split(|b|*b==0).enumerate(){
         if i>=MAX_RECORDS{return Err(PolicyError::Limit);}
         // Bare config key (implicit boolean) and unusual subsection syntax
@@ -39,6 +43,12 @@ pub(crate) fn check_config(records:&[u8])->Result<LocalPolicy,PolicyError>{
             return Err(PolicyError::Unsupported);
         }
         let key=key.to_ascii_lowercase();
+        // Name-only enumeration supports a narrower profile than comparison
+        // of an already tracked file. Never silently bypass user exclusions.
+        if matches!(key.as_slice(), b"core.excludesfile" | b"core.sparsecheckout" |
+            b"core.sparsecheckoutcone" | b"core.precomposeunicode" | b"status.showuntrackedfiles") {
+            allow_name_inventory = false;
+        }
         if key==b"core.autocrlf"{
             if explicit_false||value!=b"false"{return Err(PolicyError::Unsupported);}
             explicit_false=true;
@@ -63,7 +73,7 @@ pub(crate) fn check_config(records:&[u8])->Result<LocalPolicy,PolicyError>{
         }
     }
     if !explicit_false{return Err(PolicyError::Unsupported);}
-    Ok(LocalPolicy{filemode})
+    Ok(LocalPolicy{filemode, allow_name_inventory: allow_name_inventory && ignore_case_seen})
 }
 
 /// Require the exact raw path and one distinct result for every requested
@@ -138,6 +148,18 @@ mod tests{
             b"core.filemode\nfalse\0core.filemode\ntrue\0",b"core.filemode\n1\0"]{
             let mut config=CONFIG.to_vec();config.extend_from_slice(bad);
             assert!(matches!(check_config(&config),Err(PolicyError::Unsupported)));
+        }
+    }
+    #[test]
+    fn name_inventory_requires_explicit_case_policy_and_no_exclusion_overrides() {
+        assert!(!check_config(CONFIG).unwrap().allow_name_inventory);
+        let config = [CONFIG, b"core.ignorecase\nfalse\0"].concat();
+        assert!(check_config(&config).unwrap().allow_name_inventory);
+        for key in ["core.excludesfile", "core.sparsecheckout", "core.precomposeunicode",
+                    "status.showuntrackedfiles"] {
+            let mut changed = config.clone();
+            changed.extend_from_slice(format!("{key}\nvalue\0").as_bytes());
+            assert!(!check_config(&changed).unwrap().allow_name_inventory);
         }
     }
     #[test]

@@ -3,7 +3,32 @@ use gitdock_core::pb::{request::Action, response::Result as Reply, Cancel, Detai
     Hello, History, Open, PrepareHistoryIndex, Request, Response, StagedQuery, StagedChangeKind};
 use prost::Message;
 use std::{io::{Read, Write}, path::{Path, PathBuf}, process::{Child, Command, Stdio}};
-use tempfile::TempDir;
+mod support;
+use support::TempDir;
+
+#[path = "protocol/unstage.rs"]
+mod unstage;
+#[path = "protocol/workspace.rs"]
+mod workspace;
+
+fn workspace_fixture(format: &str) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    git(dir.path(), &["init", "-q", "--template=", "-b", "main", &format!("--object-format={format}")]);
+    for (key, value) in [("user.name", "Fixture"), ("user.email", "fixture@example.invalid"),
+        ("core.autocrlf", "false"), ("commit.gpgsign", "false")] {
+        git(dir.path(), &["config", key, value]);
+    }
+    dir
+}
+
+fn open_workspace(dir: &Path, cache: &Path) -> (Client, gitdock_core::pb::StagedList) {
+    let mut c = Client::in_temp(cache);
+    c.hello();
+    let Reply::Repository(repo) = c.open(dir, true) else { panic!("open") };
+    let Reply::Staged(list) = c.call(Action::Staged(StagedQuery { tree_id: repo.tree_id }))
+        else { panic!("staged summary") };
+    (c, list)
+}
 
 fn executable() -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join(
@@ -11,7 +36,11 @@ fn executable() -> PathBuf {
     )).find(|p| p.is_file()).expect("Git must be installed").canonicalize().unwrap()
 }
 fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
-    let output = Command::new(executable()).current_dir(dir)
+    let mut command = Command::new(executable());
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") { command.env_remove(key); }
+    }
+    let output = command.current_dir(dir)
         .args(["-c","maintenance.auto=false","-c","gc.auto=0"]).args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", if cfg!(windows) {"NUL"} else {"/dev/null"})
         .env("GIT_OPTIONAL_LOCKS", "0").output().unwrap();

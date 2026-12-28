@@ -1,5 +1,6 @@
 //! All Git mutations in this test occur in directories allocated by TempDir.
 //! No user path or production GitDock write API is involved.
+mod support;
 use gitdock_core::selection::{Binding, Blob, DisplayKind, EditId, Error, Intent, LineEnding, Side, Snapshot};
 use std::{io::Write, path::Path, process::{Command, Output, Stdio}};
 
@@ -58,7 +59,7 @@ fn init(root: &Path, format: &str, path: &str, old: &Blob) {
 }
 fn check_case(old: Blob, new: Blob, expected: Blob, intent: Intent,
     selected: impl Fn(EditId) -> bool, format: &str, path: &str) {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = support::TempDir::new().unwrap();
     let source = temp.path().join("source");
     std::fs::create_dir(&source).unwrap();
     let comparison = diff(&source, &old, &new);
@@ -119,7 +120,7 @@ fn real_git_index_verifies_unborn_crlf_eof_deletion_and_unstage() {
 
 #[test]
 fn refuses_stale_binding_bytes_invalid_ids_and_unsafe_eof() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = support::TempDir::new().unwrap();
     let old = text(b"old");
     let new = text(b"new");
     let bind = binding(Intent::Stage, "file");
@@ -147,7 +148,7 @@ fn rejects_binary_big_modes_unknown_diff_and_mismatched_context() {
     let bind = binding(Intent::Stage, "file");
     let old = text(b"a\nkeep\nold\n");
     let new = text(b"a\nkeep\nnew\n");
-    let temp = tempfile::tempdir().unwrap();
+    let temp = support::TempDir::new().unwrap();
     let patch = diff(temp.path(), &old, &new);
     let parse = |a: Blob, b: Blob, patch: &[u8]| Snapshot::parse(bind.clone(), a, b, patch).unwrap_err();
     assert_eq!(parse(text(b"a\0"), new.clone(), &patch), Error::Unsupported);
@@ -172,7 +173,7 @@ fn rejects_binary_big_modes_unknown_diff_and_mismatched_context() {
 
 #[test]
 fn paged_preview_keeps_raw_ids_line_numbers_endings_and_masking() {
-    let temp=tempfile::tempdir().unwrap();
+    let temp=support::TempDir::new().unwrap();
     let old=text(b"alpha \t\r\nkeep\npassword=fixture-before\r\nkeep2\nlast");
     let new=text(b"alpha\r\nkeep\npassword=fixture-after\r\nkeep2\nlast+");
     let bind=binding(Intent::Stage,"secret-path-fixture.txt");
@@ -231,7 +232,7 @@ fn paged_preview_keeps_raw_ids_line_numbers_endings_and_masking() {
 
 #[test]
 fn preview_masks_private_key_context_and_degrades_non_utf8_and_long_lines() {
-    let temp=tempfile::tempdir().unwrap();
+    let temp=support::TempDir::new().unwrap();
     let bind=binding(Intent::Unstage,"fixture");
     let old=text(b"-----BEGIN PRIVATE KEY-----\nabcde\n-----END PRIVATE KEY-----\n");
     let new=text(b"-----BEGIN PRIVATE KEY-----\nchanged\n-----END PRIVATE KEY-----\n");
@@ -252,7 +253,7 @@ fn preview_masks_private_key_context_and_degrades_non_utf8_and_long_lines() {
 
 #[test]
 fn commit_preview_intent_never_produces_write_plan() {
-    let temp=tempfile::tempdir().unwrap();
+    let temp=support::TempDir::new().unwrap();
     let old=text(b"old\n");let new=text(b"new\n");
     let bind=binding(Intent::ReadOnly,"fixture");
     let patch=diff(temp.path(),&old,&new);
