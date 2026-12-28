@@ -17,6 +17,19 @@
     "test": ["Linux 原生环境", "cargo test --locked --manifest-path core/Cargo.toml --lib worktree_capture::names"]
   },
   {
+    "id": "p0-02-ignore-win",
+    "title": "修复 Windows 忽略规则对照测试中的非法文件名",
+    "needs": ["p0-02-ignore"],
+    "write": ["core/src/worktree_capture/names.rs"],
+    "read": ["core/src/worktree_capture/names/ignore.rs", ".github/workflows/ci.yml"],
+    "next": "从 CI #41 的 write_name 错误 123 入手，区分可在各平台创建的文件名和只适用于 Unix 文件系统的样例。",
+    "accept": [
+      "Windows 上 SHA-1 和 SHA-256 都执行真实 Git 清单对照，覆盖转义、否定、中文路径和仓库快照不变。",
+      "保留 Unix 的字面星号、问号与尾随空格文件对照，以及所有平台的字节匹配测试。不跳过整项测试，不修改生产逻辑。"
+    ],
+    "test": ["Windows 与 Git", "cargo test --locked --manifest-path core/Cargo.toml --all-targets"]
+  },
+  {
     "id": "p0-03-receipt",
     "title": "用本地模拟远端演练首次发布丢回执",
     "needs": [],
