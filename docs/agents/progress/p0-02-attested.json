@@ -1,0 +1,9 @@
+{
+  "base": "643e7919c764861ddaca63f0ec10a96d762449a8343ff7bc6593ec87a71e5b4f",
+  "done": "已认领，尚未修改代码",
+  "tested": "未运行",
+  "next": "先确认 Linux 上有已核验的 Git 2.56.1 源码 tar 和静态构建依赖。缺少材料时保留阻塞原因，选择其他可做任务。检查被默认跳过的 attested_worktree_preview_from_static_build。",
+  "owner": "gork",
+  "claim": "dc0f7ddbb19136a9",
+  "state": "active"
+}
