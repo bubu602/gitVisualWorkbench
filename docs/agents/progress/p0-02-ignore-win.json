@@ -1,0 +1,9 @@
+{
+  "base": "12027fddd456981a36afd8910460d7d36117e77027bb9c79a026c0523f0bf123",
+  "done": "已认领，尚未修改代码",
+  "tested": "未运行",
+  "next": "从 CI #41 的 write_name 错误 123 入手，区分可在各平台创建的文件名和只适用于 Unix 文件系统的样例。",
+  "owner": "codex",
+  "claim": "e4c4e61cdfbea7bc",
+  "state": "active"
+}
