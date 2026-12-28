@@ -250,7 +250,8 @@ mod tests {
             }
         }
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, b"never open").unwrap();
+        fs::write(path, b"never open")
+            .unwrap_or_else(|err| panic!("cannot create fixture {:?}: {err}", String::from_utf8_lossy(key)));
     }
 
     #[test]
@@ -291,36 +292,50 @@ mod tests {
                     "\\*.esc\n!keep\\*.esc\n",
                 )).unwrap();
             fs::write(root.join("src/.gitignore"),
-                b"!/keep.skip\n*.txt\n!readme.txt\n!keep\\*.esc\nfoo\\ bar\nescaped\\ space\n").unwrap();
+                b"!/keep.skip\n!/keep\\ space.skip\n*.txt\n!readme.txt\n!keep\\*.esc\nfoo\\ bar\nescaped\\ space\n").unwrap();
             git(&["add", "--", ".gitignore", "src/.gitignore"]);
             let tracked = HashSet::from([b".gitignore".to_vec(), b"src/.gitignore".to_vec()]);
-            let keys: Vec<&[u8]> = vec![
+            let keys: &[&[u8]] = &[
                 b"allow.local", b"private/keep", b"private/no", b"private/inner/item", b"hide.local",
                 b"target/ignored", b"src/target/visible", b"logs/tmp1", b"logs/a/b/tmp2", b"logs/a/tmp",
                 b"src/keep.skip", b"src/sub/keep.skip", b"src/other.skip", b"src/main.txt", b"src/readme.txt",
                 "src/中文.log".as_bytes(), b"keep.log", b"docs/keep.log", "docs/中文.txt".as_bytes(), b"#secret",
-                b"visible", b"foo bar", b"src/foo bar", b"*.txt", b"star.txt", b"?.x", b"q.x", b"literal*star",
-                b"keep ", b"keep", b"trail", b"trail ", b"!bang", b"[ab]", "中文 名".as_bytes(), "中文名".as_bytes(),
-                b"my dir/nested", b"anchored space", b"src/anchored space", b"*.esc", b"keep*.esc",
-                b"src/keep*.esc", b"src/escaped space", b"src/visible.txt",
+                b"visible", b"foo bar", b"src/foo bar", b"star.txt", b"q.x", b"literalXstar",
+                b"keep", b"trail", b"!bang", b"[ab]", "中文 名".as_bytes(), "中文名".as_bytes(),
+                b"my dir/nested", b"anchored space", b"src/anchored space", b"src/escaped space",
+                b"src/visible.txt", b"src/keep space.skip", b"src/hide space.skip",
             ];
             for key in keys {
+                write_name(&root, key);
+            }
+            // Win32 rejects '*' and '?' and can alias trailing spaces. The byte-level
+            // matcher tests in ignore.rs exercise those literals on every platform.
+            #[cfg(unix)]
+            for key in [b"*.txt".as_slice(), b"?.x", b"literal*star", b"keep ", b"trail ",
+                        b"*.esc", b"keep*.esc", b"src/keep*.esc"] {
                 write_name(&root, key);
             }
             let before = snapshot(&root);
             let expected = git(&["ls-files", "--others", "--exclude-standard", "-z"]);
             let mut names: Vec<_> = expected.split(|b| *b == 0).filter(|s| !s.is_empty()).map(<[u8]>::to_vec).collect();
             names.sort();
-            assert!(names.contains(&b"src/keep.skip".to_vec()));
-            assert!(!names.contains(&b"private/no".to_vec()));
-            assert!(names.contains(&b"keep*.esc".to_vec()));
-            assert!(!names.contains(&b"*.esc".to_vec()));
-            assert!(names.contains(&"src/keep*.esc".as_bytes().to_vec()));
-            assert!(!names.contains(&b"foo bar".to_vec()));
-            assert!(names.contains(&b"trail ".to_vec()));
-            assert!(!names.contains(&b"trail".to_vec()));
-            assert!(names.contains(&b"keep".to_vec()));
-            assert!(!names.contains(&b"keep ".to_vec()));
+            let visible = |key: &[u8]| names.iter().any(|name| name == key);
+            assert!(visible(b"src/keep.skip"));
+            assert!(!visible(b"private/no"));
+            assert!(visible(b"src/keep space.skip"));
+            assert!(!visible(b"src/hide space.skip"));
+            assert!(!visible(b"foo bar"));
+            assert!(visible(b"star.txt") && visible(b"q.x") && visible(b"literalXstar"));
+            assert!(!visible(b"trail"));
+            assert!(visible(b"keep"));
+            #[cfg(unix)]
+            {
+                assert!(!visible(b"*.txt") && !visible(b"?.x") && !visible(b"literal*star"));
+                assert!(visible(b"keep*.esc") && visible(b"src/keep*.esc"));
+                assert!(!visible(b"*.esc"));
+                assert!(visible(b"trail "));
+                assert!(!visible(b"keep "));
+            }
             let run = || collect(&reader, &meta, &home, &tracked, true, &cancel);
             assert_eq!(run().unwrap(), names, "{object_format}");
             assert_eq!(snapshot(&root), before);
