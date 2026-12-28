@@ -1,9 +1,9 @@
 {
   "base": "3f6f0a55211ce0c80492fbc6406a4bdec10a214620fe38fb8412b3284ba168ed",
-  "done": "已认领，尚未修改代码",
-  "tested": "未运行",
-  "next": "从 Rule::parse 和 explicit_repository_ignores_match_git_without_opening_untracked_files 入手。先用临时 Git 仓库对照转义空格、字面星号、问号和反斜杠，再扩展有限语法。",
+  "done": "忽略规则现支持反斜杠转义：空格、字面 * ? \\ # ! 及其他被引用字节；尾随空格仅在未转义时剥离。Rule::parse 将模式编译为字面量与通配符，否定、目录、锚定、** 路径段保持原优先级。names 对照测试覆盖根/子目录、中文路径、尾随空格和 SHA-1/SHA-256，并核对仓库字节与 mtime 不变。",
+  "tested": "Linux x86_64；Git 2.43.0；Rust 1.101.0。执行 cargo test --locked --manifest-path core/Cargo.toml --lib worktree_capture::names：4 通过、0 失败。python3 tools/tasks.py check --fetch 范围通过。未测 Qt、Windows/macOS、Git 2.45+/2.56.1 固定安装、完整 core 套件与生产安装。",
+  "next": "集成者复核转义子集与 Git 对照；字符组、悬空转义和未成段的 ** 仍拒绝。下游 p0-02-attested 仍待本任务合入 dev。",
   "owner": "gork",
   "claim": "4116eed60ec0b35b",
-  "state": "active"
+  "state": "review"
 }
