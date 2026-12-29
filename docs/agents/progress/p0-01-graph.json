@@ -1,8 +1,8 @@
 {
   "base": "2bacf76cafa785eb183fb572ff22e54a3e0bfa08a8aae6c752f7c992638f539c",
-  "done": "已认领，尚未修改代码",
-  "tested": "未运行",
-  "next": "扩展 topologyAcrossBatches 和 topologyBudget。用相同的多父合并、交叉合并和多根 DAG，在不同页边界加载并逐行对照 GraphRow。",
+  "done": "构造 10 个提交的多父、交叉合并和多根历史，按 40/64 位十六进制对象 ID 各验证 512 种分页，逐行核对节点、连线和顺序。覆盖 200 条分页、5,000 行和 32 车道上限、两种超限降级、重置及选区。HistoryModel::append 按核心完整 ID 和子先父后的拓扑顺序整批校验，失败不插入或更改车道。未修改布局算法、Git 读取或协议。",
+  "tested": "Windows Qt 6.12.1 offscreen。首轮 history_model 测试复现 18 例失败，模型接受不合法的对象 ID、父引用及跨页混用格式。合法拓扑、预算和行数上限通过。已补充首批校验与修复，待复测。",
+  "next": "用任务清单指定命令构建并运行 history_model，核实拒绝前后的选区和后续有效页，完成后仅推任务分支交付。",
   "owner": "codex",
   "claim": "8a6d038e5c0cf787",
   "state": "active"

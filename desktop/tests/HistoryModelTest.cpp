@@ -4,11 +4,68 @@
 #include "FilePreviewModel.h"
 #include "WorktreePreviewPane.h"
 #include <QCheckBox>
+#include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QTableView>
 #include <QTableWidget>
+#include <initializer_list>
+
+Q_DECLARE_METATYPE(gitdock::v1::HistoryBatch)
+
+namespace {
+using Batch = gitdock::v1::HistoryBatch;
+
+std::string objectId(int number, int width) {
+    // Every ID deliberately shares its displayed eight-character prefix.
+    return QByteArray::number(number, 16).rightJustified(width, '0').toStdString();
+}
+
+gitdock::v1::Revision *addCommit(Batch &batch, int width, int number,
+                                std::initializer_list<int> parents = {}) {
+    auto *commit = batch.add_revisions();
+    commit->set_oid(objectId(number, width));
+    for (int parent : parents) commit->add_parents(objectId(parent, width));
+    return commit;
+}
+
+Batch mergeHistory(int width) {
+    Batch batch;
+    addCommit(batch, width, 1, {2, 3, 4}); // Three parents.
+    addCommit(batch, width, 2, {5, 6});
+    addCommit(batch, width, 3, {6, 5});    // Criss-cross merge bases.
+    addCommit(batch, width, 4, {5, 8});    // One existing lane, one new.
+    addCommit(batch, width, 5, {9});
+    addCommit(batch, width, 6, {9});
+    addCommit(batch, width, 7, {10});      // Disconnected tip while 9 and 8 are pending.
+    for (int root : {8, 9, 10}) addCommit(batch, width, root);
+    batch.set_next_offset(batch.revisions_size());
+    return batch;
+}
+
+Batch page(const Batch &source, int first, int count) {
+    Batch result;
+    for (int i = first; i < first + count; ++i)
+        *result.add_revisions() = source.revisions(i);
+    result.set_next_offset(first + count);
+    result.set_has_more(first + count < source.revisions_size());
+    return result;
+}
+
+void compareGraph(const HistoryModel &actual, const HistoryModel &expected) {
+    QCOMPARE(actual.rowCount(), expected.rowCount());
+    QCOMPARE(actual.widestLane(), expected.widestLane());
+    QCOMPARE(actual.degraded(), expected.degraded());
+    for (int i = 0; i < actual.rowCount(); ++i) {
+        QVERIFY(actual.graph(i) && expected.graph(i) && actual.revision(i) && expected.revision(i));
+        QVERIFY(actual.revision(i)->SerializeAsString() == expected.revision(i)->SerializeAsString());
+        QCOMPARE(actual.graph(i)->node, expected.graph(i)->node);
+        QCOMPARE(actual.graph(i)->edges, expected.graph(i)->edges);
+        QCOMPARE(actual.graph(i)->degraded, expected.graph(i)->degraded);
+    }
+}
+}
 
 class HistoryModelTest : public QObject {
     Q_OBJECT
@@ -226,20 +283,121 @@ private slots:
         QVERIFY(!files->isRowHidden(0) && !files->isRowHidden(1) && !files->isRowHidden(2));
     }
     void topologyAcrossBatches() {
-        HistoryModel m;
-        gitdock::v1::HistoryBatch batch;
-        auto *r=batch.add_revisions();r->set_oid("a");r->add_parents("b");r->add_parents("c");
-        auto *b=batch.add_revisions();b->set_oid("b");b->add_parents("d");
-        QVERIFY(m.append(batch));QCOMPARE(m.rowCount(),2);
-        QCOMPARE(m.graph(0)->node,0);QCOMPARE(m.graph(1)->node,0);
-        gitdock::v1::HistoryBatch next;
-        auto *c=next.add_revisions();c->set_oid("c");c->add_parents("d");
-        next.add_revisions()->set_oid("d");
-        QVERIFY(m.append(next));QCOMPARE(m.rowCount(),4);
-        QCOMPARE(m.graph(2)->node,1);QCOMPARE(m.graph(3)->node,0);
-        QVERIFY(!m.append(next));QCOMPARE(m.rowCount(),4);
-        m.clear();QCOMPARE(m.rowCount(),0);
+        // Pin the actual paths too: comparing two executions alone would miss
+        // an identical but invented edge in both. -1 is the current node.
+        const QVector<GraphRow> expected{
+            {0, {{-1,0}, {-1,1}, {-1,2}}},
+            {0, {{0,-1}, {1,2}, {2,3}, {-1,0}, {-1,1}}},
+            {2, {{0,0}, {1,1}, {2,-1}, {3,2}, {-1,1}, {-1,0}}},
+            {2, {{0,0}, {1,1}, {2,-1}, {-1,0}, {-1,2}}},
+            {0, {{0,-1}, {1,1}, {2,2}, {-1,0}}},
+            {1, {{0,0}, {1,-1}, {2,1}, {-1,0}}},
+            {2, {{0,0}, {1,1}, {-1,2}}},
+            {1, {{0,0}, {1,-1}, {2,1}}},
+            {0, {{0,-1}, {1,0}}},
+            {0, {{0,-1}}}
+        };
+        for (int width : {40, 64}) {
+            const auto history = mergeHistory(width);
+            const int count = history.revisions_size();
+            HistoryModel single;
+            QVERIFY(single.append(history));
+            QCOMPARE(single.rowCount(), expected.size());
+            QCOMPARE(single.widestLane(), 4);
+            QVERIFY(!single.degraded());
+            for (int i = 0; i < count; ++i) {
+                const auto *row = single.graph(i);
+                QVERIFY(row && !row->degraded);
+                QCOMPARE(row->node, expected[i].node);
+                QCOMPARE(row->edges, expected[i].edges);
+                QVERIFY(single.revision(i)->oid() == objectId(i + 1, width));
+            }
+            // Each bit marks a page break in one of the nine gaps.
+            for (int cuts = 0; cuts < (1 << (count - 1)); ++cuts) {
+                HistoryModel paged;
+                int first = 0;
+                for (int end = 1; end <= count; ++end) {
+                    if (end < count && !(cuts & (1 << (end - 1)))) continue;
+                    QVERIFY(paged.append(page(history, first, end - first)));
+                    QCOMPARE(paged.rowCount(), end);
+                    first = end;
+                }
+                compareGraph(paged, single);
+                if (QTest::currentTestFailed()) return;
+            }
+        }
     }
+    void topologyFirstPageSetsFormatOnlyOnSuccess() {
+        HistoryModel model;
+        QSignalSpy inserting(&model, &QAbstractItemModel::rowsAboutToBeInserted);
+        QVERIFY(model.append(Batch{}));
+        QVERIFY(!model.append(mergeHistory(8)));
+        auto mixed = mergeHistory(40);
+        mixed.mutable_revisions(9)->set_oid(objectId(10, 64));
+        QVERIFY(!model.append(mixed));
+        QVERIFY(inserting.isEmpty());
+        QCOMPARE(model.rowCount(), 0);
+        QCOMPARE(model.widestLane(), 1);
+        QVERIFY(!model.degraded());
+        QVERIFY(model.append(mergeHistory(64)));
+        QVERIFY(model.append(Batch{}));
+        QCOMPARE(inserting.size(), 1);
+        QCOMPARE(model.rowCount(), 10);
+        QCOMPARE(model.widestLane(), 4);
+    }
+
+    void topologyRejectsInvalidPage_data() {
+        QTest::addColumn<int>("width");
+        QTest::addColumn<Batch>("badPage");
+        for (int width : {40, 64}) {
+            const int other = width == 40 ? 64 : 40;
+            const auto history = mergeHistory(width);
+            const auto badLast = [&](const char *name, auto change) {
+                auto batch = page(history, 2, 2);
+                change(*batch.mutable_revisions(1));
+                QTest::addRow("%d-%s", width, name) << width << batch;
+            };
+            badLast("duplicate-loaded", [&](auto &r) { r.set_oid(objectId(1, width)); });
+            badLast("duplicate-in-page", [&](auto &r) { r.set_oid(objectId(3, width)); });
+            badLast("missing-id", [](auto &r) { r.clear_oid(); });
+            badLast("non-hex-id", [&](auto &r) { r.set_oid(std::string(width, 'x')); });
+            badLast("abbreviated-id", [](auto &r) { r.set_oid("12345678"); });
+            badLast("empty-parent", [](auto &r) { r.set_parents(0, ""); });
+            badLast("non-hex-parent", [&](auto &r) { r.set_parents(0, std::string(width, 'g')); });
+            badLast("mixed-parent-width", [&](auto &r) { r.set_parents(0, objectId(5, other)); });
+            badLast("self-parent", [](auto &r) { r.set_parents(0, r.oid()); });
+            badLast("parent-already-loaded", [&](auto &r) { r.set_parents(0, objectId(1, width)); });
+            badLast("parent-earlier-in-page", [&](auto &r) { r.set_parents(0, objectId(3, width)); });
+            QTest::addRow("%d-other-format", width) << width << page(mergeHistory(other), 2, 2);
+        }
+    }
+
+    void topologyRejectsInvalidPage() {
+        QFETCH(int, width);
+        QFETCH(Batch, badPage);
+        const auto history = mergeHistory(width);
+        HistoryModel model, reference;
+        QVERIFY(model.append(page(history, 0, 2)));
+        QVERIFY(reference.append(page(history, 0, 2)));
+        QItemSelectionModel selection(&model);
+        const QPersistentModelIndex selected(model.index(1, 3));
+        selection.setCurrentIndex(selected, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        QSignalSpy inserting(&model, &QAbstractItemModel::rowsAboutToBeInserted);
+        QSignalSpy resetting(&model, &QAbstractItemModel::modelAboutToBeReset);
+        QVERIFY(!model.append(badPage));
+        QVERIFY(inserting.isEmpty() && resetting.isEmpty());
+        QVERIFY(selected.isValid() && selection.currentIndex() == selected && selection.isSelected(selected));
+        compareGraph(model, reference);
+        // Append the valid remainder to expose any partially recorded IDs or
+        // changes to the four pending lanes of the rejected page.
+        const auto rest = page(history, 2, history.revisions_size() - 2);
+        QVERIFY(model.append(rest));
+        QVERIFY(reference.append(rest));
+        compareGraph(model, reference);
+        QCOMPARE(inserting.size(), 1);
+        QVERIFY(selection.isSelected(selected));
+    }
+
     void previewAnchorsAcrossPagesLayoutsAndFilter() {
         FilePreviewModel model;
         gitdock::v1::FilePreview first;first.set_snapshot_id(std::string(64,'a'));first.set_total_edits(3);
@@ -412,11 +570,111 @@ private slots:
         QVERIFY(!model.draftSuspended());QVERIFY(!model.resumeDraft(response));
         QCOMPARE(model.selection().removed,0);
     }
+    void topologyPageAndRowLimits() {
+        QCOMPARE(HistoryModel::Limit, 5000);
+        for (int width : {40, 64}) {
+            Batch history;
+            for (int i = 1; i <= 199; ++i)
+                addCommit(history, width, 1000 + i, {i == 199 ? 1 : 1001 + i});
+            const auto merges = mergeHistory(width);
+            for (const auto &commit : merges.revisions()) *history.add_revisions() = commit;
+            for (int i = history.revisions_size(); i <= HistoryModel::Limit; ++i)
+                addCommit(history, width, 10000 + i, {10001 + i});
+
+            HistoryModel model, reference;
+            QVERIFY(!model.append(page(history, 0, 201)));
+            QCOMPARE(model.rowCount(), 0);
+            QVERIFY(model.append(page(history, 0, 200))); // Break just after the three-parent merge.
+            QItemSelectionModel selection(&model);
+            const QPersistentModelIndex selected(model.index(199, 3));
+            selection.setCurrentIndex(selected, QItemSelectionModel::ClearAndSelect);
+            QVERIFY(model.append(page(history, 200, merges.revisions_size() - 1)));
+            QVERIFY(reference.append(page(history, 0, 199)));
+            QVERIFY(reference.append(page(history, 199, merges.revisions_size())));
+            compareGraph(model, reference);
+
+            while (model.rowCount() < HistoryModel::Limit - 1) {
+                const int count = qMin(200, HistoryModel::Limit - 1 - model.rowCount());
+                QVERIFY(model.append(page(history, model.rowCount(), count)));
+            }
+            QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+            QVERIFY(!model.append(page(history, HistoryModel::Limit - 1, 2)));
+            QVERIFY(inserted.isEmpty());
+            QCOMPARE(model.rowCount(), HistoryModel::Limit - 1);
+            QVERIFY(model.append(page(history, HistoryModel::Limit - 1, 1)));
+            QVERIFY(!model.append(page(history, HistoryModel::Limit, 1)));
+            QCOMPARE(inserted.size(), 1);
+            QCOMPARE(model.rowCount(), HistoryModel::Limit);
+            QCOMPARE(model.widestLane(), 4);
+            QVERIFY(!model.degraded() && !model.graph(HistoryModel::Limit));
+            QVERIFY(model.revision(HistoryModel::Limit - 1)->oid() == history.revisions(HistoryModel::Limit - 1).oid());
+            QVERIFY(selected.isValid() && selection.currentIndex() == selected && selection.isSelected(selected));
+            QCOMPARE(model.nextMatch(QString::fromStdString(objectId(1, width)), -1), 199);
+        }
+    }
+
     void topologyBudget() {
-        HistoryModel m; gitdock::v1::HistoryBatch b;
-        auto *r=b.add_revisions();r->set_oid("head");
-        for(int i=0;i<33;++i) r->add_parents(std::to_string(i));
-        QVERIFY(m.append(b));QVERIFY(m.degraded());QVERIFY(m.graph(0)->degraded);
+        QCOMPARE(HistoryModel::LaneLimit, 32);
+        for (int width : {40, 64}) {
+            Batch head, roots;
+            auto *merge = addCommit(head, width, 1);
+            for (int i = 2; i <= HistoryModel::LaneLimit + 1; ++i) {
+                merge->add_parents(objectId(i, width));
+                addCommit(roots, width, i);
+            }
+            HistoryModel exact;
+            QVERIFY(exact.append(head));
+            QVERIFY(exact.append(roots));
+            QVERIFY(!exact.degraded());
+            QCOMPARE(exact.widestLane(), 32);
+            QCOMPARE(exact.graph(0)->edges.size(), 32);
+            for (int i = 1; i <= 32; ++i) {
+                QCOMPARE(exact.graph(i)->node, 0);
+                QCOMPARE(exact.graph(i)->edges.size(), 33 - i);
+                QCOMPARE(exact.graph(i)->edges.first(), qMakePair(0, -1));
+            }
+
+            for (bool newTip : {false, true}) {
+                HistoryModel model;
+                QVERIFY(model.append(head));
+                QItemSelectionModel selection(&model);
+                const QPersistentModelIndex selected(model.index(0, 1));
+                selection.setCurrentIndex(selected, QItemSelectionModel::ClearAndSelect);
+                Batch overflow;
+                if (newTip) addCommit(overflow, width, 34);
+                else addCommit(overflow, width, 2, {34, 35});
+                QVERIFY(model.append(overflow));
+                QVERIFY(model.degraded() && model.graph(1)->degraded);
+                QVERIFY(!model.graph(0)->degraded);
+                QCOMPARE(model.graph(0)->edges, exact.graph(0)->edges);
+                QCOMPARE(model.widestLane(), 32);
+                QVERIFY(model.graph(1)->edges.isEmpty());
+                QVERIFY(!model.append(overflow));
+                QVERIFY(model.append(page(roots, 1, 1)));
+                QVERIFY(model.graph(2)->degraded && model.graph(2)->edges.isEmpty());
+                QVERIFY(model.revision(2)->oid() == objectId(3, width));
+                QVERIFY(selection.isSelected(selected));
+
+                model.clear();
+                QCOMPARE(model.rowCount(), 0);
+                QCOMPARE(model.widestLane(), 1);
+                QVERIFY(!model.degraded() && !model.graph(0) && !model.revision(0));
+                QVERIFY(!selected.isValid() && !selection.currentIndex().isValid() && !selection.hasSelection());
+                QVERIFY(model.append(mergeHistory(width))); // Old IDs and lanes must be reusable.
+                HistoryModel fresh;
+                QVERIFY(fresh.append(mergeHistory(width)));
+                compareGraph(model, fresh);
+                model.clear();
+                QVERIFY(model.append(mergeHistory(width == 40 ? 64 : 40)));
+                QVERIFY(!model.degraded());
+                QCOMPARE(model.graph(0)->edges.size(), 3);
+            }
+            // Keep the original single-row overflow case as well.
+            merge->add_parents(objectId(34, width));
+            HistoryModel wide;
+            QVERIFY(wide.append(head));
+            QVERIFY(wide.degraded() && wide.graph(0)->degraded && wide.graph(0)->edges.isEmpty());
+        }
     }
 };
 QTEST_MAIN(HistoryModelTest)
