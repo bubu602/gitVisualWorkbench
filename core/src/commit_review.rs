@@ -6,6 +6,34 @@ use sha2::{Digest,Sha256};
 
 type Result<T> = std::result::Result<T,Failure>;
 const MSG_MAX:usize=4096;
+pub(crate) const SCAN_FILES:usize=32;
+pub(crate) const SCAN_FILE_BYTES:usize=128*1024;
+pub(crate) const SCAN_TOTAL_BYTES:usize=1024*1024;
+
+#[derive(Debug,Eq,PartialEq)]
+pub(crate) enum ContentHint { Clear, Suspect, Unchecked }
+
+/// A deliberately small set of common markers, not a secret scanner or a
+/// statement of safety. Only bounded UTF-8 input; never return a matched value.
+pub(crate) fn content_hint(bytes:&[u8])->ContentHint {
+    if bytes.len()>SCAN_FILE_BYTES || bytes.contains(&0) || std::str::from_utf8(bytes).is_err(){return ContentHint::Unchecked;}
+    let lower=bytes.to_ascii_lowercase();
+    for marker in [b"-----begin private key-----".as_slice(),b"-----begin rsa private key-----",b"-----begin openssh private key-----",
+        b"-----begin ec private key-----",b"-----begin encrypted private key-----",b"password=",b"password =",b"api_key=",b"api_key =",
+        b"apikey=",b"token=",b"secret=",b"authorization: bearer ",b"github_pat_",b"ghp_"] {
+        if lower.windows(marker.len()).any(|part|part==marker){return ContentHint::Suspect;}
+    }
+    ContentHint::Clear
+}
+
+pub(crate) fn record_content(result:&mut CommitReview,row:u32,hint:ContentHint){
+    let kind=match hint {
+        ContentHint::Clear=>{result.content_scanned+=1;return;},
+        ContentHint::Suspect=>{result.content_scanned+=1;Kind::CommitReviewSensitiveContent},
+        ContentHint::Unchecked=>{result.content_unchecked+=1;Kind::CommitReviewContentUnchecked},
+    };
+    result.issues.push(CommitReviewIssue{kind:kind as i32,file_index:row});
+}
 
 pub(crate) fn validate_message(message:&str)->Result<()> {
     if message.trim().is_empty() || message.len()>MSG_MAX ||
@@ -36,6 +64,7 @@ pub(crate) fn review(list:&StagedList,message:&str,sequence:bool)->Result<Commit
     let mut note=|kind:Kind,file_index:u32|issues.push(CommitReviewIssue{kind:kind as i32,file_index});
     if list.files.is_empty(){note(Kind::CommitReviewEmpty,0);}
     if sequence{note(Kind::CommitReviewSequence,0);}
+    if content_hint(message.as_bytes())==ContentHint::Suspect{note(Kind::CommitReviewSensitiveMessage,0);}
     for (i,file) in list.files.iter().enumerate(){
         let row=(i+1) as u32;
         if file.kind==StagedChangeKind::StagedUnmerged as i32 {note(Kind::CommitReviewConflict,row);}
@@ -47,7 +76,7 @@ pub(crate) fn review(list:&StagedList,message:&str,sequence:bool)->Result<Commit
         d.update((value.len() as u64).to_be_bytes());d.update(value);
     }
     Ok(CommitReview{tree_id:list.tree_id.clone(),staged_snapshot_id:list.snapshot_id.clone(),head_oid:list.head_oid.clone(),
-        file_count:list.files.len() as u32,first_commit:list.head_oid.is_empty(),issues,draft_digest:format!("{:x}",d.finalize())})
+        file_count:list.files.len() as u32,first_commit:list.head_oid.is_empty(),issues,draft_digest:format!("{:x}",d.finalize()),content_scanned:0,content_unchecked:0})
 }
 
 #[cfg(test)]
@@ -61,6 +90,15 @@ mod tests {
         for name in [b"README.md".as_slice(),b"secrets-guide.md",b".envish",b"public.key.txt",b"a/id_rsa.pub"]{
             assert!(!sensitive_name(name));
         }
+    }
+    #[test]
+    fn content_hints_only_classify_bounded_text_and_never_reveal_values(){
+        assert_eq!(content_hint(b"ordinary text\n"),ContentHint::Clear);
+        assert_eq!(content_hint(b"API_KEY=fixture-only"),ContentHint::Suspect);
+        assert_eq!(content_hint(b"-----BEGIN PRIVATE KEY-----\nfixture-only"),ContentHint::Suspect);
+        assert_eq!(content_hint(b"a\0b"),ContentHint::Unchecked);
+        assert_eq!(content_hint(&[0xff]),ContentHint::Unchecked);
+        assert_eq!(content_hint(&vec![b'x';SCAN_FILE_BYTES+1]),ContentHint::Unchecked);
     }
     #[test]
     fn draft_input_limits_do_not_strip_or_echo(){

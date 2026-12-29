@@ -41,3 +41,7 @@
 CI #25：Linux/Windows 新核心测试及独立 SQL fault probe 通过；macOS 编译成功，但 SQLite 文件打开返回扩展错误 1550（CANTOPEN_SYMLINK），临时目录含系统 /var → /private/var 路径别名。修订仅规范化已批准的父目录，不解析 DB 文件本身，Unix 确认父目录当前 UID 和 0700 隔离权限，仍保留 SQLITE_OPEN_NOFOLLOW、最终文件/链接拒绝及未知 schema 拒绝。新增父目录别名与最终文件链接拒绝的测试；需新 CI 验证，生产 Windows 持久目录 ACL 认证仍未接入。
 
 [CI #26](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51874251814)：三平台 Rust 核心测试成功；Windows/Linux/macOS 的任务账本单元、真实核心测试进程强杀后重开、独立 SQLite SQL fault probe 通过。macOS 父目录规范化修复有效，仍未接入真实 Git 执行事务。
+
+## 首次提交的独立临时仓演练（冲刺）
+
+`core/tests/commit_receipt.rs` 使用新建临时 SHA-1/SHA-256 仓库及私有账本，在独立对象库预先生成确定性根提交对象，运用实际 `git commit` 模拟丢回执后只核对完整身份、树及逻辑索引；并以缺身份、测试专用失败钩子和缺签名程序验证不会发布或重放。独立的 `update-ref` 预期零值 CAS 证明另一进程创建同一引用后旧候选不能覆盖。该演练不包含生产身份、钩子允许策略、物理持久性、私有目录注册或任务证据存储完整性；核心和桌面 IPC 仍为只读，禁止以 fixture 成功开放用户仓库写入。

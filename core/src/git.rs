@@ -1435,10 +1435,42 @@ impl Git {
             Ok(present)
         };
         let observed=sequence()?;
-        let result=crate::commit_review::review(&cap.list,&q.message,observed)?;
+        let mut result=crate::commit_review::review(&cap.list,&q.message,observed)?;
+        self.review_commit_content(&cap,&mut result,&cancel).await?;
         self.verify_staged_capture(ctx,&cap,&cancel).await?;
         if sequence()?!=observed {return Err(failure(ErrorCode::StaleContext,"Git 操作序列已变化，请刷新并重新复核"));}
         Ok(result)
+    }
+
+    /// Inspect only exact staged blob IDs already obtained from the private
+    /// snapshot. No worktree reads, conversions, or blob data in the response.
+    async fn review_commit_content(&self,cap:&StagedCapture,result:&mut crate::pb::CommitReview,
+        cancel:&Cancel)->Result<()> {
+        use crate::commit_review::{self,ContentHint};
+        let started=Instant::now();let mut attempts=0usize;let mut remaining=commit_review::SCAN_TOTAL_BYTES;
+        for (i,file) in cap.list.files.iter().enumerate() {
+            if *cancel.borrow(){return Err(canceled());}
+            let conflict=file.kind==StagedChangeKind::StagedUnmerged as i32;
+            if file.new_mode==0 && !conflict {continue;}
+            let mut hint=ContentHint::Unchecked;
+            if !conflict && matches!(file.new_mode,0o100644|0o100755) && remaining>0 &&
+                attempts<commit_review::SCAN_FILES && started.elapsed()<Duration::from_secs(12) &&
+                file.new_oid.bytes().any(|b|b!=b'0') {
+                attempts+=1;
+                let limit=remaining.min(commit_review::SCAN_FILE_BYTES);
+                match self.preview_blob_bounded(cap.scratch.path(),file.new_mode,&file.new_oid,limit,cancel).await {
+                    Ok(selection::Blob::Regular{bytes,..})=>{
+                        remaining=remaining.checked_sub(bytes.len()).ok_or_else(limited)?;
+                        hint=commit_review::content_hint(&bytes);
+                    },
+                    Ok(selection::Blob::Missing)=>{},
+                    Err(e) if matches!(ErrorCode::try_from(e.code),Ok(ErrorCode::ResourceLimit|ErrorCode::Unsupported|ErrorCode::GitFailed))=>{},
+                    Err(e)=>return Err(e),
+                }
+            }
+            commit_review::record_content(result,(i+1) as u32,hint);
+        }
+        Ok(())
     }
 
     fn validate_staged_page(q: &StagedPreviewQuery) -> Result<()> {

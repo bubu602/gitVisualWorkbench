@@ -137,26 +137,26 @@ private slots:
     }
 
     void commitReviewShowsSensitiveHintAndNeverWrites() {
-        QVERIFY(write(".env", "FIXTURE=true\n"));QVERIFY(git({"add","--",".env"}));
+        QVERIFY(write(".env", "FIXTURE=true\n"));QVERIFY(write("notes.txt", "token=fixture-only\n"));QVERIFY(git({"add","--",".env","notes.txt"}));
         const auto before=read(".git/index");const auto headBefore=read(".git/refs/heads/main");
         MainWindow window;window.show();window.activateWindow();
         window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
         QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
         window.workspaceNav_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);
         QVERIFY(window.commitReview_->isEnabled());
-        bool entered=false,received=false,hinted=false;QTimer timer;timer.setInterval(10);
+        bool entered=false,received=false,hinted=false,contentHinted=false;QTimer timer;timer.setInterval(10);
         connect(&timer,&QTimer::timeout,&window,[&]{
             if(auto *input=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())){
                 entered=true;input->setTextValue("fixture draft");input->accept();return;
             }
             auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
             auto *list=dialog->findChild<QListWidget*>();received=list!=nullptr;
-            if(list)for(int i=0;i<list->count();++i)if(list->item(i)->text().contains(".env"))hinted=true;
+            if(list)for(int i=0;i<list->count();++i){if(list->item(i)->text().contains(".env"))hinted=true;if(list->item(i)->text().contains("notes.txt"))contentHinted=true;}
             dialog->reject();
         });
         timer.start();window.commitReview_->click();
         QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&received,30000);timer.stop();
-        QVERIFY(entered&&hinted);QCOMPARE(window.commitMessageDraft_,QString("fixture draft"));
+        QVERIFY(entered&&hinted&&contentHinted);QCOMPARE(window.commitMessageDraft_,QString("fixture draft"));
         QCOMPARE(read(".git/index"),before);QCOMPARE(read(".git/refs/heads/main"),headBefore);
         QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));QCOMPARE(read(".env"),QByteArray("FIXTURE=true\n"));
     }

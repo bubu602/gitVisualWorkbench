@@ -153,6 +153,9 @@ enum CommitReviewIssueKind {
   COMMIT_REVIEW_SPECIAL_MODE = 3;
   COMMIT_REVIEW_SENSITIVE_NAME = 4;
   COMMIT_REVIEW_SEQUENCE = 5;
+  COMMIT_REVIEW_SENSITIVE_CONTENT = 6;
+  COMMIT_REVIEW_CONTENT_UNCHECKED = 7;
+  COMMIT_REVIEW_SENSITIVE_MESSAGE = 8;
 }
 message CommitReviewIssue {
   CommitReviewIssueKind kind = 1;
@@ -165,6 +168,8 @@ message CommitReview {
   repeated CommitReviewIssue issues = 6;
   // Check digest of the draft only; never consumable as an execution permit.
   string draft_digest = 7;
+  // Small UTF-8 blobs inspected / candidate blobs not inspected; deletions are excluded.
+  uint32 content_scanned = 8; uint32 content_unchecked = 9;
 }
 // Inventory of index entries. It makes no claim about
 // unstaged changes, ignored paths, or the cleanliness of a worktree.

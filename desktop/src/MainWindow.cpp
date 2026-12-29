@@ -1044,7 +1044,7 @@ void MainWindow::reviewCommit() {
     const auto snapshot=stagedList_.snapshot_id();const auto tree=repo_.tree_id();
     bool ok=false;
     const auto message=QInputDialog::getMultiLineText(this,tr("提交说明草稿（只读）"),
-        tr("输入拟提交的说明。此步骤只重新核对暂存快照与可能需要复查的文件名，不执行提交、钩子或签名。"),commitMessageDraft_,&ok);
+        tr("输入拟提交的说明。此步骤只重新核对暂存快照、可能敏感的文件名和有限文本标记，不执行提交、钩子或签名。"),commitMessageDraft_,&ok);
     if(!ok||!hasRepo_||active_||pages_->currentWidget()!=workspacePage_||
         tree!=repo_.tree_id()||snapshot!=stagedList_.snapshot_id())return;
     commitMessageDraft_=message;
@@ -1056,14 +1056,19 @@ void MainWindow::reviewCommit() {
 void MainWindow::showCommitReview(const gitdock::v1::CommitReview &review) {
     if(review.tree_id()!=repo_.tree_id()||review.staged_snapshot_id()!=stagedList_.snapshot_id()||
         review.head_oid()!=repo_.head_oid()||review.first_commit()!=repo_.head_oid().empty()||
-        review.file_count()!=static_cast<uint32_t>(stagedList_.files_size())||review.issues_size()>3002||
+        review.file_count()!=static_cast<uint32_t>(stagedList_.files_size())||review.issues_size()>4003||
+        review.content_scanned()>review.file_count()||review.content_unchecked()>review.file_count()||
+        review.content_scanned()+review.content_unchecked()>review.file_count()||
         review.draft_digest().size()!=64||review.draft_digest().find_first_not_of("0123456789abcdef")!=std::string::npos) {
         offline(tr("提交草稿复核响应不一致，请重新打开仓库。"));return;
     }
+    uint32_t candidates=0,uncheckedHints=0,sensitiveHints=0;
+    for(const auto &f:stagedList_.files())if(f.new_mode()!=0||f.kind()==gitdock::v1::STAGED_UNMERGED)++candidates;
+    if(review.content_scanned()+review.content_unchecked()!=candidates){offline(tr("内容抽查计数不一致，请重新打开仓库。"));return;}
     QStringList hints;QSet<quint64> seen;
     for(const auto &issue:review.issues()) {
         const uint32_t row=issue.file_index();const auto kind=issue.kind();
-        const bool global=kind==gitdock::v1::COMMIT_REVIEW_EMPTY||kind==gitdock::v1::COMMIT_REVIEW_SEQUENCE;
+        const bool global=kind==gitdock::v1::COMMIT_REVIEW_EMPTY||kind==gitdock::v1::COMMIT_REVIEW_SEQUENCE||kind==gitdock::v1::COMMIT_REVIEW_SENSITIVE_MESSAGE;
         const quint64 key=(static_cast<quint64>(row)<<32)|static_cast<quint32>(kind);
         if((global&&row!=0)||(!global&&(row==0||row>review.file_count()))||seen.contains(key)){
             offline(tr("提交草稿复核项目不一致，请重新打开仓库。"));return;
@@ -1075,10 +1080,16 @@ void MainWindow::showCommitReview(const gitdock::v1::CommitReview &review) {
         case gitdock::v1::COMMIT_REVIEW_CONFLICT:hint=tr("索引冲突：");break;
         case gitdock::v1::COMMIT_REVIEW_SPECIAL_MODE:hint=tr("符号链接、子模块或特殊模式：");break;
         case gitdock::v1::COMMIT_REVIEW_SENSITIVE_NAME:hint=tr("可能敏感的文件名，请人工复查：");break;
+        case gitdock::v1::COMMIT_REVIEW_SENSITIVE_CONTENT:++sensitiveHints;hint=tr("暂存文本中发现可能敏感的标记，请人工复查：");break;
+        case gitdock::v1::COMMIT_REVIEW_CONTENT_UNCHECKED:++uncheckedHints;hint=tr("内容未检查（类型、大小、不可读或预算限制）：");break;
+        case gitdock::v1::COMMIT_REVIEW_SENSITIVE_MESSAGE:hint=tr("提交说明草稿存在可能敏感的标记，请人工复查。");break;
         default:offline(tr("未识别的提交草稿复核项目，请重新打开仓库。"));return;
         }
         if(row)hint+=qs(stagedList_.files(static_cast<int>(row-1)).display_path());
         hints.append(hint);
+    }
+    if(uncheckedHints!=review.content_unchecked()||sensitiveHints>review.content_scanned()){
+        offline(tr("内容抽查提示不一致，请重新打开仓库。"));return;
     }
     QDialog dialog(this);dialog.setWindowTitle(review.first_commit()?tr("首次提交前复核（只读）"):tr("提交前复核（只读）"));
     dialog.resize(760,490);auto *layout=column(&dialog,20);
@@ -1087,7 +1098,7 @@ void MainWindow::showCommitReview(const gitdock::v1::CommitReview &review) {
     if(hints.isEmpty())list->addItem(tr("未发现上述元数据提示。这不代表内容安全或可以提交。"));
     else list->addItems(hints);
     layout->addWidget(list,1);
-    layout->addWidget(label(tr("尚未核对：文件内容中的密钥/凭据、有效提交者身份、钩子、签名、完整索引与真实写入安全门禁。请在暂存差异中逐项复查。")));
+    layout->addWidget(label(tr("抽查 %1 个小文本，%2 个新内容未检查。最多尝试 32 个文件、单个 128 KiB、合计 1 MiB；仅识别少量常见标记，不能证明内容安全。有效提交者身份、钩子、签名、完整索引及真实写入门禁仍未核对。").arg(review.content_scanned()).arg(review.content_unchecked())));
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
     connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
     setStatus(tr("已核对提交草稿（只读）；未进行任何写入。"));dialog.exec();

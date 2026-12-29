@@ -185,17 +185,25 @@ fn commit_review_unborn_sensitive_stale_and_lock_are_read_only() {
         assert!(result.issues.iter().any(|i|i.kind==ReviewKind::CommitReviewEmpty as i32&&i.file_index==0));
         assert_eq!(snapshot(dir),before);
         std::fs::write(dir.join(".env"),b"TEST=fixture-only\n").unwrap();
-        std::fs::write(dir.join("normal.txt"),b"data\n").unwrap();
-        git(dir,&["add","--",".env","normal.txt"]);
+        std::fs::write(dir.join("normal.txt"),b"token=fixture-only-marker\n").unwrap();
+        std::fs::write(dir.join("binary.bin"),b"a\0b").unwrap();
+        std::fs::write(dir.join("oversize.txt"),vec![b'x';128*1024+1]).unwrap();
+        git(dir,&["add","--",".env","normal.txt","binary.bin","oversize.txt"]);
         let Reply::Staged(list)=c.call(staged()) else {panic!("files")};
         let before=snapshot(dir);
         assert!(matches!(c.call(review(&empty.snapshot_id,"stale")),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         assert!(matches!(c.call(review(&list.snapshot_id," ")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
         let Reply::CommitReview(r)=c.call(review(&list.snapshot_id,"do not echo this draft")) else {panic!("review files")};
-        assert_eq!(r.file_count,2);assert!(r.first_commit);assert_eq!(r.staged_snapshot_id,list.snapshot_id);assert_eq!(r.draft_digest.len(),64);
+        assert_eq!(r.file_count,4);assert_eq!(r.content_scanned,2);assert_eq!(r.content_unchecked,2);assert!(r.first_commit);assert_eq!(r.staged_snapshot_id,list.snapshot_id);assert_eq!(r.draft_digest.len(),64);
         let hints=r.issues.iter().filter(|i|i.kind==ReviewKind::CommitReviewSensitiveName as i32).collect::<Vec<_>>();
         assert_eq!(hints.len(),1);assert_eq!(list.files[hints[0].file_index as usize-1].path_key,b".env");
         assert!(!r.encode_to_vec().windows(b"do not echo this draft".len()).any(|x|x==b"do not echo this draft"));
+        assert!(!r.encode_to_vec().windows(b"fixture-only-marker".len()).any(|x|x==b"fixture-only-marker"));
+        let content=r.issues.iter().filter(|i|i.kind==ReviewKind::CommitReviewSensitiveContent as i32).collect::<Vec<_>>();
+        assert_eq!(content.len(),1);assert_eq!(list.files[content[0].file_index as usize-1].path_key,b"normal.txt");
+        let unchecked=r.issues.iter().filter(|i|i.kind==ReviewKind::CommitReviewContentUnchecked as i32)
+            .map(|i|list.files[i.file_index as usize-1].path_key.clone()).collect::<std::collections::HashSet<_>>();
+        assert_eq!(unchecked,std::collections::HashSet::from([b"binary.bin".to_vec(),b"oversize.txt".to_vec()]));
         let Reply::CommitReview(r2)=c.call(review(&list.snapshot_id,"different draft")) else {panic!("review message")};
         assert_ne!(r.draft_digest,r2.draft_digest);
         assert_eq!(snapshot(dir),before);
@@ -208,6 +216,23 @@ fn commit_review_unborn_sensitive_stale_and_lock_are_read_only() {
         assert!(matches!(c.call(review(&list.snapshot_id,"first")),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
         assert_eq!(snapshot(dir),locked);std::fs::remove_file(dir.join(".git/index.lock")).unwrap();
         assert!(oid_unborn(dir));c.close_cleanly();
+    }
+}
+
+#[test]
+fn commit_review_content_budget_counts_unchecked_without_raw_data(){
+    use gitdock_core::pb::CommitReviewQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        for i in 0..10{let mut bytes=vec![b'x';128*1024];bytes[0]=b'a'+i;std::fs::write(dir.join(format!("large-{i}.txt")),bytes).unwrap();}
+        git(dir,&["add","--","."]);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};
+        let Reply::Staged(list)=c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id.clone()})) else{panic!("staged")};
+        let before=snapshot(dir);
+        let Reply::CommitReview(r)=c.call(Action::CommitReview(CommitReviewQuery{tree_id:repo.tree_id,staged_snapshot_id:list.snapshot_id,message:"fixture".into()})) else{panic!("review")};
+        assert_eq!(r.file_count,10);assert!(r.content_scanned<=8);assert_eq!(r.content_scanned+r.content_unchecked,10);
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
 }
 
