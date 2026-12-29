@@ -7,6 +7,10 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    LocalConfigQuery local_config = 61;
+    LocalConfigQuery remote_config = 62;
+    ExactRefQuery exact_refs = 51;
+    SignatureMetadataQuery signature_metadata = 52;
     ContributorQuery contributors = 43;
     VersionQuery version_description = 44;
     Hello hello = 10;
@@ -38,6 +42,9 @@ message Request {
     WorktreeListQuery worktree_list = 35;
     SubmoduleListQuery submodule_list = 36;
     FileHistoryQuery file_history = 37;
+    LargeFilesQuery large_files = 59;
+    CommitAttributesQuery commit_attributes = 49;
+    ObjectMetadataQuery object_metadata = 50;
     BisectDraftQuery bisect_draft = 41;
     MergeConflictQuery merge_conflict = 38;
     ResetRiskQuery reset_risk = 47;
@@ -45,6 +52,12 @@ message Request {
     RebaseReviewQuery rebase_review = 40;
     PatchIdentityQuery patch_identity = 45;
     PatchEquivalenceQuery patch_equivalence = 46;
+    CommitReplayQuery cherry_pick_preview = 53;
+    CommitReplayQuery revert_preview = 54;
+    TagDraftQuery tag_draft = 57;
+    AmendDraftQuery amend_draft = 63;
+    PatchRangeQuery patch_range = 55;
+    SwitchRiskQuery switch_risk = 65;
   }
 }
 // Fixed opened history scope and capped sample; no identity emails or mailmap.
@@ -53,6 +66,32 @@ message ContributorGroup { string display_author = 1; repeated string commit_oid
 message ContributorStats {
   string tree_id = 1; string scope = 2; uint32 sampled = 3; bool truncated = 4;
   repeated ContributorGroup groups = 5;
+}
+// Direct fixed common config only. Never return raw values, URLs or effective settings.
+message LocalConfigQuery { string tree_id = 1; }
+message LocalConfigOverview {
+  string tree_id = 1; uint32 name_count = 2; uint32 email_count = 3;
+  bool name_nonempty = 4; bool email_nonempty = 5;
+  uint32 signing_count = 6; uint32 signing_key_count = 7; uint32 signer_program_count = 8;
+  uint32 hooks_path_count = 9; uint32 include_count = 10; uint32 worktree_config_count = 11;
+}
+message RemoteConfigRow {
+  string display_name = 1;
+  uint32 fetch_url_count = 2; uint32 push_url_count = 3;
+  repeated string fetch_transports = 4; repeated string push_transports = 5;
+  uint32 fetch_refspec_count = 6; uint32 push_refspec_count = 7;
+}
+message RemoteConfigOverview { string tree_id = 1; repeated RemoteConfigRow remotes = 2; uint32 include_count = 3; bool rewrite_rules_present = 4; }
+message ExactRefQuery { string tree_id = 1; repeated string inputs = 2; }
+message ExactRefRow {
+  string input = 1; string oid = 2; string commit_oid = 3; string object_type = 4;
+  repeated string names = 5; bool ambiguous = 6; bool truncated = 7;
+}
+message ExactRefResults { string tree_id = 1; repeated ExactRefRow rows = 2; }
+message SignatureMetadataQuery { string tree_id = 1; string oid = 2; }
+message SignatureMetadata {
+  string tree_id = 1; string oid = 2; string object_type = 3; string target_oid = 4;
+  string format_hint = 5; bool present = 6;
 }
 message VersionQuery { string tree_id = 1; string oid = 2; }
 message VersionDescription { string tree_id = 1; string oid = 2; string description = 3; string abbreviation = 4; }
@@ -84,6 +123,10 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    LocalConfigOverview local_config = 62;
+    RemoteConfigOverview remote_config = 63;
+    ExactRefResults exact_refs = 52;
+    SignatureMetadata signature_metadata = 53;
     ContributorStats contributors = 44;
     VersionDescription version_description = 45;
     HelloResult hello = 10;
@@ -115,6 +158,9 @@ message Response {
     WorktreeList worktree_list = 36;
     SubmoduleList submodule_list = 37;
     FileHistoryResults file_history = 38;
+    LargeFiles large_files = 60;
+    CommitAttributes commit_attributes = 50;
+    ObjectMetadata object_metadata = 51;
     BisectDraft bisect_draft = 42;
     MergeConflictContext merge_conflict = 39;
     ResetRisk reset_risk = 48;
@@ -122,6 +168,12 @@ message Response {
     RebaseReview rebase_review = 41;
     PatchIdentity patch_identity = 46;
     PatchEquivalence patch_equivalence = 47;
+    CommitReplayPreview cherry_pick_preview = 54;
+    CommitReplayPreview revert_preview = 55;
+    TagDraft tag_draft = 58;
+    CommitReview amend_draft = 64;
+    PatchRangeComparison patch_range = 56;
+    SwitchRisk switch_risk = 66;
   }
 }
 // Local-only reference browsing; remote-tracking refs are not server state.
@@ -211,6 +263,16 @@ message FileHistoryResults {
 // Immutable three-side comparison of an actual simulated conflict path.
 // Bound to the latest actual simulation observation; immutable sides are
 // reverified, and no merge result is applied.
+message LargeFilesQuery { string tree_id = 1; string oid = 2; }
+message LargeFileEntry { bytes path_key = 1; string display_path = 2; string oid = 3; uint64 size = 4; uint32 mode = 5; }
+message LargeFiles { string tree_id = 1; string oid = 2; uint32 regular_count = 3; uint32 other_count = 4; uint64 logical_bytes = 5; repeated LargeFileEntry entries = 6; }
+
+message CommitAttributesQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; }
+message CommitAttribute { string name = 1; string value = 2; bool masked = 3; }
+message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4; string blob_oid = 5; repeated CommitAttribute attributes = 6; }
+message ObjectMetadataQuery { string tree_id = 1; string oid = 2; }
+message ObjectMetadata { string tree_id = 1; string oid = 2; string object_type = 3; uint64 size = 4; }
+
 message BisectDraftQuery { string tree_id = 1; string good_oid = 2; string bad_oid = 3; }
 message BisectDraft { string tree_id = 1; string good_oid = 2; string bad_oid = 3; string candidate_oid = 4; uint32 count = 5; bool linear = 6; }
 
@@ -560,3 +622,47 @@ message PatchIdentityQuery { string tree_id = 1; string oid = 2; }
 message PatchEquivalenceQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; }
 message PatchIdentity { string tree_id = 1; string oid = 2; string parent_oid = 3; string stable_id = 4; }
 message PatchEquivalence { PatchIdentity left = 1; PatchIdentity right = 2; bool equivalent = 3; }
+
+// Direction-specific one-commit simulation only, never a replay operation.
+message CommitReplayQuery { string tree_id = 1; string head_oid = 2; string commit_oid = 3; }
+message CommitReplayPreview {
+  string tree_id = 1; string head_oid = 2; string commit_oid = 3; string parent_oid = 4;
+  MergePreviewStatus status = 5; uint32 total = 6;
+  repeated MergePreviewEntry entries = 7; bool truncated = 8;
+}
+
+// Draft only: no signing, ref creation, write ticket or remote operation.
+message TagDraftQuery { string tree_id = 1; string target_oid = 2; string name = 3; bool annotated = 4; string message = 5; }
+enum TagDraftStatus {
+  TAG_DRAFT_UNSPECIFIED = 0;
+  TAG_DRAFT_NO_KNOWN_COLLISION = 1;
+  TAG_DRAFT_EXACT_EXISTS = 2;
+  TAG_DRAFT_HIERARCHY_EXISTS = 3;
+  TAG_DRAFT_CASE_COLLISION = 4;
+}
+message TagDraft {
+  string tree_id = 1; string target_oid = 2; string name = 3;
+  bool annotated = 4; TagDraftStatus status = 5; string existing_oid = 6;
+  // Local config evidence only; never certifies effective signing policy.
+  bool signing_hint = 7;
+}
+// Review of replacing exactly the opened HEAD with the frozen index and new
+// message only; the reply is deliberately not a write permit.
+message AmendDraftQuery { string tree_id = 1; string staged_snapshot_id = 2; string message = 3; string head_oid = 4; }
+// Two first-parent ranges, oldest first; each excludes its base and includes its tip.
+message PatchRangeQuery { string tree_id = 1; string left_base = 2; string left_tip = 3; string right_base = 4; string right_tip = 5; }
+message PatchRangeComparison { PatchRangeQuery query = 1; repeated PatchIdentity left = 2; repeated PatchIdentity right = 3; }
+
+// GD-037/038: a fixed commit or a local short branch at an expected OID.
+// No checkout, switch, stash, force, confirmation token or execution endpoint.
+message SwitchRiskQuery {
+  string tree_id = 1; string head_oid = 2; string target_oid = 3;
+  string local_branch = 4; // empty = detached target
+}
+message SwitchRisk {
+  ResetRisk impact = 1;
+  string local_branch = 2;
+  bool other_worktree_uses_branch = 3;
+  bool leaving_detached_head = 4;
+  bool staged_path_prefix_overlap = 5;
+}

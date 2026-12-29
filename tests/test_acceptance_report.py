@@ -101,6 +101,78 @@ class AcceptanceReportTests(unittest.TestCase):
         self.assertFalse(partial["passed"])
         self.assertIn("first.request_ms.fixture_stash", partial["reports"][0]["issues"])
 
+    def test_native_artifact_provenance_strict_and_fault_injections(self):
+        data = fixture()
+        identity = dict(version=1, candidate_sha="a"*64, run_id="123",
+                        runner="Linux", package="GitDock.deb", package_sha256="b"*64,
+                        harness_sha256="c"*64)
+        data.update(artifact_identity=identity, package=identity["package"], package_sha256="b"*64,
+                    native_evidence=dict(installed=True, uninstalled=True, display_backend="xcb",
+                                         repository_snapshot_rounds=4), read_only_probe_version=1)
+        for run in data["runs"]:
+            run["request_ms"].update(dict.fromkeys(report.IMMUTABLE_PROBES, 0))
+            run["display_backend"] = "xcb"
+        self.assertFalse(report.summarize(fixture(), 1, "a"*64, "123")["issues"] == [])
+        self.assertFalse(report.summarize(data, 1, "a"*64, "123")["issues"])
+        self.assertIn("artifact_identity", report.summarize(data, 1, "d"*64, "123")["issues"])
+        self.assertIn("artifact_identity", report.summarize(data, 1, "a"*64, "124")["issues"])
+        for change in (
+            lambda d: d["artifact_identity"].update(package_sha256="d"*64),
+            lambda d: d["artifact_identity"].update(harness_sha256=True),
+            lambda d: d["artifact_identity"].update(runner="Windows"),
+            lambda d: d["native_evidence"].update(display_backend="offscreen"),
+            lambda d: d["runs"][1].update(display_backend="offscreen"),
+            lambda d: d["native_evidence"].update(uninstalled=False),
+            lambda d: d["native_evidence"].update(repository_snapshot_rounds=3),
+            lambda d: d.pop("artifact_identity"),
+            lambda d: d.pop("native_evidence"),
+            lambda d: d.pop("read_only_probe_version"),
+        ):
+            clone = json.loads(json.dumps(data)); change(clone)
+            self.assertFalse(self.collect(clone)["passed"])
+        data.update(os="Windows-11", arch="AMD64", package="GitDock.exe")
+        identity.update(runner="Windows", package="GitDock.exe")
+        data["native_evidence"]["display_backend"] = "windows"
+        for run in data["runs"]:
+            run["display_backend"] = "windows"
+        self.assertFalse(self.collect(data)["passed"])
+        data["uninstall"] = dict(launcher_exit=0, active_observed=0, observed_children=1,
+                                 elapsed_ms=17, remaining_count=0, remaining_sample=[])
+        self.assertTrue(self.collect(data)["passed"])
+
+    def test_matrix_requires_both_exact_platforms_candidate_and_run(self):
+        def native(system, backend, suffix):
+            data = fixture(system)
+            runner = system.split("-")[0]
+            identity = dict(version=1, candidate_sha="a"*64, run_id="123", runner=runner,
+                            package="GitDock"+suffix, package_sha256="b"*64, harness_sha256="c"*64)
+            data.update(artifact_identity=identity, package=identity["package"], package_sha256="b"*64,
+                        native_evidence=dict(installed=True, uninstalled=True, display_backend=backend,
+                                             repository_snapshot_rounds=4), read_only_probe_version=1)
+            for run in data["runs"]:
+                run["request_ms"].update(dict.fromkeys(report.IMMUTABLE_PROBES, 0))
+                run["display_backend"] = backend
+            if runner == "Windows":
+                data["uninstall"] = dict(launcher_exit=0, active_observed=0, observed_children=1,
+                                         elapsed_ms=17, remaining_count=0, remaining_sample=[])
+            return data
+        with tempfile.TemporaryDirectory() as folder:
+            linux = Path(folder)/"linux.json"
+            win = Path(folder)/"win.json"
+            linux.write_text(json.dumps(native("Linux-6.8", "xcb", ".deb")))
+            win_data = native("Windows-11", "windows", ".exe")
+            win.write_text(json.dumps(win_data))
+            def collect(paths, sha="a"*64, run="123"):
+                return report.collect(paths, sha, run, native_20k=True)
+            self.assertTrue(collect([linux, win])["passed"])
+            self.assertFalse(collect([linux])["passed"])
+            self.assertFalse(collect([linux, linux])["passed"])
+            self.assertFalse(collect([linux, win, win])["passed"])
+            self.assertFalse(collect([linux, win], run=None)["passed"])
+            win_data["artifact_identity"]["run_id"] = "456"
+            win.write_text(json.dumps(win_data))
+            self.assertFalse(collect([linux, win])["passed"])
+
     def test_duplicates_never_overwrite_a_failure(self):
         failed = fixture("Darwin-24", "aarch64")
         failed["passed"] = False

@@ -3,7 +3,12 @@ mod unstage;
 mod workspace;
 mod branch_draft;
 mod reset_draft;
+mod tag_draft;
+mod switch_draft;
+mod draft_guard;
 mod content_search;
+mod large_files;
+mod attr_object;
 mod bisect;
 mod merge_preview;
 mod local_inventory;
@@ -12,6 +17,8 @@ mod merge_conflict;
 mod rebase_draft;
 mod patch_identity;
 mod history_stats;
+mod ref_signature;
+mod config_overview;
 pub use workspace::WorkspaceRead;
 use crate::pb::WorktreeDisposition;
 use crate::history_index::{self, PrivateIndex};
@@ -1556,11 +1563,27 @@ impl Git {
 
     pub async fn commit_review(&self, ctx:&Context, q:&crate::pb::CommitReviewQuery,
         cancel:Cancel)->Result<crate::pb::CommitReview> {
+        Box::pin(self.review_commit_draft(ctx,q,None,cancel)).await
+    }
+
+    pub async fn amend_draft(&self,ctx:&Context,q:&crate::pb::AmendDraftQuery,cancel:Cancel)->Result<crate::pb::CommitReview>{
+        if ctx.repo.head_oid.is_empty(){return Err(failure(ErrorCode::Unsupported,"没有可修订的 HEAD 提交"));}
+        if !is_oid(&q.head_oid,ctx.oid_len){return Err(invalid());}
+        if q.head_oid!=ctx.repo.head_oid{return Err(failure(ErrorCode::StaleContext,"修订目标已变化，请刷新"));}
+        let review=crate::pb::CommitReviewQuery{tree_id:q.tree_id.clone(),staged_snapshot_id:q.staged_snapshot_id.clone(),message:q.message.clone()};
+        Box::pin(self.review_commit_draft(ctx,&review,Some(q.head_oid.as_str()),cancel)).await
+    }
+
+    async fn review_commit_draft(&self,ctx:&Context,q:&crate::pb::CommitReviewQuery,amend_head:Option<&str>,cancel:Cancel)
+        ->Result<crate::pb::CommitReview>{
         crate::commit_review::validate_message(&q.message)?;
         if !is_oid(&q.staged_snapshot_id,64) { return Err(invalid()); }
         let cap=self.capture_staged(ctx,&q.tree_id,cancel.clone()).await?;
         if cap.list.snapshot_id!=q.staged_snapshot_id {
             return Err(failure(ErrorCode::StaleContext,"暂存区已变化，请刷新并重新复核草稿"));
+        }
+        if let Some(head)=amend_head {
+            if cap.list.head_oid!=head{return Err(failure(ErrorCode::StaleContext,"修订目标已变化，请刷新"));}
         }
         let sequence=||->Result<bool>{
             let mut present=false;
@@ -1583,6 +1606,14 @@ impl Git {
             return Err(failure(ErrorCode::StaleContext,"Git 操作序列或本地提交配置已变化，请刷新并重新复核"));
         }
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if amend_head.is_some(){
+            // Separate digest domain; bind both reviewed content and risk
+            // observations, never serialize raw identity/configuration values.
+            let mut digest=Sha256::new();
+            digest.update(b"gitdock:amend-review-only:v1\0");
+            digest.update(result.encode_to_vec());
+            result.draft_digest=format!("{:x}",digest.finalize());
+        }
         Ok(result)
     }
 

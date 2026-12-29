@@ -293,7 +293,7 @@ class Installer:
             shutil.rmtree(self.root / "GitDock.app")
         else:
             execute(["sudo", "dpkg", "-r", "gitdock-preview"])
-            if (self.root / "bin/GitDock").exists():
+            if any((self.root / "bin" / name).exists() for name in ("GitDock", "gitdock-core")):
                 raise RuntimeError("Debian uninstall did not remove executable")
         self.installed = False
 
@@ -370,6 +370,12 @@ def validate_heartbeat(data):
         raise RuntimeError("event loop startup measurements invalid")
 
 
+def validate_display_backend(data, env):
+    expected_backend = env.get("QT_QPA_PLATFORM") or {"Windows":"windows", "Darwin":"cocoa", "Linux":"xcb"}[platform.system()]
+    if data.get("display_backend") != expected_backend:
+        raise RuntimeError("actual Qt display backend did not match requested acceptance backend")
+
+
 def sample_app(exe, git, fixture, state, env, label):
     import psutil
     report = state / f"{label}.json"
@@ -435,6 +441,7 @@ def sample_app(exe, git, fixture, state, env, label):
     data = json.loads(report.read_text(encoding="utf-8"))
     if not data["passed"]:
         raise RuntimeError(f"application smoke failed: {data}")
+    validate_display_backend(data, env)
     data["history_phase_summary_us"] = history_phase_summary(data.get("history_phase_us"))
     validate_heartbeat(data)
     if data.get("phase") != "staged_workspace_stale" or any(
@@ -450,6 +457,39 @@ def sample_app(exe, git, fixture, state, env, label):
                 peak_sampled_other_children_mib=round(peak_git/MIB, 2), sample_interval_ms=20)
     return data
 
+def artifact_identity(package_dir, expected_commit, expected_run, expected_runner):
+    """Bind the downloaded package and harness to the verified checkout/run.
+
+    This is CI artifact provenance, not a cryptographic signature. The manifest
+    comes from the build job in the same Actions run, before upload.
+    """
+    manifest = json.loads((package_dir / "PROVENANCE.json").read_text(encoding="utf-8"))
+    if (not isinstance(manifest, dict) or
+            set(manifest) != {"version", "candidate_sha", "run_id", "runner", "package", "package_sha256", "harness_sha256"} or
+            type(manifest["version"]) is not int or manifest["version"] != 1 or
+            not isinstance(expected_commit, str) or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected_commit) is None or
+            not isinstance(expected_run, str) or re.fullmatch(r"[1-9][0-9]*", expected_run) is None or
+            expected_runner not in ("Linux", "Windows", "macOS") or
+            manifest["candidate_sha"] != expected_commit or manifest["run_id"] != expected_run or
+            manifest["runner"] != expected_runner):
+        raise RuntimeError("preview artifact provenance mismatch")
+    package = find_one(package_dir, "*" + PACKAGE_SUFFIX[platform.system()])
+    if (manifest["package"] != package.name or manifest["package_sha256"] != digest(package) or
+            manifest["harness_sha256"] != digest(package_dir / "package_smoke.py")):
+        raise RuntimeError("preview artifact payload provenance mismatch")
+    return manifest
+
+
+def create_artifact_identity(package_dir, candidate_sha, run_id, runner):
+    package = find_one(package_dir, "*" + PACKAGE_SUFFIX[platform.system()])
+    manifest = dict(version=1, candidate_sha=candidate_sha, run_id=run_id, runner=runner,
+                    package=package.name, package_sha256=digest(package),
+                    harness_sha256=digest(package_dir / "package_smoke.py"))
+    (package_dir / "PROVENANCE.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    artifact_identity(package_dir, candidate_sha, run_id, runner)
+    return manifest
+
+
 def test(package_dir, count, report):
     import psutil
     if os.environ.get("GITHUB_ACTIONS") != "true":
@@ -459,8 +499,10 @@ def test(package_dir, count, report):
     expected = (package_dir / "SHA256SUMS").read_text(encoding="utf-8").strip().split(maxsplit=1)
     if len(expected) != 2 or expected[0] != digest(package) or expected[1].lstrip("* ") != package.name:
         raise RuntimeError("package SHA-256 mismatch")
+    identity = artifact_identity(package_dir, os.environ.get("EXPECTED_COMMIT"),
+                                 os.environ.get("GITHUB_RUN_ID"), os.environ.get("RUNNER_OS"))
     git = Path(shutil.which("git") or "").resolve(strict=True)
-    result = {"read_only_probe_version":1,"passed":False,"os":platform.platform(),"arch":platform.machine(),
+    result = {"artifact_identity":identity,"native_evidence":{},"read_only_probe_version":1,"passed":False,"os":platform.platform(),"arch":platform.machine(),
               "cpu_count":os.cpu_count(),"physical_ram_mib":round(psutil.virtual_memory().total/MIB),
               "package":package.name,"package_sha256":expected[0],"commits":count,
               "runs":[],"scope":"hosted runner; no SDK installed by acceptance job; sampled RSS, not a full UI benchmark"}
@@ -479,20 +521,30 @@ def test(package_dir, count, report):
             if os_name == "Linux":
                 env["QT_QPA_PLATFORM"] = "xcb"
                 audit_linux(exe, env)
-            assert original == snapshot(fixture), "installation changed external fixture"
+            if original != snapshot(fixture):
+                raise RuntimeError("installation changed external fixture")
+            result["native_evidence"]["repository_snapshot_rounds"] = 1
+            result["native_evidence"]["installed"] = True
+            result["native_evidence"]["display_backend"] = {"Linux":"xcb", "Windows":"windows", "Darwin":"cocoa"}[os_name]
             for label in ("first", "repeat"):
                 sample=sample_app(exe,git,fixture,state,env,label)
                 result["runs"].append(sample)
                 if sample.get("index_commit_count") != count:
                     raise RuntimeError(f"private index coverage mismatch: {sample.get('index_commit_count')} != {count}")
-                assert original == snapshot(fixture), "read-only app changed repository"
-                assert not list((state / "temp").glob("gitdock-private-index-*")), "private index not removed on normal exit"
+                if original != snapshot(fixture):
+                    raise RuntimeError("read-only app changed repository")
+                result["native_evidence"]["repository_snapshot_rounds"] += 1
+                if list((state / "temp").glob("gitdock-private-index-*")):
+                    raise RuntimeError("private index not removed on normal exit")
             # Verify removal separately from normal application exit.
             # Upgrade/rollback between different signed releases is intentionally not claimed.
             installer.uninstall()
             if installer.uninstall_report is not None:
                 result["uninstall"] = installer.uninstall_report
-            assert original == snapshot(fixture), "uninstall changed external fixture"
+            if original != snapshot(fixture):
+                raise RuntimeError("uninstall changed external fixture")
+            result["native_evidence"]["repository_snapshot_rounds"] += 1
+            result["native_evidence"]["uninstalled"] = True
             result["repository_unchanged"] = True
             result["install_uninstall_verified"] = True
             result["passed"] = True

@@ -17,7 +17,7 @@ impl Git {
         let view = self.private_object_view(ctx, &cancel).await?;
         let dir = view.path();
         for oid in [&q.good_oid,&q.bad_oid] {
-            if line(&self.query(dir, &["cat-file","-t",oid], &cancel).await?)? != "commit" { return Err(invalid()); }
+            if self.immutable_object_type(dir,oid,ctx.oid_len,&cancel).await? != "commit" { return Err(invalid()); }
         }
         let run = |args: Vec<String>| self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(15),true,None,1024);
         let (status, _) = run(vec!["merge-base".into(),"--is-ancestor".into(),q.good_oid.clone(),q.bad_oid.clone()]).await?;

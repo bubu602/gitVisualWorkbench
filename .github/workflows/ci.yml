@@ -157,6 +157,7 @@ jobs:
           python tests/verify_object_preview.py
           python tests/verify_smoke_diagnostics.py
           python -m unittest discover -s tests -p test_acceptance_report.py
+          PYTHONPATH=tests python -m unittest test_package_smoke.ArtifactIdentityTest
           python tests/verify_worktree_attributes.py
           python tests/verify_worktree_raw_policy.py
           python tests/verify_staged_preview.py
@@ -251,8 +252,12 @@ jobs:
       - name: Prepare preview artifact and checksum
         shell: bash
         run: |
+          test "$(git rev-parse HEAD)" = "$VERIFIED_COMMIT"
           cp tests/package_smoke.py dist/
           python -c 'import hashlib,pathlib; d=pathlib.Path("dist"); p=[x for x in d.iterdir() if x.suffix in (".exe",".dmg",".deb")]; assert len(p)==1,p; (d/"SHA256SUMS").write_text(hashlib.file_digest(p[0].open("rb"),"sha256").hexdigest()+"  "+p[0].name+"\n")'
+          python -c 'import sys,os,pathlib; sys.path.insert(0,"dist"); import package_smoke as p; p.create_artifact_identity(pathlib.Path("dist"),os.environ["VERIFIED_COMMIT"],os.environ["GITHUB_RUN_ID"],os.environ["RUNNER_OS"])'
+        env:
+          VERIFIED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       - name: Upload preview package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -262,6 +267,7 @@ jobs:
             dist/*.dmg
             dist/*.deb
             dist/SHA256SUMS
+            dist/PROVENANCE.json
             dist/package_smoke.py
           if-no-files-found: error
           overwrite: true
@@ -285,6 +291,7 @@ jobs:
     timeout-minutes: 20
     env:
       FIXTURE_COMMITS: ${{ matrix.fixture_commits }}
+      EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
     steps:
       # Separate runner. No checkout, Qt SDK, Protobuf SDK, Rust, vcpkg or build toolchain setup.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -321,6 +328,8 @@ jobs:
     runs-on: macos-15
     # Allow three 20-minute scales plus download and report upload.
     timeout-minutes: 65
+    env:
+      EXPECTED_COMMIT: ${{ github.sha }}
     steps:
       # Separate runner. No checkout, Qt SDK, Protobuf SDK, Rust, vcpkg or build toolchain setup.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

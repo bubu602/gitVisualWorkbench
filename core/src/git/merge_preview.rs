@@ -139,6 +139,53 @@ impl Git{
     }
 }
 
+impl Git {
+    /// Explicit three-tree simulation. There are no sequencer, index or ref writes.
+    pub async fn commit_replay_preview(&self,ctx:&Context,q:&crate::pb::CommitReplayQuery,revert:bool,cancel:Cancel)
+        ->Result<crate::pb::CommitReplayPreview>{
+        if !is_oid(&q.head_oid,ctx.oid_len)||q.head_oid!=ctx.repo.head_oid||!is_oid(&q.commit_oid,ctx.oid_len){return Err(invalid());}
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        self.verify_staged_head(ctx,&cancel).await?;
+        if ctx.repo.shallow{return Err(failure(ErrorCode::Unsupported,"浅克隆不支持单提交模拟"));}
+        let verify_shallow=|raw:Vec<u8>|->Result<()>{if boolean(&raw)?{Err(failure(ErrorCode::StaleContext,"浅克隆边界变化，请刷新"))}else{Ok(())}};
+        verify_shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
+        let scratch=self.private_object_view(ctx,&cancel).await?;let dir=scratch.path();
+        if fs2::available_space(dir).map_err(|_|failed())?<DISK_MIN{return Err(limited());}
+        let args=["log","-z","-1","--no-show-signature","--no-notes","--no-decorate",FORMAT,&q.commit_oid,"--"].map(str::to_owned);
+        let raw=self.run_index_command(dir,&args,None,cancel.clone(),None,Duration::from_secs(15)).await?;
+        let revs=parse_revisions(&raw,ctx.oid_len)?;
+        let rev=revs.first().filter(|r|r.oid==q.commit_oid).ok_or_else(failed)?;
+        if rev.parents.len()!=1{return Err(failure(ErrorCode::Unsupported,"仅支持普通单父提交；根提交与合并提交暂不支持"));}
+        let parent=&rev.parents[0];
+        let (base,source)=if revert{(&q.commit_oid,parent)}else{(parent,&q.commit_oid)};
+        let mut seen=HashSet::new();let mut total=0u64;
+        for oid in [base,&q.head_oid,source]{
+            if !seen.insert(oid){continue;}
+            let args=["ls-tree","-r","-l","-z",oid,"--"].map(str::to_owned);
+            let raw=self.run_index_command(dir,&args,None,cancel.clone(),None,Duration::from_secs(15)).await?;
+            total=total.checked_add(tree_budget(&raw,ctx.oid_len)?).ok_or_else(limited)?;
+            if total>INPUT_MAX{return Err(limited());}
+        }
+        let base_arg=format!("--merge-base={base}");
+        let args=["merge-tree","--write-tree","--name-only","--no-messages","-z",&base_arg,&q.head_oid,source].map(str::to_owned);
+        let (code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(15),true,Some(dir),OUTPUT_LIMIT).await?;
+        if code==Some(129){return Err(failure(ErrorCode::Unsupported,"本地 Git 不支持显式基准的单提交模拟"));}
+        let (tree,mut entries,mut count)=parse_simulation(&raw,code,ctx.oid_len)?;
+        scratch_budget(&dir.join("objects"))?;
+        if line(&self.query(dir,&["cat-file","-t",&tree],&cancel).await?)?!="tree"{return Err(failed());}
+        let status=if code==Some(1){Status::MergePreviewConflict}else{
+            let args=["diff-tree","--no-commit-id","--name-status","-r","-z","--no-renames","--no-textconv","--no-ext-diff",&q.head_oid,&tree,"--"].map(str::to_owned);
+            let raw=self.run_index_command(dir,&args,None,cancel.clone(),None,Duration::from_secs(15)).await?;
+            (entries,count)=parse_changes(&raw)?;Status::MergePreviewClean
+        };
+        verify_shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
+        self.verify_staged_head(ctx,&cancel).await?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(crate::pb::CommitReplayPreview{tree_id:q.tree_id.clone(),head_oid:q.head_oid.clone(),commit_oid:q.commit_oid.clone(),parent_oid:parent.clone(),
+            status:status as i32,total:count,entries,truncated:count>DISPLAY_MAX as u32})
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;

@@ -13,6 +13,7 @@ import argparse
 import importlib.util
 import json
 import math
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -184,7 +185,52 @@ def _uninstalled(cleanup):
             and cleanup.get("remaining_sample") == [])
 
 
-def summarize(data, source):
+def _hex(value, sizes):
+    return isinstance(value, str) and len(value) in sizes and re.fullmatch(r"[0-9a-f]+", value) is not None
+
+
+def validate_provenance(data, system, issues, expected_sha=None, expected_run=None):
+    # Legacy reports remain readable unless strict candidate matching is requested.
+    if "artifact_identity" not in data and "native_evidence" not in data and expected_sha is None and expected_run is None:
+        return None
+    identity = data.get("artifact_identity")
+    native = data.get("native_evidence")
+    expected_runner = {"Linux":"Linux", "Windows":"Windows", "macOS":"macOS"}.get(system)
+    suffix = {"Linux":".deb", "Windows":".exe", "macOS":".dmg"}.get(system)
+    valid = isinstance(identity, dict) and (
+        set(identity) == {"version", "candidate_sha", "run_id", "runner", "package", "package_sha256", "harness_sha256"} and
+        type(identity["version"]) is int and identity["version"] == 1 and
+        _hex(identity["candidate_sha"], (40, 64)) and _hex(identity["package_sha256"], (64,)) and
+        _hex(identity["harness_sha256"], (64,)) and
+        isinstance(identity["run_id"], str) and re.fullmatch(r"[1-9][0-9]*", identity["run_id"]) is not None and
+        expected_runner is not None and identity["runner"] == expected_runner and
+        isinstance(identity["package"], str) and suffix is not None and identity["package"].endswith(suffix) and
+        re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", identity["package"]) is not None and
+        identity["package"] == data.get("package") and identity["package_sha256"] == data.get("package_sha256") and
+        (expected_sha is None or identity["candidate_sha"] == expected_sha) and
+        (expected_run is None or identity["run_id"] == expected_run))
+    if not valid:
+        issues.append("artifact_identity")
+    expected_display = {"Linux":"xcb", "Windows":"windows", "macOS":"cocoa"}.get(system)
+    if not (isinstance(native, dict) and set(native) == {"installed", "uninstalled", "display_backend", "repository_snapshot_rounds"}
+            and native["installed"] is True and native["uninstalled"] is True and
+            expected_display is not None and native["display_backend"] == expected_display and
+            type(native["repository_snapshot_rounds"]) is int and native["repository_snapshot_rounds"] == 4):
+        issues.append("native_evidence")
+    if isinstance(data.get("runs"), list):
+        for label, run in zip(ROUNDS, data["runs"]):
+            if not isinstance(run, dict) or run.get("display_backend") != expected_display:
+                issues.append(label + ".display_backend")
+    if system == "Windows" and not _uninstalled(data.get("uninstall")):
+        if "uninstall" not in issues:
+            issues.append("uninstall")
+    if type(data.get("read_only_probe_version")) is not int or data["read_only_probe_version"] != 1:
+        issues.append("read_only_probe_version")
+    return ({key:identity[key] for key in ("candidate_sha", "run_id", "package_sha256", "harness_sha256")}
+            if valid else None)
+
+
+def summarize(data, source, expected_sha=None, expected_run=None):
     issues = []
     system, arch, count = data.get("os"), data.get("arch"), data.get("commits")
     system = SYSTEMS.get(system.partition("-")[0].lower()) if isinstance(system, str) else None
@@ -222,7 +268,11 @@ def summarize(data, source):
         for label, run in zip(ROUNDS, samples):
             if run is not None and run["immutable_probe_ms"] is None:
                 issues.append(label + ".immutable_probe_ms")
+    provenance = validate_provenance(data, system, issues, expected_sha, expected_run)
+    if "native_evidence" in issues or "uninstall" in issues:
+        verified = False
     return {
+        "artifact_identity": provenance,
         "source": source, "platform": system, "arch": arch, "commits": count,
         "repository_unchanged": _evidence(data, "repository_unchanged"),
         "install_uninstall_verified": verified,
@@ -230,7 +280,7 @@ def summarize(data, source):
     }
 
 
-def collect(paths):
+def collect(paths, expected_sha=None, expected_run=None, native_20k=False):
     reports = []
     groups = []
     for number, path in enumerate(paths, 1):
@@ -241,7 +291,7 @@ def collect(paths):
                    "repository_unchanged": None, "install_uninstall_verified": None,
                    "runs": [], "issues": ["unreadable_report"]}
         else:
-            row = summarize(data, number)
+            row = summarize(data, number, expected_sha, expected_run)
         reports.append(row)
         groups.append((row["platform"], row["arch"], row["commits"]))
     counts = Counter(groups)
@@ -251,13 +301,23 @@ def collect(paths):
         row["passed"] = not row["issues"]
     reports.sort(key=lambda r: (r["platform"] is None, r["platform"], r["arch"] or "",
                                 r["commits"] or 0, r["source"]))
-    return {"passed": bool(reports) and all(row["passed"] for row in reports), "reports": reports}
+    matrix_issues = []
+    if native_20k:
+        expected = Counter({("Linux", "x86_64", 20000): 1, ("Windows", "x86_64", 20000): 1})
+        if counts != expected:
+            matrix_issues.append("native_20k_matrix")
+        if not expected_sha or not expected_run:
+            matrix_issues.append("candidate_and_run_required")
+    return {"passed": bool(reports) and not matrix_issues and all(row["passed"] for row in reports),
+            "matrix_issues": matrix_issues, "reports": reports}
 
 
 def display(result):
     def value(number):
         return "缺失" if number is None else str(number)
 
+    if result["matrix_issues"]:
+        print("矩阵需核对  " + ", ".join(result["matrix_issues"]))
     for item in result["reports"]:
         state = "通过" if item["passed"] else "未通过"
         print(f'#{item["source"]}  {value(item["platform"])} / {value(item["arch"])}  '
@@ -298,8 +358,17 @@ def main(argv=None):
                         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("reports", type=Path, nargs="+", help="本地安装验收 report.json 文件")
     parser.add_argument("--json", action="store_true", help="输出脱敏 JSON，缺失指标使用 null")
+    parser.add_argument("--expected-sha", help="要求每份报告绑定指定完整候选 SHA")
+    parser.add_argument("--expected-run", help="要求每份报告绑定指定 Actions run ID")
+    parser.add_argument("--native-20k", action="store_true", help="要求恰好 Linux / Windows x86_64 各一份 20k 报告")
     args = parser.parse_args(argv)
-    result = collect(args.reports)
+    if args.native_20k and (not args.expected_sha or not args.expected_run):
+        parser.error("native matrix requires candidate SHA and Actions run ID")
+    if args.expected_sha is not None and not _hex(args.expected_sha, (40, 64)):
+        parser.error("invalid SHA")
+    if args.expected_run is not None and re.fullmatch(r"[1-9][0-9]*", args.expected_run) is None:
+        parser.error("invalid run ID")
+    result = collect(args.reports, args.expected_sha, args.expected_run, args.native_20k)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2))
     else:

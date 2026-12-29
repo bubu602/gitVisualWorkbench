@@ -4,9 +4,19 @@ use gitdock_core::pb::{request::Action, response::Result as Reply, Cancel, Detai
 use prost::Message;
 use std::{io::{Read, Write}, path::{Path, PathBuf}, process::{Child, Command, Stdio}};
 mod support;
+#[path = "protocol/large_files.rs"]
+mod large_files;
+#[path = "protocol/attr_object.rs"]
+mod attr_object;
 #[path = "protocol/bisect.rs"]
 mod bisect;
 use support::TempDir;
+
+#[path = "protocol/commit_replay.rs"]
+mod commit_replay;
+
+#[path = "protocol/amend_draft.rs"]
+mod amend_draft;
 
 #[path = "protocol/rebase_draft.rs"]
 mod rebase_draft;
@@ -1450,5 +1460,317 @@ fn history_insights_pinned_sample_raw_authors_and_local_describe() {
             assert!(matches!(c.call(bad),Reply::Failure(_)));
         }
         assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn exact_local_refs_and_unverified_signature_metadata_both_formats(){
+    use gitdock_core::pb::{ExactRefQuery,SignatureMetadataQuery};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","base"]);let base=oid(dir);
+        git(dir,&["branch","same"]);git(dir,&["tag","same"]);git(dir,&["tag","-a","-m","unsigned fixture","annotated"]);
+        let annotated=String::from_utf8(git(dir,&["rev-parse","refs/tags/annotated"])).unwrap().trim().to_owned();
+        let tree=String::from_utf8(git(dir,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
+        // Construct synthetic armor markers, not actual signed objects.
+        let raw=format!("tree {tree}\nparent {base}\nauthor Fixture <private@example.invalid> 1 +0000\ncommitter Fixture <private@example.invalid> 1 +0000\ngpgsig -----BEGIN SSH SIGNATURE-----\n synthetic-private-marker\n -----END SSH SIGNATURE-----\n\nmessage\n");
+        std::fs::write(dir.join("commit-object"),raw).unwrap();
+        let signed=String::from_utf8(git(dir,&["hash-object","-w","-t","commit","commit-object"])).unwrap().trim().to_owned();
+        let raw=format!("object {signed}\ntype commit\ntag signed-tag\ntagger Fixture <private@example.invalid> 1 +0000\n\nfixture\n-----BEGIN PGP SIGNATURE-----\nsynthetic-private-marker\n-----END PGP SIGNATURE-----\n");
+        std::fs::write(dir.join("tag-object"),raw).unwrap();
+        let signed_tag=String::from_utf8(git(dir,&["hash-object","-w","-t","tag","tag-object"])).unwrap().trim().to_owned();
+        git(dir,&["update-ref","refs/tags/signed-tag",&signed_tag]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let resolve=|names:&[&str]|Action::ExactRefs(ExactRefQuery{tree_id:repo.tree_id.clone(),inputs:names.iter().map(|x|x.to_string()).collect()});
+        let sig=|oid:&str|Action::SignatureMetadata(SignatureMetadataQuery{tree_id:repo.tree_id.clone(),oid:oid.into()});
+        let before=snapshot(dir);
+        let Reply::ExactRefs(result)=c.call(resolve(&["same","refs/heads/same","annotated","signed-tag","missing",&base]))else{panic!("resolve")};
+        assert_eq!(result.rows.len(),6);assert!(result.rows[0].ambiguous&&result.rows[0].oid.is_empty());
+        assert_eq!(result.rows[1].oid,base);assert_eq!(result.rows[2].oid,annotated);assert_eq!(result.rows[2].commit_oid,base);
+        assert_eq!(result.rows[3].oid,signed_tag);assert_eq!(result.rows[3].commit_oid,signed);
+        assert!(result.rows[4].oid.is_empty());assert!(result.rows[5].names.contains(&"refs/heads/same".into()));
+        for input in ["HEAD~1","--all","refs/remotes/origin/main","same^{commit}","same@{1}"]{
+            assert!(matches!(c.call(resolve(&[input])),Reply::Failure(_)));
+        }
+        let Reply::SignatureMetadata(u)=c.call(sig(&base))else{panic!("unsigned commit")};assert!(!u.present);
+        let Reply::SignatureMetadata(u)=c.call(sig(&annotated))else{panic!("unsigned tag")};assert!(!u.present);assert_eq!(u.target_oid,base);
+        let Reply::SignatureMetadata(s)=c.call(sig(&signed))else{panic!("signed marker")};assert!(s.present);assert_eq!(s.format_hint,"ssh");
+        let Reply::SignatureMetadata(t)=c.call(sig(&signed_tag))else{panic!("tag marker")};assert!(t.present);assert_eq!(t.format_hint,"openpgp");assert_eq!(t.target_oid,signed);
+        for data in [s.encode_to_vec(),t.encode_to_vec()]{assert!(!data.windows(b"synthetic-private-marker".len()).any(|w|w==b"synthetic-private-marker"));assert!(!data.windows(b"private@example.invalid".len()).any(|w|w==b"private@example.invalid"));}
+        assert!(matches!(c.call(sig("HEAD")),Reply::Failure(_)));assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn tag_draft_fixed_commit_and_collision_checks_are_read_only(){
+    use gitdock_core::pb::{TagDraftQuery,TagDraftStatus as S};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();let cache=TempDir::new().unwrap();
+        git(dir,&["commit","--allow-empty","-qm","target"]);let target=oid(dir);
+        git(dir,&["tag","v1"]);git(dir,&["tag","-a","-m","fixture","nested/child"]);
+        git(dir,&["config","tag.gpgSign","true"]);
+        let mut c=Client::in_temp(cache.path());c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=|name:&str,oid:&str,annotated:bool,msg:&str|Action::TagDraft(TagDraftQuery{tree_id:repo.tree_id.clone(),name:name.into(),target_oid:oid.into(),annotated,message:msg.into()});
+        let before=snapshot(dir);
+        for (name,status) in [("fresh",S::TagDraftNoKnownCollision),("v1",S::TagDraftExactExists),("V1",S::TagDraftCaseCollision),("nested",S::TagDraftHierarchyExists),("v1/sub",S::TagDraftHierarchyExists)] {
+            let Reply::TagDraft(r)=c.call(q(name,&target,true,"release notes")) else{panic!("draft {name}")};
+            assert_eq!(r.status,status as i32);assert_eq!(r.target_oid,target);assert!(r.annotated&&r.signing_hint);
+            assert_eq!(r.existing_oid.is_empty(),status==S::TagDraftNoKnownCollision);
+        }
+        assert!(matches!(c.call(q("fresh",&target,false,"")),Reply::TagDraft(r) if !r.annotated));
+        for (name,oid,ann,message) in [("--force",target.as_str(),false,""),("bad name",target.as_str(),false,""),("fresh","HEAD",false,""),("fresh",target.as_str(),false,"bad"),("fresh",target.as_str(),true,"")]{
+            assert!(matches!(c.call(q(name,oid,ann,message)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        }
+        assert_unchanged(&before,dir);c.close_cleanly();
+    }
+}
+
+#[test]
+fn direct_local_config_metadata_never_returns_values_or_expands_includes(){
+    use gitdock_core::pb::LocalConfigQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","base"]);
+        git(dir,&["config","--add","user.name","private-identity-name"]);
+        git(dir,&["config","user.email","private-email@example.invalid"]);
+        git(dir,&["config","commit.gpgsign","true"]);
+        git(dir,&["config","user.signingkey","private-signing-key"]);
+        git(dir,&["config","gpg.program","private-signer-path"]);
+        git(dir,&["config","core.hooksPath","private-hook-path"]);
+        git(dir,&["config","--add","remote.Origin.url","https://user:private-fetch-token@example.invalid/repo"]);
+        git(dir,&["config","--add","remote.Origin.url","ssh://private-host.invalid/repo"]);
+        git(dir,&["config","--add","remote.Origin.pushurl","https://private-push-token@example.invalid/repo"]);
+        git(dir,&["config","--add","remote.Origin.fetch","+refs/heads/*:refs/remotes/Origin/*"]);
+        git(dir,&["config","remote.lower.url","/private-local-path"]);
+        git(dir,&["config","remote.Origin.push","private-push-refspec:private-other-refspec"]);
+        std::fs::write(dir.join(".git/credential-fixture-include"),b"[user]\nname = included-private-name\n[remote \"hidden\"]\nurl = https://included-private-token@example.invalid/repo\n").unwrap();
+        git(dir,&["config","--add","include.path","credential-fixture-include"]);
+        git(dir,&["config","--add","includeIf.gitdir:/private-condition/.path","credential-fixture-include"]);
+        git(dir,&["config","url.https://private-rewrite-token@example.invalid/.insteadOf","https://other.invalid"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=||LocalConfigQuery{tree_id:repo.tree_id.clone()};let before=snapshot(dir);
+        let Reply::LocalConfig(meta)=c.call(Action::LocalConfig(q()))else{panic!("local metadata")};
+        assert_eq!((meta.name_count,meta.email_count),(2,1));assert!(meta.name_nonempty&&meta.email_nonempty);
+        assert_eq!((meta.signing_count,meta.signing_key_count,meta.signer_program_count,meta.hooks_path_count,meta.include_count),(1,1,1,1,2));
+        let Reply::RemoteConfig(remote)=c.call(Action::RemoteConfig(q()))else{panic!("remote metadata")};
+        assert_eq!(remote.remotes.len(),2);assert_eq!(remote.include_count,2);assert!(remote.rewrite_rules_present);
+        let origin=&remote.remotes[0];assert_eq!(origin.display_name,"Origin");
+        assert_eq!((origin.fetch_url_count,origin.push_url_count,origin.fetch_refspec_count,origin.push_refspec_count),(2,1,1,1));
+        assert_eq!(origin.fetch_transports,["https","ssh"]);assert_eq!(origin.push_transports,["https"]);
+        assert_eq!(remote.remotes[1].display_name,"lower");assert_eq!(remote.remotes[1].fetch_transports,["local"]);assert_eq!(remote.remotes[1].push_url_count,0);
+        for data in [meta.encode_to_vec(),remote.encode_to_vec()]{
+            for secret in ["private-", "included-", "credential-fixture", "example.invalid", "refs/heads"]{
+                assert!(!data.windows(secret.len()).any(|w|w==secret.as_bytes()));
+            }
+        }
+        assert!(matches!(c.call(Action::LocalConfig(LocalConfigQuery{tree_id:"wrong".into()})),Reply::Failure(_)));
+        assert_eq!(snapshot(dir),before);
+        std::fs::write(dir.join(".git/config.lock"),b"fixture lock").unwrap();
+        let before=snapshot(dir);
+        assert!(matches!(c.call(Action::RemoteConfig(q())),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn patch_ranges_preserve_order_and_do_not_force_matches(){
+    use gitdock_core::pb::PatchRangeQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);let base=oid(dir);
+        let add=|name:&str,data:&str| {std::fs::write(dir.join(name),data).unwrap();git(dir,&["add","--",name]);git(dir,&["commit","-qm",name]);oid(dir)};
+        git(dir,&["checkout","-qb","old"]);let first=add("a","a b\n");let old=add("b","old\n");
+        git(dir,&["checkout","-qb","new",&base]);let newfirst=add("a","a  b\n");let new=add("c","new\n");
+        for i in 0..9 {add(&format!("extra{i}"),"more\n");}let over=oid(dir);
+        git(dir,&["merge","--no-ff","-s","ours","-m","merge","old"]);let merge=oid(dir);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        let query=|lb:&str,lt:&str,rb:&str,rt:&str| Action::PatchRange(PatchRangeQuery{tree_id:repo.tree_id.clone(),left_base:lb.into(),left_tip:lt.into(),right_base:rb.into(),right_tip:rt.into()});
+        let Reply::PatchRange(r)=c.call(query(&base,&old,&base,&new)) else{panic!("range")};
+        assert_eq!(r.left.iter().map(|p|p.oid.as_str()).collect::<Vec<_>>(),[first.as_str(),old.as_str()]);
+        assert_eq!(r.right.iter().map(|p|p.oid.as_str()).collect::<Vec<_>>(),[newfirst.as_str(),new.as_str()]);
+        assert_eq!(r.left[0].stable_id,r.right[0].stable_id);assert_ne!(r.left[1].stable_id,r.right[1].stable_id);
+        assert!(matches!(c.call(query(&base,&base,&new,&new)),Reply::PatchRange(r) if r.left.is_empty()&&r.right.is_empty()));
+        assert!(matches!(c.call(query(&new,&old,&base,&new)),Reply::Failure(_)));
+        assert!(matches!(c.call(query("HEAD",&old,&base,&new)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(query(&new,&over,&base,&new)),Reply::Failure(f) if f.code==ErrorCode::ResourceLimit as i32));
+        assert!(matches!(c.call(query(&over,&merge,&base,&new)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn switch_risk_pinned_detached_and_branch_with_staged_prefix_and_occupancy(){
+    use gitdock_core::pb::SwitchRiskQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();let cache=TempDir::new().unwrap();let linked=TempDir::new().unwrap();
+        std::fs::write(dir.join("node"),b"old").unwrap();
+        git(dir,&["add","."]);git(dir,&["commit","-qm","target"]);let target=oid(dir);
+        git(dir,&["branch","target"]);git(dir,&["worktree","add",linked.path().to_str().unwrap(),"target"]);
+        git(dir,&["rm","node"]);git(dir,&["commit","-qm","new"]);let head=oid(dir);
+        std::fs::create_dir(dir.join("node")).unwrap();std::fs::write(dir.join("node/item"),b"staged").unwrap();
+        git(dir,&["add","."]);std::fs::write(dir.join("node/item"),b"live unseen").unwrap();
+        let mut c=Client::in_temp(cache.path());c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=|name:&str,oid:&str|Action::SwitchRisk(SwitchRiskQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),target_oid:oid.into(),local_branch:name.into()});
+        let before=snapshot(dir);let linked_before=snapshot(linked.path());
+        for (name,occupied) in [("",false),("target",true)]{
+            let Reply::SwitchRisk(r)=c.call(q(name,&target))else{panic!("switch risk {name}")};
+            assert_eq!(r.local_branch,name);assert_eq!(r.other_worktree_uses_branch,occupied);assert!(r.staged_path_prefix_overlap);
+            let impact=r.impact.unwrap();assert_eq!(impact.paths.len(),1);assert_eq!(impact.overlap_count,0);assert!(!impact.worktree_inspected);
+        }
+        assert!(matches!(c.call(q("target","HEAD")),Reply::Failure(_)));assert!(matches!(c.call(q("refs/heads/target",&target)),Reply::Failure(_)));
+        assert_unchanged(&before,dir);assert_unchanged(&linked_before,linked.path());
+        git(dir,&["commit","-qm","moved"]);let before=snapshot(dir);
+        assert!(matches!(c.call(q("",&target)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&before,dir);
+        c.close_cleanly();
+    }
+}
+
+#[test]
+fn config_overview_does_not_discover_source_includes_and_refuses_unsafe_config(){
+    use gitdock_core::pb::LocalConfigQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","base"]);
+        git(dir,&["config","include.path","broken-include"]);
+        std::fs::write(dir.join(".git/broken-include"),b"[user]\nname = harmless\n").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let query=||Action::LocalConfig(LocalConfigQuery{tree_id:repo.tree_id.clone()});
+        // After opening, source Git discovery would now read and reject this.
+        std::fs::write(dir.join(".git/broken-include"),b"this is invalid config syntax\n").unwrap();
+        let before=snapshot(dir);
+        let Reply::LocalConfig(meta)=c.call(query())else{panic!("must not discover includes")};
+        assert_eq!(meta.name_count,1);assert_eq!(meta.include_count,1);assert_eq!(snapshot(dir),before);
+        let config=dir.join(".git/config");let original=std::fs::read(&config).unwrap();
+        for (bytes,code) in [(vec![b'x';64*1024+1],ErrorCode::ResourceLimit),(b"[user]\nname = a\0b\n".to_vec(),ErrorCode::Unsupported),
+            (b"invalid syntax\n".to_vec(),ErrorCode::Unsupported)]{
+            std::fs::write(&config,bytes).unwrap();let before=snapshot(dir);
+            assert!(matches!(c.call(query()),Reply::Failure(f) if f.code==code as i32));
+            assert_eq!(snapshot(dir),before);
+        }
+        std::fs::write(&config,&original).unwrap();
+        #[cfg(unix)]{
+            let target=dir.join("symlink-target");std::fs::rename(&config,&target).unwrap();
+            std::os::unix::fs::symlink(&target,&config).unwrap();
+            let before=snapshot(dir);assert!(matches!(c.call(query()),Reply::Failure(_)));assert_eq!(snapshot(dir),before);
+            std::fs::remove_file(&config).unwrap();std::fs::rename(target,&config).unwrap();
+        }
+        c.close_cleanly();
+    }
+}
+
+#[test]
+fn signature_metadata_does_not_confuse_tag_prose_or_incomplete_markers(){
+    use gitdock_core::pb::SignatureMetadataQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);
+        let base=oid(dir);let mut tags=Vec::new();
+        for message in ["-----BEGIN PGP SIGNATURE-----embedded text\n", "-----BEGIN SSH SIGNATURE-----\npartial\n",
+            "-----BEGIN PGP SIGNATURE-----\nfake\n-----END SSH SIGNATURE-----\n","-----BEGIN SSH SIGNATURE-----\nfake\n-----END SSH SIGNATURE-----\nextra text\n"]{
+            let raw=format!("object {base}\ntype commit\ntag prose\ntagger Fixture <private@example.invalid> 1 +0000\n\n{message}");
+            std::fs::write(dir.join("tag-object"),raw).unwrap();
+            tags.push(String::from_utf8(git(dir,&["hash-object","-w","-t","tag","tag-object"])).unwrap().trim().to_owned());
+        }
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};let before=snapshot(dir);
+        for oid in tags{
+            let Reply::SignatureMetadata(meta)=c.call(Action::SignatureMetadata(SignatureMetadataQuery{tree_id:repo.tree_id.clone(),oid}))else{panic!("tag metadata")};
+            assert!(!meta.present&&meta.format_hint.is_empty());assert_eq!(meta.target_oid,base);
+        }
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn patch_identity_rejects_forged_objects_and_gitlinks_and_handles_binary(){
+    use gitdock_core::pb::{PatchEquivalenceQuery,PatchIdentityQuery,PatchRangeQuery};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        std::fs::write(dir.join(".gitattributes"),"image.bin -diff\ntext.txt diff=forbidden\n").unwrap();
+        git(dir,&["add",".gitattributes"]);git(dir,&["commit","-qm","base"]);let base=oid(dir);
+        let add=|binary: &[u8],text:&str| {
+            std::fs::write(dir.join("image.bin"),binary).unwrap();
+            std::fs::write(dir.join("text.txt"),text).unwrap();
+            git(dir,&["add","image.bin","text.txt"]);git(dir,&["commit","-qm","change"]);oid(dir)
+        };
+        git(dir,&["checkout","-qb","left"]);let left=add(b"a\0b","hello world\n");
+        git(dir,&["checkout","-qb","right",&base]);let right=add(b"a\0c","hello world\n");
+        git(dir,&["checkout","-qb","same",&base]);let same=add(b"a\0b","hello   world\n");
+        git(dir,&["checkout","-qb","text",&base]);let changed_text=add(b"a\0b","different text\n");
+        git(dir,&["config","diff.forbidden.command","nonexistent-command"]);
+        git(dir,&["config","diff.forbidden.textconv","nonexistent-textconv"]);
+        git(dir,&["tag","-a","annotated","-m","tag",&left]);
+        let tag=String::from_utf8(git(dir,&["rev-parse","annotated"])).unwrap().trim().to_owned();
+        let blob=String::from_utf8(git(dir,&["rev-parse",&format!("{same}:image.bin")])).unwrap().trim().to_owned();
+        git(dir,&["update-index","--add","--cacheinfo",&format!("160000,{blob},gitlink")]);
+        git(dir,&["commit","-qm","gitlink"]);let link=oid(dir);
+        // Valid compressed commit object bytes stored under the WRONG object name.
+        // Git's ordinary reads need not rehash the object; patch queries must.
+        let fake="1".repeat(left.len());
+        let source=dir.join(".git/objects").join(&left[..2]).join(&left[2..]);
+        let target=dir.join(".git/objects").join(&fake[..2]).join(&fake[2..]);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();std::fs::copy(source,target).unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        let identity=|oid:&str|Action::PatchIdentity(PatchIdentityQuery{tree_id:repo.tree_id.clone(),oid:oid.into()});
+        let cmp=|a:&str,b:&str|Action::PatchEquivalence(PatchEquivalenceQuery{tree_id:repo.tree_id.clone(),left_oid:a.into(),right_oid:b.into()});
+        assert!(matches!(c.call(cmp(&left,&right)),Reply::PatchEquivalence(r) if !r.equivalent));
+        assert!(matches!(c.call(cmp(&left,&same)),Reply::PatchEquivalence(r) if r.equivalent));
+        assert!(matches!(c.call(cmp(&left,&changed_text)),Reply::PatchEquivalence(r) if !r.equivalent));
+        assert!(matches!(c.call(identity(&tag)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(identity(&blob)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(identity(&fake)),Reply::Failure(_)));
+        assert!(matches!(c.call(identity(&link)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        let range=|end:&str|Action::PatchRange(PatchRangeQuery{tree_id:repo.tree_id.clone(),left_base:end.into(),left_tip:end.into(),right_base:base.clone(),right_tip:base.clone()});
+        assert!(matches!(c.call(range(&fake)),Reply::Failure(_)));
+        let request=c.send(cmp(&left,&right));c.send(Action::Cancel(Cancel{target_request_id:request}));
+        let replies=[c.receive(),c.receive()];assert!(replies.iter().any(|r|matches!(&r.result,Some(Reply::Failure(f)) if f.code==ErrorCode::Canceled as i32)));
+        assert!(matches!(c.call(identity(&left)),Reply::PatchIdentity(_)));
+        assert_eq!(snapshot(dir),before);
+        // A valid compressed blob under an incorrect loose object name
+        // also must fail, including if it happens to have the same byte size.
+        let other=String::from_utf8(git(dir,&["rev-parse",&format!("{right}:image.bin")])).unwrap().trim().to_owned();
+        let object=|id:&str|dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        std::fs::remove_file(object(&blob)).unwrap();std::fs::copy(object(&other),object(&blob)).unwrap();
+        let damaged=snapshot(dir);
+        assert!(matches!(c.call(identity(&left)),Reply::Failure(_)));
+        assert_eq!(snapshot(dir),damaged);c.close_cleanly();
+    }
+}
+
+#[test]
+fn draft_edge_guards_reject_dangling_refs_aliases_bad_tree_types_and_external_config(){
+    use gitdock_core::pb::{TagDraftQuery,ResetRiskQuery,SwitchRiskQuery};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();let cache=TempDir::new().unwrap();
+        git(dir,&["commit","--allow-empty","-qm","base"]);let head=oid(dir);
+        git(dir,&["symbolic-ref","refs/tags/dangling","refs/tags/missing"]);
+        git(dir,&["symbolic-ref","refs/tags/nested/broken","refs/tags/missing"]);
+        git(dir,&["symbolic-ref","refs/heads/alias","refs/heads/main"]);
+        let mut c=Client::in_temp(cache.path());c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let tag=|name:&str|Action::TagDraft(TagDraftQuery{tree_id:repo.tree_id.clone(),target_oid:head.clone(),name:name.into(),annotated:false,message:String::new()});
+        let before=snapshot(dir);
+        for name in ["dangling","nested","dangling/child"]{
+            assert!(matches!(c.call(tag(name)),Reply::Failure(_)),"unsafe free name: {name}");
+        }
+        assert!(matches!(c.call(Action::SwitchRisk(SwitchRiskQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),target_oid:head.clone(),local_branch:"alias".into()})),Reply::Failure(_)));
+        assert_unchanged(&before,dir);
+        // Construct an invalid tree in the disposable fixture: regular mode
+        // claims a blob but references a commit object. No source user repo.
+        let mut bytes=b"100644 invalid\0".to_vec();
+        for i in (0..head.len()).step_by(2){bytes.push(u8::from_str_radix(&head[i..i+2],16).unwrap());}
+        let mut child=Command::new(executable()).current_dir(dir).args(["hash-object","--literally","-t","tree","-w","--stdin"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let out=child.wait_with_output().unwrap();assert!(out.status.success());
+        let tree=String::from_utf8(out.stdout).unwrap().trim().to_string();
+        let bad=String::from_utf8(git(dir,&["commit-tree",&tree,"-m","bad tree fixture"])).unwrap().trim().to_string();
+        let reset=|target:&str|Action::ResetRisk(ResetRiskQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),target_oid:target.into()});
+        let before=snapshot(dir);assert!(matches!(c.call(reset(&bad)),Reply::Failure(_)));assert_unchanged(&before,dir);
+        // After open, add an include directive; drafts reject before source Git
+        // is invoked, rather than parsing the malformed external config.
+        std::fs::write(dir.join("bad-config"),b"this is not valid git configuration\n").unwrap();
+        git(dir,&["config","--local","include.path","../bad-config"]);
+        let before=snapshot(dir);
+        assert!(matches!(c.call(tag("fresh")),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        assert!(matches!(c.call(reset(&head)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        assert!(matches!(c.call(Action::SwitchRisk(SwitchRiskQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),target_oid:head.clone(),local_branch:String::new()})),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        assert_unchanged(&before,dir);c.close_cleanly();
     }
 }

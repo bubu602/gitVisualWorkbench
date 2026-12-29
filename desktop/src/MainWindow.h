@@ -29,7 +29,7 @@ private:
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
 #endif
-    enum class Kind { PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, History, HistorySearch, RefList, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectDraft, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectDraft, CommitAttributes, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
@@ -76,8 +76,8 @@ private:
     void clearStaged();
     void filterStagedFiles();
     void showStaged(const gitdock::v1::StagedList &list);
-    void reviewCommit();
-    void showCommitReview(const gitdock::v1::CommitReview &review);
+    void reviewCommit(bool amend=false);
+    void showCommitReview(const gitdock::v1::CommitReview &review,bool amend=false);
     void openTrackedFiles();
     void refreshInventory();
     void openInventoryStaged(const QByteArray &key);
@@ -101,20 +101,36 @@ private:
     void inspectPatch();
     void presentPatch(const gitdock::v1::PatchIdentity &left, const gitdock::v1::PatchIdentity *right);
     QPushButton *patchButton_ = nullptr;
+    QPushButton *patchRangeButton_ = nullptr;
+    void inspectPatchRange();
+    void presentPatchRange(const gitdock::v1::PatchRangeComparison &result);
     void browseSubmodules();
     void showSubmodules(const gitdock::v1::SubmoduleList &list);
     void showFileHistory(const gitdock::v1::FileHistoryResults &history);
     void openListedDetail(const QString &oid);
     void compareBranches();
     void startBisectDraft();
+    void showLargeFiles(const gitdock::v1::LargeFiles &files);
+    void showCommitAttributes(const gitdock::v1::CommitAttributes &attributes);
+    void showObjectMetadata(const gitdock::v1::ObjectMetadata &metadata);
     void showBisectDraft(const gitdock::v1::BisectDraft &draft);
     void showBranchComparison(const gitdock::v1::BranchComparison &comparison);
     void showRebasePlan(const gitdock::v1::RebasePlan &plan);
     void showContributors(const gitdock::v1::ContributorStats &stats);
+    void showLocalConfig(const gitdock::v1::LocalConfigOverview &config);
+    void showRemoteConfig(const gitdock::v1::RemoteConfigOverview &config);
+    void showExactRefs(const gitdock::v1::ExactRefResults &refs);
+    void showSignature(const gitdock::v1::SignatureMetadata &meta);
+    void requestSignature(const std::string &oid);
     void showVersion(const gitdock::v1::VersionDescription &version);
+    void showCommitReplayPreview(const gitdock::v1::CommitReplayPreview &preview,bool revert);
     void showMergePreview(const gitdock::v1::MergePreview &preview);
     void showMergeConflict(const gitdock::v1::MergeConflictContext &context);
     void prepareBranchDraft();
+    void prepareTagDraft();
+    void prepareSwitchRisk();
+    void showSwitchRisk(const gitdock::v1::SwitchRisk &risk);
+    void showTagDraft(const gitdock::v1::TagDraft &draft);
     void showResetRisk(const gitdock::v1::ResetRisk &risk);
     void showBranchDraft(const gitdock::v1::BranchDraft &draft);
     void searchCommitContents();
@@ -164,8 +180,8 @@ private:
     QTableWidget *files_ = nullptr, *stagedFiles_ = nullptr;
     QPushButton *openRecent_ = nullptr, *recentRemove_ = nullptr, *refresh_ = nullptr,
         *cancel_ = nullptr, *moreButton_ = nullptr, *swapButton_ = nullptr,
-        *contributors_ = nullptr, *version_ = nullptr, *copyOid_ = nullptr, *branchDraft_ = nullptr, *resetRisk_ = nullptr, *contentSearch_ = nullptr, *commitTree_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
-        *workspaceNav_ = nullptr, *tagList_ = nullptr, *remoteRefs_ = nullptr, *reflog_ = nullptr, *stashList_ = nullptr, *worktreeList_ = nullptr, *submoduleList_ = nullptr, *repoOverview_ = nullptr, *topStash_ = nullptr, *topMerge_ = nullptr, *bisectDraft_ = nullptr, *branchCompare_ = nullptr, *stagedRefresh_ = nullptr, *commitReview_=nullptr, *previewOpen_=nullptr,
+        *localConfig_ = nullptr, *remoteConfig_ = nullptr, *exactRefs_ = nullptr, *signature_ = nullptr, *contributors_ = nullptr, *version_ = nullptr, *copyOid_ = nullptr, *branchDraft_ = nullptr, *resetRisk_ = nullptr, *tagDraft_ = nullptr, *switchRisk_ = nullptr, *contentSearch_ = nullptr, *largeFiles_ = nullptr, *commitTree_ = nullptr, *cherryPickPreview_ = nullptr, *revertPreview_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
+        *workspaceNav_ = nullptr, *tagList_ = nullptr, *remoteRefs_ = nullptr, *reflog_ = nullptr, *stashList_ = nullptr, *worktreeList_ = nullptr, *submoduleList_ = nullptr, *repoOverview_ = nullptr, *topStash_ = nullptr, *topMerge_ = nullptr, *bisectDraft_ = nullptr, *branchCompare_ = nullptr, *stagedRefresh_ = nullptr, *commitReview_=nullptr, *amendDraft_=nullptr, *previewOpen_=nullptr,
         *stagedPreviewOpen_=nullptr, *previewBack_=nullptr,
         *previewNext_=nullptr, *previewRetry_=nullptr;
 };

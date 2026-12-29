@@ -82,7 +82,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
         if (done) return;
         done = true;
         heartbeat.stop();
-        QJsonObject report{{"passed",ok},{"reason",reason},{"phase",phaseName},{"elapsed_ms",static_cast<double>(elapsed.elapsed())},
+        QJsonObject report{{"display_backend",app.platformName()},{"passed",ok},{"reason",reason},{"phase",phaseName},{"elapsed_ms",static_cast<double>(elapsed.elapsed())},
                            {"event_loop_gap_max_ms",static_cast<double>(maxGap)},
                            {"event_loop_gap_by_phase",heartbeatBuckets},
                            // Final, incomplete interval is separate from sampled timer gaps.

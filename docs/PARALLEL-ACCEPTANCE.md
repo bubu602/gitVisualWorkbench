@@ -23,3 +23,27 @@
 - 两次启动独立构建的解包 DEB（Qt offscreen）：各覆盖 20,000 个固定历史提交、5,000 行历史模型、9/9 新探针；退出阶段均为 staged_workspace_stale。两轮结束后分别核对完整仓库快照，均未改变。
 - 首次 / 重复墙钟 11,800 / 9,691 ms；25 次分页请求的最近秩 P95 为 194 / 157 ms，最大采样心跳间隔 223 / 291 ms，采样进程树峰值 61.02 / 61.46 MiB。数字来自并行构建负载下的一台开发机，不推断界面性能已达标。
 - 此处没有触发 CI，也没有执行系统安装、卸载、XCB 或 Windows 验收；这些仍需集成提交上的原生 CI。
+
+### CI 制品与安装报告证据
+
+同一 Actions run 的 native build job 在核对 checkout 完整 SHA 后，与安装包共同提交 PROVENANCE.json。它绑定完整候选 SHA、run ID、runner OS、包名及 SHA-256、验收脚本 SHA-256；独立无 SDK 安装 job 在执行安装前重新计算两份摘要、核对当前 run ID 及候选 SHA（PR 使用已核验的 head SHA，而非合并 SHA）。保留原 SHA256SUMS 检查。Linux 卸载须同时移除 UI 与核心程序。
+
+成功报告携带该身份和原生安装/卸载核验、实际要求的显示后端、四次完整夹具快照检查计数；Windows 必须另有 NSIS 实际退出及 payload 移除证据。私有缓存清理和源快照检查使用显式失败门禁。旧报告仍可独立分析，但不能用于严格候选验收；例如：
+
+```
+python3 tools/acceptance_report.py --json --native-20k --expected-sha FULL_SHA --expected-run RUN_ID linux/report.json windows/report.json
+```
+
+--native-20k 要求 Windows/Linux x86_64 各一份 20k 报告（无重复、无缺失）；不自动查询 Actions。未指定矩阵时逐份报告核验。合入前仍应从同一候选 run 下载和核对完整 Windows/Linux 20k 矩阵。这是同一受信 CI run 内的制品一致性校验，不是签名/外部真实性证明，不能保护恶意改写整个受信制品及清单的情况。故障注入覆盖错误候选、run、runner、包/脚本字节篡改、报告 digest 不一致、offscreen 冒充 XCB、未卸载、缺少快照或 NSIS 证据。
+
+独立 QA 验证：Python 全量 20/20 通过，包括新增的身份生成/校验及报告负例；YAML 可解析且四个既有 job 保留。对此前实际构建 DEB 的临时副本生成测试清单、复核摘要后追加字节，确认拒绝篡改（模拟 run ID，并非真实 CI 溯源结果）。未启动 CI、未安装或卸载系统软件。
+
+
+### 第三轮原生 CI 审查
+
+- PR 同仓 head ref 及其完整 SHA 与 `ci/native` push 的 SHA 检测、checkout 后核实、制品构建后 HEAD 再核实均一致。未改 workflow 触发规则。
+- Windows Git Bash 的 Python 参数采用相对路径并引用 fixture size，Python 将路径作为 argv 元素交给子进程，NSIS /D= 仍是最后参数；卸载仍等待观察到的 NSIS 进程结束、完整 payload 移除、无关 sentinel 不变；Windows runner 的 os/arch 归一化接受 Windows/AMD64。
+- Linux 用 xvfb-run、独立无 SDK runner 及 apt/dpkg 原生安装与卸载；Git fixture 固定 SHA-1，不影响 SHA-256 项目 checkout。独立验收读取的是同一候选 run 的 artifact 而非本地 checkout。
+- 补强实际 Qt 后端：验收应用通过 QApplication.platformName() 返回真实后端，每轮分别核对；本机显式 offscreen 仍可执行开发验收，但无法冒充 XCB 或原生安装报告。--native-20k 同时绑定预期候选 SHA/run 并强制完整两平台矩阵。
+
+第三轮验证：Release 重新构建和 DEB 打包成功，实际包解包双轮均报告真实 offscreen、20,000 条提交、5,000 行及原末阶段；源快照不变。Python 全量 22/22（含缺平台、重复、混 run、后端错配负例），git diff --check 通过。Windows/XCB/真实安装卸载仍待 CI。

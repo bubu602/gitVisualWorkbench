@@ -71,5 +71,42 @@ class LinuxAuditTest(unittest.TestCase):
                 package_smoke.audit_linux(self.exe, {}, install_root=self.root, extra_plugins=(offscreen,))
 
 
+class ArtifactIdentityTest(unittest.TestCase):
+    def test_actual_qt_backend_must_match_native_or_explicit_offscreen(self):
+        for system, expected in (("Windows", "windows"), ("Darwin", "cocoa"), ("Linux", "xcb")):
+            with patch.object(package_smoke.platform, "system", return_value=system):
+                package_smoke.validate_display_backend({"display_backend": expected}, {})
+                for actual in ("offscreen", None):
+                    with self.assertRaisesRegex(RuntimeError, "actual Qt display backend"):
+                        package_smoke.validate_display_backend({"display_backend": actual}, {})
+        with patch.object(package_smoke.platform, "system", return_value="Linux"):
+            package_smoke.validate_display_backend({"display_backend": "offscreen"}, {"QT_QPA_PLATFORM": "offscreen"})
+            with self.assertRaisesRegex(RuntimeError, "actual Qt display backend"):
+                package_smoke.validate_display_backend({"display_backend": "offscreen"}, {"QT_QPA_PLATFORM": "xcb"})
+
+    def test_reject_wrong_candidate_run_runner_or_tampered_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package = root / "GitDock.deb"
+            harness = root / "package_smoke.py"
+            package.write_bytes(b"synthetic package")
+            harness.write_bytes(b"synthetic harness")
+            with patch.object(package_smoke.platform, "system", return_value="Linux"):
+                sha, run, runner = "a"*64, "123", "Linux"
+                expected = package_smoke.create_artifact_identity(root, sha, run, runner)
+                self.assertEqual(package_smoke.artifact_identity(root, sha, run, runner), expected)
+                for foreign in (("d"*64, run, runner), (sha, "124", runner),
+                                (sha, run, "Windows"), (None, run, runner)):
+                    with self.assertRaisesRegex(RuntimeError, "provenance mismatch"):
+                        package_smoke.artifact_identity(root, *foreign)
+                package.write_bytes(b"wrong package")
+                with self.assertRaisesRegex(RuntimeError, "payload provenance mismatch"):
+                    package_smoke.artifact_identity(root, sha, run, runner)
+                package.write_bytes(b"synthetic package")
+                harness.write_bytes(b"wrong harness")
+                with self.assertRaisesRegex(RuntimeError, "payload provenance mismatch"):
+                    package_smoke.artifact_identity(root, sha, run, runner)
+
+
 if __name__ == "__main__":
     unittest.main()
