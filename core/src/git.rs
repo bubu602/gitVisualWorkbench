@@ -678,6 +678,7 @@ impl Git {
     pub async fn ref_list(&self,ctx:&Context,q:&crate::pb::RefListQuery,cancel:Cancel)->Result<crate::pb::RefList>{
         use crate::pb::{RefListKind,RefEntry};
         const MAX_REFS:usize=200;
+        if matches!(RefListKind::try_from(q.kind),Ok(RefListKind::RefListHeadReflog)){return self.head_reflog(ctx,q,cancel).await;}
         let prefix=match RefListKind::try_from(q.kind){
             Ok(RefListKind::RefListTags)=>"refs/tags/",
             Ok(RefListKind::RefListRemoteTracking)=>"refs/remotes/",
@@ -704,11 +705,73 @@ impl Git {
                 (!fields[5].is_empty()&&!fields[5].starts_with(b"refs/")) {return Err(failed());}
             let commit_oid=if object_type=="commit"{oid}else if object_type=="tag"&&peeled_type=="commit"{peeled}else{""};
             refs.push(RefEntry{display_name:display(&String::from_utf8_lossy(&fields[0][prefix.len()..]),512),oid:oid.into(),
-                object_type:object_type.into(),commit_oid:commit_oid.into(),symbolic_target:display(&String::from_utf8_lossy(fields[5]),512)});
+                object_type:object_type.into(),commit_oid:commit_oid.into(),symbolic_target:display(&String::from_utf8_lossy(fields[5]),512),
+                reflog_message:String::new(),reflog_actor:String::new()});
         }
         let truncated=refs.len()>MAX_REFS;refs.truncate(MAX_REFS);
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(crate::pb::RefList{tree_id:q.tree_id.clone(),kind:q.kind,refs,truncated})
+    }
+
+    async fn head_reflog(&self,ctx:&Context,q:&crate::pb::RefListQuery,cancel:Cancel)->Result<crate::pb::RefList>{
+        use crate::pb::RefEntry;
+        const MAX:usize=200;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let (code,_)=self.run_status(Some(&ctx.cwd),&["reflog".into(),"exists".into(),"HEAD".into()],cancel.clone()).await?;
+        let mut refs=Vec::new();
+        if code==Some(0){
+            // A reflog is a live, local observation, not the pinned graph.
+            // Never use a displayed HEAD@{...} selector as an execution argument.
+            let args=["reflog","show","-z","--date=iso-strict","--no-show-signature","--no-notes","--no-decorate",
+                "--format=tformat:%H%x00%gD%x00%gs%x00%gn","--max-count=201","HEAD","--"]
+                .iter().map(|s|s.to_string()).collect::<Vec<_>>();
+            let (code,raw)=self.run_child(self.command(Some(&ctx.cwd),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+            if code!=Some(0){return Err(failed());}
+            if !raw.is_empty(){
+                let fields:Vec<_>=raw.strip_suffix(&[0]).ok_or_else(failed)?.split(|b|*b==0).collect();
+                if fields.len()%4!=0||fields.len()/4>MAX+1{return Err(failed());}
+                for row in fields.chunks_exact(4){
+                    let oid=std::str::from_utf8(row[0]).map_err(|_|failed())?;
+                    if !is_oid(oid,ctx.oid_len)||!row[1].starts_with(b"HEAD@{"){return Err(failed());}
+                    refs.push(RefEntry{display_name:display(&String::from_utf8_lossy(row[1]),128),oid:oid.into(),
+                        object_type:"commit".into(),commit_oid:oid.into(),symbolic_target:String::new(),
+                        reflog_message:display(&String::from_utf8_lossy(row[2]),512),reflog_actor:display(&String::from_utf8_lossy(row[3]),128)});
+                }
+            }
+        } else if code!=Some(1){return Err(failed());}
+        let truncated=refs.len()>MAX;refs.truncate(MAX);
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(crate::pb::RefList{tree_id:q.tree_id.clone(),kind:q.kind,refs,truncated})
+    }
+
+    pub async fn branch_comparison(&self,ctx:&Context,q:&crate::pb::BranchComparisonQuery,cancel:Cancel)
+        ->Result<crate::pb::BranchComparison>{
+        let known=|oid:&str| is_oid(oid,ctx.oid_len)&&(ctx.repo.head_oid==oid||ctx.repo.branches.iter().any(|b|b.oid==oid));
+        if !known(&q.left_oid)||!known(&q.right_oid){return Err(invalid());}
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let verify_shallow=|value:Vec<u8>|->Result<()>{
+            if boolean(&value)?!=ctx.repo.shallow{return Err(failure(ErrorCode::StaleContext,"仓库浅克隆边界已变化，请刷新"));}Ok(())
+        };
+        verify_shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
+        let range=format!("{}...{}",q.left_oid,q.right_oid);
+        let args=["rev-list","--left-right","--count",&range,"--"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let (code,raw)=self.run_child(self.command(Some(&ctx.cwd),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        if code!=Some(0){return Err(failed());}
+        let count=line(&raw)?;let values=count.split_whitespace().map(str::parse::<u64>).collect::<std::result::Result<Vec<_>,_>>().map_err(|_|failed())?;
+        if values.len()!=2{return Err(failed());}
+        let args=["merge-base","--all",&q.left_oid,&q.right_oid].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let (code,raw)=self.run_child(self.command(Some(&ctx.cwd),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        let mut bases=Vec::new();let mut seen=HashSet::new();
+        if code==Some(0){
+            for oid in std::str::from_utf8(&raw).map_err(|_|failed())?.lines(){
+                if !is_oid(oid,ctx.oid_len)||!seen.insert(oid)||bases.len()>=32{return Err(limited());}bases.push(oid.into());
+            }
+            if bases.is_empty(){return Err(failed());}
+        }else if code!=Some(1)||!raw.is_empty(){return Err(failed());}
+        verify_shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(crate::pb::BranchComparison{tree_id:q.tree_id.clone(),left_oid:q.left_oid.clone(),right_oid:q.right_oid.clone(),
+            left_only:values[0],right_only:values[1],merge_bases:bases,shallow:ctx.repo.shallow})
     }
 
     pub async fn prepare_history_index(&self, ctx: &mut Context, q: &crate::pb::PrepareHistoryIndex,

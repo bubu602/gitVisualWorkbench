@@ -29,7 +29,7 @@ private:
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
 #endif
-    enum class Kind { Hello, Open, History, HistorySearch, RefList, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { Hello, Open, History, HistorySearch, RefList, BranchComparison, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
@@ -96,6 +96,8 @@ private:
     void browseRefs(gitdock::v1::RefListKind kind);
     void showRefs(const gitdock::v1::RefList &refs);
     void openListedDetail(const QString &oid);
+    void compareBranches();
+    void showBranchComparison(const gitdock::v1::BranchComparison &comparison);
     void setStatus(const QString &text);
     void updateControls();
 
@@ -138,7 +140,7 @@ private:
     QPushButton *openRecent_ = nullptr, *recentRemove_ = nullptr, *refresh_ = nullptr,
         *cancel_ = nullptr, *moreButton_ = nullptr, *swapButton_ = nullptr,
         *copyOid_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
-        *workspaceNav_ = nullptr, *tagList_ = nullptr, *remoteRefs_ = nullptr, *stagedRefresh_ = nullptr, *commitReview_=nullptr, *previewOpen_=nullptr,
+        *workspaceNav_ = nullptr, *tagList_ = nullptr, *remoteRefs_ = nullptr, *reflog_ = nullptr, *branchCompare_ = nullptr, *stagedRefresh_ = nullptr, *commitReview_=nullptr, *previewOpen_=nullptr,
         *stagedPreviewOpen_=nullptr, *previewBack_=nullptr,
         *previewNext_=nullptr, *previewRetry_=nullptr;
 };

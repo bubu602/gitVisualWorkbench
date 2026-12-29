@@ -190,6 +190,33 @@ private slots:
         timer.stop();QCOMPARE(window.model_.rowCount(),rows);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
     }
 
+    void branchComparisonAndReflogOpenExactCommitDetails(){
+        QVERIFY(git({"branch","side"}));const auto before=read(".git/index");
+        MainWindow window;window.show();window.activateWindow();window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        const auto head=QString::fromStdString(window.repo_.head_oid());
+        bool chose=false,baseOpened=false,logOpened=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *buttons=dialog->findChild<QDialogButtonBox*>();if(!buttons){dialog->reject();return;}
+            QAbstractButton *open=nullptr;for(auto *b:buttons->buttons())if(buttons->buttonRole(b)==QDialogButtonBox::AcceptRole)open=b;
+            if(!open){dialog->reject();return;}
+            if(auto *combo=dialog->findChild<QComboBox*>()){
+                chose=combo->count()>=2;open->click();return;
+            }
+            if(auto *list=dialog->findChild<QListWidget*>()){
+                if(list->count()==1){list->setCurrentRow(0);baseOpened=list->item(0)->text()==head&&open->isEnabled();}
+            }else if(auto *table=dialog->findChild<QTableWidget*>()){
+                if(table->rowCount()>=1){table->selectRow(0);logOpened=table->item(0,2)->text()==head&&open->isEnabled();}
+            }
+            if(open->isEnabled())open->click();else dialog->reject();
+        });
+        timer.start();window.branchCompare_->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&baseOpened&&window.detailOid_==head,30000);QVERIFY(chose);
+        window.reflog_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&logOpened&&window.detailOid_==head,30000);timer.stop();
+        QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
+    }
+
     void leavingBeforePreviewCompletesDropsQueuedInventory() {
         const auto original = read(".git/index");
         QVERIFY(!original.isEmpty());

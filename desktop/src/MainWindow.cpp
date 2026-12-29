@@ -112,7 +112,8 @@ void MainWindow::buildUi() {
     connect(workspaceNav_,&QPushButton::clicked,this,[this]{
         if(hasRepo_ && !repo_.bare()) {leavePreview();pages_->setCurrentWidget(workspacePage_);loadStaged();}
     });
-    side->addWidget(blocked(tr("引用日志"))); side->addWidget(line());
+    reflog_=button(tr("引用日志（HEAD）"));side->addWidget(reflog_);
+    connect(reflog_,&QPushButton::clicked,this,[this]{browseRefs(gitdock::v1::REF_LIST_HEAD_REFLOG);});side->addWidget(line());
     side->addWidget(label(tr("本地分支"),"section"));
     branches_ = new QListWidget; branches_->setSelectionMode(QAbstractItemView::SingleSelection);
     branches_->setAccessibleName(tr("本地分支")); side->addWidget(branches_,1);
@@ -123,6 +124,8 @@ void MainWindow::buildUi() {
             if (scope_->currentIndex() != i) scope_->setCurrentIndex(i);
         }
     });
+    branchCompare_=button(tr("比较本地分支"));side->addWidget(branchCompare_);
+    connect(branchCompare_,&QPushButton::clicked,this,&MainWindow::compareBranches);
     remoteRefs_=button(tr("远程跟踪引用（本地）"));side->addWidget(remoteRefs_);
     tagList_=button(tr("标签"));side->addWidget(tagList_);
     connect(remoteRefs_,&QPushButton::clicked,this,[this]{browseRefs(gitdock::v1::REF_LIST_REMOTE_TRACKING);});
@@ -525,6 +528,11 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         } else if(kind==Kind::RefList && r.has_ref_list() &&
                   r.ref_list().tree_id()==repo_.tree_id() && r.ref_list().kind()==finished.request.ref_list().kind()){
             if(pages_->currentWidget()==historyPage_)showRefs(r.ref_list());
+        } else if(kind==Kind::BranchComparison && r.has_branch_comparison() &&
+                  r.branch_comparison().tree_id()==repo_.tree_id()&&
+                  r.branch_comparison().left_oid()==finished.request.branch_comparison().left_oid()&&
+                  r.branch_comparison().right_oid()==finished.request.branch_comparison().right_oid()){
+            if(pages_->currentWidget()==historyPage_)showBranchComparison(r.branch_comparison());
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
         } else if(kind==Kind::Preview && r.has_file_preview() && !previewStaged_) {
@@ -1185,7 +1193,7 @@ void MainWindow::showRefs(const gitdock::v1::RefList &refs){
     const auto len=repo_.object_format()=="sha256"?64u:40u;
     const auto validOid=[len](const std::string &s){return s.size()==len&&s.find_first_not_of("0123456789abcdef")==std::string::npos;};
     if(refs.refs_size()>200||(refs.truncated()&&refs.refs_size()!=200)||
-        (refs.kind()!=gitdock::v1::REF_LIST_TAGS&&refs.kind()!=gitdock::v1::REF_LIST_REMOTE_TRACKING)){
+        (refs.kind()!=gitdock::v1::REF_LIST_TAGS&&refs.kind()!=gitdock::v1::REF_LIST_REMOTE_TRACKING&&refs.kind()!=gitdock::v1::REF_LIST_HEAD_REFLOG)){
         offline(tr("引用结果不一致，请重新打开仓库。"));return;
     }
     for(const auto &r:refs.refs()){
@@ -1197,22 +1205,24 @@ void MainWindow::showRefs(const gitdock::v1::RefList &refs){
         }
     }
     const bool remote=refs.kind()==gitdock::v1::REF_LIST_REMOTE_TRACKING;
-    QString title=remote?tr("本地远程跟踪引用（不联网）"):tr("本地标签");
-    QString summary=remote?tr("仅展示本机保存的引用，不代表远程服务器当前状态。"):tr("标签可能指向提交、其他对象或注释标签；仅可打开已核实的提交对象。");
+    const bool log=refs.kind()==gitdock::v1::REF_LIST_HEAD_REFLOG;
+    QString title=log?tr("本地 HEAD 引用日志"):remote?tr("本地远程跟踪引用（不联网）"):tr("本地标签");
+    QString summary=log?tr("本机当前保留的 HEAD 日志，仅供定位历史提交。已清理记录不可见，不创建恢复分支或执行重置。"):remote?tr("仅展示本机保存的引用，不代表远程服务器当前状态。"):tr("标签可能指向提交、其他对象或注释标签；仅可打开已核实的提交对象。");
     summary+=tr(" 当前读取 %1 条。").arg(refs.refs_size());if(refs.truncated())summary+=tr(" 达到 200 条显示上限。");
     setStatus(summary);
     if(refs.refs_size()==0)return;
     QDialog dialog(this);dialog.setWindowTitle(title);dialog.resize(940,580);auto *layout=column(&dialog,16);layout->addWidget(label(summary));
     auto *table=new QTableWidget(refs.refs_size(),4,&dialog);table->setAccessibleName(title);
-    table->setHorizontalHeaderLabels({tr("引用"),tr("对象类型"),tr("完整对象标识"),tr("符号指向")});
+    if(log)table->setHorizontalHeaderLabels({tr("日志时间"),tr("操作"),tr("完整对象标识"),tr("操作者")});
+    else table->setHorizontalHeaderLabels({tr("引用"),tr("对象类型"),tr("完整对象标识"),tr("符号指向")});
     table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
     table->setColumnWidth(1,118);table->setColumnWidth(2,220);table->setColumnWidth(3,200);
     for(int i=0;i<refs.refs_size();++i){const auto &r=refs.refs(i);
         table->setItem(i,0,new QTableWidgetItem(qs(r.display_name())));
-        table->setItem(i,1,new QTableWidgetItem(qs(r.object_type())));
+        table->setItem(i,1,new QTableWidgetItem(log?qs(r.reflog_message()):qs(r.object_type())));
         auto *id=new QTableWidgetItem(qs(r.oid()));id->setToolTip(qs(r.oid()));table->setItem(i,2,id);
-        table->setItem(i,3,new QTableWidgetItem(qs(r.symbolic_target())));
+        table->setItem(i,3,new QTableWidgetItem(log?qs(r.reflog_actor()):qs(r.symbolic_target())));
     }
     layout->addWidget(table,1);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
     auto *open=buttons->addButton(tr("查看提交详情"),QDialogButtonBox::AcceptRole);open->setEnabled(false);
@@ -1223,13 +1233,54 @@ void MainWindow::showRefs(const gitdock::v1::RefList &refs){
     layout->addWidget(buttons);
     if(dialog.exec()==QDialog::Accepted&&validRow()&&hasRepo_&&refs.tree_id()==repo_.tree_id())openListedDetail(qs(refs.refs(table->currentRow()).commit_oid()));
 }
+void MainWindow::compareBranches(){
+    if(!hasRepo_||active_)return;
+    leavePreview();pages_->setCurrentWidget(historyPage_);
+    QDialog dialog(this);dialog.setWindowTitle(tr("本地分支比较（只读）"));dialog.resize(680,280);
+    auto *layout=column(&dialog,20);layout->addWidget(label(tr("选择打开仓库时固定的 HEAD 或分支尖端。左侧独有、右侧独有意味着各自可达而另一侧不可达的提交数。不会执行合并。")));
+    auto *left=new QComboBox(&dialog);auto *right=new QComboBox(&dialog);left->setAccessibleName(tr("左侧分支"));right->setAccessibleName(tr("右侧分支"));
+    if(!repo_.head_oid().empty())for(auto *combo:{left,right})combo->addItem(tr("打开时 HEAD (%1)").arg(qs(repo_.head_oid()).left(12)),qs(repo_.head_oid()));
+    for(const auto &b:repo_.branches())for(auto *combo:{left,right})combo->addItem(tr("%1 (%2)").arg(qs(b.name()),qs(b.oid()).left(12)),qs(b.oid()));
+    if(left->count()<2){setStatus(tr("至少需要两个已知的本地分支或 HEAD 尖端才能比较。"));return;}
+    if(right->count()>1)right->setCurrentIndex(1);
+    layout->addWidget(label(tr("左侧")));layout->addWidget(left);layout->addWidget(label(tr("右侧")));layout->addWidget(right);
+    if(repo_.branches_truncated())layout->addWidget(label(tr("仅提供已读取的前 100 个本地分支。")));
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&dialog);buttons->addButton(tr("开始比较"),QDialogButtonBox::AcceptRole);
+    connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    const auto tree=repo_.tree_id();
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree)return;
+    gitdock::v1::Request r;auto *q=r.mutable_branch_comparison();q->set_tree_id(tree);
+    q->set_left_oid(utf8(left->currentData().toString()));q->set_right_oid(utf8(right->currentData().toString()));
+    queue({Kind::BranchComparison,std::move(r)});
+}
+void MainWindow::showBranchComparison(const gitdock::v1::BranchComparison &comparison){
+    const auto len=repo_.object_format()=="sha256"?64u:40u;
+    const auto valid=[len](const std::string &s){return s.size()==len&&s.find_first_not_of("0123456789abcdef")==std::string::npos;};
+    QSet<QString> seen;
+    if(comparison.shallow()!=repo_.shallow()||comparison.merge_bases_size()>32||!valid(comparison.left_oid())||!valid(comparison.right_oid())){
+        offline(tr("分支比较响应不一致，请重新打开仓库。"));return;}
+    for(const auto &base:comparison.merge_bases()){
+        if(!valid(base)||seen.contains(qs(base))){offline(tr("共同祖先标识不一致，请重新打开仓库。"));return;}seen.insert(qs(base));
+    }
+    QString summary=tr("左侧独有提交：%1 ；右侧独有提交：%2\n左侧：%3\n右侧：%4").arg(
+        static_cast<qulonglong>(comparison.left_only())).arg(static_cast<qulonglong>(comparison.right_only())).arg(qs(comparison.left_oid()),qs(comparison.right_oid()));
+    if(comparison.shallow())summary+=tr("\n浅克隆：只比较本机可见历史，不代表完整分支关系。");
+    summary+=comparison.merge_bases_size()?tr("\n共同祖先：%1 个（可选中并查看详情）。").arg(comparison.merge_bases_size()):tr("\n本机可见历史中没有共同祖先。");
+    QDialog dialog(this);dialog.setWindowTitle(tr("分支历史对照"));dialog.resize(740,420);auto *layout=column(&dialog,20);layout->addWidget(label(summary));
+    auto *bases=new QListWidget(&dialog);bases->setAccessibleName(tr("共同祖先"));for(const auto &b:comparison.merge_bases())bases->addItem(qs(b));layout->addWidget(bases,1);
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);auto *open=buttons->addButton(tr("查看祖先详情"),QDialogButtonBox::AcceptRole);open->setEnabled(false);
+    connect(bases,&QListWidget::currentRowChanged,&dialog,[open](int row){open->setEnabled(row>=0);});connect(bases,&QListWidget::itemDoubleClicked,&dialog,[&](QListWidgetItem*){dialog.accept();});
+    connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    setStatus(tr("已读取固定提交范围的分支分歧和共同祖先（只读）"));
+    if(dialog.exec()==QDialog::Accepted&&bases->currentRow()>=0&&hasRepo_&&comparison.tree_id()==repo_.tree_id())openListedDetail(qs(comparison.merge_bases(bases->currentRow())));
+}
 void MainWindow::setStatus(const QString &text) {status_->setText(text);}
 void MainWindow::updateControls() {
     if(!openRecent_) return;
     openRecent_->setEnabled(recents_->currentItem()!=nullptr);
     recentRemove_->setEnabled(recents_->currentItem()!=nullptr);
     historyNav_->setEnabled(hasRepo_);refresh_->setEnabled(hasRepo_ && handshaken_);
-    tagList_->setEnabled(hasRepo_&&!active_);remoteRefs_->setEnabled(hasRepo_&&!active_);
+    tagList_->setEnabled(hasRepo_&&!active_);remoteRefs_->setEnabled(hasRepo_&&!active_);reflog_->setEnabled(hasRepo_&&!active_);branchCompare_->setEnabled(hasRepo_&&!active_&&!repo_.head_oid().empty()&&!repo_.branches().empty());
     workspaceNav_->setEnabled(hasRepo_ && !repo_.bare());
     stagedRefresh_->setEnabled(hasRepo_ && !repo_.bare() && !active_);
     inventoryRefresh_->setEnabled(hasRepo_ && !repo_.bare() && !active_ && pages_->currentWidget()==worktreePage_);

@@ -278,6 +278,45 @@ fn local_reference_browser_distinguishes_tags_and_tracking_without_writes(){
 }
 
 #[test]
+fn branch_divergence_and_head_reflog_use_local_exact_objects(){
+    use gitdock_core::pb::{BranchComparisonQuery,RefListQuery,RefListKind};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        let mut c=Client::new();c.hello();let Reply::Repository(empty)=c.open(dir,true) else{panic!("open unborn")};
+        let Reply::RefList(log)=c.call(Action::RefList(RefListQuery{tree_id:empty.tree_id,kind:RefListKind::RefListHeadReflog as i32})) else{panic!("empty log")};
+        assert!(log.refs.is_empty());
+        git(dir,&["commit","--allow-empty","-qm","base"]);let base=oid(dir);
+        git(dir,&["branch","side"]);git(dir,&["commit","--allow-empty","-qm","left one"]);git(dir,&["commit","--allow-empty","-qm","left two"]);let left=oid(dir);
+        git(dir,&["switch","-q","side"]);git(dir,&["commit","--allow-empty","-qm","right one"]);let right=oid(dir);
+        git(dir,&["switch","--orphan","unrelated"]);git(dir,&["commit","--allow-empty","-qm","different root"]);let unrelated=oid(dir);
+        git(dir,&["switch","-q","main"]);
+        let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};
+        // The reflog is current and local; branch comparison uses fixed tips.
+        git(dir,&["commit","--allow-empty","-qm","token=fixture-only-marker"]);let live=oid(dir);
+        let before=snapshot(dir);
+        let compare=|l:&str,r:&str|Action::BranchComparison(BranchComparisonQuery{tree_id:repo.tree_id.clone(),left_oid:l.into(),right_oid:r.into()});
+        let Reply::BranchComparison(result)=c.call(compare(&left,&right)) else{panic!("compare")};
+        assert_eq!((result.left_only,result.right_only),(2,1));assert_eq!(result.merge_bases,vec![base.clone()]);assert!(!result.shallow);
+        let Reply::BranchComparison(reverse)=c.call(compare(&right,&left)) else{panic!("reverse")};
+        assert_eq!((reverse.left_only,reverse.right_only),(1,2));
+        let Reply::BranchComparison(same)=c.call(compare(&left,&left)) else{panic!("same")};
+        assert_eq!((same.left_only,same.right_only),(0,0));assert_eq!(same.merge_bases,vec![left.clone()]);
+        let Reply::BranchComparison(disjoint)=c.call(compare(&left,&unrelated)) else{panic!("disjoint")};
+        assert_eq!((disjoint.left_only,disjoint.right_only),(3,1));assert!(disjoint.merge_bases.is_empty());
+        assert!(matches!(c.call(compare(&live,&right)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        let Reply::RefList(log)=c.call(Action::RefList(RefListQuery{tree_id:repo.tree_id.clone(),kind:RefListKind::RefListHeadReflog as i32})) else{panic!("reflog")};
+        assert_eq!(log.refs.first().unwrap().oid,live);assert_eq!(log.refs[0].commit_oid,live);
+        assert!(log.refs[0].reflog_message.contains("隐藏"));assert!(log.refs.iter().any(|r|r.oid==base));
+        assert!(!log.encode_to_vec().windows(b"fixture-only-marker".len()).any(|x|x==b"fixture-only-marker"));
+        assert_eq!(snapshot(dir),before);
+        // Changing the shallow boundary invalidates the prior comparison.
+        std::fs::write(dir.join(".git/shallow"),format!("{live}\n")).unwrap();let changed=snapshot(dir);
+        assert!(matches!(c.call(compare(&left,&right)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_eq!(snapshot(dir),changed);c.close_cleanly();
+    }
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();
