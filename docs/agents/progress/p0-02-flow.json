@@ -1,0 +1,9 @@
+{
+  "base": "95227eca879a73120a629a65ac90d9e0f8b0a35d901490c439c3c455e11d8bb3",
+  "done": "已认领，尚未修改代码",
+  "tested": "未运行",
+  "next": "复用 WorkspaceFlowTest 的 MainWindow、私有管道和可丢弃仓库，以键盘驱动从文件清单进入暂存差异、遇锁重查、返回和刷新。",
+  "owner": "codex",
+  "claim": "0070f920d0bd2252",
+  "state": "active"
+}
