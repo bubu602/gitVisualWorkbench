@@ -48,7 +48,7 @@ pub fn restore_independent<R: Read + Seek, D: RestoreTarget>(
     archive.verify(&mut canceled)?;
     let mut catalog = archive.manifest().clone();
     // Only the regular-file, stage-0 transaction profile is eligible.
-    if catalog.head_ref.is_empty() || catalog.target_oid != catalog.head_oid ||
+    if catalog.version!=1 || catalog.head_ref.is_empty() || catalog.target_oid != catalog.head_oid ||
         catalog.index.iter().any(|e| !matches!(e.mode, 0o100644 | 0o100755)) ||
         catalog.worktree.iter().any(|e| !matches!(e.kind(), EntryKind::Regular | EntryKind::Directory)) {
         return Err(Error::Unsupported);

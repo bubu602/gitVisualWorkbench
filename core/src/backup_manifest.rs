@@ -11,6 +11,8 @@ pub const ENTRIES_MAX: usize = 10_000;
 pub const BLOB_MAX: u64 = 4 * 1024 * 1024;
 pub const BUNDLE_MAX: u64 = 128 * 1024 * 1024;
 pub const TOTAL_MAX: u64 = 256 * 1024 * 1024;
+/// Separate, strict profile for a truly unborn repository with no refs/history.
+pub const UNBORN_VERSION: u32 = 2;
 const PATH_MAX: usize = 8192;
 const DEPTH_MAX: usize = 64;
 const REF_MAX: usize = 256;
@@ -191,6 +193,7 @@ impl Manifest {
             return Err(Error::Invalid);
         }
         let (mut objects,mut total)=self.layer_objects()?;
+        if self.version==UNBORN_VERSION { return Ok((objects,total)); }
         let bundle=self.bundle.as_ref().ok_or(Error::Invalid)?;
         if bundle.length==0 { return Err(Error::Invalid); }
         register(&mut objects,&mut total,bundle,BUNDLE_MAX)?;
@@ -205,18 +208,28 @@ impl Manifest {
         Ok(self.encode_to_vec())
     }
     fn layer_objects(&self)->Result<(Objects,u64),Error> {
-        if self.version!=1 { return Err(Error::Invalid); }
+        if !matches!(self.version,1|UNBORN_VERSION) { return Err(Error::Invalid); }
         let oid_len=match ObjectFormat::try_from(self.object_format) {
             Ok(ObjectFormat::Sha1)=>40, Ok(ObjectFormat::Sha256)=>64, _=>return Err(Error::Unsupported)
         };
         let platform=Platform::try_from(self.platform).map_err(|_|Error::Unsupported)?;
         if platform==Platform::Unspecified { return Err(Error::Unsupported); }
-        if !hex_oid(&self.head_oid,oid_len)||!hex_oid(&self.target_oid,oid_len) ||
+        let unborn=self.version==UNBORN_VERSION;
+        if unborn {
+            // No synthetic zero OID, detached unborn HEAD, other refs or
+            // optional history bundle. Those are separate unsupported profiles.
+            if !self.head_oid.is_empty()||!self.target_oid.is_empty()||!reference(&self.head_ref)||
+                !self.refs.is_empty()||self.bundle.is_some(){return Err(Error::Invalid);}
+            if self.index.iter().any(|e|!matches!(e.mode,0o100644|0o100755))||
+                self.worktree.iter().any(|e|!matches!(e.kind(),EntryKind::Regular|EntryKind::Directory)){
+                return Err(Error::Unsupported);
+            }
+        } else if !hex_oid(&self.head_oid,oid_len)||!hex_oid(&self.target_oid,oid_len) ||
             !self.head_ref.is_empty()&&!reference(&self.head_ref) { return Err(Error::Invalid); }
         if self.refs.len()>REF_MAX || self.index.len()>ENTRIES_MAX || self.worktree.len()>ENTRIES_MAX ||
             self.encoded_len()>MANIFEST_MAX { return Err(Error::Limit); }
         let mut previous=None;
-        let mut head_found=self.head_ref.is_empty(); // detached HEAD is explicitly represented
+        let mut head_found=unborn||self.head_ref.is_empty(); // v2 has no ref; v1 may be detached
         for state in &self.refs {
             sorted(&mut previous,&state.name)?;
             if !reference(&state.name)||!hex_oid(&state.oid,oid_len) { return Err(Error::Invalid); }
