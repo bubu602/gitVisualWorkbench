@@ -71,8 +71,9 @@ python3 tools/tasks.py check --fetch
 
 1. 确认 `review` 的完整任务提交，先读 `git log --oneline origin/dev..origin/task/<任务号>` 和 `git diff --stat origin/dev...origin/task/<任务号>`，检查范围、交接说明与实际代码。若 `dev` 在任务期间已前进，检查共享接口和行为兼容性。
 2. 在独立集成目录从最新 `origin/dev` 开始。获得整合授权后，按依赖顺序合并已审查的固定提交，保留任务分支历史。优先使用普通合并或快进，保留交接 JSON。不要把 `active`、`blocked` 或 `handoff` 当作成品整合。完整功能单元形成后按 [README](../../README.md) 集中跑所涉模块，记录失败与未满足条件。
-3. 经授权后推送整合结果至 `dev`。`list --fetch` 应显示 `done` 并解锁下游。不要改写或复用已完成分支。普通 `task/*` 和 `dev` 推送本身不会触发当前工作流。
-4. 如果用户要求一个完整模块跑一次三平台 CI，确认候选包含最新 `dev` 和 `ci/native`，且没有重复的 PR 构建。需要同时推进两个引用时，在已核验的候选提交上执行 `git push --atomic origin HEAD:refs/heads/dev HEAD:refs/heads/ci/native`。只检查 Linux 核心时使用独立的 `ci/linux-fast`。任何非快进拒绝都先核对，不强推。当前同仓 PR 的创建及同步也会触发三平台构建。
-5. 按完整提交号查 [GitHub Actions](https://github.com/bubu602/gitVisualWorkbench/actions)，分别记录三平台构建、安装与卸载、规模、重跑原因和剩余风险。CI 成功不授予发布权限。产品中的模拟推送只准使用临时本地仓库，与这里将项目代码推送到 GitHub 是两件事。
+3. 普通 `task/*` 和 `dev` 推送本身不会触发当前工作流。先确认需要的验证平台与合入时机。
+4. 按用户授权确定推送顺序。要求先验证再整合时，先在独立目录确认候选包含最新 `dev` 和 `ci/native`，核对没有重复的 PR 构建，仅推送候选到 `ci/native`。Windows 和 Linux 的构建与安装验收通过后，再将同一完整提交快进到 `dev`。获准同时推进两个引用时，可执行 `git push --atomic origin HEAD:refs/heads/dev HEAD:refs/heads/ci/native`。遇到非快进拒绝先核对，不强推。
+5. 同仓 PR 和常规原生 CI 都只调度 Windows 与 Linux。`ci/linux-fast` 只检查 Linux 核心。macOS 留到单独授权的集中回归，再把选定提交推到 `ci/macos`。该入口仅跑 macOS，详见[安装矩阵](../P0-Acceptance.md)。不要为普通模块推进该分支。
+6. 按完整提交号查 [GitHub Actions](https://github.com/bubu602/gitVisualWorkbench/actions)，记录实际构建、安装与卸载的平台、规模、重跑原因和未测项。跳过的平台不能记为通过。推送整合结果至 `dev` 后，核对 `list --fetch` 显示 `done` 并解锁下游。不要改写或复用已完成分支。CI 成功不授予发布权限。产品中的模拟推送只准使用临时本地仓库，与这里将项目代码推送到 GitHub 是两件事。
 
 修改协作工具后，可用 `python3 tests/test_agent_tasks.py -v` 集中测试认领竞争、交接与接管、越界文件、依赖解锁和清单冲突。测试自建 SHA-256 裸仓库并限制为本地文件传输，不访问 GitHub。

@@ -11,7 +11,7 @@ python3 tools/tasks.py list --fetch
 python3 tools/tasks.py show p0-02-ignore
 ```
 
-每个任务使用独立的 `task/<任务号>` 分支，交接记录与代码一起推送。整合完整模块后集中验证。最近通过三平台安装验收的代码基线为 [`14997da` 的 CI #40](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52203201811)，[验收记录](docs/P0-Acceptance.md)列出范围与限制。
+每个任务使用独立的 `task/<任务号>` 分支，交接记录与代码一起推送。整合完整模块后集中验证。[工作区基线 `5485519` 的 CI #45](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52491925517) 已通过三平台安装验收。当前各平台的触发方式见[验收记录](docs/P0-Acceptance.md)。
 
 ## 目前：0.1.0 P0 只读纵向切片
 
@@ -47,7 +47,16 @@ ctest --test-dir build -C Release --output-on-failure
 
 Linux 单配置构建启动 `build/GitDock`，macOS 为 `build/GitDock.app`，Windows 多配置构建为 `build/Release/GitDock.exe`。CMake 会在增量构建时同步同目录的核心程序。Windows 如使用 vcpkg 安装 protobuf，配置时传入 vcpkg toolchain。Rust 构建默认使用锁定依赖中的 protoc。如果该程序无法在本机启动，可将环境变量 `PROTOC` 指向开发环境中可用的 protoc 绝对路径。Git 可执行文件位置需经用户确认。
 
-Windows CI 使用 Release 专用的 `cmake/triplets/x64-windows-gitdock-release.cmake` 和 vcpkg 二进制缓存。Debug 构建可使用标准 `x64-windows` triplet。PR 和 main 会运行三平台构建。开发分支可在完成一个模块后将同一提交快进推送到 `ci/native`，按需运行三平台构建、测试及 20,000 提交的安装验收。`ci/linux-fast` 只验证 Linux 核心。常规 `dev` 推送不触发构建。
+Windows CI 使用 Release 专用的 `cmake/triplets/x64-windows-gitdock-release.cmake` 和 vcpkg 二进制缓存。Debug 构建可使用标准 `x64-windows` triplet。
+
+| 入口 | 构建与验收范围 |
+| --- | --- |
+| `ci/native`、同仓 PR、包含此工作流的 `main` | Windows 和 Linux。默认使用 20,000 条提交，PR 的 `p0-performance-gate` 标签启用三个规模 |
+| `ci/linux-fast` | 仅 Linux 核心与探针 |
+| `ci/macos` | 仅在安排集中回归时单独推进。构建 macOS DMG，在另一台运行器上按 20,000、100,000、1,000,000 条提交顺序验收 |
+| `dev`、`task/*` | 普通推送不触发构建 |
+
+完成模块后按[集成步骤](docs/agents/README.md)推进 `ci/native`。可用 `python3 tools/acceptance_report.py report.json` 离线查看[两轮安装验收结果](docs/P0-Acceptance.md#离线汇总安装验收)。
 
 ```sh
 cmake --install build --config Release --prefix out

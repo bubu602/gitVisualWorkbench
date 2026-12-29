@@ -1,4 +1,4 @@
-# GitDock 开发交接（2026-12-28）
+# GitDock 开发交接（2026-12-29）
 
 [多 Agent 任务与分支](agents/README.md) · [云端 gork 接手](agents/GORK.md) · [仓库开发入口](../AGENTS.md)
 
@@ -7,7 +7,7 @@
 ## 当前状态
 
 - 产品基线：V3，21 个模块、235 屏，705 条逐屏用例与 15 个跨页场景；现处 0.1.0 P0 只读功能基础开发阶段，未达正式发布条件。
-- 最近验收的工作区模块为 [`14997da78a0a5fdec2394491eddf6235ed439a10f113513db60b904231278c73`](https://github.com/bubu602/gitVisualWorkbench/commit/14997da78a0a5fdec2394491eddf6235ed439a10f113513db60b904231278c73)。[CI #40](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52203201811) 三平台构建及 20,000 提交的安装、两轮读取、卸载均已通过。开发时从最新 `origin/dev` 起步，接力时跟随已认领的任务分支。
+- 工作区键盘与返回流程 [`5485519`](https://github.com/bubu602/gitVisualWorkbench/commit/54855197fa695403928c693b65811f88bcbb0443fe09a0dd9c35c807ff095c8b) 已通过 [CI #45](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52491925517) 的三平台构建及 20,000 提交的安装、两轮读取和卸载。开发时从最新 `origin/dev` 起步，接力时跟随已认领的任务分支。
 - 参考 [开发规格](design/SPEC.md)、[全部界面清单](design/data/pages.csv)、[P0 进度](P0.md)、[架构](Architecture.md)、[验收矩阵](P0-Acceptance.md)。
 
 ## 已实现及本轮收尾
@@ -21,7 +21,7 @@
 | 选行计划 | 索引 → HEAD 方向按行或整块核对取消暂存草稿。遇到外部锁时冻结选区，手动重查成功后保留选择。索引变化时旧选区失效 |
 | 任务账本 | 在可丢弃仓库上执行一次性选行事务，持锁复核、替换和回读索引。进程退出后从 SQLite 找到未决任务，只核对结果，禁止重放 |
 | 备份恢复 | 单文件归档支持内容去重、流式检查、独立新目录重建和故障注入。实际存储与 Git 写适配器仅存在于测试中 |
-| 构建与性能 | 按需将同一模块提交推送到 `ci/native`，运行三平台构建与 20,000 提交的安装预览验收。常规 `dev` 推送不触发。`ci/linux-fast` 只运行 Linux 核心检查 |
+| 构建与性能 | `ci/native` 默认运行 Windows 和 Linux 构建及 20,000 提交的安装验收。macOS 集中回归时单独推进 `ci/macos`。常规 `dev` 推送不触发。`ci/linux-fast` 只运行 Linux 核心检查 |
 
 Windows 源码构建在本轮模块回归中通过 90 项 Rust 测试（53 项单元、7 项选行事务、22 项管道、6 项选行、2 项账本）、Qt CTest 4/4 和 14 个独立 Python 探针。Linux x86_64 的 Rust 全目标交叉检查通过。受信安装正向用例需在 Linux 用固定 Git 源码单独运行，默认 CI 不包含它。验证范围见 [选行与差异](P0-SelectedLines.md)及[验收记录](P0-Acceptance.md)。
 

@@ -4,13 +4,30 @@
 
 ## P0-05 预览安装矩阵
 
+常规原生 CI 只调度 Windows 和 Linux。[CI #47](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52527314219) 中这两个平台的安装验收均已通过，macOS 安装任务未获得运行器即被取消。为避免队列影响日常开发，macOS 的构建、打包与安装验收移至独立入口。
+
+集中回归时，集成者核对授权、候选提交和远端历史后，单独推进 `ci/macos`。该分支的推送只生成一个 macOS 包，随后在另一台 macOS 运行器上依次验收 20,000、100,000、1,000,000 条提交，每个规模保留一份报告。普通 `ci/native`、PR、性能标签和默认手动构建均不会申请 macOS 运行器。
+
 | 构建 runner | 预览包 | 独立 runner 验证 | 尚未覆盖 |
 | --- | --- | --- | --- |
 | windows-2025 x64 | NSIS EXE | 静默安装到临时目录、实际 UI+core、本机 Git、卸载与非产品文件保留 | Windows 11/其他版本、ARM64、签名、版本间升级 |
 | macos-15 runner 原生架构 | DMG | 只读挂载、复制 .app、脱离 DMG 运行、移除复制的 .app | Intel/ARM64 全组合、Developer ID/notarization、Gatekeeper 真正下载验证 |
 | ubuntu-24.04 x64 | DEB | 系统包管理器安装至 /opt/gitdock-preview、私有 Qt/Protobuf 依赖路径审计、Xvfb 下真实 XCB 插件启动、dpkg 卸载 | RPM、AppImage、其他 glibc/发行版、Wayland、ARM64 |
 
-包不自动发布，只有 PR Actions artifacts；SHA-256 校验和仅用于传输完整性，不等于发布签名。macOS 仅 ad-hoc codesign 用于 Mach-O 修改后的 loader 一致性。Ubuntu 包的基础系统图形库由包管理器自动解析，Git 仍需 >=2.45，应用自身检查；不要求安装开发 SDK。Hosted runner != 真实干净桌面系统，可能预置系统运行库；尚需专门干净 VM 重测。
+预览包只保存为 Actions 构建产物，不自动发布。SHA-256 校验和用于核对传输完整性。macOS 仅使用 ad-hoc codesign 保持 Mach-O 修改后的加载一致性。Ubuntu 包的基础系统图形库由包管理器自动解析，应用检查 Git 版本是否达到 2.45。安装验收无需开发 SDK。托管运行器可能预置系统运行库，仍需专门的干净虚拟机复测。
+
+## 离线汇总安装验收
+
+将各平台的安装验收产物解压到不同目录，在开发克隆中使用 Python 3.10 或更新版本运行。工具使用仓库内 `tests/package_smoke.py` 的两个数据校验函数，只读本地 JSON，无需安装预览包或 psutil。
+
+```sh
+python3 tools/acceptance_report.py windows/report.json linux/report.json
+python3 tools/acceptance_report.py --json windows/report.json linux/report.json
+```
+
+每份输入按参数顺序编号，按平台、架构和提交数排序。首次和重复运行分别展示 25 页的请求 P95（ms）、核心各阶段 P95（µs）、最大心跳间隔及全部并列阶段、草稿核对耗时和进程树抽样峰值（MiB）。最后一个不完整心跳间隔单独校验，不参与最大值归因。核心耗时不能代替真实键鼠输入延迟。
+
+全部输入通过时退出码为 0。报告损坏、证据缺失、原始计时和摘要不符或同一平台、架构和规模出现多份报告时退出码为 1。重复项分别列出，比较不同尝试时请分次运行。缺失的指标在 JSON 中显示为 `null`，输出不包含原始路径或日志。
 
 生产发布前必须补 SBOM、完整第三方许可/源代码提供义务、依赖版本锁定、代码签名、更新与回滚；现在的预览不得作为生产发布。Qt 及 Protobuf 的许可及版本以实际使用的 SDK 和上游分发为准，参考 <https://doc.qt.io/qt-6/licensing.html>、<https://github.com/protocolbuffers/protobuf>、<https://github.com/tokio-rs/tokio> 和 <https://github.com/tokio-rs/prost>；这些链接不是完整许可清单。
 
