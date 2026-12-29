@@ -1,0 +1,9 @@
+{
+  "base": "2bacf76cafa785eb183fb572ff22e54a3e0bfa08a8aae6c752f7c992638f539c",
+  "done": "已认领，尚未修改代码",
+  "tested": "未运行",
+  "next": "扩展 topologyAcrossBatches 和 topologyBudget。用相同的多父合并、交叉合并和多根 DAG，在不同页边界加载并逐行对照 GraphRow。",
+  "owner": "codex",
+  "claim": "8a6d038e5c0cf787",
+  "state": "active"
+}
