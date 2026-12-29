@@ -1,7 +1,7 @@
 //! Commit preparation is strictly a bounded metadata review. The message is
 //! neither persisted nor echoed; no write/commit plan or authority is issued.
 use crate::git::failure;
-use crate::pb::{CommitReview,CommitReviewIssue,CommitReviewIssueKind as Kind,ErrorCode,Failure,StagedChangeKind,StagedList};
+use crate::pb::{CommitReview,CommitReviewIssue,CommitReviewIssueKind as Kind,ErrorCode,Failure,StagedChangeKind,StagedList,LocalIdentityHint as Identity,LocalSigningHint as Signing};
 use sha2::{Digest,Sha256};
 
 type Result<T> = std::result::Result<T,Failure>;
@@ -44,6 +44,48 @@ pub(crate) fn validate_message(message:&str)->Result<()> {
     Ok(())
 }
 
+/// Parse a bounded, no-includes, direct local config observation. Only status
+/// flags leave the core; raw values must not be displayed or persisted.
+pub(crate) fn local_config(result:&mut CommitReview,raw:&[u8])->Result<()> {
+    const LIMIT:usize=64*1024;
+    let invalid=||failure(ErrorCode::Unsupported,"本地提交配置格式不明确，未执行任何提交操作");
+    if raw.len()>LIMIT{return Err(failure(ErrorCode::ResourceLimit,"本地提交配置超过复核预算"));}
+    let records=if raw.is_empty(){vec![]}else{raw.strip_suffix(&[0]).ok_or_else(invalid)?.split(|b|*b==0).collect::<Vec<_>>()};
+    if records.len()>128{return Err(failure(ErrorCode::ResourceLimit,"本地提交配置条目过多"));}
+    let mut names=Vec::new();let mut emails=Vec::new();let mut signing=Vec::new();
+    for record in records{
+        let mut kv=record.splitn(2,|b|*b==b'\n');let key=kv.next().ok_or_else(invalid)?.to_ascii_lowercase();
+        let value=kv.next().unwrap_or_default();
+        match key.as_slice(){
+            b"user.name"=>names.push(value),b"user.email"=>emails.push(value),b"commit.gpgsign"=>signing.push(value),
+            b"core.hookspath"=>result.local_hooks_path_set=true,
+            b"extensions.worktreeconfig"|b"include.path"=>result.local_include_or_worktree_config=true,
+            b"user.useconfigonly"=>{},
+            name if name.starts_with(b"includeif.")&&name.ends_with(b".path")=>result.local_include_or_worktree_config=true,
+            _=>return Err(invalid()),
+        }
+    }
+    let well_formed=|s:&[u8]|std::str::from_utf8(s).is_ok_and(|v|!v.trim().is_empty()&&!v.chars().any(char::is_control));
+    let identity=if names.len()>1||emails.len()>1||names.iter().chain(&emails).any(|v|!well_formed(v)){
+        Identity::LocalIdentityAmbiguous
+    }else if names.len()==1&&emails.len()==1{Identity::LocalIdentityBothSet}else{Identity::LocalIdentityMissing};
+    let sign=match signing.as_slice(){
+        []=>Signing::LocalSigningNotSet,
+        [v]=>match std::str::from_utf8(v).map(|v|v.trim().to_ascii_lowercase()).as_deref(){
+            Ok("true"|"yes"|"on"|"1")=>Signing::LocalSigningEnabled,
+            Ok("false"|"no"|"off"|"0")=>Signing::LocalSigningDisabled,
+            _=>Signing::LocalSigningAmbiguous,
+        },
+        _=>Signing::LocalSigningAmbiguous,
+    };
+    result.local_identity=identity as i32;result.local_signing=sign as i32;
+    // Diagnostic only, binds observed direct-config bytes without revealing
+    // identity strings, hook paths, or include paths.
+    let mut d=Sha256::new();d.update(b"gitdock:commit-local-config:v1\0");d.update(result.draft_digest.as_bytes());d.update(Sha256::digest(raw));
+    result.draft_digest=format!("{:x}",d.finalize());
+    Ok(())
+}
+
 // Only a heuristic about paths that will be present in the new index. No
 // blob content is read or claimed safe. Raw bytes keep identity exact even
 // when display paths have been escaped/masked. Lowercase only ASCII bytes.
@@ -76,7 +118,7 @@ pub(crate) fn review(list:&StagedList,message:&str,sequence:bool)->Result<Commit
         d.update((value.len() as u64).to_be_bytes());d.update(value);
     }
     Ok(CommitReview{tree_id:list.tree_id.clone(),staged_snapshot_id:list.snapshot_id.clone(),head_oid:list.head_oid.clone(),
-        file_count:list.files.len() as u32,first_commit:list.head_oid.is_empty(),issues,draft_digest:format!("{:x}",d.finalize()),content_scanned:0,content_unchecked:0})
+        file_count:list.files.len() as u32,first_commit:list.head_oid.is_empty(),issues,draft_digest:format!("{:x}",d.finalize()),content_scanned:0,content_unchecked:0,local_identity:0,local_signing:0,local_hooks_path_set:false,local_include_or_worktree_config:false})
 }
 
 #[cfg(test)]
@@ -99,6 +141,19 @@ mod tests {
         assert_eq!(content_hint(b"a\0b"),ContentHint::Unchecked);
         assert_eq!(content_hint(&[0xff]),ContentHint::Unchecked);
         assert_eq!(content_hint(&vec![b'x';SCAN_FILE_BYTES+1]),ContentHint::Unchecked);
+    }
+    #[test]
+    fn direct_config_hints_are_conservative_and_hide_values(){
+        let mut r=CommitReview::default();
+        local_config(&mut r,b"user.name\nFixture\0user.email\nfixture@example.invalid\0commit.gpgsign\ntrue\0core.hookspath\nprivate-hook\0includeif.gitdir:test.path\nprivate-include\0").unwrap();
+        assert_eq!(r.local_identity,Identity::LocalIdentityBothSet as i32);assert_eq!(r.local_signing,Signing::LocalSigningEnabled as i32);
+        assert!(r.local_hooks_path_set&&r.local_include_or_worktree_config);
+        let mut missing=CommitReview::default();local_config(&mut missing,b"").unwrap();
+        assert_eq!(missing.local_identity,Identity::LocalIdentityMissing as i32);assert_eq!(missing.local_signing,Signing::LocalSigningNotSet as i32);
+        let mut duplicate=CommitReview::default();local_config(&mut duplicate,b"user.name\nA\0user.name\nB\0user.email\ne\0commit.gpgsign\nperhaps\0").unwrap();
+        assert_eq!(duplicate.local_identity,Identity::LocalIdentityAmbiguous as i32);assert_eq!(duplicate.local_signing,Signing::LocalSigningAmbiguous as i32);
+        assert!(local_config(&mut r,b"remote.origin.url\nprivate\0").is_err());
+        assert!(local_config(&mut r,b"user.name\ntruncated").is_err());
     }
     #[test]
     fn draft_input_limits_do_not_strip_or_echo(){

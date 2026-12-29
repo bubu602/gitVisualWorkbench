@@ -1106,13 +1106,31 @@ void MainWindow::showCommitReview(const gitdock::v1::CommitReview &review) {
     if(uncheckedHints!=review.content_unchecked()||sensitiveHints>review.content_scanned()){
         offline(tr("内容抽查提示不一致，请重新打开仓库。"));return;
     }
+    QString configHint;
+    switch(review.local_identity()){
+    case gitdock::v1::LOCAL_IDENTITY_BOTH_SET:configHint=tr("仓库直接配置：姓名、邮箱均有单个非空值。");break;
+    case gitdock::v1::LOCAL_IDENTITY_MISSING:configHint=tr("仓库直接配置：姓名或邮箱未设置（可能由其他配置提供）。");break;
+    case gitdock::v1::LOCAL_IDENTITY_AMBIGUOUS:configHint=tr("仓库直接配置：姓名或邮箱重复、无效或不明确。");break;
+    default:offline(tr("未识别的本地身份提示，请重新打开仓库。"));return;
+    }
+    switch(review.local_signing()){
+    case gitdock::v1::LOCAL_SIGNING_NOT_SET:configHint+=tr("\n直接签名配置未设置。");break;
+    case gitdock::v1::LOCAL_SIGNING_ENABLED:configHint+=tr("\n直接签名配置已开启；未执行签名验证。");break;
+    case gitdock::v1::LOCAL_SIGNING_DISABLED:configHint+=tr("\n直接签名配置已关闭（不代表有效策略）。");break;
+    case gitdock::v1::LOCAL_SIGNING_AMBIGUOUS:configHint+=tr("\n直接签名配置不明确。");break;
+    default:offline(tr("未识别的本地签名提示，请重新打开仓库。"));return;
+    }
+    configHint+=review.local_hooks_path_set()?tr("\n仓库设置了自定义钩子路径；未访问、未运行钩子。"):tr("\n未设置直接钩子路径，不代表不存在默认钩子。");
+    if(review.local_include_or_worktree_config())configHint+=tr("\n检测到包含文件或工作树配置设置，未读取其内容。");
+    configHint+=tr("\n未解析全局、系统、包含文件和工作树专用配置，以上不是实际提交身份或策略证明。");
     QDialog dialog(this);dialog.setWindowTitle(review.first_commit()?tr("首次提交前复核（只读）"):tr("提交前复核（只读）"));
-    dialog.resize(760,490);auto *layout=column(&dialog,20);
+    dialog.resize(790,600);auto *layout=column(&dialog,20);
     layout->addWidget(label(tr("当前已重新核对 %1 项暂存变更；草稿仅保留于本次会话。\n这是复核记录，不是写入许可。不会生成提交、修改索引或工作树。").arg(review.file_count())));
     auto *list=new QListWidget(&dialog);list->setAccessibleName(tr("提交复核提示"));
     if(hints.isEmpty())list->addItem(tr("未发现上述元数据提示。这不代表内容安全或可以提交。"));
     else list->addItems(hints);
     layout->addWidget(list,1);
+    layout->addWidget(label(configHint));
     layout->addWidget(label(tr("抽查 %1 个小文本，%2 个新内容未检查。最多尝试 32 个文件、单个 128 KiB、合计 1 MiB；仅识别少量常见标记，不能证明内容安全。有效提交者身份、钩子、签名、完整索引及真实写入门禁仍未核对。").arg(review.content_scanned()).arg(review.content_unchecked())));
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
     connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);

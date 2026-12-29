@@ -1536,11 +1536,27 @@ impl Git {
             Ok(present)
         };
         let observed=sequence()?;
+        let config=self.read_local_commit_config(ctx,&cancel).await?;
         let mut result=crate::commit_review::review(&cap.list,&q.message,observed)?;
+        crate::commit_review::local_config(&mut result,&config)?;
         self.review_commit_content(&cap,&mut result,&cancel).await?;
         self.verify_staged_capture(ctx,&cap,&cancel).await?;
-        if sequence()?!=observed {return Err(failure(ErrorCode::StaleContext,"Git 操作序列已变化，请刷新并重新复核"));}
+        if sequence()?!=observed || self.read_local_commit_config(ctx,&cancel).await?!=config {
+            return Err(failure(ErrorCode::StaleContext,"Git 操作序列或本地提交配置已变化，请刷新并重新复核"));
+        }
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(result)
+    }
+
+    async fn read_local_commit_config(&self,ctx:&Context,cancel:&Cancel)->Result<Vec<u8>>{
+        // Only fixed commit-related keys; no global/system/worktree config or
+        // include-file traversal. Git never receives user text as a key/regex.
+        let args=["config","--local","--no-includes","--null","--get-regexp",
+            r"^(user\.(name|email|useconfigonly)|commit\.gpgsign|core\.hookspath|extensions\.worktreeconfig|include\.path|includeif\..*\.path)$"]
+            .iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let (code,raw)=self.run_child(self.command(Some(&ctx.cwd),&args),None,cancel.clone(),
+            Duration::from_secs(15),true,None,64*1024).await?;
+        match code{Some(0)=>Ok(raw),Some(1) if raw.is_empty()=>Ok(raw),_=>Err(unsupported())}
     }
 
     /// Inspect only exact staged blob IDs already obtained from the private

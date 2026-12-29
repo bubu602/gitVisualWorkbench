@@ -236,6 +236,33 @@ fn commit_review_content_budget_counts_unchecked_without_raw_data(){
     }
 }
 
+#[test]
+fn commit_review_checks_direct_local_configuration_without_values(){
+    use gitdock_core::pb::{CommitReviewQuery,LocalIdentityHint as Identity,LocalSigningHint as Signing};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        std::fs::write(dir.join("fixture.txt"),b"staged text\n").unwrap();git(dir,&["add","--","."]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};
+        let Reply::Staged(list)=c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id.clone()})) else{panic!("staged")};
+        let query=||Action::CommitReview(CommitReviewQuery{tree_id:repo.tree_id.clone(),staged_snapshot_id:list.snapshot_id.clone(),message:"draft".into()});
+        let before=snapshot(dir);let Reply::CommitReview(first)=c.call(query()) else{panic!("review config")};
+        assert_eq!(first.local_identity,Identity::LocalIdentityBothSet as i32);assert_eq!(first.local_signing,Signing::LocalSigningDisabled as i32);assert_eq!(snapshot(dir),before);
+        git(dir,&["config","--unset-all","user.email"]);
+        let before=snapshot(dir);let Reply::CommitReview(missing)=c.call(query()) else{panic!("missing identity")};
+        assert_eq!(missing.local_identity,Identity::LocalIdentityMissing as i32);assert_ne!(first.draft_digest,missing.draft_digest);assert_eq!(snapshot(dir),before);
+        git(dir,&["config","--add","user.name","second-fixture"]);git(dir,&["config","user.email","fixture@example.invalid"]);
+        git(dir,&["config","commit.gpgsign","true"]);git(dir,&["config","core.hooksPath","nonexistent-fixture-hooks"]);
+        git(dir,&["config","include.path","nonexistent-fixture-include"]);
+        let before=snapshot(dir);let Reply::CommitReview(hints)=c.call(query()) else{panic!("hints")};
+        assert_eq!(hints.local_identity,Identity::LocalIdentityAmbiguous as i32);assert_eq!(hints.local_signing,Signing::LocalSigningEnabled as i32);
+        assert!(hints.local_hooks_path_set&&hints.local_include_or_worktree_config);assert_eq!(snapshot(dir),before);
+        for secret in [b"fixture@example.invalid".as_slice(),b"second-fixture",b"nonexistent-fixture-hooks",b"nonexistent-fixture-include"]{
+            assert!(!hints.encode_to_vec().windows(secret.len()).any(|x|x==secret));
+        }
+        c.close_cleanly();
+    }
+}
+
 fn oid_unborn(dir:&Path)->bool {
     // All tests here use the fixture's isolated Git config and an unborn main.
     !dir.join(".git/refs/heads/main").exists()

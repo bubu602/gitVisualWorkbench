@@ -183,6 +183,19 @@ message CommitReviewIssue {
   // One-based staged-list row (zero is repository-wide); not an executable path.
   uint32 file_index = 2;
 }
+enum LocalIdentityHint {
+  LOCAL_IDENTITY_UNSPECIFIED = 0;
+  LOCAL_IDENTITY_BOTH_SET = 1;
+  LOCAL_IDENTITY_MISSING = 2;
+  LOCAL_IDENTITY_AMBIGUOUS = 3;
+}
+enum LocalSigningHint {
+  LOCAL_SIGNING_UNSPECIFIED = 0;
+  LOCAL_SIGNING_NOT_SET = 1;
+  LOCAL_SIGNING_ENABLED = 2;
+  LOCAL_SIGNING_DISABLED = 3;
+  LOCAL_SIGNING_AMBIGUOUS = 4;
+}
 message CommitReview {
   string tree_id = 1; string staged_snapshot_id = 2; string head_oid = 3;
   uint32 file_count = 4; bool first_commit = 5;
@@ -191,6 +204,9 @@ message CommitReview {
   string draft_digest = 7;
   // Small UTF-8 blobs inspected / candidate blobs not inspected; deletions are excluded.
   uint32 content_scanned = 8; uint32 content_unchecked = 9;
+  // Direct repository configuration hints only. No values or effective identity returned.
+  LocalIdentityHint local_identity = 10; LocalSigningHint local_signing = 11;
+  bool local_hooks_path_set = 12; bool local_include_or_worktree_config = 13;
 }
 // Inventory of index entries. It makes no claim about
 // unstaged changes, ignored paths, or the cleanliness of a worktree.
