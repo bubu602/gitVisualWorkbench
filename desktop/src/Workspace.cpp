@@ -7,6 +7,7 @@
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QTableWidget>
+#include <utility>
 
 namespace {
 using Pane = WorktreePreviewPane;
@@ -27,7 +28,7 @@ std::optional<Model::Disposition> disposition(int value) {
 }
 
 void MainWindow::openInventoryStaged(const QByteArray &key) {
-    if (!hasRepo_ || repo_.bare() || pages_->currentWidget() != worktreePage_ ||
+    if (!hasRepo_ || repo_.bare() || active_ || pages_->currentWidget() != worktreePage_ ||
         stagedList_.tree_id() != repo_.tree_id() || stagedList_.head_oid() != repo_.head_oid() ||
         stagedList_.snapshot_id().size() != 64) return;
     for (const auto &file : stagedList_.files()) {
@@ -45,6 +46,7 @@ void MainWindow::openInventoryStaged(const QByteArray &key) {
             previewFiles_->setCurrentRow(0);
         }
         pages_->setCurrentWidget(previewPage_);
+        previewBack_->setFocus();
         selectPreviewFile();
         return;
     }
@@ -52,14 +54,26 @@ void MainWindow::openInventoryStaged(const QByteArray &key) {
 
 void MainWindow::backFromPreview() {
     const auto view = workspaceView_;
-    const bool restore = view && previewStaged_ && !previewStagedSnapshot_.empty() &&
-        previewStagedSnapshot_ == stagedList_.snapshot_id() && pages_->currentWidget() == previewPage_;
+    const bool staged = previewStaged_ && pages_->currentWidget() == previewPage_;
+    const bool valid = staged && previewStagedSnapshot_.size() == 64 &&
+        previewStagedSnapshot_ == stagedList_.snapshot_id() && stagedList_.tree_id() == repo_.tree_id() &&
+        stagedList_.head_oid() == repo_.head_oid();
     leavePreview();
-    if (!restore || !hasRepo_) return;
+    if (!staged || !hasRepo_) return;
+    if (!valid) {
+        // The old token can no longer drive an inventory request.
+        stagedRefresh_->setFocus();
+        return;
+    }
+    if (!view || view->treeId.toStdString() != repo_.tree_id()) {
+        if (stagedPreviewOpen_->isEnabled()) stagedPreviewOpen_->setFocus();
+        return;
+    }
     // Preview navigation invalidates the old core inventory. Rebind it
     // without implicitly repeating any worktree read or name enumeration.
     workspaceView_ = view;
     pages_->setCurrentWidget(worktreePage_);
+    worktreeBack_->setFocus();
     loadTrackedFiles(false);
 }
 
@@ -69,6 +83,9 @@ void MainWindow::openTrackedFiles() {
         stagedList_.snapshot_id().size() != 64) return;
     workspaceView_.reset();
     pages_->setCurrentWidget(worktreePage_);
+    // Keep an enabled way out during loading. Only redirect focus on
+    // completion if the user hasn't already moved to another control.
+    worktreeBack_->setFocus();
     loadTrackedFiles(false);
 }
 
@@ -79,6 +96,7 @@ void MainWindow::refreshInventory() {
     const auto view = workspaceView_ ? *workspaceView_ : worktreePane_->viewState();
     clearStaged();
     workspaceView_ = view;
+    worktreeBack_->setFocus();
     untrackedOpen_->hide();
     worktreePane_->resetInventory(tr("正在重新读取 HEAD 和暂存摘要…"));
     gitdock::v1::Request request;
@@ -89,7 +107,10 @@ void MainWindow::refreshInventory() {
 void MainWindow::loadTrackedFiles(bool includeUntracked) {
     if (pages_->currentWidget() != worktreePage_ || (active_ && !cancelSent_) || !hasRepo_ ||
         (includeUntracked && !untrackedOpen_->isVisible())) return;
-    if (includeUntracked) workspaceView_ = worktreePane_->viewState();
+    if (includeUntracked) {
+        workspaceView_ = worktreePane_->viewState();
+        worktreeBack_->setFocus();
+    }
     untrackedOpen_->hide();
     worktreePane_->resetInventory(includeUntracked ? tr("正在核对忽略规则并检查未跟踪路径…") :
         tr("正在核对索引并读取已跟踪文件清单…"));
@@ -173,16 +194,23 @@ void MainWindow::showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 
         cancel = [this](quint64 generation) { cancelWorktreeRead(generation); };
     }
     const auto count = inventory->files.size();
-    const auto focusKey = workspaceView_ ? workspaceView_->focus :
-        (focus ? focus->data(Qt::UserRole).toByteArray() : QByteArray{});
+    // When returning, resolve keys only after reapplying the saved filters.
+    // Never select a row, even transiently, just because it has the old index.
+    const auto focusKey = !workspaceView_ && focus ? focus->data(Qt::UserRole).toByteArray() : QByteArray{};
+    const bool focusInventory = worktreeBack_->hasFocus();
     if (!worktreePane_->offerTrackedFiles(QByteArray::fromStdString(list.tree_id()),
         QByteArray::fromStdString(list.staged_snapshot_id()), std::move(inventory->files),
         std::move(request), std::move(cancel), inventory->omitted, focusKey, includeUntracked,
         int(list.status_limit()), std::move(batch),
         [this](const QByteArray &key) { openInventoryStaged(key); })) return invalid();
-    if (workspaceView_) {
-        worktreePane_->restoreView(*workspaceView_);
-        workspaceView_.reset();
+    auto view = std::exchange(workspaceView_, std::nullopt);
+    if (view && view->treeId.toStdString() == list.tree_id()) {
+        using Target = Pane::ViewState::Target;
+        if (!focusInventory) view->target = Target::None;
+        else if (view->target == Target::None) view->target = Target::Files;
+        worktreePane_->restoreView(*view);
+    } else if (focusInventory && count) {
+        worktreePane_->setFocus();
     }
     untrackedOpen_->setText(includeUntracked ? tr("重新检查未跟踪路径") : tr("按忽略规则检查未跟踪路径"));
     untrackedOpen_->setVisible(list.untracked_available());
@@ -270,6 +298,11 @@ void MainWindow::worktreeFailure(const Job &job, const gitdock::v1::Failure &fai
             job.kind == Kind::RefreshInventory && stale ? tr(" 请从顶部工具栏刷新仓库。") :
             tr(" 可点击「刷新文件状态」重新读取索引。");
         worktreePane_->resetInventory(QString::fromStdString(failure.message()) + hint);
+        if (worktreeBack_->hasFocus()) {
+            updateControls();
+            if (job.kind == Kind::RefreshInventory && stale && !busy) refresh_->setFocus();
+            else inventoryRefresh_->setFocus();
+        }
     } else if (job.kind == Kind::WorktreeStatus) {
         worktreePane_->failStatus(job.request.worktree_status().selection_id(), error);
     } else {
