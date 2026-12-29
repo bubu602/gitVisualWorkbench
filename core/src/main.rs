@@ -65,7 +65,10 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
             git.unwrap().commit_blame(&ctx.unwrap(), &q, cancel).await.map(Reply::CommitBlame)
         },
         Some(Action::MergePreview(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().merge_preview(&ctx.unwrap(), &q, cancel).await.map(Reply::MergePreview)
+            let mut c=ctx.unwrap();
+            Box::pin(git.unwrap().merge_preview(&c,&q,cancel)).await.map(|page|{
+                c.remember_merge_preview(&page);update=Update::Repository(c);Reply::MergePreview(page)
+            })
         },
         Some(Action::WorktreeList(q)) if git.is_some() && ctx.is_some() => {
             git.unwrap().worktree_list(&ctx.unwrap(), &q, cancel).await.map(Reply::WorktreeList)
@@ -75,6 +78,9 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         },
         Some(Action::FileHistory(q)) if git.is_some() && ctx.is_some() => {
             git.unwrap().file_history(&ctx.unwrap(), &q, cancel).await.map(Reply::FileHistory)
+        },
+        Some(Action::MergeConflict(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().merge_conflict(&ctx.unwrap(), &q, cancel)).await.map(Reply::MergeConflict)
         },
         Some(Action::PrepareHistoryIndex(q)) if git.is_some() && ctx.is_some() => {
             let mut c = ctx.unwrap();
@@ -222,13 +228,16 @@ async fn main() -> std::io::Result<()> {
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::MergePreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::CommitReview(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                    matches!(&r.action,Some(Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::MergePreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::CommitReview(_)|Action::Staged(_)|Action::StagedPreview(_)|
                         Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
                         Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}
                 }
                 if matches!(&r.action, Some(Action::PrepareHistoryIndex(_))) {
                     if let Some(c) = ctx.as_mut() { c.discard_index(); }
+                }
+                if !matches!(&r.action,Some(Action::MergeConflict(_))){
+                    if let Some(c)=ctx.as_mut(){c.discard_merge_preview();}
                 }
                 let (cancel, receiver) = watch::channel(false);
                 let id = r.request_id;

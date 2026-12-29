@@ -36,6 +36,7 @@ message Request {
     WorktreeListQuery worktree_list = 35;
     SubmoduleListQuery submodule_list = 36;
     FileHistoryQuery file_history = 37;
+    MergeConflictQuery merge_conflict = 38;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -94,6 +95,7 @@ message Response {
     WorktreeList worktree_list = 36;
     SubmoduleList submodule_list = 37;
     FileHistoryResults file_history = 38;
+    MergeConflictContext merge_conflict = 39;
   }
 }
 // Local-only reference browsing; remote-tracking refs are not server state.
@@ -179,6 +181,24 @@ message FileHistoryQuery { string tree_id = 1; string oid = 2; bytes path_key = 
 message FileHistoryResults {
   string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4;
   repeated Revision revisions = 5; bool truncated = 6;
+}
+// Immutable three-side comparison of an actual simulated conflict path.
+// Bound to the latest actual simulation observation; immutable sides are
+// reverified, and no merge result is applied.
+message MergeConflictQuery {
+  string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
+  bytes path_key = 5; uint32 offset = 6;
+}
+enum MergeConflictSideState { CONFLICT_SIDE_UNSPECIFIED = 0; CONFLICT_SIDE_MISSING = 1; CONFLICT_SIDE_DIRECTORY = 2; CONFLICT_SIDE_TEXT = 3; CONFLICT_SIDE_METADATA_ONLY = 4; }
+message MergeConflictSide {
+  string commit_oid = 1; string object_oid = 2; uint32 mode = 3; MergeConflictSideState state = 4;
+  uint64 byte_length = 5; uint32 total_lines = 6; repeated CommitSourceLine lines = 7;
+}
+message MergeConflictContext {
+  string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
+  bytes path_key = 5; string display_path = 6; uint32 offset = 7;
+  // Side order is base, target (left), source (right).
+  repeated MergeConflictSide sides = 8; bool has_more = 9;
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
 message Branch { string name = 1; string oid = 2; }

@@ -308,7 +308,7 @@ private slots:
         QVERIFY(git({"switch","left"}));QVERIFY(write("focus.txt","dirty live\n"));
         const auto before=read(".git/index");MainWindow window;window.show();window.activateWindow();
         window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
-        int stage=0;bool conflict=false;QTimer timer;timer.setInterval(10);
+        int stage=0;bool conflict=false,threeSides=false;QTimer timer;timer.setInterval(10);
         connect(&timer,&QTimer::timeout,&window,[&]{
             auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
             auto *buttons=dialog->findChild<QDialogButtonBox*>();if(!buttons){dialog->reject();return;}
@@ -321,11 +321,13 @@ private slots:
             }
             if(stage==1){++stage;click("合并预览（右到左）");return;}
             if(stage==2){auto *table=dialog->findChild<QTableWidget*>();conflict=table&&table->rowCount()==1&&table->columnCount()==2&&
-                table->item(0,0)->text()=="focus.txt"&&table->item(0,1)->text()=="冲突";++stage;}
+                table->item(0,0)->text()=="focus.txt"&&table->item(0,1)->text()=="冲突";++stage;if(conflict){table->selectRow(0);click("查看冲突三方");return;}}
+            if(stage==3){auto *table=dialog->findChild<QTableWidget*>();threeSides=table&&table->rowCount()==1&&table->columnCount()==4&&
+                table->item(0,1)->text()=="common base"&&table->item(0,2)->text()=="left change"&&table->item(0,3)->text()=="right change";++stage;}
             dialog->reject();
         });
-        timer.start();window.branchCompare_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&conflict,30000);timer.stop();
-        QCOMPARE(stage,3);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("dirty live\n"));
+        timer.start();window.branchCompare_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&conflict&&threeSides,30000);timer.stop();
+        QCOMPARE(stage,4);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("dirty live\n"));
     }
 
     void stashRecordsExposeConventionalIndexParentWithoutApplying(){

@@ -6,6 +6,7 @@ mod content_search;
 mod merge_preview;
 mod local_inventory;
 mod commit_inventory;
+mod merge_conflict;
 pub use workspace::WorkspaceRead;
 use crate::pb::WorktreeDisposition;
 use crate::history_index::{self, PrivateIndex};
@@ -49,6 +50,7 @@ pub struct Context {
     pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String,
     index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>>,
     unstage: Option<unstage::Cursor>,
+    merge_preview: Option<Arc<crate::pb::MergePreview>>,
 }
 // Short-lived, private index observation; never stored in Context.
 struct StagedCapture {
@@ -361,6 +363,14 @@ impl Context {
     pub fn discard_index(&mut self) { self.index = None; }
     pub fn discard_preview(&mut self){self.preview=None;}
     pub fn discard_unstage(&mut self) { self.unstage = None; }
+    /// A bounded observation of the actual conflict list, not an execution
+    /// plan. Superseded by any unrelated query or a new preview.
+    pub fn discard_merge_preview(&mut self){self.merge_preview=None;}
+    pub fn remember_merge_preview(&mut self,preview:&crate::pb::MergePreview){
+        self.merge_preview=if preview.tree_id==self.repo.tree_id&&preview.status==crate::pb::MergePreviewStatus::MergePreviewConflict as i32{
+            Some(Arc::new(preview.clone()))
+        }else{None};
+    }
     /// Main loop calls only after a quiet interval. The worker holds a clone
     /// of this specific index; it cannot affect a newly opened context.
     pub fn schedule_index_idle(&self) {
@@ -584,7 +594,7 @@ impl Git {
             root: path_string(&root)?, git_dir: path_string(&git_dir)?, common_dir: path_string(&common_dir)?,
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
-        Ok(Context { repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None })
+        Ok(Context { repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

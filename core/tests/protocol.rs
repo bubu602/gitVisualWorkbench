@@ -633,6 +633,55 @@ fn file_history_limit_is_explicit_on_long_single_path(){
 }
 
 #[test]
+fn merge_conflict_context_reads_actual_three_committed_sides_with_paging_and_metadata_only(){
+    use gitdock_core::pb::{MergeConflictQuery,MergeConflictSideState as Side,MergePreviewQuery,MergePreviewStatus as Status};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        let tail=(2..=105).map(|n|format!("stable line {n}\n")).collect::<String>();
+        std::fs::write(dir.join("text.txt"),format!("base line\n{tail}")).unwrap();
+        std::fs::write(dir.join("deleted.txt"),b"base deletion\n").unwrap();std::fs::write(dir.join("binary.bin"),b"base\0binary").unwrap();
+        let long=vec![b'a';128*1024+1];std::fs::write(dir.join("large.txt"),&long).unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","base"]);let base=oid(dir);
+        git(dir,&["switch","-qc","left"]);std::fs::write(dir.join("text.txt"),format!("left line\n{tail}")).unwrap();
+        git(dir,&["rm","--","deleted.txt"]);std::fs::write(dir.join("binary.bin"),b"left\0binary").unwrap();
+        std::fs::write(dir.join("added.txt"),b"token=fixture-conflict-private\n").unwrap();
+        let mut left_large=long.clone();left_large[0]=b'l';std::fs::write(dir.join("large.txt"),&left_large).unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","left"]);let left=oid(dir);
+        git(dir,&["switch","-qc","right",&base]);std::fs::write(dir.join("text.txt"),format!("right line\n{tail}")).unwrap();
+        std::fs::write(dir.join("deleted.txt"),b"right changed\n").unwrap();std::fs::write(dir.join("binary.bin"),b"right\0binary").unwrap();
+        std::fs::write(dir.join("added.txt"),b"right added\n").unwrap();let mut right_large=long;right_large[0]=b'r';std::fs::write(dir.join("large.txt"),&right_large).unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","right"]);let right=oid(dir);
+        std::fs::write(dir.join("text.txt"),b"dirty local fixture\n").unwrap();git(dir,&["add","--","text.txt"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        let Reply::MergePreview(preview)=c.call(Action::MergePreview(MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone()})) else{panic!("merge preview")};
+        assert_eq!(preview.status,Status::MergePreviewConflict as i32);assert_eq!(preview.total,5);
+        let query=|key:&[u8],offset:u32,base:&str|Action::MergeConflict(MergeConflictQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone(),base_oid:base.into(),path_key:key.to_vec(),offset});
+        let Reply::MergeConflict(first)=c.call(query(b"text.txt",0,&base)) else{panic!("three side")};
+        assert_eq!(first.sides.len(),3);assert_eq!(first.sides.iter().map(|s|s.commit_oid.clone()).collect::<Vec<_>>(),vec![base.clone(),left.clone(),right.clone()]);
+        assert!(first.sides.iter().all(|s|s.state==Side::ConflictSideText as i32&&s.lines.len()==80&&s.total_lines==105));
+        assert_eq!(first.sides.iter().map(|s|s.lines[0].text.as_str()).collect::<Vec<_>>(),vec!["base line","left line","right line"]);assert!(first.has_more);
+        let Reply::MergeConflict(next)=c.call(query(b"text.txt",80,&base)) else{panic!("next page")};
+        assert!(!next.has_more);assert!(next.sides.iter().all(|s|s.lines.len()==25&&s.lines[0].line==81));
+        let Reply::MergeConflict(deleted)=c.call(query(b"deleted.txt",0,&base)) else{panic!("deleted")};
+        assert_eq!(deleted.sides[1].state,Side::ConflictSideMissing as i32);assert_eq!(deleted.sides[2].lines[0].text,"right changed");
+        let Reply::MergeConflict(added)=c.call(query(b"added.txt",0,&base)) else{panic!("added")};
+        assert_eq!(added.sides[0].state,Side::ConflictSideMissing as i32);assert!(added.sides[1].lines[0].masked);
+        assert!(!added.encode_to_vec().windows(b"fixture-conflict-private".len()).any(|x|x==b"fixture-conflict-private"));
+        for path in [b"binary.bin".as_slice(),b"large.txt"]{
+            let Reply::MergeConflict(metadata)=c.call(query(path,0,&base)) else{panic!("metadata")};
+            assert!(metadata.sides.iter().all(|s|s.state==Side::ConflictSideMetadataOnly as i32&&s.lines.is_empty()&&s.byte_length>0));
+        }
+        assert!(matches!(c.call(query(b"not-conflict.txt",0,&base)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(query(b"text.txt",0,&left)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(query(b"text.txt",1,&base)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(query(b"text.txt",160,&base)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(Action::History(History{tree_id:repo.tree_id.clone(),scope:String::new(),offset:0,limit:1,index_id:0})),Reply::History(_)));
+        assert!(matches!(c.call(query(b"text.txt",0,&base)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();

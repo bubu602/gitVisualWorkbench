@@ -587,6 +587,11 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         } else if(kind==Kind::FileHistory && r.has_file_history()&&r.file_history().tree_id()==repo_.tree_id()&&
                   r.file_history().oid()==finished.request.file_history().oid()&&r.file_history().path_key()==finished.request.file_history().path_key()){
             if(pages_->currentWidget()==historyPage_)showFileHistory(r.file_history());
+        } else if(kind==Kind::MergeConflict && r.has_merge_conflict()&&r.merge_conflict().tree_id()==repo_.tree_id()&&
+                  r.merge_conflict().left_oid()==finished.request.merge_conflict().left_oid()&&r.merge_conflict().right_oid()==finished.request.merge_conflict().right_oid()&&
+                  r.merge_conflict().base_oid()==finished.request.merge_conflict().base_oid()&&r.merge_conflict().path_key()==finished.request.merge_conflict().path_key()&&
+                  r.merge_conflict().offset()==finished.request.merge_conflict().offset()){
+            if(pages_->currentWidget()==historyPage_)showMergeConflict(r.merge_conflict());
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
         } else if(kind==Kind::Preview && r.has_file_preview() && !previewStaged_) {
@@ -1510,13 +1515,72 @@ void MainWindow::showMergePreview(const gitdock::v1::MergePreview &preview){
             case gitdock::v1::MERGE_CHANGE_DELETED:kind=tr("删除");break;case gitdock::v1::MERGE_CHANGE_TYPE_CHANGED:kind=tr("类型变化");break;default:kind=tr("冲突");break;}
         table->setItem(i,0,new QTableWidgetItem(qs(entry.display_path())));table->setItem(i,1,new QTableWidgetItem(kind));
     }
-    layout->addWidget(table,1);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
-    auto *back=buttons->addButton(tr("返回分支对照"),QDialogButtonBox::ActionRole);connect(back,&QPushButton::clicked,&dialog,&QDialog::accept);
+    layout->addWidget(table,1);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);int action=0;
+    auto *back=buttons->addButton(tr("返回分支对照"),QDialogButtonBox::ActionRole);connect(back,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
+    auto *inspect=buttons->addButton(tr("查看冲突三方"),QDialogButtonBox::ActionRole);inspect->setEnabled(false);
+    auto selected=[&]{return conflict&&table->currentRow()>=0&&table->currentRow()<preview.entries_size()&&!table->selectedItems().isEmpty();};
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{inspect->setEnabled(selected());});
+    connect(inspect,&QPushButton::clicked,&dialog,[&]{if(selected()){action=2;dialog.accept();}});
+    connect(table,&QTableWidget::cellDoubleClicked,&dialog,[&](int,int){if(selected()){action=2;dialog.accept();}});
     connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);setStatus(finding+tr("，未修改源仓库。"));
-    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&preview.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_){
-        gitdock::v1::Request r;auto *q=r.mutable_branch_comparison();q->set_tree_id(preview.tree_id());q->set_left_oid(preview.left_oid());
-        q->set_right_oid(preview.right_oid());queue({Kind::BranchComparison,std::move(r)});
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||preview.tree_id()!=repo_.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    if(action==1){gitdock::v1::Request r;auto *q=r.mutable_branch_comparison();q->set_tree_id(preview.tree_id());q->set_left_oid(preview.left_oid());
+        q->set_right_oid(preview.right_oid());queue({Kind::BranchComparison,std::move(r)});}
+    else if(action==2&&selected()){gitdock::v1::Request r;auto *q=r.mutable_merge_conflict();q->set_tree_id(preview.tree_id());q->set_left_oid(preview.left_oid());
+        q->set_right_oid(preview.right_oid());q->set_base_oid(preview.base_oid());q->set_path_key(preview.entries(table->currentRow()).path_key());q->set_offset(0);
+        queue({Kind::MergeConflict,std::move(r)});}
+}
+void MainWindow::showMergeConflict(const gitdock::v1::MergeConflictContext &context){
+    const auto len=repo_.object_format()=="sha256"?64u:40u;auto valid=[len](const std::string &id){
+        return id.size()==len&&id.find_first_not_of("0123456789abcdef")==std::string::npos&&id.find_first_not_of('0')!=std::string::npos;};
+    const auto offset=context.offset();if(context.sides_size()!=3||offset>65536||offset%80||!valid(context.base_oid())||!valid(context.left_oid())||!valid(context.right_oid())){
+        offline(tr("冲突三方上下文范围不一致，请重新打开仓库。"));return;}
+    const std::string commits[]={context.base_oid(),context.left_oid(),context.right_oid()};uint32_t total=0;QStringList details;
+    const QStringList names={tr("共同祖先"),tr("目标左侧"),tr("来源右侧")};
+    for(int i=0;i<3;++i){const auto &side=context.sides(i);const auto state=side.state();QString description;
+        const bool regular=side.mode()==0100644||side.mode()==0100755;
+        const auto expectedLines=side.total_lines()>offset?std::min(80u,side.total_lines()-offset):0u;
+        if(side.commit_oid()!=commits[i]||side.total_lines()>65536||side.lines_size()!=static_cast<int>(expectedLines)||side.byte_length()>2u*1024*1024||
+           (state==gitdock::v1::CONFLICT_SIDE_MISSING&&(!side.object_oid().empty()||side.mode()!=0||side.byte_length()!=0||side.total_lines()!=0))||
+           (state==gitdock::v1::CONFLICT_SIDE_DIRECTORY&&(!valid(side.object_oid())||side.mode()!=0040000||side.byte_length()!=0||side.total_lines()!=0))||
+           (state==gitdock::v1::CONFLICT_SIDE_TEXT&&(!valid(side.object_oid())||!regular||side.byte_length()>128u*1024||((side.byte_length()==0)!=(side.total_lines()==0))))||
+           (state==gitdock::v1::CONFLICT_SIDE_METADATA_ONLY&&(!valid(side.object_oid())||!regular||side.total_lines()!=0))){
+            offline(tr("冲突三方对象不一致，请重新打开仓库。"));return;}
+        for(int n=0;n<side.lines_size();++n)if(side.lines(n).line()!=offset+static_cast<uint32_t>(n)+1){
+            offline(tr("冲突三方行号不一致，请重新打开仓库。"));return;}
+        switch(state){
+        case gitdock::v1::CONFLICT_SIDE_MISSING:description=tr("该路径不存在");break;
+        case gitdock::v1::CONFLICT_SIDE_DIRECTORY:description=tr("目录（仅对象）");break;
+        case gitdock::v1::CONFLICT_SIDE_TEXT:description=tr("%1 字节 / %2 行").arg(static_cast<qulonglong>(side.byte_length())).arg(side.total_lines());break;
+        case gitdock::v1::CONFLICT_SIDE_METADATA_ONLY:description=tr("%1 字节；二进制、非 UTF-8 或超预算，仅元数据").arg(static_cast<qulonglong>(side.byte_length()));break;
+        default:offline(tr("冲突三方状态不一致，请重新打开仓库。"));return;
+        }
+        details<<tr("%1：%2 · %3").arg(names[i],qs(side.commit_oid()).left(12),description);
+        total=std::max(total,side.total_lines());
     }
+    if((offset&&offset>=total)||context.has_more()!=(offset+80<total)){offline(tr("冲突三方分页不一致，请重新打开仓库。"));return;}
+    QDialog dialog(this);dialog.setWindowTitle(tr("隔离合并冲突三方复核"));dialog.resize(1160,680);auto *layout=column(&dialog,16);
+    layout->addWidget(label(tr("%1\n%2\n仅按各自原始行号并排；不是自动冲突对齐，不写入或标记已解决。")
+        .arg(qs(context.display_path()),details.join("\n"))));
+    const auto rows=total>offset?std::min(80u,total-offset):0u;
+    auto *table=new QTableWidget(static_cast<int>(rows),4,&dialog);table->setAccessibleName(tr("冲突三方历史文本"));
+    table->setHorizontalHeaderLabels({tr("原始行"),tr("共同祖先"),tr("目标左侧"),tr("来源右侧")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setColumnWidth(0,80);for(int i=1;i<=3;++i)table->horizontalHeader()->setSectionResizeMode(i,QHeaderView::Stretch);
+    for(uint32_t row=0;row<rows;++row)table->setItem(static_cast<int>(row),0,new QTableWidgetItem(QString::number(offset+row+1)));
+    for(int col=0;col<3;++col){const auto &side=context.sides(col);for(int row=0;row<side.lines_size();++row)
+        table->setItem(row,col+1,new QTableWidgetItem(qs(side.lines(row).text())));}
+    layout->addWidget(table,1);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);int action=0;
+    auto *back=buttons->addButton(tr("返回合并预览"),QDialogButtonBox::ActionRole);auto *prev=buttons->addButton(tr("上一段"),QDialogButtonBox::ActionRole);
+    auto *next=buttons->addButton(tr("下一段"),QDialogButtonBox::ActionRole);prev->setEnabled(offset>0);next->setEnabled(context.has_more());
+    connect(back,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});connect(prev,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
+    connect(next,&QPushButton::clicked,&dialog,[&]{action=3;dialog.accept();});connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    setStatus(tr("已复核固定合并冲突路径的三方历史对象，未修改源仓库。"));
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||context.tree_id()!=repo_.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    if(action==1){gitdock::v1::Request r;auto *q=r.mutable_merge_preview();q->set_tree_id(context.tree_id());q->set_left_oid(context.left_oid());q->set_right_oid(context.right_oid());
+        queue({Kind::MergePreview,std::move(r)});}
+    else if((action==2&&offset)||(action==3&&context.has_more())){gitdock::v1::Request r;auto *q=r.mutable_merge_conflict();q->set_tree_id(context.tree_id());
+        q->set_left_oid(context.left_oid());q->set_right_oid(context.right_oid());q->set_base_oid(context.base_oid());q->set_path_key(context.path_key());
+        q->set_offset(action==2?offset-80:offset+80);queue({Kind::MergeConflict,std::move(r)});}
 }
 void MainWindow::prepareBranchDraft(){
     if(!hasRepo_||active_||detailOid_.isEmpty()||pages_->currentWidget()!=historyPage_)return;

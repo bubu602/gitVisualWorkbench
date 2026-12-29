@@ -23,7 +23,7 @@ pub(super) fn literal_os_path(path:&[u8])->Result<std::ffi::OsString>{
 fn take_until(data:&[u8],separator:u8)->Result<(&[u8],&[u8])>{
     let n=data.iter().position(|b|*b==separator).ok_or_else(failed)?;Ok((&data[..n],&data[n+1..]))
 }
-fn snippet(bytes:&[u8])->(String,bool){
+pub(super) fn snippet(bytes:&[u8])->(String,bool){
     if bytes.len()>MAX_SOURCE_BYTES{return ("[行过长，未读取显示]".into(),true);}
     match commit_review::content_hint(bytes){
         ContentHint::Suspect=>("[敏感内容已隐藏]".into(),true),
