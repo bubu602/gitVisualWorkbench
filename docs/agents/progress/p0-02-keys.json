@@ -1,0 +1,9 @@
+{
+  "base": "6d5df02685cfd6d43622dd664b4bfcc294e51e035ce8394545c7bfcac9b665e2",
+  "done": "已认领，尚未修改代码",
+  "tested": "未运行",
+  "next": "从 WorktreePreviewPane 的筛选、焦点和状态提示入手。为筛选框、分组、文件表和可用操作补齐实际键盘导航与可读状态，不增加新 IPC。",
+  "owner": "codex",
+  "claim": "f2fc87293dad4768",
+  "state": "active"
+}
