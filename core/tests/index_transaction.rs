@@ -154,9 +154,16 @@ fn directory_seal(path: &Path) -> Result<[u8; 32]> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        digest.update(meta.volume_serial_number().unwrap_or(0).to_le_bytes());
-        digest.update(meta.file_index().unwrap_or(0).to_le_bytes());
+        // Production identity uses cap-std dev/ino; std by-handle IDs are unstable.
+        use cap_fs_ext::MetadataExt;
+        use cap_std::fs::Dir;
+        use std::os::windows::fs::MetadataExt as WinMetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return Err(Error::Unverified); }
+        let dir = Dir::open_ambient_dir(path, cap_std::ambient_authority()).map_err(|_| Error::Unverified)?;
+        let opened = dir.dir_metadata().map_err(|_| Error::Unverified)?;
+        if !opened.is_dir() { return Err(Error::Unverified); }
+        digest.update(opened.dev().to_le_bytes());
+        digest.update(opened.ino().to_le_bytes());
     }
     Ok(digest.finalize().into())
 }
