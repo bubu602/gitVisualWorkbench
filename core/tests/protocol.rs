@@ -242,6 +242,42 @@ fn oid_unborn(dir:&Path)->bool {
 }
 
 #[test]
+fn local_reference_browser_distinguishes_tags_and_tracking_without_writes(){
+    use gitdock_core::pb::{RefListQuery,RefListKind};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","tagged"]);let commit=oid(dir);
+        git(dir,&["tag","light"]);git(dir,&["tag","-a","annotated","-m","annotation"]);
+        git(dir,&["tag","tree","HEAD^{tree}"]);
+        git(dir,&["update-ref","refs/remotes/origin/main",&commit]);
+        git(dir,&["symbolic-ref","refs/remotes/origin/HEAD","refs/remotes/origin/main"]);
+        // The configured URL is deliberately never contacted or returned.
+        git(dir,&["remote","add","origin","https://example.invalid/fixture-only"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};
+        let before=snapshot(dir);
+        let query=|kind:RefListKind|Action::RefList(RefListQuery{tree_id:repo.tree_id.clone(),kind:kind as i32});
+        let Reply::RefList(tags)=c.call(query(RefListKind::RefListTags)) else{panic!("tags")};
+        assert_eq!(tags.refs.len(),3);assert!(!tags.truncated);
+        let get=|name:&str|tags.refs.iter().find(|r|r.display_name==name).unwrap();
+        assert_eq!(get("light").object_type,"commit");assert_eq!(get("light").commit_oid,commit);
+        assert_eq!(get("annotated").object_type,"tag");assert_eq!(get("annotated").commit_oid,commit);
+        assert_eq!(get("tree").object_type,"tree");assert!(get("tree").commit_oid.is_empty());
+        let Reply::RefList(remote)=c.call(query(RefListKind::RefListRemoteTracking)) else{panic!("remote")};
+        assert_eq!(remote.refs.len(),2);assert!(!remote.truncated);
+        let alias=remote.refs.iter().find(|r|r.display_name=="origin/HEAD").unwrap();
+        assert_eq!(alias.symbolic_target,"refs/remotes/origin/main");assert_eq!(alias.commit_oid,commit);
+        assert!(!remote.encode_to_vec().windows(b"example.invalid".len()).any(|x|x==b"example.invalid"));
+        assert!(matches!(c.call(Action::RefList(RefListQuery{tree_id:repo.tree_id.clone(),kind:999})),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(Action::RefList(RefListQuery{tree_id:"stale".into(),kind:RefListKind::RefListTags as i32})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_eq!(snapshot(dir),before);
+        for i in 0..200{git(dir,&["update-ref",&format!("refs/tags/cap-{i:03}"),&commit]);}
+        let before=snapshot(dir);
+        let Reply::RefList(capped)=c.call(query(RefListKind::RefListTags)) else{panic!("bounded tags")};
+        assert_eq!(capped.refs.len(),200);assert!(capped.truncated);assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();

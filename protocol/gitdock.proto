@@ -25,6 +25,7 @@ message Request {
     UnstageRecheckQuery unstage_recheck = 24;
     HistorySearch history_search = 25;
     CommitReviewQuery commit_review = 26;
+    RefListQuery ref_list = 27;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -72,8 +73,18 @@ message Response {
     UnstageRechecked unstage_rechecked = 25;
     HistorySearchResults history_search = 26;
     CommitReview commit_review = 27;
+    RefList ref_list = 28;
   }
 }
+// Local-only reference browsing; remote-tracking refs are not server state.
+enum RefListKind { REF_LIST_UNSPECIFIED = 0; REF_LIST_TAGS = 1; REF_LIST_REMOTE_TRACKING = 2; }
+message RefListQuery { string tree_id = 1; RefListKind kind = 2; }
+message RefEntry {
+  string display_name = 1; string oid = 2; string object_type = 3;
+  // Empty for non-commit targets or tags not directly peeled to a commit.
+  string commit_oid = 4; string symbolic_target = 5;
+}
+message RefList { string tree_id = 1; RefListKind kind = 2; repeated RefEntry refs = 3; bool truncated = 4; }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
 message Branch { string name = 1; string oid = 2; }
 message Repository {

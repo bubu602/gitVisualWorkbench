@@ -673,6 +673,44 @@ impl Git {
         Ok(crate::pb::HistorySearchResults { tree_id: q.tree_id.clone(), scope: q.scope.clone(), revisions, has_more })
     }
 
+    /// Enumerate bounded local refs from fixed namespaces. Remote tracking
+    /// refs are local observations only; this never contacts a network remote.
+    pub async fn ref_list(&self,ctx:&Context,q:&crate::pb::RefListQuery,cancel:Cancel)->Result<crate::pb::RefList>{
+        use crate::pb::{RefListKind,RefEntry};
+        const MAX_REFS:usize=200;
+        let prefix=match RefListKind::try_from(q.kind){
+            Ok(RefListKind::RefListTags)=>"refs/tags/",
+            Ok(RefListKind::RefListRemoteTracking)=>"refs/remotes/",
+            _=>return Err(invalid()),
+        };
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let args=["for-each-ref","--sort=refname","--count=201",
+            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(symref)",prefix]
+            .iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let (code,output)=self.run_child(self.command(Some(&ctx.cwd),&args),None,cancel.clone(),
+            Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        if code!=Some(0){return Err(failed());}
+        let mut refs=Vec::new();let mut seen=HashSet::new();
+        let valid_type=|s:&str|matches!(s,"commit"|"tag"|"tree"|"blob");
+        for raw in output.split(|b|*b==b'\n').filter(|r|!r.is_empty()){
+            let fields:Vec<_>=raw.split(|b|*b==0).collect();
+            if fields.len()!=6||refs.len()>MAX_REFS||!fields[0].starts_with(prefix.as_bytes())||
+                fields[0].len()<=prefix.len()||fields[0].len()>4096||fields[5].len()>4096||!seen.insert(fields[0].to_vec()) {return Err(failed());}
+            let ascii=|i:usize|std::str::from_utf8(fields[i]).map_err(|_|failed());
+            let oid=ascii(1)?;let object_type=ascii(2)?;let peeled=ascii(3)?;let peeled_type=ascii(4)?;
+            if !is_oid(oid,ctx.oid_len)||!valid_type(object_type)||
+                (peeled.is_empty()!=peeled_type.is_empty())||
+                (!peeled.is_empty()&&(!is_oid(peeled,ctx.oid_len)||!valid_type(peeled_type)))||
+                (!fields[5].is_empty()&&!fields[5].starts_with(b"refs/")) {return Err(failed());}
+            let commit_oid=if object_type=="commit"{oid}else if object_type=="tag"&&peeled_type=="commit"{peeled}else{""};
+            refs.push(RefEntry{display_name:display(&String::from_utf8_lossy(&fields[0][prefix.len()..]),512),oid:oid.into(),
+                object_type:object_type.into(),commit_oid:commit_oid.into(),symbolic_target:display(&String::from_utf8_lossy(fields[5]),512)});
+        }
+        let truncated=refs.len()>MAX_REFS;refs.truncate(MAX_REFS);
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(crate::pb::RefList{tree_id:q.tree_id.clone(),kind:q.kind,refs,truncated})
+    }
+
     pub async fn prepare_history_index(&self, ctx: &mut Context, q: &crate::pb::PrepareHistoryIndex,
         id: u64, cancel: Cancel) -> Result<crate::pb::HistoryIndex> {
         let index = history_index::prepare(self, ctx, q, id, cancel).await?;

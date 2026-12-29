@@ -43,6 +43,9 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::HistorySearch(q)) if git.is_some() && ctx.is_some() => {
             git.unwrap().history_search(&ctx.unwrap(), &q, cancel).await.map(Reply::HistorySearch)
         },
+        Some(Action::RefList(q)) if git.is_some() && ctx.is_some() => {
+            git.unwrap().ref_list(&ctx.unwrap(), &q, cancel).await.map(Reply::RefList)
+        },
         Some(Action::PrepareHistoryIndex(q)) if git.is_some() && ctx.is_some() => {
             let mut c = ctx.unwrap();
             git.unwrap().prepare_history_index(&mut c, &q, r.request_id, cancel).await.map(|info| {
@@ -189,7 +192,7 @@ async fn main() -> std::io::Result<()> {
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::Detail(_)|Action::HistorySearch(_)|Action::CommitReview(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                    matches!(&r.action,Some(Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::CommitReview(_)|Action::Staged(_)|Action::StagedPreview(_)|
                         Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
                         Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}

@@ -129,11 +129,11 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&window.detailOid_==head,30000);
         timer.stop();QVERIFY(chosen);
         QCOMPARE(window.model_.rowCount(),rows);QVERIFY(window.history_->selectionModel()->selectedRows().isEmpty());
-        QCOMPARE(window.searchTargetOid_,head);QCOMPARE(read(".git/index"),before);
+        QCOMPARE(window.listedDetailOid_,head);QCOMPARE(read(".git/index"),before);
         QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
         // Choosing a real history row leaves the independent result mode.
         window.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);
-        QVERIFY(window.searchTargetOid_.isEmpty());QCOMPARE(window.detailOid_,head);
+        QVERIFY(window.listedDetailOid_.isEmpty());QCOMPARE(window.detailOid_,head);
     }
 
     void commitReviewShowsSensitiveHintAndNeverWrites() {
@@ -159,6 +159,35 @@ private slots:
         QVERIFY(entered&&hinted&&contentHinted);QCOMPARE(window.commitMessageDraft_,QString("fixture draft"));
         QCOMPARE(read(".git/index"),before);QCOMPARE(read(".git/refs/heads/main"),headBefore);
         QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));QCOMPARE(read(".env"),QByteArray("FIXTURE=true\n"));
+    }
+
+    void localTagsAndRemoteRefsOpenOnlyCommitTargets(){
+        QVERIFY(git({"tag","fixture-tag"}));QVERIFY(git({"tag","tree-tag","HEAD^{tree}"}));
+        QVERIFY(git({"update-ref","refs/remotes/origin/main","HEAD"}));
+        QVERIFY(git({"symbolic-ref","refs/remotes/origin/HEAD","refs/remotes/origin/main"}));
+        const auto before=read(".git/index");MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        const auto head=QString::fromStdString(window.repo_.head_oid());const auto rows=window.model_.rowCount();
+        bool nonCommitDisabled=false,tagOpened=false,remoteOpened=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>();auto *buttons=dialog->findChild<QDialogButtonBox*>();
+            if(!table||!buttons||table->rowCount()!=2){dialog->reject();return;}
+            QAbstractButton *open=nullptr;for(auto *b:buttons->buttons())if(buttons->buttonRole(b)==QDialogButtonBox::AcceptRole)open=b;
+            if(!open){dialog->reject();return;}
+            if(table->item(1,0)->text()=="tree-tag"){
+                table->selectRow(1);nonCommitDisabled=!open->isEnabled();
+                table->selectRow(0);tagOpened=open->isEnabled();
+            }else if(table->item(0,0)->text()=="origin/HEAD"){
+                table->selectRow(0);remoteOpened=open->isEnabled()&&table->item(0,3)->text()=="refs/remotes/origin/main";
+            }
+            if(open->isEnabled())open->click();else dialog->reject();
+        });
+        timer.start();window.tagList_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&tagOpened&&window.detailOid_==head,30000);
+        QVERIFY(nonCommitDisabled);QCOMPARE(window.model_.rowCount(),rows);
+        window.remoteRefs_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&remoteOpened&&window.detailOid_==head,30000);
+        timer.stop();QCOMPARE(window.model_.rowCount(),rows);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
     }
 
     void leavingBeforePreviewCompletesDropsQueuedInventory() {
