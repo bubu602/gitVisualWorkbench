@@ -206,7 +206,10 @@ if(BUILD_TESTING)
         add_dependencies(workspace_test_core gitdock_core)
         add_dependencies(workspace_flow_test workspace_test_core)
     endif()
-    add_test(NAME workspace_flow COMMAND workspace_flow_test)
+    add_test(NAME workspace_flow COMMAND "${CMAKE_COMMAND}"
+        "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+        "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow.txt"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
     set_tests_properties(workspace_flow PROPERTIES TIMEOUT 180)
     set_tests_properties(history_model workspace workspace_flow PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
