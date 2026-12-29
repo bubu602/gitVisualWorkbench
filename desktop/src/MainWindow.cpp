@@ -242,6 +242,7 @@ void MainWindow::buildUi() {
     previewObjects_=label();pr->addWidget(previewObjects_);
     previewStatus_=label(tr("请选择文件。"),"info");pr->addWidget(previewStatus_);
     previewView_=new QTableView;previewView_->setModel(&previewModel_);configureTable(previewView_);
+    previewView_->setTabKeyNavigation(false);
     previewView_->setAccessibleName(tr("只读差异内容"));previewView_->setSelectionBehavior(QAbstractItemView::SelectItems);
     previewView_->setSelectionMode(QAbstractItemView::SingleSelection);previewView_->setWordWrap(false);
     previewView_->verticalHeader()->setDefaultSectionSize(28);pr->addWidget(previewView_,1);
@@ -284,8 +285,11 @@ void MainWindow::buildUi() {
     workspaceHeader->addWidget(label(tr("工作区"),"title"));
     workspaceHeader->addStretch();
     stagedRefresh_=button(tr("刷新暂存区"),true);workspaceHeader->addWidget(stagedRefresh_);
+    worktreeOpen_ = button(tr("查看文件状态"));
+    workspaceHeader->addWidget(worktreeOpen_);
     wc->addLayout(workspaceHeader);
     connect(stagedRefresh_,&QPushButton::clicked,this,&MainWindow::loadStaged);
+    connect(worktreeOpen_, &QPushButton::clicked, this, &MainWindow::openTrackedFiles);
     stagedBanner_=label(tr("尚未读取暂存区。"),"info");wc->addWidget(stagedBanner_);
     stagedCount_=label(tr("已暂存变更"),"section");wc->addWidget(stagedCount_);
     stagedFilter_ = new QLineEdit;
@@ -296,6 +300,7 @@ void MainWindow::buildUi() {
     stagedFilter_->setMaxLength(4096);
     wc->addWidget(stagedFilter_);
     stagedFiles_=new QTableWidget(0,3); configureTable(stagedFiles_);
+    stagedFiles_->setTabKeyNavigation(false);
     stagedFiles_->setObjectName("stagedFiles");
     stagedFiles_->setAccessibleName(tr("HEAD 与索引的只读差异"));
     stagedFiles_->setHorizontalHeaderLabels({tr("文件"),tr("状态"),tr("模式")});
@@ -334,15 +339,15 @@ void MainWindow::buildUi() {
     worktreePane_ = new WorktreePreviewPane(worktreePage_);
     worktreeLayout->addWidget(worktreePane_, 1);
     pages_->addWidget(worktreePage_);
-    worktreeOpen_ = button(tr("查看文件状态"));
-    workspaceHeader->addWidget(worktreeOpen_);
-    connect(worktreeOpen_, &QPushButton::clicked, this, &MainWindow::openTrackedFiles);
     connect(pages_, &QStackedWidget::currentChanged, this, [this] {
         if(pages_->currentWidget()!=worktreePage_) cancelWorktreeRead();
     });
     connect(worktreeBack_, &QPushButton::clicked, this, [this] {
         workspaceView_.reset();
         pages_->setCurrentWidget(workspacePage_);
+        if (worktreeOpen_->isEnabled()) worktreeOpen_->setFocus();
+        else if (stagedRefresh_->isEnabled()) stagedRefresh_->setFocus();
+        else workspaceNav_->setFocus();
     });
 
 
@@ -462,6 +467,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                 if(kind!=Kind::Preview&&(r.failure().code()==gitdock::v1::STALE_CONTEXT||
                         r.failure().code()==gitdock::v1::BUSY)){
                     clearStaged();previewStagedSnapshot_.clear();
+                    previewBack_->setText(tr("返回工作区"));
                     previewStatus_->setText(qs(r.failure().message())+tr("。请返回工作区重新刷新。"));
                 } else previewStatus_->setText(qs(r.failure().message()));
             }
@@ -699,7 +705,9 @@ void MainWindow::openStagedPreview() {
         }
         previewFiles_->setCurrentRow(previewRow);
     }
-    pages_->setCurrentWidget(previewPage_);selectPreviewFile();
+    pages_->setCurrentWidget(previewPage_);
+    previewBack_->setFocus();
+    selectPreviewFile();
 }
 void MainWindow::selectPreviewFile() {
     if(!hasRepo_||pages_->currentWidget()!=previewPage_)return;

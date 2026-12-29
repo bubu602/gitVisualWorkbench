@@ -46,7 +46,6 @@ void MainWindow::openInventoryStaged(const QByteArray &key) {
             previewFiles_->setCurrentRow(0);
         }
         pages_->setCurrentWidget(previewPage_);
-        previewView_->setTabKeyNavigation(false);
         previewBack_->setFocus();
         selectPreviewFile();
         return;
@@ -66,7 +65,10 @@ void MainWindow::backFromPreview() {
         stagedRefresh_->setFocus();
         return;
     }
-    if (!view || view->treeId.toStdString() != repo_.tree_id()) return;
+    if (!view || view->treeId.toStdString() != repo_.tree_id()) {
+        if (stagedPreviewOpen_->isEnabled()) stagedPreviewOpen_->setFocus();
+        return;
+    }
     // Preview navigation invalidates the old core inventory. Rebind it
     // without implicitly repeating any worktree read or name enumeration.
     workspaceView_ = view;

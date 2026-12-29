@@ -1,9 +1,9 @@
 {
   "base": "95227eca879a73120a629a65ac90d9e0f8b0a35d901490c439c3c455e11d8bb3",
-  "done": "主窗口从文件状态进入暂存差异时定位到返回按钮，Tab 可离开差异表。清单载入后仅在焦点仍停留加载入口时恢复筛选或原始路径，重查失败时引导手动刷新。失效快照不得驱动返回查询，未增加读取和写入能力。",
-  "tested": "已检查工作区与差异页的请求分发及旧快照处理，尚未编译或执行主窗口测试。",
-  "next": "用 WorkspaceFlowTest 的真实 MainWindow 和独立临时 Git 仓库覆盖键盘筛选、输入法、锁、返回后旧快照和主动离开时的取消，再执行工作区两组测试。",
+  "done": "工作区页头按显示顺序遍历，Tab 可离开暂存表和差异表。暂存预览与文件状态返回按原始路径和工作树恢复筛选、选择和焦点，不抢走已移开的焦点。失效快照返回手动刷新。真实主窗口和私有管道测试覆盖输入法、空结果、外部锁、外部索引重排与失效、连续返回和取消，核对了请求数、临时仓库文件和索引字节。",
+  "tested": "Windows x64，Qt 6.12.1 offscreen，MinGW GCC 14.2.0，Release。首次流程测试发现暂存表拦截 Tab，修复后用 cmake --build build --config Release --target workspace_flow_test workspace_test 和 ctest --test-dir build -C Release -R ^workspace --output-on-failure 验证，两组测试通过（2/2，含 3 条主窗口流程）。未在本机测其他平台或安装包。",
+  "next": "集成者从最新 dev 合入本任务保留清单调整，核对键盘和主窗口改动后仅推 ci/native。三平台构建和安装验收通过后，将同一已测提交快进到 dev，不改 main。",
   "owner": "codex",
   "claim": "0070f920d0bd2252",
-  "state": "active"
+  "state": "review"
 }

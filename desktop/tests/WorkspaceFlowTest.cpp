@@ -1,12 +1,16 @@
 #include "MainWindow.h"
 
+#include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDir>
 #include <QFile>
+#include <QInputMethodEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QProcess>
 #include <QPushButton>
+#include <QSet>
 #include <QSettings>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -16,11 +20,12 @@
 
 // Only the test harness writes in its own new temporary directory. The same
 // MainWindow, private pipe and read-only core as the application handle every
-// request, including the two lock collisions and subsequent stale snapshot.
+// request, including external lock collisions and stale snapshots.
 class WorkspaceFlowTest final : public QObject {
     Q_OBJECT
     QTemporaryDir temp_;
     QString git_, root_;
+    int fixture_ = 0;
 
     bool git(const QStringList &args) const {
         QProcess p;
@@ -48,11 +53,31 @@ class WorkspaceFlowTest final : public QObject {
         QFile file(QDir(root_).filePath(name));
         return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
     }
+    // Follow real focus traversal, including controls that become available
+    // only after a response. Do not send keys directly to unfocused buttons.
+    static bool tabTo(QWidget *target, bool backwards = false) {
+        if (!target || !target->isVisible() || !target->isEnabled()) {
+            qWarning() << "Target unavailable" << target;
+            return false;
+        }
+        QSet<QWidget *> visited;
+        QStringList path;
+        while (auto *current = QApplication::focusWidget()) {
+            if (current->window() != target->window() || visited.contains(current)) break;
+            if (current == target) return true;
+            visited.insert(current);
+            const auto label = current->objectName().isEmpty()
+                ? QString::fromLatin1(current->metaObject()->className()) : current->objectName();
+            if (path.isEmpty() || path.last() != label) path.append(label);
+            if (backwards) QTest::keyClick(current, Qt::Key_Backtab, Qt::ShiftModifier);
+            else QTest::keyClick(current, Qt::Key_Tab);
+        }
+        qWarning() << "Tab did not reach target" << target << path;
+        return false;
+    }
 private slots:
     void initTestCase() {
         QVERIFY(temp_.isValid());
-        root_ = temp_.filePath("workspace fixture");
-        QVERIFY(QDir().mkdir(root_));
         QCoreApplication::setOrganizationName("GitDockTest");
         QCoreApplication::setApplicationName("WorkspaceFlow");
         QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -60,6 +85,11 @@ private slots:
         QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, temp_.path());
         git_ = QFileInfo(QStandardPaths::findExecutable("git")).canonicalFilePath();
         QVERIFY(!git_.isEmpty());
+    }
+
+    void init() {
+        root_ = temp_.filePath(QStringLiteral("workspace fixture %1").arg(++fixture_));
+        QVERIFY(QDir().mkdir(root_));
         QVERIFY(git({"init", "-q", "--template=", "-b", "main"}));
         QVERIFY(write("focus.txt", "head\nkeep\n"));
         QVERIFY(git({"add", "--", "focus.txt"}));
@@ -67,6 +97,236 @@ private slots:
         QVERIFY(write("focus.txt", "index\nkeep\n"));
         QVERIFY(git({"add", "--", "focus.txt"}));
         QVERIFY(write("focus.txt", "worktree\n"));
+    }
+
+    void leavingBeforePreviewCompletesDropsQueuedInventory() {
+        const auto original = read(".git/index");
+        QVERIFY(!original.isEmpty());
+        MainWindow window;
+        window.show();
+        window.activateWindow();
+        window.gitPath_ = git_;
+        window.pendingOpen_ = root_;
+        window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_ && !window.active_, 30000);
+        window.workspaceNav_->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        window.stagedFiles_->setCurrentCell(0, 0);
+        window.stagedPreviewOpen_->setFocus();
+        QVERIFY(window.stagedPreviewOpen_->hasFocus());
+        QTest::keyClick(window.stagedPreviewOpen_, Qt::Key_Space);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QVERIFY(window.previewBack_->hasFocus());
+        const auto direct = window.id_;
+        QTest::keyClick(window.previewBack_, Qt::Key_Space);
+        QVERIFY(window.stagedPreviewOpen_->hasFocus());
+        QCOMPARE(window.id_, direct);
+
+        QVERIFY(tabTo(window.worktreeOpen_, true));
+        QTest::keyClick(window.worktreeOpen_, Qt::Key_Space);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QVERIFY(tabTo(window.worktreeBack_, true));
+        const auto listed = window.id_;
+        QTest::keyClick(window.worktreeBack_, Qt::Key_Space);
+        QVERIFY(window.worktreeOpen_->hasFocus());
+        QCOMPARE(window.id_, listed);
+        QTest::keyClick(window.worktreeOpen_, Qt::Key_Space);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        auto *table = window.worktreePane_->findChild<QTableView *>("worktreeTrackedFiles");
+        auto *filter = window.worktreePane_->findChild<QLineEdit *>("trackedFileFilter");
+        QVERIFY(table && filter && filter->hasFocus());
+        QTest::keyClick(filter, Qt::Key_Return);
+        QVERIFY(table->hasFocus());
+        const auto before = window.id_;
+        QTest::keyClick(table, Qt::Key_Return);
+        QVERIFY(window.active_ && window.active_->request.has_staged_preview());
+        // Go back twice before delivering the preview's reply. The rebind is
+        // waiting for cancellation, and must never be dispatched off-page.
+        QVERIFY(window.previewBack_->hasFocus());
+        QTest::keyClick(window.previewBack_, Qt::Key_Space);
+        QVERIFY(window.worktreeBack_->hasFocus() && window.cancelSent_);
+        QVERIFY(window.pending_ && window.pending_->request.has_tracked());
+        QTest::keyClick(window.worktreeBack_, Qt::Key_Space);
+        QVERIFY(!window.pending_ && !window.workspaceView_);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QCOMPARE(window.pages_->currentWidget(), window.workspacePage_);
+        QVERIFY(window.workspaceNav_->hasFocus() && window.hasRepo_);
+        QCOMPARE(window.id_, before + 2); // Preview and one cancellation.
+        QCOMPARE(table->model()->rowCount(), 0);
+        QCOMPARE(window.previewModel_.loaded(), 0);
+        QCOMPARE(read(".git/index"), original);
+        QCOMPARE(read("focus.txt"), QByteArray("worktree\n"));
+        QVERIFY(!QFile::exists(QDir(root_).filePath(".git/index.lock")));
+    }
+
+    void keyboardInventoryDraftLockAndReturn() {
+        QVERIFY(write("other.txt", "other index\n"));
+        QVERIFY(git({"add", "--", "other.txt"}));
+        QVERIFY(write("other.txt", "other worktree\n"));
+        const auto original = read(".git/index");
+        QVERIFY(!original.isEmpty());
+        const auto lock = QStringLiteral(".git/index.lock");
+        MainWindow window;
+        window.show();
+        window.activateWindow();
+        window.gitPath_ = git_;
+        window.pendingOpen_ = root_;
+        window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_ && !window.active_, 30000);
+        window.workspaceNav_->setFocus();
+        QTRY_VERIFY(window.workspaceNav_->hasFocus());
+        QTest::keyClick(window.workspaceNav_, Qt::Key_Space);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QCOMPARE(window.stagedFiles_->rowCount(), 2);
+        QVERIFY(tabTo(window.stagedRefresh_));
+        QTest::keyClick(window.stagedRefresh_, Qt::Key_Tab);
+        QVERIFY(window.worktreeOpen_->hasFocus());
+        QTest::keyClick(window.worktreeOpen_, Qt::Key_Tab);
+        QVERIFY(window.stagedFilter_->hasFocus());
+        QTest::keyClick(window.stagedFilter_, Qt::Key_Tab);
+        QVERIFY(window.stagedFiles_->hasFocus());
+        QTest::keyClick(window.stagedFiles_, Qt::Key_Tab);
+        QVERIFY(!window.stagedFiles_->hasFocus());
+        QVERIFY(tabTo(window.worktreeOpen_, true));
+        QTest::keyClick(window.worktreeOpen_, Qt::Key_Space);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        auto *filter = window.worktreePane_->findChild<QLineEdit *>("trackedFileFilter");
+        auto *group = window.worktreePane_->findChild<QComboBox *>("worktreeStatusFilter");
+        auto *table = window.worktreePane_->findChild<QTableView *>("worktreeTrackedFiles");
+        auto *inspect = window.worktreePane_->findChild<QPushButton *>("worktreeOpenStaged");
+        QVERIFY(filter && group && table && inspect);
+        QVERIFY(filter->hasFocus());
+        const auto inventoryId = window.id_;
+        const auto snapshot = window.stagedList_.snapshot_id();
+        QInputMethodEvent preedit(QStringLiteral("候选"), {});
+        QApplication::sendEvent(filter, &preedit);
+        QTest::keyClick(filter, Qt::Key_Return);
+        QVERIFY(filter->hasFocus());
+        QInputMethodEvent commit;
+        commit.setCommitString(QStringLiteral("无匹配"));
+        QApplication::sendEvent(filter, &commit);
+        QCOMPARE(table->model()->rowCount(), 0);
+        QTest::keyClick(filter, Qt::Key_Return);
+        QVERIFY(filter->hasFocus() && !inspect->isEnabled());
+        QTest::keyClick(filter, Qt::Key_Escape);
+        QTest::keyClicks(filter, "FOC");
+        QTest::keyClick(filter, Qt::Key_Tab);
+        QVERIFY(group->hasFocus());
+        QTest::keyClick(group, Qt::Key_Down);
+        QCOMPARE(group->currentData().toInt(), int(TrackedFilesModel::Filter::Staged));
+        QCOMPARE(table->model()->rowCount(), 1);
+        QTest::keyClick(group, Qt::Key_Tab);
+        QVERIFY(table->hasFocus());
+        QTest::keyClick(table, Qt::Key_Space);
+        QVERIFY(inspect->isEnabled());
+        QCOMPARE(table->currentIndex().data(Qt::UserRole).toByteArray(), QByteArray("focus.txt"));
+        QVERIFY(!window.active_ && !window.pending_);
+        QCOMPARE(window.id_, inventoryId);
+        QTest::keyClick(table, Qt::Key_Return);
+        QVERIFY(window.active_ && window.active_->request.has_staged_preview());
+        QCOMPARE(window.id_, inventoryId + 1);
+        QCOMPARE(window.previewPath_, QByteArray("focus.txt"));
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QVERIFY(window.previewBack_->hasFocus());
+        QVERIFY(tabTo(window.draftMode_));
+        QTest::keyClick(window.draftMode_, Qt::Key_Space);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QCOMPARE(window.previewModel_.loaded(), 2);
+        QVERIFY(tabTo(window.previewView_));
+        QTest::keyClick(window.previewView_, Qt::Key_Home);
+        QTest::keyClick(window.previewView_, Qt::Key_Right);
+        QTest::keyClick(window.previewView_, Qt::Key_Space);
+        QCOMPARE(window.previewModel_.selection().removed, 1);
+        QVERIFY(tabTo(window.draftHunk_));
+        QTest::keyClick(window.draftHunk_, Qt::Key_Space);
+        QCOMPARE(window.previewModel_.selection().restored, 1);
+        QVERIFY(write(lock, "external owner", true));
+        QVERIFY(tabTo(window.draftVerify_));
+        QTest::keyClick(window.draftVerify_, Qt::Key_Space);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QVERIFY(window.previewModel_.draftSuspended());
+        QVERIFY(!window.draftVerify_->isEnabled() && !window.draftClear_->isEnabled());
+        QCOMPARE(read(lock), QByteArray("external owner"));
+        const auto busyId = window.id_;
+        QVERIFY(QFile::remove(QDir(root_).filePath(lock)));
+        QVERIFY(tabTo(window.previewRetry_));
+        QCOMPARE(window.id_, busyId);
+        QTest::keyClick(window.previewRetry_, Qt::Key_Space);
+        QVERIFY(window.active_ && window.active_->request.has_unstage_recheck());
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QCOMPARE(window.id_, busyId + 1);
+        QVERIFY(!window.previewModel_.draftSuspended() && window.draftVerify_->isEnabled());
+        QVERIFY(window.draftResult_->text().isEmpty());
+        QCOMPARE(window.previewModel_.selection().removed, 1);
+        QCOMPARE(window.previewModel_.selection().restored, 1);
+
+        QVERIFY(tabTo(window.previewBack_));
+        QTest::keyClick(window.previewBack_, Qt::Key_Space);
+        QVERIFY(window.active_ && window.active_->request.has_tracked());
+        QVERIFY(!window.active_->request.tracked().include_untracked());
+        QVERIFY(!window.active_->request.tracked().use_repository_ignores());
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QCOMPARE(window.id_, busyId + 2);
+        QVERIFY(table->hasFocus() && inspect->isEnabled());
+        QCOMPARE(filter->text(), QStringLiteral("FOC"));
+        QCOMPARE(group->currentData().toInt(), int(TrackedFilesModel::Filter::Staged));
+        QCOMPARE(table->currentIndex().data(Qt::UserRole).toByteArray(), QByteArray("focus.txt"));
+        QCOMPARE(window.previewModel_.loaded(), 0);
+        QCOMPARE(read(".git/index"), original);
+
+        // A locked refresh must preserve the view without polling. Once
+        // unlocked a new path occupies the old row, but never the old selection.
+        QVERIFY(write(lock, "refresh owner", true));
+        QVERIFY(tabTo(window.inventoryRefresh_, true));
+        QTest::keyClick(window.inventoryRefresh_, Qt::Key_Space);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QVERIFY(window.inventoryRefresh_->hasFocus() && window.workspaceView_);
+        QCOMPARE(table->model()->rowCount(), 0);
+        QCOMPARE(read(lock), QByteArray("refresh owner"));
+        QVERIFY(QFile::remove(QDir(root_).filePath(lock)));
+        QVERIFY(write("a-focus.txt", "additional\n"));
+        QVERIFY(git({"add", "--", "a-focus.txt"}));
+        const auto changed = read(".git/index");
+        QVERIFY(changed != original);
+        const auto refreshId = window.id_;
+        QTest::keyClick(window.inventoryRefresh_, Qt::Key_Space);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QCOMPARE(window.id_, refreshId + 2);
+        QVERIFY(table->hasFocus() && !window.workspaceView_);
+        QVERIFY(window.stagedList_.snapshot_id() != snapshot);
+        QCOMPARE(table->model()->rowCount(), 2);
+        QCOMPARE(table->currentIndex().row(), 1);
+        QCOMPARE(table->selectionModel()->selectedRows().size(), 1);
+        QCOMPARE(table->currentIndex().data(Qt::UserRole).toByteArray(), QByteArray("focus.txt"));
+        QTest::keyClick(table, Qt::Key_Return);
+        QVERIFY(window.active_ && window.active_->request.has_staged_preview());
+        const auto &query = window.active_->request.staged_preview();
+        QVERIFY(query.path_key() == "focus.txt" && query.staged_snapshot_id() == window.stagedList_.snapshot_id());
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QCOMPARE(read(".git/index"), changed);
+
+        // An external change during the preview invalidates its return path.
+        QVERIFY(git({"add", "--", "other.txt"}));
+        const auto latest = read(".git/index");
+        QVERIFY(latest != changed);
+        QVERIFY(tabTo(window.previewRetry_));
+        QTest::keyClick(window.previewRetry_, Qt::Key_Space);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QVERIFY(window.previewSnapshot_.empty() && window.stagedList_.snapshot_id().empty());
+        QVERIFY(!window.workspaceView_ && !window.previewRetry_->isEnabled());
+        QCOMPARE(window.previewBack_->text(), QStringLiteral("返回工作区"));
+        const auto staleId = window.id_;
+        QVERIFY(tabTo(window.previewBack_));
+        QTest::keyClick(window.previewBack_, Qt::Key_Space);
+        QVERIFY(window.stagedRefresh_->hasFocus() && !window.worktreeOpen_->isEnabled());
+        QCOMPARE(window.pages_->currentWidget(), window.workspacePage_);
+        QCOMPARE(window.id_, staleId);
+        QVERIFY(!window.active_ && !window.pending_);
+        QCOMPARE(read(".git/index"), latest);
+        QCOMPARE(read("focus.txt"), QByteArray("worktree\n"));
+        QCOMPARE(read("other.txt"), QByteArray("other worktree\n"));
+        QCOMPARE(read("a-focus.txt"), QByteArray("additional\n"));
+        QVERIFY(!QFile::exists(QDir(root_).filePath(lock)));
     }
 
     void explicitRecheckKeepsOrInvalidatesTheDraft() {
@@ -177,7 +437,10 @@ private slots:
         const auto refreshed = read(".git/index");
         const auto refreshId = window.id_;
         window.inventoryRefresh_->click();
+        // A later reply must not steal focus from a different control.
+        window.workspaceNav_->setFocus();
         QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
+        QVERIFY(window.workspaceNav_->hasFocus());
         QCOMPARE(window.id_, refreshId + 2);
         QCOMPARE(window.pages_->currentWidget(), window.worktreePage_);
         QVERIFY(!window.workspaceView_ && window.stagedList_.snapshot_id() != snapshot);
@@ -191,9 +454,11 @@ private slots:
         // Leaving during the first request must not launch the second request.
         const auto leaving = window.id_;
         window.inventoryRefresh_->click();
-        window.worktreeBack_->click();
+        QVERIFY(window.worktreeBack_->hasFocus());
+        QTest::keyClick(window.worktreeBack_, Qt::Key_Space);
         QTRY_VERIFY_WITH_TIMEOUT(!window.active_, 30000);
         QCOMPARE(window.pages_->currentWidget(), window.workspacePage_);
+        QVERIFY(window.workspaceNav_->hasFocus() && !window.pending_);
         QCOMPARE(window.id_, leaving + 2); // refresh and cancellation only
         QCOMPARE(table->model()->rowCount(), 0);
         QVERIFY(!window.workspaceView_ && window.stagedList_.snapshot_id().empty());
