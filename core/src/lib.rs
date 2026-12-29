@@ -17,6 +17,7 @@ pub mod pb {
 
 pub mod selection;
 pub mod task_ledger;
+pub mod task_store;
 pub mod backup_manifest;
 pub mod backup_archive;
 pub mod index_transaction;

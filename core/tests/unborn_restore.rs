@@ -373,3 +373,45 @@ fn first_commit_coordinator_unknown_and_partial_are_not_verified_success(){
         }
     }
 }
+
+// The Unix-only persistent record foundation remains disconnected from the
+// app. This fixture supplies a trusted disposable parent and actual restored
+// archive, persists both before the ledger issues a one-shot claim, and then
+// rechecks the persisted archive while holding the fixture index lock.
+#[cfg(unix)]
+#[test]
+fn first_commit_coordinator_uses_private_published_receipt_and_backup_records(){
+    use gitdock_core::task_store::{Store,Kind,RecordSpec};
+    use std::io::Read;
+    struct StoredLock<'a>{inner:FirstLock<'a>,store:&'a Store,backup:RecordSpec}
+    impl fc::LockedFirstCommit for StoredLock<'_>{
+        fn observe(&self)->Result<fc::Image>{fc::LockedFirstCommit::observe(&self.inner)}
+        fn verify_backup(&self,receipt:&fc::Receipt)->Result<fc::CheckedBackup>{
+            receipt.recheck_backup(self.store.read(self.backup,||false).map_err(|_|Error::Unverified)?,||false)
+        }
+        fn prepare(&mut self,candidate:&fc::CommitStamp)->Result<()>{fc::LockedFirstCommit::prepare(&mut self.inner,candidate)}
+        fn publish(self)->Publication{fc::LockedFirstCommit::publish(self.inner)}
+    }
+    for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+        let scene=FirstScene::new(format);let prepared=scene.prepared();let before=scene.image();
+        let receipt=prepared.receipt().clone();let receipt_bytes=receipt.encode();let backup_bytes=fs::read(&scene.archive).unwrap();
+        let store=Store::create(scene._root.path(),&[&scene.repo]).unwrap();let registration=store.registration();
+        let spec=|kind,bytes:&[u8]|RecordSpec{kind,id:receipt.plan_key(),len:bytes.len() as u64,digest:Key(Sha256::digest(bytes).into())};
+        let receipt_spec=spec(Kind::Receipt,&receipt_bytes);let backup_spec=spec(Kind::Backup,&backup_bytes);
+        store.publish(backup_spec,backup_bytes.as_slice(),||false).unwrap();store.publish(receipt_spec,receipt_bytes.as_slice(),||false).unwrap();
+        receipt.recheck_backup(store.read(backup_spec,||false).unwrap(),||false).unwrap();
+        // Remove only the now-redundant disposable fixture archive; the
+        // independently restored and durable store copy remains verified.
+        fs::remove_file(&scene.archive).unwrap();
+        let mut persisted=Vec::new();store.read(receipt_spec,||false).unwrap().read_to_end(&mut persisted).unwrap();
+        let mut ledger=Ledger::open_private(&scene.db).unwrap();let (_,pending)=prepared.confirm(&mut ledger,&persisted).unwrap();
+        let active=pending.unwrap().claim(&mut ledger).unwrap();
+        let task=active.execute(&mut ledger,||Ok(StoredLock{inner:FirstLock::acquire(&scene,Mode::Normal)?,store:&store,backup:backup_spec}),||Ok(scene.image())).unwrap();
+        assert_eq!(task.state,State::Completed);assert_eq!(scene.attempts.get(),1);
+        let after=scene.image();assert_eq!(after.catalog.index,before.catalog.index);assert_eq!(after.catalog.worktree,before.catalog.worktree);
+        scene.assert_worktree();drop(ledger);drop(store);
+        let reopened=Store::open(scene._root.path(),&[&scene.repo],registration).unwrap();
+        receipt.recheck_backup(reopened.read(backup_spec,||false).unwrap(),||false).unwrap();
+        let mut actual=Vec::new();reopened.read(receipt_spec,||false).unwrap().read_to_end(&mut actual).unwrap();assert_eq!(actual,receipt_bytes);
+    }
+}
