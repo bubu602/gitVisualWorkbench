@@ -32,6 +32,7 @@ message Request {
     CommitFileContextQuery commit_file_context = 31;
     CommitTreeQuery commit_tree = 32;
     CommitBlameQuery commit_blame = 33;
+    MergePreviewQuery merge_preview = 34;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -86,6 +87,7 @@ message Response {
     CommitFileContext commit_file_context = 32;
     CommitTreePage commit_tree = 33;
     CommitBlame commit_blame = 34;
+    MergePreview merge_preview = 35;
   }
 }
 // Local-only reference browsing; remote-tracking refs are not server state.
@@ -141,6 +143,16 @@ message CommitBlameBlock {
 message CommitBlame {
   string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4;
   uint32 start_line = 5; uint32 end_line = 6; repeated CommitBlameBlock blocks = 7;
+}
+// Isolated simulation only; result tree ID is ephemeral, never a write permit.
+message MergePreviewQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; }
+enum MergePreviewStatus { MERGE_PREVIEW_UNSPECIFIED = 0; MERGE_PREVIEW_CLEAN = 1; MERGE_PREVIEW_CONFLICT = 2; MERGE_PREVIEW_FAST_FORWARD = 3; MERGE_PREVIEW_ALREADY_CONTAINED = 4; }
+enum MergePreviewChange { MERGE_CHANGE_UNSPECIFIED = 0; MERGE_CHANGE_ADDED = 1; MERGE_CHANGE_MODIFIED = 2; MERGE_CHANGE_DELETED = 3; MERGE_CHANGE_TYPE_CHANGED = 4; MERGE_CHANGE_CONFLICT = 5; }
+message MergePreviewEntry { bytes path_key = 1; string display_path = 2; MergePreviewChange kind = 3; }
+message MergePreview {
+  string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
+  string result_tree_oid = 5; MergePreviewStatus status = 6; uint32 total = 7;
+  repeated MergePreviewEntry entries = 8; bool truncated = 9;
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
 message Branch { string name = 1; string oid = 2; }

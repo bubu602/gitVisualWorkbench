@@ -29,7 +29,7 @@ private:
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
 #endif
-    enum class Kind { Hello, Open, History, HistorySearch, RefList, BranchComparison, BranchDraft, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { Hello, Open, History, HistorySearch, RefList, BranchComparison, BranchDraft, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, MergePreview, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
@@ -98,6 +98,7 @@ private:
     void openListedDetail(const QString &oid);
     void compareBranches();
     void showBranchComparison(const gitdock::v1::BranchComparison &comparison);
+    void showMergePreview(const gitdock::v1::MergePreview &preview);
     void prepareBranchDraft();
     void showBranchDraft(const gitdock::v1::BranchDraft &draft);
     void searchCommitContents();

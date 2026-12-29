@@ -488,6 +488,57 @@ fn immutable_blame_attributes_pinned_lines_across_rename_and_never_returns_email
 }
 
 #[test]
+fn isolated_merge_preview_distinguishes_conflict_clean_fast_forward_and_refuses_unsupported(){
+    use gitdock_core::pb::{MergePreviewQuery,MergePreviewStatus as Status,MergePreviewChange as Change};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        std::fs::write(dir.join(".gitattributes"),b"conflict.txt merge=fixture\n").unwrap();
+        std::fs::write(dir.join("conflict.txt"),b"common base\n").unwrap();std::fs::write(dir.join("delete.txt"),b"remove later\n").unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","base"]);let base=oid(dir);
+        git(dir,&["switch","-qc","left"]);std::fs::write(dir.join("conflict.txt"),b"left change\n").unwrap();git(dir,&["commit","-qam","left"]);let left=oid(dir);
+        git(dir,&["switch","-qc","right",&base]);std::fs::write(dir.join("conflict.txt"),b"right change\n").unwrap();git(dir,&["commit","-qam","right"]);let right=oid(dir);
+        git(dir,&["switch","-qc","clean",&base]);std::fs::write(dir.join("- clean [中文].txt"),b"new fixture\n").unwrap();
+        git(dir,&["add","--","- clean [中文].txt"]);git(dir,&["rm","--","delete.txt"]);git(dir,&["commit","-qm","clean"]);let clean=oid(dir);
+        git(dir,&["switch","-qc","oversized",&base]);std::fs::write(dir.join("large.bin"),vec![b'x';2*1024*1024+1]).unwrap();
+        git(dir,&["add","--","large.bin"]);git(dir,&["commit","-qm","large"]);let large=oid(dir);
+        git(dir,&["switch","-qc","special",&base]);git(dir,&["update-index","--add","--cacheinfo",&format!("160000,{base},child")]);
+        git(dir,&["commit","-qm","gitlink"]);let special=oid(dir);
+        git(dir,&["switch","-q","main"]);let tree=String::from_utf8(git(dir,&["write-tree"])).unwrap();let tree=tree.trim();
+        let unrelated=String::from_utf8(git(dir,&["commit-tree",tree,"-m","unrelated"])).unwrap();let unrelated=unrelated.trim().to_owned();
+        git(dir,&["branch","unrelated",&unrelated]);
+        // The source driver is a deliberately benign fixture sentinel. It
+        // would run only in a real merge interpreting this source config.
+        let marker=dir.join("merge-driver-ran");let shell_path=marker.to_string_lossy().replace(char::from(92),"/").replace(char::from(39),r#"'"'"'"#);
+        git(dir,&["config","merge.fixture.driver",&format!("echo fixture > '{shell_path}'")]);
+        std::fs::write(dir.join("delete.txt"),b"staged local fixture\n").unwrap();git(dir,&["add","--","delete.txt"]);
+        std::fs::write(dir.join("delete.txt"),b"dirty local fixture\n").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        let query=|left:&str,right:&str|Action::MergePreview(MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.into(),right_oid:right.into()});
+        let Reply::MergePreview(conflict)=c.call(query(&left,&right)) else{panic!("conflict merge")};
+        assert_eq!(conflict.status,Status::MergePreviewConflict as i32);assert_eq!(conflict.base_oid,base);
+        assert!(conflict.result_tree_oid.is_empty());assert_eq!(conflict.total,1);assert_eq!(conflict.entries[0].path_key,b"conflict.txt");
+        assert_eq!(conflict.entries[0].kind,Change::MergeChangeConflict as i32);
+        let Reply::MergePreview(result)=c.call(query(&left,&clean)) else{panic!("clean merge")};
+        assert_eq!(result.status,Status::MergePreviewClean as i32);assert_eq!(result.total,2);
+        assert!(result.entries.iter().any(|e|e.path_key=="- clean [中文].txt".as_bytes()&&e.kind==Change::MergeChangeAdded as i32));
+        assert!(result.entries.iter().any(|e|e.path_key==b"delete.txt"&&e.kind==Change::MergeChangeDeleted as i32));
+        assert_eq!(result.result_tree_oid.len(),left.len());assert!(!result.truncated);
+        let Reply::MergePreview(fast)=c.call(query(&base,&right)) else{panic!("fast forward")};assert_eq!(fast.status,Status::MergePreviewFastForward as i32);
+        assert_eq!(fast.total,1);assert_eq!(fast.entries[0].kind,Change::MergeChangeModified as i32);
+        let Reply::MergePreview(contained)=c.call(query(&left,&base)) else{panic!("contained")};assert_eq!(contained.status,Status::MergePreviewAlreadyContained as i32);assert_eq!(contained.total,0);
+        assert!(matches!(c.call(query("HEAD",&right)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(query(&left,&large)),Reply::Failure(f) if f.code==ErrorCode::ResourceLimit as i32));
+        assert!(matches!(c.call(query(&left,&special)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        assert!(matches!(c.call(query(&left,&unrelated)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        assert!(!marker.exists());assert_eq!(snapshot(dir),before);c.close_cleanly();
+        // Positive control after the user's-app invariant has been checked:
+        // directly invoking Git with the source config in this disposable
+        // fixture really would run the configured merge driver.
+        git(dir,&["merge-tree","--write-tree",&left,&right]);assert!(marker.exists());
+    }
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();

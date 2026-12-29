@@ -300,6 +300,33 @@ private slots:
         QCOMPARE(stage,3);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("live only\n"));
     }
 
+    void branchComparisonOpensPrivateConflictPreview(){
+        QVERIFY(write("focus.txt","common base\n"));QVERIFY(git({"add","--","focus.txt"}));QVERIFY(git({"commit","-qm","merge base"}));
+        QVERIFY(git({"branch","right"}));QVERIFY(git({"switch","-c","left"}));QVERIFY(write("focus.txt","left change\n"));
+        QVERIFY(git({"commit","-qam","left"}));QVERIFY(git({"switch","right"}));QVERIFY(write("focus.txt","right change\n"));QVERIFY(git({"commit","-qam","right"}));
+        QVERIFY(git({"switch","left"}));QVERIFY(write("focus.txt","dirty live\n"));
+        const auto before=read(".git/index");MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        int stage=0;bool conflict=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *buttons=dialog->findChild<QDialogButtonBox*>();if(!buttons){dialog->reject();return;}
+            auto click=[&](const QString &name){for(auto *button:buttons->buttons())if(button->text()==name&&button->isEnabled()){button->click();return true;}return false;};
+            if(stage==0){
+                auto combos=dialog->findChildren<QComboBox*>();if(combos.size()!=2){dialog->reject();return;}
+                for(auto *combo:combos){const auto branch=combo->accessibleName()=="左侧分支"?QString("refs/heads/left"):QString("refs/heads/right");
+                    for(int i=0;i<combo->count();++i)if(combo->itemText(i).contains(branch)){combo->setCurrentIndex(i);break;}}
+                ++stage;click("开始比较");return;
+            }
+            if(stage==1){++stage;click("合并预览（右到左）");return;}
+            if(stage==2){auto *table=dialog->findChild<QTableWidget*>();conflict=table&&table->rowCount()==1&&table->columnCount()==2&&
+                table->item(0,0)->text()=="focus.txt"&&table->item(0,1)->text()=="冲突";++stage;}
+            dialog->reject();
+        });
+        timer.start();window.branchCompare_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&conflict,30000);timer.stop();
+        QCOMPARE(stage,3);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("dirty live\n"));
+    }
+
     void leavingBeforePreviewCompletesDropsQueuedInventory() {
         const auto original = read(".git/index");
         QVERIFY(!original.isEmpty());

@@ -562,6 +562,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.commit_blame().path_key()==finished.request.commit_blame().path_key()&&
                   r.commit_blame().start_line()==finished.request.commit_blame().start_line()&&r.commit_blame().end_line()==finished.request.commit_blame().end_line()){
             if(pages_->currentWidget()==historyPage_)showCommitBlame(r.commit_blame());
+        } else if(kind==Kind::MergePreview && r.has_merge_preview()&&
+                  r.merge_preview().tree_id()==repo_.tree_id()&&r.merge_preview().left_oid()==finished.request.merge_preview().left_oid()&&
+                  r.merge_preview().right_oid()==finished.request.merge_preview().right_oid()){
+            if(pages_->currentWidget()==historyPage_)showMergePreview(r.merge_preview());
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
         } else if(kind==Kind::Preview && r.has_file_preview() && !previewStaged_) {
@@ -1316,10 +1320,69 @@ void MainWindow::showBranchComparison(const gitdock::v1::BranchComparison &compa
     QDialog dialog(this);dialog.setWindowTitle(tr("分支历史对照"));dialog.resize(740,420);auto *layout=column(&dialog,20);layout->addWidget(label(summary));
     auto *bases=new QListWidget(&dialog);bases->setAccessibleName(tr("共同祖先"));for(const auto &b:comparison.merge_bases())bases->addItem(qs(b));layout->addWidget(bases,1);
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);auto *open=buttons->addButton(tr("查看祖先详情"),QDialogButtonBox::AcceptRole);open->setEnabled(false);
+    bool simulate=false;auto *preview=buttons->addButton(tr("合并预览（右到左）"),QDialogButtonBox::ActionRole);
+    preview->setEnabled(!comparison.shallow()&&comparison.merge_bases_size()==1);
+    if(!preview->isEnabled())preview->setToolTip(tr("当前预览仅支持完整历史和单一共同祖先"));
+    connect(preview,&QPushButton::clicked,&dialog,[&]{simulate=true;dialog.accept();});
     connect(bases,&QListWidget::currentRowChanged,&dialog,[open](int row){open->setEnabled(row>=0);});connect(bases,&QListWidget::itemDoubleClicked,&dialog,[&](QListWidgetItem*){dialog.accept();});
     connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
     setStatus(tr("已读取固定提交范围的分支分歧和共同祖先（只读）"));
-    if(dialog.exec()==QDialog::Accepted&&bases->currentRow()>=0&&hasRepo_&&comparison.tree_id()==repo_.tree_id())openListedDetail(qs(comparison.merge_bases(bases->currentRow())));
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||comparison.tree_id()!=repo_.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    if(simulate){gitdock::v1::Request r;auto *q=r.mutable_merge_preview();q->set_tree_id(comparison.tree_id());
+        q->set_left_oid(comparison.left_oid());q->set_right_oid(comparison.right_oid());queue({Kind::MergePreview,std::move(r)});}
+    else if(bases->currentRow()>=0)openListedDetail(qs(comparison.merge_bases(bases->currentRow())));
+}
+void MainWindow::showMergePreview(const gitdock::v1::MergePreview &preview){
+    const auto len=repo_.object_format()=="sha256"?64u:40u;
+    auto valid=[len](const std::string &id){return id.size()==len&&id.find_first_not_of("0123456789abcdef")==std::string::npos&&id.find_first_not_of('0')!=std::string::npos;};
+    const auto status=preview.status();const bool conflict=status==gitdock::v1::MERGE_PREVIEW_CONFLICT;
+    if(!valid(preview.left_oid())||!valid(preview.right_oid())||!valid(preview.base_oid())||
+        (conflict?!preview.result_tree_oid().empty():!valid(preview.result_tree_oid()))||preview.total()>6000||
+        preview.entries_size()!=static_cast<int>(std::min(200u,preview.total()))||preview.truncated()!=(preview.total()>200)||
+        (status==gitdock::v1::MERGE_PREVIEW_ALREADY_CONTAINED&&(preview.base_oid()!=preview.right_oid()||preview.total()!=0))||
+        (status==gitdock::v1::MERGE_PREVIEW_FAST_FORWARD&&(preview.base_oid()!=preview.left_oid()||preview.left_oid()==preview.right_oid()))||
+        ((status==gitdock::v1::MERGE_PREVIEW_CLEAN||conflict)&&(preview.base_oid()==preview.left_oid()||preview.base_oid()==preview.right_oid()))||
+        (conflict&&preview.total()==0)){
+        offline(tr("合并预览结果不一致，请重新打开仓库。"));return;
+    }
+    QString finding;
+    switch(status){
+    case gitdock::v1::MERGE_PREVIEW_CLEAN:finding=tr("隔离预览未发现冲突");break;
+    case gitdock::v1::MERGE_PREVIEW_CONFLICT:finding=tr("隔离预览发现冲突");break;
+    case gitdock::v1::MERGE_PREVIEW_FAST_FORWARD:finding=tr("固定提交可快进");break;
+    case gitdock::v1::MERGE_PREVIEW_ALREADY_CONTAINED:finding=tr("左侧已包含右侧");break;
+    default:offline(tr("未知合并预览状态，请重新打开仓库。"));return;
+    }
+    QSet<QByteArray> seen;
+    for(const auto &entry:preview.entries()){
+        const QByteArray key(entry.path_key().data(),static_cast<qsizetype>(entry.path_key().size()));
+        if(key.isEmpty()||key.size()>4096||key.contains('\0')||seen.contains(key)||
+            (conflict?entry.kind()!=gitdock::v1::MERGE_CHANGE_CONFLICT:
+                (entry.kind()<gitdock::v1::MERGE_CHANGE_ADDED||entry.kind()>gitdock::v1::MERGE_CHANGE_TYPE_CHANGED))){
+            offline(tr("合并预览路径或状态不一致，请重新打开仓库。"));return;
+        }seen.insert(key);
+    }
+    QDialog dialog(this);dialog.setWindowTitle(tr("隔离合并预览（只读）"));dialog.resize(950,620);auto *layout=column(&dialog,16);
+    QString summary=tr("%1\n目标（左）：%2\n来源（右）：%3\n共同祖先：%4\n%5：%6 项。")
+        .arg(finding,qs(preview.left_oid()),qs(preview.right_oid()),qs(preview.base_oid()),conflict?tr("冲突路径"):tr("相对左侧的变更路径")).arg(preview.total());
+    if(preview.truncated())summary+=tr(" 仅显示前 200 项。");
+    if(!conflict)summary+=tr("\n临时树摘要：%1（不是持久化提交或执行凭证）").arg(qs(preview.result_tree_oid()));
+    layout->addWidget(label(summary));layout->addWidget(label(tr("仅用隔离 Git 默认策略模拟有限的普通文件树（单一共同祖先）；不使用真实仓库的自定义合并驱动、工作区或索引，不创建引用、不执行合并。实际结果仍需重新验证。")));
+    auto *table=new QTableWidget(preview.entries_size(),2,&dialog);table->setAccessibleName(tr("合并预览路径"));
+    table->setHorizontalHeaderLabels({tr("路径"),tr("预览状态")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);table->setColumnWidth(1,160);
+    for(int i=0;i<preview.entries_size();++i){const auto &entry=preview.entries(i);QString kind;
+        switch(entry.kind()){case gitdock::v1::MERGE_CHANGE_ADDED:kind=tr("新增");break;case gitdock::v1::MERGE_CHANGE_MODIFIED:kind=tr("修改");break;
+            case gitdock::v1::MERGE_CHANGE_DELETED:kind=tr("删除");break;case gitdock::v1::MERGE_CHANGE_TYPE_CHANGED:kind=tr("类型变化");break;default:kind=tr("冲突");break;}
+        table->setItem(i,0,new QTableWidgetItem(qs(entry.display_path())));table->setItem(i,1,new QTableWidgetItem(kind));
+    }
+    layout->addWidget(table,1);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
+    auto *back=buttons->addButton(tr("返回分支对照"),QDialogButtonBox::ActionRole);connect(back,&QPushButton::clicked,&dialog,&QDialog::accept);
+    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);setStatus(finding+tr("，未修改源仓库。"));
+    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&preview.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request r;auto *q=r.mutable_branch_comparison();q->set_tree_id(preview.tree_id());q->set_left_oid(preview.left_oid());
+        q->set_right_oid(preview.right_oid());queue({Kind::BranchComparison,std::move(r)});
+    }
 }
 void MainWindow::prepareBranchDraft(){
     if(!hasRepo_||active_||detailOid_.isEmpty()||pages_->currentWidget()!=historyPage_)return;
