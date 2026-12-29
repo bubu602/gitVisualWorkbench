@@ -1,0 +1,9 @@
+{
+  "base": "529b74f03612febbcbcab991973f6ab47a7218f935f6c383d74134d7c6c7cbde",
+  "done": "已认领，尚未修改代码",
+  "tested": "未运行",
+  "next": "检查原生构建矩阵及安装依赖，隔离 macOS 调度，保留现有检出校验、Linux 快速构建和验收规模。与报告工具及已审核的 ci/native 候选一同集成。",
+  "owner": "codex",
+  "claim": "453ee94ff4d14126",
+  "state": "active"
+}
