@@ -1,6 +1,7 @@
 //! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
 mod unstage;
 mod workspace;
+mod branch_draft;
 pub use workspace::WorkspaceRead;
 use crate::pb::WorktreeDisposition;
 use crate::history_index::{self, PrivateIndex};

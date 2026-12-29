@@ -27,6 +27,7 @@ message Request {
     CommitReviewQuery commit_review = 26;
     RefListQuery ref_list = 27;
     BranchComparisonQuery branch_comparison = 28;
+    BranchDraftQuery branch_draft = 29;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -76,6 +77,7 @@ message Response {
     CommitReview commit_review = 27;
     RefList ref_list = 28;
     BranchComparison branch_comparison = 29;
+    BranchDraft branch_draft = 30;
   }
 }
 // Local-only reference browsing; remote-tracking refs are not server state.
@@ -95,6 +97,16 @@ message BranchComparison {
   uint64 left_only = 4; uint64 right_only = 5; repeated string merge_bases = 6;
   bool shallow = 7;
 }
+// Non-executable branch creation/recovery review; name must be short/local.
+message BranchDraftQuery { string tree_id = 1; string target_oid = 2; string name = 3; }
+enum BranchDraftStatus {
+  BRANCH_DRAFT_UNSPECIFIED = 0;
+  BRANCH_DRAFT_NO_KNOWN_COLLISION = 1;
+  BRANCH_DRAFT_EXACT_EXISTS = 2;
+  BRANCH_DRAFT_ANCESTOR_EXISTS = 3;
+  BRANCH_DRAFT_DESCENDANT_EXISTS = 4;
+}
+message BranchDraft { string tree_id = 1; string target_oid = 2; string name = 3; BranchDraftStatus status = 4; }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
 message Branch { string name = 1; string oid = 2; }
 message Repository {

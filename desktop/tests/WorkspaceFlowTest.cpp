@@ -217,6 +217,22 @@ private slots:
         QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
     }
 
+    void recoveryBranchDraftNeverCreatesRef(){
+        const auto before=read(".git/index");MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        window.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&!window.detailOid_.isEmpty(),30000);
+        QVERIFY(window.branchDraft_->isEnabled());bool entered=false,reviewed=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            if(auto *input=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())){entered=true;input->setTextValue("recovery/fixture");input->accept();return;}
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            for(auto *text:dialog->findChildren<QLabel*>())if(text->text().contains("recovery/fixture"))reviewed=true;
+            dialog->reject();
+        });
+        timer.start();window.branchDraft_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&reviewed,30000);timer.stop();QVERIFY(entered);
+        QVERIFY(!QFile::exists(QDir(root_).filePath(".git/refs/heads/recovery/fixture")));
+        QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
+    }
+
     void leavingBeforePreviewCompletesDropsQueuedInventory() {
         const auto original = read(".git/index");
         QVERIFY(!original.isEmpty());

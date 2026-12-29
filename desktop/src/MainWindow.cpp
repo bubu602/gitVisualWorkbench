@@ -207,6 +207,8 @@ void MainWindow::buildUi() {
     detailMeta_=label(); dr->addWidget(detailMeta_);
     copyOid_=button(tr("复制完整对象标识")); dr->addWidget(copyOid_);
     connect(copyOid_,&QPushButton::clicked,this,[this]{if(!detailOid_.isEmpty()) QApplication::clipboard()->setText(detailOid_);});
+    branchDraft_=button(tr("新建/恢复分支草稿（只读）"));dr->addWidget(branchDraft_);
+    connect(branchDraft_,&QPushButton::clicked,this,&MainWindow::prepareBranchDraft);
     dr->addWidget(label(tr("比较基准")));
     parents_=new QComboBox; parents_->setAccessibleName(tr("比较父级")); dr->addWidget(parents_);
     connect(parents_,qOverload<int>(&QComboBox::activated),this,[this](int i){if(i>=0) requestDetail(parents_->itemData(i).toString());});
@@ -533,6 +535,11 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.branch_comparison().left_oid()==finished.request.branch_comparison().left_oid()&&
                   r.branch_comparison().right_oid()==finished.request.branch_comparison().right_oid()){
             if(pages_->currentWidget()==historyPage_)showBranchComparison(r.branch_comparison());
+        } else if(kind==Kind::BranchDraft && r.has_branch_draft()&&
+                  r.branch_draft().tree_id()==repo_.tree_id()&&
+                  r.branch_draft().target_oid()==finished.request.branch_draft().target_oid()&&
+                  r.branch_draft().name()==finished.request.branch_draft().name()){
+            if(pages_->currentWidget()==historyPage_)showBranchDraft(r.branch_draft());
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
         } else if(kind==Kind::Preview && r.has_file_preview() && !previewStaged_) {
@@ -1292,6 +1299,33 @@ void MainWindow::showBranchComparison(const gitdock::v1::BranchComparison &compa
     setStatus(tr("已读取固定提交范围的分支分歧和共同祖先（只读）"));
     if(dialog.exec()==QDialog::Accepted&&bases->currentRow()>=0&&hasRepo_&&comparison.tree_id()==repo_.tree_id())openListedDetail(qs(comparison.merge_bases(bases->currentRow())));
 }
+void MainWindow::prepareBranchDraft(){
+    if(!hasRepo_||active_||detailOid_.isEmpty()||pages_->currentWidget()!=historyPage_)return;
+    const QString target=detailOid_;const auto tree=repo_.tree_id();bool ok=false;
+    const auto name=QInputDialog::getText(this,tr("新建/恢复分支草稿（只读）"),
+        tr("输入本地短分支名，检查命名与当前引用冲突。不会创建分支、切换工作树或重置提交。"),QLineEdit::Normal,
+        QStringLiteral("recovery/%1").arg(target.left(12)),&ok);
+    if(!ok||!hasRepo_||active_||repo_.tree_id()!=tree||detailOid_!=target||pages_->currentWidget()!=historyPage_)return;
+    if(name.isEmpty()||utf8(name).size()>240){setStatus(tr("请输入不超过 240 UTF-8 字节的本地短分支名。"));return;}
+    gitdock::v1::Request r;auto *q=r.mutable_branch_draft();q->set_tree_id(tree);q->set_target_oid(utf8(target));q->set_name(utf8(name));
+    queue({Kind::BranchDraft,std::move(r)});
+}
+void MainWindow::showBranchDraft(const gitdock::v1::BranchDraft &draft){
+    if(qs(draft.target_oid())!=detailOid_){return;}
+    QString finding;
+    switch(draft.status()){
+    case gitdock::v1::BRANCH_DRAFT_NO_KNOWN_COLLISION:finding=tr("当前未发现精确名称或层级引用冲突。");break;
+    case gitdock::v1::BRANCH_DRAFT_EXACT_EXISTS:finding=tr("已有同名本地分支；请重新命名，不会覆盖。");break;
+    case gitdock::v1::BRANCH_DRAFT_ANCESTOR_EXISTS:finding=tr("父级名称已被本地分支使用；请更换名称。");break;
+    case gitdock::v1::BRANCH_DRAFT_DESCENDANT_EXISTS:finding=tr("本地引用已占用此名称下的子路径；请更换名称。");break;
+    default:offline(tr("未识别的分支草稿状态，请重新打开仓库。"));return;
+    }
+    QDialog dialog(this);dialog.setWindowTitle(tr("分支草稿复核结果"));dialog.resize(640,280);auto *layout=column(&dialog,20);
+    layout->addWidget(label(tr("拟建分支：%1\n目标提交：%2").arg(qs(draft.name()),qs(draft.target_oid()))));
+    layout->addWidget(label(finding));layout->addWidget(label(tr("仅为只读草稿；大小写、外部并发与文件系统规则仍须真实执行前复核。没有创建或切换分支，也没有修改仓库。")));
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    setStatus(finding+tr(" 未写入仓库。"));dialog.exec();
+}
 void MainWindow::setStatus(const QString &text) {status_->setText(text);}
 void MainWindow::updateControls() {
     if(!openRecent_) return;
@@ -1318,7 +1352,7 @@ void MainWindow::updateControls() {
     indexButton_->setEnabled(hasRepo_ && !active_ && !indexId_ && !repo_.shallow() &&
         repo_.git_dir()==repo_.common_dir() && !repo_.head_oid().empty());
     indexButton_->setText(indexId_ ? tr("私有索引已启用") : tr("加速历史（预览）"));
-    copyOid_->setEnabled(!detailOid_.isEmpty());
+    copyOid_->setEnabled(!detailOid_.isEmpty());branchDraft_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     if(previewOpen_)previewOpen_->setEnabled(hasRepo_&&!detailOid_.isEmpty()&&files_->currentRow()>=0&&files_->item(files_->currentRow(),0));
     const bool previewReady=hasRepo_&&!active_&&pages_->currentWidget()==previewPage_&&
         (!previewStaged_||(previewStagedSnapshot_.size()==64&&stagedList_.snapshot_id()==previewStagedSnapshot_));

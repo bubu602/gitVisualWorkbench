@@ -344,6 +344,27 @@ fn branch_divergence_and_head_reflog_use_local_exact_objects(){
 }
 
 #[test]
+fn recovery_branch_draft_checks_exact_and_hierarchy_without_creating_refs(){
+    use gitdock_core::pb::{BranchDraftQuery,BranchDraftStatus};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);let target=oid(dir);
+        git(dir,&["branch","existing"]);git(dir,&["branch","nested/child"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        let query=|name:&str,oid:&str|Action::BranchDraft(BranchDraftQuery{tree_id:repo.tree_id.clone(),target_oid:oid.into(),name:name.into()});
+        for (name,status) in [("recovery/中文",BranchDraftStatus::BranchDraftNoKnownCollision),("existing",BranchDraftStatus::BranchDraftExactExists),
+            ("existing/child",BranchDraftStatus::BranchDraftAncestorExists),("nested",BranchDraftStatus::BranchDraftDescendantExists)]{
+            let Reply::BranchDraft(result)=c.call(query(name,&target)) else{panic!("branch draft {name}")};
+            assert_eq!(result.name,name);assert_eq!(result.target_oid,target);assert_eq!(result.status,status as i32);
+        }
+        for invalid in ["","--force","@{-1}","refs/heads/foo","x.lock","a b","a\nb","a\u{202e}"]{
+            assert!(matches!(c.call(query(invalid,&target)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        }
+        assert!(matches!(c.call(query("new","HEAD")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();
