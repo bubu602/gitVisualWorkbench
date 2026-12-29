@@ -1,0 +1,110 @@
+//! Bounded, literal immutable-commit search and exact source-line context.
+//! All content queries use a private bare object view, never the user's
+//! working tree or live index. No external text conversion or network.
+use super::*;
+use crate::pb::{CommitContentHit,CommitContentSearch,CommitContentSearchQuery,
+    CommitFileContext,CommitFileContextQuery,CommitSourceLine};
+use crate::commit_review::{self,ContentHint};
+
+const MAX_HITS:usize=100;
+const MAX_SOURCE_BYTES:usize=128*1024;
+const MAX_SOURCE_LINES:usize=65_536;
+
+fn valid_path(path:&[u8])->bool{
+    !path.is_empty()&&path.len()<=4096&&!path.contains(&0)&&
+        path.split(|b|*b==b'/').all(|p|!p.is_empty()&&p!=b"."&&p!=b"..")
+}
+fn literal_os_path(path:&[u8])->Result<std::ffi::OsString>{
+    if !valid_path(path){return Err(invalid());}
+    #[cfg(unix)]{use std::os::unix::ffi::OsStringExt;Ok(std::ffi::OsString::from_vec(path.to_vec()))}
+    #[cfg(not(unix))]{Ok(std::ffi::OsString::from(std::str::from_utf8(path).map_err(|_|unsupported())?))}
+}
+fn take_until(data:&[u8],separator:u8)->Result<(&[u8],&[u8])>{
+    let n=data.iter().position(|b|*b==separator).ok_or_else(failed)?;Ok((&data[..n],&data[n+1..]))
+}
+fn snippet(bytes:&[u8])->(String,bool){
+    if bytes.len()>MAX_SOURCE_BYTES{return ("[行过长，未读取显示]".into(),true);}
+    match commit_review::content_hint(bytes){
+        ContentHint::Suspect=>("[敏感内容已隐藏]".into(),true),
+        ContentHint::Unchecked=>("[非 UTF-8 或二进制内容未展示]".into(),true),
+        ContentHint::Clear=>{
+            let value=display(&String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(bytes)),512);
+            let masked=value=="[敏感内容已隐藏]";(value,masked)
+        }
+    }
+}
+fn parse_hits(mut data:&[u8],oid:&str)->Result<(Vec<CommitContentHit>,bool)>{
+    let prefix=format!("{oid}:");let mut hits=Vec::new();let mut seen=HashSet::new();let mut truncated=false;
+    while !data.is_empty(){
+        let (target,rest)=take_until(data,0)?;
+        let path=target.strip_prefix(prefix.as_bytes()).ok_or_else(failed)?;
+        if !valid_path(path){return Err(failed());}
+        let (number,rest)=take_until(rest,0)?;
+        if number.is_empty()||number.len()>10||!number.iter().all(u8::is_ascii_digit){return Err(failed());}
+        let line=std::str::from_utf8(number).map_err(|_|failed())?.parse::<u32>().map_err(|_|failed())?;
+        if line==0{return Err(failed());}
+        let (body,rest)=take_until(rest,b'\n')?;data=rest;
+        if body.contains(&0){return Err(unsupported());}
+        // Retain at most 100 exact keys and rows; the subprocess output has
+        // a separate 512 KiB limit so even non-retained matches are bounded.
+        if hits.len()>=MAX_HITS{truncated=true;continue;}
+        if !seen.insert((path.to_vec(),line)){return Err(failed());}
+        let (shown,_)=snippet(body);
+        hits.push(CommitContentHit{path_key:path.to_vec(),display_path:path_display(path),line,snippet:shown});
+    }
+    Ok((hits,truncated))
+}
+fn path_blob(data:&[u8],path:&[u8],oid_len:usize)->Result<(u32,String)>{
+    let row=data.strip_suffix(&[0]).ok_or_else(unsupported)?;
+    if row.contains(&0){return Err(failed());}
+    let (header,key)=take_until(row,b'\t')?;
+    if key!=path{return Err(failure(ErrorCode::StaleContext,"文件路径与固定提交对象不一致"));}
+    let header=std::str::from_utf8(header).map_err(|_|failed())?;
+    let fields:Vec<_>=header.split_whitespace().collect();
+    if fields.len()!=3||fields[1]!="blob"||!is_oid(fields[2],oid_len){return Err(unsupported());}
+    let mode=match fields[0]{"100644"=>0o100644,"100755"=>0o100755,_=>return Err(unsupported())};
+    Ok((mode,fields[2].into()))
+}
+
+impl Git{
+    pub async fn commit_content_search(&self,ctx:&Context,q:&CommitContentSearchQuery,cancel:Cancel)->Result<CommitContentSearch>{
+        if q.literal.trim().is_empty()||q.literal.len()>256||q.literal.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return Err(invalid());}
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        self.revision(ctx,&q.oid,&cancel).await?;
+        let scratch=self.private_object_view(ctx,&cancel).await?;
+        let args=["grep","--no-textconv","--no-recurse-submodules","-I","-n","-z","--fixed-strings","--ignore-case",
+            "--no-color","--no-heading","--no-break","--full-name","--threads=1","--max-count=101","-e",&q.literal,&q.oid,"--"]
+            .iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let (code,raw)=self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        let (hits,truncated)=match code{Some(0)=>parse_hits(&raw,&q.oid)?,Some(1) if raw.is_empty()=>(vec![],false),_=>return Err(failed())};
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(CommitContentSearch{tree_id:q.tree_id.clone(),oid:q.oid.clone(),hits,truncated})
+    }
+    pub async fn commit_file_context(&self,ctx:&Context,q:&CommitFileContextQuery,cancel:Cancel)->Result<CommitFileContext>{
+        if q.center_line==0||q.radius==0||q.radius>50||!valid_path(&q.path_key){return Err(invalid());}
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        self.revision(ctx,&q.oid,&cancel).await?;
+        let scratch=self.private_object_view(ctx,&cancel).await?;
+        let args=["--literal-pathspecs","ls-tree","-z","--full-tree",&q.oid,"--"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let mut command=self.command(Some(scratch.path()),&args);command.arg(literal_os_path(&q.path_key)?);
+        let (code,raw)=self.run_child(command,None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        if code!=Some(0){return Err(failed());}
+        let (mode,oid)=path_blob(&raw,&q.path_key,ctx.oid_len)?;
+        let selection::Blob::Regular{bytes,..}=self.preview_blob_bounded(scratch.path(),mode,&oid,MAX_SOURCE_BYTES,&cancel).await? else{return Err(unsupported())};
+        let hint=commit_review::content_hint(&bytes);
+        if hint==ContentHint::Unchecked{return Err(failure(ErrorCode::Unsupported,"该文件不是有界 UTF-8 文本，未展示内容"));}
+        let body=bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let all:Vec<_>=if bytes.is_empty(){vec![]}else{body.split(|b|*b==b'\n').collect()};
+        if all.len()>MAX_SOURCE_LINES{return Err(limited());}
+        let total_lines=all.len() as u32;
+        if q.center_line>total_lines{return Err(failure(ErrorCode::StaleContext,"固定文件中没有指定行号"));}
+        let start=q.center_line.saturating_sub(q.radius).max(1);let end=(q.center_line+q.radius).min(total_lines);
+        let mut lines=Vec::new();
+        for line in start..=end{
+            let (text,masked)=if hint==ContentHint::Suspect{("[敏感内容已隐藏]".into(),true)}else{snippet(all[line as usize-1])};
+            lines.push(CommitSourceLine{line,text,masked});
+        }
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(CommitFileContext{tree_id:q.tree_id.clone(),oid:q.oid.clone(),path_key:q.path_key.clone(),display_path:path_display(&q.path_key),center_line:q.center_line,total_lines,lines})
+    }
+}

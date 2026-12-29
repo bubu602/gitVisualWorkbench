@@ -2,6 +2,7 @@
 mod unstage;
 mod workspace;
 mod branch_draft;
+mod content_search;
 pub use workspace::WorkspaceRead;
 use crate::pb::WorktreeDisposition;
 use crate::history_index::{self, PrivateIndex};

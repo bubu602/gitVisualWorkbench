@@ -233,6 +233,26 @@ private slots:
         QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
     }
 
+    void immutableContentSearchOpensExactSourceLine(){
+        const auto before=read(".git/index");MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        window.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&!window.detailOid_.isEmpty(),30000);
+        QVERIFY(window.contentSearch_->isEnabled());bool entered=false,hit=false,context=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            if(auto *input=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())){entered=true;input->setTextValue("head");input->accept();return;}
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>();auto *buttons=dialog->findChild<QDialogButtonBox*>();
+            if(!table||!buttons){dialog->reject();return;}
+            if(table->columnCount()==3&&table->rowCount()==1){
+                hit=table->item(0,0)->text()=="focus.txt"&&table->item(0,1)->text()=="1"&&table->item(0,2)->text()=="head";
+                table->selectRow(0);for(auto *button:buttons->buttons())if(buttons->buttonRole(button)==QDialogButtonBox::AcceptRole){button->click();return;}
+            }else if(table->columnCount()==2&&table->rowCount()==2){context=table->item(0,0)->text()=="1"&&table->item(0,1)->text()=="head"&&table->item(1,1)->text()=="keep";}
+            dialog->reject();
+        });
+        timer.start();window.contentSearch_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&context,30000);timer.stop();QVERIFY(entered&&hit);
+        QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
+    }
+
     void leavingBeforePreviewCompletesDropsQueuedInventory() {
         const auto original = read(".git/index");
         QVERIFY(!original.isEmpty());

@@ -209,6 +209,8 @@ void MainWindow::buildUi() {
     connect(copyOid_,&QPushButton::clicked,this,[this]{if(!detailOid_.isEmpty()) QApplication::clipboard()->setText(detailOid_);});
     branchDraft_=button(tr("新建/恢复分支草稿（只读）"));dr->addWidget(branchDraft_);
     connect(branchDraft_,&QPushButton::clicked,this,&MainWindow::prepareBranchDraft);
+    contentSearch_=button(tr("搜索此提交中的文件内容"));dr->addWidget(contentSearch_);
+    connect(contentSearch_,&QPushButton::clicked,this,&MainWindow::searchCommitContents);
     dr->addWidget(label(tr("比较基准")));
     parents_=new QComboBox; parents_->setAccessibleName(tr("比较父级")); dr->addWidget(parents_);
     connect(parents_,qOverload<int>(&QComboBox::activated),this,[this](int i){if(i>=0) requestDetail(parents_->itemData(i).toString());});
@@ -540,6 +542,13 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.branch_draft().target_oid()==finished.request.branch_draft().target_oid()&&
                   r.branch_draft().name()==finished.request.branch_draft().name()){
             if(pages_->currentWidget()==historyPage_)showBranchDraft(r.branch_draft());
+        } else if(kind==Kind::CommitContentSearch && r.has_commit_content_search()&&
+                  r.commit_content_search().tree_id()==repo_.tree_id()&&r.commit_content_search().oid()==finished.request.commit_content_search().oid()){
+            if(pages_->currentWidget()==historyPage_)showCommitContentSearch(r.commit_content_search());
+        } else if(kind==Kind::CommitFileContext && r.has_commit_file_context()&&
+                  r.commit_file_context().tree_id()==repo_.tree_id()&&r.commit_file_context().oid()==finished.request.commit_file_context().oid()&&
+                  r.commit_file_context().path_key()==finished.request.commit_file_context().path_key()){
+            if(pages_->currentWidget()==historyPage_)showCommitFileContext(r.commit_file_context(),finished.request.commit_file_context());
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
         } else if(kind==Kind::Preview && r.has_file_preview() && !previewStaged_) {
@@ -1326,6 +1335,64 @@ void MainWindow::showBranchDraft(const gitdock::v1::BranchDraft &draft){
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
     setStatus(finding+tr(" 未写入仓库。"));dialog.exec();
 }
+void MainWindow::searchCommitContents(){
+    if(!hasRepo_||active_||detailOid_.isEmpty()||pages_->currentWidget()!=historyPage_)return;
+    const auto target=detailOid_;const auto tree=repo_.tree_id();bool ok=false;
+    const auto literal=QInputDialog::getText(this,tr("固定提交文件内容搜索"),
+        tr("按字面匹配此提交的文本文件，忽略 ASCII 大小写，不读取当前工作树。最多显示 100 个匹配行。"),QLineEdit::Normal,{},&ok);
+    if(!ok||!hasRepo_||active_||repo_.tree_id()!=tree||detailOid_!=target||pages_->currentWidget()!=historyPage_)return;
+    if(literal.trimmed().isEmpty()||utf8(literal).size()>256){setStatus(tr("请输入不超过 256 UTF-8 字节的关键词。"));return;}
+    gitdock::v1::Request r;auto *q=r.mutable_commit_content_search();q->set_tree_id(tree);q->set_oid(utf8(target));q->set_literal(utf8(literal));
+    queue({Kind::CommitContentSearch,std::move(r)});
+}
+void MainWindow::showCommitContentSearch(const gitdock::v1::CommitContentSearch &results){
+    if(qs(results.oid())!=detailOid_)return;
+    if(results.hits_size()>100||(results.truncated()&&results.hits_size()!=100)){
+        offline(tr("文件搜索结果超预算或不一致，请重新打开仓库。"));return;
+    }
+    QSet<QPair<QByteArray,quint32>> seen;
+    for(const auto &hit:results.hits()){
+        const QByteArray key(hit.path_key().data(),static_cast<qsizetype>(hit.path_key().size()));const auto row=qMakePair(key,hit.line());
+        if(key.isEmpty()||key.size()>4096||key.contains('\0')||hit.line()==0||seen.contains(row)){
+            offline(tr("文件搜索路径或行号不一致，请重新打开仓库。"));return;}
+        seen.insert(row);
+    }
+    QString summary=tr("固定提交 %1：本次找到 %2 个文本匹配行。未搜索工作树，二进制与超预算文件可能不可检查。").arg(detailOid_.left(12)).arg(results.hits_size());
+    if(results.truncated())summary+=tr(" 达到前 100 行显示上限，请缩小关键词。");setStatus(summary);
+    if(results.hits_size()==0)return;
+    QDialog dialog(this);dialog.setWindowTitle(tr("文件内容搜索结果"));dialog.resize(1000,600);auto *layout=column(&dialog,16);layout->addWidget(label(summary));
+    auto *table=new QTableWidget(results.hits_size(),3,&dialog);table->setAccessibleName(tr("文件内容命中行"));table->setHorizontalHeaderLabels({tr("文件路径"),tr("行号"),tr("命中摘要")});
+    table->setSelectionMode(QAbstractItemView::SingleSelection);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);table->setColumnWidth(0,290);table->setColumnWidth(1,84);
+    for(int i=0;i<results.hits_size();++i){const auto &hit=results.hits(i);
+        table->setItem(i,0,new QTableWidgetItem(qs(hit.display_path())));table->setItem(i,1,new QTableWidgetItem(QString::number(hit.line())));table->setItem(i,2,new QTableWidgetItem(qs(hit.snippet())));}
+    layout->addWidget(table,1);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
+    auto *open=buttons->addButton(tr("查看命中行上下文"),QDialogButtonBox::AcceptRole);open->setEnabled(false);
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[=]{open->setEnabled(table->currentRow()>=0&&!table->selectedItems().isEmpty());});
+    connect(table,&QTableWidget::cellDoubleClicked,&dialog,[&dialog](int,int){dialog.accept();});
+    connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    if(dialog.exec()!=QDialog::Accepted||table->currentRow()<0||!hasRepo_||results.tree_id()!=repo_.tree_id()||qs(results.oid())!=detailOid_)return;
+    const auto &hit=results.hits(table->currentRow());gitdock::v1::Request r;auto *q=r.mutable_commit_file_context();
+    q->set_tree_id(results.tree_id());q->set_oid(results.oid());q->set_path_key(hit.path_key());q->set_center_line(hit.line());q->set_radius(12);queue({Kind::CommitFileContext,std::move(r)});
+}
+void MainWindow::showCommitFileContext(const gitdock::v1::CommitFileContext &context,const gitdock::v1::CommitFileContextQuery &query){
+    if(qs(context.oid())!=detailOid_)return;
+    if(context.center_line()!=query.center_line()||!context.center_line()||context.center_line()>context.total_lines()||context.total_lines()>65536||query.radius()>50){
+        offline(tr("文件上下文行号不一致，请重新打开仓库。"));return;}
+    const auto start=context.center_line()>query.radius()?context.center_line()-query.radius():1u;
+    const auto end=std::min(context.total_lines(),context.center_line()+query.radius());
+    if(context.lines_size()!=static_cast<int>(end-start+1)){offline(tr("文件上下文范围不一致，请重新打开仓库。"));return;}
+    for(int i=0;i<context.lines_size();++i)if(context.lines(i).line()!=start+static_cast<uint32_t>(i)){
+        offline(tr("文件上下文行序不一致，请重新打开仓库。"));return;}
+    QDialog dialog(this);dialog.setWindowTitle(tr("固定提交文本上下文"));dialog.resize(1000,600);auto *layout=column(&dialog,16);
+    layout->addWidget(label(tr("%1\n提交：%2\n命中第 %3 行，共 %4 行。仅展示有界文本；敏感内容可能被隐藏。").arg(qs(context.display_path()),qs(context.oid())).arg(context.center_line()).arg(context.total_lines())));
+    auto *table=new QTableWidget(context.lines_size(),2,&dialog);table->setAccessibleName(tr("固定文件文本上下文"));table->setHorizontalHeaderLabels({tr("行号"),tr("内容")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);table->setColumnWidth(0,88);
+    for(int i=0;i<context.lines_size();++i){const auto &line=context.lines(i);table->setItem(i,0,new QTableWidgetItem(QString::number(line.line())));table->setItem(i,1,new QTableWidgetItem(qs(line.text())));}
+    const auto center=static_cast<int>(context.center_line()-start);table->selectRow(center);table->scrollToItem(table->item(center,0));layout->addWidget(table,1);
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    setStatus(tr("已读取固定提交的命中行上下文，未读取或修改工作树。"));dialog.exec();
+}
 void MainWindow::setStatus(const QString &text) {status_->setText(text);}
 void MainWindow::updateControls() {
     if(!openRecent_) return;
@@ -1352,7 +1419,7 @@ void MainWindow::updateControls() {
     indexButton_->setEnabled(hasRepo_ && !active_ && !indexId_ && !repo_.shallow() &&
         repo_.git_dir()==repo_.common_dir() && !repo_.head_oid().empty());
     indexButton_->setText(indexId_ ? tr("私有索引已启用") : tr("加速历史（预览）"));
-    copyOid_->setEnabled(!detailOid_.isEmpty());branchDraft_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
+    copyOid_->setEnabled(!detailOid_.isEmpty());branchDraft_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());contentSearch_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     if(previewOpen_)previewOpen_->setEnabled(hasRepo_&&!detailOid_.isEmpty()&&files_->currentRow()>=0&&files_->item(files_->currentRow(),0));
     const bool previewReady=hasRepo_&&!active_&&pages_->currentWidget()==previewPage_&&
         (!previewStaged_||(previewStagedSnapshot_.size()==64&&stagedList_.snapshot_id()==previewStagedSnapshot_));

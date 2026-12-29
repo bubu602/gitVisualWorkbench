@@ -28,6 +28,8 @@ message Request {
     RefListQuery ref_list = 27;
     BranchComparisonQuery branch_comparison = 28;
     BranchDraftQuery branch_draft = 29;
+    CommitContentSearchQuery commit_content_search = 30;
+    CommitFileContextQuery commit_file_context = 31;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -78,6 +80,8 @@ message Response {
     RefList ref_list = 28;
     BranchComparison branch_comparison = 29;
     BranchDraft branch_draft = 30;
+    CommitContentSearch commit_content_search = 31;
+    CommitFileContext commit_file_context = 32;
   }
 }
 // Local-only reference browsing; remote-tracking refs are not server state.
@@ -107,6 +111,16 @@ enum BranchDraftStatus {
   BRANCH_DRAFT_DESCENDANT_EXISTS = 4;
 }
 message BranchDraft { string tree_id = 1; string target_oid = 2; string name = 3; BranchDraftStatus status = 4; }
+// Search immutable commit contents only. The source working tree is never read.
+message CommitContentSearchQuery { string tree_id = 1; string oid = 2; string literal = 3; }
+message CommitContentHit { bytes path_key = 1; string display_path = 2; uint32 line = 3; string snippet = 4; }
+message CommitContentSearch { string tree_id = 1; string oid = 2; repeated CommitContentHit hits = 3; bool truncated = 4; }
+message CommitFileContextQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; uint32 center_line = 4; uint32 radius = 5; }
+message CommitSourceLine { uint32 line = 1; string text = 2; bool masked = 3; }
+message CommitFileContext {
+  string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4;
+  uint32 center_line = 5; uint32 total_lines = 6; repeated CommitSourceLine lines = 7;
+}
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
 message Branch { string name = 1; string oid = 2; }
 message Repository {

@@ -365,6 +365,44 @@ fn recovery_branch_draft_checks_exact_and_hierarchy_without_creating_refs(){
 }
 
 #[test]
+fn immutable_commit_content_search_and_exact_line_context_do_not_touch_worktree(){
+    use gitdock_core::pb::{CommitContentSearchQuery,CommitFileContextQuery};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();let name="中文 - space.txt";
+        std::fs::write(dir.join(name),b"one\r\nmarker two\r\nthree\nMARKER four").unwrap();
+        std::fs::write(dir.join("private.txt"),b"token=fixture-marker-secret\nsecond line\n").unwrap();
+        std::fs::write(dir.join("binary.bin"),b"marker\0binary").unwrap();
+        #[cfg(unix)] std::fs::write(dir.join("line\nbreak.txt"),b"marker path\n").unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","content fixture"]);let target=oid(dir);
+        std::fs::write(dir.join(name),b"only live marker exists here\n").unwrap();git(dir,&["add","--",name]);
+        std::fs::write(dir.join("live.txt"),b"live-only-unique\n").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        let search=|literal:&str,oid:&str|Action::CommitContentSearch(CommitContentSearchQuery{tree_id:repo.tree_id.clone(),oid:oid.into(),literal:literal.into()});
+        let Reply::CommitContentSearch(result)=c.call(search("MARKER",&target)) else{panic!("search")};
+        assert_eq!(result.hits.len(),if cfg!(unix){4}else{3});assert!(!result.truncated);
+        let lines=result.hits.iter().filter(|h|h.path_key==name.as_bytes()).map(|h|h.line).collect::<Vec<_>>();assert_eq!(lines,vec![2,4]);
+        let secret=result.hits.iter().find(|h|h.path_key==b"private.txt").unwrap();assert!(secret.snippet.contains("隐藏"));
+        assert!(!result.encode_to_vec().windows(b"fixture-marker-secret".len()).any(|x|x==b"fixture-marker-secret"));
+        assert!(matches!(c.call(search("live-only-unique",&target)),Reply::CommitContentSearch(r) if r.hits.is_empty()));
+        assert!(matches!(c.call(search(".*",&target)),Reply::CommitContentSearch(r) if r.hits.is_empty()));
+        assert!(matches!(c.call(search("--no-index",&target)),Reply::CommitContentSearch(r) if r.hits.is_empty()));
+        assert!(matches!(c.call(search("x\ny",&target)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        let context=|key:&[u8],line:u32|Action::CommitFileContext(CommitFileContextQuery{tree_id:repo.tree_id.clone(),oid:target.clone(),path_key:key.to_vec(),center_line:line,radius:2});
+        let Reply::CommitFileContext(page)=c.call(context(name.as_bytes(),2)) else{panic!("context")};
+        assert_eq!(page.total_lines,4);assert_eq!(page.center_line,2);assert_eq!(page.lines[1].text,"marker two");assert_eq!(page.lines[3].text,"MARKER four");
+        let Reply::CommitFileContext(masked)=c.call(context(b"private.txt",1)) else{panic!("masked context")};
+        assert!(masked.lines.iter().all(|l|l.masked));assert!(!masked.encode_to_vec().windows(b"fixture-marker-secret".len()).any(|x|x==b"fixture-marker-secret"));
+        assert!(matches!(c.call(context(b"../outside",1)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(context(name.as_bytes(),100)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        #[cfg(unix)] {let Reply::CommitFileContext(newline)=c.call(context(b"line\nbreak.txt",1)) else{panic!("newline path")};assert_eq!(newline.lines[0].text,"marker path");}
+        assert_eq!(snapshot(dir),before);
+        std::fs::write(dir.join("cap.txt"),"capmarker\n".repeat(110)).unwrap();git(dir,&["add","--","cap.txt"]);git(dir,&["commit","-qm","cap"]);let cap=oid(dir);
+        let before=snapshot(dir);let Reply::CommitContentSearch(capped)=c.call(search("capmarker",&cap)) else{panic!("cap")};
+        assert_eq!(capped.hits.len(),100);assert!(capped.truncated);assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();
