@@ -1,0 +1,9 @@
+{
+  "base": "2bacf76cafa785eb183fb572ff22e54a3e0bfa08a8aae6c752f7c992638f539c",
+  "done": "已认领，尚未修改代码",
+  "tested": "未运行",
+  "next": "基于 package_smoke.py 的 report.json 结构，写一个只读的 Python 标准库工具。先用合成输入覆盖成功和残缺报告，不依赖下载 CI 产物。",
+  "owner": "codex",
+  "claim": "a4cecc28d1b782c9",
+  "state": "active"
+}
