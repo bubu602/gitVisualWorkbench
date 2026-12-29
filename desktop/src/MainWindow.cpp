@@ -1,3 +1,4 @@
+#include <QTextEdit>
 #include "MainWindow.h"
 #include "WorktreePreviewPane.h"
 #include <QApplication>
@@ -277,6 +278,17 @@ void MainWindow::buildUi() {
     detailMeta_=label(); dr->addWidget(detailMeta_);
     copyOid_=button(tr("复制完整对象标识")); dr->addWidget(copyOid_);
     connect(copyOid_,&QPushButton::clicked,this,[this]{if(!detailOid_.isEmpty()) QApplication::clipboard()->setText(detailOid_);});
+    replacements_=button(tr("对象替换映射（只读）"));replacements_->setObjectName("replacementOverviewButton");dr->addWidget(replacements_);
+    connect(replacements_,&QPushButton::clicked,this,[this]{
+        if(!hasRepo_||active_||pages_->currentWidget()!=historyPage_)return;
+        gitdock::v1::Request r;r.mutable_replacements()->set_tree_id(repo_.tree_id());queue({Kind::Replacements,std::move(r)});
+    });
+    commitNote_=button(tr("查看提交注释（只读）"));commitNote_->setObjectName("commitNoteButton");dr->addWidget(commitNote_);
+    connect(commitNote_,&QPushButton::clicked,this,[this]{
+        if(!hasRepo_||active_||detailOid_.isEmpty()||pages_->currentWidget()!=historyPage_)return;
+        gitdock::v1::Request r;auto *q=r.mutable_commit_note();q->set_tree_id(repo_.tree_id());q->set_oid(utf8(detailOid_));
+        queue({Kind::CommitNote,std::move(r)});
+    });
     signature_=button(tr("提交签名存在性（未验证）"));dr->addWidget(signature_);
     connect(signature_,&QPushButton::clicked,this,[this]{if(!detailOid_.isEmpty())requestSignature(utf8(detailOid_));});
     version_=button(tr("此提交的本地版本描述"));dr->addWidget(version_);
@@ -343,7 +355,7 @@ void MainWindow::buildUi() {
     // the ordinary file list, or impose a window minimum taller than the screen.
     files_->setMinimumHeight(140);
     dr->addWidget(line());dr->addWidget(label(tr("更多只读分析与操作草稿"),"section"));
-    for(auto *secondary : {signature_,version_,branchDraft_,tagDraft_,resetRisk_,switchRisk_,
+    for(auto *secondary : {replacements_,commitNote_,signature_,version_,branchDraft_,tagDraft_,resetRisk_,switchRisk_,
                               patchButton_,patchRangeButton_,largeFiles_,cherryPickPreview_,revertPreview_}){
         dr->removeWidget(secondary);dr->addWidget(secondary);
     }
@@ -639,6 +651,35 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             for(int i=0;valid&&i<rows.rows_size();++i)valid=rows.rows(i).input()==q.inputs(i);
             if(!valid){offline(tr("引用解析响应与请求不一致，请重新打开仓库。"));return;}
             if(pages_->currentWidget()==historyPage_)showExactRefs(rows);
+        } else if(kind==Kind::Replacements&&r.has_replacements()&&r.replacements().tree_id()==repo_.tree_id()&&r.replacements().tree_id()==finished.request.replacements().tree_id()){
+            if(pages_->currentWidget()==historyPage_){
+                const auto &v=r.replacements();QDialog dialog(this);dialog.setWindowTitle(tr("对象替换映射（只读）"));dialog.resize(880,420);auto *l=column(&dialog);
+                l->addWidget(label(tr("当前直接观察：共 %1 个映射，显示 %2 个；未应用替换。").arg(v.total()).arg(v.rows_size())));
+                auto *table=new QTableWidget(v.rows_size(),5,&dialog);table->setObjectName("replacementRows");table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+                table->setHorizontalHeaderLabels({tr("原始对象"),tr("原始类型"),tr("替换对象"),tr("替换类型"),tr("诊断")});
+                for(int i=0;i<v.rows_size();++i){const auto &row=v.rows(i);
+                    const bool missing=row.original_type().empty()||row.replacement_type().empty();
+                    const QStringList cols={qs(row.original()),row.original_type().empty()?tr("缺失"):qs(row.original_type()),qs(row.replacement()),row.replacement_type().empty()?tr("缺失"):qs(row.replacement_type()),
+                      missing?tr("对象缺失"):row.original_type()!=row.replacement_type()?tr("类型不匹配"):tr("类型一致")};
+                    for(int j=0;j<cols.size();++j){auto *item=new QTableWidgetItem(cols[j]);table->setItem(i,j,item);}
+                }
+                table->horizontalHeader()->setStretchLastSection(true);l->addWidget(table);auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
+            }
+        } else if(kind==Kind::CommitNote&&r.has_commit_note()&&r.commit_note().tree_id()==repo_.tree_id()&&
+                  r.commit_note().tree_id()==finished.request.commit_note().tree_id()&&r.commit_note().oid()==finished.request.commit_note().oid()){
+            const auto &n=r.commit_note();
+            if(pages_->currentWidget()==historyPage_&&qs(n.oid())==detailOid_){
+                QDialog dialog(this);dialog.setWindowTitle(tr("提交注释（只读）"));auto *layout=column(&dialog);
+                layout->addWidget(label(tr("默认注释引用：refs/notes/commits")));
+                layout->addWidget(label(tr("提交：%1").arg(qs(n.oid()))));
+                auto *body=new QTextEdit(&dialog);body->setObjectName("commitNoteText");body->setReadOnly(true);
+                body->setPlainText(n.blob_oid().empty()?tr("此提交没有默认注释。"):n.masked()?tr("敏感注释已隐藏。"):qs(n.text()));layout->addWidget(body);
+                auto *copy=button(tr("复制注释"));copy->setEnabled(!n.masked()&&!n.blob_oid().empty());layout->addWidget(copy);
+                connect(copy,&QPushButton::clicked,&dialog,&QDialog::accept);
+                auto *close=button(tr("关闭"));layout->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+                if(dialog.exec()==QDialog::Accepted&&!n.masked()&&!n.blob_oid().empty()&&hasRepo_&&pages_->currentWidget()==historyPage_&&
+                   n.tree_id()==repo_.tree_id()&&qs(n.oid())==detailOid_)QApplication::clipboard()->setText(qs(n.text()));
+            }
         } else if(kind==Kind::SignatureMetadata && r.has_signature_metadata() &&
                   r.signature_metadata().tree_id()==repo_.tree_id()&&r.signature_metadata().tree_id()==finished.request.signature_metadata().tree_id()&&
                   r.signature_metadata().oid()==finished.request.signature_metadata().oid()) {
@@ -2345,6 +2386,8 @@ void MainWindow::updateControls() {
     indexButton_->setText(indexId_ ? tr("私有索引已启用") : tr("加速历史（预览）"));
     trackingGraph_->setEnabled(hasRepo_&&!active_);ancestorGraph_->setEnabled(hasRepo_&&!active_);
     localConfig_->setEnabled(hasRepo_&&!active_);aliasConfig_->setEnabled(hasRepo_&&!active_);remoteConfig_->setEnabled(hasRepo_&&!active_);
+    replacements_->setEnabled(hasRepo_&&!active_);
+    commitNote_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     exactRefs_->setEnabled(hasRepo_&&!active_);signature_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     contributors_->setEnabled(hasRepo_&&!active_);version_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     patchRangeButton_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());

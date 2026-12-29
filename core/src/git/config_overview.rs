@@ -26,7 +26,7 @@ fn name_label(raw:&[u8])->String{
 }
 // Only ordinary in-place .git or bare repository layouts: no new Git
 // discovery on the source, since even rev-parse reads included config.
-fn direct_context(ctx:&Context,tree_id:&str)->Result<()>{
+pub(super) fn direct_context(ctx:&Context,tree_id:&str)->Result<()>{
     let stale=||failure(ErrorCode::StaleContext,"仓库位置已变化，请重新打开");
     if tree_id!=ctx.repo.tree_id{return Err(stale());}
     let root=Path::new(&ctx.repo.root);

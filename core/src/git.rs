@@ -9,6 +9,8 @@ mod draft_guard;
 mod content_search;
 mod large_files;
 mod attr_object;
+mod commit_note;
+mod replacements;
 mod bisect;
 mod fixed_graph;
 mod merge_preview;

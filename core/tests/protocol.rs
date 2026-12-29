@@ -8,6 +8,10 @@ use std::{io::{Read, Write}, path::{Path, PathBuf}, process::{Child, Command, St
 mod support;
 #[path = "protocol/large_files.rs"]
 mod large_files;
+#[path = "protocol/commit_note.rs"]
+mod commit_note;
+#[path = "protocol/replacements.rs"]
+mod replacements;
 #[path = "protocol/attr_object.rs"]
 mod attr_object;
 #[path = "protocol/bisect.rs"]
@@ -1721,15 +1725,21 @@ fn patch_identity_rejects_forged_objects_and_gitlinks_and_handles_binary(){
         assert!(matches!(c.call(identity(&link)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
         let range=|end:&str|Action::PatchRange(PatchRangeQuery{tree_id:repo.tree_id.clone(),left_base:end.into(),left_tip:end.into(),right_base:base.clone(),right_tip:base.clone()});
         assert!(matches!(c.call(range(&fake)),Reply::Failure(_)));
-        let request=c.send(cmp(&left,&right));c.send(Action::Cancel(Cancel{target_request_id:request}));
-        let replies=[c.receive(),c.receive()];assert!(replies.iter().any(|r|matches!(&r.result,Some(Reply::Failure(f)) if f.code==ErrorCode::Canceled as i32)));
+        let request=c.send(cmp(&left,&right));let cancel=c.send(Action::Cancel(Cancel{target_request_id:request}));
+        let replies=[c.receive(),c.receive()];
+        let ack=replies.iter().find(|r|r.request_id==cancel).expect("cancel acknowledgement");
+        let Some(Reply::Cancel(ack))=&ack.result else{panic!("wrong cancellation acknowledgement")};
+        assert_eq!(ack.target_request_id,request);
+        let result=replies.iter().find(|r|r.request_id==request).expect("query result");
+        if ack.accepted {assert!(matches!(&result.result,Some(Reply::Failure(f)) if f.code==ErrorCode::Canceled as i32));}
+        else {assert!(matches!(&result.result,Some(Reply::PatchEquivalence(r)) if !r.equivalent));}
         assert!(matches!(c.call(identity(&left)),Reply::PatchIdentity(_)));
         assert_eq!(snapshot(dir),before);
         // A valid compressed blob under an incorrect loose object name
         // also must fail, including if it happens to have the same byte size.
         let other=String::from_utf8(git(dir,&["rev-parse",&format!("{right}:image.bin")])).unwrap().trim().to_owned();
         let object=|id:&str|dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
-        std::fs::remove_file(object(&blob)).unwrap();std::fs::copy(object(&other),object(&blob)).unwrap();
+        support::remove_fixture_loose(&d,&blob).unwrap();std::fs::copy(object(&other),object(&blob)).unwrap();
         let damaged=snapshot(dir);
         assert!(matches!(c.call(identity(&left)),Reply::Failure(_)));
         assert_eq!(snapshot(dir),damaged);c.close_cleanly();

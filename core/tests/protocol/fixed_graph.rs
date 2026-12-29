@@ -13,6 +13,9 @@ fn fixed_graph_offline_divergence_and_complete_ancestors(){
             String::from_utf8(git(root,&args)).unwrap().trim().to_owned()
         };
         let left=commit("left",&[&base]);let right=commit("right",&[&base]);let orphan=commit("root2",&[]);
+        let many=(0..33).map(|i|commit(&format!("parent-{i}"),&[&base])).collect::<Vec<_>>();
+        let refs=many.iter().map(String::as_str).collect::<Vec<_>>();
+        let many_left=commit("33-left",&refs);let many_right=commit("33-right",&refs);
         let a=commit("crossa",&[&left,&right]);let b=commit("crossb",&[&right,&left]);
         let remote="refs/remotes/origin/main";
         git(root,&["update-ref","refs/heads/main",&left]);git(root,&["update-ref",remote,&right]);
@@ -28,6 +31,7 @@ fn fixed_graph_offline_divergence_and_complete_ancestors(){
             let Reply::CommitAncestors(p)=c.call(ancestors(l,r))else{panic!("ancestor")};
             assert_eq!((&p.left_oid,&p.right_oid), (l,r));assert_eq!(p.tree_id,repo.tree_id);assert_eq!(p.merge_bases,bases);
         }
+        assert!(matches!(c.call(ancestors(&many_left,&many_right)),Reply::Failure(f) if f.code==ErrorCode::ResourceLimit as i32));
         for name in ["refs/remotes/origin/alias","refs/remotes/origin/HEAD","refs/remotes/origin/*","refs/remotes/origin","refs/heads/main"]{
             assert!(matches!(c.call(Action::TrackingDraft(TrackingDraftQuery{remote_ref:name.into(),..track.clone()})),Reply::Failure(_)));
         }
@@ -39,6 +43,10 @@ fn fixed_graph_offline_divergence_and_complete_ancestors(){
         assert!(matches!(c.call(Action::TrackingDraft(TrackingDraftQuery{local_oid:a,..track.clone()})),Reply::Failure(_)));
         git(root,&["update-ref",remote,&left]);
         let Reply::TrackingDraft(p)=c.call(Action::TrackingDraft(track.clone()))else{panic!("refresh")};assert_eq!((p.ahead,p.behind),(0,0));
+        let alt=root.join(".git/objects/info/alternates");std::fs::create_dir_all(alt.parent().unwrap()).unwrap();
+        std::fs::write(&alt,b"/offline-fixture-no-alternate\n").unwrap();
+        assert!(matches!(c.call(ancestors(&left,&right)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        std::fs::remove_file(alt).unwrap();
         std::fs::write(root.join(".git/shallow"),format!("{base}\n")).unwrap();
         assert!(matches!(c.call(ancestors(&left,&right)),Reply::Failure(_)));
         assert!(matches!(c.call(Action::TrackingDraft(track)),Reply::Failure(_)));

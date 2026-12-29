@@ -47,6 +47,8 @@ message Request {
     FileHistoryQuery file_history = 37;
     LargeFilesQuery large_files = 59;
     CommitAttributesQuery commit_attributes = 49;
+    ReplacementQuery replacements = 69;
+    CommitNoteQuery commit_note = 75;
     ObjectMetadataQuery object_metadata = 50;
     BisectDraftQuery bisect_draft = 41;
     MergeConflictQuery merge_conflict = 38;
@@ -170,6 +172,8 @@ message Response {
     FileHistoryResults file_history = 38;
     LargeFiles large_files = 60;
     CommitAttributes commit_attributes = 50;
+    ReplacementOverview replacements = 70;
+    CommitNote commit_note = 76;
     ObjectMetadata object_metadata = 51;
     BisectDraft bisect_draft = 42;
     MergeConflictContext merge_conflict = 39;
@@ -280,6 +284,11 @@ message LargeFiles { string tree_id = 1; string oid = 2; uint32 regular_count = 
 message CommitAttributesQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; }
 message CommitAttribute { string name = 1; string value = 2; bool masked = 3; }
 message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4; string blob_oid = 5; repeated CommitAttribute attributes = 6; }
+message ReplacementQuery { string tree_id = 1; }
+message ReplacementRow { string original = 1; string replacement = 2; string original_type = 3; string replacement_type = 4; }
+message ReplacementOverview { string tree_id = 1; uint32 total = 2; repeated ReplacementRow rows = 3; }
+message CommitNoteQuery { string tree_id = 1; string oid = 2; }
+message CommitNote { string tree_id = 1; string oid = 2; string notes_tip = 3; string blob_oid = 4; string text = 5; bool masked = 6; }
 message ObjectMetadataQuery { string tree_id = 1; string oid = 2; }
 message ObjectMetadata { string tree_id = 1; string oid = 2; string object_type = 3; uint64 size = 4; }
 

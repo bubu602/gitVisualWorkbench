@@ -6,6 +6,7 @@ use crate::worktree_capture::LocalConfigObservation;
 pub(super) struct DraftConfig {
     observed:LocalConfigObservation,
     pub(super) signing_hint:bool,
+    pub(super) files_backend:bool,
 }
 impl DraftConfig {
     pub(super) async fn recheck(&self,cancel:&Cancel)->Result<()> {
@@ -27,17 +28,18 @@ impl Git {
         command.env("GIT_DIR",scratch.path());
         let (code,records)=self.run_child(command,Some(bytes.to_vec()),cancel.clone(),Duration::from_secs(15),true,None,64*1024).await?;
         if code!=Some(0){return Err(unsupported());}
-        let mut hint=false;
+        let mut hint=false;let mut files_backend=true;
         for record in records.strip_suffix(b"\0").ok_or_else(unsupported)?.split(|b|*b==0){
             let key=record.split(|b|*b==b'\n').next().ok_or_else(unsupported)?.to_ascii_lowercase();
             if key.is_empty()||key.starts_with(b"include.")||key.starts_with(b"includeif.")||
                 matches!(key.as_slice(),b"extensions.worktreeconfig"|b"core.worktree"){
                 return Err(failure(ErrorCode::Unsupported,"草稿不读取外部配置、工作树专属配置或重定向工作树"));
             }
+            if key==b"extensions.refstorage" {files_backend &= record.splitn(2,|b|*b==b'\n').nth(1)==Some(b"files".as_slice());}
             hint|=matches!(key.as_slice(),b"tag.gpgsign"|b"tag.forcesignannotated"|b"gpg.format"|b"gpg.program"|b"user.signingkey")||key.starts_with(b"gpg.");
         }
         observed.recheck(cancel)?;
-        Ok(DraftConfig{observed,signing_hint:hint})
+        Ok(DraftConfig{observed,signing_hint:hint,files_backend})
     }
     // A raw tree delta's mode does not prove referenced object type. Require
     // actual blob type for regular/symlink data; gitlinks remain foreign OIDs.

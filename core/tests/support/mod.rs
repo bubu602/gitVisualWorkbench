@@ -5,6 +5,18 @@ pub use tempfile::TempDir;
 #[cfg(windows)]
 pub use windows::TempDir;
 
+#[cfg(not(windows))]
+pub fn remove_fixture_loose(root:&TempDir,oid:&str)->std::io::Result<()> {
+    assert!(matches!(oid.len(),40|64)&&oid.bytes().all(|b| b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()));
+    let p=root.path().join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+    let m=std::fs::symlink_metadata(&p)?;
+    assert!(m.is_file()&&!m.file_type().is_symlink());
+    std::fs::remove_file(p)
+}
+
+#[cfg(windows)]
+pub use windows::remove_fixture_loose;
+
 #[cfg(windows)]
 mod windows {
     use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
@@ -65,6 +77,32 @@ mod windows {
             }
         }
         Ok(())
+    }
+
+    /// Test-only corruption in the owned disposable object database. Clear
+    /// Git for Windows' read-only loose-object attribute through an exclusive,
+    /// nofollow handle before deleting the regular single-link file.
+    pub fn remove_fixture_loose(root:&TempDir,oid:&str)->io::Result<()> {
+        assert!(matches!(oid.len(),40|64)&&oid.bytes().all(|b| b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()));
+        let objects=root.root.open_dir_nofollow(".git")?.open_dir_nofollow("objects")?;
+        let dir=objects.open_dir_nofollow(&oid[..2])?;
+        let name=&oid[2..];
+        let seen=dir.symlink_metadata(name)?;
+        assert!(seen.is_file()&&seen.nlink()==1&&!seen.is_symlink());
+        let mut opts=OpenOptions::new();
+        opts.read(true).follow(FollowSymlinks::No).share_mode(0)
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE);
+        let file=dir.open_with(name,&opts)?;
+        let actual=file.metadata()?;
+        let file=file.into_std();
+        let metadata=file.metadata()?;
+        assert!(actual.is_file()&&actual.dev()==seen.dev()&&actual.ino()==seen.ino()&&actual.nlink()==1
+                && metadata.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0);
+        let mut perms=metadata.permissions();perms.set_readonly(false);file.set_permissions(perms)?;
+        drop(file);
+        let repeated=dir.symlink_metadata(name)?;
+        assert!(repeated.is_file()&&repeated.dev()==seen.dev()&&repeated.ino()==seen.ino()&&repeated.nlink()==1);
+        dir.remove_file(name)
     }
 
     impl Drop for TempDir {

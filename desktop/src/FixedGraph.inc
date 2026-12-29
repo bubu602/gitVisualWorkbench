@@ -1,6 +1,7 @@
 // Included by MainWindow.cpp: keeps the two read-only graph surfaces together.
 void MainWindow::queryFixedGraph(bool tracking){
-    if(!hasRepo_||active_||pages_->currentWidget()!=historyPage_)return;
+    if(!hasRepo_||active_)return;
+    if(pages_->currentWidget()!=historyPage_){leavePreview();pages_->setCurrentWidget(historyPage_);}
     const auto tree=repo_.tree_id();const auto gen=generation_;
     auto live=[&]{return hasRepo_&&!active_&&tree==repo_.tree_id()&&gen==generation_&&pages_->currentWidget()==historyPage_;};
     bool ok=false;gitdock::v1::Request r;
@@ -33,6 +34,7 @@ void MainWindow::showFixedGraph(const gitdock::v1::Request &request,const gitdoc
     auto oid=[this](const std::string &s){return s.size()==(repo_.object_format()=="sha256"?64u:40u)&&s.find_first_not_of("0123456789abcdef")==std::string::npos&&s.find_first_not_of('0')!=std::string::npos;};
     auto invalid=[this]{offline(tr("图查询响应与请求不一致，请重新打开仓库。"));};
     const auto tree=repo_.tree_id();const auto gen=generation_;
+    if(request.generation()!=gen||response.generation()!=gen||request.request_id()!=response.request_id()){invalid();return;}
     if(request.has_tracking_draft()){
         const auto &q=request.tracking_draft();const auto &p=response.tracking_draft();
         if(q.tree_id()!=tree||!p.has_query()||q.tree_id()!=p.query().tree_id()||q.local_oid()!=p.query().local_oid()||

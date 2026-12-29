@@ -1,3 +1,4 @@
+#include <QTextEdit>
 #include "MainWindow.h"
 #include "AppTheme.h"
 
@@ -101,7 +102,10 @@ private slots:
     void init() {
         root_ = temp_.filePath(QStringLiteral("workspace fixture %1").arg(++fixture_));
         QVERIFY(QDir().mkdir(root_));
-        QVERIFY(git({"init", "-q", "--template=", "-b", "main"}));
+        QStringList initArgs{"init", "-q", "--template=", "-b", "main"};
+        if(QByteArray(QTest::currentDataTag())=="sha256")initArgs<<"--object-format=sha256";
+        else if(QByteArray(QTest::currentDataTag())=="sha1")initArgs<<"--object-format=sha1";
+        QVERIFY(git(initArgs));
         QVERIFY(write("focus.txt", "head\nkeep\n"));
         QVERIFY(git({"add", "--", "focus.txt"}));
         QVERIFY(git({"commit", "-qm", "base"}));
@@ -238,6 +242,15 @@ private slots:
             Request r;auto *q=r.mutable_bisect_draft();q->set_tree_id(tree);q->set_good_oid(base);q->set_bad_oid(head);
             leave(Kind::BisectDraft,std::move(r),Response::kBisectDraft);
         }
+        {
+            Request r;auto *q=r.mutable_commit_ancestors();q->set_tree_id(tree);q->set_left_oid(base);q->set_right_oid(head);
+            leave(Kind::CommitAncestors,std::move(r),Response::kCommitAncestors);
+        }
+        {
+            QVERIFY(git({"update-ref","refs/remotes/origin/fixture","HEAD"}));
+            Request r;auto *q=r.mutable_tracking_draft();q->set_tree_id(tree);q->set_local_oid(head);q->set_remote_ref("refs/remotes/origin/fixture");
+            leave(Kind::TrackingDraft,std::move(r),Response::kTrackingDraft);
+        }
         RebasePlan plan;
         {
             Request r;auto *q=r.mutable_rebase_plan();q->set_tree_id(tree);q->set_target_oid(base);q->set_source_oid(head);
@@ -329,6 +342,7 @@ private slots:
             }
             dialog->reject();
         });timer.start();
+        w.pages_->setCurrentWidget(w.recentPage_); // sidebar works from outside history
         w.trackingGraph_->click();QTRY_VERIFY_WITH_TIMEOUT(tracking&&!w.active_,30000);
         w.ancestorGraph_->click();QTRY_VERIFY_WITH_TIMEOUT(ancestor&&!w.active_,30000);
         timer.stop();QCOMPARE(read(".git/index"),index);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
@@ -363,7 +377,11 @@ private slots:
         QCOMPARE(read(".git/config"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
     }
 
+    void environmentReflectsObservedSessionWithoutQueries_data(){
+        QTest::addColumn<QString>("format");for(auto f:{"sha1","sha256"})QTest::newRow(f)<<QString::fromLatin1(f);
+    }
     void environmentReflectsObservedSessionWithoutQueries(){
+        QFETCH(QString,format);
         const auto before=read(".git/config");MainWindow window;window.show();window.activateWindow();
         auto inspect=[&]{
             QString report;QTimer::singleShot(0,&window,[&]{
@@ -375,7 +393,7 @@ private slots:
         auto id=window.id_;auto report=inspect();QCOMPARE(window.id_,id);
         QVERIFY(report.contains(qVersion())&&report.contains(QGuiApplication::platformName())&&report.contains(QStringLiteral("尚未收到")));
         window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
-        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);QCOMPARE(QString::fromStdString(window.repo_.object_format()),format);
         window.gitPath_="unconfirmed-git";id=window.id_;report=inspect();QCOMPARE(window.id_,id);
         QVERIFY(report.contains(git_)&&!report.contains("unconfirmed-git")&&report.contains(QString::fromStdString(window.repo_.object_format()))&&report.contains(QStringLiteral("能力未知")));
         window.workspaceNav_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);
@@ -385,12 +403,16 @@ private slots:
         QCOMPARE(read(".git/config"),before);
     }
 
+    void aliasMetadataThroughRealDialog_data(){
+        QTest::addColumn<QString>("format");for(auto f:{"sha1","sha256"})QTest::newRow(f)<<QString::fromLatin1(f);
+    }
     void aliasMetadataThroughRealDialog(){
+        QFETCH(QString,format);
         QVERIFY(git({"config","--add","alias.inspect","!echo private-command"}));
         QVERIFY(git({"config","--add","alias.inspect",""}));
         const auto before=read(".git/config");MainWindow window;window.show();window.activateWindow();
         window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
-        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);QCOMPARE(QString::fromStdString(window.repo_.object_format()),format);
         int dialogs=0;bool valid=false;QTimer timer;timer.setInterval(10);
         connect(&timer,&QTimer::timeout,&window,[&]{
             auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
@@ -402,6 +424,39 @@ private slots:
         window.aliasConfig_->click();QVERIFY(window.active_);window.pages_->setCurrentWidget(window.recentPage_);
         QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);QCOMPARE(dialogs,1);QVERIFY(window.hasRepo_);
         QCOMPARE(read(".git/config"),before);
+    }
+
+    void replacementInventoryNeverAppliesTypeConflict(){
+        MainWindow window;window.show();window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        const auto head=QString::fromStdString(window.repo_.head_oid());
+        QVERIFY(git({"update-ref","refs/replace/"+head,"HEAD^{tree}"}));const auto index=read(".git/index");
+        bool shown=false;QTimer timer;timer.setInterval(10);connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>("replacementRows");
+            if(table&&table->rowCount()==1&&table->item(0,0)->text()==head&&table->item(0,1)->text()=="commit"&&table->item(0,3)->text()=="tree"&&
+               table->item(0,4)->text()==QStringLiteral("类型不匹配"))shown=true;
+            dialog->accept();
+        });
+        timer.start();window.replacements_->click();QTRY_VERIFY_WITH_TIMEOUT(shown&&!window.active_,30000);
+        QCOMPARE(read(".git/index"),index);
+    }
+
+    void defaultNoteDialogCopiesActualText(){
+        QVERIFY(git({"notes","add","-m","note fixture","HEAD"}));const auto index=read(".git/index");
+        MainWindow window;window.show();window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        window.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&window.detailOid_==QString::fromStdString(window.repo_.head_oid()),30000);
+        bool shown=false;QTimer timer;timer.setInterval(10);connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *body=dialog->findChild<QTextEdit*>("commitNoteText");
+            if(body&&body->isReadOnly()&&body->toPlainText()=="note fixture\n"){
+                for(auto *b:dialog->findChildren<QPushButton*>())if(b->text()==QStringLiteral("复制注释")){shown=true;b->click();return;}
+            }
+            dialog->reject();
+        });
+        timer.start();window.commitNote_->click();QTRY_VERIFY_WITH_TIMEOUT(shown&&!window.active_,30000);
+        QCOMPARE(QApplication::clipboard()->text(),QStringLiteral("note fixture\n"));QCOMPARE(read(".git/index"),index);
     }
 
     void refAndSignatureMetadataRealDialogs(){
