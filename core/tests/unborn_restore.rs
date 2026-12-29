@@ -52,7 +52,8 @@ fn capture_catalog(repo:&Path,format:ObjectFormat)->(Manifest,Contents){
             refs.push(bm::RefState{name:name.as_bytes().to_vec(),oid:oid.as_bytes().to_vec()});}
         refs.sort_by(|a,b|a.name.cmp(&b.name));
     }
-    let head_ref=text_line(git(repo,&["symbolic-ref","HEAD"])).into_bytes();
+    let symbolic=run(repo,&["symbolic-ref","--quiet","HEAD"],None);
+    let head_ref=if symbolic.status.success(){text_line(symbolic.stdout).into_bytes()}else{assert_eq!(symbolic.status.code(),Some(1));vec![]};
     let mut objects=Contents::new();let mut index=Vec::new();
     let raw=git(repo,&["ls-files","--stage","-z"]);
     for row in raw.split(|b|*b==0).filter(|r|!r.is_empty()){
@@ -413,5 +414,169 @@ fn first_commit_coordinator_uses_private_published_receipt_and_backup_records(){
         let reopened=Store::open(scene._root.path(),&[&scene.repo],registration).unwrap();
         receipt.recheck_backup(reopened.read(backup_spec,||false).unwrap(),||false).unwrap();
         let mut actual=Vec::new();reopened.read(receipt_spec,||false).unwrap().read_to_end(&mut actual).unwrap();assert_eq!(actual,receipt_bytes);
+    }
+}
+
+// Actual branch CAS in a disposable born fixture, not an application adapter.
+use gitdock_core::branch_create as bc;
+fn born_scene(format:ObjectFormat)->FirstScene{
+    let scene=FirstScene::new(format);let oid=std::str::from_utf8(&scene.stamp.oid).unwrap();let zero="0".repeat(oid.len());
+    git(&scene.repo,&["update-ref","--no-deref","refs/heads/main",oid,&zero]);scene
+}
+fn branch_target(scene:&FirstScene)->fc::CommitStamp{first_stamp(&scene.repo,&scene.other)}
+fn branch_observation(scene:&FirstScene)->bc::Observation{bc::Observation{image:scene.image(),target:branch_target(scene)}}
+fn branch_confirm(scene:&FirstScene,review:bc::Review,ledger:&mut Ledger)->(bc::Receipt,bc::Active){
+    let receipt=review.receipt().clone();let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&scene.receipt).unwrap();
+    file.write_all(&receipt.encode()).unwrap();file.sync_all().unwrap();drop(file);
+    let (_,pending)=review.confirm(ledger,&fs::read(&scene.receipt).unwrap()).unwrap();(receipt,pending.unwrap().claim(ledger).unwrap())
+}
+fn fixture_branch_lease(scene:&FirstScene)->Result<fs::File>{
+    let file=fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(scene._root.path().join("branch-fixture.lock")).map_err(|_|Error::Unverified)?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|_|Error::Busy)?;Ok(file)
+}
+struct BranchLock<'a>{scene:&'a FirstScene,mode:Mode,lease:fs::File,plan:Option<(String,fc::CommitStamp)>}
+impl<'a> BranchLock<'a>{
+    fn acquire(scene:&'a FirstScene,mode:Mode)->Result<Self>{Ok(Self{scene,mode,lease:fixture_branch_lease(scene)?,plan:None})}
+}
+impl Drop for BranchLock<'_>{fn drop(&mut self){let _=fs2::FileExt::unlock(&self.lease);}}
+impl bc::LockedBranch for BranchLock<'_>{
+    fn observe(&self)->Result<fc::Image>{Ok(self.scene.image())}
+    fn verify_receipt(&self,receipt:&bc::Receipt)->Result<()>{receipt.check_stored(&fs::read(&self.scene.receipt).map_err(|_|Error::Unverified)?)}
+    fn verify_target(&self,target:&fc::CommitStamp)->Result<fc::CommitStamp>{Ok(first_stamp(&self.scene.repo,std::str::from_utf8(&target.oid).unwrap()))}
+    fn prepare(&mut self,name:&str,target:&fc::CommitStamp)->Result<()>{
+        let code=run(&self.scene.repo,&["check-ref-format",name],None);if !code.status.success(){return Err(Error::Invalid);}
+        let exists=run(&self.scene.repo,&["show-ref","--exists",name],None);if exists.status.code()!=Some(2){return Err(Error::Stale);}
+        self.plan=Some((name.into(),target.clone()));Ok(())
+    }
+    fn publish(self)->Publication{
+        let (name,target)=self.plan.as_ref().unwrap();let scene=self.scene;let target=std::str::from_utf8(&target.oid).unwrap();let zero="0".repeat(target.len());
+        scene.attempts.set(scene.attempts.get()+1);
+        if matches!(self.mode,Mode::UnknownWithoutCas){return Publication::Unknown;}
+        if matches!(self.mode,Mode::ConcurrentWinner){
+            git(&scene.repo,&["update-ref","--no-deref",name,std::str::from_utf8(&scene.stamp.oid).unwrap(),&zero]);
+        }
+        if matches!(self.mode,Mode::ConcurrentSymbolic){git(&scene.repo,&["symbolic-ref",name,"refs/heads/dangling"]);}
+        let published=run(&scene.repo,&["update-ref","--no-deref",name,target,&zero],None);
+        if !published.status.success(){assert!(matches!(self.mode,Mode::ConcurrentWinner|Mode::ConcurrentSymbolic));return Publication::Rejected;}
+        if matches!(self.mode,Mode::Lost){Publication::Unknown}else{Publication::Published}
+    }
+}
+struct BranchRecovery<'a>{scene:&'a FirstScene,lease:fs::File}
+impl<'a> BranchRecovery<'a>{fn acquire(scene:&'a FirstScene)->Result<Self>{Ok(Self{scene,lease:fixture_branch_lease(scene)?})}}
+impl Drop for BranchRecovery<'_>{fn drop(&mut self){let _=fs2::FileExt::unlock(&self.lease);}}
+impl bc::RecoveryGuard for BranchRecovery<'_>{
+    fn verify_receipt(&self,receipt:&bc::Receipt)->Result<()>{receipt.check_stored(&fs::read(&self.scene.receipt).map_err(|_|Error::Unverified)?)}
+    fn observe_after_stop(&self,_task:Task)->Result<bc::Observation>{Ok(branch_observation(self.scene))}
+}
+
+#[test]
+fn branch_create_coordinator_recovery_ref_keeps_head_index_and_worktree_unchanged(){
+    for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+        let scene=born_scene(format);
+        git(&scene.repo,&["branch","feature/sub","HEAD"]);git(&scene.repo,&["pack-refs","--all"]);
+        let before=scene.image();let target=branch_target(&scene);
+        for name in ["main","MAIN","main/child","feature","feature/SUB"]{
+            assert!(matches!(bc::Review::prepare(&before,name,target.clone()),Err(Error::Stale)));
+        }
+        for name in ["HEAD","-option","refs/heads/full","a..b",".hidden","a.lock","feature/CON.txt","中文"]{
+            assert!(bc::Review::prepare(&before,name,target.clone()).is_err());
+        }
+        let objects=snapshot(&scene.repo.join(".git/objects"));let original_index=fs::read(scene.repo.join(".git/index")).unwrap();
+        let review=bc::Review::prepare(&before,"feature/recover",target.clone()).unwrap();let mut ledger=Ledger::open_private(&scene.db).unwrap();
+        let (receipt,active)=branch_confirm(&scene,review,&mut ledger);
+        assert_eq!(bc::Receipt::decode(&receipt.encode()).unwrap().plan_key(),receipt.plan_key());
+        let result=active.execute(&mut ledger,||BranchLock::acquire(&scene,Mode::Normal),||Ok(branch_observation(&scene))).unwrap();
+        assert_eq!(result.state,State::Completed);let after=scene.image();
+        assert_eq!(after.catalog.head_ref,before.catalog.head_ref);assert_eq!(after.catalog.head_oid,before.catalog.head_oid);
+        assert_eq!(after.catalog.index,before.catalog.index);assert_eq!(after.catalog.worktree,before.catalog.worktree);
+        assert_eq!(after.catalog.refs.len(),before.catalog.refs.len()+1);
+        assert!(after.catalog.refs.iter().any(|r|r.name==b"refs/heads/feature/recover"&&r.oid==target.oid));
+        assert_eq!(snapshot(&scene.repo.join(".git/objects")),objects);assert_eq!(fs::read(scene.repo.join(".git/index")).unwrap(),original_index);
+        assert_eq!(scene.attempts.get(),1);scene.assert_worktree();
+
+        let scene=born_scene(format);git(&scene.repo,&["switch","--detach","HEAD"]);let before=scene.image();
+        assert!(before.catalog.head_ref.is_empty());let target=branch_target(&scene);
+        let review=bc::Review::prepare(&before,"recovery/from-detached",target.clone()).unwrap();let mut ledger=Ledger::open_private(&scene.db).unwrap();
+        let (_,active)=branch_confirm(&scene,review,&mut ledger);
+        let result=active.execute(&mut ledger,||BranchLock::acquire(&scene,Mode::Normal),||Ok(branch_observation(&scene))).unwrap();
+        assert_eq!(result.state,State::Completed);let after=scene.image();assert!(after.catalog.head_ref.is_empty());
+        assert_eq!(after.catalog.head_oid,before.catalog.head_oid);assert_eq!(after.catalog.index,before.catalog.index);assert_eq!(after.catalog.worktree,before.catalog.worktree);
+        scene.assert_worktree();
+    }
+}
+
+#[test]
+fn branch_create_coordinator_no_replay_and_concurrent_ref_cas(){
+    for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+        for mode in [Mode::Lost,Mode::UnknownWithoutCas,Mode::ConcurrentWinner,Mode::ConcurrentSymbolic]{
+            let scene=born_scene(format);let before=scene.image();let target=branch_target(&scene);let name="recovery/fixture";
+            let review=bc::Review::prepare(&before,name,target.clone()).unwrap();let duplicate=bc::Review::prepare(&before,name,target.clone()).unwrap();
+            let mut ledger=Ledger::open_private(&scene.db).unwrap();let (receipt,active)=branch_confirm(&scene,review,&mut ledger);
+            let (same,no_permit)=duplicate.confirm(&mut ledger,&receipt.encode()).unwrap();assert_eq!(same.id,active.task_id());assert!(no_permit.is_none());
+            let result=active.execute(&mut ledger,||BranchLock::acquire(&scene,mode),||panic!("unknown/rejected cannot claim readback")).unwrap();
+            let reference="refs/heads/recovery/fixture";
+            match mode{
+                Mode::Lost|Mode::UnknownWithoutCas=>{
+                    assert_eq!(result.state,State::Unknown);drop(ledger);
+                    let mut ledger=Ledger::open_private(&scene.db).unwrap();let entry=ledger.unresolved(before.repository,0,10).unwrap().pop().unwrap();
+                    let loaded=bc::Receipt::load_unresolved(&ledger,&entry,&fs::read(&scene.receipt).unwrap()).unwrap();
+                    let guard=BranchRecovery::acquire(&scene).unwrap();let verified=loaded.reconcile(&mut ledger,result.id,&guard).unwrap();
+                    if matches!(mode,Mode::Lost){
+                        assert_eq!(verified.state,State::Completed);assert_eq!(text_line(git(&scene.repo,&["show-ref","--hash","--verify",reference])).as_bytes(),target.oid);
+                    }else{assert_eq!(verified.state,State::Unknown);assert_eq!(run(&scene.repo,&["show-ref","--exists",reference],None).status.code(),Some(2));}
+                    assert_eq!(scene.attempts.get(),1);
+                },
+                Mode::ConcurrentWinner=>{
+                    assert_eq!(result.state,State::Failed);assert_eq!(text_line(git(&scene.repo,&["show-ref","--hash","--verify",reference])).as_bytes(),scene.stamp.oid);
+                },
+                Mode::ConcurrentSymbolic=>{
+                    assert_eq!(result.state,State::Failed);assert_eq!(text_line(git(&scene.repo,&["symbolic-ref",reference])),"refs/heads/dangling");
+                },Mode::Normal=>unreachable!()
+            }
+            assert_eq!(scene.attempts.get(),1);assert_eq!(scene.image().catalog.index,before.catalog.index);scene.assert_worktree();
+        }
+    }
+}
+#[test]
+fn branch_create_coordinator_blocks_stale_receipt_target_and_cancellation(){
+    for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+        for case in ["stale","receipt","target","cancel"]{
+            let scene=born_scene(format);let before=scene.image();let mut target=branch_target(&scene);
+            if case=="target"{target.payload_digest=Key([99;32]);}
+            let review=bc::Review::prepare(&before,"recovery/blocked",target).unwrap();let mut ledger=Ledger::open_private(&scene.db).unwrap();
+            let (_,active)=branch_confirm(&scene,review,&mut ledger);let id=active.task_id();
+            match case{
+                "stale"=>fs::write(scene.repo.join("loose.txt"),b"external edit").unwrap(),
+                "receipt"=>{let mut bytes=fs::read(&scene.receipt).unwrap();*bytes.last_mut().unwrap()^=1;fs::write(&scene.receipt,bytes).unwrap();},
+                "cancel"=>{ledger.request_cancel(id).unwrap();},"target"=>{},_=>unreachable!()
+            }
+            assert!(active.execute(&mut ledger,||BranchLock::acquire(&scene,Mode::Normal),||panic!("must not write")).is_err());
+            assert_eq!(ledger.get(id).unwrap().state,if case=="cancel"{State::Canceled}else{State::Failed});
+            assert_eq!(scene.attempts.get(),0);assert_eq!(scene.image().catalog.refs,before.catalog.refs);assert_eq!(scene.image().catalog.head_oid,before.catalog.head_oid);
+            assert_eq!(scene.image().catalog.index,before.catalog.index);
+        }
+    }
+}
+
+#[test]
+fn branch_create_recovery_never_accepts_unverified_target_or_diverged_source_as_success(){
+    struct WrongTarget<'a>(BranchRecovery<'a>);
+    impl bc::RecoveryGuard for WrongTarget<'_>{
+        fn verify_receipt(&self,receipt:&bc::Receipt)->Result<()>{bc::RecoveryGuard::verify_receipt(&self.0,receipt)}
+        fn observe_after_stop(&self,task:Task)->Result<bc::Observation>{
+            let mut result=bc::RecoveryGuard::observe_after_stop(&self.0,task)?;result.target.payload_digest=Key([77;32]);Ok(result)
+        }
+    }
+    for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+        let scene=born_scene(format);let review=bc::Review::prepare(&scene.image(),"recovery/partial",branch_target(&scene)).unwrap();
+        let mut ledger=Ledger::open_private(&scene.db).unwrap();let (receipt,active)=branch_confirm(&scene,review,&mut ledger);
+        let task=active.execute(&mut ledger,||BranchLock::acquire(&scene,Mode::Lost),||panic!("unknown receipt")).unwrap();assert_eq!(task.state,State::Unknown);
+        let wrong=WrongTarget(BranchRecovery::acquire(&scene).unwrap());
+        assert!(matches!(receipt.reconcile(&mut ledger,task.id,&wrong),Err(Error::Unverified)));assert_eq!(ledger.get(task.id).unwrap(),task);
+        drop(wrong);
+        fs::write(scene.repo.join("loose.txt"),b"external divergence after creation").unwrap();
+        let guard=BranchRecovery::acquire(&scene).unwrap();let partial=receipt.reconcile(&mut ledger,task.id,&guard).unwrap();
+        assert_eq!(partial.state,State::Partial);assert_eq!(receipt.reconcile(&mut ledger,task.id,&guard).unwrap(),partial);
+        assert_eq!(scene.attempts.get(),1);assert_eq!(ledger.unresolved(scene.image().repository,0,10).unwrap().len(),1);
     }
 }

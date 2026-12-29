@@ -19,50 +19,53 @@ fn error(r: &Request, code: ErrorCode, message: &str) -> Response {
 
 async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
     workspace: Option<WorkspaceRead>, cancel: git::Cancel) -> Completion {
+    // Each composed query future lives on the heap, rather than making
+    // the dispatcher state inherit the largest Git worker future on its
+    // thread stack. This matters most in debug and Windows builds.
     let mut update = Update::None;
     let result = match r.action.clone() {
         Some(Action::Hello(h)) if git.is_none() => {
             if h.major != MAJOR {
                 Err(git::failure(ErrorCode::Incompatible, "协议主版本不匹配"))
             } else {
-                Git::probe(&h.git_executable, cancel).await.map(|g| {
+                Box::pin(Git::probe(&h.git_executable, cancel)).await.map(|g| {
                     let info = HelloResult { major: MAJOR, git_version: g.version.clone(), read_only: true };
                     update = Update::Git(g);
                     Reply::Hello(info)
                 })
             }
         },
-        Some(Action::Open(o)) if git.is_some() => git.unwrap().open(&o.directory, o.trusted, cancel).await.map(|c| {
+        Some(Action::Open(o)) if git.is_some() => Box::pin(git.unwrap().open(&o.directory, o.trusted, cancel)).await.map(|c| {
             let repo = c.repo.clone();
             update = Update::Repository(c);
             Reply::Repository(repo)
         }),
         Some(Action::History(h)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().history(&ctx.unwrap(), &h, cancel).await.map(Reply::History)
+            Box::pin(git.unwrap().history(&ctx.unwrap(), &h, cancel)).await.map(Reply::History)
         },
         Some(Action::HistorySearch(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().history_search(&ctx.unwrap(), &q, cancel).await.map(Reply::HistorySearch)
+            Box::pin(git.unwrap().history_search(&ctx.unwrap(), &q, cancel)).await.map(Reply::HistorySearch)
         },
         Some(Action::RefList(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().ref_list(&ctx.unwrap(), &q, cancel).await.map(Reply::RefList)
+            Box::pin(git.unwrap().ref_list(&ctx.unwrap(), &q, cancel)).await.map(Reply::RefList)
         },
         Some(Action::BranchComparison(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().branch_comparison(&ctx.unwrap(), &q, cancel).await.map(Reply::BranchComparison)
+            Box::pin(git.unwrap().branch_comparison(&ctx.unwrap(), &q, cancel)).await.map(Reply::BranchComparison)
         },
         Some(Action::BranchDraft(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().branch_draft(&ctx.unwrap(), &q, cancel).await.map(Reply::BranchDraft)
+            Box::pin(git.unwrap().branch_draft(&ctx.unwrap(), &q, cancel)).await.map(Reply::BranchDraft)
         },
         Some(Action::CommitContentSearch(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().commit_content_search(&ctx.unwrap(), &q, cancel).await.map(Reply::CommitContentSearch)
+            Box::pin(git.unwrap().commit_content_search(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitContentSearch)
         },
         Some(Action::CommitFileContext(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().commit_file_context(&ctx.unwrap(), &q, cancel).await.map(Reply::CommitFileContext)
+            Box::pin(git.unwrap().commit_file_context(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitFileContext)
         },
         Some(Action::CommitTree(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().commit_tree(&ctx.unwrap(), &q, cancel).await.map(Reply::CommitTree)
+            Box::pin(git.unwrap().commit_tree(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitTree)
         },
         Some(Action::CommitBlame(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().commit_blame(&ctx.unwrap(), &q, cancel).await.map(Reply::CommitBlame)
+            Box::pin(git.unwrap().commit_blame(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitBlame)
         },
         Some(Action::MergePreview(q)) if git.is_some() && ctx.is_some() => {
             let mut c=ctx.unwrap();
@@ -71,32 +74,32 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
             })
         },
         Some(Action::WorktreeList(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().worktree_list(&ctx.unwrap(), &q, cancel).await.map(Reply::WorktreeList)
+            Box::pin(git.unwrap().worktree_list(&ctx.unwrap(), &q, cancel)).await.map(Reply::WorktreeList)
         },
         Some(Action::SubmoduleList(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().submodule_list(&ctx.unwrap(), &q, cancel).await.map(Reply::SubmoduleList)
+            Box::pin(git.unwrap().submodule_list(&ctx.unwrap(), &q, cancel)).await.map(Reply::SubmoduleList)
         },
         Some(Action::FileHistory(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().file_history(&ctx.unwrap(), &q, cancel).await.map(Reply::FileHistory)
+            Box::pin(git.unwrap().file_history(&ctx.unwrap(), &q, cancel)).await.map(Reply::FileHistory)
         },
         Some(Action::MergeConflict(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().merge_conflict(&ctx.unwrap(), &q, cancel)).await.map(Reply::MergeConflict)
         },
         Some(Action::PrepareHistoryIndex(q)) if git.is_some() && ctx.is_some() => {
             let mut c = ctx.unwrap();
-            git.unwrap().prepare_history_index(&mut c, &q, r.request_id, cancel).await.map(|info| {
+            Box::pin(git.unwrap().prepare_history_index(&mut c, &q, r.request_id, cancel)).await.map(|info| {
                 update = Update::Repository(c);
                 Reply::HistoryIndex(info)
             })
         },
         Some(Action::Staged(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().staged(&ctx.unwrap(), &q, cancel).await.map(Reply::Staged)
+            Box::pin(git.unwrap().staged(&ctx.unwrap(), &q, cancel)).await.map(Reply::Staged)
         },
         Some(Action::CommitReview(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().commit_review(&ctx.unwrap(), &q, cancel).await.map(Reply::CommitReview)
+            Box::pin(git.unwrap().commit_review(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitReview)
         },
         Some(Action::Tracked(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().tracked(&ctx.unwrap(), q, r.request_id, cancel).await.map(|(list, state)| {
+            Box::pin(git.unwrap().tracked(&ctx.unwrap(), q, r.request_id, cancel)).await.map(|(list, state)| {
                 update = Update::Workspace(state);
                 Reply::Tracked(list)
             })
@@ -114,11 +117,11 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
             })
         },
         Some(Action::StagedPreview(q)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().staged_preview(&ctx.unwrap(),&q,cancel).await.map(Reply::StagedPreview)
+            Box::pin(git.unwrap().staged_preview(&ctx.unwrap(),&q,cancel)).await.map(Reply::StagedPreview)
         },
         Some(Action::UnstagePreview(q)) if git.is_some() && ctx.is_some() => {
             let mut c = ctx.unwrap();
-            let page = git.unwrap().unstage_preview(&mut c, &q, r.request_id, cancel).await;
+            let page = Box::pin(git.unwrap().unstage_preview(&mut c, &q, r.request_id, cancel)).await;
             if page.is_ok() || (q.offset > 0 && matches!(&page, Err(e) if e.code == ErrorCode::Busy as i32)) {
                 if page.is_err() { c.suspend_unstage(); }
                 update = Update::Repository(c);
@@ -135,7 +138,7 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         },
         Some(Action::UnstageDraft(q)) if git.is_some() && ctx.is_some() => {
             let mut c = ctx.unwrap();
-            let draft = git.unwrap().unstage_draft(&c, q, cancel).await;
+            let draft = Box::pin(git.unwrap().unstage_draft(&c, q, cancel)).await;
             if matches!(&draft, Err(e) if e.code == ErrorCode::Busy as i32) {
                 c.suspend_unstage();
                 update = Update::Repository(c);
@@ -146,12 +149,12 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         },
         Some(Action::FilePreview(q)) if git.is_some() && ctx.is_some() => {
             let mut c=ctx.unwrap();
-            git.unwrap().file_preview(&mut c,&q,cancel).await.map(|page|{
+            Box::pin(git.unwrap().file_preview(&mut c,&q,cancel)).await.map(|page|{
                 update=Update::Repository(c);Reply::FilePreview(page)
             })
         },
         Some(Action::Detail(d)) if git.is_some() && ctx.is_some() => {
-            git.unwrap().detail(&ctx.unwrap(), &d, cancel).await.map(Reply::Detail)
+            Box::pin(git.unwrap().detail(&ctx.unwrap(), &d, cancel)).await.map(Reply::Detail)
         },
         _ => Err(git::failure(ErrorCode::InvalidRequest, "请先握手并打开可信仓库"))
     };
@@ -288,4 +291,16 @@ async fn main() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    #[test]
+    fn request_dispatch_future_stays_small_enough_for_worker_stack() {
+        let (_sender, receiver) = watch::channel(false);
+        let future = execute(Request::default(), None, None, None, receiver);
+        let size = std::mem::size_of_val(&future);
+        assert!(size <= 64 * 1024, "dispatcher future occupies {size} bytes; box composed query futures");
+    }
 }

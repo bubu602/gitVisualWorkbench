@@ -13,6 +13,8 @@ fn key(domain:&[u8],parts:&[&[u8]])->Key{
     for value in parts{d.update((value.len() as u64).to_be_bytes());d.update(value);}
     Key(d.finalize().into())
 }
+// Keep the persisted first-commit reference-resource bytes unchanged.
+pub(crate) fn reference_resource(repository:Key)->Key{key(b"refs",&[&repository.0])}
 fn oid(value:&[u8],format:ObjectFormat)->bool{
     let len=match format{ObjectFormat::Sha1=>40,ObjectFormat::Sha256=>64,_=>return false};
     value.len()==len&&value.iter().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(b))&&value.iter().any(|b|*b!=b'0')
@@ -28,11 +30,11 @@ pub struct CommitStamp{
     pub message_digest:Key,pub parents:u32,
 }
 impl CommitStamp{
-    fn validate(&self,format:ObjectFormat)->Result<()>{
+    pub(crate) fn validate(&self,format:ObjectFormat)->Result<()>{
         if !oid(&self.oid,format)||!oid(&self.tree_oid,format)||self.parents>32{return Err(Error::Invalid);}
         Ok(())
     }
-    fn binding(&self)->Key{
+    pub(crate) fn binding(&self)->Key{
         key(b"commit",&[&self.oid,&self.tree_oid,&self.payload_digest.0,&self.message_digest.0,&self.parents.to_be_bytes()])
     }
 }
@@ -59,7 +61,7 @@ impl Image{
         };
         Ok(key(b"state",&[&self.repository.0,&self.tree.0,&self.safeguards.0,&encoded,&observed.0]))
     }
-    fn fingerprint(&self)->Result<Key>{
+    pub(crate) fn fingerprint(&self)->Result<Key>{
         Ok(key(b"before",&[&self.state()?.0,&self.index_image.0]))
     }
 }
@@ -117,7 +119,7 @@ impl Receipt{
     fn confirmation(&self)->Confirmation{
         let (objects,index)=crate::index_transaction::resource_keys(self.repository,self.tree);
         Confirmation{plan:self.plan,dedup:key(b"receipt",&[&self.encode()]),fingerprint:self.before,repository:self.repository,
-            intent:ledger::Intent::Commit,resources:vec![objects,index,key(b"refs",&[&self.repository.0])]}
+            intent:ledger::Intent::Commit,resources:vec![objects,index,reference_resource(self.repository)]}
     }
     pub fn load_unresolved(ledger:&Ledger,entry:&ledger::Unresolved,stored:&[u8])->Result<Self>{
         let receipt=Self::decode(stored)?;
