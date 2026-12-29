@@ -26,10 +26,10 @@ def _load_checks():
     spec = importlib.util.spec_from_file_location("gitdock_package_smoke", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.history_phase_summary, module.validate_heartbeat, module.IMMUTABLE_PROBES
+    return module.history_phase_summary, module.validate_heartbeat, module.IMMUTABLE_PROBES_V1, module.IMMUTABLE_PROBES
 
 
-history_phase_summary, validate_heartbeat, IMMUTABLE_PROBES = _load_checks()
+history_phase_summary, validate_heartbeat, IMMUTABLE_PROBES_V1, IMMUTABLE_PROBES = _load_checks()
 SYSTEMS = {"windows": "Windows", "linux": "Linux", "macos": "macOS", "darwin": "macOS"}
 ARCHES = {"amd64": "x86_64", "x86_64": "x86_64", "x64": "x86_64", "arm64": "arm64", "aarch64": "arm64"}
 ROUNDS = ("first", "repeat")
@@ -86,7 +86,7 @@ def _consistent_summary(saved, computed):
     )
 
 
-def summarize_run(run, label, count, issues):
+def summarize_run(run, label, count, issues, probe_keys):
     if not isinstance(run, dict):
         issues.append(label + ".missing_run")
         return None
@@ -138,7 +138,7 @@ def summarize_run(run, label, count, issues):
     probes = None
     if any(key in requests for key in IMMUTABLE_PROBES):
         probes = {}
-        for key in IMMUTABLE_PROBES:
+        for key in probe_keys:
             value = requests.get(key)
             probes[key] = value if check(_millis(value), "request_ms." + key) else None
     # These are end-to-end requests in ms. Keep them separate from the nine
@@ -224,13 +224,13 @@ def validate_provenance(data, system, issues, expected_sha=None, expected_run=No
     if system == "Windows" and not _uninstalled(data.get("uninstall")):
         if "uninstall" not in issues:
             issues.append("uninstall")
-    if type(data.get("read_only_probe_version")) is not int or data["read_only_probe_version"] != 1:
+    if type(data.get("read_only_probe_version")) is not int or data["read_only_probe_version"] not in (1, 2):
         issues.append("read_only_probe_version")
     return ({key:identity[key] for key in ("candidate_sha", "run_id", "package_sha256", "harness_sha256")}
             if valid else None)
 
 
-def summarize(data, source, expected_sha=None, expected_run=None):
+def summarize(data, source, expected_sha=None, expected_run=None, strict_v2=False):
     issues = []
     system, arch, count = data.get("os"), data.get("arch"), data.get("commits")
     system = SYSTEMS.get(system.partition("-")[0].lower()) if isinstance(system, str) else None
@@ -259,10 +259,14 @@ def summarize(data, source, expected_sha=None, expected_run=None):
         runs = []
     if len(runs) != 2:
         issues.append("runs")
-    samples = [summarize_run(runs[i] if i < len(runs) else None, label, count, issues)
+    version = data.get("read_only_probe_version")
+    probe_keys = IMMUTABLE_PROBES if strict_v2 or version == 2 else IMMUTABLE_PROBES_V1
+    samples = [summarize_run(runs[i] if i < len(runs) else None, label, count, issues, probe_keys)
                for i, label in enumerate(ROUNDS)]
     versioned = "read_only_probe_version" in data
-    if versioned and (type(data["read_only_probe_version"]) is not int or data["read_only_probe_version"] != 1):
+    if strict_v2 and (type(version) is not int or version != 2):
+        issues.append("native_20k_probe_version")
+    if versioned and (type(data["read_only_probe_version"]) is not int or data["read_only_probe_version"] not in (1, 2)):
         issues.append("read_only_probe_version")
     if versioned or any(run and run["immutable_probe_ms"] is not None for run in samples):
         for label, run in zip(ROUNDS, samples):
@@ -291,7 +295,7 @@ def collect(paths, expected_sha=None, expected_run=None, native_20k=False):
                    "repository_unchanged": None, "install_uninstall_verified": None,
                    "runs": [], "issues": ["unreadable_report"]}
         else:
-            row = summarize(data, number, expected_sha, expected_run)
+            row = summarize(data, number, expected_sha, expected_run, native_20k)
         reports.append(row)
         groups.append((row["platform"], row["arch"], row["commits"]))
     counts = Counter(groups)
@@ -340,7 +344,7 @@ def display(result):
                 f"{name}={value(run['draft_ms'][key])}"
                 for name, key in zip(("预览", "部分核对", "整块核对"), DRAFT)))
             probes = run["immutable_probe_ms"]
-            coverage = "未记录" if probes is None else f"{sum(v is not None for v in probes.values())}/{len(IMMUTABLE_PROBES)}"
+            coverage = "未记录" if probes is None else f"{sum(v is not None for v in probes.values())}/{len(probes)}"
             print(f"    固定提交和本地元数据核验  {coverage}")
         if item["issues"]:
             print("  需核对  " + ", ".join(item["issues"]))

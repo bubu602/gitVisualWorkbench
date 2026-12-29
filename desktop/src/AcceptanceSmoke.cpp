@@ -576,6 +576,72 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                m.entries(0).path_key()!="tracked.txt" || m.entries(0).kind()!=gitdock::v1::MERGE_CHANGE_MODIFIED) {
                 finish(false,"simulated fast-forward did not isolate the known one-file change"); return;
             }
+            gitdock::v1::Request q; auto *x=q.mutable_exact_refs(); x->set_tree_id(tree);
+            x->add_inputs("refs/heads/fixture-parent"); x->add_inputs("refs/tags/fixture-root");
+            send(std::move(q),"exact_refs"); break;
+        }
+        case 23: {
+            const auto &x=r.exact_refs();
+            auto matches=[](const auto &row,const std::string &name,const std::string &oid) {
+                return row.input()==name && row.names_size()==1 && row.names(0)==name &&
+                       row.oid()==oid && row.commit_oid()==oid && row.object_type()=="commit" &&
+                       !row.ambiguous() && !row.truncated();
+            };
+            if(!r.has_exact_refs() || x.tree_id()!=tree || x.rows_size()!=2 ||
+               !matches(x.rows(0),"refs/heads/fixture-parent",detailBase) ||
+               !matches(x.rows(1),"refs/tags/fixture-root",fixtureRoot)) {
+                finish(false,"exact ref target mismatch"); return;
+            }
+            gitdock::v1::Request q; auto *o=q.mutable_object_metadata(); o->set_tree_id(tree);
+            o->set_oid(observedStaged.files(0).old_oid());
+            send(std::move(q),"object_metadata"); break;
+        }
+        case 24: {
+            const auto &o=r.object_metadata();
+            if(!r.has_object_metadata() || o.tree_id()!=tree || o.oid()!=observedStaged.files(0).old_oid() ||
+               o.object_type()!="blob" || o.size()!=4) { finish(false,"HEAD blob metadata mismatch"); return; }
+            gitdock::v1::Request q; auto *l=q.mutable_large_files(); l->set_tree_id(tree); l->set_oid(head);
+            send(std::move(q),"large_files"); break;
+        }
+        case 25: {
+            const auto &l=r.large_files();
+            if(!r.has_large_files() || l.tree_id()!=tree || l.oid()!=head || l.regular_count()!=1 ||
+               l.other_count()!=0 || l.logical_bytes()!=4 || l.entries_size()!=1 ||
+               l.entries(0).path_key()!="tracked.txt" || l.entries(0).mode()!=0100644 ||
+               l.entries(0).oid()!=observedStaged.files(0).old_oid() || l.entries(0).size()!=4) {
+                finish(false,"largest committed file mismatch"); return;
+            }
+            gitdock::v1::Request q; auto *p=q.mutable_patch_identity(); p->set_tree_id(tree); p->set_oid(head);
+            send(std::move(q),"patch_identity"); break;
+        }
+        case 26: {
+            const auto &p=r.patch_identity();
+            // Independent Git patch-id --stable vector: tracked.txt changes from "one" to "two".
+            if(!r.has_patch_identity() || p.tree_id()!=tree || p.oid()!=head || p.parent_oid()!=detailBase ||
+               p.stable_id()!="4badf5cdba9624e2d3ed4408d7e073870f66a036") {
+                finish(false,"stable patch identity mismatch"); return;
+            }
+            gitdock::v1::Request q; q.mutable_local_config()->set_tree_id(tree);
+            send(std::move(q),"local_config"); break;
+        }
+        case 27: {
+            const auto &c=r.local_config();
+            if(!r.has_local_config() || c.tree_id()!=tree || c.name_count()!=1 || !c.name_nonempty() ||
+               c.email_count()!=1 || !c.email_nonempty() || c.signing_count()!=1 ||
+               r.SerializeAsString().find("gitdock-redaction-canary")!=std::string::npos) {
+                finish(false,"local config evidence missing or unredacted"); return;
+            }
+            gitdock::v1::Request q; auto *t=q.mutable_tag_draft(); t->set_tree_id(tree);
+            t->set_target_oid(head); t->set_name("fixture-root"); t->set_annotated(true);
+            t->set_message("fixture draft only");
+            send(std::move(q),"tag_draft"); break;
+        }
+        case 28: {
+            const auto &t=r.tag_draft();
+            if(!r.has_tag_draft() || t.tree_id()!=tree || t.target_oid()!=head || t.name()!="fixture-root" ||
+               !t.annotated() || t.status()!=gitdock::v1::TAG_DRAFT_EXACT_EXISTS || t.existing_oid()!=fixtureRoot) {
+                finish(false,"tag draft failed to identify the existing root tag"); return;
+            }
             // Handoff the already opened, explicitly trusted disposable
             // fixture session to its MainWindow. This entrypoint is
             // compiled only for acceptance; production open authorization

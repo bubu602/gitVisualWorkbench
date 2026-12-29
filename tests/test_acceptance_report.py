@@ -87,7 +87,7 @@ class AcceptanceReportTests(unittest.TestCase):
     def test_probe_evidence_is_separate_for_historical_complete_and_partial_runs(self):
         data = fixture()
         self.assertIsNone(self.collect(data)["reports"][0]["runs"][0]["immutable_probe_ms"])
-        expected = dict.fromkeys(report.IMMUTABLE_PROBES, 0)
+        expected = dict.fromkeys(report.IMMUTABLE_PROBES_V1, 0)
         data["read_only_probe_version"] = 1
         self.assertFalse(self.collect(data)["passed"])
         data["runs"][0]["request_ms"].update(expected)
@@ -108,7 +108,7 @@ class AcceptanceReportTests(unittest.TestCase):
                         harness_sha256="c"*64)
         data.update(artifact_identity=identity, package=identity["package"], package_sha256="b"*64,
                     native_evidence=dict(installed=True, uninstalled=True, display_backend="xcb",
-                                         repository_snapshot_rounds=4), read_only_probe_version=1)
+                                         repository_snapshot_rounds=4), read_only_probe_version=2)
         for run in data["runs"]:
             run["request_ms"].update(dict.fromkeys(report.IMMUTABLE_PROBES, 0))
             run["display_backend"] = "xcb"
@@ -148,7 +148,7 @@ class AcceptanceReportTests(unittest.TestCase):
                             package="GitDock"+suffix, package_sha256="b"*64, harness_sha256="c"*64)
             data.update(artifact_identity=identity, package=identity["package"], package_sha256="b"*64,
                         native_evidence=dict(installed=True, uninstalled=True, display_backend=backend,
-                                             repository_snapshot_rounds=4), read_only_probe_version=1)
+                                             repository_snapshot_rounds=4), read_only_probe_version=2)
             for run in data["runs"]:
                 run["request_ms"].update(dict.fromkeys(report.IMMUTABLE_PROBES, 0))
                 run["display_backend"] = backend
@@ -169,6 +169,18 @@ class AcceptanceReportTests(unittest.TestCase):
             self.assertFalse(collect([linux, linux])["passed"])
             self.assertFalse(collect([linux, win, win])["passed"])
             self.assertFalse(collect([linux, win], run=None)["passed"])
+            for version in (1, True, 3):
+                downgraded = dict(win_data, read_only_probe_version=version)
+                win.write_text(json.dumps(downgraded))
+                self.assertFalse(collect([linux, win])["passed"])
+            for i, label in enumerate(report.ROUNDS):
+                for key in report.IMMUTABLE_PROBES:
+                    incomplete = json.loads(json.dumps(win_data))
+                    del incomplete["runs"][i]["request_ms"][key]
+                    win.write_text(json.dumps(incomplete))
+                    result = collect([linux, win])
+                    self.assertFalse(result["passed"])
+                    self.assertTrue(any(label+".request_ms."+key in r["issues"] for r in result["reports"]))
             win_data["artifact_identity"]["run_id"] = "456"
             win.write_text(json.dumps(win_data))
             self.assertFalse(collect([linux, win])["passed"])

@@ -18,8 +18,11 @@ from pathlib import Path
 
 PACKAGE_SUFFIX = {"Windows": ".exe", "Darwin": ".dmg", "Linux": ".deb"}
 MIB = 1024 * 1024
-IMMUTABLE_PROBES = ("commit_tree", "commit_search", "commit_context", "commit_blame",
+IMMUTABLE_PROBES_V1 = ("commit_tree", "commit_search", "commit_context", "commit_blame",
                     "fixture_tag", "root_file_history", "fixture_stash", "worktree_list", "merge_preview")
+
+IMMUTABLE_PROBES = IMMUTABLE_PROBES_V1 + ("exact_refs", "object_metadata", "large_files",
+                                         "patch_identity", "local_config", "tag_draft")
 
 def execute(args, *, timeout=120, env=None, cwd=None, capture=False):
     return subprocess.run([str(x) for x in args], check=True, timeout=timeout, env=env, cwd=cwd,
@@ -84,6 +87,8 @@ def make_fixture(root, git, count, env):
     call("init", "-q", "-b", "main", "--object-format=sha1")
     call("config", "core.autocrlf", "false")
     call("config", "commit.gpgsign", "false")
+    call("config", "user.name", "gitdock-redaction-canary-name")
+    call("config", "user.email", "gitdock-redaction-canary-email@example.invalid")
     # Fast-import streams the synthetic linear history without spawning one Git process per commit.
     # The fixture is disposable and created under the harness-owned TemporaryDirectory.
     with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as stream:
@@ -502,7 +507,7 @@ def test(package_dir, count, report):
     identity = artifact_identity(package_dir, os.environ.get("EXPECTED_COMMIT"),
                                  os.environ.get("GITHUB_RUN_ID"), os.environ.get("RUNNER_OS"))
     git = Path(shutil.which("git") or "").resolve(strict=True)
-    result = {"artifact_identity":identity,"native_evidence":{},"read_only_probe_version":1,"passed":False,"os":platform.platform(),"arch":platform.machine(),
+    result = {"artifact_identity":identity,"native_evidence":{},"read_only_probe_version":2,"passed":False,"os":platform.platform(),"arch":platform.machine(),
               "cpu_count":os.cpu_count(),"physical_ram_mib":round(psutil.virtual_memory().total/MIB),
               "package":package.name,"package_sha256":expected[0],"commits":count,
               "runs":[],"scope":"hosted runner; no SDK installed by acceptance job; sampled RSS, not a full UI benchmark"}
