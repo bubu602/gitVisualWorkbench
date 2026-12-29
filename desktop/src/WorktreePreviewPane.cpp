@@ -1,15 +1,19 @@
 #include "WorktreePreviewPane.h"
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QTimer>
 #include <QHeaderView>
 #include <QHideEvent>
 #include <QHBoxLayout>
+#include <QInputMethodEvent>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSet>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QTableView>
 #include <QVBoxLayout>
@@ -35,6 +39,7 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     trackedFiles_->setModel(trackedModel_);
     trackedFiles_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     trackedFiles_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    trackedFiles_->setTabKeyNavigation(false);
     trackedFiles_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     trackedFiles_->verticalHeader()->hide();
     trackedFiles_->setShowGrid(false);
@@ -45,7 +50,9 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     trackedFiles_->setColumnWidth(4, 200);
     filter_->setObjectName("trackedFileFilter");
     filter_->setAccessibleName(tr("按路径筛选文件"));
-    filter_->setPlaceholderText(tr("按路径筛选文件"));
+    filter_->setAccessibleDescription(tr("按向下键或回车进入筛选结果，按 Esc 清空路径筛选。"));
+    filter_->setPlaceholderText(tr("按路径筛选文件（%1）").arg(
+        QKeySequence(QKeySequence::Find).toString(QKeySequence::NativeText)));
     filter_->setClearButtonEnabled(true);
     filter_->setMaxLength(4096);
     count_->setObjectName("trackedFileCount");
@@ -93,11 +100,12 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
         trackedFiles_->setCurrentIndex({});
     });
     connect(openTracked_, &QPushButton::clicked, this, [this] {
-        if (!request_ && batchKeys_.isEmpty()) start(trackedRequest_, trackedCancel_);
+        if (!composing_ && openTracked_->isEnabled()) start(trackedRequest_, trackedCancel_);
     });
     connect(check_, &QPushButton::clicked, this, &WorktreePreviewPane::startBatch);
     connect(openStaged_, &QPushButton::clicked, this, [this] {
-        if (!stagedAction_ || !selectedStaged_ || selectedKeys_.size() != 1 || waiting_) return;
+        if (composing_ || !openStaged_->isEnabled() || !stagedAction_ || !selectedStaged_ ||
+            selectedKeys_.size() != 1 || waiting_ || !batchKeys_.isEmpty()) return;
         const auto action = stagedAction_;
         const auto key = selectedKeys_.first();
         action(key);
@@ -127,6 +135,7 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     diff_->setObjectName("worktreeDiff");
     diff_->setAccessibleName(tr("未暂存差异"));
     diff_->setModel(&model_);
+    diff_->setTabKeyNavigation(false);
     diff_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     diff_->verticalHeader()->hide();
     diff_->setShowGrid(false);
@@ -145,8 +154,82 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     layout->addLayout(paging);
     next_->setEnabled(false);
     cancel_->setEnabled(false);
-    connect(next_, &QPushButton::clicked, this, &WorktreePreviewPane::requestPage);
+    connect(next_, &QPushButton::clicked, this, [this] {
+        if (!composing_) requestPage();
+    });
     connect(cancel_, &QPushButton::clicked, this, &WorktreePreviewPane::cancelSelection);
+
+    // Tab leaves a table instead of traversing every cell. Keep the order
+    // independent of construction order, including optional live-read controls.
+    setFocusProxy(filter_);
+    QWidget *previous = filter_;
+    for (auto *widget : std::initializer_list<QWidget *>{group_, untrackedOnly_, trackedFiles_,
+             selectAll_, clear_, openStaged_, check_, openTracked_, details_, diff_, cancel_, next_}) {
+        widget->setFocusPolicy(Qt::StrongFocus);
+        setTabOrder(previous, widget);
+        previous = widget;
+    }
+    for (auto *button : {selectAll_, clear_, openStaged_, check_, openTracked_, next_})
+        button->setAccessibleName(button->text());
+    untrackedOnly_->setAccessibleName(untrackedOnly_->text());
+    filter_->installEventFilter(this);
+    trackedFiles_->installEventFilter(this);
+    auto *find = new QShortcut(QKeySequence::Find, this);
+    find->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(find, &QShortcut::activated, this, [this] {
+        if (composing_ || !filter_->isVisible()) return;
+        filter_->setFocus(Qt::ShortcutFocusReason);
+        filter_->selectAll();
+    });
+}
+
+bool WorktreePreviewPane::eventFilter(QObject *object, QEvent *event) {
+    if (object != filter_ && object != trackedFiles_) return QWidget::eventFilter(object, event);
+    if (event->type() == QEvent::InputMethod) {
+        composing_ = !static_cast<QInputMethodEvent *>(event)->preeditString().isEmpty();
+    } else if (event->type() == QEvent::FocusOut) {
+        composing_ = false;
+    }
+    if (event->type() != QEvent::KeyPress || trackedTreeId_.isEmpty())
+        return QWidget::eventFilter(object, event);
+    const auto *key = static_cast<QKeyEvent *>(event);
+    if (key->modifiers() != Qt::NoModifier && key->modifiers() != Qt::KeypadModifier) return false;
+    const bool enter = key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter;
+    if (composing_) return enter || key->key() == Qt::Key_Down || key->key() == Qt::Key_Escape ||
+                           (object == trackedFiles_ && key->key() == Qt::Key_Space);
+    if (object == filter_) {
+        if (key->key() == Qt::Key_Escape && !filter_->text().isEmpty()) {
+            filter_->clear();
+            return true;
+        }
+        if (!enter && key->key() != Qt::Key_Down) return false;
+        if (key->isAutoRepeat() || !trackedModel_->rowCount()) return true;
+        // Moving into results is never a request, even with one staged match.
+        if (selectedKeys_.isEmpty())
+            trackedFiles_->selectionModel()->setCurrentIndex(trackedModel_->index(0, 0),
+                QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        trackedFiles_->setFocus(Qt::ShortcutFocusReason);
+        return true;
+    }
+    const auto current = trackedFiles_->currentIndex();
+    if (key->key() == Qt::Key_Space) {
+        if (!key->isAutoRepeat() && current.isValid())
+            trackedFiles_->selectionModel()->select(current, QItemSelectionModel::Toggle | QItemSelectionModel::Rows);
+        return true;
+    }
+    if (enter) {
+        // With extended selection the cursor can move independently of the
+        // selected row. Never open a different path, or fall back to a live read.
+        if (!key->isAutoRepeat() && openStaged_->isEnabled() && selectedKeys_.size() == 1 &&
+            current.data(Qt::UserRole).toByteArray() == selectedKeys_.first())
+            openStaged_->click();
+        return true;
+    }
+    if (key->key() == Qt::Key_Escape && cancel_->isEnabled()) {
+        if (!key->isAutoRepeat()) cancel_->click();
+        return true;
+    }
+    return false;
 }
 
 namespace {
@@ -166,6 +249,7 @@ void WorktreePreviewPane::clearTrackedFiles() {
     const QSignalBlocker blocker(trackedFiles_->selectionModel());
     const QSignalBlocker filterBlock(filter_), toggle(untrackedOnly_), groups(group_);
     expiry_->stop();
+    composing_ = false;
     trackedModel_->replace({});
     trackedFiles_->hide();
     filter_->clear();
@@ -221,26 +305,45 @@ WorktreePreviewPane::ViewState WorktreePreviewPane::viewState() const {
     }
     auto focus = trackedFiles_->currentIndex().data(Qt::UserRole).toByteArray();
     if (!selected.contains(focus)) focus = selected.isEmpty() ? QByteArray{} : selected.first();
-    return {filter_->text(), currentGroup(), focus, top, std::move(selected)};
+    using Target = ViewState::Target;
+    auto target = Target::None;
+    if (filter_->hasFocus()) target = Target::Filter;
+    else if (group_->hasFocus()) target = Target::Group;
+    else if (openStaged_->hasFocus()) target = Target::Staged;
+    else if (isAncestorOf(QApplication::focusWidget())) target = Target::Files;
+    return {filter_->text(), currentGroup(), focus, top, std::move(selected), trackedTreeId_, target};
 }
 
 void WorktreePreviewPane::restoreView(const ViewState &state) {
     // A new inventory never inherits live observations or selected names
     // from a previous untracked scan. Only restore index-backed filters.
-    const QSignalBlocker text(filter_), group(group_);
-    filter_->setText(state.filter);
-    const int index = state.group < Group::Unchecked ? group_->findData(int(state.group)) : 0;
-    group_->setCurrentIndex(qMax(index, 0));
-    filterTrackedFiles(state.selected, state.focus);
+    if (trackedTreeId_.isEmpty() || trackedTreeId_ != state.treeId) return;
+    {
+        const QSignalBlocker text(filter_), group(group_), untracked(untrackedOnly_);
+        filter_->setText(state.filter);
+        const int index = state.group < Group::Unchecked ? group_->findData(int(state.group)) : 0;
+        group_->setCurrentIndex(qMax(index, 0));
+        untrackedOnly_->setChecked(false);
+    }
+    filterTrackedFiles(state.selected, state.focus, true);
+    if (trackedTreeId_ != state.treeId) return;
     for (int i = 0; i < trackedModel_->rowCount(); ++i) {
         if (trackedModel_->file(i)->pathKey == state.top) {
             trackedFiles_->scrollTo(trackedModel_->index(i, 0), QAbstractItemView::PositionAtTop);
             break;
         }
     }
+    using Target = ViewState::Target;
+    if (state.target == Target::None || !filter_->isVisible()) return;
+    if (state.target == Target::Group) group_->setFocus();
+    else if (state.target == Target::Filter || state.focus.isEmpty() ||
+             !selectedKeys_.contains(state.focus)) filter_->setFocus();
+    else if (state.target == Target::Staged && openStaged_->isEnabled()) openStaged_->setFocus();
+    else trackedFiles_->setFocus();
 }
 
-void WorktreePreviewPane::filterTrackedFiles(const QVector<QByteArray> &keys, const QByteArray &focus) {
+void WorktreePreviewPane::filterTrackedFiles(const QVector<QByteArray> &keys, const QByteArray &focus,
+                                             bool restoring) {
     const QSet<QByteArray> keep(keys.begin(), keys.end());
     auto *selection = trackedFiles_->selectionModel();
     {
@@ -251,8 +354,9 @@ void WorktreePreviewPane::filterTrackedFiles(const QVector<QByteArray> &keys, co
         int first = -1;
         const int lastColumn = trackedModel_->columnCount() - 1;
         for (int i = 0; i < trackedModel_->rowCount(); ++i) {
-            const auto &key = trackedModel_->file(i)->pathKey;
-            if (keep.contains(key)) {
+            const auto *file = trackedModel_->file(i);
+            const auto &key = file->pathKey;
+            if (keep.contains(key) && (!restoring || !file->untracked || file->stagedChange)) {
                 if (first < 0) first = i;
                 if (key == focus || !current.isValid()) current = trackedModel_->index(i, 0);
             } else if (first >= 0) {
@@ -275,6 +379,7 @@ void WorktreePreviewPane::refreshCounts() {
         .arg(trackedModel_->total()).arg(selectedKeys_.size());
     if (excluded_) count += tr(" · 跳过 %1 条路径").arg(excluded_);
     count_->setText(count);
+    trackedFiles_->setAccessibleDescription(count + tr("。方向键移动，空格切换选择，回车查看当前单个文件的已暂存差异。"));
     const auto totals = trackedModel_->totals();
     QString summary = tr("已暂存 %1 · 冲突 %2 · 特殊索引项 %3").arg(totals.staged).arg(totals.conflicts).arg(totals.special);
     if (untrackedCount_ >= 0) summary += tr(" · 未跟踪 %1").arg(totals.untracked);
@@ -317,7 +422,7 @@ void WorktreePreviewPane::chooseTrackedFile() {
     // select() may cancel an active request and synchronously replace the inventory.
     std::optional<TrackedFile> row;
     if (indices.size() == 1) row = *trackedModel_->file(indices.first().row());
-    selectedStaged_ = row && row->stagedChange;
+    selectedStaged_ = row && row->stagedChange && !row->conflict;
     const auto key = row ? row->pathKey : QByteArray{};
     const auto name = row ? row->displayPath : QString{};
     const bool ordinary = row && row->ordinary();
@@ -325,7 +430,6 @@ void WorktreePreviewPane::chooseTrackedFile() {
     select(ordinary ? Selection{trackedTreeId_, trackedSnapshotId_, key} : Selection{}, name);
     if (trackedTreeId_.isEmpty() || selectedKeys_ != keys || generation != generation_) return;
     details_->clear();
-    details_->setVisible(row.has_value());
     if (row) {
         file_->setText(name);
         file_->show();
@@ -337,10 +441,15 @@ void WorktreePreviewPane::chooseTrackedFile() {
         if (!row->note.isEmpty()) lines << row->note;
         details_->setText(lines.join(u'\n'));
     }
-    if (row && row->untracked) {
+    details_->setVisible(!details_->text().isEmpty());
+    if (!trackedModel_->rowCount() && trackedModel_->total()) {
+        status_->setText(tr("没有符合条件的文件。请更改路径或状态筛选。"));
+    } else if (row && row->untracked) {
         status_->setText(tr("未跟踪文件仅列出路径，未读取内容。"));
     } else if (row && !ordinary) {
         status_->setText(tr("此路径仅显示索引信息，不能发起工作树文件读取。"));
+    } else if (selectedStaged_ && stagedAction_ && !trackedRequest_) {
+        status_->setText(tr("在文件表按回车可查看已暂存差异。未检查工作树内容。"));
     } else if (!trackedRequest_) {
         status_->setText(tr("当前 Git 安装尚未通过工作树读取检查，未检查未暂存内容。"));
     } else if (restricted) {
@@ -452,7 +561,7 @@ void WorktreePreviewPane::refreshObservedRows() {
 }
 
 void WorktreePreviewPane::startBatch() {
-    if (!check_->isEnabled() || !batchRequest_ || !trackedCancel_ || waiting_ ||
+    if (composing_ || !check_->isEnabled() || !batchRequest_ || !trackedCancel_ || waiting_ ||
         selectedKeys_.isEmpty() || restrictedCount_ || selectedKeys_.size() > batchLimit_ ||
         generation_ == std::numeric_limits<quint64>::max()) return;
     const auto keys = selectedKeys_;

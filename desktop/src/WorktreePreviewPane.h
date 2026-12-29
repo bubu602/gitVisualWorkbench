@@ -26,10 +26,13 @@ public:
     };
     using TrackedFile = TrackedFilesModel::File;
     struct ViewState {
+        enum class Target { None, Filter, Group, Files, Staged };
         QString filter;
-        TrackedFilesModel::Filter group;
+        TrackedFilesModel::Filter group = TrackedFilesModel::Filter::All;
         QByteArray focus, top;
         QVector<QByteArray> selected;
+        QByteArray treeId;
+        Target target = Target::None;
     };
     using Request = std::function<void(const Selection &, quint64, int)>;
     using Cancel = std::function<void(quint64)>;
@@ -57,11 +60,12 @@ public:
     void cancelSelection();
 
 protected:
+    bool eventFilter(QObject *object, QEvent *event) override;
     void hideEvent(QHideEvent *event) override;
 
 private:
     void clearTrackedFiles();
-    void filterTrackedFiles(const QVector<QByteArray> &keys, const QByteArray &focus);
+    void filterTrackedFiles(const QVector<QByteArray> &keys, const QByteArray &focus, bool restoring = false);
     void chooseTrackedFile();
     void refreshControls();
     void refreshCounts();
@@ -105,4 +109,5 @@ private:
     quint64 generation_ = 0;
     int nextOffset_ = 0;
     bool waiting_ = false;
+    bool composing_ = false;
 };

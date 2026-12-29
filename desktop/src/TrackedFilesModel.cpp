@@ -109,7 +109,10 @@ QVariant TrackedFilesModel::data(const QModelIndex &i, int role) const {
     if (!item) return {};
     if (role == Qt::UserRole) return item->pathKey;
     if (role == Qt::UserRole + 1) return item->untracked;
-    if (role != Qt::DisplayRole && role != Qt::ToolTipRole) return {};
+    if (role == Qt::AccessibleDescriptionRole)
+        return tr("%1，第 %2 行，共 %3 行").arg(headerData(i.column(), Qt::Horizontal, Qt::DisplayRole).toString())
+            .arg(i.row() + 1).arg(rowCount());
+    if (role != Qt::DisplayRole && role != Qt::ToolTipRole && role != Qt::AccessibleTextRole) return {};
     QString text;
     switch (i.column()) {
     case 0: text = item->displayPath; break;
