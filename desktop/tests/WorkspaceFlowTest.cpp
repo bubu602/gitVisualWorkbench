@@ -327,6 +327,39 @@ private slots:
         QCOMPARE(stage,3);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("dirty live\n"));
     }
 
+    void stashRecordsExposeConventionalIndexParentWithoutApplying(){
+        QVERIFY(write("untracked.txt","fixture loose\n"));QVERIFY(git({"stash","push","--include-untracked","-qm","fixture stash"}));
+        const auto before=read(".git/index"),worktree=read("focus.txt");MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        bool selected=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>();auto *buttons=dialog->findChild<QDialogButtonBox*>();if(!table||!buttons){dialog->reject();return;}
+            if(table->rowCount()==1&&table->columnCount()==5&&table->item(0,1)->text().contains("fixture stash")&&table->item(0,4)->text().contains("3")){
+                table->selectRow(0);for(auto *button:buttons->buttons())if(button->text()=="第二父级（常规索引）"&&button->isEnabled()){selected=true;button->click();return;}
+            }dialog->reject();
+        });
+        timer.start();window.stashList_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&selected&&!window.detailOid_.isEmpty(),30000);timer.stop();
+        QVERIFY(window.detailOid_!=QString::fromStdString(window.repo_.head_oid()));
+        QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),worktree);QVERIFY(!QFileInfo::exists(QDir(root_).filePath("untracked.txt")));
+    }
+
+    void worktreeInventoryShowsLockedRegistrationWithoutOpeningDirectory(){
+        const auto path=temp_.filePath(QStringLiteral("linked fixture %1").arg(fixture_));
+        QVERIFY(git({"worktree","add","-qb","linked",path,"HEAD"}));QVERIFY(git({"worktree","lock","--reason","fixture lock",path}));
+        const auto before=read(".git/index"),worktree=read("focus.txt");MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        bool found=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>();if(table&&table->rowCount()==2&&table->columnCount()==5)
+                for(int i=0;i<table->rowCount();++i)if(table->item(i,1)->text().contains("refs/heads/linked")&&table->item(i,3)->text().contains("fixture lock"))found=true;
+            dialog->reject();
+        });
+        timer.start();window.worktreeList_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&found,30000);timer.stop();
+        QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),worktree);QVERIFY(QFileInfo::exists(QDir(path).filePath(".git")));
+    }
+
     void leavingBeforePreviewCompletesDropsQueuedInventory() {
         const auto original = read(".git/index");
         QVERIFY(!original.isEmpty());

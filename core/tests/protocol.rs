@@ -539,6 +539,56 @@ fn isolated_merge_preview_distinguishes_conflict_clean_fast_forward_and_refuses_
 }
 
 #[test]
+fn local_stash_and_worktree_inventory_preserve_all_registered_resources(){
+    use gitdock_core::pb::{RefListQuery,RefListKind,WorktreeListQuery};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        std::fs::write(dir.join("file.txt"),b"base\n").unwrap();git(dir,&["add","--","file.txt"]);git(dir,&["commit","-qm","base"]);let base=oid(dir);
+        std::fs::write(dir.join("file.txt"),b"index\n").unwrap();git(dir,&["add","--","file.txt"]);
+        std::fs::write(dir.join("file.txt"),b"dirty\n").unwrap();std::fs::write(dir.join("untracked.txt"),b"loose\n").unwrap();
+        git(dir,&["stash","push","--include-untracked","-qm","token=fixture-hidden-stash"]);
+        let first=String::from_utf8(git(dir,&["rev-parse","refs/stash"])).unwrap().trim().to_owned();
+        let first_index=String::from_utf8(git(dir,&["rev-parse","refs/stash^2"])).unwrap().trim().to_owned();
+        let first_untracked=String::from_utf8(git(dir,&["rev-parse","refs/stash^3"])).unwrap().trim().to_owned();
+        std::fs::write(dir.join("file.txt"),b"new worktree\n").unwrap();git(dir,&["stash","push","-qm","second fixture"]);
+        let second=String::from_utf8(git(dir,&["rev-parse","refs/stash"])).unwrap().trim().to_owned();
+        let other=TempDir::new().unwrap();let linked=other.path().join("linked 中文");let detached=other.path().join("detached");let pruned=other.path().join("gone");
+        git(dir,&["worktree","add","-qb","linked",linked.to_str().unwrap(),&base]);
+        git(dir,&["worktree","lock","--reason","token=fixture-private-lock",linked.to_str().unwrap()]);
+        git(dir,&["worktree","add","-q","--detach",detached.to_str().unwrap(),&base]);
+        git(dir,&["worktree","add","-qb","gone",pruned.to_str().unwrap(),&base]);
+        // Simulate only a missing disposable worktree, not actual pruning.
+        std::fs::remove_dir_all(&pruned).unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};
+        let before=snapshot(dir);let linked_before=snapshot(&linked);let detached_before=snapshot(&detached);
+        let Reply::RefList(stash)=c.call(Action::RefList(RefListQuery{tree_id:repo.tree_id.clone(),kind:RefListKind::RefListStash as i32})) else{panic!("stash list")};
+        assert_eq!(stash.refs.len(),2);assert_eq!(stash.refs[0].oid,second);assert_eq!(stash.refs[0].stash_parents.len(),2);
+        assert_eq!(stash.refs[1].oid,first);assert_eq!(stash.refs[1].stash_parents,vec![base.clone(),first_index,first_untracked]);
+        assert!(stash.refs[1].reflog_message.contains("隐藏"));let bytes=stash.encode_to_vec();
+        assert!(!bytes.windows(b"fixture-hidden-stash".len()).any(|x|x==b"fixture-hidden-stash"));
+        let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:repo.tree_id.clone()})) else{panic!("worktree list")};
+        assert_eq!(list.total,4);assert_eq!(list.entries.len(),4);assert!(!list.truncated);
+        assert!(list.entries.iter().filter(|x|x.current_path).count()<=1);
+        #[cfg(unix)]assert!(list.entries.iter().any(|x|x.current_path&&x.branch=="refs/heads/main"));
+        let linked_entry=list.entries.iter().find(|x|x.branch=="refs/heads/linked").unwrap();
+        assert_eq!(linked_entry.head_oid,base);assert!(linked_entry.locked);assert!(linked_entry.lock_reason.contains("隐藏"));
+        assert!(list.entries.iter().any(|x|x.detached&&x.head_oid==base&&x.branch.is_empty()));
+        assert!(list.entries.iter().any(|x|x.branch=="refs/heads/gone"&&x.prunable));
+        let bytes=list.encode_to_vec();assert!(!bytes.windows(b"fixture-private-lock".len()).any(|x|x==b"fixture-private-lock"));
+        assert_eq!(snapshot(dir),before);assert_eq!(snapshot(&linked),linked_before);assert_eq!(snapshot(&detached),detached_before);assert!(!pruned.exists());
+        let unborn=workspace_fixture(format);let Reply::Repository(other)=c.open(unborn.path(),true) else{panic!("open unborn")};
+        let Reply::RefList(empty)=c.call(Action::RefList(RefListQuery{tree_id:other.tree_id.clone(),kind:RefListKind::RefListStash as i32})) else{panic!("empty stash")};assert!(empty.refs.is_empty());
+        let Reply::WorktreeList(unborn_list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:other.tree_id})) else{panic!("unborn list")};
+        assert_eq!(unborn_list.entries.len(),1);assert!(unborn_list.entries[0].unborn);assert!(unborn_list.entries[0].head_oid.is_empty());
+        let bare=TempDir::new().unwrap();git(bare.path(),&["init","-q","--bare","--template=",&format!("--object-format={format}")]);
+        let Reply::Repository(bare_repo)=c.open(bare.path(),true) else{panic!("open bare")};
+        let Reply::WorktreeList(bare_list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:bare_repo.tree_id})) else{panic!("bare list")};
+        assert_eq!(bare_list.entries.len(),1);assert!(bare_list.entries[0].bare);assert!(bare_list.entries[0].head_oid.is_empty());
+        c.close_cleanly();
+    }
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();

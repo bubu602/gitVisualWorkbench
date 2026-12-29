@@ -4,6 +4,7 @@ mod workspace;
 mod branch_draft;
 mod content_search;
 mod merge_preview;
+mod local_inventory;
 pub use workspace::WorkspaceRead;
 use crate::pb::WorktreeDisposition;
 use crate::history_index::{self, PrivateIndex};
@@ -681,7 +682,7 @@ impl Git {
     pub async fn ref_list(&self,ctx:&Context,q:&crate::pb::RefListQuery,cancel:Cancel)->Result<crate::pb::RefList>{
         use crate::pb::{RefListKind,RefEntry};
         const MAX_REFS:usize=200;
-        if matches!(RefListKind::try_from(q.kind),Ok(RefListKind::RefListHeadReflog)){return self.head_reflog(ctx,q,cancel).await;}
+        if matches!(RefListKind::try_from(q.kind),Ok(RefListKind::RefListHeadReflog|RefListKind::RefListStash)){return self.local_reflog(ctx,q,cancel).await;}
         let prefix=match RefListKind::try_from(q.kind){
             Ok(RefListKind::RefListTags)=>"refs/tags/",
             Ok(RefListKind::RefListRemoteTracking)=>"refs/remotes/",
@@ -709,36 +710,53 @@ impl Git {
             let commit_oid=if object_type=="commit"{oid}else if object_type=="tag"&&peeled_type=="commit"{peeled}else{""};
             refs.push(RefEntry{display_name:display(&String::from_utf8_lossy(&fields[0][prefix.len()..]),512),oid:oid.into(),
                 object_type:object_type.into(),commit_oid:commit_oid.into(),symbolic_target:display(&String::from_utf8_lossy(fields[5]),512),
-                reflog_message:String::new(),reflog_actor:String::new()});
+                reflog_message:String::new(),reflog_actor:String::new(),stash_parents:vec![]});
         }
         let truncated=refs.len()>MAX_REFS;refs.truncate(MAX_REFS);
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(crate::pb::RefList{tree_id:q.tree_id.clone(),kind:q.kind,refs,truncated})
     }
 
-    async fn head_reflog(&self,ctx:&Context,q:&crate::pb::RefListQuery,cancel:Cancel)->Result<crate::pb::RefList>{
-        use crate::pb::RefEntry;
+    async fn local_reflog(&self,ctx:&Context,q:&crate::pb::RefListQuery,cancel:Cancel)->Result<crate::pb::RefList>{
+        use crate::pb::{RefEntry,RefListKind};
+        let stash=q.kind==RefListKind::RefListStash as i32;
+        let reference=if stash{"refs/stash"}else{"HEAD"};
+        let selector=if stash{b"refs/stash@{".as_slice()}else{b"HEAD@{".as_slice()};
+        let format=if stash{"--format=tformat:%H%x00%gD%x00%gs%x00%gn%x00%P"}else{"--format=tformat:%H%x00%gD%x00%gs%x00%gn"};
+        let width=if stash{5}else{4};
         const MAX:usize=200;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
-        let (code,_)=self.run_status(Some(&ctx.cwd),&["reflog".into(),"exists".into(),"HEAD".into()],cancel.clone()).await?;
+        let (code,_)=self.run_status(Some(&ctx.cwd),&["reflog".into(),"exists".into(),reference.into()],cancel.clone()).await?;
         let mut refs=Vec::new();
         if code==Some(0){
             // A reflog is a live, local observation, not the pinned graph.
             // Never use a displayed HEAD@{...} selector as an execution argument.
             let args=["reflog","show","-z","--date=iso-strict","--no-show-signature","--no-notes","--no-decorate",
-                "--format=tformat:%H%x00%gD%x00%gs%x00%gn","--max-count=201","HEAD","--"]
+                format,"--max-count=201",reference,"--"]
                 .iter().map(|s|s.to_string()).collect::<Vec<_>>();
             let (code,raw)=self.run_child(self.command(Some(&ctx.cwd),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
             if code!=Some(0){return Err(failed());}
             if !raw.is_empty(){
                 let fields:Vec<_>=raw.strip_suffix(&[0]).ok_or_else(failed)?.split(|b|*b==0).collect();
-                if fields.len()%4!=0||fields.len()/4>MAX+1{return Err(failed());}
-                for row in fields.chunks_exact(4){
+                if fields.len()%width!=0||fields.len()/width>MAX+1{return Err(failed());}
+                for row in fields.chunks_exact(width){
                     let oid=std::str::from_utf8(row[0]).map_err(|_|failed())?;
-                    if !is_oid(oid,ctx.oid_len)||!row[1].starts_with(b"HEAD@{"){return Err(failed());}
+                    if !is_oid(oid,ctx.oid_len)||!row[1].starts_with(selector){return Err(failed());}
+                    let mut parents=Vec::new();
+                    if stash{
+                        let raw=std::str::from_utf8(row[4]).map_err(|_|failed())?;
+                        let mut seen=HashSet::new();
+                        for parent in raw.split_ascii_whitespace(){
+                            if !is_oid(parent,ctx.oid_len)||oid==parent||!seen.insert(parent)||parents.len()>=32{return Err(failed());}
+                            parents.push(parent.to_owned());
+                        }
+                        // Nonstandard/missing parent observations may still
+                        // be opened as a commit, but not labelled as stash layers.
+                        if !matches!(parents.len(),2|3){parents.clear();}
+                    }
                     refs.push(RefEntry{display_name:display(&String::from_utf8_lossy(row[1]),128),oid:oid.into(),
                         object_type:"commit".into(),commit_oid:oid.into(),symbolic_target:String::new(),
-                        reflog_message:display(&String::from_utf8_lossy(row[2]),512),reflog_actor:display(&String::from_utf8_lossy(row[3]),128)});
+                        reflog_message:display(&String::from_utf8_lossy(row[2]),512),reflog_actor:display(&String::from_utf8_lossy(row[3]),128),stash_parents:parents});
                 }
             }
         } else if code!=Some(1){return Err(failed());}

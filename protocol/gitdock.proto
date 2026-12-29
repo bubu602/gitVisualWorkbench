@@ -33,6 +33,7 @@ message Request {
     CommitTreeQuery commit_tree = 32;
     CommitBlameQuery commit_blame = 33;
     MergePreviewQuery merge_preview = 34;
+    WorktreeListQuery worktree_list = 35;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -88,16 +89,17 @@ message Response {
     CommitTreePage commit_tree = 33;
     CommitBlame commit_blame = 34;
     MergePreview merge_preview = 35;
+    WorktreeList worktree_list = 36;
   }
 }
 // Local-only reference browsing; remote-tracking refs are not server state.
-enum RefListKind { REF_LIST_UNSPECIFIED = 0; REF_LIST_TAGS = 1; REF_LIST_REMOTE_TRACKING = 2; REF_LIST_HEAD_REFLOG = 3; }
+enum RefListKind { REF_LIST_UNSPECIFIED = 0; REF_LIST_TAGS = 1; REF_LIST_REMOTE_TRACKING = 2; REF_LIST_HEAD_REFLOG = 3; REF_LIST_STASH = 4; }
 message RefListQuery { string tree_id = 1; RefListKind kind = 2; }
 message RefEntry {
   string display_name = 1; string oid = 2; string object_type = 3;
   // Empty for non-commit targets or tags not directly peeled to a commit.
   string commit_oid = 4; string symbolic_target = 5;
-  string reflog_message = 6; string reflog_actor = 7;
+  string reflog_message = 6; string reflog_actor = 7; repeated string stash_parents = 8;
 }
 message RefList { string tree_id = 1; RefListKind kind = 2; repeated RefEntry refs = 3; bool truncated = 4; }
 // Compare pinned local branch/HEAD tips from the opened repository only.
@@ -154,6 +156,16 @@ message MergePreview {
   string result_tree_oid = 5; MergePreviewStatus status = 6; uint32 total = 7;
   repeated MergePreviewEntry entries = 8; bool truncated = 9;
 }
+// Local metadata only. Raw registered directory key is never opened or used
+// as a Git argument by this query; only known complete commit IDs may be opened.
+message WorktreeListQuery { string tree_id = 1; }
+message WorktreeInfo {
+  bytes path_key = 1; string display_path = 2; string head_oid = 3; string branch = 4;
+  bool bare = 5; bool detached = 6; bool unborn = 7; bool locked = 8;
+  string lock_reason = 9; bool prunable = 10; string prunable_reason = 11;
+  bool current_path = 12;
+}
+message WorktreeList { string tree_id = 1; repeated WorktreeInfo entries = 2; uint32 total = 3; bool truncated = 4; }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
 message Branch { string name = 1; string oid = 2; }
 message Repository {
