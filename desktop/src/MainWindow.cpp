@@ -7,6 +7,7 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDir>
+#include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QInputDialog>
@@ -32,6 +33,7 @@
 #include <QTableWidget>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <limits>
 
 namespace {
 QString qs(const std::string &s) { return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size())); }
@@ -555,6 +557,11 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.commit_tree().tree_id()==repo_.tree_id()&&r.commit_tree().oid()==finished.request.commit_tree().oid()&&
                   r.commit_tree().directory()==finished.request.commit_tree().directory()&&r.commit_tree().offset()==finished.request.commit_tree().offset()){
             if(pages_->currentWidget()==historyPage_)showCommitTree(r.commit_tree());
+        } else if(kind==Kind::CommitBlame && r.has_commit_blame()&&
+                  r.commit_blame().tree_id()==repo_.tree_id()&&r.commit_blame().oid()==finished.request.commit_blame().oid()&&
+                  r.commit_blame().path_key()==finished.request.commit_blame().path_key()&&
+                  r.commit_blame().start_line()==finished.request.commit_blame().start_line()&&r.commit_blame().end_line()==finished.request.commit_blame().end_line()){
+            if(pages_->currentWidget()==historyPage_)showCommitBlame(r.commit_blame());
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
         } else if(kind==Kind::Preview && r.has_file_preview() && !previewStaged_) {
@@ -1460,6 +1467,9 @@ void MainWindow::showCommitFileContext(const gitdock::v1::CommitFileContext &con
     auto *back=buttons->addButton(tr("返回文件树"),QDialogButtonBox::ActionRole);
     auto *prev=buttons->addButton(tr("前一段"),QDialogButtonBox::ActionRole);prev->setEnabled(start>1);
     auto *next=buttons->addButton(tr("后一段"),QDialogButtonBox::ActionRole);next->setEnabled(end<context.total_lines());
+    auto *blame=buttons->addButton(tr("查看此段行归属"),QDialogButtonBox::ActionRole);blame->setEnabled(context.total_lines()&&!repo_.shallow());
+    if(repo_.shallow())blame->setToolTip(tr("浅克隆历史不完整，暂不可查询行归属"));
+    connect(blame,&QPushButton::clicked,&dialog,[&]{action=4;dialog.accept();});
     connect(back,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});connect(prev,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
     connect(next,&QPushButton::clicked,&dialog,[&]{action=3;dialog.accept();});connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
     setStatus(tr("已读取固定提交文本，未读取或修改工作树。"));
@@ -1467,6 +1477,54 @@ void MainWindow::showCommitFileContext(const gitdock::v1::CommitFileContext &con
     if(action==1){const auto split=context.path_key().rfind('/');requestCommitTree(split==std::string::npos?std::string{}:context.path_key().substr(0,split));}
     else if(action==2||action==3){gitdock::v1::Request r;auto *q=r.mutable_commit_file_context();*q=query;
         q->set_center_line(action==2?(start>query.radius()+1?start-query.radius()-1:1u):std::min(context.total_lines(),end+query.radius()+1));
+        queue({Kind::CommitFileContext,std::move(r)});
+    }else if(action==4&&context.total_lines()&&!repo_.shallow()){
+        gitdock::v1::Request r;auto *q=r.mutable_commit_blame();q->set_tree_id(context.tree_id());q->set_oid(context.oid());
+        q->set_path_key(context.path_key());q->set_start_line(start);q->set_end_line(end);queue({Kind::CommitBlame,std::move(r)});
+    }
+}
+void MainWindow::showCommitBlame(const gitdock::v1::CommitBlame &blame){
+    if(qs(blame.oid())!=detailOid_)return;
+    const auto start=blame.start_line(),end=blame.end_line();
+    if(!start||end<start||end>65536||end-start+1>101||blame.blocks_size()<1||blame.blocks_size()>101){
+        offline(tr("行归属范围不一致，请重新打开仓库。"));return;}
+    const auto len=repo_.object_format()=="sha256"?64u:40u;quint64 expected=start;
+    for(const auto &block:blame.blocks()){
+        if(block.first_line()!=expected||!block.line_count()||!block.original_line()||
+            expected+block.line_count()-1>end||quint64(block.original_line())+block.line_count()-1>std::numeric_limits<uint32_t>::max()||
+            block.origin_oid().size()!=len||block.origin_oid().find_first_not_of("0123456789abcdef")!=std::string::npos||
+            block.origin_oid().find_first_not_of('0')==std::string::npos||block.authored_at()<-62135596800LL||block.authored_at()>253402300799LL){
+            offline(tr("行归属条目不一致，请重新打开仓库。"));return;}
+        expected+=block.line_count();
+    }
+    if(expected!=quint64(end)+1){offline(tr("行归属没有完整覆盖指定行，请重新打开仓库。"));return;}
+    QDialog dialog(this);dialog.setWindowTitle(tr("固定提交行归属"));dialog.resize(1150,610);auto *layout=column(&dialog,16);
+    const auto summary=tr("%1\n固定提交：%2\n第 %3 至 %4 行的 Git 归属提交；不代表当前文件作者或工作树状态。")
+        .arg(qs(blame.display_path()),qs(blame.oid())).arg(start).arg(end);layout->addWidget(label(summary));
+    auto *table=new QTableWidget(blame.blocks_size(),6,&dialog);table->setAccessibleName(tr("历史行归属条目"));
+    table->setHorizontalHeaderLabels({tr("当前行"),tr("来源行"),tr("作者"),tr("时间 UTC"),tr("提交说明"),tr("来源提交")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->horizontalHeader()->setSectionResizeMode(4,QHeaderView::Stretch);table->setColumnWidth(0,90);table->setColumnWidth(1,90);
+    table->setColumnWidth(2,150);table->setColumnWidth(3,195);table->setColumnWidth(5,150);
+    for(int i=0;i<blame.blocks_size();++i){const auto &block=blame.blocks(i);
+        auto range=[&](uint32_t first){return block.line_count()==1?QString::number(first):tr("%1-%2").arg(first).arg(quint64(first)+block.line_count()-1);};
+        table->setItem(i,0,new QTableWidgetItem(range(block.first_line())));table->setItem(i,1,new QTableWidgetItem(range(block.original_line())));
+        table->setItem(i,2,new QTableWidgetItem(qs(block.author())));
+        table->setItem(i,3,new QTableWidgetItem(QDateTime::fromSecsSinceEpoch(block.authored_at(),Qt::UTC).toString(Qt::ISODate)));
+        table->setItem(i,4,new QTableWidgetItem(qs(block.summary())));auto *oid=new QTableWidgetItem(qs(block.origin_oid()).left(12));
+        oid->setToolTip(qs(block.origin_oid()));table->setItem(i,5,oid);
+    }
+    layout->addWidget(table,1);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);int action=0;
+    auto *back=buttons->addButton(tr("返回历史文本"),QDialogButtonBox::ActionRole);auto *open=buttons->addButton(tr("打开来源提交"),QDialogButtonBox::ActionRole);open->setEnabled(false);
+    auto valid=[&]{return table->currentRow()>=0&&table->currentRow()<blame.blocks_size()&&!table->selectedItems().isEmpty();};
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{open->setEnabled(valid());});
+    connect(table,&QTableWidget::cellDoubleClicked,&dialog,[&](int,int){if(valid()){action=2;dialog.accept();}});
+    connect(back,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});connect(open,&QPushButton::clicked,&dialog,[&]{if(valid()){action=2;dialog.accept();}});
+    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);setStatus(summary);
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||blame.tree_id()!=repo_.tree_id()||qs(blame.oid())!=detailOid_||pages_->currentWidget()!=historyPage_)return;
+    if(action==2&&valid())openListedDetail(qs(blame.blocks(table->currentRow()).origin_oid()));
+    else if(action==1){const auto center=start+(end-start)/2;gitdock::v1::Request r;auto *q=r.mutable_commit_file_context();
+        q->set_tree_id(blame.tree_id());q->set_oid(blame.oid());q->set_path_key(blame.path_key());q->set_center_line(center);q->set_radius(std::max(1u,end-center));
         queue({Kind::CommitFileContext,std::move(r)});
     }
 }

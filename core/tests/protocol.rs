@@ -451,6 +451,43 @@ fn pinned_commit_tree_paginates_navigates_and_never_follows_links_or_live_files(
 }
 
 #[test]
+fn immutable_blame_attributes_pinned_lines_across_rename_and_never_returns_email_or_live_content(){
+    use gitdock_core::pb::CommitBlameQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();let old="- old [fixture].txt";let name="- 中文 [fixture].txt";
+        std::fs::write(dir.join(old),b"long original line one\nlong original line two\nlong original line three\nlong original line four\n").unwrap();
+        std::fs::write(dir.join("binary.bin"),b"not\0text").unwrap();std::fs::write(dir.join("empty.txt"),b"").unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","first fixture"]);let first=oid(dir);
+        git(dir,&["mv","--",old,name]);std::fs::write(dir.join(name),b"long original line one\nreplacement line two\nlong original line three\nlong original line four\n").unwrap();
+        git(dir,&["add","--",name]);git(dir,&["config","user.name","Second Author"]);git(dir,&["config","user.email","private-fixture@example.invalid"]);
+        git(dir,&["commit","-qm","token=fixture-private-summary"]);let target=oid(dir);
+        std::fs::write(dir.join(name),b"current live file, not committed\n").unwrap();git(dir,&["add","--",name]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        let query=|path:&[u8],start:u32,end:u32|Action::CommitBlame(CommitBlameQuery{tree_id:repo.tree_id.clone(),oid:target.clone(),path_key:path.to_vec(),start_line:start,end_line:end});
+        let Reply::CommitBlame(blame)=c.call(query(name.as_bytes(),1,4)) else{panic!("blame")};
+        assert_eq!(blame.blocks.iter().map(|x|(x.first_line,x.line_count,x.original_line,x.origin_oid.clone())).collect::<Vec<_>>(),
+            vec![(1,1,1,first.clone()),(2,1,2,target.clone()),(3,2,3,first.clone())]);
+        assert_eq!(blame.blocks[0].author,"Fixture");assert_eq!(blame.blocks[1].author,"Second Author");assert!(blame.blocks[1].summary.contains("隐藏"));
+        let bytes=blame.encode_to_vec();for private in [b"private-fixture@example.invalid".as_slice(),b"fixture-private-summary",b"current live file"]{
+            assert!(!bytes.windows(private.len()).any(|x|x==private));
+        }
+        let Reply::CommitBlame(second)=c.call(query(name.as_bytes(),2,2)) else{panic!("one line")};assert_eq!(second.blocks.len(),1);assert_eq!(second.blocks[0].origin_oid,target);
+        for (start,end) in [(0,1),(3,2),(1,102),(1,65537)]{assert!(matches!(c.call(query(name.as_bytes(),start,end)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));}
+        assert!(matches!(c.call(query(name.as_bytes(),5,5)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(query(b"../outside",1,1)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        for path in [b"binary.bin".as_slice(),b"empty.txt"]{assert!(matches!(c.call(query(path,1,1)),Reply::Failure(_)));}
+        assert_eq!(snapshot(dir),before);
+        // Explicit boundary fixture: shallow history cannot claim complete attribution.
+        std::fs::write(dir.join(".git/shallow"),format!("{target}\n")).unwrap();
+        let Reply::Repository(shallow)=c.open(dir,true) else{panic!("open shallow")};assert!(shallow.shallow);
+        let before=snapshot(dir);
+        assert!(matches!(c.call(Action::CommitBlame(CommitBlameQuery{tree_id:shallow.tree_id,oid:target,path_key:name.as_bytes().to_vec(),start_line:1,end_line:1})),
+            Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();

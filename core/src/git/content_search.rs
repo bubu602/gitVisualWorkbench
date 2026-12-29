@@ -3,7 +3,8 @@
 //! working tree or live index. No external text conversion or network.
 use super::*;
 use crate::pb::{CommitContentHit,CommitContentSearch,CommitContentSearchQuery,
-    CommitFileContext,CommitFileContextQuery,CommitSourceLine,CommitTreeQuery,CommitTreePage,CommitTreeEntry};
+    CommitFileContext,CommitFileContextQuery,CommitSourceLine,CommitTreeQuery,CommitTreePage,CommitTreeEntry,CommitBlameQuery,CommitBlame,CommitBlameBlock};
+use std::collections::HashMap;
 use crate::commit_review::{self,ContentHint};
 
 const MAX_HITS:usize=100;
@@ -100,6 +101,71 @@ fn path_blob(data:&[u8],path:&[u8],oid_len:usize)->Result<(u32,String)>{
     Ok((mode,fields[2].into()))
 }
 
+// No source text or email is returned by incremental attribution. Metadata
+// tags appear only once per origin in normal output. Blocks arrive out of
+// order; validate exact nonoverlapping coverage before exposing any row.
+const BLAME_LINE_MAX:u32=101;
+#[derive(Clone,PartialEq,Eq)]
+struct AttributionMeta{author:String,time:i64,summary:String}
+fn parse_blame(data:&[u8],oid_len:usize,start:u32,end:u32)->Result<Vec<CommitBlameBlock>>{
+    let body=data.strip_suffix(b"\n").ok_or_else(failed)?;
+    let mut input=body.split(|b|*b==b'\n');
+    let mut meta=HashMap::<String,AttributionMeta>::new();let mut blocks=Vec::new();
+    while let Some(header)=input.next(){
+        let header=std::str::from_utf8(header).map_err(|_|failed())?;
+        let parts=header.split_ascii_whitespace().collect::<Vec<_>>();
+        if parts.len()!=4||!is_oid(parts[0],oid_len)||parts[0].bytes().all(|b|b==b'0'){return Err(failed());}
+        let positive=|value:&str|->Result<u32>{
+            if value.is_empty()||value.len()>10||!value.bytes().all(|b|b.is_ascii_digit()){return Err(failed());}
+            let n=value.parse::<u32>().map_err(|_|failed())?;if n==0{return Err(failed());}Ok(n)
+        };
+        let origin=positive(parts[1])?;let first=positive(parts[2])?;let count=positive(parts[3])?;
+        let last=first.checked_add(count-1).ok_or_else(failed)?;
+        if first<start||last>end||origin.checked_add(count-1).is_none()||count>BLAME_LINE_MAX||blocks.len()>=BLAME_LINE_MAX as usize{return Err(failed());}
+        let mut author=None;let mut time=None;let mut summary=None;
+        loop{
+            let line=input.next().ok_or_else(failed)?;
+            if line.starts_with(b"filename "){if line.len()<=9{return Err(failed());}break;}
+            if let Some(value)=line.strip_prefix(b"author "){
+                if author.is_some(){return Err(failed());}
+                author=Some(display(&String::from_utf8_lossy(value),128));
+            }else if let Some(value)=line.strip_prefix(b"author-time "){
+                if time.is_some(){return Err(failed());}
+                let t=std::str::from_utf8(value).map_err(|_|failed())?.parse::<i64>().map_err(|_|failed())?;
+                // Keep dates within Qt's ISO display calendar (year 1-9999).
+                if !(-62_135_596_800..=253_402_300_799).contains(&t){return Err(unsupported());}
+                time=Some(t);
+            }else if let Some(value)=line.strip_prefix(b"summary "){
+                if summary.is_some(){return Err(failed());}
+                summary=Some(display(&String::from_utf8_lossy(value),256));
+            }else if [b"author-mail ".as_slice(),b"author-tz ",b"committer ",b"committer-mail ",b"committer-time ",b"committer-tz ",b"previous "]
+                .iter().any(|prefix|line.starts_with(prefix)){
+                // Discard addresses, original filename, and committer details.
+            }else{
+                // A boundary despite --root, unknown tag, or broken frame
+                // cannot be asserted as complete history attribution.
+                return Err(unsupported());
+            }
+        }
+        let known=match (author,time,summary){
+            (Some(author),Some(time),Some(summary))=>{
+                let value=AttributionMeta{author,time,summary};
+                if let Some(prior)=meta.get(parts[0]){if prior!=&value{return Err(failed());}}
+                meta.insert(parts[0].into(),value.clone());value
+            },
+            (None,None,None)=>meta.get(parts[0]).cloned().ok_or_else(failed)?,
+            _=>return Err(failed()),
+        };
+        blocks.push(CommitBlameBlock{first_line:first,line_count:count,original_line:origin,origin_oid:parts[0].into(),
+            author:known.author,authored_at:known.time,summary:known.summary});
+    }
+    blocks.sort_by_key(|b|b.first_line);
+    let mut next=start;
+    for block in &blocks{if block.first_line!=next{return Err(failed());}next=next.checked_add(block.line_count).ok_or_else(failed)?;}
+    if next!=end.checked_add(1).ok_or_else(failed)?{return Err(failed());}
+    Ok(blocks)
+}
+
 impl Git{
     pub async fn commit_tree(&self,ctx:&Context,q:&CommitTreeQuery,cancel:Cancel)->Result<CommitTreePage>{
         if (!q.directory.is_empty()&&!valid_path(&q.directory))||q.offset as usize>=TREE_ENTRIES_MAX||q.offset as usize%TREE_PAGE!=0{return Err(invalid());}
@@ -138,19 +204,48 @@ impl Git{
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(CommitContentSearch{tree_id:q.tree_id.clone(),oid:q.oid.clone(),hits,truncated})
     }
+    async fn committed_text(&self,private:&Path,commit:&str,path:&[u8],oid_len:usize,cancel:&Cancel)->Result<Vec<u8>>{
+        let args=["--literal-pathspecs","ls-tree","-z","--full-tree",commit,"--"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let mut command=self.command(Some(private),&args);command.arg(literal_os_path(path)?);
+        let (code,raw)=self.run_child(command,None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        if code!=Some(0){return Err(failed());}
+        let (mode,oid)=path_blob(&raw,path,oid_len)?;
+        let selection::Blob::Regular{bytes,..}=self.preview_blob_bounded(private,mode,&oid,MAX_SOURCE_BYTES,cancel).await? else{return Err(unsupported())};
+        if commit_review::content_hint(&bytes)==ContentHint::Unchecked{
+            return Err(failure(ErrorCode::Unsupported,"该文件不是有界 UTF-8 文本，未展示内容"));
+        }
+        Ok(bytes)
+    }
+    pub async fn commit_blame(&self,ctx:&Context,q:&CommitBlameQuery,cancel:Cancel)->Result<CommitBlame>{
+        if q.start_line==0||q.end_line<q.start_line||q.end_line>MAX_SOURCE_LINES as u32||
+            q.end_line-q.start_line+1>BLAME_LINE_MAX||!valid_path(&q.path_key){return Err(invalid());}
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if ctx.repo.shallow{return Err(failure(ErrorCode::Unsupported,"浅克隆历史不完整，暂不提供行归属")); }
+        self.revision(ctx,&q.oid,&cancel).await?;
+        let scratch=self.private_object_view(ctx,&cancel).await?;
+        let bytes=self.committed_text(scratch.path(),&q.oid,&q.path_key,ctx.oid_len,&cancel).await?;
+        let body=bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let total=if bytes.is_empty(){0}else{body.split(|b|*b==b'\n').count()};
+        if total>MAX_SOURCE_LINES{return Err(limited());}
+        if q.end_line as usize>total{return Err(failure(ErrorCode::StaleContext,"固定文件中没有指定行号"));}
+        let range=format!("{},{}",q.start_line,q.end_line);
+        let args=["--literal-pathspecs","blame","--incremental","--no-progress","--root","--no-textconv","-L",&range,&q.oid,"--"]
+            .iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let mut command=self.command(Some(scratch.path()),&args);command.arg(literal_os_path(&q.path_key)?);
+        let (code,raw)=self.run_child(command,None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        if code!=Some(0){return Err(failed());}
+        let blocks=parse_blame(&raw,ctx.oid_len,q.start_line,q.end_line)?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(CommitBlame{tree_id:q.tree_id.clone(),oid:q.oid.clone(),path_key:q.path_key.clone(),display_path:path_display(&q.path_key),
+            start_line:q.start_line,end_line:q.end_line,blocks})
+    }
     pub async fn commit_file_context(&self,ctx:&Context,q:&CommitFileContextQuery,cancel:Cancel)->Result<CommitFileContext>{
         if q.center_line==0||q.radius==0||q.radius>50||!valid_path(&q.path_key){return Err(invalid());}
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         self.revision(ctx,&q.oid,&cancel).await?;
         let scratch=self.private_object_view(ctx,&cancel).await?;
-        let args=["--literal-pathspecs","ls-tree","-z","--full-tree",&q.oid,"--"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
-        let mut command=self.command(Some(scratch.path()),&args);command.arg(literal_os_path(&q.path_key)?);
-        let (code,raw)=self.run_child(command,None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
-        if code!=Some(0){return Err(failed());}
-        let (mode,oid)=path_blob(&raw,&q.path_key,ctx.oid_len)?;
-        let selection::Blob::Regular{bytes,..}=self.preview_blob_bounded(scratch.path(),mode,&oid,MAX_SOURCE_BYTES,&cancel).await? else{return Err(unsupported())};
+        let bytes=self.committed_text(scratch.path(),&q.oid,&q.path_key,ctx.oid_len,&cancel).await?;
         let hint=commit_review::content_hint(&bytes);
-        if hint==ContentHint::Unchecked{return Err(failure(ErrorCode::Unsupported,"该文件不是有界 UTF-8 文本，未展示内容"));}
         let body=bytes.strip_suffix(b"\n").unwrap_or(&bytes);
         let all:Vec<_>=if bytes.is_empty(){vec![]}else{body.split(|b|*b==b'\n').collect()};
         if all.len()>MAX_SOURCE_LINES{return Err(limited());}
@@ -168,5 +263,26 @@ impl Git{
         }
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(CommitFileContext{tree_id:q.tree_id.clone(),oid:q.oid.clone(),path_key:q.path_key.clone(),display_path:path_display(&q.path_key),center_line:q.center_line,total_lines,lines})
+    }
+}
+
+#[cfg(test)]
+mod blame_tests{
+    use super::*;
+    #[test]
+    fn incremental_blame_fail_closed_on_overlap_gap_unknown_origin_and_boundary(){
+        let a="a".repeat(40);let b="b".repeat(40);
+        let meta="author Example\nauthor-mail <private@example.invalid>\nauthor-time 42\nsummary fixture\nfilename file.txt\n";
+        let valid=format!("{b} 2 2 1\n{meta}{a} 1 1 1\n{meta}{a} 3 3 1\nfilename file.txt\n");
+        let blocks=parse_blame(valid.as_bytes(),40,1,3).unwrap();
+        assert_eq!(blocks.iter().map(|x|x.first_line).collect::<Vec<_>>(),vec![1,2,3]);
+        assert_eq!(blocks[0].author,"Example");assert_eq!(blocks[0].authored_at,42);
+        for bad in [
+            format!("{a} 1 1 2\n{meta}{b} 2 2 1\n{meta}"),
+            format!("{a} 1 1 1\n{meta}{b} 3 3 1\n{meta}"),
+            format!("{a} 1 1 3\nfilename file.txt\n"),
+            format!("{a} 1 1 3\nboundary\n{meta}"),
+            format!("{a} 1 1 3\nauthor Example\nauthor-time 42\nsummary x\n"),
+        ]{assert!(parse_blame(bad.as_bytes(),40,1,3).is_err());}
     }
 }

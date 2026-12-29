@@ -29,7 +29,7 @@ private:
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
 #endif
-    enum class Kind { Hello, Open, History, HistorySearch, RefList, BranchComparison, BranchDraft, CommitContentSearch, CommitFileContext, CommitTree, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { Hello, Open, History, HistorySearch, RefList, BranchComparison, BranchDraft, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
@@ -103,6 +103,7 @@ private:
     void searchCommitContents();
     void requestCommitTree(const std::string &directory={}, uint32_t offset=0);
     void showCommitTree(const gitdock::v1::CommitTreePage &page);
+    void showCommitBlame(const gitdock::v1::CommitBlame &blame);
     void showCommitContentSearch(const gitdock::v1::CommitContentSearch &results);
     void showCommitFileContext(const gitdock::v1::CommitFileContext &context, const gitdock::v1::CommitFileContextQuery &query);
     void setStatus(const QString &text);

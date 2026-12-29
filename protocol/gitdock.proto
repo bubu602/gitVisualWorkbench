@@ -31,6 +31,7 @@ message Request {
     CommitContentSearchQuery commit_content_search = 30;
     CommitFileContextQuery commit_file_context = 31;
     CommitTreeQuery commit_tree = 32;
+    CommitBlameQuery commit_blame = 33;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -84,6 +85,7 @@ message Response {
     CommitContentSearch commit_content_search = 31;
     CommitFileContext commit_file_context = 32;
     CommitTreePage commit_tree = 33;
+    CommitBlame commit_blame = 34;
   }
 }
 // Local-only reference browsing; remote-tracking refs are not server state.
@@ -129,6 +131,16 @@ message CommitTreeEntry { bytes path_key = 1; string display_path = 2; string oi
 message CommitTreePage {
   string tree_id = 1; string oid = 2; bytes directory = 3; string display_directory = 4;
   uint32 offset = 5; uint32 total = 6; repeated CommitTreeEntry entries = 7;
+}
+// Bounded attribution for a fixed regular UTF-8 file and exact line range.
+message CommitBlameQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; uint32 start_line = 4; uint32 end_line = 5; }
+message CommitBlameBlock {
+  uint32 first_line = 1; uint32 line_count = 2; uint32 original_line = 3; string origin_oid = 4;
+  string author = 5; int64 authored_at = 6; string summary = 7;
+}
+message CommitBlame {
+  string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4;
+  uint32 start_line = 5; uint32 end_line = 6; repeated CommitBlameBlock blocks = 7;
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
 message Branch { string name = 1; string oid = 2; }

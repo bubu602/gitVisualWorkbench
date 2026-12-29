@@ -277,6 +277,29 @@ private slots:
         QCOMPARE(stage,6);QVERIFY(paged);QCOMPARE(read(".git/index"),before);QCOMPARE(read("folder/paged.txt"),QByteArray("dirty\n"));
     }
 
+    void immutableBlameOpensOriginCommit(){
+        QVERIFY(write("focus.txt","head\nkeep\nnew\n"));QVERIFY(git({"add","--","focus.txt"}));QVERIFY(git({"commit","-qm","new line"}));
+        QVERIFY(write("focus.txt","live only\n"));const auto before=read(".git/index");
+        MainWindow window;window.show();window.activateWindow();window.gitPath_=git_;window.pendingOpen_=root_;
+        window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        window.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&!window.detailOid_.isEmpty(),30000);const auto tip=window.detailOid_;
+        int stage=0;bool attribution=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>();auto *buttons=dialog->findChild<QDialogButtonBox*>();if(!table||!buttons){dialog->reject();return;}
+            auto click=[&](const QString &name){for(auto *button:buttons->buttons())if(button->text()==name&&button->isEnabled()){button->click();return true;}return false;};
+            if(stage==0&&table->columnCount()==3&&table->rowCount()==1&&table->item(0,0)->text()=="focus.txt"){++stage;table->selectRow(0);click("打开选中项");return;}
+            if(stage==1&&table->columnCount()==2&&table->rowCount()==3){++stage;click("查看此段行归属");return;}
+            if(stage==2&&table->columnCount()==6&&table->rowCount()==2){
+                attribution=table->item(0,0)->text()=="1-2"&&table->item(0,4)->text()=="base"&&table->item(1,0)->text()=="3"&&table->item(1,4)->text()=="new line";
+                ++stage;table->selectRow(0);click("打开来源提交");return;
+            }
+            dialog->reject();
+        });
+        timer.start();window.commitTree_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&attribution&&window.detailOid_!=tip,30000);timer.stop();
+        QCOMPARE(stage,3);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("live only\n"));
+    }
+
     void leavingBeforePreviewCompletesDropsQueuedInventory() {
         const auto original = read(".git/index");
         QVERIFY(!original.isEmpty());
