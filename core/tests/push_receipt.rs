@@ -87,10 +87,6 @@ fn line(bytes: Vec<u8>) -> Vec<u8> {
     bytes.strip_suffix(b"\n").unwrap_or(&bytes).to_vec()
 }
 
-fn oid_text(oid: &[u8]) -> &str {
-    std::str::from_utf8(oid).unwrap()
-}
-
 fn assert_full_oid(oid: &[u8], format: &str) {
     let expected = if format == "sha256" { 64 } else { 40 };
     assert_eq!(oid.len(), expected, "{format}");
@@ -210,6 +206,7 @@ fn prepare(format: &str) -> Scene {
     let published = line(git(&source, &["rev-parse", "HEAD"]));
     assert_full_oid(&published, format);
     assert!(!upstream_configured(&source));
+    let loose_before = fs::read(source.join("loose.txt")).unwrap();
     let db = root.path().join("task.sqlite");
     drop(Ledger::create_private(&db).unwrap());
     Scene {
@@ -218,7 +215,7 @@ fn prepare(format: &str) -> Scene {
         remote,
         db,
         published,
-        loose_before: fs::read(source.join("loose.txt")).unwrap(),
+        loose_before,
     }
 }
 
