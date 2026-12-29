@@ -26,6 +26,9 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
+#include <QEvent>
+#include <QTimer>
 #include <QStyle>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -65,13 +68,55 @@ QVBoxLayout *column(QWidget *w, int margin = 20) {
     auto *l = new QVBoxLayout(w); l->setContentsMargins(margin, margin, margin, margin); l->setSpacing(12); return l;
 }
 // Reserve the polished content minimum plus a vertical scrollbar gutter.
-// For unusually long labels keep the window resizable and allow horizontal access.
+// The initial hints are measured before the window is shown, before the
+// platform's fonts settle, and before labels such as the Git version arrive.
+// Follow content layout requests so the splitter always has an up-to-date
+// bounded minimum; unusually wide content remains horizontally scrollable.
+class ToolScrollWidth final : public QObject {
+    QScrollArea *area_;
+    const int floor_, ceiling_;
+    bool pending_=false;
+public:
+    ToolScrollWidth(QScrollArea *area,int floor,int ceiling)
+        : QObject(area),area_(area),floor_(floor),ceiling_(ceiling) {
+        area_->widget()->installEventFilter(this);
+        area_->installEventFilter(this);
+        area_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        recalculate();
+    }
+private:
+    void recalculate() {
+        auto *content=area_->widget();
+        if(!content)return;
+        content->ensurePolished();
+        const auto width=std::max(content->minimumWidth(),content->minimumSizeHint().width());
+        const auto gutter=std::max(area_->style()->pixelMetric(QStyle::PM_ScrollBarExtent,nullptr,area_),
+                                   area_->verticalScrollBar()->sizeHint().width())+2*area_->frameWidth();
+        const auto minimum=std::clamp(std::max(floor_,width)+gutter,floor_,ceiling_);
+        if(area_->minimumWidth()!=minimum)area_->setMinimumWidth(minimum);
+    }
+    bool eventFilter(QObject *watched,QEvent *event) override {
+        switch(event->type()){
+        case QEvent::LayoutRequest:
+        case QEvent::Show:
+        case QEvent::PolishRequest:
+        case QEvent::FontChange:
+        case QEvent::StyleChange:
+            // A queued, coalesced update observes the new layout hints after
+            // Qt finishes the current layout/style event. Lifetime is bound
+            // to the scroll area via the timer context.
+            if(!pending_){
+                pending_=true;
+                QTimer::singleShot(0,this,[this]{pending_=false;recalculate();});
+            }
+            break;
+        default: break;
+        }
+        return QObject::eventFilter(watched,event);
+    }
+};
 void sizeToolScroll(QScrollArea *area,int floor,int ceiling) {
-    auto *content=area->widget();content->ensurePolished();
-    const auto width=std::max(content->minimumWidth(),content->minimumSizeHint().width());
-    const auto gutter=area->style()->pixelMetric(QStyle::PM_ScrollBarExtent,nullptr,area)+2*area->frameWidth();
-    area->setMinimumWidth(std::clamp(std::max(floor,width)+gutter,floor,ceiling));
-    area->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    new ToolScrollWidth(area,floor,ceiling);
 }
 void configureTable(QTableView *v) {
     v->verticalHeader()->hide(); v->setShowGrid(false); v->setAlternatingRowColors(false);

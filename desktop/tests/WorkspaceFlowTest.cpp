@@ -136,6 +136,23 @@ private slots:
             QCOMPARE(area->horizontalScrollBarPolicy(),Qt::ScrollBarAsNeeded);
             QTRY_VERIFY(area->viewport()->width()>=area->widget()->width());
         }
+        if(size.width()==1100){
+            // A late status label can invalidate the pre-show layout hint.
+            // Exercise the actual sidebar with an unbroken, deliberately wide
+            // Git version token; the bounded minimum must grow, and access
+            // remains available through horizontal scrolling beyond the cap.
+            const auto original=window.gitVersion_->text();
+            window.gitVersion_->setText(QStringLiteral("Git"));
+            QTRY_VERIFY(nav->minimumWidth()<282);
+            const int shortMinimum=nav->minimumWidth();
+            window.gitVersion_->setText(QString(100,QLatin1Char('W')));
+            QTRY_COMPARE(nav->minimumWidth(),282);
+            QVERIFY(nav->minimumWidth()>shortMinimum);
+            QTRY_VERIFY(nav->horizontalScrollBar()->maximum()>0);
+            window.gitVersion_->setText(original);
+            QTRY_VERIFY(nav->viewport()->width()>=nav->widget()->width());
+            QCOMPARE(window.size(),size);
+        }
         detail->ensureWidgetVisible(window.files_,0,0);window.files_->setFocus();QTRY_VERIFY(window.files_->hasFocus());
         detail->ensureWidgetVisible(window.revertPreview_,0,0);
         QTRY_VERIFY(detail->viewport()->rect().contains(window.revertPreview_->mapTo(detail->viewport(),window.revertPreview_->rect().topLeft())));
