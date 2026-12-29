@@ -1,9 +1,9 @@
 {
   "base": "2bacf76cafa785eb183fb572ff22e54a3e0bfa08a8aae6c752f7c992638f539c",
-  "done": "restore_independent 在导入历史、写索引、写工作文件和回读前复核目标身份；测试适配器在这些交界替换目标目录并统计后续调用。",
-  "tested": "尚未集中运行 cargo test",
-  "next": "运行 cargo test --locked --manifest-path core/Cargo.toml --test index_transaction",
+  "done": "restore_independent 在导入历史、写索引、创建工作文件和回读前复核目标身份。测试在这些交界替换目标目录，并用调用计数证明后续阶段没有继续写入。覆盖 SHA-1/SHA-256、空文件、同名不同层内容和目录身份变化；失败后换全新目录可恢复并通过 git fsck --full --strict。阶段检查仍无法排除检查与写入之间的瞬时替换。",
+  "tested": "Linux x86_64；Git 2.56.1；Rust 1.101.0。cargo test --locked --manifest-path core/Cargo.toml --test index_transaction：8 通过、0 失败。未测 Windows/macOS、生产恢复入口与真实用户仓库。",
+  "next": "集成者复核身份复核是否覆盖全部写入交界，以及测试专用适配器是否仍拒绝复用半成品目录。",
   "owner": "gork",
   "claim": "68a9034f53dc3675",
-  "state": "active"
+  "state": "review"
 }
