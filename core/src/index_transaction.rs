@@ -36,6 +36,11 @@ fn key(domain: &[u8], fields: &[&[u8]]) -> Key {
     Key(digest.finalize().into())
 }
 
+// Preserve the original resource-key domain and bytes for persisted
+// selected-index receipts; new commit transactions reserve the same resources.
+pub(crate) fn resource_keys(repository:Key,tree:Key)->(Key,Key){
+    (key(b"objects",&[&repository.0]),key(b"index",&[&tree.0]))
+}
 fn content(blob: &Blob) -> Result<(u32, ContentRef)> {
     match blob {
         Blob::Regular { mode, bytes } if matches!(mode, 0o100644 | 0o100755) &&
@@ -258,10 +263,11 @@ impl Receipt {
     }
 
     fn confirmation(&self) -> Confirmation {
+        let (objects,index)=resource_keys(self.repository,self.tree);
         Confirmation {
             plan: self.plan, dedup: key(b"receipt", &[&self.encode()]), fingerprint: self.before,
             repository: self.repository, intent: self.intent,
-            resources: vec![key(b"objects", &[&self.repository.0]), key(b"index", &[&self.tree.0])],
+            resources: vec![objects,index],
         }
     }
 

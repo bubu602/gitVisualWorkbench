@@ -42,8 +42,16 @@ fn mode(path:&Path,dir:bool)->u32{
 }
 fn capture_catalog(repo:&Path,format:ObjectFormat)->(Manifest,Contents){
     assert_eq!(text_line(git(repo,&["rev-parse","--show-object-format"])),format_name(format));
-    let h=run(repo,&["rev-parse","--verify","--quiet","HEAD^{commit}"],None);assert!(!h.status.success());
-    let refs=run(repo,&["show-ref"],None);assert_eq!(refs.status.code(),Some(1));assert!(refs.stdout.is_empty());
+    let h=run(repo,&["rev-parse","--verify","--quiet","HEAD^{commit}"],None);
+    let head_oid=if h.status.success(){text_line(h.stdout).into_bytes()}else{vec![]};
+    let raw_refs=run(repo,&["show-ref"],None);let mut refs=Vec::new();
+    if head_oid.is_empty(){assert_eq!(raw_refs.status.code(),Some(1));assert!(raw_refs.stdout.is_empty());}
+    else{
+        assert!(raw_refs.status.success());
+        for row in text_line(raw_refs.stdout).lines(){let (oid,name)=row.split_once(' ').unwrap();
+            refs.push(bm::RefState{name:name.as_bytes().to_vec(),oid:oid.as_bytes().to_vec()});}
+        refs.sort_by(|a,b|a.name.cmp(&b.name));
+    }
     let head_ref=text_line(git(repo,&["symbolic-ref","HEAD"])).into_bytes();
     let mut objects=Contents::new();let mut index=Vec::new();
     let raw=git(repo,&["ls-files","--stage","-z"]);
@@ -64,7 +72,7 @@ fn capture_catalog(repo:&Path,format:ObjectFormat)->(Manifest,Contents){
         }
     }
     walk(repo,repo,&mut worktree,&mut objects);worktree.sort_by(|a,b|a.path_key.cmp(&b.path_key));
-    (Manifest{version:UNBORN_VERSION,object_format:format as i32,platform:platform() as i32,head_ref,index,worktree,..Default::default()},objects)
+    (Manifest{version:if head_oid.is_empty(){UNBORN_VERSION}else{1},object_format:format as i32,platform:platform() as i32,target_oid:head_oid.clone(),head_oid,head_ref,refs,index,worktree,..Default::default()},objects)
 }
 fn snapshot(root:&Path)->BTreeMap<PathBuf,Option<(Vec<u8>,std::time::SystemTime)>>{
     fn walk(root:&Path,dir:&Path,out:&mut BTreeMap<PathBuf,Option<(Vec<u8>,std::time::SystemTime)>>){for e in fs::read_dir(dir).unwrap(){let e=e.unwrap();let p=e.path();let key=p.strip_prefix(root).unwrap().to_path_buf();
@@ -156,4 +164,212 @@ fn wrong_digest_and_cancellation_refuse_to_create_a_destination(){
     assert!(matches!(restore_unborn(&mut archive,wrong,create,||false),Err(Error::Unverified)));
     assert!(matches!(restore_unborn(&mut archive,digest,create,||true),Err(Error::Canceled)));
     assert_eq!(calls.get(),0);assert_eq!(archive.verify(||false).unwrap().manifest_digest,digest);
+}
+
+// Complete first-commit foundation transaction. This adapter is intentionally
+// confined to fixtures: pre-generating candidate objects in the disposable
+// source is not a production plan, nor does this fixture establish production
+// process exclusion, private storage or Windows directory durability.
+use gitdock_core::{first_commit as fc,index_transaction::Publication,task_ledger::{Ledger,State,Task}};
+const FIRST_MESSAGE:&str="fixture first commit\n";
+fn first_stamp(repo:&Path,oid:&str)->fc::CommitStamp{
+    let raw=git(repo,&["cat-file","commit",oid]);
+    let split=raw.windows(2).position(|b|b==b"\n\n").unwrap();let header=&raw[..split];
+    let lines=header.split(|b|*b==b'\n').collect::<Vec<_>>();
+    let tree=lines[0].strip_prefix(b"tree ").unwrap().to_vec();
+    fc::CommitStamp{oid:oid.as_bytes().to_vec(),tree_oid:tree,payload_digest:Key(Sha256::digest(&raw).into()),
+        message_digest:Key(Sha256::digest(&raw[split+2..]).into()),parents:lines.iter().filter(|b|b.starts_with(b"parent ")).count() as u32}
+}
+fn first_image(repo:&Path,format:ObjectFormat)->fc::Image{
+    let (repository,tree)=identity(repo);let (catalog,_)=capture_catalog(repo,format);
+    let commit=if catalog.head_oid.is_empty(){None}else{Some(first_stamp(repo,std::str::from_utf8(&catalog.head_oid).unwrap()))};
+    fc::Image{repository,tree,safeguards:Key(Sha256::digest(fs::read(repo.join(".git/config")).unwrap()).into()),
+        index_image:Key(Sha256::digest(fs::read(repo.join(".git/index")).unwrap()).into()),catalog,commit}
+}
+fn fixture_staged_tree(repo:&Path,tree:&str)->bool{
+    let raw_index=git(repo,&["ls-files","--stage","-z"]);
+    let raw_tree=git(repo,&["ls-tree","-r","-z",tree]);
+    fn rows(raw:&[u8],is_tree:bool)->BTreeMap<Vec<u8>,(String,String)>{
+        let mut out=BTreeMap::new();
+        for row in raw.split(|b|*b==0).filter(|r|!r.is_empty()){
+            let mut parts=row.splitn(2,|b|*b==b'\t');let fields=std::str::from_utf8(parts.next().unwrap()).unwrap().split_whitespace().collect::<Vec<_>>();
+            let path=parts.next().unwrap().to_vec();assert_eq!(fields.len(),3);
+            let oid=if is_tree{assert_eq!(fields[1],"blob");fields[2]}else{assert_eq!(fields[2],"0");fields[1]};
+            assert!(out.insert(path,(fields[0].into(),oid.into())).is_none());
+        }out
+    }
+    rows(&raw_index,false)==rows(&raw_tree,true)
+}
+struct FirstScene{
+    _root:tempfile::TempDir,repo:PathBuf,archive:PathBuf,receipt:PathBuf,db:PathBuf,format:ObjectFormat,
+    stamp:fc::CommitStamp,other:String,attempts:Cell<usize>,
+}
+impl FirstScene{
+    fn new(format:ObjectFormat)->Self{
+        let mut b=tempfile::Builder::new();b.prefix("gitdock-first-coordinator-");
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;b.permissions(fs::Permissions::from_mode(0o700));}
+        let root=b.tempdir().unwrap();let repo=root.path().join("source");fs::create_dir(&repo).unwrap();init(&repo,format,b"refs/heads/main");
+        git(&repo,&["config","user.name","Fixture"]);git(&repo,&["config","user.email","fixture@example.invalid"]);git(&repo,&["config","commit.gpgsign","false"]);
+        fs::write(repo.join("file.txt"),b"staged fixture\n").unwrap();git(&repo,&["add","--","file.txt"]);
+        fs::write(repo.join("file.txt"),b"dirty fixture\n").unwrap();fs::write(repo.join("loose.txt"),b"untracked fixture\n").unwrap();
+        // Test only: objects pre-created in disposable source, before review.
+        let tree=text_line(git(&repo,&["write-tree"]));let candidate=text_line(git(&repo,&["commit-tree",&tree,"-m",FIRST_MESSAGE]));
+        let other=text_line(git(&repo,&["commit-tree",&tree,"-m","external fixture winner"]));assert_ne!(candidate,other);
+        let stamp=first_stamp(&repo,&candidate);
+        assert_eq!(stamp.message_digest,Key(Sha256::digest(FIRST_MESSAGE.as_bytes()).into()));assert!(fixture_staged_tree(&repo,&tree));
+        let archive=root.path().join("backup.bin");let receipt=root.path().join("receipt.bin");let db=root.path().join("ledger.sqlite");drop(Ledger::create_private(&db).unwrap());
+        Self{_root:root,repo,archive,receipt,db,format,stamp,other,attempts:Cell::new(0)}
+    }
+    fn image(&self)->fc::Image{first_image(&self.repo,self.format)}
+    fn prepared(&self)->fc::Prepared{
+        let image=self.image();let review=fc::Review::prepare(&image,FIRST_MESSAGE,self.stamp.clone()).unwrap();
+        let manifest=review.manifest(&image).unwrap();let (_,objects)=capture_catalog(&self.repo,self.format);
+        if !self.archive.exists(){
+            let mut file=fs::OpenOptions::new().read(true).write(true).create_new(true).open(&self.archive).unwrap();
+            write_archive(&mut file,&manifest,|r|Ok(Cursor::new(objects.get(&r.digest).unwrap().clone())),||false).unwrap();
+            file.sync_all().unwrap();drop(file);
+        }
+        let mut archive=Archive::open(fs::File::open(&self.archive).unwrap(),||false).unwrap();
+        assert_eq!(archive.manifest(),&manifest);
+        let digest=archive.initial_report().manifest_digest;
+        let verified=restore_unborn(&mut archive,digest,|f,_,head|Ok(Destination::new(f,head,false,
+            Rc::new(Cell::new(0)),Rc::new(Cell::new(0)))),||false).unwrap();
+        review.verify(&image,&verified,&mut archive,||false).unwrap()
+    }
+    fn confirm(&self,prepared:fc::Prepared,ledger:&mut Ledger)->(fc::Receipt,fc::Active){
+        let receipt=prepared.receipt().clone();let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&self.receipt).unwrap();
+        file.write_all(&receipt.encode()).unwrap();file.sync_all().unwrap();drop(file);
+        let (_,pending)=prepared.confirm(ledger,&fs::read(&self.receipt).unwrap()).unwrap();
+        (receipt,pending.unwrap().claim(ledger).unwrap())
+    }
+    fn assert_worktree(&self){
+        assert_eq!(fs::read(self.repo.join("file.txt")).unwrap(),b"dirty fixture\n");
+        assert_eq!(fs::read(self.repo.join("loose.txt")).unwrap(),b"untracked fixture\n");
+    }
+}
+#[derive(Clone,Copy)]enum Mode{Normal,Lost,ConcurrentWinner,ConcurrentSymbolic,UnknownWithoutCas}
+struct FirstLock<'a>{scene:&'a FirstScene,mode:Mode,file:Option<fs::File>,identity:Key,prepared:bool}
+impl<'a> FirstLock<'a>{
+    fn acquire(scene:&'a FirstScene,mode:Mode)->Result<Self>{
+        let path=scene.repo.join(".git/index.lock");
+        let file=fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|if e.kind()==std::io::ErrorKind::AlreadyExists{Error::Busy}else{Error::Unverified})?;
+        let identity=key(&path,b"fixture index lock");Ok(Self{scene,mode,file:Some(file),identity,prepared:false})
+    }
+}
+impl Drop for FirstLock<'_>{
+    fn drop(&mut self){
+        drop(self.file.take());let path=self.scene.repo.join(".git/index.lock");
+        if path.is_file()&&key(&path,b"fixture index lock")==self.identity{fs::remove_file(path).unwrap();}
+    }
+}
+impl fc::LockedFirstCommit for FirstLock<'_>{
+    fn observe(&self)->Result<fc::Image>{Ok(self.scene.image())}
+    fn verify_backup(&self,receipt:&fc::Receipt)->Result<fc::CheckedBackup>{
+        receipt.recheck_backup(fs::File::open(&self.scene.archive).map_err(|_|Error::Unverified)?,||false)
+    }
+    fn prepare(&mut self,candidate:&fc::CommitStamp)->Result<()>{
+        // No write-tree on the source under lock. Read the existing actual
+        // fixture candidate/tree and compare all index entries literally.
+        let oid=std::str::from_utf8(&candidate.oid).unwrap();let tree=std::str::from_utf8(&candidate.tree_oid).unwrap();
+        if &first_stamp(&self.scene.repo,oid)!=candidate||!fixture_staged_tree(&self.scene.repo,tree){return Err(Error::Unverified);}
+        self.prepared=true;Ok(())
+    }
+    fn publish(self)->Publication{
+        assert!(self.prepared);let scene=self.scene;scene.attempts.set(scene.attempts.get()+1);
+        if matches!(self.mode,Mode::UnknownWithoutCas){return Publication::Unknown;}
+        let target=std::str::from_utf8(&scene.stamp.oid).unwrap();let zero="0".repeat(target.len());
+        if matches!(self.mode,Mode::ConcurrentWinner){git(&scene.repo,&["update-ref","--no-deref","refs/heads/main",&scene.other,&zero]);}
+        if matches!(self.mode,Mode::ConcurrentSymbolic){git(&scene.repo,&["symbolic-ref","refs/heads/main","refs/heads/other"]);}
+        let result=run(&scene.repo,&["update-ref","--no-deref","refs/heads/main",target,&zero],None);
+        if !result.status.success(){assert!(matches!(self.mode,Mode::ConcurrentWinner|Mode::ConcurrentSymbolic));return Publication::Rejected;}
+        if matches!(self.mode,Mode::Lost){Publication::Unknown}else{Publication::Published}
+    }
+}
+struct Stopped<'a>(&'a FirstScene);
+impl fc::RecoveryGuard for Stopped<'_>{
+    fn verify_backup(&self,receipt:&fc::Receipt)->Result<fc::CheckedBackup>{
+        receipt.recheck_backup(fs::File::open(&self.0.archive).map_err(|_|Error::Unverified)?,||false)
+    }
+    fn observe_after_stop(&self,_task:Task)->Result<fc::Image>{
+        assert!(!self.0.repo.join(".git/index.lock").exists());Ok(self.0.image())
+    }
+}
+
+#[test]
+fn first_commit_coordinator_requires_independent_backup_and_reconciles_lost_receipt(){
+    for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+        let scene=FirstScene::new(format);let before=scene.image();let snapshot_before=snapshot(&scene.repo);
+        let mut invalid=scene.stamp.clone();invalid.parents=1;
+        assert!(matches!(fc::Review::prepare(&before,FIRST_MESSAGE,invalid),Err(Error::Unverified)));
+        assert!(matches!(fc::Review::prepare(&before,"wrong message",scene.stamp.clone()),Err(Error::Unverified)));
+        let prepared=scene.prepared();assert_eq!(snapshot(&scene.repo),snapshot_before);
+        let mut ledger=Ledger::open_private(&scene.db).unwrap();let (receipt,active)=scene.confirm(prepared,&mut ledger);
+        let duplicate=scene.prepared();
+        let (existing,no_ticket)=duplicate.confirm(&mut ledger,&fs::read(&scene.receipt).unwrap()).unwrap();
+        assert_eq!(existing.id,active.task_id());assert!(no_ticket.is_none());
+        let task=active.execute(&mut ledger,||FirstLock::acquire(&scene,Mode::Lost),||panic!("lost receipt must not claim readback")).unwrap();
+        assert_eq!(task.state,State::Unknown);assert_eq!(scene.attempts.get(),1);drop(ledger);
+        let mut ledger=Ledger::open_private(&scene.db).unwrap();let entry=ledger.unresolved(before.repository,0,10).unwrap().pop().unwrap();
+        assert_eq!(entry.task,task);let stored=fs::read(&scene.receipt).unwrap();
+        let loaded=fc::Receipt::load_unresolved(&ledger,&entry,&stored).unwrap();assert_eq!(loaded.plan_key(),receipt.plan_key());
+        let mut wrong=stored.clone();*wrong.last_mut().unwrap()^=1;assert!(fc::Receipt::load_unresolved(&ledger,&entry,&wrong).is_err());
+        let current=scene.image();assert_eq!(current.catalog.head_oid,scene.stamp.oid);assert_eq!(current.catalog.index,before.catalog.index);
+        assert_eq!(current.catalog.worktree,before.catalog.worktree);assert_eq!(current.index_image,before.index_image);scene.assert_worktree();
+        let done=loaded.reconcile(&mut ledger,task.id,&Stopped(&scene)).unwrap();assert_eq!(done.state,State::Completed);
+        assert!(ledger.unresolved(before.repository,0,10).unwrap().is_empty());assert_eq!(scene.attempts.get(),1);
+        assert!(loaded.reconcile(&mut ledger,task.id,&Stopped(&scene)).is_err());
+    }
+}
+#[test]
+fn first_commit_coordinator_preflight_refuses_stale_corrupt_cancel_and_foreign_lock(){
+    for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+        for case in ["stale","corrupt","cancel","lock"]{
+            let scene=FirstScene::new(format);let before=scene.image();let prepared=scene.prepared();let mut ledger=Ledger::open_private(&scene.db).unwrap();
+            let (_,active)=scene.confirm(prepared,&mut ledger);let id=active.task_id();
+            match case{
+                "stale"=>fs::write(scene.repo.join("loose.txt"),b"external edit\n").unwrap(),
+                "corrupt"=>{let mut bytes=fs::read(&scene.archive).unwrap();*bytes.last_mut().unwrap()^=1;fs::write(&scene.archive,bytes).unwrap();},
+                "cancel"=>{ledger.request_cancel(id).unwrap();},
+                "lock"=>fs::write(scene.repo.join(".git/index.lock"),b"foreign lock").unwrap(),_=>unreachable!()
+            }
+            assert!(active.execute(&mut ledger,||FirstLock::acquire(&scene,Mode::Normal),||panic!("must not publish")).is_err());
+            assert!(scene.image().catalog.head_oid.is_empty());assert_eq!(scene.image().catalog.index,before.catalog.index);assert_eq!(scene.attempts.get(),0);
+            assert_eq!(ledger.get(id).unwrap().state,if case=="cancel"{State::Canceled}else{State::Failed});
+            if case=="lock"{assert_eq!(fs::read(scene.repo.join(".git/index.lock")).unwrap(),b"foreign lock");}
+            else{assert!(!scene.repo.join(".git/index.lock").exists());}
+        }
+    }
+}
+#[test]
+fn first_commit_coordinator_exact_publication_and_concurrent_winner(){
+    for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+        for mode in [Mode::Normal,Mode::ConcurrentWinner,Mode::ConcurrentSymbolic]{
+            let scene=FirstScene::new(format);let before=scene.image();let prepared=scene.prepared();let mut ledger=Ledger::open_private(&scene.db).unwrap();
+            let (_,active)=scene.confirm(prepared,&mut ledger);
+            let result=active.execute(&mut ledger,||FirstLock::acquire(&scene,mode),||Ok(scene.image())).unwrap();
+            let expected=match mode{Mode::Normal=>{assert_eq!(result.state,State::Completed);scene.stamp.oid.clone()},
+                Mode::ConcurrentWinner=>{assert_eq!(result.state,State::Failed);scene.other.as_bytes().to_vec()},
+                Mode::ConcurrentSymbolic=>{assert_eq!(result.state,State::Failed);assert_eq!(text_line(git(&scene.repo,&["symbolic-ref","refs/heads/main"])),"refs/heads/other");vec![]},
+                Mode::Lost|Mode::UnknownWithoutCas=>unreachable!()};
+            let after=scene.image();assert_eq!(after.catalog.head_oid,expected);assert_eq!(after.catalog.index,before.catalog.index);
+            assert_eq!(after.catalog.worktree,before.catalog.worktree);assert_eq!(scene.attempts.get(),1);assert!(!scene.repo.join(".git/index.lock").exists());
+        }
+    }
+}
+
+#[test]
+fn first_commit_coordinator_unknown_and_partial_are_not_verified_success(){
+    for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+        for mode in [Mode::UnknownWithoutCas,Mode::Lost]{
+            let scene=FirstScene::new(format);let prepared=scene.prepared();let mut ledger=Ledger::open_private(&scene.db).unwrap();
+            let (receipt,active)=scene.confirm(prepared,&mut ledger);
+            let unknown=active.execute(&mut ledger,||FirstLock::acquire(&scene,mode),||panic!("unknown must not claim readback")).unwrap();
+            assert_eq!(unknown.state,State::Unknown);
+            if matches!(mode,Mode::Lost){fs::write(scene.repo.join("loose.txt"),b"external change after publish\n").unwrap();}
+            let restored=receipt.reconcile(&mut ledger,unknown.id,&Stopped(&scene)).unwrap();
+            assert_eq!(restored.state,if matches!(mode,Mode::Lost){State::Partial}else{State::Unknown});
+            assert_eq!(receipt.reconcile(&mut ledger,unknown.id,&Stopped(&scene)).unwrap(),restored);assert_eq!(scene.attempts.get(),1);
+            assert_eq!(ledger.unresolved(scene.image().repository,0,10).unwrap().len(),1);
+        }
+    }
 }

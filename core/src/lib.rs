@@ -21,3 +21,4 @@ pub mod backup_manifest;
 pub mod backup_archive;
 pub mod index_transaction;
 pub mod unborn_restore;
+pub mod first_commit;
