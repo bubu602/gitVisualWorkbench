@@ -10,6 +10,9 @@ use std::io::{Read, Seek, Write};
 /// programs, and must never use the source as a fallback. Drop on error must
 /// leave the backup intact. No method may operate on the original repository.
 pub trait RestoreTarget {
+    /// Path keys plus a live destination seal. Return `Unverified` when the
+    /// directory cannot be identified. Stage checks cannot exclude a swap
+    /// that happens between a successful check and the following write.
     fn identity(&self) -> Result<(Key, Key)>;
     /// Fresh private scratch stream. It must not be imported until the core
     /// finishes copying and validating the entire bundle.
@@ -64,7 +67,9 @@ pub fn restore_independent<R: Read + Seek, D: RestoreTarget>(
     archive.copy_to(&bundle, &mut sink, &mut canceled)?;
     sink.flush().map_err(|_| Error::Unverified)?;
     if canceled() { return Err(Error::Canceled); }
+    if target.identity()? != identity { return Err(Error::Unverified); }
     target.import_history(&catalog.head_ref, &catalog.head_oid, &catalog.refs)?;
+    if target.identity()? != identity { return Err(Error::Unverified); }
     // Bound resident data to one manifest-checked blob. The adapter receives
     // bytes only after the length and digest for that object match.
     let mut data = Vec::new();
@@ -73,18 +78,25 @@ pub fn restore_independent<R: Read + Seek, D: RestoreTarget>(
         let blob = entry.blob.as_ref().ok_or(Error::Unverified)?;
         archive.copy_to(blob, &mut data, &mut canceled)?;
         if canceled() { return Err(Error::Canceled); }
+        if target.identity()? != identity { return Err(Error::Unverified); }
         target.add_index(entry, &data)?;
     }
+    if target.identity()? != identity { return Err(Error::Unverified); }
     for entry in &catalog.worktree {
         data.clear();
         if let Some(content) = &entry.content {
             archive.copy_to(content, &mut data, &mut canceled)?;
         }
         if canceled() { return Err(Error::Canceled); }
+        if target.identity()? != identity { return Err(Error::Unverified); }
         target.create_worktree(entry, entry.content.as_ref().map(|_| data.as_slice()))?;
     }
     if canceled() { return Err(Error::Canceled); }
+    if target.identity()? != identity { return Err(Error::Unverified); }
     let image = target.read_back()?;
+    // read_back consumes the adapter, so the destination seal is checked
+    // again through the reconstructed image keys. A swap after this point
+    // is outside the restore call.
     if (image.repository, image.tree) != identity || image.catalog() != catalog {
         return Err(Error::Unverified);
     }
