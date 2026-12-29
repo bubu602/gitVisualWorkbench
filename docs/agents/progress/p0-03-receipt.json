@@ -1,0 +1,9 @@
+{
+  "base": "2bacf76cafa785eb183fb572ff22e54a3e0bfa08a8aae6c752f7c992638f539c",
+  "done": "已认领，尚未修改代码",
+  "tested": "未运行",
+  "next": "新增独立 Rust 集成测试，使用 Intent::Push、两个临时本地仓库和可计数的测试适配器，模拟服务端接受更新后客户端没有拿到成功回执。",
+  "owner": "gork",
+  "claim": "614f0c392353c2ff",
+  "state": "active"
+}
