@@ -25,10 +25,10 @@ def _load_checks():
     spec = importlib.util.spec_from_file_location("gitdock_package_smoke", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.history_phase_summary, module.validate_heartbeat
+    return module.history_phase_summary, module.validate_heartbeat, module.IMMUTABLE_PROBES
 
 
-history_phase_summary, validate_heartbeat = _load_checks()
+history_phase_summary, validate_heartbeat, IMMUTABLE_PROBES = _load_checks()
 SYSTEMS = {"windows": "Windows", "linux": "Linux", "macos": "macOS", "darwin": "macOS"}
 ARCHES = {"amd64": "x86_64", "x86_64": "x86_64", "x64": "x86_64", "arm64": "arm64", "aarch64": "arm64"}
 ROUNDS = ("first", "repeat")
@@ -131,6 +131,15 @@ def summarize_run(run, label, count, issues):
         valid = check(_millis(value), "request_ms." + key)
         if key in DRAFT:
             draft[key] = value if valid else None
+    # Older reports did not exercise these probes. Keep that distinct from a
+    # complete run and from malformed partial evidence. Current package_smoke
+    # separately requires every probe on each installed run.
+    probes = None
+    if any(key in requests for key in IMMUTABLE_PROBES):
+        probes = {}
+        for key in IMMUTABLE_PROBES:
+            value = requests.get(key)
+            probes[key] = value if check(_millis(value), "request_ms." + key) else None
     # These are end-to-end requests in ms. Keep them separate from the nine
     # core phases measured in µs, even on hosts where the values look similar.
     request_p95 = None
@@ -154,7 +163,7 @@ def summarize_run(run, label, count, issues):
     return {
         "round": label, "elapsed_wall_ms": wall, "history_p95_us": p95,
         "page_request_p95_ms": request_p95, "heartbeat_max_ms": maximum,
-        "heartbeat_phases": phases, "draft_ms": draft, "peak_sampled_tree_mib": peak,
+        "heartbeat_phases": phases, "draft_ms": draft, "immutable_probe_ms": probes, "peak_sampled_tree_mib": peak,
     }
 
 
@@ -206,6 +215,13 @@ def summarize(data, source):
         issues.append("runs")
     samples = [summarize_run(runs[i] if i < len(runs) else None, label, count, issues)
                for i, label in enumerate(ROUNDS)]
+    versioned = "read_only_probe_version" in data
+    if versioned and (type(data["read_only_probe_version"]) is not int or data["read_only_probe_version"] != 1):
+        issues.append("read_only_probe_version")
+    if versioned or any(run and run["immutable_probe_ms"] is not None for run in samples):
+        for label, run in zip(ROUNDS, samples):
+            if run is not None and run["immutable_probe_ms"] is None:
+                issues.append(label + ".immutable_probe_ms")
     return {
         "source": source, "platform": system, "arch": arch, "commits": count,
         "repository_unchanged": _evidence(data, "repository_unchanged"),
@@ -263,6 +279,9 @@ def display(result):
             print("    取消暂存草稿 (ms)  " + "  ".join(
                 f"{name}={value(run['draft_ms'][key])}"
                 for name, key in zip(("预览", "部分核对", "整块核对"), DRAFT)))
+            probes = run["immutable_probe_ms"]
+            coverage = "未记录" if probes is None else f"{sum(v is not None for v in probes.values())}/{len(IMMUTABLE_PROBES)}"
+            print(f"    固定提交和本地元数据核验  {coverage}")
         if item["issues"]:
             print("  需核对  " + ", ".join(item["issues"]))
 

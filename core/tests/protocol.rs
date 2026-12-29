@@ -4,7 +4,12 @@ use gitdock_core::pb::{request::Action, response::Result as Reply, Cancel, Detai
 use prost::Message;
 use std::{io::{Read, Write}, path::{Path, PathBuf}, process::{Child, Command, Stdio}};
 mod support;
+#[path = "protocol/bisect.rs"]
+mod bisect;
 use support::TempDir;
+
+#[path = "protocol/rebase_draft.rs"]
+mod rebase_draft;
 
 #[path = "protocol/unstage.rs"]
 mod unstage;
@@ -1331,4 +1336,119 @@ fn staged_file_preview_supports_unborn_head_without_using_worktree(){
     let p=r.page.unwrap();assert!(p.oid.is_empty()&&p.base_oid.is_empty());
     assert!(!p.metadata_only&&p.lines[0].added);assert_eq!(p.lines[0].display_text,"new index blob");
     assert_unchanged(&before,dir);c.close_cleanly();
+}
+
+#[test]
+fn reset_risk_compares_pinned_head_to_target_and_refuses_uncertain_contexts() {
+    use gitdock_core::pb::ResetRiskQuery;
+    for format in ["sha1","sha256"] {
+        let d=workspace_fixture(format); let dir=d.path(); let cache=TempDir::new().unwrap();
+        std::fs::write(dir.join("old only"),b"old").unwrap();
+        git(dir,&["add","."]); git(dir,&["commit","-qm","old"]);let target=oid(dir);
+        git(dir,&["rm","old only"]);std::fs::write(dir.join("new only"),b"new").unwrap();
+        git(dir,&["add","."]);git(dir,&["commit","-qm","new"]);let head=oid(dir);
+        std::fs::write(dir.join("new only"),b"staged").unwrap();std::fs::write(dir.join("extra"),b"also staged").unwrap();
+        git(dir,&["add","."]);std::fs::write(dir.join("live-only"),b"not inspected").unwrap();
+        let mut c=Client::in_temp(cache.path()); c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};
+        let query=|h:&str,t:&str|Action::ResetRisk(ResetRiskQuery{tree_id:repo.tree_id.clone(),head_oid:h.into(),target_oid:t.into()});
+        let before=snapshot(dir);
+        let Reply::ResetRisk(r)=c.call(query(&head,&target)) else{panic!("reset risk")};
+        assert_eq!((r.head_oid,r.target_oid,r.paths.len(),r.staged_count,r.overlap_count,r.worktree_inspected),(head.clone(),target.clone(),2,2,1,false));
+        assert!(r.paths.iter().any(|p|p.path_key==b"old only"&&p.change==StagedChangeKind::StagedAdded as i32&&!p.staged_overlap));
+        assert!(r.paths.iter().any(|p|p.path_key==b"new only"&&p.change==StagedChangeKind::StagedDeleted as i32&&p.staged_overlap));
+        assert!(matches!(c.call(query(&head,&head)),Reply::ResetRisk(r) if r.paths.is_empty()&&r.staged_count==2));
+        assert!(matches!(c.call(query(&head,"HEAD~1")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(query(&target,&head)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&before,dir);
+        for (marker,code) in [("index.lock",ErrorCode::Busy),("MERGE_HEAD",ErrorCode::Busy),("shallow",ErrorCode::Unsupported)]{
+            let p=dir.join(".git").join(marker);std::fs::write(&p,format!("{head}\n")).unwrap();let before=snapshot(dir);
+            assert!(matches!(c.call(query(&head,&target)),Reply::Failure(f) if f.code==code as i32));assert_unchanged(&before,dir);
+            std::fs::remove_file(p).unwrap();
+        }
+        git(dir,&["commit","-qm","moved"]);let before=snapshot(dir);
+        assert!(matches!(c.call(query(&head,&target)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_unchanged(&before,dir);c.close_cleanly();
+    }
+}
+
+#[test]
+fn patch_identity_and_equivalence_fixed_commits() {
+    use gitdock_core::pb::{PatchEquivalenceQuery,PatchIdentityQuery};
+    for format in ["sha1","sha256"] {
+        let d=workspace_fixture(format);let dir=d.path();
+        std::fs::write(dir.join("base"),"base\n").unwrap();git(dir,&["add","base"]);git(dir,&["commit","-qm","root"]);let root=oid(dir);
+        git(dir,&["checkout","-qb","left"]);std::fs::write(dir.join("file"),"a b\n").unwrap();
+        git(dir,&["add","file"]);git(dir,&["commit","-qm","left"]);let left=oid(dir);
+        git(dir,&["checkout","-qb","right",&root]);std::fs::write(dir.join("file"),"a  b\n").unwrap();
+        git(dir,&["add","file"]);git(dir,&["commit","-qm","right"]);let right=oid(dir);
+        git(dir,&["commit","--allow-empty","-qm","empty"]);let empty=oid(dir);
+        git(dir,&["merge","--no-ff","-s","ours","-m","merge","left"]);let merge=oid(dir);
+        std::fs::write(dir.join("oversized"),vec![b'x';4*1024*1024+1]).unwrap();
+        git(dir,&["add","oversized"]);git(dir,&["commit","-qm","budget"]);let large=oid(dir);
+        // Independent reference: only test fixtures may run Git directly on a source index.
+        let root_patch=git(dir,&["diff-tree","--root","-r","-p","--no-commit-id","--no-renames","--binary","--full-index",&root,"--"]);
+        let mut reference=Command::new(executable()).current_dir(dir).args(["patch-id","--stable"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        reference.stdin.take().unwrap().write_all(&root_patch).unwrap();
+        let output=reference.wait_with_output().unwrap();assert!(output.status.success());
+        let expected=String::from_utf8(output.stdout).unwrap().split_whitespace().next().unwrap().to_owned();
+        git(dir,&["config","diff.external","nonexistent-external-diff-program"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        let identity=|oid:&str|Action::PatchIdentity(PatchIdentityQuery{tree_id:repo.tree_id.clone(),oid:oid.into()});
+        let cmp=|a:&str,b:&str|Action::PatchEquivalence(PatchEquivalenceQuery{tree_id:repo.tree_id.clone(),left_oid:a.into(),right_oid:b.into()});
+        let Reply::PatchIdentity(base)=c.call(identity(&root)) else{panic!("root patch")};assert_eq!(base.parent_oid,"");assert_eq!(base.stable_id,expected);assert_eq!(base.stable_id.len(),root.len());
+        let reply=c.call(cmp(&left,&right));let Reply::PatchEquivalence(result)=reply else{panic!("compare: {reply:?}")};
+        assert!(result.equivalent);let l=result.left.unwrap();let r=result.right.unwrap();assert_eq!(l.oid,left);assert_eq!(r.oid,right);assert_eq!(l.parent_oid,root);assert_eq!(l.stable_id,r.stable_id);
+        assert!(matches!(c.call(cmp(&root,&left)),Reply::PatchEquivalence(v) if !v.equivalent));
+        for id in [&merge,&empty] {assert!(matches!(c.call(identity(id)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));}
+        assert!(matches!(c.call(identity("HEAD")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(identity(&large)),Reply::Failure(f) if f.code==ErrorCode::ResourceLimit as i32));
+        assert!(matches!(c.call(Action::PatchIdentity(PatchIdentityQuery{tree_id:"stale".into(),oid:root.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn history_insights_pinned_sample_raw_authors_and_local_describe() {
+    use gitdock_core::pb::{ContributorQuery,VersionQuery};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(empty)=c.open(dir,true) else{panic!("open empty")};
+        let stats=|tree:&str,scope:&str,limit|Action::Contributors(ContributorQuery{tree_id:tree.into(),scope:scope.into(),sample_limit:limit});
+        let describe=|tree:&str,id:&str|Action::VersionDescription(VersionQuery{tree_id:tree.into(),oid:id.into()});
+        let Reply::Contributors(zero)=c.call(stats(&empty.tree_id,"",3))else{panic!("empty")};
+        assert!(zero.groups.is_empty()&&!zero.truncated);assert_eq!(zero.sampled,0);
+        git(dir,&["commit","--allow-empty","-qm","first"]);let first=oid(dir);
+        git(dir,&["config","user.name","Second"]);
+        git(dir,&["commit","--allow-empty","-qm","second"]);let second=oid(dir);
+        git(dir,&["commit","--allow-empty","-qm","third"]);let third=oid(dir);
+        let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let tree=&repo.tree_id;
+        let Reply::VersionDescription(none)=c.call(describe(tree,&third))else{panic!("untagged")};
+        assert!(none.description.is_empty()&&third.starts_with(&none.abbreviation)&&none.abbreviation.len()>=12);
+        git(dir,&["tag","v1.0",&second]);git(dir,&["tag","-a","-m","hex-tag",&first[..12],&first]);git(dir,&["commit","--allow-empty","-qm","not in pinned scope"]);
+        std::fs::write(dir.join(".mailmap"),b"Mapped <different@example.invalid> <fixture@example.invalid>\n").unwrap();
+        git(dir,&["config","mailmap.file",".mailmap"]);
+        git(dir,&["config","log.mailmap","true"]);
+        let before=snapshot(dir);
+        let Reply::Contributors(all)=c.call(stats(tree,"",3))else{panic!("stats")};
+        assert_eq!(all.sampled,3);assert!(!all.truncated);assert_eq!(all.groups.len(),2);
+        assert_eq!(all.groups[0].display_author,"Second");assert_eq!(all.groups[0].commit_oids,[third.clone(),second.clone()]);
+        assert_eq!(all.groups[1].display_author,"Fixture");assert_eq!(all.groups[1].commit_oids,[first.clone()]);
+        let encoded=all.encode_to_vec();
+        for secret in [b"fixture@example.invalid".as_slice(),b"different@example.invalid",b"Mapped"]{
+            assert!(!encoded.windows(secret.len()).any(|w|w==secret));
+        }
+        let Reply::Contributors(part)=c.call(stats(tree,"",1))else{panic!("sample")};
+        assert!(part.truncated);assert_eq!(part.sampled,1);assert_eq!(part.groups[0].commit_oids,[third.clone()]);
+        let Reply::VersionDescription(hex)=c.call(describe(tree,&first))else{panic!("hex tag")};
+        assert_eq!(hex.description,&first[..12]);
+        let Reply::VersionDescription(exact)=c.call(describe(tree,&second))else{panic!("tagged")};
+        assert_eq!(exact.description,"v1.0");
+        let Reply::VersionDescription(later)=c.call(describe(tree,&third))else{panic!("descendant")};
+        assert_eq!(later.description,format!("v1.0-1-g{}",later.abbreviation));
+        for bad in [stats(tree,"HEAD",3),stats(tree,"",101),stats("expired","",3),describe(tree,"--dirty"),describe("expired",&third)]{
+            assert!(matches!(c.call(bad),Reply::Failure(_)));
+        }
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
 }

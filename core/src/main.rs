@@ -40,6 +40,12 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
             update = Update::Repository(c);
             Reply::Repository(repo)
         }),
+        Some(Action::Contributors(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().contributors(&ctx.unwrap(), &q, cancel)).await.map(Reply::Contributors)
+        },
+        Some(Action::VersionDescription(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().version_description(&ctx.unwrap(), &q, cancel)).await.map(Reply::VersionDescription)
+        },
         Some(Action::History(h)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().history(&ctx.unwrap(), &h, cancel)).await.map(Reply::History)
         },
@@ -51,6 +57,18 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         },
         Some(Action::BranchComparison(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().branch_comparison(&ctx.unwrap(), &q, cancel)).await.map(Reply::BranchComparison)
+        },
+        Some(Action::ResetRisk(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().reset_risk(&ctx.unwrap(), &q, cancel)).await.map(Reply::ResetRisk)
+        },
+        Some(Action::RebasePlan(q)) if git.is_some() && ctx.is_some() => {
+            let mut c=ctx.unwrap();
+            Box::pin(git.unwrap().rebase_plan(&mut c,&q,cancel)).await.map(|p|{
+                update=Update::Repository(c); Reply::RebasePlan(p)
+            })
+        },
+        Some(Action::RebaseReview(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().rebase_review(&ctx.unwrap(),&q,cancel)).await.map(Reply::RebaseReview)
         },
         Some(Action::BranchDraft(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().branch_draft(&ctx.unwrap(), &q, cancel)).await.map(Reply::BranchDraft)
@@ -67,6 +85,9 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::CommitBlame(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().commit_blame(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitBlame)
         },
+        Some(Action::BisectDraft(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().bisect_draft(&ctx.unwrap(), &q, cancel)).await.map(Reply::BisectDraft)
+        }
         Some(Action::MergePreview(q)) if git.is_some() && ctx.is_some() => {
             let mut c=ctx.unwrap();
             Box::pin(git.unwrap().merge_preview(&c,&q,cancel)).await.map(|page|{
@@ -82,6 +103,12 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::FileHistory(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().file_history(&ctx.unwrap(), &q, cancel)).await.map(Reply::FileHistory)
         },
+        Some(Action::PatchIdentity(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().patch_identity(&ctx.unwrap(), &q, cancel)).await.map(Reply::PatchIdentity)
+        }
+        Some(Action::PatchEquivalence(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().patch_equivalence(&ctx.unwrap(), &q, cancel)).await.map(Reply::PatchEquivalence)
+        }
         Some(Action::MergeConflict(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().merge_conflict(&ctx.unwrap(), &q, cancel)).await.map(Reply::MergeConflict)
         },
@@ -231,13 +258,16 @@ async fn main() -> std::io::Result<()> {
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::MergePreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::CommitReview(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                    matches!(&r.action,Some(Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::MergePreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::CommitReview(_)|Action::Staged(_)|Action::StagedPreview(_)|
                         Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
                         Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}
                 }
                 if matches!(&r.action, Some(Action::PrepareHistoryIndex(_))) {
                     if let Some(c) = ctx.as_mut() { c.discard_index(); }
+                }
+                if !matches!(&r.action,Some(Action::RebaseReview(_))){
+                    if let Some(c)=ctx.as_mut(){c.discard_rebase_plan();}
                 }
                 if !matches!(&r.action,Some(Action::MergeConflict(_))){
                     if let Some(c)=ctx.as_mut(){c.discard_merge_preview();}

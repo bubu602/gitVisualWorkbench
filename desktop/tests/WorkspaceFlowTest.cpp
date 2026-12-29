@@ -2,12 +2,15 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QDir>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QInputDialog>
+#include <QMessageBox>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QTimer>
 #include <QFile>
 #include <QInputMethodEvent>
@@ -105,6 +108,63 @@ private slots:
         QVERIFY(write("focus.txt", "worktree\n"));
     }
 
+    void bisectDraftNarrowsLinearRangeAndOpensDetail() {
+        for(int i=1;i<7;++i)QVERIFY(git({"commit","-qm","version "+QString::number(i),"--allow-empty"}));
+        auto before=read(".git/index"),head=read(".git/refs/heads/main"),work=read("focus.txt");
+        MainWindow window;window.show();window.activateWindow();window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);QCOMPARE(window.model_.rowCount(),7);
+        int step=0;QTimer driver;driver.setInterval(10);
+        connect(&driver,&QTimer::timeout,&window,[&]{
+            auto *dlg=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dlg)return;
+            auto *buttons=dlg->findChild<QDialogButtonBox*>();if(!buttons){dlg->reject();return;}
+            if(step==0){
+                auto combos=dlg->findChildren<QComboBox*>();if(combos.size()!=2){dlg->reject();return;}
+                for(auto *combo:combos)combo->setCurrentIndex(combo->accessibleName()==QStringLiteral("已知正常提交")?6:0);
+            }
+            for(auto *button:buttons->buttons()){
+                if((step==0&&button->text()==QStringLiteral("计算候选提交"))||
+                   (step==1&&button->text()==QStringLiteral("已验证异常"))||
+                   (step==2&&button->text()==QStringLiteral("查看候选提交详情"))){++step;button->click();return;}
+            }
+            dlg->reject();
+        });
+        driver.start();window.bisectDraft_->click();
+        QTRY_VERIFY_WITH_TIMEOUT(step==3&&!window.active_&&!window.listedDetailOid_.isEmpty(),30000);driver.stop();
+        QCOMPARE(window.listedDetailOid_,window.detailOid_);QCOMPARE(window.model_.rowCount(),7);
+        QCOMPARE(read(".git/index"),before);QCOMPARE(read(".git/refs/heads/main"),head);QCOMPARE(read("focus.txt"),work);
+        QVERIFY(!QFileInfo::exists(QDir(root_).filePath(".git/BISECT_START")));
+    }
+
+    void historyInsightsOpenSampleCommitAndCopyExactTag() {
+        QVERIFY(git({"tag","v-ui"}));
+        const auto before=read(".git/index");const auto ref=read(".git/refs/heads/main");
+        MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        const auto head=QString::fromStdString(window.repo_.head_oid());
+        bool opened=false,copied=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            for(auto *action:dialog->findChildren<QPushButton*>()){
+                if(action->text()==QStringLiteral("查看所选提交")){
+                    const auto lists=dialog->findChildren<QListWidget*>();
+                    if(lists.size()!=2||lists[0]->count()!=1||lists[1]->count()!=1||
+                       !lists[0]->item(0)->text().contains("Fixture")||lists[1]->item(0)->text()!=head)break;
+                    opened=true;action->click();return;
+                }
+                if(action->text()==QStringLiteral("复制版本描述")){copied=true;action->click();return;}
+            }
+            dialog->reject();
+        });
+        timer.start();QVERIFY(window.contributors_->isEnabled());window.contributors_->click();
+        QTRY_VERIFY_WITH_TIMEOUT(opened&&!window.active_&&window.detailOid_==head,30000);
+        QApplication::clipboard()->setText("before");
+        QVERIFY(window.version_->isEnabled());window.version_->click();
+        QTRY_VERIFY_WITH_TIMEOUT(copied&&!window.active_,30000);timer.stop();
+        QCOMPARE(QApplication::clipboard()->text(),QString("v-ui"));QCOMPARE(read(".git/index"),before);
+        QCOMPARE(read(".git/refs/heads/main"),ref);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
+    }
+
     void messageSearchOpensDetailWithoutChangingTopology() {
         const auto before=read(".git/index");
         MainWindow window;window.show();window.activateWindow();
@@ -135,6 +195,29 @@ private slots:
         // Choosing a real history row leaves the independent result mode.
         window.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);
         QVERIFY(window.listedDetailOid_.isEmpty());QCOMPARE(window.detailOid_,head);
+    }
+
+    void patchDialogComparesFixedCommitsWithoutWriting() {
+        const auto before=read(".git/index"); MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        window.history_->selectRow(0);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&window.patchButton_->isEnabled(),30000);
+        const auto head=QString::fromStdString(window.repo_.head_oid());
+        for(bool compare:{false,true}) {
+            bool received=false,correct=false;QTimer timer;timer.setInterval(10);
+            connect(&timer,&QTimer::timeout,&window,[&]{
+                if(auto *input=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())){
+                    input->setTextValue(compare?head:QString());input->accept();return;
+                }
+                if(auto *box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){
+                    received=true;correct=box->text().contains(head)&&box->text().contains("根提交")&&
+                        (compare?box->text().startsWith("补丁等价"):!box->text().startsWith("补丁等价"));box->accept();
+                }
+            });
+            timer.start();window.patchButton_->click();QTRY_VERIFY_WITH_TIMEOUT(received&&!window.active_,30000);QVERIFY(correct);
+        }
+        QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
     }
 
     void commitReviewShowsSensitiveHintAndNeverWrites() {
@@ -218,6 +301,25 @@ private slots:
         QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
     }
 
+    void resetRiskDialogIsReadOnly(){
+        QVERIFY(git({"commit","-qm","next"}));
+        QVERIFY(write("focus.txt","staged change\n"));QVERIFY(git({"add","focus.txt"}));
+        QVERIFY(write("focus.txt","private live bytes\n"));
+        const auto index=read(".git/index"),head=read(".git/refs/heads/main");
+        MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        window.history_->selectRow(1);QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&!window.detailOid_.isEmpty(),30000);
+        QVERIFY(window.resetRisk_->isEnabled());bool path=false,unknown=false,onlyClose=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
+            if(auto *files=d->findChild<QListWidget*>())path=files->count()==1&&files->item(0)->text().contains("focus.txt")&&files->item(0)->text().contains("暂存重合");
+            if(auto *b=d->findChild<QDialogButtonBox*>())onlyClose=b->standardButtons()==QDialogButtonBox::Close;
+            for(auto *l:d->findChildren<QLabel*>())if(l->text().contains("忽略文件均未检查"))unknown=true;
+            d->reject();
+        });
+        timer.start();window.resetRisk_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&path,30000);timer.stop();QVERIFY(onlyClose);QVERIFY(unknown);
+        QCOMPARE(read(".git/index"),index);QCOMPARE(read(".git/refs/heads/main"),head);QCOMPARE(read("focus.txt"),QByteArray("private live bytes\n"));
+    }
     void recoveryBranchDraftNeverCreatesRef(){
         const auto before=read(".git/index");MainWindow window;window.show();window.activateWindow();
         window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
@@ -299,6 +401,34 @@ private slots:
         });
         timer.start();window.commitTree_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&attribution&&window.detailOid_!=tip,30000);timer.stop();
         QCOMPARE(stage,3);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("live only\n"));
+    }
+
+    void branchComparisonReordersAndReviewsDraftWithoutWrites(){
+        QVERIFY(git({"switch","-qc","right"}));QVERIFY(git({"commit","-qm","first"}));
+        QVERIFY(git({"commit","--allow-empty","-qm","second"}));
+        const auto before=read(".git/index"),worktree=read("focus.txt");
+        MainWindow window;window.show();window.activateWindow();window.gitPath_=git_;window.pendingOpen_=root_;
+        window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        int stage=0;bool verified=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto click=[&](const QString &name){for(auto *button:dialog->findChildren<QPushButton*>())
+                if(button->text()==name&&button->isEnabled()){button->click();return true;}return false;};
+            if(stage==0){auto combos=dialog->findChildren<QComboBox*>();if(combos.size()!=2){dialog->reject();return;}
+                for(auto *combo:combos){const auto branch=combo->accessibleName()=="左侧分支"?QString("refs/heads/main"):QString("refs/heads/right");
+                    for(int i=0;i<combo->count();++i)if(combo->itemText(i).contains(branch)){combo->setCurrentIndex(i);break;}}
+                ++stage;click("开始比较");return;}
+            if(stage==1){++stage;if(!click("变基草稿（右到左）"))dialog->reject();return;}
+            if(stage==2){auto *list=dialog->findChild<QListWidget*>();auto *actions=dialog->findChild<QComboBox*>();
+                if(!list||!actions||list->count()!=2){dialog->reject();return;}
+                list->setCurrentRow(1);click("上移");if(!list->item(0)->text().contains("second")){dialog->reject();return;}
+                list->setCurrentRow(1);actions->setCurrentText("fixup");click("设置动作");
+                ++stage;click("复核草稿");return;}
+            if(stage==3){auto *box=qobject_cast<QMessageBox*>(dialog);verified=box&&box->text().contains("保留 1 组")&&box->text().contains("未执行变基");++stage;}
+            dialog->reject();
+        });
+        timer.start();window.branchCompare_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&verified,30000);timer.stop();
+        QCOMPARE(stage,4);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),worktree);
     }
 
     void branchComparisonOpensPrivateConflictPreview(){

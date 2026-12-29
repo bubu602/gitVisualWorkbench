@@ -68,6 +68,7 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
     });
     heartbeat.start();
     QJsonObject timing, historyPhases;
+    std::string fixtureRoot;
     std::string tree, head, nextParent, detailBase, previewSnapshot, stagedSnapshot, stagedPreviewSnapshot;
     quint64 id = 0, indexId = 0, commitCount = 0, cacheBytes = 0;
     enum class Workspace { Inactive, Forward, Reverse, Partial, Full, Tracked, Inspect, Restored, Stale };
@@ -472,6 +473,108 @@ int runAcceptanceSmoke(QApplication &app, MainWindow &window) {
                p.lines_size()!=1||!p.lines(0).added()||p.lines(0).display_text()!="staged layer"||
                !previewModel->append(p)||previewModel->rowCount()!=1){
                 finish(false,"staged preview second page/model failed");return;
+            }
+            gitdock::v1::Request q; auto *t=q.mutable_commit_tree();
+            t->set_tree_id(tree); t->set_oid(head);
+            send(std::move(q),"commit_tree"); break;
+        }
+        case 14: {
+            const auto &t=r.commit_tree();
+            if(!r.has_commit_tree() || t.tree_id()!=tree || t.oid()!=head || !t.directory().empty() ||
+               t.offset()!=0 || t.total()!=1 || t.entries_size()!=1 || t.entries(0).path_key()!="tracked.txt" ||
+               t.entries(0).mode()!=0100644 || t.entries(0).oid()!=observedStaged.files(0).old_oid()) {
+                finish(false,"commit tree did not bind the HEAD blob"); return;
+            }
+            gitdock::v1::Request q; auto *s=q.mutable_commit_content_search();
+            s->set_tree_id(tree); s->set_oid(head); s->set_literal("two");
+            send(std::move(q),"commit_search"); break;
+        }
+        case 15: {
+            const auto &s=r.commit_content_search();
+            if(!r.has_commit_content_search() || s.tree_id()!=tree || s.oid()!=head || s.truncated() ||
+               s.hits_size()!=1 || s.hits(0).path_key()!="tracked.txt" || s.hits(0).line()!=1 ||
+               s.hits(0).snippet()!="two") { finish(false,"committed search hit mismatch"); return; }
+            gitdock::v1::Request q; auto *c=q.mutable_commit_file_context();
+            c->set_tree_id(tree); c->set_oid(head); c->set_path_key(s.hits(0).path_key());
+            c->set_center_line(s.hits(0).line()); c->set_radius(1);
+            send(std::move(q),"commit_context"); break;
+        }
+        case 16: {
+            const auto &c=r.commit_file_context();
+            if(!r.has_commit_file_context() || c.tree_id()!=tree || c.oid()!=head || c.path_key()!="tracked.txt" ||
+               c.center_line()!=1 || c.total_lines()!=1 || c.lines_size()!=1 || c.lines(0).line()!=1 ||
+               c.lines(0).masked() || c.lines(0).text()!="two") {
+                finish(false,"committed source context did not retain hit identity"); return;
+            }
+            gitdock::v1::Request q; auto *b=q.mutable_commit_blame();
+            b->set_tree_id(tree); b->set_oid(head); b->set_path_key(c.path_key());
+            b->set_start_line(1); b->set_end_line(1);
+            send(std::move(q),"commit_blame"); break;
+        }
+        case 17: {
+            const auto &b=r.commit_blame();
+            if(!r.has_commit_blame() || b.tree_id()!=tree || b.oid()!=head || b.path_key()!="tracked.txt" ||
+               b.start_line()!=1 || b.end_line()!=1 || b.blocks_size()!=1 || b.blocks(0).first_line()!=1 ||
+               b.blocks(0).line_count()!=1 || b.blocks(0).origin_oid()!=head || b.blocks(0).original_line()!=1) {
+                finish(false,"committed source attribution mismatch"); return;
+            }
+            gitdock::v1::Request q; auto *t=q.mutable_ref_list();
+            t->set_tree_id(tree); t->set_kind(gitdock::v1::REF_LIST_TAGS);
+            send(std::move(q),"fixture_tag"); break;
+        }
+        case 18: {
+            const auto &t=r.ref_list();
+            if(!r.has_ref_list() || t.tree_id()!=tree || t.kind()!=gitdock::v1::REF_LIST_TAGS || t.truncated() ||
+               t.refs_size()!=1 || t.refs(0).display_name()!="fixture-root" || t.refs(0).object_type()!="commit" ||
+               t.refs(0).oid()!=t.refs(0).commit_oid() || t.refs(0).oid().size()!=head.size() ||
+               t.refs(0).oid()==head) { finish(false,"root tag target mismatch"); return; }
+            fixtureRoot=t.refs(0).commit_oid();
+            gitdock::v1::Request q; auto *h=q.mutable_file_history();
+            h->set_tree_id(tree); h->set_oid(fixtureRoot); h->set_path_key("tracked.txt");
+            send(std::move(q),"root_file_history"); break;
+        }
+        case 19: {
+            const auto &h=r.file_history();
+            if(!r.has_file_history() || h.tree_id()!=tree || h.oid()!=fixtureRoot || h.path_key()!="tracked.txt" ||
+               h.truncated() || h.revisions_size()!=1 || h.revisions(0).oid()!=fixtureRoot ||
+               h.revisions(0).parents_size()!=0 || h.revisions(0).subject()!="fixture 0") {
+                finish(false,"file history ignored pinned root or raw path"); return;
+            }
+            gitdock::v1::Request q; auto *s=q.mutable_ref_list();
+            s->set_tree_id(tree); s->set_kind(gitdock::v1::REF_LIST_STASH);
+            send(std::move(q),"fixture_stash"); break;
+        }
+        case 20: {
+            const auto &s=r.ref_list();
+            if(!r.has_ref_list() || s.tree_id()!=tree || s.kind()!=gitdock::v1::REF_LIST_STASH || s.truncated() ||
+               s.refs_size()!=1 || s.refs(0).stash_parents_size()!=2 || s.refs(0).stash_parents(0)!=head ||
+               s.refs(0).stash_parents(1)==head || s.refs(0).oid()!=s.refs(0).commit_oid() ||
+               s.refs(0).oid()==head) { finish(false,"stash base and index parents mismatch"); return; }
+            gitdock::v1::Request q; q.mutable_worktree_list()->set_tree_id(tree);
+            send(std::move(q),"worktree_list"); break;
+        }
+        case 21: {
+            const auto &w=r.worktree_list();
+            if(!r.has_worktree_list() || w.tree_id()!=tree || w.truncated() || w.total()!=1 || w.entries_size()!=1 ||
+               w.entries(0).path_key().empty() || w.entries(0).bare() || w.entries(0).detached() ||
+#ifndef Q_OS_WIN
+               // On Windows the same fixture can have a distinct long/short/case spelling.
+               !w.entries(0).current_path() ||
+#endif
+               w.entries(0).head_oid()!=head || w.entries(0).branch()!="refs/heads/main") {
+                finish(false,"registered worktree identity mismatch"); return;
+            }
+            gitdock::v1::Request q; auto *m=q.mutable_merge_preview();
+            m->set_tree_id(tree); m->set_left_oid(detailBase); m->set_right_oid(head);
+            send(std::move(q),"merge_preview"); break;
+        }
+        case 22: {
+            const auto &m=r.merge_preview();
+            if(!r.has_merge_preview() || m.tree_id()!=tree || m.left_oid()!=detailBase || m.right_oid()!=head ||
+               m.base_oid()!=detailBase || m.status()!=gitdock::v1::MERGE_PREVIEW_FAST_FORWARD ||
+               m.result_tree_oid().size()!=head.size() || m.truncated() || m.total()!=1 || m.entries_size()!=1 ||
+               m.entries(0).path_key()!="tracked.txt" || m.entries(0).kind()!=gitdock::v1::MERGE_CHANGE_MODIFIED) {
+                finish(false,"simulated fast-forward did not isolate the known one-file change"); return;
             }
             // Handoff the already opened, explicitly trusted disposable
             // fixture session to its MainWindow. This entrypoint is

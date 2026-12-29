@@ -2,11 +2,16 @@
 mod unstage;
 mod workspace;
 mod branch_draft;
+mod reset_draft;
 mod content_search;
+mod bisect;
 mod merge_preview;
 mod local_inventory;
 mod commit_inventory;
 mod merge_conflict;
+mod rebase_draft;
+mod patch_identity;
+mod history_stats;
 pub use workspace::WorkspaceRead;
 use crate::pb::WorktreeDisposition;
 use crate::history_index::{self, PrivateIndex};
@@ -50,6 +55,7 @@ pub struct Context {
     pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String,
     index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>>,
     unstage: Option<unstage::Cursor>,
+    rebase_plan: Option<Arc<crate::pb::RebasePlan>>,
     merge_preview: Option<Arc<crate::pb::MergePreview>>,
 }
 // Short-lived, private index observation; never stored in Context.
@@ -594,7 +600,7 @@ impl Git {
             root: path_string(&root)?, git_dir: path_string(&git_dir)?, common_dir: path_string(&common_dir)?,
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
-        Ok(Context { repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None })
+        Ok(Context { repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

@@ -84,6 +84,23 @@ class AcceptanceReportTests(unittest.TestCase):
         self.assertEqual(repeat["peak_sampled_tree_mib"], 160.25)
         self.assertTrue(rows[0]["repository_unchanged"] and rows[0]["install_uninstall_verified"])
 
+    def test_probe_evidence_is_separate_for_historical_complete_and_partial_runs(self):
+        data = fixture()
+        self.assertIsNone(self.collect(data)["reports"][0]["runs"][0]["immutable_probe_ms"])
+        expected = dict.fromkeys(report.IMMUTABLE_PROBES, 0)
+        data["read_only_probe_version"] = 1
+        self.assertFalse(self.collect(data)["passed"])
+        data["runs"][0]["request_ms"].update(expected)
+        self.assertIn("repeat.immutable_probe_ms", self.collect(data)["reports"][0]["issues"])
+        data["runs"][1]["request_ms"].update(expected)
+        complete = self.collect(data)
+        self.assertTrue(complete["passed"])
+        self.assertEqual(complete["reports"][0]["runs"][0]["immutable_probe_ms"], expected)
+        del data["runs"][0]["request_ms"]["fixture_stash"]
+        partial = self.collect(data)
+        self.assertFalse(partial["passed"])
+        self.assertIn("first.request_ms.fixture_stash", partial["reports"][0]["issues"])
+
     def test_duplicates_never_overwrite_a_failure(self):
         failed = fixture("Darwin-24", "aarch64")
         failed["passed"] = False

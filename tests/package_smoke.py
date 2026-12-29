@@ -18,6 +18,8 @@ from pathlib import Path
 
 PACKAGE_SUFFIX = {"Windows": ".exe", "Darwin": ".dmg", "Linux": ".deb"}
 MIB = 1024 * 1024
+IMMUTABLE_PROBES = ("commit_tree", "commit_search", "commit_context", "commit_blame",
+                    "fixture_tag", "root_file_history", "fixture_stash", "worktree_list", "merge_preview")
 
 def execute(args, *, timeout=120, env=None, cwd=None, capture=False):
     return subprocess.run([str(x) for x in args], check=True, timeout=timeout, env=env, cwd=cwd,
@@ -89,6 +91,8 @@ def make_fixture(root, git, count, env):
         for i in range(count):
             msg = f"fixture {i}".encode()
             stream.write(b"commit refs/heads/main\n")
+            if i == 0:
+                stream.write(b"mark :3\n")
             stream.write(f"committer Fixture <fixture@example.invalid> {1700000000+i} +0000\n".encode())
             stream.write(f"data {len(msg)}\n".encode() + msg + b"\n")
             if i == 0:
@@ -96,7 +100,7 @@ def make_fixture(root, git, count, env):
             elif i == count - 1:
                 stream.write(b"M 100644 :2 tracked.txt\n")
             stream.write(b"\n")
-        stream.write(b"done\n")
+        stream.write(b"reset refs/tags/fixture-root\nfrom :3\n\ndone\n")
         stream.seek(0)
         p = subprocess.run([str(git), "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(root), "fast-import", "--quiet", "--done"],
                            stdin=stream, stdout=log, stderr=log, env=env, timeout=300)
@@ -104,6 +108,12 @@ def make_fixture(root, git, count, env):
             log.seek(0)
             raise RuntimeError(f"fast-import failed: {log.read(4096).decode(errors='replace')}")
     call("checkout", "-q", "main")
+    # Create known read-only drilldown targets before snapshotting this disposable repo.
+    # Parent branch and root tag both point into the existing linear history.
+    call("branch", "fixture-parent", "HEAD^")
+    (root / "tracked.txt").write_bytes(b"fixture stash payload\n")
+    call("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "stash", "push", "-q", "-m", "fixture stash")
     (root / "tracked.txt").write_bytes(b"staged layer\n")
     call("add", "--", "tracked.txt")
     (root / "tracked.txt").write_bytes(b"dirty worktree\n")
@@ -338,7 +348,7 @@ def validate_heartbeat(data):
                "file_preview_first", "file_preview_second", "staged_preview_first",
                "staged_preview_second", "staged_workspace_entry", "staged_workspace_stale",
                "unstage_preview", "unstage_partial", "unstage_full", "workspace_tracked",
-               "workspace_inspect", "workspace_restore", "transition"}
+               "workspace_inspect", "workspace_restore", "transition", *IMMUTABLE_PROBES}
     buckets = data.get("event_loop_gap_by_phase")
     def millis(value):
         return type(value) in (int, float) and 0 <= value <= 120_000 and int(value) == value
@@ -433,8 +443,8 @@ def sample_app(exe, git, fixture, state, env, label):
             for key in ("staged_preview_first", "staged_preview_second",
                         "staged_workspace_entry", "staged_workspace_stale",
                         "unstage_preview", "unstage_partial", "unstage_full", "workspace_tracked",
-                        "workspace_inspect", "workspace_restore")):
-        raise RuntimeError("staged preview and workspace navigation coverage mismatch")
+                        "workspace_inspect", "workspace_restore", *IMMUTABLE_PROBES)):
+        raise RuntimeError("installed read-only feature or workspace navigation coverage mismatch")
     data.update(elapsed_wall_ms=round((time.monotonic()-began)*1000),
                 peak_sampled_tree_mib=round(peak_tree/MIB, 2), peak_sampled_ui_core_mib=round(peak_ui_core/MIB, 2),
                 peak_sampled_other_children_mib=round(peak_git/MIB, 2), sample_interval_ms=20)
@@ -450,7 +460,7 @@ def test(package_dir, count, report):
     if len(expected) != 2 or expected[0] != digest(package) or expected[1].lstrip("* ") != package.name:
         raise RuntimeError("package SHA-256 mismatch")
     git = Path(shutil.which("git") or "").resolve(strict=True)
-    result = {"passed":False,"os":platform.platform(),"arch":platform.machine(),
+    result = {"read_only_probe_version":1,"passed":False,"os":platform.platform(),"arch":platform.machine(),
               "cpu_count":os.cpu_count(),"physical_ram_mib":round(psutil.virtual_memory().total/MIB),
               "package":package.name,"package_sha256":expected[0],"commits":count,
               "runs":[],"scope":"hosted runner; no SDK installed by acceptance job; sampled RSS, not a full UI benchmark"}

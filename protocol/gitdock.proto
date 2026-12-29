@@ -7,6 +7,8 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    ContributorQuery contributors = 43;
+    VersionQuery version_description = 44;
     Hello hello = 10;
     Open open = 11;
     History history = 12;
@@ -36,9 +38,25 @@ message Request {
     WorktreeListQuery worktree_list = 35;
     SubmoduleListQuery submodule_list = 36;
     FileHistoryQuery file_history = 37;
+    BisectDraftQuery bisect_draft = 41;
     MergeConflictQuery merge_conflict = 38;
+    ResetRiskQuery reset_risk = 47;
+    RebasePlanQuery rebase_plan = 39;
+    RebaseReviewQuery rebase_review = 40;
+    PatchIdentityQuery patch_identity = 45;
+    PatchEquivalenceQuery patch_equivalence = 46;
   }
 }
+// Fixed opened history scope and capped sample; no identity emails or mailmap.
+message ContributorQuery { string tree_id = 1; string scope = 2; uint32 sample_limit = 3; }
+message ContributorGroup { string display_author = 1; repeated string commit_oids = 2; }
+message ContributorStats {
+  string tree_id = 1; string scope = 2; uint32 sampled = 3; bool truncated = 4;
+  repeated ContributorGroup groups = 5;
+}
+message VersionQuery { string tree_id = 1; string oid = 2; }
+message VersionDescription { string tree_id = 1; string oid = 2; string description = 3; string abbreviation = 4; }
+
 message Hello { uint32 major = 1; string git_executable = 2; }
 message Open { string directory = 1; bool trusted = 2; }
 message History {
@@ -66,6 +84,8 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    ContributorStats contributors = 44;
+    VersionDescription version_description = 45;
     HelloResult hello = 10;
     Repository repository = 11;
     HistoryBatch history = 12;
@@ -95,7 +115,13 @@ message Response {
     WorktreeList worktree_list = 36;
     SubmoduleList submodule_list = 37;
     FileHistoryResults file_history = 38;
+    BisectDraft bisect_draft = 42;
     MergeConflictContext merge_conflict = 39;
+    ResetRisk reset_risk = 48;
+    RebasePlan rebase_plan = 40;
+    RebaseReview rebase_review = 41;
+    PatchIdentity patch_identity = 46;
+    PatchEquivalence patch_equivalence = 47;
   }
 }
 // Local-only reference browsing; remote-tracking refs are not server state.
@@ -185,6 +211,9 @@ message FileHistoryResults {
 // Immutable three-side comparison of an actual simulated conflict path.
 // Bound to the latest actual simulation observation; immutable sides are
 // reverified, and no merge result is applied.
+message BisectDraftQuery { string tree_id = 1; string good_oid = 2; string bad_oid = 3; }
+message BisectDraft { string tree_id = 1; string good_oid = 2; string bad_oid = 3; string candidate_oid = 4; uint32 count = 5; bool linear = 6; }
+
 message MergeConflictQuery {
   string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
   bytes path_key = 5; uint32 offset = 6;
@@ -508,3 +537,26 @@ enum ErrorCode {
   STALE_CONTEXT = 11; UNSUPPORTED = 12;
 }
 message Failure { ErrorCode code = 1; string message = 2; }
+
+// GD-043: immutable tree delta, not a worktree status, write token or operation.
+message ResetRiskQuery { string tree_id = 1; string head_oid = 2; string target_oid = 3; }
+message ResetRiskPath { bytes path_key = 1; string display_path = 2; StagedChangeKind change = 3; bool staged_overlap = 4; }
+message ResetRisk {
+  string tree_id = 1; string head_oid = 2; string target_oid = 3;
+  repeated ResetRiskPath paths = 4; uint32 staged_count = 5; uint32 overlap_count = 6;
+  string staged_snapshot_id = 7;
+  // Always false: live tracked changes, untracked and ignored files are not inspected.
+  bool worktree_inspected = 8;
+}
+// A draft only. No rebase command, rewritten objects or conflict prediction.
+message RebasePlanQuery { string tree_id = 1; string target_oid = 2; string source_oid = 3; }
+message RebasePlan { string tree_id = 1; string target_oid = 2; string source_oid = 3; string base_oid = 4; repeated Revision commits = 5; string digest = 6; }
+enum RebaseAction { REBASE_ACTION_UNSPECIFIED = 0; REBASE_ACTION_PICK = 1; REBASE_ACTION_DROP = 2; REBASE_ACTION_REWORD = 3; REBASE_ACTION_SQUASH = 4; REBASE_ACTION_FIXUP = 5; }
+message RebaseStep { string oid = 1; RebaseAction action = 2; string message = 3; }
+message RebaseReviewQuery { string tree_id = 1; string plan_digest = 2; repeated RebaseStep steps = 3; }
+message RebaseReview { string tree_id = 1; string plan_digest = 2; string digest = 3; uint32 groups = 4; uint32 dropped = 5; }
+// Fixed immutable commit IDs only. Empty changes and merge commits are unsupported.
+message PatchIdentityQuery { string tree_id = 1; string oid = 2; }
+message PatchEquivalenceQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; }
+message PatchIdentity { string tree_id = 1; string oid = 2; string parent_oid = 3; string stable_id = 4; }
+message PatchEquivalence { PatchIdentity left = 1; PatchIdentity right = 2; bool equivalent = 3; }
