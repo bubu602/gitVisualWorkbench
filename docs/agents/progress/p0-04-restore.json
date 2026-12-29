@@ -1,0 +1,9 @@
+{
+  "base": "2bacf76cafa785eb183fb572ff22e54a3e0bfa08a8aae6c752f7c992638f539c",
+  "done": "已认领，尚未修改代码",
+  "tested": "未运行",
+  "next": "检查 restore_independent 与测试适配器 NewRepository。在导入历史、写索引、创建工作文件和回读的交界注入目标身份变化，并验证后续调用被截断。",
+  "owner": "gork",
+  "claim": "68a9034f53dc3675",
+  "state": "active"
+}
