@@ -2,7 +2,11 @@
 #include "WorktreePreviewPane.h"
 
 #include <QtTest/QtTest>
+#include <QAccessible>
+#include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
+#include <QInputMethodEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -17,6 +21,251 @@ using Result = WorktreePreviewModel::Disposition;
 class WorkspaceTest final : public QObject {
     Q_OBJECT
 private slots:
+    void keyboardTraversesVisibleControlsInBothDirections() {
+        Pane pane;
+        pane.resize(1080, 660);
+        pane.show();
+        pane.activateWindow();
+        QVector<Pane::TrackedFile> rows{{"a", "src/main"}, {"b", "src/second"}, {"new", "notes"}};
+        rows[0].stagedChange = true;
+        rows[0].staged = QStringLiteral("修改");
+        rows[2].untracked = true;
+        int requests = 0;
+        QVERIFY(pane.offerTrackedFiles("tree", QByteArray(64, 'a'), rows,
+            [&](const Pane::Selection &, quint64, int) { ++requests; }, [](quint64) {}, 0, "a", true, 2,
+            [&](const QVector<QByteArray> &, quint64) { ++requests; },
+            [&](const QByteArray &) { ++requests; }));
+        auto *filter = pane.findChild<QLineEdit *>("trackedFileFilter");
+        auto *group = pane.findChild<QComboBox *>("worktreeStatusFilter");
+        auto *only = pane.findChild<QCheckBox *>();
+        auto *table = pane.findChild<QTableView *>("worktreeTrackedFiles");
+        auto *count = pane.findChild<QLabel *>("trackedFileCount");
+        const QVector<QWidget *> order{filter, group, only, table,
+            pane.findChild<QPushButton *>("worktreeSelectAll"),
+            pane.findChild<QPushButton *>("worktreeClearSelection"),
+            pane.findChild<QPushButton *>("worktreeOpenStaged"),
+            pane.findChild<QPushButton *>("worktreeCheckSelected"),
+            pane.findChild<QPushButton *>("worktreeOpenTracked")};
+        for (auto *widget : order) {
+            QVERIFY(widget && widget->isVisible() && widget->isEnabled());
+            QVERIFY(!widget->accessibleName().isEmpty());
+        }
+        QVERIFY(count && table->accessibleDescription().contains(count->text()));
+        const auto cell = table->model()->index(0, 1);
+        QCOMPARE(cell.data(Qt::AccessibleTextRole), cell.data(Qt::DisplayRole));
+        QVERIFY(cell.data(Qt::AccessibleDescriptionRole).toString().contains(QStringLiteral("HEAD")));
+        pane.setFocus();
+        QTRY_VERIFY(filter->hasFocus());
+        for (int i = 1; i < order.size(); ++i) {
+            QTest::keyClick(order[i - 1], Qt::Key_Tab);
+            QCOMPARE(QApplication::focusWidget(), order[i]);
+        }
+        for (int i = order.size() - 1; i > 0; --i) {
+            QTest::keyClick(order[i], Qt::Key_Backtab, Qt::ShiftModifier);
+            QCOMPARE(QApplication::focusWidget(), order[i - 1]);
+        }
+        QTest::keyClick(filter, Qt::Key_Tab);
+        QTest::keyClick(group, Qt::Key_Down);
+        QCOMPARE(group->currentData().toInt(), int(Group::Staged));
+        QCOMPARE(table->model()->rowCount(), 1);
+        QTest::keyClick(group, Qt::Key_Tab);
+        QTest::keyClick(only, Qt::Key_Space);
+        QCOMPARE(table->model()->rowCount(), 0);
+        QTest::keyClick(only, Qt::Key_Space);
+        QCOMPARE(table->model()->rowCount(), 1);
+        QVERIFY(!table->selectionModel()->hasSelection());
+        QVERIFY(table->accessibleDescription().contains(QStringLiteral("已选 0")));
+        QTest::keyClick(only, Qt::Key_Tab);
+        QTest::keyClick(table, Qt::Key_Tab);
+        QCOMPARE(QApplication::focusWidget(), order[4]);
+        QTest::keyClick(order[4], Qt::Key_Tab); // No selection: skip disabled actions.
+        QVERIFY(filter->hasFocus());
+        QCOMPARE(requests, 0);
+    }
+
+    void composingFilteringAndMovingNeverOpenAnotherSelection() {
+        Pane pane;
+        pane.show();
+        pane.activateWindow();
+        QVector<Pane::TrackedFile> rows{{"one", "same"}, {QByteArray::fromHex("66ff"), "same"}, {"other", "other"}};
+        rows[0].stagedChange = rows[1].stagedChange = true;
+        QVector<QByteArray> opened;
+        int reads = 0;
+        QVERIFY(pane.offerTrackedFiles("tree", QByteArray(64, 'a'), rows,
+            [&](const Pane::Selection &, quint64, int) { ++reads; }, [](quint64) {},
+            0, "one", false, 0, {}, [&](const QByteArray &key) { opened.append(key); }));
+        auto *filter = pane.findChild<QLineEdit *>("trackedFileFilter");
+        auto *table = pane.findChild<QTableView *>("worktreeTrackedFiles");
+        auto *status = pane.findChild<QLabel *>("worktreePreviewStatus");
+        auto *inspect = pane.findChild<QPushButton *>("worktreeOpenStaged");
+        QVERIFY(filter && table && status && inspect && inspect->isEnabled());
+        filter->setFocus();
+        QTRY_VERIFY(filter->hasFocus());
+        QInputMethodEvent preedit(QStringLiteral("拼"), {});
+        QApplication::sendEvent(filter, &preedit);
+        QTest::keyClick(filter, Qt::Key_Return);
+        QTest::keyClick(filter, Qt::Key_Down);
+        QVERIFY(filter->hasFocus());
+        inspect->click();
+        QVERIFY(opened.isEmpty());
+        QInputMethodEvent commit;
+        commit.setCommitString("same");
+        QApplication::sendEvent(filter, &commit);
+        QCOMPARE(table->model()->rowCount(), 2);
+        QTest::keyClick(filter, Qt::Key_Return);
+        QVERIFY(table->hasFocus());
+        QVERIFY(opened.isEmpty());
+        QTest::keyClick(table, Qt::Key_Down);
+        QCOMPARE(table->currentIndex().data(Qt::UserRole).toByteArray(), rows[1].pathKey);
+        QTest::keySequence(table, QKeySequence(QKeySequence::SelectAll));
+        QCOMPARE(table->selectionModel()->selectedRows().size(), 2);
+        QTest::keyClick(table, Qt::Key_Return);
+        QTest::keyClick(table, Qt::Key_Space); // Cursor on row 1, only row 0 selected.
+        QCOMPARE(table->selectionModel()->selectedRows().size(), 1);
+        QVERIFY(inspect->isEnabled());
+        QTest::keyClick(table, Qt::Key_Return);
+        QVERIFY(opened.isEmpty());
+        QTest::keyClick(table, Qt::Key_Up);
+        QTest::keyClick(table, Qt::Key_Down);
+        QKeyEvent repeat(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier, {}, true);
+        QApplication::sendEvent(table, &repeat);
+        QVERIFY(opened.isEmpty());
+        QTest::keyClick(table, Qt::Key_Enter, Qt::KeypadModifier);
+        QCOMPARE(opened, QVector<QByteArray>{rows[1].pathKey});
+
+        QTest::keySequence(table, QKeySequence(QKeySequence::Find));
+        QVERIFY(filter->hasFocus() && filter->hasSelectedText());
+        QTest::keyClicks(filter, "missing");
+        QCOMPARE(table->model()->rowCount(), 0);
+        QVERIFY(!table->selectionModel()->hasSelection() && !inspect->isEnabled());
+        auto *accessible = QAccessible::queryAccessibleInterface(status);
+        QVERIFY(accessible && accessible->text(QAccessible::Name).contains(QStringLiteral("没有符合条件")));
+        QTest::keyClick(filter, Qt::Key_Return);
+        QVERIFY(filter->hasFocus());
+        QTest::keyClick(filter, Qt::Key_Escape);
+        QCOMPARE(table->model()->rowCount(), 3);
+        QVERIFY(!inspect->isEnabled());
+        QTest::keyClicks(filter, "other");
+        QTest::keyClick(filter, Qt::Key_Down);
+        QCOMPARE(table->currentIndex().data(Qt::UserRole).toByteArray(), QByteArray("other"));
+        QVERIFY(!inspect->isEnabled());
+        QTest::keyClick(table, Qt::Key_Return);
+        QCOMPARE(opened.size(), 1);
+        QCOMPARE(reads, 0);
+    }
+
+    void restoreFollowsTheIndexKeyAndTreeInsteadOfTheRow() {
+        Pane pane;
+        pane.show();
+        pane.activateWindow();
+        Pane::TrackedFile first{"a", "same"}, second{"b", "same"}, replacement{"c", "same"};
+        first.stagedChange = second.stagedChange = replacement.stagedChange = true;
+        QVector<QByteArray> opened;
+        const auto offer = [&](const QByteArray &tree, QVector<Pane::TrackedFile> files, char snapshot) {
+            return pane.offerTrackedFiles(tree, QByteArray(64, snapshot), std::move(files), {}, {},
+                0, {}, true, 0, {}, [&](const QByteArray &key) { opened.append(key); });
+        };
+        QVERIFY(offer("tree", {first, second}, 'a'));
+        auto *filter = pane.findChild<QLineEdit *>("trackedFileFilter");
+        auto *table = pane.findChild<QTableView *>("worktreeTrackedFiles");
+        auto *inspect = pane.findChild<QPushButton *>("worktreeOpenStaged");
+        QVERIFY(filter && table && inspect);
+        filter->setFocus();
+        QTRY_VERIFY(filter->hasFocus());
+        QTest::keyClicks(filter, "sam");
+        QTest::keyClick(filter, Qt::Key_Down);
+        QTest::keyClick(table, Qt::Key_Down);
+        const auto state = pane.viewState();
+        QCOMPARE(state.focus, second.pathKey);
+        QCOMPARE(state.selected, QVector<QByteArray>{second.pathKey});
+        pane.resetInventory("loading");
+        QVERIFY(offer("tree", {second, replacement}, 'b'));
+        pane.restoreView(state);
+        QVERIFY(table->hasFocus());
+        QCOMPARE(table->currentIndex().row(), 0);
+        QCOMPARE(filter->text(), QStringLiteral("sam"));
+        QTest::keyClick(table, Qt::Key_Return);
+        QCOMPARE(opened, QVector<QByteArray>{second.pathKey});
+        inspect->setFocus();
+        const auto button = pane.viewState();
+        QVERIFY(offer("tree", {first, second}, 'c'));
+        pane.restoreView(button);
+        QVERIFY(inspect->hasFocus());
+        QTest::keyClick(inspect, Qt::Key_Space);
+        QCOMPARE(opened.last(), second.pathKey);
+        QCOMPARE(opened.size(), 2);
+        QVERIFY(offer("tree", {first, replacement}, 'd'));
+        pane.restoreView(state);
+        QVERIFY(filter->hasFocus());
+        QVERIFY(!table->selectionModel()->hasSelection() && !inspect->isEnabled());
+        QVERIFY(offer("other", {first, second}, 'e'));
+        pane.restoreView(state);
+        QVERIFY(filter->text().isEmpty() && !table->selectionModel()->hasSelection());
+        second.stagedChange = false;
+        second.untracked = true;
+        QVERIFY(offer("tree", {first, second}, 'f'));
+        pane.restoreView(state);
+        QVERIFY(filter->hasFocus() && !table->selectionModel()->hasSelection());
+        QCOMPARE(opened.size(), 2);
+    }
+
+    void keyboardCancelAndBusyNeverReplayOrApplyLateResults() {
+        Pane pane;
+        pane.show();
+        pane.activateWindow();
+        Pane::TrackedFile file{"raw", "path"};
+        file.stagedChange = true;
+        QVector<quint64> requests, canceled;
+        int opened = 0;
+        QVERIFY(pane.offerTrackedFiles("tree", QByteArray(64, '1'), {file},
+            [&](const Pane::Selection &s, quint64 generation, int offset) {
+                QCOMPARE(s.pathKey, file.pathKey);
+                QCOMPARE(offset, 0);
+                requests.append(generation);
+            }, [&](quint64 generation) { canceled.append(generation); }, 0, file.pathKey,
+            false, 0, {}, [&](const QByteArray &) { ++opened; }));
+        auto *table = pane.findChild<QTableView *>("worktreeTrackedFiles");
+        auto *open = pane.findChild<QPushButton *>("worktreeOpenTracked");
+        auto *inspect = pane.findChild<QPushButton *>("worktreeOpenStaged");
+        auto *status = pane.findChild<QLabel *>("worktreePreviewStatus");
+        auto *timer = pane.findChild<QTimer *>("worktreeObservationExpiry");
+        QVERIFY(table && open && inspect && status && timer);
+        open->setFocus();
+        QTRY_VERIFY(open->hasFocus());
+        QTest::keyClick(open, Qt::Key_Space);
+        QCOMPARE(requests.size(), 1);
+        QVERIFY(!open->isEnabled() && !inspect->isEnabled());
+        table->setFocus();
+        QTest::keyClick(table, Qt::Key_Return);
+        QCOMPARE(opened, 0);
+        QTest::keyClick(table, Qt::Key_Escape);
+        QCOMPARE(canceled, requests);
+        QVERIFY(open->isEnabled() && inspect->isEnabled());
+        QTest::keyClick(open, Qt::Key_Space);
+        QCOMPARE(requests.size(), 2);
+        pane.receive({requests[0], 0, 0, 0, {}, Result::EqualBytes});
+        QVERIFY(!open->isEnabled());
+        pane.fail(requests[1], 0, Pane::Error::Busy);
+        QVERIFY(status->text().contains(QStringLiteral("占用")));
+        QCOMPARE(table->currentIndex().data(Qt::UserRole).toByteArray(), file.pathKey);
+        QCOMPARE(requests.size(), 2);
+        QTest::keyClick(open, Qt::Key_Space);
+        QCOMPARE(requests.size(), 3);
+        pane.receive({requests[2], 0, 0, 0, {}, Result::EqualBytes});
+        QCOMPARE(table->model()->index(0, 2).data().toString(), QStringLiteral("字节一致"));
+        QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
+        pane.receive({requests[2], 0, 0, 0, {}, Result::EqualBytes});
+        QCOMPARE(table->model()->index(0, 2).data().toString(), QStringLiteral("未检查"));
+        QCOMPARE(requests.size(), 3);
+        QTest::keyClick(open, Qt::Key_Space);
+        QCOMPARE(requests.size(), 4);
+        pane.fail(requests[3], 0, Pane::Error::Stale);
+        QVERIFY(!inspect->isEnabled() && !open->isEnabled());
+        QTest::keyClick(table, Qt::Key_Return);
+        QCOMPARE(opened, 0);
+        QCOMPARE(requests.size(), 4);
+    }
+
     void sameNameDeletionAndRenameStayBoundToRawPaths() {
         for (const int length : {40, 64}) {
             StagedList staged;

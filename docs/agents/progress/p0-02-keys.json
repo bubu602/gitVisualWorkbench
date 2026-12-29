@@ -1,9 +1,9 @@
 {
   "base": "6d5df02685cfd6d43622dd664b4bfcc294e51e035ce8394545c7bfcac9b665e2",
-  "done": "文件状态页已接入双向 Tab、查找、筛选框进入列表、空格改选、单一当前暂存路径回车查看、Esc 清除筛选或取消读取。新增输入法组合保护、读屏描述和按工作树及原始路径恢复焦点，保留现有只读限制。",
-  "tested": "已核对变更范围，尚未编译及运行测试。",
-  "next": "在 WorkspaceTest.cpp 补充 Qt 键盘、同名路径、筛选隐藏、锁、取消和迟到响应场景，再集中构建验证。",
+  "done": "文件状态页已接入双向 Tab、查找、筛选框进入列表、空格改选、单一当前暂存路径回车查看、Esc 清除筛选或取消读取。新增输入法组合保护、读屏描述和按工作树及原始路径恢复焦点，保留现有只读限制。 WorkspaceTest 已增加正反向焦点、中文输入法、同名不同原始键、空筛选、取消、占用、过期和迟到回包测试。",
+  "tested": "Windows x64，Qt 6.12.1 offscreen，MinGW GCC 14.2.0，Release。cmake --build build --config Release --target workspace_test 和 ctest --test-dir build -C Release -R ^workspace$ --output-on-failure 通过（1/1）。尚未运行主窗口流程及其他平台。",
+  "next": "按授权快进 dev 后，p0-02-flow 使用真实 MainWindow、私有管道与临时仓库串联键盘操作、锁重查、快照失效与返回，再统一执行三平台 CI。",
   "owner": "codex",
   "claim": "f2fc87293dad4768",
-  "state": "active"
+  "state": "review"
 }
