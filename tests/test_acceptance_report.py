@@ -66,15 +66,17 @@ class AcceptanceReportTests(unittest.TestCase):
                                fixture(), fixture(commits=1_000_000))
         self.assertTrue(summary["passed"])
         rows = summary["reports"]
-        self.assertCountEqual([(r["platform"], r["arch"], r["commits"]) for r in rows], [
-            ("Windows", "x86_64", 20_000), ("macOS", "arm64", 100_000),
-            ("Linux", "x86_64", 20_000), ("Linux", "x86_64", 1_000_000)])
+        self.assertEqual([(r["platform"], r["arch"], r["commits"]) for r in rows], [
+            ("Linux", "x86_64", 20_000), ("Linux", "x86_64", 1_000_000),
+            ("Windows", "x86_64", 20_000), ("macOS", "arm64", 100_000)])
+        self.assertEqual([r["source"] for r in rows], [3, 4, 1, 2])
         first, repeat = rows[0]["runs"]
         self.assertEqual([first["round"], repeat["round"]], ["first", "repeat"])
         self.assertEqual(first["history_p95_us"], dict(
             context_before=23, index_verify_before=0, lease_begin=0, git_query=46,
             index_verify_after=0, context_after=0, lease_finish=0, decode=1, total=71))
         self.assertEqual(repeat["history_p95_us"]["git_query"], 56)
+        self.assertEqual(first["page_request_p95_ms"], 24)
         self.assertEqual(first["heartbeat_phases"], ["history_paging", "transition"])
         self.assertEqual(first["heartbeat_max_ms"], 81)  # The 95 ms tail is not a sample.
         self.assertEqual(first["draft_ms"]["unstage_partial"], 400)
@@ -94,6 +96,53 @@ class AcceptanceReportTests(unittest.TestCase):
             self.assertFalse(by_input[index]["passed"])
         self.assertTrue(by_input[3]["passed"])
         self.assertFalse(self.collect(fixture(), fixture())["passed"])
+
+    def test_unsampled_values_differ_from_failure_and_zero(self):
+        data = fixture()
+        del data["repository_unchanged"]
+        data["install_uninstall_verified"] = False
+        data["runs"][0]["request_ms"]["unstage_partial"] = 0
+        del data["runs"][0]["request_ms"]["unstage_full"]
+        data["runs"].pop()
+        result = self.collect(data)["reports"][0]
+        self.assertFalse(result["passed"])
+        self.assertIsNone(result["repository_unchanged"])
+        self.assertIs(result["install_uninstall_verified"], False)
+        self.assertEqual(result["runs"][0]["draft_ms"]["unstage_partial"], 0)
+        self.assertIsNone(result["runs"][0]["draft_ms"]["unstage_full"])
+        self.assertIsNone(result["runs"][1])
+
+    def test_raw_pages_are_authoritative_even_with_a_cached_summary(self):
+        data = fixture()
+        first = data["runs"][0]
+        cached = report.history_phase_summary(first["history_phase_us"])
+        first["history_phase_summary_us"] = cached
+        self.assertTrue(self.collect(data)["passed"])
+        cached["decode"]["p95"] = True  # Equal to 1 numerically but not a measurement.
+        self.assertFalse(self.collect(data)["passed"])
+        cached["decode"]["p95"] = 1
+        cached["total"]["p95"] = 700
+        result = self.collect(data)["reports"][0]
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["runs"][0]["history_p95_us"]["total"], 71)
+        del first["history_phase_us"]
+        result = self.collect(data)["reports"][0]
+        self.assertFalse(result["passed"])
+        self.assertIsNone(result["runs"][0]["history_p95_us"])
+
+    def test_uninstaller_details_cannot_contradict_success(self):
+        data = fixture("Windows-11", "AMD64")
+        good = dict(launcher_exit=0, active_observed=0, observed_children=1, elapsed_ms=17,
+                    remaining_count=0, remaining_sample=[])
+        data["uninstall"] = good
+        self.assertTrue(self.collect(data)["passed"])
+        for key, value in (("launcher_exit", 1), ("active_observed", True), ("remaining_count", 2),
+                           ("remaining_sample", ["私有目录"]), ("elapsed_ms", "17")):
+            with self.subTest(field=key):
+                data["uninstall"] = {**good, key: value}
+                result = self.collect(data)["reports"][0]
+                self.assertFalse(result["passed"])
+                self.assertIs(result["install_uninstall_verified"], False)
 
     def test_incomplete_or_contradictory_evidence(self):
         for key in ("repository_unchanged", "install_uninstall_verified", "passed", "os", "arch", "commits"):
@@ -127,6 +176,7 @@ class AcceptanceReportTests(unittest.TestCase):
             lambda r: r["event_loop_gap_by_phase"]["startup"].update(samples=False),
             lambda r: r.update(event_loop_tail_ms=-1),
             lambda r: r["request_ms"].pop("unstage_partial"),
+            lambda r: r["request_ms"].pop("page_2400"),
             lambda r: r["request_ms"].update(unstage_full="12"),
             lambda r: r["request_ms"].update(unstage_preview=True),
             lambda r: r["request_ms"].update(workspace_inspect=-1),
@@ -134,6 +184,7 @@ class AcceptanceReportTests(unittest.TestCase):
             lambda r: r.update(peak_sampled_tree_mib=True),
             lambda r: r.update(peak_sampled_tree_mib=1024.01),
             lambda r: r.update(peak_sampled_tree_mib=float("inf")),
+            lambda r: r.update(peak_sampled_ui_core_mib=900),
             lambda r: r.update(elapsed_wall_ms="2400"),
         ):
             with self.subTest(line=change.__code__.co_firstlineno):
@@ -168,6 +219,13 @@ class AcceptanceReportTests(unittest.TestCase):
                 self.assertNotIn(needle, result.stdout + result.stderr)
             for needle in ("Linux", "P95", "µs", "ms", "MiB", "缺失", "首次", "重复"):
                 self.assertIn(needle, result.stdout)
+
+    def test_invalid_arguments_do_not_echo_paths(self):
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error), self.assertRaises(SystemExit) as exit_info:
+            report.main(["report.json", "--private-path"])
+        self.assertEqual(exit_info.exception.code, 2)
+        self.assertNotIn("private-path", error.getvalue())
 
 
 if __name__ == "__main__":

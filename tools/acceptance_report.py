@@ -80,8 +80,9 @@ def _millis(value):
 
 def _consistent_summary(saved, computed):
     # True == 1 in Python. Equality alone would accept malformed evidence.
-    return (saved == computed and all(type(value) in (int, float)
-            for row in saved.values() for value in row.values()))
+    return saved == computed and all(
+        type(value) in (int, float) for row in saved.values() for value in row.values()
+    )
 
 
 def summarize_run(run, label, count, issues):
@@ -94,7 +95,7 @@ def summarize_run(run, label, count, issues):
             issues.append(f"{label}.{field}")
         return condition
 
-    check(run.get("passed") is True, "passed")
+    check(run.get("passed") is True and "error" not in run, "passed")
     check(run.get("phase") == "staged_workspace_stale", "phase")
     checked = run.get("index_commit_count")
     check(_integer(checked) and checked == count, "index_commit_count")
@@ -149,12 +150,29 @@ def summarize_run(run, label, count, issues):
         peak = None
     for key in ("peak_sampled_ui_core_mib", "peak_sampled_other_children_mib"):
         value = run.get(key)
-        check(type(value) in (int, float) and peak is not None and 0 <= value <= peak, key)
+        check(type(value) in (int, float) and 0 <= value <= 1024 and (peak is None or value <= peak), key)
     return {
         "round": label, "elapsed_wall_ms": wall, "history_p95_us": p95,
         "page_request_p95_ms": request_p95, "heartbeat_max_ms": maximum,
         "heartbeat_phases": phases, "draft_ms": draft, "peak_sampled_tree_mib": peak,
     }
+
+
+def _evidence(data, key):
+    # Absent or malformed evidence is unknown, distinct from an explicit failure.
+    value = data.get(key)
+    return value if type(value) is bool else None
+
+
+def _uninstalled(cleanup):
+    # NSIS additionally reports the launcher and any remaining product files.
+    # Never copy sample names or process data into the output.
+    return (isinstance(cleanup, dict)
+            and all(_integer(cleanup.get(k)) and cleanup[k] == 0
+                    for k in ("launcher_exit", "active_observed", "remaining_count"))
+            and _integer(cleanup.get("observed_children"))
+            and _integer(cleanup.get("elapsed_ms"))
+            and cleanup.get("remaining_sample") == [])
 
 
 def summarize(data, source):
@@ -175,13 +193,12 @@ def summarize(data, source):
     for key in ("error", "cleanup_error"):
         if key in data:
             issues.append(key)
-    if "uninstall" in data:
-        evidence = data["uninstall"]
-        if (not isinstance(evidence, dict) or
-                not all(_integer(evidence.get(key)) and evidence[key] == 0
-                        for key in ("launcher_exit", "active_observed", "remaining_count")) or
-                evidence.get("remaining_sample") != []):
-            issues.append("uninstall")
+    verified = _evidence(data, "install_uninstall_verified")
+    if "uninstall" in data and not _uninstalled(data["uninstall"]):
+        issues.append("uninstall")
+        verified = False
+    if "cleanup_error" in data:
+        verified = False
     runs = data.get("runs")
     if not isinstance(runs, list):
         runs = []
@@ -191,8 +208,8 @@ def summarize(data, source):
                for i, label in enumerate(ROUNDS)]
     return {
         "source": source, "platform": system, "arch": arch, "commits": count,
-        "repository_unchanged": data.get("repository_unchanged") is True,
-        "install_uninstall_verified": data.get("install_uninstall_verified") is True and "uninstall" not in issues,
+        "repository_unchanged": _evidence(data, "repository_unchanged"),
+        "install_uninstall_verified": verified,
         "runs": samples, "issues": issues,
     }
 
@@ -205,6 +222,7 @@ def collect(paths):
             data = read_report(path)
         except (OSError, ValueError, RecursionError, OverflowError):
             row = {"source": number, "platform": None, "arch": None, "commits": None,
+                   "repository_unchanged": None, "install_uninstall_verified": None,
                    "runs": [], "issues": ["unreadable_report"]}
         else:
             row = summarize(data, number)
@@ -215,6 +233,8 @@ def collect(paths):
         if all(key) and counts[key] > 1:
             row["issues"].append("duplicate_report")
         row["passed"] = not row["issues"]
+    reports.sort(key=lambda r: (r["platform"] is None, r["platform"], r["arch"] or "",
+                                r["commits"] or 0, r["source"]))
     return {"passed": bool(reports) and all(row["passed"] for row in reports), "reports": reports}
 
 
@@ -226,8 +246,8 @@ def display(result):
         state = "通过" if item["passed"] else "未通过"
         print(f'#{item["source"]}  {value(item["platform"])} / {value(item["arch"])}  '
               f'{value(item["commits"])} 条提交  {state}')
-        repository = "未变" if item.get("repository_unchanged") else "未证实"
-        removal = "通过" if item.get("install_uninstall_verified") else "未证实"
+        repository = {True: "未变", False: "未通过", None: "缺失"}[item["repository_unchanged"]]
+        removal = {True: "通过", False: "未通过", None: "缺失"}[item["install_uninstall_verified"]]
         print(f"  仓库完整性 {repository}    安装与卸载 {removal}")
         for label, run in zip(("首次", "重复"), item["runs"]):
             if run is None:
@@ -247,9 +267,16 @@ def display(result):
             print("  需核对  " + ", ".join(item["issues"]))
 
 
+class _Arguments(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's default diagnostic can echo file names or other input.
+        self.print_usage(sys.stderr)
+        self.exit(2, "请提供本地 JSON 文件。文件名以减号开头时请先加 --。\n")
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="acceptance_report.py", description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = _Arguments(prog="acceptance_report.py", description=__doc__,
+                        formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("reports", type=Path, nargs="+", help="本地安装验收 report.json 文件")
     parser.add_argument("--json", action="store_true", help="输出脱敏 JSON，缺失指标使用 null")
     args = parser.parse_args(argv)

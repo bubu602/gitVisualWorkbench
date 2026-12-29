@@ -1,9 +1,9 @@
 {
   "base": "2bacf76cafa785eb183fb572ff22e54a3e0bfa08a8aae6c752f7c992638f539c",
-  "done": "新增标准库离线报告工具和合成用例，支持文本和 --json。每份输入按平台、架构、提交量、首次和重复轮次分别显示分页请求 P95（ms）、9 个核心阶段 P95（µs）、心跳峰值与并列阶段、草稿核对及进程树抽样峰值。复用现有验收的原始分页和心跳校验，保留重复报告并标记冲突，不输出路径或原始日志。",
-  "tested": "Windows Python 3.15，本地运行 python3.15.exe -m unittest discover -s tests -p test_acceptance_report.py，6 项测试通过。另用 CI #45 的 Windows 和 Linux 两轮脱敏指标比对，重算的核心 P95、心跳峰值及草稿耗时与原报告一致。",
-  "next": "细化缺失与失败的区别，补齐重复数据、已汇总指标冲突和卸载证据异常的用例，再交付独立任务分支。",
+  "done": "新增标准库离线报告工具和合成用例，支持文本和 --json。按平台、架构、提交量、首次和重复轮次区分分页请求 P95（ms）、9 个核心阶段 P95（µs）、最大心跳归属、草稿核对和进程树峰值。复用原始分页与心跳校验，区分缺失与明确失败，拒绝重复报告和矛盾的卸载证据，不输出敏感路径或日志。",
+  "tested": "Windows x64 Python 3.15.2，python3.15.exe -m unittest discover -s tests -p test_acceptance_report.py 通过 10 组。用 CI #45 的 Windows 和 Linux 脱敏数据比对两轮核心 P95、心跳峰值和草稿耗时，与原报告一致。未运行本任务的 macOS 验收。",
+  "next": "按最新授权与现有 ci/native 及平台调整一起整合。Windows、Linux 构建和安装验收通过后，将同一候选快进到 dev。macOS 推迟到独立回归。",
   "owner": "codex",
   "claim": "a4cecc28d1b782c9",
-  "state": "active"
+  "state": "review"
 }
