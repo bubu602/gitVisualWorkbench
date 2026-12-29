@@ -53,6 +53,23 @@ class LinuxAuditTest(unittest.TestCase):
             self.audit("libQt6XcbQpa.so.6 => /usr/lib/libQt6XcbQpa.so.6 (0x1)")
         self.audit(f"libQt6XcbQpa.so.6 => {self.root}/lib/libQt6XcbQpa.so.6 (0x1)")
 
+    def test_extracted_root_and_extra_plugin_share_private_dependency_gate(self):
+        self.plugin.touch()
+        offscreen = self.plugin.with_name("libqoffscreen.so")
+        offscreen.touch()
+        seen = []
+        def ldd(args, **_):
+            binary = args[1];seen.append(binary)
+            line = f"libQt6Core.so.6 => {self.root}/lib/libQt6Core.so.6 (0x1)"
+            return SimpleNamespace(stdout=line.encode())
+        with patch.object(package_smoke, "execute", side_effect=ldd):
+            package_smoke.audit_linux(self.exe, {}, install_root=self.root, extra_plugins=(offscreen,))
+            self.assertIn(offscreen, seen)
+            offscreen.unlink()
+            outside = self.root.parent / "outside2";outside.touch();offscreen.symlink_to(outside)
+            with self.assertRaisesRegex(RuntimeError, "missing bundled requested platform plugin"):
+                package_smoke.audit_linux(self.exe, {}, install_root=self.root, extra_plugins=(offscreen,))
+
 
 if __name__ == "__main__":
     unittest.main()

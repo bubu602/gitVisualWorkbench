@@ -174,7 +174,7 @@ jobs:
           cache: false
       - name: Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev ninja-build libgl1-mesa-dev libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev ninja-build patchelf libgl1-mesa-dev libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
       - name: macOS build dependencies
         if: runner.os == 'macOS'
         run: brew install protobuf ninja

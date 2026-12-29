@@ -79,7 +79,7 @@ cmake --build build --config Release
 cpack --config build/CPackConfig.cmake -C Release -B dist
 ```
 
-平台打包工具需另外准备（例如 NSIS、Xcode 命令行工具或 dpkg）。详细口径、安装命令与尚未验收的边界见 [P0 验收计划](docs/P0-Acceptance.md)。[CI #12](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51809529962) 的三个预览包已通过独立安装、只读查询和卸载；后续版本必须重新验收。
+平台打包工具需另外准备（例如 NSIS、Xcode 命令行工具或 Linux 的 dpkg 与 patchelf）。Linux 开发机可用 `python3 tools/verify_linux_preview.py dist/GitDock-0.1.0-preview-Linux-x86_64.deb` 进行无 sudo 的独立解包、运行库检查及 Xvfb 试运行（需 Xvfb 和 Python psutil；不代替独立安装/卸载矩阵）。受限环境无法创建 X11 套接字时可显式追加 `--offscreen`，只证明无头运行，不计作真实 XCB 显示或安装验收。详细口径、安装命令与尚未验收的边界见 [P0 验收计划](docs/P0-Acceptance.md)。[CI #12](https://github.com/bubu602/gitVisualWorkbench/actions/runs/51809529962) 的三个预览包已通过独立安装、只读查询和卸载；后续版本必须重新验收。
 
 新增实验性 [私有历史索引](docs/P0-HistoryIndex.md)：提交历史页可主动建立独立临时索引、加速固定范围的分页，不改原仓库。CI #18 已在三平台通过百万样例安装/读/卸载矩阵，后续安全强化版本仍待完整重验。
 

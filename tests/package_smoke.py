@@ -110,12 +110,15 @@ def make_fixture(root, git, count, env):
     (root / "中文 untracked.txt").write_bytes(b"must survive\n")
     assert int(call("rev-list", "--count", "HEAD", capture=True).stdout) == count
 
-def audit_linux(exe, env):
-    install_root = Path("/opt/gitdock-preview")
+def audit_linux(exe, env, install_root=None, extra_plugins=()):
+    install_root = (install_root if install_root is not None else Path("/opt/gitdock-preview")).resolve()
     xcb = install_root / "plugins/platforms/libqxcb.so"
     if not xcb.is_file() or not xcb.resolve().is_relative_to(install_root):
         raise RuntimeError("missing bundled Qt xcb platform plugin")
-    for binary in (exe, exe.with_name("gitdock-core"), xcb):
+    for plugin in extra_plugins:
+        if not plugin.is_file() or not plugin.resolve().is_relative_to(install_root):
+            raise RuntimeError("missing bundled requested platform plugin")
+    for binary in (exe, exe.with_name("gitdock-core"), xcb, *extra_plugins):
         deps = execute(["ldd", binary], capture=True, env=env).stdout.decode()
         if "not found" in deps:
             raise RuntimeError(f"missing runtime library: {deps}")
