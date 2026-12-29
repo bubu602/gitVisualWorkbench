@@ -13,7 +13,7 @@ use gitdock_core::{
 };
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, collections::BTreeMap, fs::{self, File, OpenOptions}, io::{Cursor, Write}, path::{Path, PathBuf},
-    process::{Command, Stdio}};
+    process::{Command, Stdio}, rc::Rc};
 
 const FILE: &str = "focus.txt";
 const ORIGINAL: &[u8] = b"head first\nmiddle\nhead last\n";
@@ -120,11 +120,51 @@ fn observe(root: &Path) -> Image {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwapAfter { Import, Index, Worktree, ReadBack }
+
+#[derive(Default)]
+struct RestoreTrace {
+    import: Cell<u32>,
+    index: Cell<u32>,
+    worktree: Cell<u32>,
+    read_back: Cell<u32>,
+}
+
 struct NewRepository {
     root: PathBuf,
     bundle: Option<tempfile::NamedTempFile>,
     fail_path: Option<&'static [u8]>,
     diverge: bool,
+    seal: [u8; 32],
+    swap_after: Option<SwapAfter>,
+    trace: std::rc::Rc<RestoreTrace>,
+}
+
+fn directory_seal(path: &Path) -> Result<[u8; 32]> {
+    let meta = fs::symlink_metadata(path).map_err(|_| Error::Unverified)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() { return Err(Error::Unverified); }
+    let mut digest = Sha256::new();
+    digest.update(path.as_os_str().as_encoded_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        digest.update(meta.dev().to_le_bytes());
+        digest.update(meta.ino().to_le_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        digest.update(meta.volume_serial_number().unwrap_or(0).to_le_bytes());
+        digest.update(meta.file_index().unwrap_or(0).to_le_bytes());
+    }
+    Ok(digest.finalize().into())
+}
+
+fn replace_destination(root: &Path) {
+    let displaced = root.with_extension("replaced");
+    fs::rename(root, &displaced).unwrap();
+    fs::create_dir(root).unwrap();
 }
 
 impl NewRepository {
@@ -134,12 +174,20 @@ impl NewRepository {
             return Err(Error::Unsupported);
         }
         init(root, if format == ObjectFormat::Sha1 { "sha1" } else { "sha256" });
-        Ok(Self { root: root.to_owned(), bundle: None, fail_path: None, diverge: false })
+        Ok(Self {
+            root: root.to_owned(), bundle: None, fail_path: None, diverge: false,
+            seal: directory_seal(root)?, swap_after: None, trace: std::rc::Rc::new(RestoreTrace::default()),
+        })
+    }
+
+    fn maybe_swap(&self, stage: SwapAfter) {
+        if self.swap_after == Some(stage) { replace_destination(&self.root); }
     }
 }
 
 impl RestoreTarget for NewRepository {
     fn identity(&self) -> Result<(Key, Key)> {
+        if directory_seal(&self.root)? != self.seal { return Err(Error::Unverified); }
         let repo = digest(self.root.as_os_str().as_encoded_bytes());
         Ok((repo, Image::tree_key(repo, self.root.to_str().unwrap())))
     }
@@ -157,6 +205,8 @@ impl RestoreTarget for NewRepository {
         let path = file.into_temp_path();
         git(&self.root, &["bundle", "unbundle", path.to_str().unwrap()]);
         git(&self.root, &["update-ref", "refs/heads/main", std::str::from_utf8(head_oid).unwrap()]);
+        self.trace.import.set(self.trace.import.get() + 1);
+        self.maybe_swap(SwapAfter::Import);
         Ok(())
     }
 
@@ -166,20 +216,32 @@ impl RestoreTarget for NewRepository {
         if hash(&self.root, data, true) != entry.oid { return Err(Error::Unverified); }
         let oid = std::str::from_utf8(&entry.oid).unwrap();
         git(&self.root, &["update-index", "--add", "--cacheinfo", &format!("100644,{oid},{name}")]);
+        self.trace.index.set(self.trace.index.get() + 1);
+        self.maybe_swap(SwapAfter::Index);
         Ok(())
     }
 
     fn create_worktree(&mut self, entry: &WorktreeEntry, data: Option<&[u8]>) -> Result<()> {
         if self.fail_path == Some(entry.path_key.as_slice()) { return Err(Error::Unverified); }
         let name = std::str::from_utf8(&entry.path_key).unwrap();
-        if !matches!(name, FILE | "other" | "loose") { return Err(Error::Unsupported); }
+        if !matches!(name, FILE | "other" | "loose" | "empty") { return Err(Error::Unsupported); }
         persist(&self.root.join(name), data.ok_or(Error::Unsupported)?);
+        self.trace.worktree.set(self.trace.worktree.get() + 1);
+        self.maybe_swap(SwapAfter::Worktree);
         Ok(())
     }
 
     fn read_back(self) -> Result<Image> {
+        self.trace.read_back.set(self.trace.read_back.get() + 1);
+        if directory_seal(&self.root)? != self.seal { return Err(Error::Unverified); }
         if self.diverge { fs::write(self.root.join("loose"), b"late change").unwrap(); }
-        Ok(observe(&self.root))
+        let image = observe(&self.root);
+        if self.swap_after == Some(SwapAfter::ReadBack) {
+            replace_destination(&self.root);
+            return Err(Error::Unverified);
+        }
+        if directory_seal(&self.root)? != self.seal { return Err(Error::Unverified); }
+        Ok(image)
     }
 }
 
@@ -210,6 +272,7 @@ impl Fixture {
         fs::write(source.join(FILE), LIVE).unwrap();
         fs::write(source.join("other"), b"outside worktree\n").unwrap();
         fs::write(source.join("loose"), b"untracked\0bytes").unwrap();
+        fs::write(source.join("empty"), b"").unwrap();
         let database = vault.join("tasks.sqlite");
         Ledger::create_private(&database).unwrap();
         Self { _temp: temp, source, vault, database, publications: Cell::new(0) }
@@ -650,4 +713,77 @@ fn process_exit_after_index_rename_is_recovered_without_republication() {
     assert_eq!(fs::read(f.source.join(".git/index")).unwrap(), index);
     assert_eq!(fs::read(f.source.join(FILE)).unwrap(), LIVE);
     assert_eq!(f.publications.get(), 0);
+}
+
+#[test]
+fn destination_identity_change_stops_later_restore_writes() {
+    for format in ["sha1", "sha256"] {
+        let f = Fixture::new(format);
+        let before = observe(&f.source);
+        assert!(before.files.iter().any(|entry| entry.path_key == b"empty" &&
+            entry.content.as_ref().is_some_and(|content| content.length == 0)));
+        assert_eq!(fs::read(f.source.join(FILE)).unwrap(), LIVE);
+        assert_eq!(git(&f.source, &["show", ":focus.txt"]), STAGED);
+        let review = f.review(&before, Intent::Stage, 7);
+        let mut archive = f.backup(&review, &before);
+        let seal = archive.initial_report().manifest_digest;
+        let original = fs::read(f.archive_path(review.plan_key())).unwrap();
+        let source_index = fs::read(f.source.join(".git/index")).unwrap();
+
+        for (stage, name) in [
+            (SwapAfter::Import, "import"),
+            (SwapAfter::Index, "index"),
+            (SwapAfter::Worktree, "worktree"),
+            (SwapAfter::ReadBack, "readback"),
+        ] {
+            let root = f.vault.join(format!("swap-{name}"));
+            let trace = Rc::new(RestoreTrace::default());
+            let result = restore_independent(&mut archive, seal, |fmt, os| {
+                let mut target = NewRepository::create(&root, fmt, os)?;
+                target.swap_after = Some(stage);
+                target.trace = Rc::clone(&trace);
+                Ok(target)
+            }, || false);
+            assert!(matches!(result, Err(Error::Unverified)), "{format} {name}");
+            assert_eq!(trace.import.get(), 1, "{format} {name}");
+            match stage {
+                SwapAfter::Import => {
+                    assert_eq!((trace.index.get(), trace.worktree.get(), trace.read_back.get()), (0, 0, 0));
+                }
+                SwapAfter::Index => {
+                    assert!(trace.index.get() >= 1);
+                    assert_eq!((trace.worktree.get(), trace.read_back.get()), (0, 0));
+                }
+                SwapAfter::Worktree => {
+                    assert!(trace.worktree.get() >= 1);
+                    assert_eq!(trace.read_back.get(), 0);
+                }
+                SwapAfter::ReadBack => {
+                    assert_eq!(trace.read_back.get(), 1);
+                }
+            }
+            assert!(matches!(restore_independent(&mut archive, seal,
+                |fmt, os| NewRepository::create(&root, fmt, os), || false), Err(Error::Busy)));
+        }
+
+        let missing = f.vault.join("missing-id");
+        assert!(matches!(restore_independent(&mut archive, seal, |fmt, os| {
+            let target = NewRepository::create(&missing, fmt, os)?;
+            fs::remove_dir_all(&missing).unwrap();
+            Ok(target)
+        }, || false), Err(Error::Unverified)));
+
+        assert_eq!(fs::read(f.archive_path(review.plan_key())).unwrap(), original);
+        assert_eq!(fs::read(f.source.join(".git/index")).unwrap(), source_index);
+        assert_eq!(observe(&f.source).index_image, before.index_image);
+        assert!(f.ledger().unresolved(before.repository, 0, 100).unwrap().is_empty());
+        assert_eq!(f.publications.get(), 0);
+
+        let fresh = f.vault.join("fresh-after-swap");
+        let restored = Fixture::restore(&mut archive, &fresh);
+        assert_eq!(restored.image().files, before.files);
+        assert_eq!(fs::read(fresh.join("empty")).unwrap(), b"");
+        assert_eq!(fs::read(fresh.join(FILE)).unwrap(), LIVE);
+        git(&fresh, &["fsck", "--full", "--strict"]);
+    }
 }
