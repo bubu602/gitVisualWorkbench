@@ -120,7 +120,7 @@
     "id": "p0-02-flow",
     "title": "在真实桌面流程中串联筛选、锁重查和键盘返回",
     "needs": ["p0-02-keys"],
-    "write": ["desktop/tests/WorkspaceFlowTest.cpp", "desktop/src/Workspace.cpp", "desktop/src/WorktreePreviewPane.cpp"],
+    "write": ["desktop/tests/WorkspaceFlowTest.cpp", "desktop/src/MainWindow.cpp", "desktop/src/Workspace.cpp", "desktop/src/WorktreePreviewPane.cpp"],
     "read": ["docs/design/qa/flows.md", "docs/P0-SelectedLines.md", "desktop/tests/WorkspaceTest.cpp"],
     "next": "复用 WorkspaceFlowTest 的 MainWindow、私有管道和可丢弃仓库，以键盘驱动从文件清单进入暂存差异、遇锁重查、返回和刷新。",
     "accept": [
