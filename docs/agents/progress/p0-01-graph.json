@@ -1,0 +1,9 @@
+{
+  "base": "2bacf76cafa785eb183fb572ff22e54a3e0bfa08a8aae6c752f7c992638f539c",
+  "done": "构造 10 个提交的多父、交叉合并和多根历史，按 SHA-1 和 SHA-256 完整对象 ID 各验证 512 种分页，逐行核对节点、连线和顺序。覆盖 200 条分页、5,000 行和 32 车道上限、两种超限降级、重置及选区。HistoryModel::append 按核心完整 ID 和子先父后的拓扑顺序整批校验，失败不插入或更改车道。未修改布局算法、Git 读取或协议。",
+  "tested": "Windows x64，Qt 6.12.1 offscreen，MinGW GCC 14.2.0，Ninja Release。首轮 18 例错误批次未被拒绝，修复并补充首批格式测试后，cmake --build build --config Release --target history_model_test 和 ctest --test-dir build -C Release -R ^history_model$ --output-on-failure 通过（1/1，QtTest 39 通过含初始化和清理，0 失败，0 跳过）。未跑本任务的其他平台 CI 或安装验收。",
+  "next": "按用户要求仅交付任务分支，待后续统一整合，未单独触发 CI。集成者核对最新 dev 和本分支差异，复核 HistoryModel::append、分页与超限恢复用例后，随完整模块统一进行跨平台构建。",
+  "owner": "codex",
+  "claim": "8a6d038e5c0cf787",
+  "state": "review"
+}

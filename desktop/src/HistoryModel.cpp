@@ -6,6 +6,11 @@
 #include <algorithm>
 namespace {
 QString s(const std::string &value) { return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size())); }
+bool validOid(const std::string &value, std::size_t width) {
+    return value.size() == width && std::all_of(value.begin(), value.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
 QColor color(int lane) {
     static const QColor colors[] = {QColor("#164FEB"), QColor("#099A8C"), QColor("#8F4AE8"),
         QColor("#E47D18"), QColor("#C53769"), QColor("#347891")};
@@ -85,15 +90,26 @@ GraphRow HistoryModel::layout(const gitdock::v1::Revision &r) {
     return row;
 }
 bool HistoryModel::append(const gitdock::v1::HistoryBatch &batch) {
-    // Reject duplicate/oversized batch atomically; don't corrupt topology on bad input.
+    // Check the entire page before notifying views or changing pending lanes.
     if (batch.revisions_size() > 200 || rows_.size() + batch.revisions_size() > Limit) return false;
-    QSet<QString> next;
-    for (const auto &r : batch.revisions()) {
-        const auto oid = s(r.oid());
-        if (oid.isEmpty() || seen_.contains(oid) || next.contains(oid)) return false;
-        next.insert(oid);
-    }
     if (batch.revisions_size() == 0) return true;
+    const auto width = rows_.isEmpty() ? batch.revisions(0).oid().size() : rows_.first().oid().size();
+    if (width != 40 && width != 64) return false;
+    QSet<QString> next;
+    next.reserve(batch.revisions_size());
+    for (const auto &r : batch.revisions()) {
+        if (!validOid(r.oid(), width)) return false;
+        const auto oid = s(r.oid());
+        if (seen_.contains(oid) || next.contains(oid)) return false;
+        next.insert(oid);
+        // Git's --topo-order puts each child before its parents. A parent
+        // already emitted (or the row itself) would create a phantom lane.
+        for (const auto &p : r.parents()) {
+            if (!validOid(p, width)) return false;
+            const auto parent = s(p);
+            if (seen_.contains(parent) || next.contains(parent)) return false;
+        }
+    }
     int start = rows_.size();
     beginInsertRows({}, start, start + batch.revisions_size() - 1);
     for (const auto &r : batch.revisions()) { graph_.append(layout(r)); rows_.append(r); }
