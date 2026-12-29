@@ -1,19 +1,19 @@
 name: GitDock P0 build and tests
 on:
   push:
-    # Explicitly advance ci/native for one full run without enabling every dev push.
-    branches: [main, ci/linux-fast, ci/native]
+    # Only an explicit push to ci/macos opts into the separate macOS regression.
+    branches: [main, ci/linux-fast, ci/native, ci/macos]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Native build and acceptance, or Linux core feedback only'
+        description: 'Windows and Linux build and acceptance, or Linux core feedback only'
         type: choice
         default: native
         options: [native, linux-fast]
       fixture_commits:
-        description: 'Synthetic history size for native acceptance. Select all for the formal gate.'
+        description: 'Synthetic history size for Windows and Linux acceptance'
         type: choice
         default: '20000'
         options: ['20000', '100000', '1000000', 'all']
@@ -104,7 +104,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        # Select hosts before expanding jobs. Automatic builds never queue a Mac.
+        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/ci/macos' && '["macos-15"]' || '["ubuntu-24.04","windows-2025"]') }}
     runs-on: ${{ matrix.os }}
     # Allow a cold Windows dependency build, but keep Linux/macOS bounded.
     timeout-minutes: ${{ matrix.os == 'windows-2025' && 45 || 30 }}
@@ -155,6 +156,7 @@ jobs:
           python tests/verify_staged_isolation.py
           python tests/verify_object_preview.py
           python tests/verify_smoke_diagnostics.py
+          python -m unittest discover -s tests -p test_acceptance_report.py
           python tests/verify_worktree_attributes.py
           python tests/verify_worktree_raw_policy.py
           python tests/verify_staged_preview.py
@@ -267,14 +269,16 @@ jobs:
   installed-preview:
     needs: test
     # Even if one package fails, verify the available packages on the other platforms.
-    # Linux and Windows keep one job per selected scale. macOS scales share one runner below.
-    if: ${{ always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped' }}
+    # The macOS regression produces no Linux or Windows packages.
+    if: >-
+      always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped' &&
+      (github.event_name != 'push' || github.ref != 'refs/heads/ci/macos')
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025]
         # One set of native packages, independent size-specific installation jobs.
-        # Unlabeled PRs/main keep the normal 20k smoke; the label opts into the full gate.
+        # The performance label opts Windows and Linux into all three scales.
         fixture_commits: ${{ github.event_name == 'workflow_dispatch' && inputs.fixture_commits == 'all' && fromJSON('["20000","100000","1000000"]') || github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.fixture_commits)) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'p0-performance-gate') && fromJSON('["20000","100000","1000000"]') || fromJSON('["20000"]')) }}
     name: installed-preview (${{ matrix.os }}, ${{ matrix.fixture_commits }} commits)
     runs-on: ${{ matrix.os }}
@@ -311,15 +315,12 @@ jobs:
           retention-days: 30
   installed-preview-macos:
     needs: test
-    # One macos-15 runner runs the selected scales in sequence so concurrent
-    # macOS acceptance jobs cannot starve each other while waiting for a machine.
-    if: ${{ always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped' }}
+    # One separate runner checks all three scales against the same DMG.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/macos' && needs.test.result == 'success'
     name: installed-preview (macos-15)
     runs-on: macos-15
     # Allow three 20-minute scales plus download and report upload.
     timeout-minutes: 65
-    env:
-      FIXTURE_COMMITS_JSON: ${{ toJSON(github.event_name == 'workflow_dispatch' && inputs.fixture_commits == 'all' && fromJSON('["20000","100000","1000000"]') || github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.fixture_commits)) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'p0-performance-gate') && fromJSON('["20000","100000","1000000"]') || fromJSON('["20000"]'))) }}
     steps:
       # Separate runner. No checkout, Qt SDK, Protobuf SDK, Rust, vcpkg or build toolchain setup.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -332,28 +333,12 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import json
           import os
           import subprocess
           import sys
           from pathlib import Path
 
-          raw = os.environ.get("FIXTURE_COMMITS_JSON", "")
-          try:
-              scales = json.loads(raw)
-          except json.JSONDecodeError as exc:
-              raise SystemExit(f"Invalid macOS fixture scale list: {exc}")
-          allowed = ("20000", "100000", "1000000")
-          if not isinstance(scales, list) or not scales:
-              raise SystemExit(f"macOS fixture scale list must be a non-empty JSON array, got: {raw!r}")
-          selected = []
-          for scale in scales:
-              value = str(scale)
-              if value not in allowed:
-                  raise SystemExit(f"Unexpected macOS fixture scale: {value}")
-              if value not in selected:
-                  selected.append(value)
-
+          selected = ("20000", "100000", "1000000")
           passed = []
           failed = []
           missing = []
