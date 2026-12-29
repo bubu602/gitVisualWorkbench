@@ -16,6 +16,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QSet>
+#include <QScrollArea>
 #include <QSettings>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -358,6 +359,45 @@ private slots:
         });
         timer.start();window.worktreeList_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&found,30000);timer.stop();
         QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),worktree);QVERIFY(QFileInfo::exists(QDir(path).filePath(".git")));
+    }
+
+    void overviewAndGitlinksExposePinnedMetadataWithoutOpeningSubmodule(){
+        const auto base=QString::fromUtf8(read(".git/refs/heads/main")).trimmed();QVERIFY(!base.isEmpty());
+        QVERIFY(write(".gitmodules","[submodule \"fixture\"]\n path = modules/child\n url = https://fixture-private@example.invalid/child\n"));
+        QVERIFY(git({"add","--",".gitmodules"}));QVERIFY(git({"update-index","--add","--cacheinfo",QString("160000,%1,modules/child").arg(base)}));
+        QVERIFY(git({"commit","-qm","gitlink fixture"}));const auto before=read(".git/index");
+        MainWindow window;window.show();window.activateWindow();window.resize(960,640);window.gitPath_=git_;window.pendingOpen_=root_;
+        window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        QVERIFY(window.findChild<QScrollArea*>("sidebarScroll"));QVERIFY(window.topStash_->isEnabled()&&window.topMerge_->isEnabled());
+        bool overview=false,links=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>();if(table&&table->columnCount()==2){
+                if(table->rowCount()==9){overview=table->item(3,0)->text()=="对象格式"&&table->item(3,1)->text()=="sha1";}
+                else if(table->rowCount()==1){links=table->item(0,0)->text()=="modules/child"&&table->item(0,1)->text()==base;}
+            }dialog->reject();
+        });
+        timer.start();window.repoOverview_->click();QVERIFY(overview);
+        window.submoduleList_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&links,30000);timer.stop();
+        QCOMPARE(read(".git/index"),before);QVERIFY(!QFileInfo::exists(QDir(root_).filePath("modules/child/.git")));
+    }
+    void fileTreeOpensHistoricalPathLineageAndOrigin(){
+        QVERIFY(write("focus.txt","head\nkeep\nnew\n"));QVERIFY(git({"add","--","focus.txt"}));QVERIFY(git({"commit","-qm","file second"}));
+        QVERIFY(write("focus.txt","dirty fixture\n"));const auto before=read(".git/index");MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        window.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&!window.detailOid_.isEmpty(),30000);const auto tip=window.detailOid_;
+        int stage=0;bool found=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>();auto *buttons=dialog->findChild<QDialogButtonBox*>();if(!table||!buttons){dialog->reject();return;}
+            auto click=[&](const QString &name){for(auto *button:buttons->buttons())if(button->text()==name&&button->isEnabled()){button->click();return true;}return false;};
+            if(stage==0&&table->columnCount()==3&&table->rowCount()==1){++stage;table->selectRow(0);click("选中文件历史");return;}
+            if(stage==1&&table->columnCount()==4&&table->rowCount()==2){++stage;found=table->item(0,0)->text()=="file second"&&table->item(1,0)->text()=="base";
+                table->selectRow(1);click("打开历史提交");return;}
+            dialog->reject();
+        });
+        timer.start();window.commitTree_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&found&&window.detailOid_!=tip,30000);timer.stop();
+        QCOMPARE(stage,2);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("dirty fixture\n"));
     }
 
     void leavingBeforePreviewCompletesDropsQueuedInventory() {

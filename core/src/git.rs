@@ -5,6 +5,7 @@ mod branch_draft;
 mod content_search;
 mod merge_preview;
 mod local_inventory;
+mod commit_inventory;
 pub use workspace::WorkspaceRead;
 use crate::pb::WorktreeDisposition;
 use crate::history_index::{self, PrivateIndex};

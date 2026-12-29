@@ -589,6 +589,50 @@ fn local_stash_and_worktree_inventory_preserve_all_registered_resources(){
 }
 
 #[test]
+fn committed_gitlinks_and_file_history_use_literal_pinned_objects_not_submodule_configuration(){
+    use gitdock_core::pb::{SubmoduleListQuery,FileHistoryQuery};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();let old="- old [fixture].txt";let name="- 中文 [fixture].txt";
+        std::fs::write(dir.join(old),b"long original one\nlong original two\nlong original three\nlong original four\n").unwrap();
+        std::fs::write(dir.join("binary.bin"),b"x\0y").unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","first file"]);let first=oid(dir);
+        git(dir,&["mv","--",old,name]);std::fs::write(dir.join(name),b"long original one\nreplacement two\nlong original three\nlong original four\n").unwrap();
+        std::fs::write(dir.join(".gitmodules"),b"[submodule \"fixture\"]\n    path = modules/child\n    url = https://fixture-secret@example.invalid/child\n").unwrap();
+        git(dir,&["add","--",name,".gitmodules"]);git(dir,&["update-index","--add","--cacheinfo",&format!("160000,{first},modules/child")]);
+        git(dir,&["commit","-qm","rename file and record gitlink"]);let head=oid(dir);
+        std::fs::write(dir.join(name),b"uncommitted source only\n").unwrap();git(dir,&["add","--",name]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        let query=|key:&[u8],oid:&str|Action::FileHistory(FileHistoryQuery{tree_id:repo.tree_id.clone(),oid:oid.into(),path_key:key.to_vec()});
+        let Reply::SubmoduleList(links)=c.call(Action::SubmoduleList(SubmoduleListQuery{tree_id:repo.tree_id.clone(),oid:head.clone()})) else{panic!("gitlinks")};
+        assert_eq!(links.total,1);assert_eq!(links.entries[0].path_key,b"modules/child");assert_eq!(links.entries[0].recorded_oid,first);
+        let bytes=links.encode_to_vec();assert!(!bytes.windows(b"fixture-secret".len()).any(|x|x==b"fixture-secret"));
+        assert!(matches!(c.call(Action::SubmoduleList(SubmoduleListQuery{tree_id:repo.tree_id.clone(),oid:first.clone()})),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        let Reply::FileHistory(history)=c.call(query(name.as_bytes(),&head)) else{panic!("file history")};
+        assert_eq!(history.revisions.iter().map(|r|r.oid.clone()).collect::<Vec<_>>(),vec![head.clone(),first.clone()]);assert!(!history.truncated);
+        let Reply::FileHistory(binary)=c.call(query(b"binary.bin",&head)) else{panic!("binary history")};assert_eq!(binary.revisions.len(),1);
+        assert_eq!(binary.revisions[0].oid,first);
+        for invalid in [b"../outside".as_slice(),b"modules/child",b"modules",b"missing"]{assert!(matches!(c.call(query(invalid,&head)),Reply::Failure(_)));}
+        assert!(matches!(c.call(query(name.as_bytes(),"HEAD")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert_eq!(snapshot(dir),before);
+        git(dir,&["commit","-qm","new live tip"]);let before=snapshot(dir);
+        let Reply::FileHistory(still_pinned)=c.call(query(name.as_bytes(),&head)) else{panic!("pinned file history")};
+        assert_eq!(still_pinned.revisions.iter().map(|r|r.oid.clone()).collect::<Vec<_>>(),vec![head,first]);
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn file_history_limit_is_explicit_on_long_single_path(){
+    use gitdock_core::pb::FileHistoryQuery;
+    let d=workspace_fixture("sha1");let dir=d.path();
+    std::fs::write(dir.join("path.txt"),b"version 0").unwrap();git(dir,&["add","--","path.txt"]);git(dir,&["commit","-qm","initial"]);
+    for i in 1..105{std::fs::write(dir.join("path.txt"),format!("version {i}")).unwrap();git(dir,&["commit","-qam",&format!("update {i}")]);}
+    let head=oid(dir);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+    let Reply::FileHistory(history)=c.call(Action::FileHistory(FileHistoryQuery{tree_id:repo.tree_id,oid:head.clone(),path_key:b"path.txt".to_vec()})) else{panic!("file history")};
+    assert_eq!(history.revisions.len(),100);assert!(history.truncated);assert_eq!(history.revisions[0].oid,head);assert_eq!(snapshot(dir),before);c.close_cleanly();
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();

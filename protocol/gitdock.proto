@@ -34,6 +34,8 @@ message Request {
     CommitBlameQuery commit_blame = 33;
     MergePreviewQuery merge_preview = 34;
     WorktreeListQuery worktree_list = 35;
+    SubmoduleListQuery submodule_list = 36;
+    FileHistoryQuery file_history = 37;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -90,6 +92,8 @@ message Response {
     CommitBlame commit_blame = 34;
     MergePreview merge_preview = 35;
     WorktreeList worktree_list = 36;
+    SubmoduleList submodule_list = 37;
+    FileHistoryResults file_history = 38;
   }
 }
 // Local-only reference browsing; remote-tracking refs are not server state.
@@ -166,6 +170,16 @@ message WorktreeInfo {
   bool current_path = 12;
 }
 message WorktreeList { string tree_id = 1; repeated WorktreeInfo entries = 2; uint32 total = 3; bool truncated = 4; }
+// HEAD's recorded gitlinks only; not submodule checkout or remote state.
+message SubmoduleListQuery { string tree_id = 1; string oid = 2; }
+message SubmoduleRecord { bytes path_key = 1; string display_path = 2; string recorded_oid = 3; }
+message SubmoduleList { string tree_id = 1; string oid = 2; repeated SubmoduleRecord entries = 3; uint32 total = 4; bool truncated = 5; }
+// Git's bounded --follow view of a regular file, not a full lineage proof.
+message FileHistoryQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; }
+message FileHistoryResults {
+  string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4;
+  repeated Revision revisions = 5; bool truncated = 6;
+}
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
 message Branch { string name = 1; string oid = 2; }
 message Repository {

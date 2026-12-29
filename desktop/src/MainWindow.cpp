@@ -92,7 +92,11 @@ void MainWindow::buildUi() {
     branchName_ = label("—"); branchName_->setWordWrap(false); top->addWidget(branchName_,1);
     refresh_ = button(tr("刷新")); top->addWidget(refresh_);
     connect(refresh_, &QPushButton::clicked, this, [this] { if (hasRepo_) openTrusted(authorizedPath_); });
-    for (const auto &name : {tr("抓取"),tr("拉取"),tr("推送"),tr("贮藏"),tr("合并")}) top->addWidget(blocked(name));
+    for (const auto &name : {tr("抓取"),tr("拉取"),tr("推送")}) top->addWidget(blocked(name));
+    topStash_=button(tr("贮藏记录"));top->addWidget(topStash_);
+    connect(topStash_,&QPushButton::clicked,this,[this]{browseRefs(gitdock::v1::REF_LIST_STASH);});
+    topMerge_=button(tr("合并预览"));top->addWidget(topMerge_);
+    connect(topMerge_,&QPushButton::clicked,this,&MainWindow::compareBranches);
     cancel_ = button(tr("取消查询")); top->addWidget(cancel_);
     connect(cancel_, &QPushButton::clicked, this, [this] {
         if(drafting()) resetPreviewRows();
@@ -105,9 +109,10 @@ void MainWindow::buildUi() {
     });
     outer->addWidget(toolbar);
     auto *split = new QSplitter(Qt::Horizontal);
-    auto *nav = new QWidget; nav->setObjectName("sidebar"); nav->setMinimumWidth(176); nav->setMaximumWidth(282);
+    auto *nav = new QWidget; nav->setObjectName("sidebar");
     auto *side = column(nav,12); side->addWidget(label(tr("仓库"),"section"));
     auto *recentNav = button(tr("▱  最近仓库")); side->addWidget(recentNav);
+    repoOverview_=button(tr("仓库概览"));side->addWidget(repoOverview_);connect(repoOverview_,&QPushButton::clicked,this,&MainWindow::showRepositoryOverview);
     historyNav_ = button(tr("◷  提交历史"),true); side->addWidget(historyNav_);
     connect(recentNav,&QPushButton::clicked,this,[this]{ leavePreview();pages_->setCurrentWidget(recentPage_); });
     connect(historyNav_,&QPushButton::clicked,this,[this]{ leavePreview();if(hasRepo_) pages_->setCurrentWidget(historyPage_); });
@@ -119,7 +124,7 @@ void MainWindow::buildUi() {
     connect(reflog_,&QPushButton::clicked,this,[this]{browseRefs(gitdock::v1::REF_LIST_HEAD_REFLOG);});side->addWidget(line());
     side->addWidget(label(tr("本地分支"),"section"));
     branches_ = new QListWidget; branches_->setSelectionMode(QAbstractItemView::SingleSelection);
-    branches_->setAccessibleName(tr("本地分支")); side->addWidget(branches_,1);
+    branches_->setAccessibleName(tr("本地分支"));branches_->setMinimumHeight(100);side->addWidget(branches_,1);
     connect(branches_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
         const auto i = scope_->findData(item->data(Qt::UserRole));
         if (i >= 0 && hasRepo_) {
@@ -137,9 +142,12 @@ void MainWindow::buildUi() {
     connect(stashList_,&QPushButton::clicked,this,[this]{browseRefs(gitdock::v1::REF_LIST_STASH);});
     worktreeList_=button(tr("工作树（只读）"));side->addWidget(worktreeList_);
     connect(worktreeList_,&QPushButton::clicked,this,&MainWindow::browseWorktrees);
-    side->addWidget(blocked(tr("子模块")));
+    submoduleList_=button(tr("子模块（提交记录）"));side->addWidget(submoduleList_);
+    connect(submoduleList_,&QPushButton::clicked,this,&MainWindow::browseSubmodules);
     side->addWidget(line()); gitVersion_ = label(tr("Git 尚未检测")); side->addWidget(gitVersion_);
-    split->addWidget(nav);
+    auto *navScroll=new QScrollArea;navScroll->setObjectName("sidebarScroll");navScroll->setWidget(nav);navScroll->setWidgetResizable(true);
+    navScroll->setFrameShape(QFrame::NoFrame);navScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);navScroll->setMinimumWidth(176);navScroll->setMaximumWidth(282);
+    split->addWidget(navScroll);
     pages_ = new QStackedWidget;
     split->addWidget(pages_); split->setStretchFactor(1,1); split->setSizes({282,1318});
     outer->addWidget(split,1);
@@ -573,6 +581,12 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(pages_->currentWidget()==historyPage_)showMergePreview(r.merge_preview());
         } else if(kind==Kind::WorktreeList && r.has_worktree_list()&&r.worktree_list().tree_id()==repo_.tree_id()){
             if(pages_->currentWidget()==historyPage_)showWorktrees(r.worktree_list());
+        } else if(kind==Kind::SubmoduleList && r.has_submodule_list()&&r.submodule_list().tree_id()==repo_.tree_id()&&
+                  r.submodule_list().oid()==finished.request.submodule_list().oid()){
+            if(pages_->currentWidget()==historyPage_)showSubmodules(r.submodule_list());
+        } else if(kind==Kind::FileHistory && r.has_file_history()&&r.file_history().tree_id()==repo_.tree_id()&&
+                  r.file_history().oid()==finished.request.file_history().oid()&&r.file_history().path_key()==finished.request.file_history().path_key()){
+            if(pages_->currentWidget()==historyPage_)showFileHistory(r.file_history());
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
         } else if(kind==Kind::Preview && r.has_file_preview() && !previewStaged_) {
@@ -1355,6 +1369,55 @@ void MainWindow::showWorktrees(const gitdock::v1::WorktreeList &list){
     connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
     if(dialog.exec()==QDialog::Accepted&&selected()&&hasRepo_&&!active_&&list.tree_id()==repo_.tree_id())openListedDetail(qs(list.entries(table->currentRow()).head_oid()));
 }
+void MainWindow::showRepositoryOverview(){
+    if(!hasRepo_||active_)return;
+    QDialog dialog(this);dialog.setWindowTitle(tr("仓库概览"));dialog.resize(850,480);auto *layout=column(&dialog,20);
+    layout->addWidget(label(tr("以下为打开仓库时核实的快照，点击主窗口「刷新」重新检测。")));
+    auto *table=new QTableWidget(9,2,&dialog);table->setAccessibleName(tr("仓库概览元数据"));table->setHorizontalHeaderLabels({tr("属性"),tr("已观察值")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);table->setColumnWidth(0,160);
+    const auto oid=repo_.head_oid().empty()?tr("未提交"):qs(repo_.head_oid());
+    const QList<QPair<QString,QString>> rows={
+        {tr("仓库根目录"),visiblePath(qs(repo_.root()))},{tr("Git 元数据目录"),visiblePath(qs(repo_.git_dir()))},
+        {tr("公共目录"),visiblePath(qs(repo_.common_dir()))},{tr("对象格式"),qs(repo_.object_format())},
+        {tr("HEAD"),oid},{tr("HEAD 引用"),repo_.head_ref().empty()?tr("分离 HEAD"):qs(repo_.head_ref())},
+        {tr("仓库类型"),(repo_.bare()?tr("裸库"):tr("工作树"))+(repo_.shallow()?tr(" · 浅克隆"):tr(" · 非浅克隆"))},
+        {tr("已知本地分支"),QString::number(repo_.branches_size())+(repo_.branches_truncated()?tr("（已截断）"):QString{})},
+        {tr("操作序列"),repo_.sequence().empty()?tr("打开时未检测到"):qs(repo_.sequence())}};
+    for(int i=0;i<rows.size();++i){table->setItem(i,0,new QTableWidgetItem(rows[i].first));auto *value=new QTableWidgetItem(rows[i].second);
+        value->setToolTip(rows[i].second);table->setItem(i,1,value);}
+    layout->addWidget(table,1);layout->addWidget(label(gitVersion_->text()));
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);dialog.exec();
+}
+void MainWindow::browseSubmodules(){
+    if(!hasRepo_||active_||repo_.head_oid().empty())return;
+    leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request r;auto *q=r.mutable_submodule_list();
+    q->set_tree_id(repo_.tree_id());q->set_oid(repo_.head_oid());queue({Kind::SubmoduleList,std::move(r)});
+}
+void MainWindow::showSubmodules(const gitdock::v1::SubmoduleList &list){
+    if(list.oid()!=repo_.head_oid())return;const auto len=repo_.object_format()=="sha256"?64u:40u;
+    if(list.total()>20000||list.entries_size()!=static_cast<int>(std::min(200u,list.total()))||list.truncated()!=(list.total()>200)){
+        offline(tr("子模块记录范围不一致，请重新打开仓库。"));return;}
+    QSet<QByteArray> seen;
+    for(const auto &entry:list.entries()){
+        const QByteArray key(entry.path_key().data(),static_cast<qsizetype>(entry.path_key().size()));const auto &id=entry.recorded_oid();
+        if(key.isEmpty()||key.size()>4096||key.contains('\0')||seen.contains(key)||id.size()!=len||
+            id.find_first_not_of("0123456789abcdef")!=std::string::npos||id.find_first_not_of('0')==std::string::npos){
+            offline(tr("子模块记录对象不一致，请重新打开仓库。"));return;}seen.insert(key);
+    }
+    QDialog dialog(this);dialog.setWindowTitle(tr("固定 HEAD 子模块记录"));dialog.resize(900,540);auto *layout=column(&dialog,16);
+    QString summary=tr("固定 HEAD：%1\n已记录 %2 个 gitlink。这里只显示提交树中的路径和对象标识，不读取子模块目录、远程 URL 或当前检出状态，不执行初始化或更新。")
+        .arg(qs(list.oid())).arg(list.total());if(list.truncated())summary+=tr(" 仅显示前 200 项。");layout->addWidget(label(summary));setStatus(summary);
+    auto *table=new QTableWidget(list.entries_size(),2,&dialog);table->setAccessibleName(tr("提交子模块记录"));table->setHorizontalHeaderLabels({tr("路径"),tr("记录的提交对象")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);table->setColumnWidth(1,300);
+    for(int i=0;i<list.entries_size();++i){table->setItem(i,0,new QTableWidgetItem(qs(list.entries(i).display_path())));
+        auto *oid=new QTableWidgetItem(qs(list.entries(i).recorded_oid()));oid->setToolTip(oid->text());table->setItem(i,1,oid);}
+    layout->addWidget(table,1);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);auto *copy=buttons->addButton(tr("复制完整对象标识"),QDialogButtonBox::ActionRole);copy->setEnabled(false);
+    auto selected=[&]{return table->currentRow()>=0&&table->currentRow()<list.entries_size()&&!table->selectedItems().isEmpty();};
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{copy->setEnabled(selected());});
+    connect(copy,&QPushButton::clicked,&dialog,[&]{if(selected())QApplication::clipboard()->setText(qs(list.entries(table->currentRow()).recorded_oid()));});
+    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);dialog.exec();
+}
 void MainWindow::compareBranches(){
     if(!hasRepo_||active_)return;
     leavePreview();pages_->setCurrentWidget(historyPage_);
@@ -1524,9 +1587,12 @@ void MainWindow::showCommitTree(const gitdock::v1::CommitTreePage &page){
     auto *prev=buttons->addButton(tr("上一页"),QDialogButtonBox::ActionRole);prev->setEnabled(offset>0);
     auto *next=buttons->addButton(tr("下一页"),QDialogButtonBox::ActionRole);next->setEnabled(offset+page.entries_size()<total);
     auto *open=buttons->addButton(tr("打开选中项"),QDialogButtonBox::ActionRole);open->setEnabled(false);
-    auto selectable=[&]{const auto row=table->currentRow();return row>=0&&!table->selectedItems().isEmpty()&&
+    auto *history=buttons->addButton(tr("选中文件历史"),QDialogButtonBox::ActionRole);history->setEnabled(false);
+    auto selectable=[&]{const auto row=table->currentRow();return row>=0&&row<page.entries_size()&&!table->selectedItems().isEmpty()&&
         (page.entries(row).mode()==0040000||page.entries(row).mode()==0100644||page.entries(row).mode()==0100755);};
-    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{open->setEnabled(selectable());});
+    auto fileSelected=[&]{return selectable()&&page.entries(table->currentRow()).mode()!=0040000&&!repo_.shallow();};
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{open->setEnabled(selectable());history->setEnabled(fileSelected());});
+    connect(history,&QPushButton::clicked,&dialog,[&]{if(fileSelected()){action=5;dialog.accept();}});
     connect(table,&QTableWidget::cellDoubleClicked,&dialog,[&](int,int){if(selectable()){action=4;dialog.accept();}});
     connect(up,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});connect(prev,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
     connect(next,&QPushButton::clicked,&dialog,[&]{action=3;dialog.accept();});connect(open,&QPushButton::clicked,&dialog,[&]{if(selectable()){action=4;dialog.accept();}});
@@ -1540,7 +1606,41 @@ void MainWindow::showCommitTree(const gitdock::v1::CommitTreePage &page){
             gitdock::v1::Request r;auto *q=r.mutable_commit_file_context();q->set_tree_id(page.tree_id());q->set_oid(page.oid());q->set_path_key(entry.path_key());
             q->set_center_line(1);q->set_radius(50);queue({Kind::CommitFileContext,std::move(r)});
         }
+    }else if(action==5&&fileSelected()){
+        gitdock::v1::Request r;auto *q=r.mutable_file_history();q->set_tree_id(page.tree_id());q->set_oid(page.oid());
+        q->set_path_key(page.entries(table->currentRow()).path_key());queue({Kind::FileHistory,std::move(r)});
     }
+}
+void MainWindow::showFileHistory(const gitdock::v1::FileHistoryResults &history){
+    if(qs(history.oid())!=detailOid_)return;
+    const auto len=repo_.object_format()=="sha256"?64u:40u;QSet<QString> seen;
+    if(history.revisions_size()<1||history.revisions_size()>100||(history.truncated()&&history.revisions_size()!=100)){offline(tr("文件历史范围不一致，请重新打开仓库。"));return;}
+    for(const auto &revision:history.revisions()){
+        if(revision.oid().size()!=len||revision.oid().find_first_not_of("0123456789abcdef")!=std::string::npos||seen.contains(qs(revision.oid()))){
+            offline(tr("文件历史提交标识不一致，请重新打开仓库。"));return;}seen.insert(qs(revision.oid()));
+    }
+    QDialog dialog(this);dialog.setWindowTitle(tr("固定提交文件历史"));dialog.resize(1050,600);auto *layout=column(&dialog,16);
+    QString summary=tr("%1\n从固定提交 %2 追溯 Git 的单路径历史（改名启发式，不保证完整跨合并谱系）。显示 %3 条，不读取工作树。")
+        .arg(qs(history.display_path()),qs(history.oid())).arg(history.revisions_size());
+    if(history.truncated())summary+=tr(" 已达前 100 条上限。");layout->addWidget(label(summary));setStatus(summary);
+    auto *table=new QTableWidget(history.revisions_size(),4,&dialog);table->setAccessibleName(tr("固定文件历史提交"));
+    table->setHorizontalHeaderLabels({tr("提交说明"),tr("作者"),tr("时间"),tr("完整对象标识")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);table->setColumnWidth(1,150);table->setColumnWidth(2,200);table->setColumnWidth(3,220);
+    for(int i=0;i<history.revisions_size();++i){const auto &r=history.revisions(i);table->setItem(i,0,new QTableWidgetItem(qs(r.subject())));
+        table->setItem(i,1,new QTableWidgetItem(qs(r.author())));table->setItem(i,2,new QTableWidgetItem(qs(r.authored_at())));
+        auto *id=new QTableWidgetItem(qs(r.oid()));id->setToolTip(id->text());table->setItem(i,3,id);}
+    layout->addWidget(table,1);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);int action=0;
+    auto *back=buttons->addButton(tr("返回文件树"),QDialogButtonBox::ActionRole);auto *open=buttons->addButton(tr("打开历史提交"),QDialogButtonBox::ActionRole);open->setEnabled(false);
+    auto selected=[&]{return table->currentRow()>=0&&table->currentRow()<history.revisions_size()&&!table->selectedItems().isEmpty();};
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{open->setEnabled(selected());});
+    connect(back,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
+    connect(open,&QPushButton::clicked,&dialog,[&]{if(selected()){action=2;dialog.accept();}});
+    connect(table,&QTableWidget::cellDoubleClicked,&dialog,[&](int,int){if(selected()){action=2;dialog.accept();}});
+    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||history.tree_id()!=repo_.tree_id()||qs(history.oid())!=detailOid_||pages_->currentWidget()!=historyPage_)return;
+    if(action==2&&selected())openListedDetail(qs(history.revisions(table->currentRow()).oid()));
+    else if(action==1){const auto split=history.path_key().rfind('/');requestCommitTree(split==std::string::npos?std::string{}:history.path_key().substr(0,split));}
 }
 void MainWindow::searchCommitContents(){
     if(!hasRepo_||active_||detailOid_.isEmpty()||pages_->currentWidget()!=historyPage_)return;
@@ -1668,7 +1768,8 @@ void MainWindow::updateControls() {
     openRecent_->setEnabled(recents_->currentItem()!=nullptr);
     recentRemove_->setEnabled(recents_->currentItem()!=nullptr);
     historyNav_->setEnabled(hasRepo_);refresh_->setEnabled(hasRepo_ && handshaken_);
-    tagList_->setEnabled(hasRepo_&&!active_);remoteRefs_->setEnabled(hasRepo_&&!active_);reflog_->setEnabled(hasRepo_&&!active_);stashList_->setEnabled(hasRepo_&&!active_);worktreeList_->setEnabled(hasRepo_&&!active_);branchCompare_->setEnabled(hasRepo_&&!active_&&!repo_.head_oid().empty()&&!repo_.branches().empty());
+    tagList_->setEnabled(hasRepo_&&!active_);remoteRefs_->setEnabled(hasRepo_&&!active_);reflog_->setEnabled(hasRepo_&&!active_);stashList_->setEnabled(hasRepo_&&!active_);worktreeList_->setEnabled(hasRepo_&&!active_);submoduleList_->setEnabled(hasRepo_&&!active_&&!repo_.head_oid().empty());
+    repoOverview_->setEnabled(hasRepo_&&!active_);topStash_->setEnabled(stashList_->isEnabled());branchCompare_->setEnabled(hasRepo_&&!active_&&!repo_.head_oid().empty()&&!repo_.branches().empty());topMerge_->setEnabled(branchCompare_->isEnabled());
     workspaceNav_->setEnabled(hasRepo_ && !repo_.bare());
     stagedRefresh_->setEnabled(hasRepo_ && !repo_.bare() && !active_);
     inventoryRefresh_->setEnabled(hasRepo_ && !repo_.bare() && !active_ && pages_->currentWidget()==worktreePage_);

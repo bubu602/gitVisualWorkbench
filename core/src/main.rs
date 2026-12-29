@@ -70,6 +70,12 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::WorktreeList(q)) if git.is_some() && ctx.is_some() => {
             git.unwrap().worktree_list(&ctx.unwrap(), &q, cancel).await.map(Reply::WorktreeList)
         },
+        Some(Action::SubmoduleList(q)) if git.is_some() && ctx.is_some() => {
+            git.unwrap().submodule_list(&ctx.unwrap(), &q, cancel).await.map(Reply::SubmoduleList)
+        },
+        Some(Action::FileHistory(q)) if git.is_some() && ctx.is_some() => {
+            git.unwrap().file_history(&ctx.unwrap(), &q, cancel).await.map(Reply::FileHistory)
+        },
         Some(Action::PrepareHistoryIndex(q)) if git.is_some() && ctx.is_some() => {
             let mut c = ctx.unwrap();
             git.unwrap().prepare_history_index(&mut c, &q, r.request_id, cancel).await.map(|info| {
@@ -216,7 +222,7 @@ async fn main() -> std::io::Result<()> {
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::MergePreview(_)|Action::WorktreeList(_)|Action::CommitReview(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                    matches!(&r.action,Some(Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::MergePreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::CommitReview(_)|Action::Staged(_)|Action::StagedPreview(_)|
                         Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
                         Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}

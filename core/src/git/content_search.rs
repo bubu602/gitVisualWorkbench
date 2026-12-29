@@ -11,11 +11,11 @@ const MAX_HITS:usize=100;
 const MAX_SOURCE_BYTES:usize=128*1024;
 const MAX_SOURCE_LINES:usize=65_536;
 
-fn valid_path(path:&[u8])->bool{
+pub(super) fn valid_path(path:&[u8])->bool{
     !path.is_empty()&&path.len()<=4096&&!path.contains(&0)&&
         path.split(|b|*b==b'/').all(|p|!p.is_empty()&&p!=b"."&&p!=b"..")
 }
-fn literal_os_path(path:&[u8])->Result<std::ffi::OsString>{
+pub(super) fn literal_os_path(path:&[u8])->Result<std::ffi::OsString>{
     if !valid_path(path){return Err(invalid());}
     #[cfg(unix)]{use std::os::unix::ffi::OsStringExt;Ok(std::ffi::OsString::from_vec(path.to_vec()))}
     #[cfg(not(unix))]{Ok(std::ffi::OsString::from(std::str::from_utf8(path).map_err(|_|unsupported())?))}
@@ -57,7 +57,7 @@ fn parse_hits(mut data:&[u8],oid:&str)->Result<(Vec<CommitContentHit>,bool)>{
 }
 // Validate the ls-tree type against the mode instead of treating arbitrary
 // names as a filesystem path. Symlinks/gitlinks are metadata-only.
-fn tree_entry(row:&[u8],oid_len:usize)->Result<(u32,String,&[u8])>{
+pub(super) fn tree_entry(row:&[u8],oid_len:usize)->Result<(u32,String,&[u8])>{
     let (header,key)=take_until(row,b'\t')?;
     if !valid_path(key){return Err(failed());}
     let header=std::str::from_utf8(header).map_err(|_|failed())?;
@@ -89,7 +89,7 @@ fn tree_page(data:&[u8],dir:&[u8],oid_len:usize,offset:usize)->Result<(Vec<Commi
     if offset>=count{return Err(invalid());}
     Ok((rows,count as u32))
 }
-fn path_blob(data:&[u8],path:&[u8],oid_len:usize)->Result<(u32,String)>{
+pub(super) fn path_blob(data:&[u8],path:&[u8],oid_len:usize)->Result<(u32,String)>{
     let row=data.strip_suffix(&[0]).ok_or_else(unsupported)?;
     if row.contains(&0){return Err(failed());}
     let (header,key)=take_until(row,b'\t')?;

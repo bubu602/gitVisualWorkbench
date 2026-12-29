@@ -29,7 +29,7 @@ private:
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
 #endif
-    enum class Kind { Hello, Open, History, HistorySearch, RefList, BranchComparison, BranchDraft, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, MergePreview, WorktreeList, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { Hello, Open, History, HistorySearch, RefList, BranchComparison, BranchDraft, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, MergePreview, WorktreeList, SubmoduleList, FileHistory, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
@@ -97,6 +97,10 @@ private:
     void showRefs(const gitdock::v1::RefList &refs);
     void browseWorktrees();
     void showWorktrees(const gitdock::v1::WorktreeList &list);
+    void showRepositoryOverview();
+    void browseSubmodules();
+    void showSubmodules(const gitdock::v1::SubmoduleList &list);
+    void showFileHistory(const gitdock::v1::FileHistoryResults &history);
     void openListedDetail(const QString &oid);
     void compareBranches();
     void showBranchComparison(const gitdock::v1::BranchComparison &comparison);
@@ -151,7 +155,7 @@ private:
     QPushButton *openRecent_ = nullptr, *recentRemove_ = nullptr, *refresh_ = nullptr,
         *cancel_ = nullptr, *moreButton_ = nullptr, *swapButton_ = nullptr,
         *copyOid_ = nullptr, *branchDraft_ = nullptr, *contentSearch_ = nullptr, *commitTree_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
-        *workspaceNav_ = nullptr, *tagList_ = nullptr, *remoteRefs_ = nullptr, *reflog_ = nullptr, *stashList_ = nullptr, *worktreeList_ = nullptr, *branchCompare_ = nullptr, *stagedRefresh_ = nullptr, *commitReview_=nullptr, *previewOpen_=nullptr,
+        *workspaceNav_ = nullptr, *tagList_ = nullptr, *remoteRefs_ = nullptr, *reflog_ = nullptr, *stashList_ = nullptr, *worktreeList_ = nullptr, *submoduleList_ = nullptr, *repoOverview_ = nullptr, *topStash_ = nullptr, *topMerge_ = nullptr, *branchCompare_ = nullptr, *stagedRefresh_ = nullptr, *commitReview_=nullptr, *previewOpen_=nullptr,
         *stagedPreviewOpen_=nullptr, *previewBack_=nullptr,
         *previewNext_=nullptr, *previewRetry_=nullptr;
 };
