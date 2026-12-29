@@ -128,5 +128,18 @@
       "覆盖输入法、筛选为空、外部锁和外部索引修改。核对原始工作文件和测试锁，不打开真实用户仓库。"
     ],
     "test": ["Qt、Rust 与 Git，先按 README 配置 build", "cmake --build build --config Release --target workspace_flow_test workspace_test", "ctest --test-dir build -C Release -R ^workspace --output-on-failure"]
+  },
+  {
+    "id": "p0-05-ci",
+    "title": "常规 CI 仅构建和验收 Windows 与 Linux，macOS 留待独立回归",
+    "needs": [],
+    "write": [".github/workflows/ci.yml", "README.md", "docs/LOCAL-HANDOFF.md", "docs/P0-Acceptance.md", "docs/agents/README.md"],
+    "read": [".github/workflows/ci.yml", "tests/package_smoke.py", "docs/agents/README.md"],
+    "next": "检查原生构建矩阵及安装依赖，隔离 macOS 调度，保留现有检出校验、Linux 快速构建和验收规模。与报告工具及已审核的 ci/native 候选一同集成。",
+    "accept": [
+      "常规 push、同仓 PR、性能标签和默认原生构建不分配 macOS 运行器。Windows 和 Linux 仍执行构建、测试、安装与卸载，独立 macOS 回归只在主动推进专用分支时执行。",
+      "更新协作入口与验收说明。纳入离线验收报告测试，保留既有安全边界和验收阈值。"
+    ],
+    "test": ["检查工作流语法、触发条件和构建矩阵", "与 p0-05-report 联合执行 python3 -m unittest discover -s tests -p test_acceptance_report.py", "经授权推进 ci/native，核对 Windows 与 Linux 的测试、预览包和安装验收结果，确认没有 macOS 作业占用运行器"]
   }
 ]
