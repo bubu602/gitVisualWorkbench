@@ -169,6 +169,54 @@ fn literal_message_search_is_bounded_pinned_and_read_only() {
 }
 
 #[test]
+fn commit_review_unborn_sensitive_stale_and_lock_are_read_only() {
+    use gitdock_core::pb::{CommitReviewQuery,CommitReviewIssueKind as ReviewKind};
+    for format in ["sha1","sha256"] {
+        let d=workspace_fixture(format);let dir=d.path();
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true) else {panic!("open unborn")};
+        let staged=||Action::Staged(StagedQuery{tree_id:repo.tree_id.clone()});
+        let review=|snapshot_id:&str,message:&str|Action::CommitReview(CommitReviewQuery{
+            tree_id:repo.tree_id.clone(),staged_snapshot_id:snapshot_id.into(),message:message.into()});
+        let Reply::Staged(empty)=c.call(staged()) else {panic!("empty staged")};
+        let before=snapshot(dir);
+        let Reply::CommitReview(result)=c.call(review(&empty.snapshot_id,"first")) else {panic!("empty review")};
+        assert!(result.first_commit);assert_eq!(result.file_count,0);
+        assert!(result.issues.iter().any(|i|i.kind==ReviewKind::CommitReviewEmpty as i32&&i.file_index==0));
+        assert_eq!(snapshot(dir),before);
+        std::fs::write(dir.join(".env"),b"TEST=fixture-only\n").unwrap();
+        std::fs::write(dir.join("normal.txt"),b"data\n").unwrap();
+        git(dir,&["add","--",".env","normal.txt"]);
+        let Reply::Staged(list)=c.call(staged()) else {panic!("files")};
+        let before=snapshot(dir);
+        assert!(matches!(c.call(review(&empty.snapshot_id,"stale")),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(review(&list.snapshot_id," ")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        let Reply::CommitReview(r)=c.call(review(&list.snapshot_id,"do not echo this draft")) else {panic!("review files")};
+        assert_eq!(r.file_count,2);assert!(r.first_commit);assert_eq!(r.staged_snapshot_id,list.snapshot_id);assert_eq!(r.draft_digest.len(),64);
+        let hints=r.issues.iter().filter(|i|i.kind==ReviewKind::CommitReviewSensitiveName as i32).collect::<Vec<_>>();
+        assert_eq!(hints.len(),1);assert_eq!(list.files[hints[0].file_index as usize-1].path_key,b".env");
+        assert!(!r.encode_to_vec().windows(b"do not echo this draft".len()).any(|x|x==b"do not echo this draft"));
+        let Reply::CommitReview(r2)=c.call(review(&list.snapshot_id,"different draft")) else {panic!("review message")};
+        assert_ne!(r.draft_digest,r2.draft_digest);
+        assert_eq!(snapshot(dir),before);
+        std::fs::create_dir(dir.join(".git/sequencer")).unwrap();let sequence=snapshot(dir);
+        let Reply::CommitReview(seq)=c.call(review(&list.snapshot_id,"different draft")) else {panic!("sequence review")};
+        assert!(seq.issues.iter().any(|i|i.kind==ReviewKind::CommitReviewSequence as i32));
+        assert_ne!(seq.draft_digest,r2.draft_digest);assert_eq!(snapshot(dir),sequence);
+        std::fs::remove_dir(dir.join(".git/sequencer")).unwrap();
+        std::fs::write(dir.join(".git/index.lock"),b"external test lock").unwrap();let locked=snapshot(dir);
+        assert!(matches!(c.call(review(&list.snapshot_id,"first")),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
+        assert_eq!(snapshot(dir),locked);std::fs::remove_file(dir.join(".git/index.lock")).unwrap();
+        assert!(oid_unborn(dir));c.close_cleanly();
+    }
+}
+
+fn oid_unborn(dir:&Path)->bool {
+    // All tests here use the fixture's isolated Git config and an unborn main.
+    !dir.join(".git/refs/heads/main").exists()
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();

@@ -24,6 +24,7 @@ message Request {
     WorktreeStatusQuery worktree_status = 23;
     UnstageRecheckQuery unstage_recheck = 24;
     HistorySearch history_search = 25;
+    CommitReviewQuery commit_review = 26;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -70,6 +71,7 @@ message Response {
     WorktreeStatus worktree_status = 24;
     UnstageRechecked unstage_rechecked = 25;
     HistorySearchResults history_search = 26;
+    CommitReview commit_review = 27;
   }
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
@@ -140,6 +142,29 @@ message StagedList {
   string head_oid = 2;
   string snapshot_id = 3;
   repeated StagedFile files = 4;
+}
+// Review-only metadata for a proposed commit message and exact staged snapshot.
+// No write permission, command, tree creation, or confirmation token is issued.
+message CommitReviewQuery { string tree_id = 1; string staged_snapshot_id = 2; string message = 3; }
+enum CommitReviewIssueKind {
+  COMMIT_REVIEW_UNSPECIFIED = 0;
+  COMMIT_REVIEW_EMPTY = 1;
+  COMMIT_REVIEW_CONFLICT = 2;
+  COMMIT_REVIEW_SPECIAL_MODE = 3;
+  COMMIT_REVIEW_SENSITIVE_NAME = 4;
+  COMMIT_REVIEW_SEQUENCE = 5;
+}
+message CommitReviewIssue {
+  CommitReviewIssueKind kind = 1;
+  // One-based staged-list row (zero is repository-wide); not an executable path.
+  uint32 file_index = 2;
+}
+message CommitReview {
+  string tree_id = 1; string staged_snapshot_id = 2; string head_oid = 3;
+  uint32 file_count = 4; bool first_commit = 5;
+  repeated CommitReviewIssue issues = 6;
+  // Check digest of the draft only; never consumable as an execution permit.
+  string draft_digest = 7;
 }
 // Inventory of index entries. It makes no claim about
 // unstaged changes, ignored paths, or the cleanliness of a worktree.

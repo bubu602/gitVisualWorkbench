@@ -9,6 +9,7 @@
 #include <QDir>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QInputDialog>
 #include <QSet>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -323,7 +324,10 @@ void MainWindow::buildUi() {
     wc->addWidget(workspaceInfo);
     auto *disabledActions=new QHBoxLayout;
     disabledActions->addWidget(blocked(tr("暂存选中")));disabledActions->addWidget(blocked(tr("取消暂存")));
-    disabledActions->addStretch();disabledActions->addWidget(blocked(tr("提交")));
+    disabledActions->addStretch();
+    commitReview_=button(tr("提交前复核（只读）"),true);disabledActions->addWidget(commitReview_);
+    connect(commitReview_,&QPushButton::clicked,this,&MainWindow::reviewCommit);
+    disabledActions->addWidget(blocked(tr("提交")));
     wc->addLayout(disabledActions);pages_->addWidget(workspacePage_);
 
     worktreePage_ = new QWidget;
@@ -409,6 +413,7 @@ void MainWindow::beginHello() {
     queue({Kind::Hello,std::move(request)});
 }
 void MainWindow::openTrusted(const QString &path) {
+    if(path!=authorizedPath_)commitMessageDraft_.clear();
     hasRepo_=false;searchTargetOid_.clear();more_=false;offset_=0;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
     repoName_->setText(tr("正在打开…"));branchName_->setText("—");
     pages_->setCurrentWidget(recentPage_);
@@ -458,6 +463,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(kind==Kind::Index) historyBanner_->setText(qs(r.failure().message()));
             if(kind==Kind::Detail) detailDirection_->setText(qs(r.failure().message()));
             if(kind==Kind::Staged) stagedBanner_->setText(qs(r.failure().message()));
+            if(kind==Kind::CommitReview && pages_->currentWidget()==workspacePage_) {
+                stagedBanner_->setText(qs(r.failure().message())+tr("。草稿保留在本次会话内，请刷新暂存区后重试。"));
+                if(r.failure().code()==gitdock::v1::STALE_CONTEXT)stagedList_.Clear();
+            }
             if(kind==Kind::RefreshInventory || kind==Kind::Tracked || kind==Kind::WorktreePreview || kind==Kind::WorktreeStatus)
                 worktreeFailure(finished,r.failure());
             const bool canSuspend=kind==Kind::UnstageDraft || kind==Kind::UnstageRecheck ||
@@ -502,7 +511,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                 if(indexId_) msg+=tr(" · 私有索引");
                 if(repo_.shallow()) msg+=tr(" · 浅克隆历史边界");
                 if(!repo_.sequence().empty()) msg+=tr(" · 未完成序列：%1（只读）").arg(qs(repo_.sequence()));
-                if(model_.rowCount()==0) msg=tr("当前范围没有提交。首次提交流程尚未开放（GD-217）。");
+                if(model_.rowCount()==0) msg=tr("当前范围没有提交。可到工作区复核首次提交草稿；实际提交尚未开放（GD-217）。");
                 historyBanner_->setText(msg);setStatus(msg);
             }
         } else if(kind==Kind::HistorySearch && r.has_history_search() &&
@@ -521,6 +530,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             showDraft(r.unstage_draft());
         } else if(kind==Kind::UnstageRecheck && r.has_unstage_rechecked() && drafting()) {
             showDraftRecheck(r.unstage_rechecked(),finished.request.unstage_recheck());
+        } else if(kind==Kind::CommitReview && r.has_commit_review() &&
+                  r.commit_review().tree_id()==finished.request.commit_review().tree_id() &&
+                  r.commit_review().staged_snapshot_id()==finished.request.commit_review().staged_snapshot_id()) {
+            if(pages_->currentWidget()==workspacePage_)showCommitReview(r.commit_review());
         } else if(kind==Kind::Tracked && r.has_tracked()) {
             showTrackedFiles(r.tracked(),r.request_id(),finished.request.tracked().include_untracked());
         } else if(kind==Kind::WorktreePreview && r.has_worktree_preview()) {
@@ -549,7 +562,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
 void MainWindow::offline(const QString &message) {
     core_.closeSession();
     ++generation_;active_.reset();pending_.reset();pendingOpen_.clear();handshaken_=false;hasRepo_=false;
-    cancelSent_=false;searchTargetOid_.clear();more_=false;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
+    cancelSent_=false;searchTargetOid_.clear();commitMessageDraft_.clear();more_=false;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
     repoName_->setText(tr("核心离线"));branchName_->setText("—");gitVersion_->setText(tr("Git 尚未检测"));
     pages_->setCurrentWidget(recentPage_);setStatus(message);updateControls();
 }
@@ -1024,6 +1037,61 @@ void MainWindow::showStaged(const gitdock::v1::StagedList &list) {
         tr("已读取 %1 项索引差异（只读快照）。").arg(list.files_size());
     stagedBanner_->setText(msg);setStatus(msg);updateControls();
 }
+void MainWindow::reviewCommit() {
+    if(!hasRepo_||active_||repo_.bare()||pages_->currentWidget()!=workspacePage_||
+        stagedList_.tree_id()!=repo_.tree_id()||stagedList_.head_oid()!=repo_.head_oid()||
+        stagedList_.snapshot_id().size()!=64)return;
+    const auto snapshot=stagedList_.snapshot_id();const auto tree=repo_.tree_id();
+    bool ok=false;
+    const auto message=QInputDialog::getMultiLineText(this,tr("提交说明草稿（只读）"),
+        tr("输入拟提交的说明。此步骤只重新核对暂存快照与可能需要复查的文件名，不执行提交、钩子或签名。"),commitMessageDraft_,&ok);
+    if(!ok||!hasRepo_||active_||pages_->currentWidget()!=workspacePage_||
+        tree!=repo_.tree_id()||snapshot!=stagedList_.snapshot_id())return;
+    commitMessageDraft_=message;
+    if(message.trimmed().isEmpty()||utf8(message).size()>4096){setStatus(tr("提交说明不能为空且不得超过 4096 UTF-8 字节。"));return;}
+    gitdock::v1::Request r;auto *q=r.mutable_commit_review();q->set_tree_id(tree);
+    q->set_staged_snapshot_id(snapshot);q->set_message(utf8(message));
+    queue({Kind::CommitReview,std::move(r)});
+}
+void MainWindow::showCommitReview(const gitdock::v1::CommitReview &review) {
+    if(review.tree_id()!=repo_.tree_id()||review.staged_snapshot_id()!=stagedList_.snapshot_id()||
+        review.head_oid()!=repo_.head_oid()||review.first_commit()!=repo_.head_oid().empty()||
+        review.file_count()!=static_cast<uint32_t>(stagedList_.files_size())||review.issues_size()>3002||
+        review.draft_digest().size()!=64||review.draft_digest().find_first_not_of("0123456789abcdef")!=std::string::npos) {
+        offline(tr("提交草稿复核响应不一致，请重新打开仓库。"));return;
+    }
+    QStringList hints;QSet<quint64> seen;
+    for(const auto &issue:review.issues()) {
+        const uint32_t row=issue.file_index();const auto kind=issue.kind();
+        const bool global=kind==gitdock::v1::COMMIT_REVIEW_EMPTY||kind==gitdock::v1::COMMIT_REVIEW_SEQUENCE;
+        const quint64 key=(static_cast<quint64>(row)<<32)|static_cast<quint32>(kind);
+        if((global&&row!=0)||(!global&&(row==0||row>review.file_count()))||seen.contains(key)){
+            offline(tr("提交草稿复核项目不一致，请重新打开仓库。"));return;
+        }
+        seen.insert(key);QString hint;
+        switch(kind){
+        case gitdock::v1::COMMIT_REVIEW_EMPTY:hint=tr("没有已暂存的变更。");break;
+        case gitdock::v1::COMMIT_REVIEW_SEQUENCE:hint=tr("检测到未结束的 Git 操作序列，需先核实实际状态。");break;
+        case gitdock::v1::COMMIT_REVIEW_CONFLICT:hint=tr("索引冲突：");break;
+        case gitdock::v1::COMMIT_REVIEW_SPECIAL_MODE:hint=tr("符号链接、子模块或特殊模式：");break;
+        case gitdock::v1::COMMIT_REVIEW_SENSITIVE_NAME:hint=tr("可能敏感的文件名，请人工复查：");break;
+        default:offline(tr("未识别的提交草稿复核项目，请重新打开仓库。"));return;
+        }
+        if(row)hint+=qs(stagedList_.files(static_cast<int>(row-1)).display_path());
+        hints.append(hint);
+    }
+    QDialog dialog(this);dialog.setWindowTitle(review.first_commit()?tr("首次提交前复核（只读）"):tr("提交前复核（只读）"));
+    dialog.resize(760,490);auto *layout=column(&dialog,20);
+    layout->addWidget(label(tr("当前已重新核对 %1 项暂存变更；草稿仅保留于本次会话。\n这是复核记录，不是写入许可。不会生成提交、修改索引或工作树。").arg(review.file_count())));
+    auto *list=new QListWidget(&dialog);list->setAccessibleName(tr("提交复核提示"));
+    if(hints.isEmpty())list->addItem(tr("未发现上述元数据提示。这不代表内容安全或可以提交。"));
+    else list->addItems(hints);
+    layout->addWidget(list,1);
+    layout->addWidget(label(tr("尚未核对：文件内容中的密钥/凭据、有效提交者身份、钩子、签名、完整索引与真实写入安全门禁。请在暂存差异中逐项复查。")));
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
+    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    setStatus(tr("已核对提交草稿（只读）；未进行任何写入。"));dialog.exec();
+}
 void MainWindow::search() {
     if(!hasRepo_) return;
     const auto row=model_.nextMatch(search_->text().trimmed(),history_->currentIndex().row());
@@ -1095,6 +1163,8 @@ void MainWindow::updateControls() {
     workspaceNav_->setEnabled(hasRepo_ && !repo_.bare());
     stagedRefresh_->setEnabled(hasRepo_ && !repo_.bare() && !active_);
     inventoryRefresh_->setEnabled(hasRepo_ && !repo_.bare() && !active_ && pages_->currentWidget()==worktreePage_);
+    commitReview_->setEnabled(hasRepo_&&!repo_.bare()&&!active_&&stagedList_.snapshot_id().size()==64&&
+        stagedList_.tree_id()==repo_.tree_id()&&stagedList_.head_oid()==repo_.head_oid());
     worktreeOpen_->setEnabled(hasRepo_ && !repo_.bare() && !active_ &&
         stagedList_.snapshot_id().size()==64 && stagedList_.tree_id()==repo_.tree_id() &&
         stagedList_.head_oid()==repo_.head_oid());

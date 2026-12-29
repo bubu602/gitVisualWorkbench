@@ -1415,6 +1415,32 @@ impl Git {
         Ok(self.capture_staged(ctx,&q.tree_id,cancel).await?.list)
     }
 
+    pub async fn commit_review(&self, ctx:&Context, q:&crate::pb::CommitReviewQuery,
+        cancel:Cancel)->Result<crate::pb::CommitReview> {
+        crate::commit_review::validate_message(&q.message)?;
+        if !is_oid(&q.staged_snapshot_id,64) { return Err(invalid()); }
+        let cap=self.capture_staged(ctx,&q.tree_id,cancel.clone()).await?;
+        if cap.list.snapshot_id!=q.staged_snapshot_id {
+            return Err(failure(ErrorCode::StaleContext,"暂存区已变化，请刷新并重新复核草稿"));
+        }
+        let sequence=||->Result<bool>{
+            let mut present=false;
+            for name in ["rebase-merge","rebase-apply","MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer"]{
+                match std::fs::symlink_metadata(Path::new(&ctx.repo.git_dir).join(name)) {
+                    Ok(_)=>present=true,
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                    Err(_)=>return Err(unsupported()),
+                }
+            }
+            Ok(present)
+        };
+        let observed=sequence()?;
+        let result=crate::commit_review::review(&cap.list,&q.message,observed)?;
+        self.verify_staged_capture(ctx,&cap,&cancel).await?;
+        if sequence()?!=observed {return Err(failure(ErrorCode::StaleContext,"Git 操作序列已变化，请刷新并重新复核"));}
+        Ok(result)
+    }
+
     fn validate_staged_page(q: &StagedPreviewQuery) -> Result<()> {
         if q.limit==0||q.limit>PAGE_MAX||q.offset>20_000||q.path_key.is_empty()||q.path_key.len()>4096||
             q.path_key.contains(&0)||!is_oid(&q.staged_snapshot_id,64)||

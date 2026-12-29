@@ -5,6 +5,7 @@ mod staged_index;
 mod worktree_capture;
 mod worktree_policy;
 mod worktree_member;
+mod commit_review;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_repository;
