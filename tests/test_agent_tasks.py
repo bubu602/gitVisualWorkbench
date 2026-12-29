@@ -156,11 +156,16 @@ class HandoffTest(unittest.TestCase):
         self.cli(self.a, "check")
         path = self.a / "docs/agents/tasks.json"
         tasks = json.loads(path.read_text(encoding="utf-8"))
-        tasks[1]["write"].append(tasks[0]["write"][0])
+        # Select the intended independent tasks by stable ID. A later task
+        # inserted in the catalog may already own this path or depend on it.
+        first = next(t for t in tasks if t["id"] == KEY)
+        second = next(t for t in tasks if t["id"] == "p0-03-receipt")
+        self.assertNotIn(first["write"][0], second["write"])
+        second["write"].append(first["write"][0])
         path.write_text(json.dumps(tasks), encoding="utf-8")
         self.assertIn("并行写入", self.cli(self.a, "check", ok=False))
-        tasks[1]["needs"] = [tasks[0]["id"]]
-        tasks[0]["needs"] = [tasks[1]["id"]]
+        second["needs"] = [first["id"]]
+        first["needs"] = [second["id"]]
         path.write_text(json.dumps(tasks), encoding="utf-8")
         self.assertIn("循环依赖", self.cli(self.a, "check", ok=False))
 

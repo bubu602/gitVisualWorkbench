@@ -4,6 +4,9 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QTimer>
 #include <QFile>
 #include <QInputMethodEvent>
 #include <QLabel>
@@ -97,6 +100,38 @@ private slots:
         QVERIFY(write("focus.txt", "index\nkeep\n"));
         QVERIFY(git({"add", "--", "focus.txt"}));
         QVERIFY(write("focus.txt", "worktree\n"));
+    }
+
+    void messageSearchOpensDetailWithoutChangingTopology() {
+        const auto before=read(".git/index");
+        MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        const auto head=QString::fromStdString(window.repo_.head_oid());
+        const auto rows=window.model_.rowCount();QCOMPARE(rows,1);
+        // Drive the actual dialog while the nested event loop is running.
+        bool chosen=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>();
+            auto *buttons=dialog->findChild<QDialogButtonBox*>();
+            if(!table||!buttons||table->rowCount()!=1){dialog->reject();return;}
+            table->selectRow(0);
+            for(auto *button:buttons->buttons())if(buttons->buttonRole(button)==QDialogButtonBox::AcceptRole){
+                chosen=button->isEnabled();if(chosen)button->click();else dialog->reject();return;
+            }
+            dialog->reject();
+        });
+        timer.start();window.search_->setText("base");window.messageSearch_->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&window.detailOid_==head,30000);
+        timer.stop();QVERIFY(chosen);
+        QCOMPARE(window.model_.rowCount(),rows);QVERIFY(window.history_->selectionModel()->selectedRows().isEmpty());
+        QCOMPARE(window.searchTargetOid_,head);QCOMPARE(read(".git/index"),before);
+        QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
+        // Choosing a real history row leaves the independent result mode.
+        window.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);
+        QVERIFY(window.searchTargetOid_.isEmpty());QCOMPARE(window.detailOid_,head);
     }
 
     void leavingBeforePreviewCompletesDropsQueuedInventory() {

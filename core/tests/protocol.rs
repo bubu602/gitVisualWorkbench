@@ -119,6 +119,56 @@ impl Client {
 impl Drop for Client { fn drop(&mut self) { self.child.stdin.take(); let _=self.child.kill(); let _=self.child.wait(); } }
 
 #[test]
+fn literal_message_search_is_bounded_pinned_and_read_only() {
+    use gitdock_core::pb::HistorySearch;
+    for format in ["sha1", "sha256"] {
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","initial [literal] 中文"]);
+        let first=oid(dir);
+        git(dir,&["commit","--allow-empty","-qm","ordinary"]);
+        git(dir,&["switch","-qc","side"]);
+        git(dir,&["commit","--allow-empty","-qm","side [literal] 中文"]);
+        let side=oid(dir);git(dir,&["switch","-q","main"]);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true) else {panic!("open")};
+        git(dir,&["commit","--allow-empty","-qm","later [literal] 中文"]);
+        std::fs::write(dir.join("untracked.txt"),b"preserve me").unwrap();
+        let before=snapshot(dir);
+        let query=|tree:&str,scope:&str,literal:&str|Action::HistorySearch(HistorySearch{
+            tree_id:tree.into(),scope:scope.into(),literal:literal.into()});
+        let Reply::HistorySearch(main)=c.call(query(&repo.tree_id,"","[LITERAL] 中文")) else {panic!("search")};
+        assert_eq!(main.revisions.iter().map(|r|r.oid.as_str()).collect::<Vec<_>>(),vec![first.as_str()]);
+        assert!(!main.has_more);assert_eq!(main.scope,"");assert_eq!(main.tree_id,repo.tree_id);
+        let Reply::HistorySearch(all)=c.call(query(&repo.tree_id,"*","[literal]")) else {panic!("all")};
+        let ids=all.revisions.iter().map(|r|r.oid.as_str()).collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids,std::collections::HashSet::from([first.as_str(),side.as_str()]));
+        let Reply::HistorySearch(zeros)=c.call(query(&repo.tree_id,"",".*")) else {panic!("literal metacharacters")};
+        assert!(zeros.revisions.is_empty());
+        let Reply::HistorySearch(flags)=c.call(query(&repo.tree_id,"","--all")) else {panic!("literal flag")};
+        assert!(flags.revisions.is_empty());
+        for bad in ["", " ", "a\0b", "a\nb"] {
+            assert!(matches!(c.call(query(&repo.tree_id,"",bad)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        }
+        assert!(matches!(c.call(query(&repo.tree_id,"",&"a".repeat(257))),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(query("wrong","","literal")),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(query(&repo.tree_id,"--all","literal")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert_eq!(snapshot(dir),before);
+        c.close_cleanly();
+
+        // Exceed the response cap without depending on large repo fixtures.
+        for _ in 0..101 {git(dir,&["commit","--allow-empty","-qm","cap-check"]);}
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true) else {panic!("reopen")};
+        let before=snapshot(dir);
+        let Reply::HistorySearch(capped)=c.call(query(&repo.tree_id,"","cap-check")) else {panic!("cap")};
+        assert_eq!(capped.revisions.len(),100);assert!(capped.has_more);
+        assert_eq!(capped.revisions[0].oid,repo.head_oid);
+        assert_eq!(snapshot(dir),before);
+        c.close_cleanly();
+    }
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();

@@ -29,7 +29,7 @@ private:
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
 #endif
-    enum class Kind { Hello, Open, History, Detail, Index, Staged, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { Hello, Open, History, HistorySearch, Detail, Index, Staged, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
@@ -89,6 +89,8 @@ private:
                             const gitdock::v1::WorktreeStatusQuery &query);
     void worktreeFailure(const Job &job, const gitdock::v1::Failure &failure);
     void search();
+    void searchMessages();
+    void showSearchResults(const gitdock::v1::HistorySearchResults &results);
     void setStatus(const QString &text);
     void updateControls();
 
@@ -99,7 +101,7 @@ private:
     quint64 id_ = 0, generation_ = 0, indexId_ = 0;
     bool cancelSent_ = false, handshaken_ = false, hasRepo_ = false, more_ = false, swap_ = false;
     uint32_t offset_ = 0;
-    QString gitPath_, pendingOpen_, authorizedPath_, detailOid_, baseOid_, indexScope_;
+    QString gitPath_, pendingOpen_, authorizedPath_, detailOid_, baseOid_, indexScope_, searchTargetOid_;
     gitdock::v1::Repository repo_;
     gitdock::v1::StagedList stagedList_;
     QByteArray previewPath_;
@@ -130,7 +132,7 @@ private:
     QTableWidget *files_ = nullptr, *stagedFiles_ = nullptr;
     QPushButton *openRecent_ = nullptr, *recentRemove_ = nullptr, *refresh_ = nullptr,
         *cancel_ = nullptr, *moreButton_ = nullptr, *swapButton_ = nullptr,
-        *copyOid_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr,
+        *copyOid_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
         *workspaceNav_ = nullptr, *stagedRefresh_ = nullptr, *previewOpen_=nullptr,
         *stagedPreviewOpen_=nullptr, *previewBack_=nullptr,
         *previewNext_=nullptr, *previewRetry_=nullptr;

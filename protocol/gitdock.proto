@@ -23,6 +23,7 @@ message Request {
     WorktreePreviewQuery worktree_preview = 22;
     WorktreeStatusQuery worktree_status = 23;
     UnstageRecheckQuery unstage_recheck = 24;
+    HistorySearch history_search = 25;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -36,6 +37,8 @@ message History {
   // Zero uses the original Git query. Otherwise requires the exact prepared index.
   uint64 index_id = 5;
 }
+// Literal commit-message search across pinned local history; no regex or raw revisions.
+message HistorySearch { string tree_id = 1; string scope = 2; string literal = 3; }
 message PrepareHistoryIndex { string tree_id = 1; string scope = 2; }
 message Detail {
   string tree_id = 1;
@@ -66,6 +69,7 @@ message Response {
     WorktreePreview worktree_preview = 23;
     WorktreeStatus worktree_status = 24;
     UnstageRechecked unstage_rechecked = 25;
+    HistorySearchResults history_search = 26;
   }
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
@@ -81,6 +85,11 @@ message Revision {
   string oid = 1; repeated string parents = 2; string author = 3;
   string authored_at = 4; string subject = 5;
   string committer = 6; string committed_at = 7;
+}
+message HistorySearchResults {
+  string tree_id = 1; string scope = 2;
+  repeated Revision revisions = 3;
+  bool has_more = 4;
 }
 message HistoryBatch {
   repeated Revision revisions = 1;

@@ -640,6 +640,39 @@ impl Git {
         Ok(HistoryBatch { revisions, next_offset, has_more, tree_id: q.tree_id.clone(), index_id: q.index_id,timing:Some(timing) })
     }
 
+    /// Search the pinned scope without loading or changing the history table.
+    /// Git treats the input as a literal message, never as an option, regex,
+    /// revision or path. We return a flat list rather than a false topology.
+    pub async fn history_search(&self, ctx: &Context, q: &crate::pb::HistorySearch,
+        cancel: Cancel) -> Result<crate::pb::HistorySearchResults> {
+        const MAX_MATCHES: usize = 100;
+        if q.literal.is_empty() || q.literal.len() > 256 || q.literal.trim().is_empty() ||
+            q.literal.chars().any(char::is_control) { return Err(invalid()); }
+        self.check_context(ctx, &q.tree_id, &cancel).await?;
+        let roots = history_roots(ctx, &q.scope)?;
+        let mut revisions = if roots.is_empty() { vec![] } else {
+            let mut args = vec!["log".into(), "-z".into(), "--topo-order".into(),
+                "--no-show-signature".into(), "--no-notes".into(), "--no-decorate".into(),
+                "--fixed-strings".into(), "--regexp-ignore-case".into(),
+                format!("--grep={}", q.literal), FORMAT.into(),
+                format!("--max-count={}", MAX_MATCHES + 1)];
+            args.extend(roots);
+            args.push("--".into());
+            let command = self.command(Some(&ctx.cwd), &args);
+            let (code, out) = self.run_child(command, None, cancel.clone(),
+                Duration::from_secs(15), true, None, OUTPUT_LIMIT).await?;
+            if code != Some(0) { return Err(failed()); }
+            parse_revisions(&out, ctx.oid_len)?
+        };
+        if revisions.len() > MAX_MATCHES + 1 { return Err(failed()); }
+        let mut seen = HashSet::new();
+        if revisions.iter().any(|r| !seen.insert(r.oid.clone())) { return Err(failed()); }
+        let has_more = revisions.len() > MAX_MATCHES;
+        revisions.truncate(MAX_MATCHES);
+        self.check_context(ctx, &q.tree_id, &cancel).await?;
+        Ok(crate::pb::HistorySearchResults { tree_id: q.tree_id.clone(), scope: q.scope.clone(), revisions, has_more })
+    }
+
     pub async fn prepare_history_index(&self, ctx: &mut Context, q: &crate::pb::PrepareHistoryIndex,
         id: u64, cancel: Cancel) -> Result<crate::pb::HistoryIndex> {
         let index = history_index::prepare(self, ctx, q, id, cancel).await?;

@@ -7,6 +7,9 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDir>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QSet>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
@@ -170,6 +173,9 @@ void MainWindow::buildUi() {
     search_=new QLineEdit; search_->setPlaceholderText(tr("定位已加载的提交、作者或哈希"));
     search_->setAccessibleName(tr("定位已加载的历史")); header->addWidget(search_,1);
     auto *find=button(tr("查找")); header->addWidget(find);
+    messageSearch_=button(tr("搜索提交说明")); header->addWidget(messageSearch_);
+    messageSearch_->setToolTip(tr("在打开时的当前分支范围内按字面匹配完整提交说明，不限已加载记录；最多显示 100 条。"));
+    connect(messageSearch_,&QPushButton::clicked,this,&MainWindow::searchMessages);
     indexButton_=button(tr("加速历史（预览）"));header->addWidget(indexButton_);hc->addLayout(header);
     connect(indexButton_,&QPushButton::clicked,this,&MainWindow::prepareIndex);
     connect(scope_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this](int){if(hasRepo_) resetHistory();});
@@ -403,7 +409,7 @@ void MainWindow::beginHello() {
     queue({Kind::Hello,std::move(request)});
 }
 void MainWindow::openTrusted(const QString &path) {
-    hasRepo_=false;more_=false;offset_=0;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
+    hasRepo_=false;searchTargetOid_.clear();more_=false;offset_=0;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
     repoName_->setText(tr("正在打开…"));branchName_->setText("—");
     pages_->setCurrentWidget(recentPage_);
     authorizedPath_=path;
@@ -499,6 +505,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                 if(model_.rowCount()==0) msg=tr("当前范围没有提交。首次提交流程尚未开放（GD-217）。");
                 historyBanner_->setText(msg);setStatus(msg);
             }
+        } else if(kind==Kind::HistorySearch && r.has_history_search() &&
+                  r.history_search().tree_id()==repo_.tree_id() &&
+                  r.history_search().scope()==finished.request.history_search().scope()) {
+            if(pages_->currentWidget()==historyPage_) showSearchResults(r.history_search());
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
         } else if(kind==Kind::Preview && r.has_file_preview() && !previewStaged_) {
@@ -539,7 +549,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
 void MainWindow::offline(const QString &message) {
     core_.closeSession();
     ++generation_;active_.reset();pending_.reset();pendingOpen_.clear();handshaken_=false;hasRepo_=false;
-    cancelSent_=false;more_=false;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
+    cancelSent_=false;searchTargetOid_.clear();more_=false;indexId_=0;indexScope_.clear();repo_.Clear();model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
     repoName_->setText(tr("核心离线"));branchName_->setText("—");gitVersion_->setText(tr("Git 尚未检测"));
     pages_->setCurrentWidget(recentPage_);setStatus(message);updateControls();
 }
@@ -581,7 +591,7 @@ void MainWindow::resetHistory() {
     if(!hasRepo_)return;
     if(indexScope_!=scope_->currentData().toString()) {indexId_=0;indexScope_.clear();}
     {QSignalBlocker block(history_->selectionModel());model_.clear();}
-    offset_=0;more_=true;clearDetail();
+    offset_=0;more_=true;searchTargetOid_.clear();clearDetail();
     QString msg=tr("正在加载历史快照（以打开时完整对象 ID 为准）…");
     if(!repo_.sequence().empty()) msg+=tr(" · 检测到未完成序列；P0 禁止写入。");
     historyBanner_->setText(msg);
@@ -593,7 +603,7 @@ void MainWindow::loadPage() {
     h->set_scope(utf8(scope_->currentData().toString()));h->set_offset(offset_);h->set_limit(200);h->set_index_id(indexId_);
     queue({Kind::History,std::move(r)});
 }
-void MainWindow::selectionChanged() { if(!hasRepo_) return;swap_=false;requestDetail(); }
+void MainWindow::selectionChanged() { if(!hasRepo_) return;searchTargetOid_.clear();swap_=false;requestDetail(); }
 void MainWindow::clearDetail() {
     clearPreview();
     if(pages_->currentWidget()==previewPage_) pages_->setCurrentWidget(historyPage_);
@@ -605,6 +615,13 @@ void MainWindow::requestDetail(const QString &base) {
     if(!hasRepo_) return;
     auto selected=history_->selectionModel()->selectedRows();
     std::sort(selected.begin(),selected.end(),[](const QModelIndex &a,const QModelIndex &b){return a.row()<b.row();});
+    if(selected.isEmpty() && !searchTargetOid_.isEmpty()) {
+        const QString target=searchTargetOid_;
+        clearDetail();detailTitle_->setText(tr("搜索结果：%1").arg(target));detailMeta_->setText(tr("正在加载…"));
+        gitdock::v1::Request r; auto *d=r.mutable_detail();d->set_tree_id(repo_.tree_id());
+        d->set_oid(utf8(target));d->set_base_oid(utf8(base));
+        queue({Kind::Detail,std::move(r)});return;
+    }
     if(selected.isEmpty() || selected.size()>2) {
         pending_.reset();++generation_;cancelActive();clearDetail();
         if(selected.size()>2) detailTitle_->setText(tr("最多选择两个提交进行比较"));
@@ -1013,6 +1030,62 @@ void MainWindow::search() {
     if(row<0) {setStatus(tr("已加载记录中未找到；可继续加载下一批。"));return;}
     history_->clearSelection();history_->selectRow(row);history_->scrollTo(model_.index(row,1));
 }
+void MainWindow::searchMessages() {
+    if(!hasRepo_ || active_ || pages_->currentWidget()!=historyPage_) return;
+    const auto literal=search_->text().trimmed();
+    if(literal.isEmpty() || utf8(literal).size()>256) {setStatus(tr("请输入不超过 256 UTF-8 字节的提交说明关键词。"));return;}
+    gitdock::v1::Request r;auto *q=r.mutable_history_search();q->set_tree_id(repo_.tree_id());
+    q->set_scope(utf8(scope_->currentData().toString()));q->set_literal(utf8(literal));
+    queue({Kind::HistorySearch,std::move(r)});
+}
+void MainWindow::showSearchResults(const gitdock::v1::HistorySearchResults &results) {
+    // The filtered set must not enter HistoryModel, whose topology assumes
+    // unfiltered traversal. Treat the result as a flat, bounded list.
+    const auto len=repo_.object_format()=="sha256"?64u:40u;
+    QSet<QString> seen;
+    if(results.revisions_size()>100 || (results.has_more() && results.revisions_size()!=100)) {
+        offline(tr("搜索结果超过预算或不一致，请重新打开仓库。"));return;
+    }
+    for(const auto &r:results.revisions()) {
+        const auto oid=qs(r.oid());
+        if(r.oid().size()!=len || r.oid().find_first_not_of("0123456789abcdef")!=std::string::npos || seen.contains(oid)) {
+            offline(tr("搜索结果对象标识不一致，请重新打开仓库。"));return;
+        }
+        seen.insert(oid);
+    }
+    QString summary=tr("在固定分支范围内找到 %1 条提交。匹配提交说明，不是文件内容。").arg(results.revisions_size());
+    if(results.has_more())summary+=tr(" 仅显示前 100 条，请缩小关键词。");
+    if(repo_.shallow())summary+=tr(" 浅克隆：仅搜索本机可用历史。");
+    setStatus(summary);
+    if(results.revisions_size()==0)return;
+    QDialog dialog(this);dialog.setWindowTitle(tr("提交说明搜索结果"));dialog.resize(900,560);
+    auto *layout=column(&dialog,16);layout->addWidget(label(summary));
+    auto *table=new QTableWidget(results.revisions_size(),4,&dialog);
+    table->setAccessibleName(tr("搜索命中的提交"));table->setHorizontalHeaderLabels({tr("说明"),tr("作者"),tr("时间"),tr("完整对象标识")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
+    table->setColumnWidth(1,140);table->setColumnWidth(2,180);table->setColumnWidth(3,190);
+    for(int i=0;i<results.revisions_size();++i) {
+        const auto &r=results.revisions(i);
+        table->setItem(i,0,new QTableWidgetItem(qs(r.subject())));
+        table->setItem(i,1,new QTableWidgetItem(qs(r.author())));
+        table->setItem(i,2,new QTableWidgetItem(qs(r.authored_at())));
+        auto *id=new QTableWidgetItem(qs(r.oid()));id->setToolTip(qs(r.oid()));table->setItem(i,3,id);
+    }
+    layout->addWidget(table,1);
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
+    auto *open=buttons->addButton(tr("查看详情"),QDialogButtonBox::AcceptRole);open->setEnabled(false);
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[=]{open->setEnabled(table->currentRow()>=0&&!table->selectedItems().isEmpty());});
+    connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    connect(table,&QTableWidget::cellDoubleClicked,&dialog,[&dialog](int,int){dialog.accept();});
+    layout->addWidget(buttons);
+    if(dialog.exec()!=QDialog::Accepted || table->currentRow()<0 || !hasRepo_ ||
+        results.tree_id()!=repo_.tree_id() || results.scope()!=utf8(scope_->currentData().toString())) return;
+    const auto oid=qs(results.revisions(table->currentRow()).oid());
+    {QSignalBlocker block(history_->selectionModel());history_->clearSelection();}
+    swap_=false;searchTargetOid_=oid;requestDetail();
+}
 void MainWindow::setStatus(const QString &text) {status_->setText(text);}
 void MainWindow::updateControls() {
     if(!openRecent_) return;
@@ -1032,6 +1105,7 @@ void MainWindow::updateControls() {
         !stagedFiles_->isRowHidden(stagedFiles_->currentRow())&&stagedFiles_->item(stagedFiles_->currentRow(),0));
     cancel_->setEnabled(active_.has_value() && !cancelSent_);moreButton_->setEnabled(hasRepo_ && more_ && !active_);
     scope_->setEnabled(hasRepo_);search_->setEnabled(hasRepo_);
+    messageSearch_->setEnabled(hasRepo_&&!active_);
     indexButton_->setEnabled(hasRepo_ && !active_ && !indexId_ && !repo_.shallow() &&
         repo_.git_dir()==repo_.common_dir() && !repo_.head_oid().empty());
     indexButton_->setText(indexId_ ? tr("私有索引已启用") : tr("加速历史（预览）"));
@@ -1047,6 +1121,6 @@ void MainWindow::updateControls() {
     }
     updateDraftControls();
     const auto n=history_->selectionModel()->selectedRows().size();
-    parents_->setEnabled(n==1 && !detailOid_.isEmpty() && parents_->count()>1);
+    parents_->setEnabled((n==1 || (n==0 && !searchTargetOid_.isEmpty())) && !detailOid_.isEmpty() && parents_->count()>1);
     swapButton_->setEnabled(n==2 && hasRepo_);
 }
