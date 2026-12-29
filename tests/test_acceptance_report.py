@@ -1,0 +1,174 @@
+"""Synthetic installed-preview reports only. No installer, network or Git calls."""
+
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from tools import acceptance_report as report
+
+
+def sample(commits, bias):
+    phases = {}
+    requests = {}
+    for i in range(25):
+        # The 24th sample, not the maximum, is the nearest-rank P95.
+        phases[str(i * 200)] = dict(
+            context_before=i, index_verify_before=0, lease_begin=0, git_query=2 * i + bias,
+            index_verify_after=0, context_after=0, lease_finish=0, decode=1, total=3 * i + 2 + bias,
+        )
+        requests[f"page_{i * 200}" if i else "first_page"] = i + 1
+    requests.update(window_show_ms=7, window_event_loop_ms=31, core_start_call_ms=2,
+                    staged_preview_first=2, staged_preview_second=3, staged_workspace_entry=5,
+                    staged_workspace_stale=12, unstage_preview=8, unstage_partial=400 + bias,
+                    unstage_full=500 + bias, workspace_tracked=9, workspace_inspect=10,
+                    workspace_restore=11)
+    return dict(
+        passed=True, phase="staged_workspace_stale", index_commit_count=commits, model_rows=5000,
+        history_phase_us=phases, request_ms=requests, event_loop_gap_max_ms=81,
+        event_loop_gap_by_phase={"startup": {"samples": 2, "max_ms": 45},
+                                 "history_paging": {"samples": 20, "max_ms": 81},
+                                 "transition": {"samples": 3, "max_ms": 81}},
+        event_loop_tail_ms=95, elapsed_ms=2300, elapsed_wall_ms=2400,
+        peak_sampled_tree_mib=150.25 + bias, peak_sampled_ui_core_mib=70,
+        peak_sampled_other_children_mib=90, sample_interval_ms=20,
+    )
+
+
+def fixture(system="Linux-6.8-x86_64", arch="x86_64", commits=20_000):
+    return dict(os=system, arch=arch, commits=commits, passed=True, repository_unchanged=True,
+                install_uninstall_verified=True, runs=[sample(commits, 0), sample(commits, 10)])
+
+
+class AcceptanceReportTests(unittest.TestCase):
+    def collect(self, *items):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = []
+            for n, item in enumerate(items):
+                path = Path(folder) / f"逐轮-私有目录-{n}.json"
+                data = item if isinstance(item, bytes) else json.dumps(item, ensure_ascii=False).encode()
+                path.write_bytes(data)
+                paths.append(str(path))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = report.main(["--json", *paths])
+            self.assertNotIn("私有目录", output.getvalue())
+            summary = json.loads(output.getvalue())
+            self.assertEqual(code, 0 if summary["passed"] else 1)
+            return summary
+
+    def test_platform_size_and_rounds_stay_separate(self):
+        summary = self.collect(fixture("Windows-11", "AMD64"), fixture("macOS-15", "arm64", 100_000),
+                               fixture(), fixture(commits=1_000_000))
+        self.assertTrue(summary["passed"])
+        rows = summary["reports"]
+        self.assertCountEqual([(r["platform"], r["arch"], r["commits"]) for r in rows], [
+            ("Windows", "x86_64", 20_000), ("macOS", "arm64", 100_000),
+            ("Linux", "x86_64", 20_000), ("Linux", "x86_64", 1_000_000)])
+        first, repeat = rows[0]["runs"]
+        self.assertEqual([first["round"], repeat["round"]], ["first", "repeat"])
+        self.assertEqual(first["history_p95_us"], dict(
+            context_before=23, index_verify_before=0, lease_begin=0, git_query=46,
+            index_verify_after=0, context_after=0, lease_finish=0, decode=1, total=71))
+        self.assertEqual(repeat["history_p95_us"]["git_query"], 56)
+        self.assertEqual(first["heartbeat_phases"], ["history_paging", "transition"])
+        self.assertEqual(first["heartbeat_max_ms"], 81)  # The 95 ms tail is not a sample.
+        self.assertEqual(first["draft_ms"]["unstage_partial"], 400)
+        self.assertEqual(repeat["draft_ms"]["unstage_full"], 510)
+        self.assertEqual(repeat["peak_sampled_tree_mib"], 160.25)
+        self.assertTrue(rows[0]["repository_unchanged"] and rows[0]["install_uninstall_verified"])
+
+    def test_duplicates_never_overwrite_a_failure(self):
+        failed = fixture("Darwin-24", "aarch64")
+        failed["passed"] = False
+        summary = self.collect(fixture("macOS-15", "arm64"), failed, fixture())
+        self.assertFalse(summary["passed"])
+        self.assertEqual(len(summary["reports"]), 3)
+        by_input = {r["source"]: r for r in summary["reports"]}
+        for index in (1, 2):
+            self.assertIn("duplicate_report", by_input[index]["issues"])
+            self.assertFalse(by_input[index]["passed"])
+        self.assertTrue(by_input[3]["passed"])
+        self.assertFalse(self.collect(fixture(), fixture())["passed"])
+
+    def test_incomplete_or_contradictory_evidence(self):
+        for key in ("repository_unchanged", "install_uninstall_verified", "passed", "os", "arch", "commits"):
+            with self.subTest(missing=key):
+                data = fixture()
+                del data[key]
+                self.assertFalse(self.collect(data)["passed"])
+        for change in (
+            lambda d: d.update(passed=1), lambda d: d.update(repository_unchanged=False),
+            lambda d: d.update(install_uninstall_verified="true"), lambda d: d.update(commits=True),
+            lambda d: d.update(error="私有目录"), lambda d: d.update(cleanup_error="私有目录"),
+            lambda d: d["runs"].pop(), lambda d: d["runs"].append(d["runs"][0]),
+            lambda d: d.update(runs={}), lambda d: d["runs"].__setitem__(1, None),
+            lambda d: d["runs"][1].update(index_commit_count=100_000),
+            lambda d: d["runs"][1].update(passed=False), lambda d: d["runs"][0].update(model_rows=4999),
+            lambda d: d["runs"][0].update(phase="workspace_restore"),
+            lambda d: d.update(uninstall={"remaining_count": 1}),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                data = fixture()
+                change(data)
+                self.assertFalse(self.collect(data)["passed"])
+
+    def test_corrupt_or_missing_metrics(self):
+        for change in (
+            lambda r: r["history_phase_us"].pop("4800"),
+            lambda r: r["history_phase_us"]["0"].update(git_query=True),
+            lambda r: r["history_phase_us"]["400"].update(total=1),
+            lambda r: r.update(history_phase_summary_us={"total": {"p95": 8}}),
+            lambda r: r.update(event_loop_gap_max_ms=80),
+            lambda r: r["event_loop_gap_by_phase"]["startup"].update(samples=False),
+            lambda r: r.update(event_loop_tail_ms=-1),
+            lambda r: r["request_ms"].pop("unstage_partial"),
+            lambda r: r["request_ms"].update(unstage_full="12"),
+            lambda r: r["request_ms"].update(unstage_preview=True),
+            lambda r: r["request_ms"].update(workspace_inspect=-1),
+            lambda r: r.update(peak_sampled_tree_mib=-1),
+            lambda r: r.update(peak_sampled_tree_mib=True),
+            lambda r: r.update(peak_sampled_tree_mib=1024.01),
+            lambda r: r.update(peak_sampled_tree_mib=float("inf")),
+            lambda r: r.update(elapsed_wall_ms="2400"),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                data = fixture()
+                change(data["runs"][1])
+                self.assertFalse(self.collect(data)["passed"])
+
+    def test_invalid_documents_do_not_hide_other_inputs(self):
+        invalid = [b"\x90\xff", b'{"log":', b"[]", b'{"passed":true,"passed":false}', b"null",
+                   b"NaN", b"[" * 1500 + b"]" * 1500]
+        result = self.collect(*invalid, fixture())
+        self.assertFalse(result["passed"])
+        self.assertEqual(sum(r["passed"] for r in result["reports"]), 1)
+
+    def test_cli_utf8_redaction_and_missing_values(self):
+        data = fixture()
+        data["runs"][1]["request_ms"].pop("unstage_partial")
+        data["runs"][0]["reason"] = "逐步读取失败 /private/secret"
+        data["package"] = "敏感路径/secret"
+        data["error"] = "secret\n原始日志"
+        data["runs"][1]["event_loop_gap_by_phase"]["secret"] = {"max_ms": 99, "samples": 1}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "secret-中文.json"
+            original = json.dumps(data, ensure_ascii=False).encode("utf-8-sig")
+            path.write_bytes(original)
+            result = subprocess.run([sys.executable, str(Path(report.__file__).resolve()), str(path),
+                                     str(path.with_name("secret-missing.json"))],
+                                    cwd=folder, capture_output=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(path.read_bytes(), original)
+            for needle in ("secret", "原始日志", folder, "Traceback"):
+                self.assertNotIn(needle, result.stdout + result.stderr)
+            for needle in ("Linux", "P95", "µs", "ms", "MiB", "缺失", "首次", "重复"):
+                self.assertIn(needle, result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,266 @@
+"""Summarize local GitDock installed-preview reports without running an installer.
+
+    python3 tools/acceptance_report.py first/report.json second/report.json
+    python3 tools/acceptance_report.py --json report.json
+
+Each input is a package_smoke.py report containing the first and repeat runs.
+Source numbers refer to argument order. Repeated platform/architecture/size
+combinations are listed separately and marked ambiguous. Exit 0 requires
+complete, consistent evidence for all inputs. No UI latency target is inferred.
+"""
+
+import argparse
+import importlib.util
+import json
+import math
+import sys
+from collections import Counter
+from pathlib import Path
+
+
+def _load_checks():
+    # Import only the repository's harness, never code relative to an input
+    # file. Its installer and psutil imports are confined to the live test.
+    path = Path(__file__).resolve().parents[1] / "tests" / "package_smoke.py"
+    spec = importlib.util.spec_from_file_location("gitdock_package_smoke", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.history_phase_summary, module.validate_heartbeat
+
+
+history_phase_summary, validate_heartbeat = _load_checks()
+SYSTEMS = {"windows": "Windows", "linux": "Linux", "macos": "macOS", "darwin": "macOS"}
+ARCHES = {"amd64": "x86_64", "x86_64": "x86_64", "x64": "x86_64", "arm64": "arm64", "aarch64": "arm64"}
+ROUNDS = ("first", "repeat")
+DRAFT = ("unstage_preview", "unstage_partial", "unstage_full")
+WORKSPACE = ("staged_preview_first", "staged_preview_second", "staged_workspace_entry",
+             "staged_workspace_stale", "workspace_tracked", "workspace_inspect", "workspace_restore")
+PAGES = ("first_page", *(f"page_{i}" for i in range(200, 5000, 200)))
+MAX_BYTES = 4 * 1024 * 1024
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _finite(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite number")
+    return number
+
+
+def read_report(path):
+    """Do not pass file names, diagnostics or arbitrary JSON strings to the renderer."""
+    if str(path).startswith(("//", "\\\\")) or not path.is_file():
+        raise OSError("local file required")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("report too large")
+    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique,
+                      parse_float=_finite, parse_constant=_finite)
+    if not isinstance(data, dict):
+        raise ValueError("report object required")
+    return data
+
+
+def _integer(value):
+    return type(value) is int and value >= 0
+
+
+def _millis(value):
+    return type(value) in (int, float) and 0 <= value <= 120_000 and int(value) == value
+
+
+def _consistent_summary(saved, computed):
+    # True == 1 in Python. Equality alone would accept malformed evidence.
+    return (saved == computed and all(type(value) in (int, float)
+            for row in saved.values() for value in row.values()))
+
+
+def summarize_run(run, label, count, issues):
+    if not isinstance(run, dict):
+        issues.append(label + ".missing_run")
+        return None
+
+    def check(condition, field):
+        if not condition:
+            issues.append(f"{label}.{field}")
+        return condition
+
+    check(run.get("passed") is True, "passed")
+    check(run.get("phase") == "staged_workspace_stale", "phase")
+    checked = run.get("index_commit_count")
+    check(_integer(checked) and checked == count, "index_commit_count")
+    check(_integer(run.get("model_rows")) and run["model_rows"] == 5000, "model_rows")
+
+    p95 = None
+    try:
+        computed = history_phase_summary(run.get("history_phase_us"))
+    except RuntimeError:
+        issues.append(label + ".history_phase_us")
+    else:
+        p95 = {phase: row["p95"] for phase, row in computed.items()}
+        if "history_phase_summary_us" in run:
+            check(_consistent_summary(run["history_phase_summary_us"], computed), "history_phase_summary_us")
+
+    maximum = phases = None
+    try:
+        validate_heartbeat(run)
+    except RuntimeError:
+        issues.append(label + ".heartbeat")
+    else:
+        maximum = run["event_loop_gap_max_ms"]
+        phases = sorted(phase for phase, bucket in run["event_loop_gap_by_phase"].items()
+                        if bucket["max_ms"] == maximum)
+
+    requests = run.get("request_ms")
+    if not isinstance(requests, dict):
+        requests = {}
+    check(all(_millis(v) for v in requests.values()), "request_ms")
+    draft = {}
+    for key in DRAFT + WORKSPACE:
+        value = requests.get(key)
+        valid = check(_millis(value), "request_ms." + key)
+        if key in DRAFT:
+            draft[key] = value if valid else None
+    # These are end-to-end requests in ms. Keep them separate from the nine
+    # core phases measured in µs, even on hosts where the values look similar.
+    request_p95 = None
+    if check(all(_millis(requests.get(key)) for key in PAGES), "page_requests"):
+        values = sorted(requests[key] for key in PAGES)
+        request_p95 = values[(95 * len(values) + 99) // 100 - 1]
+
+    wall = run.get("elapsed_wall_ms")
+    if not check(_integer(wall), "elapsed_wall_ms"):
+        wall = None
+    for key in ("elapsed_ms", "model_append_scroll_max_ms", "index_cache_bytes", "index_id"):
+        if key in run:
+            check(_integer(run[key]), key)
+    check(_integer(run.get("sample_interval_ms")) and run["sample_interval_ms"] > 0, "sample_interval_ms")
+    peak = run.get("peak_sampled_tree_mib")
+    if not check(type(peak) in (int, float) and 0 <= peak <= 1024, "peak_sampled_tree_mib"):
+        peak = None
+    for key in ("peak_sampled_ui_core_mib", "peak_sampled_other_children_mib"):
+        value = run.get(key)
+        check(type(value) in (int, float) and peak is not None and 0 <= value <= peak, key)
+    return {
+        "round": label, "elapsed_wall_ms": wall, "history_p95_us": p95,
+        "page_request_p95_ms": request_p95, "heartbeat_max_ms": maximum,
+        "heartbeat_phases": phases, "draft_ms": draft, "peak_sampled_tree_mib": peak,
+    }
+
+
+def summarize(data, source):
+    issues = []
+    system, arch, count = data.get("os"), data.get("arch"), data.get("commits")
+    system = SYSTEMS.get(system.partition("-")[0].lower()) if isinstance(system, str) else None
+    arch = ARCHES.get(arch.lower()) if isinstance(arch, str) else None
+    if not system:
+        issues.append("os")
+    if not arch:
+        issues.append("arch")
+    if not _integer(count) or count <= 5000:
+        issues.append("commits")
+        count = None
+    for key in ("passed", "repository_unchanged", "install_uninstall_verified"):
+        if data.get(key) is not True:
+            issues.append(key)
+    for key in ("error", "cleanup_error"):
+        if key in data:
+            issues.append(key)
+    if "uninstall" in data:
+        evidence = data["uninstall"]
+        if (not isinstance(evidence, dict) or
+                not all(_integer(evidence.get(key)) and evidence[key] == 0
+                        for key in ("launcher_exit", "active_observed", "remaining_count")) or
+                evidence.get("remaining_sample") != []):
+            issues.append("uninstall")
+    runs = data.get("runs")
+    if not isinstance(runs, list):
+        runs = []
+    if len(runs) != 2:
+        issues.append("runs")
+    samples = [summarize_run(runs[i] if i < len(runs) else None, label, count, issues)
+               for i, label in enumerate(ROUNDS)]
+    return {
+        "source": source, "platform": system, "arch": arch, "commits": count,
+        "repository_unchanged": data.get("repository_unchanged") is True,
+        "install_uninstall_verified": data.get("install_uninstall_verified") is True and "uninstall" not in issues,
+        "runs": samples, "issues": issues,
+    }
+
+
+def collect(paths):
+    reports = []
+    groups = []
+    for number, path in enumerate(paths, 1):
+        try:
+            data = read_report(path)
+        except (OSError, ValueError, RecursionError, OverflowError):
+            row = {"source": number, "platform": None, "arch": None, "commits": None,
+                   "runs": [], "issues": ["unreadable_report"]}
+        else:
+            row = summarize(data, number)
+        reports.append(row)
+        groups.append((row["platform"], row["arch"], row["commits"]))
+    counts = Counter(groups)
+    for key, row in zip(groups, reports):
+        if all(key) and counts[key] > 1:
+            row["issues"].append("duplicate_report")
+        row["passed"] = not row["issues"]
+    return {"passed": bool(reports) and all(row["passed"] for row in reports), "reports": reports}
+
+
+def display(result):
+    def value(number):
+        return "缺失" if number is None else str(number)
+
+    for item in result["reports"]:
+        state = "通过" if item["passed"] else "未通过"
+        print(f'#{item["source"]}  {value(item["platform"])} / {value(item["arch"])}  '
+              f'{value(item["commits"])} 条提交  {state}')
+        repository = "未变" if item.get("repository_unchanged") else "未证实"
+        removal = "通过" if item.get("install_uninstall_verified") else "未证实"
+        print(f"  仓库完整性 {repository}    安装与卸载 {removal}")
+        for label, run in zip(("首次", "重复"), item["runs"]):
+            if run is None:
+                print(f"  {label}  缺失")
+                continue
+            phases = ", ".join(run["heartbeat_phases"] or []) or "缺失"
+            print(f'  {label}  总耗时 {value(run["elapsed_wall_ms"])} ms    '
+                  f'进程树抽样峰值 {value(run["peak_sampled_tree_mib"])} MiB')
+            print(f'    分页请求 P95 {value(run["page_request_p95_ms"])} ms    '
+                  f'最大心跳间隔 {value(run["heartbeat_max_ms"])} ms  ({phases})')
+            timing = run["history_p95_us"] or {}
+            print("    核心分页 P95 (µs)  " + ("  ".join(f"{k}={v}" for k, v in timing.items()) or "缺失"))
+            print("    取消暂存草稿 (ms)  " + "  ".join(
+                f"{name}={value(run['draft_ms'][key])}"
+                for name, key in zip(("预览", "部分核对", "整块核对"), DRAFT)))
+        if item["issues"]:
+            print("  需核对  " + ", ".join(item["issues"]))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="acceptance_report.py", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("reports", type=Path, nargs="+", help="本地安装验收 report.json 文件")
+    parser.add_argument("--json", action="store_true", help="输出脱敏 JSON，缺失指标使用 null")
+    args = parser.parse_args(argv)
+    result = collect(args.reports)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2))
+    else:
+        display(result)
+    return 0 if result["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.exit(main())
