@@ -138,7 +138,46 @@ impl Outcome {
         }
     }
 }
-pub struct Ledger { db: Connection, instance: u64 }
+type FileId=(u64,u64);
+struct Guard { path:PathBuf, parent:FileId, database:FileId }
+pub struct Ledger { db: Connection, instance: u64, guard: Guard,
+    #[cfg(test)] postcommit_hook:Option<Box<dyn FnOnce()+Send>> }
+fn ioerr(e:std::io::Error)->Error {Error::Storage(e.raw_os_error().unwrap_or(-2))}
+impl Guard {
+    fn inspect(path:&Path)->Result<(FileId,FileId)>{
+        use cap_fs_ext::MetadataExt as Cap;
+        let checked=private_db_path(path)?;
+        if checked!=path{return Err(Error::UnknownSchema);}
+        let dir=cap_std::fs::Dir::open_ambient_dir(path.parent().ok_or(Error::Invalid)?,cap_std::ambient_authority()).map_err(ioerr)?;
+        let md=dir.dir_metadata().map_err(ioerr)?;
+        let parent=(Cap::dev(&md),Cap::ino(&md));
+        let name=path.file_name().ok_or(Error::Invalid)?;
+        let mut db=None;
+        for suffix in ["","-journal","-wal","-shm"]{
+            let mut entry=name.to_os_string();entry.push(suffix);
+            let md=match dir.symlink_metadata(&entry){
+                Ok(md)=>md,Err(e) if !suffix.is_empty() && e.kind()==std::io::ErrorKind::NotFound=>continue,
+                Err(e)=>return Err(ioerr(e))
+            };
+            if !md.is_file() || Cap::nlink(&md)!=1 || Cap::dev(&md)!=parent.0 {return Err(Error::UnknownSchema);}
+            #[cfg(unix)] {
+                use cap_std::fs::MetadataExt;
+                if md.uid()!=unsafe{libc::geteuid()} || md.mode()&0o077!=0 {return Err(Error::UnknownSchema);}
+            }
+            #[cfg(windows)] {
+                use cap_std::fs::MetadataExt;
+                if md.file_attributes()&0x400!=0 {return Err(Error::UnknownSchema);}
+            }
+            if suffix.is_empty(){db=Some((Cap::dev(&md),Cap::ino(&md)));}
+        }
+        Ok((parent,db.ok_or(Error::UnknownSchema)?))
+    }
+    fn check(&self)->Result<()>{
+        if Self::inspect(&self.path)?!=(self.parent,self.database){return Err(Error::UnknownSchema);}
+        Ok(())
+    }
+}
+
 
 fn scalar(db: &Connection, sql: &str) -> Result<i64> {
     Ok(db.query_row(sql, [], |r| r.get(0))?)
@@ -212,7 +251,10 @@ impl Ledger {
             use std::os::windows::fs::MetadataExt;
             if md.file_attributes() & 0x400 != 0 { return Err(Error::UnknownSchema); }
         }
+        let (parent,database)=Guard::inspect(path)?;
+        let guard=Guard{path:path.to_owned(),parent,database};
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        guard.check()?;
         db.busy_timeout(Duration::from_millis(250))?;
         if initialize {
             if md.len() != 0 || scalar(&db,"PRAGMA application_id")? != 0 ||
@@ -266,13 +308,19 @@ impl Ledger {
         // earlier connection of this process still holds a live ticket.
         let instance = INSTANCE.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::Limit)?;
-        Ok(Self { db, instance })
+        guard.check()?;
+        Ok(Self { db, instance, guard, #[cfg(test)] postcommit_hook:None })
     }
-    pub fn get(&self, id: i64) -> Result<Task> { task(&self.db, id) }
+    fn postcommit(&mut self)->Result<()>{
+        #[cfg(test)] if let Some(f)=self.postcommit_hook.take(){f();}
+        self.guard.check()
+    }
+    pub fn get(&self, id: i64) -> Result<Task> { self.guard.check()?; task(&self.db, id) }
     /// Keyset pagination is scoped to a single repository. Other connections
     /// may finish tasks between pages. Always re-check identity and current
     /// state before reconciliation, even for a just-read entry.
     pub fn unresolved(&self, repository: Key, after_id: i64, limit: usize) -> Result<Vec<Unresolved>> {
+        self.guard.check()?;
         if after_id < 0 || !(1..=100).contains(&limit) { return Err(Error::Invalid); }
         let mut statement = self.db.prepare(
             "SELECT id, state, sequence, plan_key, intent FROM task
@@ -298,6 +346,7 @@ impl Ledger {
     /// In particular, a missing record must never be "looked up" via submit:
     /// that would insert a new task and mint a ticket.
     pub fn verify_identity(&self, id: i64, confirmation: &Confirmation) -> Result<Task> {
+        self.guard.check()?;
         let mut keys = confirmation.resources.iter().copied().map(Key::hex).collect::<Vec<_>>();
         if keys.is_empty() || keys.len() > RESOURCE_MAX { return Err(Error::Invalid); }
         keys.sort_unstable();
@@ -313,6 +362,7 @@ impl Ledger {
         self.get(id)
     }
     pub fn events(&self, id: i64) -> Result<Vec<(i64,State)>> {
+        self.guard.check()?;
         let mut statement = self.db.prepare("SELECT sequence,state FROM task_event WHERE task_id=?1 ORDER BY sequence LIMIT 17")?;
         let mut rows = statement.query([id])?;
         let mut events = Vec::new();
@@ -333,6 +383,7 @@ impl Ledger {
         keys.sort_unstable();
         let identity = (confirmation.plan.hex(),confirmation.dedup.hex(),confirmation.fingerprint.hex(),
             confirmation.repository.hex(),confirmation.intent.name());
+        self.guard.check()?;
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = {
             let mut stmt = tx.prepare("SELECT id,plan_key,dedup_key,fingerprint,repository_key,intent FROM task WHERE plan_key=?1 OR dedup_key=?2 LIMIT 2")?;
@@ -353,7 +404,7 @@ impl Ledger {
             };
             if persisted != keys { return Err(Error::Conflict); }
             let status = task(&tx, id)?;
-            tx.commit()?;
+            self.guard.check()?; tx.commit()?; self.postcommit()?;
             return Ok(Submission { task: status, ticket: None });
         }
         if scalar(&tx,"SELECT count(*) FROM task")? >= TASK_MAX { return Err(Error::Limit); }
@@ -363,7 +414,7 @@ impl Ledger {
         let id = tx.last_insert_rowid();
         for key in &keys { tx.execute("INSERT INTO task_resource(task_id,resource_key) VALUES(?1,?2)",params![id,key])?; }
         let status = task(&tx,id)?;
-        tx.commit()?; // no ticket on commit error or if process died here
+        self.guard.check()?; tx.commit()?; self.postcommit()?; // no ticket on commit error or if process died here
         Ok(Submission { task: status, ticket: Some(Ticket { task_id:id, instance:self.instance }) })
     }
     /// Consume a fresh, local ticket. Reservations and running event commit
@@ -372,6 +423,7 @@ impl Ledger {
     pub fn claim(&mut self, ticket: Ticket) -> Result<Running> {
         if ticket.instance != self.instance { return Err(Error::NoPermit); }
         let id = ticket.task_id;
+        self.guard.check()?;
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if task(&tx,id)?.state != State::Queued { return Err(Error::Stale); }
         let overlap: i64 = tx.query_row("SELECT count(*) FROM task_resource r JOIN reservation held ON held.resource_key=r.resource_key WHERE r.task_id=?1",[id],|r|r.get(0))?;
@@ -383,17 +435,18 @@ impl Ledger {
             (SELECT count(*) FROM reservation WHERE task_id=?1) FROM task WHERE id=?1",[id],
             |r|Ok((r.get(0)?,r.get(1)?)))?;
         if expected != actual { return Err(Error::Invariant); }
-        tx.commit()?;
+        self.guard.check()?; tx.commit()?; self.postcommit()?;
         Ok(Running { instance:self.instance, task_id:id })
     }
     pub fn request_cancel(&mut self, id: i64) -> Result<Task> {
+        self.guard.check()?;
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = task(&tx,id)?;
-        if previous.state == State::CancelRequested { tx.commit()?; return Ok(previous); }
+        if previous.state == State::CancelRequested { self.guard.check()?; tx.commit()?; self.postcommit()?; return Ok(previous); }
         if previous.state != State::Running { return Err(Error::Stale); }
         tx.execute("UPDATE task SET state='cancel_requested',sequence=sequence+1 WHERE id=?1",[id])?;
         let status=task(&tx,id)?;
-        tx.commit()?;
+        self.guard.check()?; tx.commit()?; self.postcommit()?;
         Ok(status)
     }
     /// Explicitly abandon a queued plan that cannot be claimed anymore. It
@@ -417,6 +470,7 @@ impl Ledger {
             &[State::Running, State::CancelRequested, State::Paused, State::Unknown, State::Partial], state, evidence)
     }
     fn transition(&mut self,id:i64,observed:Option<Task>,allowed:&[State],next:State,evidence:Option<String>) -> Result<Task> {
+        self.guard.check()?;
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current=task(&tx,id)?;
         if !allowed.contains(&current.state) || observed.is_some_and(|old| current != old) {
@@ -429,7 +483,7 @@ impl Ledger {
             tx.query_row("SELECT count(*) FROM reservation WHERE task_id=?1",[id],|r|r.get::<_,i64>(0))? != 0 {
             return Err(Error::Invariant);
         }
-        tx.commit()?;
+        self.guard.check()?; tx.commit()?; self.postcommit()?;
         Ok(status)
     }
 }
@@ -535,6 +589,68 @@ mod tests {
         let final_link=root.path().join("linked.sqlite");
         std::os::unix::fs::symlink(&actual,&final_link).unwrap();
         assert!(matches!(Ledger::open_private(&final_link),Err(Error::UnknownSchema)));
+    }
+    #[test]
+    fn refuses_multilink_database_and_journal_family_without_mutating_targets(){
+        let root=private_tempdir(); let path=root.path().join("task.sqlite");
+        drop(Ledger::create_private(&path).unwrap());
+        let decoy=root.path().join("unrelated");std::fs::write(&decoy,b"sentinel").unwrap();
+        for suffix in ["-journal","-wal","-shm"]{
+            let side=root.path().join(format!("task.sqlite{suffix}"));
+            std::fs::hard_link(&decoy,&side).unwrap();
+            assert!(matches!(Ledger::open_private(&path),Err(Error::UnknownSchema)));
+            assert_eq!(std::fs::read(&decoy).unwrap(),b"sentinel");std::fs::remove_file(side).unwrap();
+        }
+        std::fs::hard_link(&path,root.path().join("alias")).unwrap();
+        assert!(matches!(Ledger::open_private(&path),Err(Error::UnknownSchema)));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn hot_journal_child(){
+        let Some(root)=std::env::var_os("GITDOCK_LEDGER_DEATH_FIXTURE") else{return;};
+        let root=PathBuf::from(root);assert_eq!(std::fs::read(root.join("fixture")).unwrap(),b"GitDock ledger death test");
+        let mut l=Ledger::open_private(&root.join("tasks")).unwrap();
+        let tx=l.submit(&confirmation(39,vec![k(11)])).unwrap();let _claim=l.claim(tx.ticket.unwrap()).unwrap();
+        // Dirty and spill database pages under an uncommitted rollback journal.
+        // A dead process cannot run Drop or roll this transaction back itself.
+        l.db.execute_batch("PRAGMA cache_size=4; BEGIN IMMEDIATE; CREATE TABLE interrupted(x BLOB);").unwrap();
+        for _ in 0..80{l.db.execute("INSERT INTO interrupted VALUES(zeroblob(8000))",[]).unwrap();}
+        std::fs::write(root.join("ready"),b"ready").unwrap();
+        loop{std::thread::park();}
+    }
+    #[cfg(unix)]
+    #[test]
+    fn real_hot_journal_recovery_preserves_committed_claim_without_new_permit(){
+        use std::time::Instant;
+        let root=private_tempdir();let path=root.path().join("tasks");drop(Ledger::create_private(&path).unwrap());
+        std::fs::write(root.path().join("fixture"),b"GitDock ledger death test").unwrap();
+        let mut child=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","task_ledger::tests::hot_journal_child"])
+            .env("GITDOCK_LEDGER_DEATH_FIXTURE",root.path()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let ready=root.path().join("ready");let start=Instant::now();
+        while !ready.exists()&&start.elapsed()<Duration::from_secs(15)&&child.try_wait().unwrap().is_none(){std::thread::sleep(Duration::from_millis(10));}
+        let _=child.kill();let _=child.wait();assert!(ready.exists());
+        let journal=std::fs::read(root.path().join("tasks-journal")).unwrap();
+        assert_eq!(&journal[..8],&[0xd9,0xd5,0x05,0xf9,0x20,0xa1,0x63,0xd7]);
+        let mut restarted=Ledger::open_private(&path).unwrap();
+        let retry=restarted.submit(&confirmation(39,vec![k(11)])).unwrap();assert!(retry.ticket.is_none());
+        assert_eq!(retry.task.state,State::Running);
+        assert_eq!(scalar(&restarted.db,"SELECT count(*) FROM sqlite_schema WHERE name='interrupted'").unwrap(),0);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn committed_claim_on_replaced_database_does_not_return_permit(){
+        let root=private_tempdir();let path=root.path().join("task.sqlite");let saved=root.path().join("original");
+        let mut ledger=Ledger::create_private(&path).unwrap();let intent=confirmation(19,vec![k(98)]);
+        let queued=ledger.submit(&intent).unwrap();let id=queued.task.id;
+        let (p,s)=(path.clone(),saved.clone());
+        ledger.postcommit_hook=Some(Box::new(move||{
+            std::fs::rename(&p,s).unwrap();std::fs::write(&p,b"replacement").unwrap();
+        }));
+        assert!(matches!(ledger.claim(queued.ticket.unwrap()),Err(Error::UnknownSchema)));
+        drop(ledger);assert_eq!(std::fs::read(path).unwrap(),b"replacement");
+        let mut reopened=Ledger::open_private(&saved).unwrap();
+        assert_eq!(reopened.get(id).unwrap().state,State::Running);
+        assert!(reopened.submit(&intent).unwrap().ticket.is_none());
     }
     #[test]
     fn queued_and_running_records_survive_dropped_executor_and_reject_unknown_schema() {

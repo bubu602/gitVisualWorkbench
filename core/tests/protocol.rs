@@ -1,4 +1,6 @@
 // Real core subprocess, real local disposable Git repositories, no network.
+#[path = "protocol/fixed_graph.rs"]
+mod fixed_graph;
 use gitdock_core::pb::{request::Action, response::Result as Reply, Cancel, Detail, ErrorCode,
     Hello, History, Open, PrepareHistoryIndex, Request, Response, StagedQuery, StagedChangeKind};
 use prost::Message;
@@ -1772,5 +1774,31 @@ fn draft_edge_guards_reject_dangling_refs_aliases_bad_tree_types_and_external_co
         assert!(matches!(c.call(reset(&head)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
         assert!(matches!(c.call(Action::SwitchRisk(SwitchRiskQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),target_oid:head.clone(),local_branch:String::new()})),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
         assert_unchanged(&before,dir);c.close_cleanly();
+    }
+}
+
+#[test]
+fn direct_alias_metadata_never_executes_or_discloses_values(){
+    use gitdock_core::pb::LocalConfigQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["config","--add","alias.inspect","!echo private-command > forbidden-alias-ran"]);
+        git(dir,&["config","--add","alias.inspect",""]);
+        git(dir,&["config","--add","alias.inspect","status -- private-path"]);
+        git(dir,&["config","alias.private-uri/meta.x","private-value"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let mut cfg=std::fs::read(dir.join(".git/config")).unwrap();
+        cfg.extend_from_slice(b"\n[include]\npath = invalid-include\n");
+        std::fs::write(dir.join(".git/config"),cfg).unwrap();
+        std::fs::write(dir.join(".git/invalid-include"),b"[bad\n").unwrap();
+        let before=snapshot(dir);let query=||Action::AliasConfig(LocalConfigQuery{tree_id:repo.tree_id.clone()});
+        let Reply::AliasConfig(meta)=c.call(query())else{panic!("alias metadata")};
+        assert_eq!((meta.aliases.len(),meta.include_count),(2,1));
+        let row=&meta.aliases[0];assert_eq!((&*row.display_name,row.definitions,row.empty_count,row.shell_like_count),("inspect",3,1,1));
+        assert_eq!(meta.aliases[1].display_name,"[名称已隐藏]");
+        assert!(!meta.encode_to_vec().windows(8).any(|s|s==b"private-"));
+        assert!(!dir.join("forbidden-alias-ran").exists());assert_eq!(snapshot(dir),before);
+        std::fs::write(dir.join(".git/config.lock"),b"fixture lock").unwrap();
+        let before=snapshot(dir);assert!(matches!(c.call(query()),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
 }

@@ -50,14 +50,15 @@ impl Cache {
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
         #[cfg(unix)]
-        let dir = builder.tempdir_in(temp)?;
+        let dir = PrivateDir::new(builder.tempdir_in(temp)?)?;
         #[cfg(windows)]
         let dir = builder.keep(true).make_in(temp, owner::create_dir)?.into_file();
-        let cap = Dir::open_ambient_dir(dir.path(), ambient_authority()).map_err(|e| step("open new cache root", e))?;
+        let cap = verified_root(dir.path(),dir.identity())?;
         #[cfg(unix)]
         let lease = open_lease(&cap, true)?;
         #[cfg(windows)]
         let lease = owner::create_lease(dir.path())?;
+        verify_live_lease(&cap,&lease)?;
         FileExt::try_lock_exclusive(&lease).map_err(|e| step("lock new cache lease", e))?;
         let mut state = State { file: lease, certified: false, active: false, tainted: false, durable_busy: false };
         state.file.write_all(b"B\nGITDOCK-PRIVATE-INDEX-V2\n").map_err(|e| step("write initial cache lease", e))?;
@@ -67,6 +68,12 @@ impl Cache {
         Ok(Self { state: Mutex::new(state), dir })
     }
     pub(crate) fn path(&self) -> &Path { self.dir.path() }
+
+    fn checked_live_root(&self,lease:&File)->io::Result<Dir>{
+        let root=verified_root(self.path(),self.dir.identity())?;
+        verify_live_lease(&root,lease)?;
+        Ok(root)
+    }
 
     // A second handle cannot read an exclusively locked lease on Windows.
     // Test the entire private fixture, including its marker bytes and mtime,
@@ -109,7 +116,7 @@ impl Cache {
     pub(crate) fn seal(&self) -> io::Result<()> {
         let mut state = self.state.lock().map_err(|_| rejected())?;
         let result = (|| -> io::Result<()> {
-            let root = Dir::open_ambient_dir(self.path(), ambient_authority())?;
+            let root = self.checked_live_root(&state.file)?;
             let name = self.path().file_name().and_then(|n| n.to_str()).ok_or_else(rejected)?;
             let layout = Layout::open(root, &state.file, name)?;
             state.durable_busy = false; // certificate rewrite must reestablish BUSY
@@ -130,6 +137,7 @@ impl Cache {
 
     pub(crate) fn begin(&self) -> io::Result<Use<'_>> {
         let mut state = self.state.lock().map_err(|_| rejected())?;
+        if let Err(e)=self.checked_live_root(&state.file){state.tainted=true;return Err(e);}
         if state.active { return Err(rejected()); }
         // Never spawn a Git process until BUSY is durable, even if a failed
         // seal may have written an idle byte before a flush error. Uncertified
@@ -150,6 +158,7 @@ impl Cache {
     // may publish IDLE while any Git use is active or the session is tainted.
     pub(crate) fn mark_idle(&self) -> io::Result<()> {
         let mut state = self.state.lock().map_err(|_| rejected())?;
+        if let Err(e)=self.checked_live_root(&state.file){state.tainted=true;return Err(e);}
         if !state.certified || state.active || state.tainted || !state.durable_busy { return Ok(()); }
         // Clear BEFORE attempting a write: if an IDLE byte reached disk but
         // sync failed, the next begin must still establish a new BUSY barrier.
@@ -398,8 +407,46 @@ fn try_reclaim(top: &Dir, name: &str, now: SystemTime, grace: Duration) -> io::R
     layout.remove(top, name, lease)
 }
 
+fn verified_root(path:&Path,expected:(u64,u64))->io::Result<Dir>{
+    let top=Dir::open_ambient_dir(path.parent().ok_or_else(rejected)?,ambient_authority())?;
+    let name=path.file_name().and_then(|s|s.to_str()).ok_or_else(rejected)?;
+    let root=checked_dir(&top,name,id(&top.dir_metadata()?).0)?;
+    if id(&root.dir_metadata()?)!=expected{return Err(reason("live cache replaced"));}
+    owner::verify(&root.try_clone()?.into_std_file(),true)?;
+    Ok(root)
+}
+fn verify_live_lease(root:&Dir,lease:&File)->io::Result<()>{
+    let held=Metadata::from_file(lease)?;
+    let named=root.symlink_metadata(LEASE)?;
+    if !held.is_file() || !named.is_file() || CapMetadataExt::nlink(&held)!=1 ||
+        id(&held)!=id(&named) || id(&held).0!=id(&root.dir_metadata()?).0 || !plain(&lease.metadata()?) {return Err(rejected());}
+    owner::verify(lease,false)
+}
+
 #[cfg(unix)]
-type PrivateDir = tempfile::TempDir;
+struct PrivateDir {path:Option<std::path::PathBuf>,identity:(u64,u64)}
+#[cfg(unix)]
+impl PrivateDir {
+    fn new(dir:tempfile::TempDir)->io::Result<Self>{
+        // Disarm pathname-based recursive Drop before performing fallible checks.
+        let path=dir.into_path();
+        let top=Dir::open_ambient_dir(path.parent().ok_or_else(rejected)?,ambient_authority())?;
+        let root=checked_dir(&top,path.file_name().and_then(|s|s.to_str()).ok_or_else(rejected)?,id(&top.dir_metadata()?).0)?;
+        owner::verify(&root.try_clone()?.into_std_file(),true)?;
+        Ok(Self{path:Some(path),identity:id(&root.dir_metadata()?)})
+    }
+    fn identity(&self)->(u64,u64){self.identity}
+    fn path(&self)->&Path{self.path.as_deref().unwrap()}
+    #[cfg(test)] fn into_path(mut self)->std::path::PathBuf{self.path.take().unwrap()}
+}
+#[cfg(unix)]
+impl Drop for PrivateDir {
+    fn drop(&mut self){
+        if let Some(path)=self.path.take(){
+            if let Ok(root)=verified_root(&path,self.identity){let _=root.remove_open_dir_all();}
+        }
+    }
+}
 
 #[cfg(unix)]
 mod owner {
@@ -520,6 +567,7 @@ mod owner {
     // atomically. A normal drop can remove this exact freshly created root.
     pub(super) struct PrivateDir { path: Option<PathBuf>, identity: (u64,u64) }
     impl PrivateDir {
+        pub(super) fn identity(&self)->(u64,u64){self.identity}
         pub(super) fn path(&self) -> &Path { self.path.as_deref().expect("private directory path") }
         #[cfg(test)]
         pub(super) fn into_path(mut self) -> PathBuf { self.path.take().expect("private directory path") }
@@ -560,20 +608,47 @@ mod owner {
         Ok(())
     }
 
-    fn remove_git_artifacts(root: &Dir, device: u64) {
-        let Ok(objects) = checked_dir(root, "objects", device) else { return; };
-        // Fixed private outputs only. The two loose object names are Git's
-        // SHA-1 and SHA-256 IDs of the empty blob used for added/deleted files.
-        for (subdir, name, limit) in [
-            ("info", "commit-graph", GRAPH_MAX),
-            ("e6", "9de29bb2d1d6434b8b29ae775ad8c2e48c5391", 1024),
-            ("47", "3a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813", 1024),
-        ] {
-            let Ok(dir) = checked_dir(&objects, subdir, device) else { continue; };
-            if let Ok(stamp) = regular(&dir, name, device, limit) {
-                let _ = remove_regular(&dir, name, stamp);
-            }
+    // Use the verified file/directory's DELETE handle for every disposal.
+    // Do not turn an open capability back into an absolute recursive delete.
+    fn remove_children(root:&Dir,device:u64,depth:usize,budget:&mut usize)->io::Result<()>{
+        if depth>32{return Err(rejected());}
+        for entry in root.entries()?{
+            if *budget==0{return Err(rejected());}
+            *budget-=1;
+            let entry=entry?;let name=entry.file_name();
+            let name=name.to_str().ok_or_else(rejected)?;
+            let md=root.symlink_metadata(name)?;
+            if id(&md).0!=device{return Err(rejected());}
+            if md.is_dir(){
+                let child=checked_dir(root,name,device)?;
+                let expected=id(&child.dir_metadata()?);
+                if expected!=id(&md){return Err(rejected());}
+                remove_children(&child,device,depth+1,budget)?;
+                drop(child);
+                remove_empty(root,name,expected)?;
+            }else if md.is_file() && CapMetadataExt::nlink(&md)==1{
+                remove_readonly(root,name,Stamp{device,inode:id(&md).1,bytes:md.len()})?;
+            }else{return Err(rejected());}
         }
+        Ok(())
+    }
+    fn remove_empty(parent:&Dir,name:&str,expected:(u64,u64))->io::Result<()>{
+        use cap_std::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileInformationByHandle, FileDispositionInfoEx, FILE_DISPOSITION_INFO_EX,
+            FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+            DELETE, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE};
+        let mut opts=OpenOptions::new();
+        opts.read(true).follow(FollowSymlinks::No)
+            .access_mode(DELETE|FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|SYNCHRONIZE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE);
+        let file=parent.open_with(name,&opts)?;let md=file.metadata()?;let file=file.into_std();
+        if !md.is_dir()||id(&md)!=expected||!plain(&file.metadata()?){return Err(rejected());}
+        let disposition=FILE_DISPOSITION_INFO_EX{Flags:FILE_DISPOSITION_FLAG_DELETE|FILE_DISPOSITION_FLAG_POSIX_SEMANTICS|FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
+        if unsafe{SetFileInformationByHandle(file.as_raw_handle(),FileDispositionInfoEx,(&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),std::mem::size_of_val(&disposition) as u32)}==0{
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     impl Drop for PrivateDir {
@@ -585,10 +660,10 @@ mod owner {
                 let top = Dir::open_ambient_dir(parent, ambient_authority())?;
                 let root = checked_dir(&top, name, id(&top.dir_metadata()?).0)?;
                 if id(&root.dir_metadata()?) != self.identity { return Err(reason("live cache replaced")); }
-                remove_git_artifacts(&root, self.identity.0);
-                // Only normally closing our own freshly allocated directory.
-                // Crash recovery never uses recursive removal.
-                root.remove_open_dir_all()
+                verify(&root.try_clone()?.into_std_file(),true)?;
+                remove_children(&root,self.identity.0,0,&mut 20000)?;
+                drop(root);
+                remove_empty(&top,name,self.identity)
             })();
         }
     }
@@ -607,7 +682,7 @@ mod owner {
             verify(&dir.try_clone()?.into_std_file(), true).map_err(|e| step("verify new cache root", e))?;
             Ok(PrivateDir { path: Some(path.to_owned()), identity: id(&dir.dir_metadata()?) })
         })();
-        if result.is_err() { let _ = std::fs::remove_dir(path); } // empty only
+        // Unknown identity on failure: leave the entry in place.
         result
     }
     pub(super) fn create_lease(root: &Path) -> io::Result<File> {
@@ -817,6 +892,45 @@ mod tests {
         assert!(path.join("objects/info/commit-graph").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cache_crash_child(){
+        let Some(root)=std::env::var_os("GITDOCK_CACHE_DEATH_FIXTURE") else{return;};
+        let root=PathBuf::from(root);
+        assert_eq!(fs::read(root.join("fixture")).unwrap(),b"GitDock cache death test");
+        let cache=cache(&root);
+        let _use=if std::env::var("GITDOCK_CACHE_DEATH_STATE").unwrap()=="busy"{Some(cache.begin().unwrap())}else{None};
+        fs::write(root.join("ready"),cache.path().file_name().unwrap().to_str().unwrap()).unwrap();
+        loop{std::thread::park();}
+    }
+    #[cfg(unix)]
+    #[test]
+    fn killed_cache_owner_leaves_busy_cache_but_idle_certificate_is_reclaimable(){
+        for mode in ["busy","idle"]{
+            let fixture=tempfile::tempdir().unwrap();let root=fixture.path();
+            fs::write(root.join("fixture"),b"GitDock cache death test").unwrap();
+            let mut child=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","cache_lease::tests::cache_crash_child"])
+                .env("GITDOCK_CACHE_DEATH_FIXTURE",root).env("GITDOCK_CACHE_DEATH_STATE",mode)
+                .stdout(std::process::Stdio::null()).spawn().unwrap();
+            let start=Instant::now();let ready=root.join("ready");
+            while !ready.exists()&&start.elapsed()<Duration::from_secs(10)&&child.try_wait().unwrap().is_none(){std::thread::sleep(Duration::from_millis(10));}
+            let _=child.kill();let _=child.wait();let path=root.join(fs::read_to_string(ready).unwrap());
+            assert_eq!(try_one(root,&path,future()).is_ok(),mode=="idle");
+            assert_eq!(path.exists(),mode=="busy");
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn live_root_replacement_is_neither_used_nor_deleted(){
+        let temp=tempfile::tempdir().unwrap();let cache=cache(temp.path());
+        let original=cache.path().to_owned();let moved=temp.path().join("moved");
+        fs::rename(&original,&moved).unwrap();fs::create_dir(&original).unwrap();
+        fs::write(original.join("sentinel"),b"unrelated").unwrap();
+        assert!(cache.begin().is_err());assert!(cache.mark_idle().is_err());assert!(cache.seal().is_err());
+        drop(cache);assert_eq!(fs::read(original.join("sentinel")).unwrap(),b"unrelated");
+        assert!(moved.join(LEASE).is_file());
+    }
     #[test]
     fn unknown_contents_identity_changes_and_protected_path_are_not_removed() {
         let parent = tempfile::tempdir().unwrap();

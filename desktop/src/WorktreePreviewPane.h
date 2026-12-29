@@ -49,6 +49,9 @@ public:
                            Request request, Cancel cancel, int excluded=0, const QByteArray &focus={},
                            bool untrackedChecked=false, int batchLimit=0, BatchRequest batch={},
                            OpenStaged openStaged={});
+    bool hasInventory(const QByteArray &tree,const QByteArray &snapshot) const {
+        return !tree.isEmpty()&&!snapshot.isEmpty()&&trackedTreeId_==tree&&trackedSnapshotId_==snapshot;
+    }
     ViewState viewState() const;
     void restoreView(const ViewState &state);
     void resetInventory(const QString &message);

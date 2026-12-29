@@ -203,6 +203,9 @@ void MainWindow::showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 
         std::move(request), std::move(cancel), inventory->omitted, focusKey, includeUntracked,
         int(list.status_limit()), std::move(batch),
         [this](const QByteArray &key) { openInventoryStaged(key); })) return invalid();
+    const auto yesNo=[this](bool value){return value?tr("可用"):tr("不可用");};
+    observedCapabilities_=tr("工作树预览：%1；未跟踪清单：%2；批量状态上限：%3。")
+        .arg(yesNo(list.preview_available()),yesNo(list.untracked_available())).arg(list.status_limit());
     auto view = std::exchange(workspaceView_, std::nullopt);
     if (view && view->treeId.toStdString() == list.tree_id()) {
         using Target = Pane::ViewState::Target;

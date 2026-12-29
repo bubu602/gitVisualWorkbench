@@ -8,11 +8,14 @@ message Request {
   uint64 generation = 2;
   oneof action {
     LocalConfigQuery local_config = 61;
+    LocalConfigQuery alias_config = 71;
     LocalConfigQuery remote_config = 62;
     ExactRefQuery exact_refs = 51;
     SignatureMetadataQuery signature_metadata = 52;
     ContributorQuery contributors = 43;
     VersionQuery version_description = 44;
+    TrackingDraftQuery tracking_draft = 67;
+    CommitAncestorsQuery commit_ancestors = 73;
     Hello hello = 10;
     Open open = 11;
     History history = 12;
@@ -81,6 +84,10 @@ message RemoteConfigRow {
   repeated string fetch_transports = 4; repeated string push_transports = 5;
   uint32 fetch_refspec_count = 6; uint32 push_refspec_count = 7;
 }
+message AliasConfigRow {
+  string display_name = 1; uint32 definitions = 2; uint32 empty_count = 3; uint32 shell_like_count = 4;
+}
+message AliasConfigOverview { string tree_id = 1; repeated AliasConfigRow aliases = 2; uint32 include_count = 3; }
 message RemoteConfigOverview { string tree_id = 1; repeated RemoteConfigRow remotes = 2; uint32 include_count = 3; bool rewrite_rules_present = 4; }
 message ExactRefQuery { string tree_id = 1; repeated string inputs = 2; }
 message ExactRefRow {
@@ -124,6 +131,7 @@ message Response {
   uint64 generation = 2;
   oneof result {
     LocalConfigOverview local_config = 62;
+    AliasConfigOverview alias_config = 72;
     RemoteConfigOverview remote_config = 63;
     ExactRefResults exact_refs = 52;
     SignatureMetadata signature_metadata = 53;
@@ -154,6 +162,8 @@ message Response {
     CommitFileContext commit_file_context = 32;
     CommitTreePage commit_tree = 33;
     CommitBlame commit_blame = 34;
+    TrackingDraft tracking_draft = 68;
+    CommitAncestors commit_ancestors = 74;
     MergePreview merge_preview = 35;
     WorktreeList worktree_list = 36;
     SubmoduleList submodule_list = 37;
@@ -666,3 +676,8 @@ message SwitchRisk {
   bool leaving_detached_head = 4;
   bool staged_path_prefix_overlap = 5;
 }
+
+message TrackingDraftQuery { string tree_id = 1; string local_oid = 2; string remote_ref = 3; }
+message TrackingDraft { TrackingDraftQuery query = 1; string observed_remote_oid = 2; string merge_base_oid = 3; uint32 ahead = 4; uint32 behind = 5; }
+message CommitAncestorsQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; }
+message CommitAncestors { string tree_id = 1; string left_oid = 2; string right_oid = 3; repeated string merge_bases = 4; }

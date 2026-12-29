@@ -77,6 +77,26 @@ impl Git{
         Ok(result)
     }
 
+    pub async fn alias_config_overview(&self,ctx:&Context,q:&LocalConfigQuery,cancel:Cancel)->Result<crate::pb::AliasConfigOverview>{
+        use crate::pb::{AliasConfigOverview,AliasConfigRow};
+        let raw=self.direct_config_records(ctx,q,&cancel).await?;
+        let mut result=AliasConfigOverview{tree_id:q.tree_id.clone(),..Default::default()};
+        let mut groups=BTreeMap::<Vec<u8>,AliasConfigRow>::new();
+        for (key,value) in records(&raw)?{
+            if is_include(key){result.include_count+=1;}
+            let Some(name)=key.strip_prefix(b"alias.") else{continue};
+            let row=groups.entry(name.to_vec()).or_insert_with(||{
+                let safe=!name.is_empty() && name.len()<=64 && name.iter().all(|b| b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'));
+                AliasConfigRow{display_name:if safe {String::from_utf8_lossy(name).into_owned()}else{"[名称已隐藏]".into()},..Default::default()}
+            });
+            row.definitions+=1;
+            if value.is_empty(){row.empty_count+=1;}
+            else if value.first()==Some(&b'!'){row.shell_like_count+=1;}
+            if groups.len()>100{return Err(limited());}
+        }
+        result.aliases=groups.into_values().collect();
+        Ok(result)
+    }
     pub async fn remote_config_overview(&self,ctx:&Context,q:&LocalConfigQuery,cancel:Cancel)->Result<RemoteConfigOverview>{
         let raw=self.direct_config_records(ctx,q,&cancel).await?;
         let mut result=RemoteConfigOverview{tree_id:q.tree_id.clone(),..Default::default()};

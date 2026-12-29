@@ -160,6 +160,14 @@ mod unix{
             let _=FileExt::unlock(&self.lock);
         }
     }
+    #[cfg(test)]
+    fn boundary(point:&str){
+        if std::env::var("GITDOCK_TASK_STORE_CHILD").as_deref()==Ok(point){
+            let root=std::path::PathBuf::from(std::env::var_os("GITDOCK_TASK_STORE_FIXTURE").unwrap());
+            std::fs::write(root.join("ready"),point).unwrap();
+            loop{std::thread::park();}
+        }
+    }
     impl Store{
         pub fn create(approved:&Path,excluded:&[&Path])->Result<Self>{
             let (approved,parent,parent_id)=parent(approved,excluded)?;
@@ -230,8 +238,12 @@ mod unix{
             let outcome=(||{
                 let origin=file_id(&file,1,self.root_id.dev)?;
                 if observed_file(&self.root,&pending,origin,1)?!=0{return Err(Error::Unverified);}
+                // Persist the fail-closed name before consuming any source bytes.
+                sync_dir(&self.root)?;
+                #[cfg(test)] boundary("empty");
                 digest_stream(source,&mut file,spec,&mut canceled)?;
                 file.sync_all().map_err(error)?;
+                #[cfg(test)] boundary("flushed");
                 if canceled(){return Err(Error::Canceled);}
                 self.check()?;
                 if file_id(&file,1,self.root_id.dev)?!=origin||observed_file(&self.root,&pending,origin,1)?!=spec.len{return Err(Error::Unverified);}
@@ -239,9 +251,15 @@ mod unix{
                 self.check()?;
                 if file_id(&file,2,self.root_id.dev)?!=origin||observed_file(&self.root,&name,origin,2)?!=spec.len||
                     observed_file(&self.root,&pending,origin,2)?!=spec.len{return Err(Error::Unverified);}
+                #[cfg(test)] boundary("linked");
+                // Do not retire the pending evidence until the final name is durable.
+                sync_dir(&self.root)?;
+                #[cfg(test)] boundary("linked-durable");
                 // Remove only the just-created, still matching pending link.
                 self.root.remove_file(&pending).map_err(error)?;
+                #[cfg(test)] boundary("retired");
                 sync_dir(&self.root)?;
+                #[cfg(test)] boundary("published");
                 if file_id(&file,1,self.root_id.dev)?!=origin||observed_file(&self.root,&name,origin,1)?!=spec.len{return Err(Error::Unverified);}
                 // Read back from the final name, not the pre-publication file.
                 self.read(spec,&mut canceled)?;
@@ -386,7 +404,10 @@ mod tests{
         let identity=Key(fs::read(root.join("registration")).unwrap().try_into().unwrap());
         let store=Store::open(&approved,&[&source],identity).unwrap();
         if mode=="hold"{fs::write(root.join("ready"),b"locked").unwrap();loop{std::thread::sleep(Duration::from_secs(60));}}
-        assert_eq!(mode,"pending");
+        if mode!="pending"{
+            let data=vec![b'x';128*1024];store.publish(spec(Kind::Backup,6,&data),data.as_slice(),||false).unwrap();
+            panic!("expected boundary");
+        }
         struct InterruptedReader{ready:PathBuf,first:bool}
         impl Read for InterruptedReader{
             fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
@@ -400,7 +421,7 @@ mod tests{
     }
     #[test]
     fn process_death_releases_exclusive_lease_but_preserves_incomplete_record(){
-        for mode in ["hold","pending"]{
+        for mode in ["hold","empty","pending","flushed","linked","linked-durable","retired","published"]{
             let fixture=Fixture::new();let store=fixture.create();let identity=store.registration();
             let data=b"before process";let record=spec(Kind::Receipt,5,data);store.publish(record,data.as_slice(),||false).unwrap();drop(store);
             fs::write(fixture._root.path().join("registration"),identity.0).unwrap();
@@ -411,10 +432,18 @@ mod tests{
             let was_ready=ready.exists();let busy=was_ready&&matches!(fixture.open(identity),Err(Error::Busy));
             let _=child.kill();let _=child.wait();assert!(was_ready&&busy);
             if mode=="hold"{let reopened=fixture.open(identity).unwrap();assert_eq!(read_all(reopened.read(record,||false).unwrap()),data);}
-            else{
+            else if matches!(mode,"retired"|"published"){
+                let data=vec![b'x';128*1024];let reopened=fixture.open(identity).unwrap();
+                assert_eq!(read_all(reopened.read(spec(Kind::Backup,6,&data),||false).unwrap()),data);
+            } else{
                 let pending_spec=spec(Kind::Backup,6,&vec![b'x';128*1024]);
-                assert!(matches!(fixture.open(identity),Err(Error::Incomplete)));
-                assert!(fixture.path().join(format!("pending-{}",pending_spec.name())).is_file());assert!(!fixture.path().join(pending_spec.name()).exists());
+                // Directory iteration is unordered: a dual-linked final entry can
+                // be rejected before the scanner reaches the pending marker.
+                let error=fixture.open(identity).err();
+                if matches!(mode,"linked"|"linked-durable"){
+                    assert!(matches!(error,Some(Error::Incomplete|Error::Unverified)),"{mode}: {error:?}");
+                }else{assert_eq!(error,Some(Error::Incomplete),"{mode}");}
+                assert!(fixture.path().join(format!("pending-{}",pending_spec.name())).is_file());assert_eq!(fixture.path().join(pending_spec.name()).exists(), matches!(mode,"linked"|"linked-durable"));
                 assert_eq!(fs::read(fixture.path().join(record.name())).unwrap(),data);
             }
             fixture.unchanged();

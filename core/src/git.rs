@@ -10,6 +10,7 @@ mod content_search;
 mod large_files;
 mod attr_object;
 mod bisect;
+mod fixed_graph;
 mod merge_preview;
 mod local_inventory;
 mod commit_inventory;

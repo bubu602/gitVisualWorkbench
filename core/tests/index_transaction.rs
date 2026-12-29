@@ -2,6 +2,8 @@
 //! own repositories, backup store, restore directory and ledger under TempDir.
 //! No user-selected directory, executable, patch, hook or network endpoint.
 mod support;
+#[path = "transactions/born.rs"]
+mod born;
 use support::TempDir;
 use gitdock_core::{
     backup_archive::{write_archive, Archive},
@@ -40,6 +42,12 @@ fn persist(path: &Path, data: &[u8]) {
 }
 
 fn run(root: &Path, args: &[&str], input: Option<&[u8]>, index: Option<&Path>) -> Vec<u8> {
+    let out = git_output(root, args, input, index);
+    assert_eq!(out.status.code(), Some(if args[0] == "diff" { 1 } else { 0 }),
+        "fixture command {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+fn git_output(root: &Path, args: &[&str], input: Option<&[u8]>, index: Option<&Path>) -> std::process::Output {
     let mut cmd = Command::new("git");
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") { cmd.env_remove(name); }
@@ -55,10 +63,7 @@ fn run(root: &Path, args: &[&str], input: Option<&[u8]>, index: Option<&Path>) -
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = cmd.spawn().unwrap();
     if let Some(data) = input { child.stdin.take().unwrap().write_all(data).unwrap(); }
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(if args[0] == "diff" { 1 } else { 0 }),
-        "fixture command {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
-    out.stdout
+    child.wait_with_output().unwrap()
 }
 fn git(root: &Path, args: &[&str]) -> Vec<u8> { run(root, args, None, None) }
 fn init(root: &Path, format: &str) {
@@ -77,7 +82,7 @@ fn physical_mode(path: &Path) -> u32 {
     { let _ = path; 0o644 }
 }
 
-// Closed fixture profile: flat tree, one local head, ordinary regular files,
+// Closed fixture profile: flat tree, fixed local branch names, ordinary regular files,
 // no hooks, filters, optional locks, linked worktrees or sparse/split index.
 fn observe(root: &Path) -> Image {
     let repo = digest(root.as_os_str().as_encoded_bytes());
@@ -107,13 +112,17 @@ fn observe(root: &Path) -> Image {
         });
     }
     files.sort_by(|a, b| a.path_key.cmp(&b.path_key));
+    let refs = String::from_utf8(git(root, &["for-each-ref", "--sort=refname", "--format=%(refname) %(objectname)", "refs/heads/"])).unwrap()
+        .lines().map(|row| { let (name, oid) = row.split_once(' ').unwrap();
+            RefState { name: name.as_bytes().to_vec(), oid: oid.as_bytes().to_vec() }
+        }).collect();
     Image {
         repository: repo, tree: Image::tree_key(repo, root.to_str().unwrap()),
         safeguards: digest(&fs::read(root.join(".git/config")).unwrap()),
         index_image: digest(&fs::read(root.join(".git/index")).unwrap()),
         format: if head_oid.len() == 40 { ObjectFormat::Sha1 } else { ObjectFormat::Sha256 },
         platform: if cfg!(windows) { Platform::Windows } else { Platform::Unix },
-        refs: vec![RefState { name: head_ref.clone(), oid: head_oid.clone() }],
+        refs,
         head_ref, head_oid, index, files, path: FILE.as_bytes().to_vec(),
         head_blob: blob(git(root, &["show", "HEAD:focus.txt"])), index_blob: selected.unwrap(),
         live_blob: blob(fs::read(root.join(FILE)).unwrap()),
@@ -205,13 +214,15 @@ impl RestoreTarget for NewRepository {
     }
 
     fn import_history(&mut self, head_ref: &[u8], head_oid: &[u8], refs: &[RefState]) -> Result<()> {
-        if head_ref != b"refs/heads/main" || refs.len() != 1 || refs[0].name != head_ref ||
-            refs[0].oid != head_oid { return Err(Error::Unsupported); }
+        if head_ref != b"refs/heads/main" || !refs.iter().any(|r| r.name == head_ref && r.oid == head_oid) ||
+            refs.iter().any(|r| r.name != head_ref && r.name != b"refs/heads/old") { return Err(Error::Unsupported); }
         let file = self.bundle.take().ok_or(Error::Invalid)?;
         file.as_file().sync_all().unwrap();
         let path = file.into_temp_path();
         git(&self.root, &["bundle", "unbundle", path.to_str().unwrap()]);
-        git(&self.root, &["update-ref", "refs/heads/main", std::str::from_utf8(head_oid).unwrap()]);
+        for r in refs {
+            git(&self.root, &["update-ref", std::str::from_utf8(&r.name).unwrap(), std::str::from_utf8(&r.oid).unwrap(), ""]);
+        }
         self.trace.import.set(self.trace.import.get() + 1);
         self.maybe_swap(SwapAfter::Import);
         Ok(())
@@ -299,13 +310,16 @@ impl Fixture {
         pending[0]
     }
     fn backup(&self, review: &Review, source: &Image) -> Archive<File> {
+        self.backup_with(review.plan_key(), |bundle| review.manifest(source, bundle).unwrap())
+    }
+    fn backup_with(&self, plan: Key, make_manifest: impl FnOnce(ContentRef) -> gitdock_core::backup_manifest::Manifest) -> Archive<File> {
         let scratch = tempfile::tempdir_in(&self.vault).unwrap();
         let path = scratch.path().join("history.bundle");
         git(&self.source, &["bundle", "create", path.to_str().unwrap(), "--all"]);
         let history = fs::read(&path).unwrap();
         let bundle = content(&history);
         let mut objects = BTreeMap::from([(bundle.digest.clone(), history)]);
-        let manifest = review.manifest(source, bundle).unwrap();
+        let manifest = make_manifest(bundle);
         for entry in &manifest.index {
             let data = git(&self.source, &["cat-file", "blob", std::str::from_utf8(&entry.oid).unwrap()]);
             assert_eq!(entry.blob.as_ref(), Some(&content(&data)));
@@ -316,7 +330,7 @@ impl Fixture {
             assert_eq!(entry.content.as_ref(), Some(&content(&data)));
             objects.insert(content(&data).digest, data);
         }
-        let archive = self.archive_path(review.plan_key());
+        let archive = self.archive_path(plan);
         let mut file = OpenOptions::new().create_new(true).write(true).open(&archive).unwrap();
         let report = write_archive(&mut file, &manifest, |reference|
             Ok(Cursor::new(objects.remove(&reference.digest).unwrap())), || false).unwrap();

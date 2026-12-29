@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "AppTheme.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -107,6 +108,34 @@ private slots:
         QVERIFY(write("focus.txt", "index\nkeep\n"));
         QVERIFY(git({"add", "--", "focus.txt"}));
         QVERIFY(write("focus.txt", "worktree\n"));
+    }
+
+    void productionThemeToolWidths_data(){
+        QTest::addColumn<QSize>("size");QTest::newRow("small")<<QSize(1100,650);QTest::newRow("large")<<QSize(1600,900);
+    }
+    void productionThemeToolWidths(){
+        QFETCH(QSize,size);
+        struct Restore{QFont font=qApp->font();QString css=qApp->styleSheet();~Restore(){qApp->setFont(font);qApp->setStyleSheet(css);}} restore;
+        applyGitDockTheme(*qApp);
+        MainWindow window;window.resize(size);window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        auto *nav=window.findChild<QScrollArea*>("sidebarScroll"),*detail=window.findChild<QScrollArea*>("commitDetailScroll");
+        QVERIFY(nav&&detail);nav->ensureWidgetVisible(window.historyNav_,0,0);
+        QTest::mouseClick(window.historyNav_,Qt::LeftButton);QCOMPARE(window.pages_->currentWidget(),window.historyPage_);
+        const auto cell=window.history_->visualRect(window.model_.index(0,0));QVERIFY(cell.isValid());
+        QTest::mouseClick(window.history_->viewport(),Qt::LeftButton,Qt::NoModifier,cell.center());
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&!window.detailOid_.isEmpty(),30000);
+        QCOMPARE(window.size(),size);
+        for(auto *area:{nav,detail}){
+            qInfo()<<"tool widths"<<size<<area->objectName()<<area->viewport()->width()<<area->widget()->width();
+            QCOMPARE(area->horizontalScrollBarPolicy(),Qt::ScrollBarAsNeeded);
+            QTRY_VERIFY(area->viewport()->width()>=area->widget()->width());
+        }
+        detail->ensureWidgetVisible(window.files_,0,0);window.files_->setFocus();QTRY_VERIFY(window.files_->hasFocus());
+        detail->ensureWidgetVisible(window.revertPreview_,0,0);
+        QTRY_VERIFY(detail->viewport()->rect().contains(window.revertPreview_->mapTo(detail->viewport(),window.revertPreview_->rect().topLeft())));
+        QTRY_VERIFY(detail->viewport()->rect().contains(window.revertPreview_->mapTo(detail->viewport(),window.revertPreview_->rect().bottomRight())));
     }
 
     void smallHistoryWindowKeepsDetailToolsReachable(){
@@ -282,6 +311,28 @@ private slots:
         QCOMPARE(read(".git/index"),index);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
     }
 
+    void fixedGraphOfflineAndAncestorRealDialogs(){
+        QVERIFY(git({"update-ref","refs/remotes/origin/main","HEAD"}));
+        MainWindow w;w.show();w.activateWindow();w.gitPath_=git_;w.pendingOpen_=root_;w.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(w.hasRepo_&&!w.active_,30000);
+        const auto head=QString::fromStdString(w.repo_.head_oid());const auto index=read(".git/index");
+        bool tracking=false,ancestor=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&w,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            if(auto *input=qobject_cast<QInputDialog*>(dialog)){
+                if(input->windowTitle()==QStringLiteral("比较共同祖先"))input->setTextValue(head+"\n"+head);
+                if(input->windowTitle()==QStringLiteral("共同祖先")){ancestor=input->textValue()==head;input->reject();return;}
+                input->accept();return;
+            }
+            if(auto *box=qobject_cast<QMessageBox*>(dialog)){
+                tracking=box->text().contains(head)&&box->text().contains(QStringLiteral("本地领先 0，落后 0"));box->accept();return;
+            }
+            dialog->reject();
+        });timer.start();
+        w.trackingGraph_->click();QTRY_VERIFY_WITH_TIMEOUT(tracking&&!w.active_,30000);
+        w.ancestorGraph_->click();QTRY_VERIFY_WITH_TIMEOUT(ancestor&&!w.active_,30000);
+        timer.stop();QCOMPARE(read(".git/index"),index);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
+    }
     void localConfigOverviewAndRemoteMetadataRealDialogs(){
         QVERIFY(git({"config","--local","user.name","private-ui-name"}));
         QVERIFY(git({"config","--local","user.email","private-ui-email@example.invalid"}));
@@ -310,6 +361,47 @@ private slots:
         timer.start();window.localConfig_->click();QTRY_VERIFY_WITH_TIMEOUT(config&&!window.active_,30000);
         window.remoteConfig_->click();QTRY_VERIFY_WITH_TIMEOUT(remote&&!window.active_,30000);timer.stop();
         QCOMPARE(read(".git/config"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
+    }
+
+    void environmentReflectsObservedSessionWithoutQueries(){
+        const auto before=read(".git/config");MainWindow window;window.show();window.activateWindow();
+        auto inspect=[&]{
+            QString report;QTimer::singleShot(0,&window,[&]{
+                auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
+                for(auto *l:d->findChildren<QLabel*>())report+=l->text()+"\n";d->accept();
+            });
+            window.environment_->click();return report;
+        };
+        auto id=window.id_;auto report=inspect();QCOMPARE(window.id_,id);
+        QVERIFY(report.contains(qVersion())&&report.contains(QGuiApplication::platformName())&&report.contains(QStringLiteral("尚未收到")));
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        window.gitPath_="unconfirmed-git";id=window.id_;report=inspect();QCOMPARE(window.id_,id);
+        QVERIFY(report.contains(git_)&&!report.contains("unconfirmed-git")&&report.contains(QString::fromStdString(window.repo_.object_format()))&&report.contains(QStringLiteral("能力未知")));
+        window.workspaceNav_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);
+        window.worktreeOpen_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);
+        id=window.id_;report=inspect();QCOMPARE(window.id_,id);QVERIFY(report.contains(QStringLiteral("批量状态上限")));
+        window.historyNav_->click();QVERIFY(inspect().contains(QStringLiteral("能力未知")));
+        QCOMPARE(read(".git/config"),before);
+    }
+
+    void aliasMetadataThroughRealDialog(){
+        QVERIFY(git({"config","--add","alias.inspect","!echo private-command"}));
+        QVERIFY(git({"config","--add","alias.inspect",""}));
+        const auto before=read(".git/config");MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        int dialogs=0;bool valid=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
+            ++dialogs;auto *t=d->findChild<QTableWidget*>();
+            valid=t&&t->rowCount()==1&&t->item(0,0)->text()=="inspect"&&t->item(0,1)->text()=="2"&&t->item(0,2)->text()=="1"&&t->item(0,3)->text()=="1";
+            d->accept();
+        });
+        timer.start();window.aliasConfig_->click();QTRY_VERIFY_WITH_TIMEOUT(valid&&!window.active_,30000);
+        window.aliasConfig_->click();QVERIFY(window.active_);window.pages_->setCurrentWidget(window.recentPage_);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);QCOMPARE(dialogs,1);QVERIFY(window.hasRepo_);
+        QCOMPARE(read(".git/config"),before);
     }
 
     void refAndSignatureMetadataRealDialogs(){

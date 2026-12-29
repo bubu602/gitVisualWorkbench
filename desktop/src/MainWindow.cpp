@@ -25,6 +25,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QStyle>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSplitter>
@@ -61,6 +62,15 @@ QPushButton *blocked(const QString &text) {
 QFrame *line() { auto *f = new QFrame; f->setFrameShape(QFrame::HLine); return f; }
 QVBoxLayout *column(QWidget *w, int margin = 20) {
     auto *l = new QVBoxLayout(w); l->setContentsMargins(margin, margin, margin, margin); l->setSpacing(12); return l;
+}
+// Reserve the polished content minimum plus a vertical scrollbar gutter.
+// For unusually long labels keep the window resizable and allow horizontal access.
+void sizeToolScroll(QScrollArea *area,int floor,int ceiling) {
+    auto *content=area->widget();content->ensurePolished();
+    const auto width=std::max(content->minimumWidth(),content->minimumSizeHint().width());
+    const auto gutter=area->style()->pixelMetric(QStyle::PM_ScrollBarExtent,nullptr,area)+2*area->frameWidth();
+    area->setMinimumWidth(std::clamp(std::max(floor,width)+gutter,floor,ceiling));
+    area->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 }
 void configureTable(QTableView *v) {
     v->verticalHeader()->hide(); v->setShowGrid(false); v->setAlternatingRowColors(false);
@@ -112,11 +122,21 @@ void MainWindow::buildUi() {
     auto *nav = new QWidget; nav->setObjectName("sidebar");
     auto *side = column(nav,12); side->addWidget(label(tr("仓库"),"section"));
     auto *recentNav = button(tr("▱  最近仓库")); side->addWidget(recentNav);
+    environment_=button(tr("环境与版本诊断"));side->addWidget(environment_);connect(environment_,&QPushButton::clicked,this,&MainWindow::showEnvironment);
     repoOverview_=button(tr("仓库概览"));side->addWidget(repoOverview_);connect(repoOverview_,&QPushButton::clicked,this,&MainWindow::showRepositoryOverview);
+    trackingGraph_=button(tr("本地跟踪分歧"));side->addWidget(trackingGraph_);
+    ancestorGraph_=button(tr("比较共同祖先"));side->addWidget(ancestorGraph_);
+    connect(trackingGraph_,&QPushButton::clicked,this,[this]{queryFixedGraph(true);});
+    connect(ancestorGraph_,&QPushButton::clicked,this,[this]{queryFixedGraph(false);});
     localConfig_=button(tr("仓库配置与身份（只读）"));side->addWidget(localConfig_);
     connect(localConfig_,&QPushButton::clicked,this,[this]{
         if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
         gitdock::v1::Request r;r.mutable_local_config()->set_tree_id(repo_.tree_id());queue({Kind::LocalConfig,std::move(r)});
+    });
+    aliasConfig_=button(tr("本地别名元数据（脱敏）"));side->addWidget(aliasConfig_);
+    connect(aliasConfig_,&QPushButton::clicked,this,[this]{
+        if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
+        gitdock::v1::Request r;r.mutable_alias_config()->set_tree_id(repo_.tree_id());queue({Kind::AliasConfig,std::move(r)});
     });
     remoteConfig_=button(tr("本地远端配置（脱敏）"));side->addWidget(remoteConfig_);
     connect(remoteConfig_,&QPushButton::clicked,this,[this]{
@@ -158,7 +178,7 @@ void MainWindow::buildUi() {
     connect(submoduleList_,&QPushButton::clicked,this,&MainWindow::browseSubmodules);
     side->addWidget(line()); gitVersion_ = label(tr("Git 尚未检测")); side->addWidget(gitVersion_);
     auto *navScroll=new QScrollArea;navScroll->setObjectName("sidebarScroll");navScroll->setWidget(nav);navScroll->setWidgetResizable(true);
-    navScroll->setFrameShape(QFrame::NoFrame);navScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);navScroll->setMinimumWidth(176);navScroll->setMaximumWidth(282);
+    navScroll->setFrameShape(QFrame::NoFrame);sizeToolScroll(navScroll,176,282);navScroll->setMaximumWidth(282);
     split->addWidget(navScroll);
     pages_ = new QStackedWidget;
     split->addWidget(pages_); split->setStretchFactor(1,1); split->setSizes({282,1318});
@@ -330,8 +350,7 @@ void MainWindow::buildUi() {
     auto *detailScroll=new QScrollArea;detailScroll->setObjectName("commitDetailScroll");
     detailScroll->setAccessibleName(tr("提交详情与只读工具"));
     detailScroll->setWidget(detailPane);detailScroll->setWidgetResizable(true);
-    detailScroll->setFrameShape(QFrame::NoFrame);detailScroll->setMinimumWidth(280);
-    detailScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    detailScroll->setFrameShape(QFrame::NoFrame);sizeToolScroll(detailScroll,280,380);
     histSplit->addWidget(histCenter);histSplit->addWidget(detailScroll);histSplit->setSizes({920,398});histSplit->setStretchFactor(0,1);
     histOuter->addWidget(histSplit,1); pages_->addWidget(historyPage_);
 
@@ -602,9 +621,14 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                     previewStatus_->setText(qs(r.failure().message())+tr("。请返回工作区重新刷新。"));
                 } else previewStatus_->setText(qs(r.failure().message()));
             }
+        } else if((kind==Kind::TrackingDraft && r.has_tracking_draft())||(kind==Kind::CommitAncestors && r.has_commit_ancestors())){
+            showFixedGraph(finished.request,r);
         } else if(kind==Kind::LocalConfig && r.has_local_config()&&
                   r.local_config().tree_id()==repo_.tree_id()&&r.local_config().tree_id()==finished.request.local_config().tree_id()) {
             if(pages_->currentWidget()==historyPage_)showLocalConfig(r.local_config());
+        } else if(kind==Kind::AliasConfig && r.has_alias_config()&&
+                  r.alias_config().tree_id()==repo_.tree_id()&&r.alias_config().tree_id()==finished.request.alias_config().tree_id()) {
+            if(pages_->currentWidget()==historyPage_)showAliasConfig(r.alias_config());
         } else if(kind==Kind::RemoteConfig && r.has_remote_config()&&
                   r.remote_config().tree_id()==repo_.tree_id()&&r.remote_config().tree_id()==finished.request.remote_config().tree_id()) {
             if(pages_->currentWidget()==historyPage_)showRemoteConfig(r.remote_config());
@@ -628,6 +652,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.version_description().oid()==finished.request.version_description().oid()) {
             if(pages_->currentWidget()==historyPage_&&r.version_description().oid()==utf8(detailOid_))showVersion(r.version_description());
         } else if(kind==Kind::Hello && r.has_hello() && r.hello().major()==1 && r.hello().read_only()) {
+            observedGitPath_=qs(finished.request.hello().git_executable());observedProtocol_=r.hello().major();
             handshaken_=true;gitVersion_->setText(qs(r.hello().git_version()));
             auto dir=pendingOpen_;pendingOpen_.clear();if(!dir.isEmpty()) openTrusted(dir);
         } else if(kind==Kind::Open && r.has_repository()) {
@@ -2318,7 +2343,8 @@ void MainWindow::updateControls() {
     indexButton_->setEnabled(hasRepo_ && !active_ && !indexId_ && !repo_.shallow() &&
         repo_.git_dir()==repo_.common_dir() && !repo_.head_oid().empty());
     indexButton_->setText(indexId_ ? tr("私有索引已启用") : tr("加速历史（预览）"));
-    localConfig_->setEnabled(hasRepo_&&!active_);remoteConfig_->setEnabled(hasRepo_&&!active_);
+    trackingGraph_->setEnabled(hasRepo_&&!active_);ancestorGraph_->setEnabled(hasRepo_&&!active_);
+    localConfig_->setEnabled(hasRepo_&&!active_);aliasConfig_->setEnabled(hasRepo_&&!active_);remoteConfig_->setEnabled(hasRepo_&&!active_);
     exactRefs_->setEnabled(hasRepo_&&!active_);signature_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     contributors_->setEnabled(hasRepo_&&!active_);version_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     patchRangeButton_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
@@ -2466,6 +2492,30 @@ void MainWindow::showLocalConfig(const gitdock::v1::LocalConfigOverview &config)
         .arg(config.hooks_path_count()).arg(config.include_count()).arg(config.worktree_config_count())));
     auto *close=button(tr("关闭"));layout->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
 }
+void MainWindow::showEnvironment(){
+    QDialog dialog(this);dialog.setWindowTitle(tr("环境与版本诊断"));auto *layout=column(&dialog);
+    layout->addWidget(label(tr("GitDock %1 · Qt %2 · 窗口平台 %3").arg(QStringLiteral(GITDOCK_APP_VERSION),QString::fromLatin1(qVersion()),QGuiApplication::platformName())));
+    layout->addWidget(label(handshaken_?tr("只读握手：协议 %1；%2\nGit 程序：%3").arg(observedProtocol_).arg(gitVersion_->text(),visiblePath(observedGitPath_)):tr("尚未收到只读握手。")));
+    layout->addWidget(label(hasRepo_?tr("当前仓库对象格式：%1").arg(qs(repo_.object_format())):tr("尚未打开仓库。")));
+    const bool loaded=hasRepo_&&pages_->currentWidget()==worktreePage_&&worktreePane_->hasInventory(QByteArray::fromStdString(repo_.tree_id()),QByteArray::fromStdString(stagedList_.snapshot_id()));
+    layout->addWidget(label(loaded?observedCapabilities_:tr("当前未加载有效文件清单，能力未知。")));
+    auto *close=button(tr("关闭"));layout->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
+}
+void MainWindow::showAliasConfig(const gitdock::v1::AliasConfigOverview &config){
+    QDialog dialog(this);dialog.setWindowTitle(tr("本地别名元数据（脱敏）"));auto *layout=column(&dialog);
+    layout->addWidget(label(tr("仅直接仓库配置，未展开 include（%1 条）。不显示命令，不执行别名。").arg(config.include_count())));
+    auto *table=new QTableWidget(config.aliases_size(),5);layout->addWidget(table);
+    table->setHorizontalHeaderLabels({tr("别名"),tr("定义数"),tr("空值"),tr("以 ! 开头"),tr("其他")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    int i=0;for(const auto &r:config.aliases()){
+        int j=0;table->setItem(i,j++,new QTableWidgetItem(qs(r.display_name())));
+        for(auto n:{r.definitions(),r.empty_count(),r.shell_like_count(),r.definitions()-r.empty_count()-r.shell_like_count()})
+            table->setItem(i,j++,new QTableWidgetItem(QString::number(n)));
+        ++i;
+    }
+    if(!i)layout->addWidget(label(tr("未发现直接配置的别名。")));
+    auto *close=button(tr("关闭"));layout->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.resize(700,400);dialog.exec();
+}
 void MainWindow::showRemoteConfig(const gitdock::v1::RemoteConfigOverview &config){
     QDialog dialog(this);dialog.setWindowTitle(tr("本地远端配置（脱敏）"));dialog.resize(870,490);auto *layout=column(&dialog);
     layout->addWidget(label(tr("仅直接配置记录，不连接服务器，不显示 URL、凭据、重写规则或 refspec 内容。include %1 条；URL 重写规则：%2。未配置独立推送地址时不推断实际推送 URL。")
@@ -2524,3 +2574,5 @@ void MainWindow::presentPatchRange(const gitdock::v1::PatchRangeComparison &resu
     layout->addWidget(table,1);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
     connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);dialog.exec();
 }
+
+#include "FixedGraph.inc"
