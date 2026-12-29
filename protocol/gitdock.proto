@@ -30,6 +30,7 @@ message Request {
     BranchDraftQuery branch_draft = 29;
     CommitContentSearchQuery commit_content_search = 30;
     CommitFileContextQuery commit_file_context = 31;
+    CommitTreeQuery commit_tree = 32;
   }
 }
 message Hello { uint32 major = 1; string git_executable = 2; }
@@ -82,6 +83,7 @@ message Response {
     BranchDraft branch_draft = 30;
     CommitContentSearch commit_content_search = 31;
     CommitFileContext commit_file_context = 32;
+    CommitTreePage commit_tree = 33;
   }
 }
 // Local-only reference browsing; remote-tracking refs are not server state.
@@ -120,6 +122,13 @@ message CommitSourceLine { uint32 line = 1; string text = 2; bool masked = 3; }
 message CommitFileContext {
   string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4;
   uint32 center_line = 5; uint32 total_lines = 6; repeated CommitSourceLine lines = 7;
+}
+// Immutable committed tree entries, never worktree paths. Directory is empty for root.
+message CommitTreeQuery { string tree_id = 1; string oid = 2; bytes directory = 3; uint32 offset = 4; }
+message CommitTreeEntry { bytes path_key = 1; string display_path = 2; string oid = 3; uint32 mode = 4; }
+message CommitTreePage {
+  string tree_id = 1; string oid = 2; bytes directory = 3; string display_directory = 4;
+  uint32 offset = 5; uint32 total = 6; repeated CommitTreeEntry entries = 7;
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
 message Branch { string name = 1; string oid = 2; }

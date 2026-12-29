@@ -253,6 +253,30 @@ private slots:
         QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),QByteArray("worktree\n"));
     }
 
+    void immutableTreeNavigatesFolderAndEmptyFile(){
+        QVERIFY(QDir(root_).mkdir("folder"));QVERIFY(write("folder/empty.txt",""));QVERIFY(write("folder/paged.txt",QByteArray("committed line\n").repeated(115)));
+        QVERIFY(git({"add","--","folder"}));QVERIFY(git({"commit","-qm","tree fixture"}));QVERIFY(write("folder/paged.txt","dirty\n"));
+        const auto before=read(".git/index");MainWindow window;window.show();window.activateWindow();
+        window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        window.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&!window.detailOid_.isEmpty(),30000);
+        QVERIFY(window.commitTree_->isEnabled());int stage=0;bool paged=false,empty=false;QTimer timer;timer.setInterval(10);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>();auto *buttons=dialog->findChild<QDialogButtonBox*>();if(!table||!buttons){dialog->reject();return;}
+            auto click=[&](const QString &name){for(auto *button:buttons->buttons())if(button->text()==name&&button->isEnabled()){button->click();return true;}return false;};
+            auto select=[&](const QString &path){for(int i=0;i<table->rowCount();++i)if(table->item(i,0)->text()==path){table->selectRow(i);return true;}return false;};
+            if(stage==0&&table->columnCount()==3&&select("folder")){++stage;click("打开选中项");return;}
+            if(stage==1&&table->columnCount()==3&&select("folder/paged.txt")){++stage;click("打开选中项");return;}
+            if(stage==2&&table->columnCount()==2&&table->rowCount()==51){++stage;paged=table->item(0,1)->text()=="committed line";click("后一段");return;}
+            if(stage==3&&table->columnCount()==2&&table->rowCount()>0){++stage;paged=paged&&table->item(0,0)->text()=="52";click("返回文件树");return;}
+            if(stage==4&&table->columnCount()==3&&select("folder/empty.txt")){++stage;click("打开选中项");return;}
+            if(stage==5&&table->columnCount()==2&&table->rowCount()==0){empty=true;++stage;}
+            dialog->reject();
+        });
+        timer.start();window.commitTree_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&empty,30000);timer.stop();
+        QCOMPARE(stage,6);QVERIFY(paged);QCOMPARE(read(".git/index"),before);QCOMPARE(read("folder/paged.txt"),QByteArray("dirty\n"));
+    }
+
     void leavingBeforePreviewCompletesDropsQueuedInventory() {
         const auto original = read(".git/index");
         QVERIFY(!original.isEmpty());

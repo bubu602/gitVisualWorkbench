@@ -403,6 +403,54 @@ fn immutable_commit_content_search_and_exact_line_context_do_not_touch_worktree(
 }
 
 #[test]
+fn pinned_commit_tree_paginates_navigates_and_never_follows_links_or_live_files(){
+    use gitdock_core::pb::{CommitTreeQuery,CommitFileContextQuery};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["commit","-qm","base fixture","--allow-empty"]);
+        std::fs::create_dir_all(dir.join("- folder [literal]/nested")).unwrap();
+        std::fs::write(dir.join("- folder [literal]/nested/中文.txt"),"original\nsecond\n").unwrap();
+        std::fs::write(dir.join("- folder [literal]/empty.txt"),b"").unwrap();
+        std::fs::write(dir.join("- folder [literal]/binary.bin"),b"x\0y").unwrap();
+        for i in 0..105{std::fs::write(dir.join(format!("row-{i:03}.txt")),b"entry").unwrap();}
+        #[cfg(unix)] std::os::unix::fs::symlink("nested/中文.txt",dir.join("- folder [literal]/link")).unwrap();
+        git(dir,&["add","--","."]);let prior=oid(dir);
+        git(dir,&["update-index","--add","--cacheinfo",&format!("160000,{prior},- folder [literal]/child-repo")]);
+        git(dir,&["commit","-qm","tree fixture"]);let target=oid(dir);
+        std::fs::write(dir.join("- folder [literal]/nested/中文.txt"),"live changes").unwrap();
+        std::fs::write(dir.join("worktree-only.txt"),"not committed").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        let query=|key:&[u8],offset|Action::CommitTree(CommitTreeQuery{tree_id:repo.tree_id.clone(),oid:target.clone(),directory:key.to_vec(),offset});
+        let Reply::CommitTree(root)=c.call(query(b"",0)) else{panic!("root tree")};
+        assert_eq!(root.entries.len(),100);assert!(root.total>105);assert_eq!(root.offset,0);
+        assert!(root.entries.iter().any(|x|x.path_key==b"- folder [literal]"&&x.mode==0o040000));
+        let Reply::CommitTree(last)=c.call(query(b"",100)) else{panic!("last tree")};
+        assert_eq!(last.total,root.total);assert_eq!(last.entries.len()+100,root.total as usize);
+        assert!(root.entries.iter().chain(last.entries.iter()).all(|x|x.path_key!=b"worktree-only.txt"));
+        assert!(root.entries.iter().all(|x|last.entries.iter().all(|y|x.path_key!=y.path_key)));
+        let Reply::CommitTree(folder)=c.call(query(b"- folder [literal]",0)) else{panic!("literal tree")};
+        assert_eq!(folder.entries.len(),if cfg!(unix){5}else{4});
+        assert!(folder.entries.iter().any(|x|x.path_key==b"- folder [literal]/child-repo"&&x.mode==0o160000));
+        #[cfg(unix)]assert!(folder.entries.iter().any(|x|x.path_key==b"- folder [literal]/link"&&x.mode==0o120000));
+        let Reply::CommitTree(nested)=c.call(query(b"- folder [literal]/nested",0)) else{panic!("nested tree")};
+        let key="- folder [literal]/nested/中文.txt".as_bytes();assert_eq!(nested.entries[0].path_key,key);assert_eq!(nested.entries.len(),1);
+        let context=|key:&[u8]|Action::CommitFileContext(CommitFileContextQuery{tree_id:repo.tree_id.clone(),oid:target.clone(),path_key:key.to_vec(),center_line:1,radius:50});
+        let Reply::CommitFileContext(text)=c.call(context(key)) else{panic!("text")};assert_eq!(text.lines[0].text,"original");
+        let Reply::CommitFileContext(empty)=c.call(context(b"- folder [literal]/empty.txt")) else{panic!("empty")};
+        assert_eq!(empty.total_lines,0);assert!(empty.lines.is_empty());
+        assert!(matches!(c.call(context(b"- folder [literal]/binary.bin")),Reply::Failure(_)));
+        assert!(matches!(c.call(context(b"- folder [literal]/child-repo")),Reply::Failure(_)));
+        #[cfg(unix)]assert!(matches!(c.call(context(b"- folder [literal]/link")),Reply::Failure(_)));
+        for path in [b"- folder [literal]/empty.txt".as_slice(),b"- folder [literal]/child-repo",b"missing"]{
+            assert!(matches!(c.call(query(path,0)),Reply::Failure(_)));
+        }
+        for path in [b"../outside".as_slice(),b"/root",b"bad\0path"]{assert!(matches!(c.call(query(path,0)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));}
+        for offset in [1,10000,200]{assert!(matches!(c.call(query(b"",offset)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));}
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
 fn history_detail_and_stale_context_preserve_repo() {
     let d = fixture();
     let dir = d.path();

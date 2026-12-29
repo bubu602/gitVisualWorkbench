@@ -3,7 +3,7 @@
 //! working tree or live index. No external text conversion or network.
 use super::*;
 use crate::pb::{CommitContentHit,CommitContentSearch,CommitContentSearchQuery,
-    CommitFileContext,CommitFileContextQuery,CommitSourceLine};
+    CommitFileContext,CommitFileContextQuery,CommitSourceLine,CommitTreeQuery,CommitTreePage,CommitTreeEntry};
 use crate::commit_review::{self,ContentHint};
 
 const MAX_HITS:usize=100;
@@ -54,6 +54,40 @@ fn parse_hits(mut data:&[u8],oid:&str)->Result<(Vec<CommitContentHit>,bool)>{
     }
     Ok((hits,truncated))
 }
+// Validate the ls-tree type against the mode instead of treating arbitrary
+// names as a filesystem path. Symlinks/gitlinks are metadata-only.
+fn tree_entry(row:&[u8],oid_len:usize)->Result<(u32,String,&[u8])>{
+    let (header,key)=take_until(row,b'\t')?;
+    if !valid_path(key){return Err(failed());}
+    let header=std::str::from_utf8(header).map_err(|_|failed())?;
+    let fields:Vec<_>=header.split_whitespace().collect();
+    if fields.len()!=3||!is_oid(fields[2],oid_len){return Err(failed());}
+    let mode=match (fields[0],fields[1]){
+        ("040000","tree")=>0o040000,("100644","blob")=>0o100644,("100755","blob")=>0o100755,
+        ("120000","blob")=>0o120000,("160000","commit")=>0o160000,_=>return Err(unsupported())
+    };
+    Ok((mode,fields[2].into(),key))
+}
+const TREE_PAGE:usize=100;
+const TREE_ENTRIES_MAX:usize=10_000;
+fn tree_page(data:&[u8],dir:&[u8],oid_len:usize,offset:usize)->Result<(Vec<CommitTreeEntry>,u32)>{
+    if data.is_empty(){return if offset==0{Ok((vec![],0))}else{Err(invalid())};}
+    let body=data.strip_suffix(&[0]).ok_or_else(failed)?;
+    let mut keys=HashSet::new();let mut rows=Vec::new();let mut count=0usize;
+    for row in body.split(|b|*b==0){
+        let (mode,oid,name)=tree_entry(row,oid_len)?;
+        if name.contains(&b'/')||!keys.insert(name){return Err(failed());}
+        let mut path=dir.to_vec();if !path.is_empty(){path.push(b'/');}path.extend_from_slice(name);
+        if !valid_path(&path){return Err(limited());}
+        if count>=offset&&rows.len()<TREE_PAGE{
+            rows.push(CommitTreeEntry{path_key:path.clone(),display_path:path_display(&path),oid,mode});
+        }
+        count+=1;
+        if count>TREE_ENTRIES_MAX{return Err(limited());}
+    }
+    if offset>=count{return Err(invalid());}
+    Ok((rows,count as u32))
+}
 fn path_blob(data:&[u8],path:&[u8],oid_len:usize)->Result<(u32,String)>{
     let row=data.strip_suffix(&[0]).ok_or_else(unsupported)?;
     if row.contains(&0){return Err(failed());}
@@ -67,6 +101,30 @@ fn path_blob(data:&[u8],path:&[u8],oid_len:usize)->Result<(u32,String)>{
 }
 
 impl Git{
+    pub async fn commit_tree(&self,ctx:&Context,q:&CommitTreeQuery,cancel:Cancel)->Result<CommitTreePage>{
+        if (!q.directory.is_empty()&&!valid_path(&q.directory))||q.offset as usize>=TREE_ENTRIES_MAX||q.offset as usize%TREE_PAGE!=0{return Err(invalid());}
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        self.revision(ctx,&q.oid,&cancel).await?;
+        let scratch=self.private_object_view(ctx,&cancel).await?;
+        let tree=if q.directory.is_empty(){q.oid.clone()}else{
+            let args=["--literal-pathspecs","ls-tree","-z","--full-tree",&q.oid,"--"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+            let mut command=self.command(Some(scratch.path()),&args);command.arg(literal_os_path(&q.directory)?);
+            let (code,raw)=self.run_child(command,None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+            if code!=Some(0){return Err(failed());}
+            let row=raw.strip_suffix(&[0]).ok_or_else(unsupported)?;
+            if row.contains(&0){return Err(failed());}
+            let (mode,oid,key)=tree_entry(row,ctx.oid_len)?;
+            if key!=q.directory||mode!=0o040000{return Err(unsupported());}
+            oid
+        };
+        let args=["ls-tree","-z","--full-tree",&tree,"--"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let (code,raw)=self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        if code!=Some(0){return Err(failed());}
+        let (entries,total)=tree_page(&raw,&q.directory,ctx.oid_len,q.offset as usize)?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(CommitTreePage{tree_id:q.tree_id.clone(),oid:q.oid.clone(),directory:q.directory.clone(),
+            display_directory:if q.directory.is_empty(){"/".into()}else{path_display(&q.directory)},offset:q.offset,total,entries})
+    }
     pub async fn commit_content_search(&self,ctx:&Context,q:&CommitContentSearchQuery,cancel:Cancel)->Result<CommitContentSearch>{
         if q.literal.trim().is_empty()||q.literal.len()>256||q.literal.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return Err(invalid());}
         self.check_context(ctx,&q.tree_id,&cancel).await?;
@@ -97,6 +155,10 @@ impl Git{
         let all:Vec<_>=if bytes.is_empty(){vec![]}else{body.split(|b|*b==b'\n').collect()};
         if all.len()>MAX_SOURCE_LINES{return Err(limited());}
         let total_lines=all.len() as u32;
+        if total_lines==0&&q.center_line==1{
+            self.check_context(ctx,&q.tree_id,&cancel).await?;
+            return Ok(CommitFileContext{tree_id:q.tree_id.clone(),oid:q.oid.clone(),path_key:q.path_key.clone(),display_path:path_display(&q.path_key),center_line:1,total_lines:0,lines:vec![]});
+        }
         if q.center_line>total_lines{return Err(failure(ErrorCode::StaleContext,"固定文件中没有指定行号"));}
         let start=q.center_line.saturating_sub(q.radius).max(1);let end=(q.center_line+q.radius).min(total_lines);
         let mut lines=Vec::new();

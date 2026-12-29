@@ -29,7 +29,7 @@ private:
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
 #endif
-    enum class Kind { Hello, Open, History, HistorySearch, RefList, BranchComparison, BranchDraft, CommitContentSearch, CommitFileContext, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { Hello, Open, History, HistorySearch, RefList, BranchComparison, BranchDraft, CommitContentSearch, CommitFileContext, CommitTree, Detail, Index, Staged, CommitReview, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
@@ -101,6 +101,8 @@ private:
     void prepareBranchDraft();
     void showBranchDraft(const gitdock::v1::BranchDraft &draft);
     void searchCommitContents();
+    void requestCommitTree(const std::string &directory={}, uint32_t offset=0);
+    void showCommitTree(const gitdock::v1::CommitTreePage &page);
     void showCommitContentSearch(const gitdock::v1::CommitContentSearch &results);
     void showCommitFileContext(const gitdock::v1::CommitFileContext &context, const gitdock::v1::CommitFileContextQuery &query);
     void setStatus(const QString &text);
@@ -144,7 +146,7 @@ private:
     QTableWidget *files_ = nullptr, *stagedFiles_ = nullptr;
     QPushButton *openRecent_ = nullptr, *recentRemove_ = nullptr, *refresh_ = nullptr,
         *cancel_ = nullptr, *moreButton_ = nullptr, *swapButton_ = nullptr,
-        *copyOid_ = nullptr, *branchDraft_ = nullptr, *contentSearch_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
+        *copyOid_ = nullptr, *branchDraft_ = nullptr, *contentSearch_ = nullptr, *commitTree_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
         *workspaceNav_ = nullptr, *tagList_ = nullptr, *remoteRefs_ = nullptr, *reflog_ = nullptr, *branchCompare_ = nullptr, *stagedRefresh_ = nullptr, *commitReview_=nullptr, *previewOpen_=nullptr,
         *stagedPreviewOpen_=nullptr, *previewBack_=nullptr,
         *previewNext_=nullptr, *previewRetry_=nullptr;
