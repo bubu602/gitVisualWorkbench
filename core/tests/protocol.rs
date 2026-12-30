@@ -2652,3 +2652,6 @@ mod history_fallback_boundaries;
 
 #[path = "protocol/tag_signature_scope.rs"]
 mod tag_signature_scope;
+
+#[path = "protocol/merge_review_boundaries.rs"]
+mod merge_review_boundaries;

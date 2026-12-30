@@ -53,10 +53,16 @@ fn digest_image(i:&Image)->Key{let mut h=Sha256::new();for (p,r) in i{h.update((
 fn source_matches(ctx:&Context,i:&Image,m:&Manifest,name:&str)->Result<()> {source_matches_refs(ctx,i,m,name,None,false)}
 fn source_matches_refs(ctx:&Context,i:&Image,m:&Manifest,name:&str,old:Option<&str>,backup_has_old:bool)->Result<()> {source_matches_op(ctx,i,m,Some(name),old,backup_has_old)}
 fn source_matches_op(ctx:&Context,i:&Image,m:&Manifest,name:Option<&str>,old:Option<&str>,backup_has_old:bool)->Result<()> {
+    source_matches_op_profile(ctx,i,m,name,old,backup_has_old,false)
+}
+fn source_matches_op_profile(ctx:&Context,i:&Image,m:&Manifest,name:Option<&str>,old:Option<&str>,backup_has_old:bool,historical:bool)->Result<()> {
+    // Only the separately reviewed historical create route can use existing
+    // valid HEAD/main logs; no existing branch route expands.
+    if historical&&(old.is_some()||backup_has_old||name.is_none()){return Err(denied());}
     // Native Git's verification of current main can append an existing HEAD
     // reflog even when core.logAllRefUpdates=false. Deny these profiles before
     // allocating a plan, not after publication. Never delete an existing log.
-    if i.keys().any(|p|p.eq_ignore_ascii_case(".git/logs/HEAD")||p.eq_ignore_ascii_case(".git/logs/refs/heads/main")||old.is_some_and(|o|p.eq_ignore_ascii_case(&format!(".git/logs/refs/heads/{o}")))){return Err(failure(ErrorCode::Unsupported,"仅引用操作要求当前 HEAD、main 和选定旧分支无已有 reflog；原有日志不会删除或修改"));}
+    if !historical&&i.keys().any(|p|p.eq_ignore_ascii_case(".git/logs/HEAD")||p.eq_ignore_ascii_case(".git/logs/refs/heads/main")||old.is_some_and(|o|p.eq_ignore_ascii_case(&format!(".git/logs/refs/heads/{o}")))){return Err(failure(ErrorCode::Unsupported,"仅引用操作要求当前 HEAD、main 和选定旧分支无已有 reflog；原有日志不会删除或修改"));}
     if i.keys().any(|p|[".git/BISECT_",".git/MERGE_",".git/REBASE_HEAD",".git/AUTO_MERGE",".git/CHERRY_PICK_HEAD",".git/REVERT_HEAD",".git/ORIG_HEAD",".git/FETCH_HEAD",".git/SQUASH_MSG",".git/rr-cache",".git/sequencer",".git/rebase-"] .iter().any(|marker|p.starts_with(*marker))){return Err(denied());}
     let fmt=if ctx.oid_len==40{ObjectFormat::Sha1}else{ObjectFormat::Sha256};let oid=&ctx.repo.head_oid;let root=&ctx.repo.root;
     if ctx.head_ref_raw!="refs/heads/main"||!is_oid(oid,ctx.oid_len)||ctx.repo.git_dir!=format!("{root}/.git")||ctx.repo.git_dir!=ctx.repo.common_dir||m.version!=1||m.object_format()!=fmt||m.platform()!=Platform::Unix||m.head_oid!=oid.as_bytes()||m.target_oid!=oid.as_bytes()||m.head_ref!=b"refs/heads/main"||m.repository_key!=key(ctx.repo.tree_id.as_bytes()).0||m.plan_key!=key(oid.as_bytes()).0{return Err(denied());}
@@ -174,3 +180,5 @@ pub(in crate::git) mod ignore_create;
 pub(in crate::git) mod notes;
 
 pub(in crate::git) mod annotated_tag;
+
+pub(in crate::git) mod historical;

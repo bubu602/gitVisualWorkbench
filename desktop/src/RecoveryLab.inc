@@ -420,7 +420,7 @@ void MainWindow::showOrdinaryManualConflictReview(const gitdock::v1::OrdinaryMan
     summary->setTextFormat(Qt::PlainText);l->addWidget(summary);
     auto *vault=new QLineEdit;vault->setObjectName("ordinaryManualConflictVault");vault->setPlaceholderText(tr("项目外空的私有 0700 持久备份目录"));l->addWidget(vault);
     auto *browse=button(tr("选择备份目录"));l->addWidget(browse);connect(browse,&QPushButton::clicked,&d,[&]{const auto p=QFileDialog::getExistingDirectory(&d,tr("选择空的私有持久备份目录"));if(!p.isEmpty())vault->setText(p);});
-    auto *consent=new QCheckBox(tr("授权独立持久备份原始冲突索引、全部三个原阶段及明确核对的实际手工文本"));l->addWidget(consent);
+    auto *consent=new QCheckBox(tr("授权独立持久备份原始冲突索引、全部三个原阶段及明确核对的实际手工文本"));consent->setObjectName("ordinaryManualConflictBackupConsent");l->addWidget(consent);
     auto *run=button(tr("创建独立备份"));run->setObjectName("ordinaryManualConflictBackupRun");run->setEnabled(false);l->addWidget(run);
     auto update=[&]{run->setEnabled(consent->isChecked()&&!vault->text().isEmpty());};connect(consent,&QCheckBox::toggled,&d,[&]{update();});connect(vault,&QLineEdit::textChanged,&d,[&]{update();});connect(run,&QPushButton::clicked,&d,&QDialog::accept);
     auto *close=button(tr("取消"));close->setDefault(true);l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);

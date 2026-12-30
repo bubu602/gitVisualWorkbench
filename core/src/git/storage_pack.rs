@@ -3,7 +3,7 @@
 //! or bounded user-selected pack bytes, never an arbitrary path or argument.
 use super::*;
 use super::maintenance::{snapshot,read_file,names,hex};
-use crate::pb::{StoragePackQuery,StoragePackInput,StoragePackResult,StorageIndexResult,StorageUnpackResult,StoragePackPublishQuery,StoragePackPublishResult,StoragePackMemberReceipt};
+use crate::pb::{StoragePackQuery,StoragePackInput,StoragePackResult,StorageIndexResult,StorageUnpackResult,StoragePackPublishQuery,StoragePackPublishResult,StoragePackMemberReceipt,SelectedPackUnpackQuery,SelectedPackUnpackReview,SelectedPackUnpackState as SelectedState};
 use cap_std::{ambient_authority,fs::Dir};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeSet;
@@ -51,12 +51,16 @@ impl Git{
         Ok(())
     }
     async fn storage_check_pack(&self,ctx:&Context,raw:&[u8],cancel:&Cancel)->Result<CheckedPack>{
+        Box::pin(self.storage_check_pack_detailed(ctx,raw,cancel)).await?.ok_or_else(||failure(ErrorCode::GitFailed,"对象包严格校验失败；未发布索引或导入对象"))
+    }
+    async fn storage_check_pack_detailed(&self,ctx:&Context,raw:&[u8],cancel:&Cancel)->Result<Option<CheckedPack>>{
         let count=pack_header(raw,ctx.oid_len)?;
         let scratch=self.storage_scratch(ctx,cancel).await?;let path=scratch.path();
         // No thin-pack fixing, alternate objects, source import or replace refs.
         let args=vec!["index-pack".into(),"--strict".into(),"--stdin".into()];
         let (code,out)=self.run_child(self.command(Some(path),&args),Some(raw.to_vec()),cancel.clone(),Duration::from_secs(20),true,Some(path),1024).await?;
-        if code!=Some(0){return Err(failure(ErrorCode::GitFailed,"对象包严格校验失败；未发布索引或导入对象"));}
+        if *cancel.borrow(){return Err(canceled());}
+        match code{Some(0)=>(),Some(_)=>return Ok(None),None=>return Err(failed())}
         let output=line(&out)?;let id=output.strip_prefix("pack\t").ok_or_else(failed)?;
         let trailer=raw[raw.len()-ctx.oid_len/2..].iter().map(|b|format!("{b:02x}")).collect::<String>();
         if !hex(id,ctx.oid_len)||id!=trailer{return Err(failed());}
@@ -70,7 +74,7 @@ impl Git{
         self.storage_bound_objects(ctx,path,cancel).await?;
         let oids=rows.into_iter().map(|r|r.oid).collect::<Vec<_>>();
         if oids.iter().collect::<BTreeSet<_>>().len()!=count as usize{return Err(failed());}
-        Ok(CheckedPack{pack_id:id.into(),index,count,oids})
+        Ok(Some(CheckedPack{pack_id:id.into(),index,count,oids}))
     }
     pub async fn storage_pack(&self,ctx:&mut Context,q:&StoragePackQuery,generation:u64,cancel:Cancel)->Result<StoragePackResult>{
         ctx.storage_pack_export=None;
@@ -130,9 +134,66 @@ impl Git{
         result.source_snapshot_rechecked=pack_export_source(ctx,&plan,&never).is_ok();
         result.complete=result.source_snapshot_rechecked&&(!q.publish_pack||result.pack.as_ref().is_some_and(|p|p.verified&&p.created&&p.sha256==q.expected_pack_sha256&&p.bytes==q.expected_pack_bytes))&&(!q.publish_index||result.index.as_ref().is_some_and(|p|p.verified&&p.created&&p.sha256==q.expected_index_sha256&&p.bytes==q.expected_index_bytes));Ok(result)
     }
+    pub async fn selected_pack_unpack(&self,ctx:&Context,q:&SelectedPackUnpackQuery,c:Cancel)->Result<SelectedPackUnpackReview>{
+        if !q.explicitly_read_selected||(!q.expected_observation_id.is_empty()&&!is_oid(&q.expected_observation_id,64)){return Err(invalid());}
+        super::config_overview::direct_context(ctx,&q.tree_id)?;if ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"源仓库身份已变化，重新核对对象包"));}
+        #[cfg(target_os="linux")]
+        {Box::pin(self.selected_pack_unpack_linux(ctx,q,c)).await}
+        #[cfg(not(target_os="linux"))]
+        {let _=c;Err(failure(ErrorCode::Unsupported,"此平台尚未验证所选对象包的无链接物理身份，不能复用旧预检"))}
+    }
+    #[cfg(target_os="linux")]
+    async fn selected_pack_unpack_linux(&self,ctx:&Context,q:&SelectedPackUnpackQuery,c:Cancel)->Result<SelectedPackUnpackReview>{
+        use prost::Message;
+        let stale=||failure(ErrorCode::StaleContext,"对象包字节、输入身份或目标对象库已变化；旧预检已失效，请重新选择并检查");
+        let (file_seal,bytes)=super::migration_readiness::selected_pack_file(ctx,&q.pack_path,&c).map_err(|e|if !q.expected_observation_id.is_empty()&&e.code!=ErrorCode::Canceled as i32{stale()}else{e})?;
+        let files=snapshot(ctx,&q.tree_id,&c,None)?;let source_digest=super::storage_diagnostics::files_digest(&files);drop(files);
+        let roots=super::maintenance_integrity::capture_roots(ctx,&q.tree_id,true,&c)?;let identity=ctx.opened_identity.ok_or_else(stale)?;
+        let mut query=q.clone();query.expected_observation_id.clear();let mut h=Sha256::new();h.update(b"gitdock/selected-pack-unpack/v1");h.update(query.encode_to_vec());h.update(file_seal.as_bytes());h.update(source_digest);h.update(format!("{:?}{:?}",roots,identity).as_bytes());
+        let observation=format!("{:x}",h.finalize());if !q.expected_observation_id.is_empty()&&q.expected_observation_id!=observation{return Err(stale());}
+        let mut result=SelectedPackUnpackReview{selection:Some(q.clone()),input_sha256:sha256(&bytes),input_bytes:bytes.len()as u64,..Default::default()};
+        let width=ctx.oid_len/2;let length=bytes.len();
+        if length<12+width{
+            result.state=SelectedState::Truncated as i32;result.range_end_exclusive=length as u64;
+        }else if !bytes.starts_with(b"PACK"){
+            result.state=SelectedState::MagicInvalid as i32;result.range_end_exclusive=4;
+        }else{
+            let version=u32::from_be_bytes(bytes[4..8].try_into().map_err(|_|failed())?);let count=u32::from_be_bytes(bytes[8..12].try_into().map_err(|_|failed())?);result.declared_objects=count;
+            if !matches!(version,2|3){result.state=SelectedState::VersionUnsupported as i32;result.range_start=4;result.range_end_exclusive=8;}
+            else if count==0||count>OBJECT_CAP{result.state=SelectedState::CountUnsupported as i32;result.range_start=8;result.range_end_exclusive=12;}
+            else{
+                let trailer=length-width;result.trailer_start=trailer as u64;result.checksum_checked=true;
+                result.checksum_matches=match width{20=>crate::owned_first::index_sha1(&bytes[..trailer]).as_slice()==&bytes[trailer..],32=>Sha256::digest(&bytes[..trailer]).as_slice()==&bytes[trailer..],_=>return Err(unsupported())};
+                if !result.checksum_matches{
+                    // Only relationship failure: the body or recorded digest
+                    // may be damaged. Do not invent a particular object/byte.
+                    result.state=SelectedState::ChecksumMismatch as i32;result.range_end_exclusive=length as u64;
+                }else{
+                    result.native_strict_attempted=true;
+                    if let Some(checked)=Box::pin(self.storage_check_pack_detailed(ctx,&bytes,&c)).await?{
+                        result.native_strict_verified=true;let input=StoragePackInput{tree_id:q.tree_id.clone(),pack:bytes.clone()};
+                        let readback=Box::pin(self.storage_unpack_checked(ctx,&input,checked,c.clone())).await?;
+                        if !readback.verified||readback.objects!=count||readback.pack_sha256!=result.input_sha256{return Err(failed());}
+                        result.state=SelectedState::Verified as i32;result.private_unpack_verified=true;result.pack_id=readback.pack_id;result.existing_objects=readback.existing_objects;result.missing_objects=readback.missing_objects;result.observation_id=observation;
+                    }else{
+                        // A real strict native process exited nonzero, but
+                        // the exact failed object is unknown. No assertion
+                        // about the cause, nor any unpack/import continuation.
+                        result.state=SelectedState::NativeStrictRejected as i32;result.range_start=12;result.range_end_exclusive=trailer as u64;
+                    }
+                }
+            }
+        }
+        let (after_seal,after_bytes)=super::migration_readiness::selected_pack_file(ctx,&q.pack_path,&c).map_err(|e|if e.code!=ErrorCode::Canceled as i32{stale()}else{e})?;
+        if file_seal!=after_seal||bytes!=after_bytes||ctx.opened_identity!=Some(identity)||preview_context_identity(ctx)?!=identity||super::maintenance_integrity::capture_roots(ctx,&q.tree_id,true,&c)?!=roots||super::storage_diagnostics::files_digest(&snapshot(ctx,&q.tree_id,&c,None)?)!=source_digest{return Err(stale());}
+        result.selected_input_rechecked=true;result.target_snapshot_rechecked=true;if *c.borrow(){return Err(canceled());}Ok(result)
+    }
     pub async fn storage_unpack(&self,ctx:&Context,q:&StoragePackInput,cancel:Cancel)->Result<StorageUnpackResult>{
         super::config_overview::direct_context(ctx,&q.tree_id)?;
         let checked=self.storage_check_pack(ctx,&q.pack,&cancel).await?;
+        Box::pin(self.storage_unpack_checked(ctx,q,checked,cancel)).await
+    }
+    async fn storage_unpack_checked(&self,ctx:&Context,q:&StoragePackInput,checked:CheckedPack,cancel:Cancel)->Result<StorageUnpackResult>{
         // Independently compare verified OIDs with the captured current target
         // object store. The actual dry run below still uses an empty private target.
         let files=snapshot(ctx,&q.tree_id,&cancel,None)?;

@@ -152,3 +152,7 @@ with runtime manifest SHA-256
 No executable was run, no Windows native version/CPack proof or formal release
 claim yet. A future native refusal records only the fixed internal guard
 reason, never arbitrary filesystem paths/error content.
+
+### CI64 actual checkout correction verified, next configure-script issue isolated
+
+Run `52698461731`, job `163091808410`, source `00cf24105b10fd1f84df10cea7a60193dee06d40a4ee2236d33a176e761e6155`. Actual pinned NSIS and dependency provisioning passed. The new checkout checker observed only a genuine generated `aqtinstall.log` after Qt (one known generated, no tracked changes, no unknown/ignored entries); the separate exact detached selected source was clean, source SHA256 format and head verified. Actual native CMake configure and generation succeeded (8.8s/0.1s), build files written outside source. The subsequent exact cache identity check failed because PowerShell's automatic case-insensitive `$HOME` variable is read-only: `Cannot overwrite variable HOME because it is read-only or constant.` This is not a dirty checkout or native compiler failure. Source patch uses a non-reserved local `$cmakeSourceEntries` variable; retains the exact count, cached source match, flags and all other gates. Actual Windows rerun and package remain pending; no signing/release claim.

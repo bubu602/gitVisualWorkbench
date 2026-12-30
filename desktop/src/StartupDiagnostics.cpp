@@ -23,6 +23,36 @@
 namespace {
 QString text(const std::string &s){return QString::fromStdString(s);}
 QLabel *plain(const QString &s){auto *l=new QLabel(s);l->setTextFormat(Qt::PlainText);l->setWordWrap(true);return l;}
+// Rust's Windows canonical repository root may be a verbatim local-drive
+// path. Compare that spelling with Qt's canonical path without equating
+// aliases, changing case, following a changed directory, or accepting device
+// or UNC verbatim namespaces. Only conventional local-drive components are
+// interchangeable; the original and converted paths must independently
+// canonicalize to the same exact directory spelling.
+QString batchPathSpelling(const QString &path){
+    auto name=QDir::fromNativeSeparators(path);
+#ifdef Q_OS_WIN
+    if(name.startsWith("//?/")){
+        name=name.mid(4);
+        if(name.size()<3||!((name[0]>='A'&&name[0]<='Z')||(name[0]>='a'&&name[0]<='z'))||name[1]!=':'||name[2]!='/')return {};
+        for(const auto &part:name.mid(3).split('/',Qt::SkipEmptyParts)){
+            if(part=="."||part==".."||part.endsWith('.')||part.endsWith(' '))return {};
+            for(const auto ch:part)if(ch.unicode()<32||QStringLiteral("<>:\"|?*").contains(ch))return {};
+            const auto base=part.section('.',0,0).toUpper();
+            if(base=="CON"||base=="PRN"||base=="AUX"||base=="NUL"||base=="CONIN$"||base=="CONOUT$"||
+               (base.size()==4&&(base.startsWith("COM")||base.startsWith("LPT"))))return {};
+        }
+    }else if(name.startsWith("//./"))return {};
+#endif
+    return QDir::cleanPath(name);
+}
+QString batchCanonicalPath(const QString &path){
+    const auto lexical=batchPathSpelling(path);
+    if(lexical.isEmpty()||!QFileInfo(path).isAbsolute()||!QFileInfo(path).isDir()||!QFileInfo(lexical).isDir())return {};
+    const auto a=QFileInfo(path).canonicalFilePath(),b=QFileInfo(lexical).canonicalFilePath();
+    if(a.isEmpty()||b.isEmpty()||batchPathSpelling(a)!=lexical||batchPathSpelling(b)!=lexical)return {};
+    return lexical;
+}
 // GD-014: only direct local counts are observed. Never imply that scope
 // order is an effective-value computation or that unread layers are absent.
 QTableWidget *configScopeTable(QWidget *parent, const QString &local, const QString &projection){
@@ -161,8 +191,8 @@ void MainWindow::showBatchCheck(){
         if(position>=rows.size()){running=false;current=-1;table->setEnabled(true);keepGoing->setEnabled(true);status->setText(tr("检查结束。可重新选择失败项重试；未检查项保留原结果。"));updateRun();return;}
         current=rows[position++];const auto path=paths[current];table->item(current,1)->setText(tr("未知"));table->item(current,2)->setText(tr("未知"));table->item(current,3)->setText(tr("检查中"));table->item(current,3)->setData(Qt::UserRole,QVariant());if(table->currentRow()==current)raw->setEnabled(false);table->item(current,4)->setText("—");elapsed.restart();observed.Clear();requestId=0;++epoch;
         if(!QFileInfo(path).isDir()||!QFileInfo(path).isAbsolute()){finish(false,tr("目录不可达"));return;}
-        const auto canonical=QFileInfo(path).canonicalFilePath();
-        if(canonical.isEmpty()||canonical!=QDir::cleanPath(QDir::fromNativeSeparators(path))){finish(false,tr("目录身份已变化或不可达"));return;}
+        const auto canonical=batchCanonicalPath(path);
+        if(canonical.isEmpty()){finish(false,tr("目录身份已变化或不可达"));return;}
         client=std::make_unique<CoreClient>();const auto token=epoch;
         connect(client.get(),&CoreClient::online,&dialog,[&,token]{if(!running||current<0||token!=epoch)return;gitdock::v1::Request r;r.mutable_hello()->set_major(1);r.mutable_hello()->set_git_executable(executable.toStdString());if(!transfer(r))finish(false,tr("核心握手失败"));});
         connect(client.get(),&CoreClient::offline,&dialog,[&,token](const QString &){if(running&&current>=0&&token==epoch)finish(false,tr("核心离线"));});
@@ -179,7 +209,7 @@ void MainWindow::showBatchCheck(){
                 gitdock::v1::Request q;q.mutable_open()->set_directory(canonical.toStdString());q.mutable_open()->set_trusted(true);if(!transfer(q))finish(false,tr("打开请求失败"));return;
             }
             if(requestId==2&&r.has_repository()){
-                observed=r.repository();if(observed.tree_id().empty()||QFileInfo(text(observed.root())).canonicalFilePath()!=canonical){finish(false,tr("仓库根目录不匹配"));return;}
+                observed=r.repository();if(observed.tree_id().empty()||batchCanonicalPath(text(observed.root()))!=canonical){finish(false,tr("仓库根目录不匹配"));return;}
                 table->item(current,1)->setText(observed.head_ref().empty()?tr("分离 HEAD"):text(observed.head_ref()));
                 if(observed.bare()){table->item(current,2)->setText(tr("裸仓库无工作区"));finish(true,tr("仅仓库元数据"));return;}
                 gitdock::v1::Request q;q.mutable_staged()->set_tree_id(observed.tree_id());if(!transfer(q))finish(false,tr("暂存请求失败"));return;

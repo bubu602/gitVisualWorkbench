@@ -276,8 +276,14 @@ void MainWindow::showMigrationTool(const gitdock::v1::MigrationTool &tool){
     auto *status=label(tr("Git 版本：%1\n命令：%2\n命令列表：%3；PATH 文件：%4。")
         .arg(qs(tool.git_version()),qs(tool.command()),tool.command_present()?tr("存在"):tr("未检测"),tool.path_executable_visible()?tr("存在"):tr("未检测")));
     status->setObjectName("migrationToolStatus");l->addWidget(status);
-    auto *context=label(tr("项目：%1\n打开时 HEAD：%2\n历史范围：%3").arg(visiblePath(qs(repo_.root())),qs(repo_.head_oid()),scope_->currentText()));
-    context->setObjectName("migrationToolContext");l->addWidget(context);
+    const auto exactProjectRoot=qs(repo_.root());
+    // The core's canonical Windows path may carry the native verbatim
+    // prefix and backslashes. Normalize only its human-facing spelling;
+    // the exact authorized path/tree and same() selection guards stay raw.
+    const auto shownProjectRoot=visiblePath(normalizedMaintenancePath(exactProjectRoot));
+    auto *context=label(tr("项目：%1\n打开时 HEAD：%2\n历史范围：%3").arg(shownProjectRoot,qs(repo_.head_oid()),scope_->currentText()));
+    context->setObjectName("migrationToolContext");context->setAccessibleDescription(exactProjectRoot);
+    context->setToolTip(QStringLiteral("<qt>%1</qt>").arg(visiblePath(exactProjectRoot).toHtmlEscaped()));l->addWidget(context);
     l->addWidget(label(tr("仅检测本机命令和文件可见性，不验证依赖完整性、启动成功、历史、外部仓库或网络访问。未启动外部程序。")));
     QPushButton *fallback=nullptr;QComboBox *from=nullptr,*onto=nullptr;QCheckBox *fileOnly=nullptr;int action=0;
     switch(tool.kind()){

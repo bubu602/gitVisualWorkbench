@@ -37,6 +37,8 @@ impl Git {
 fn stale_selection()->Failure{failure(ErrorCode::StaleContext,"迁移输入、目录身份或环境观察发生变化；旧预检无效，请重新检查")}
 
 #[cfg(target_os="linux")]
+pub(super) use linux::selected_pack_file;
+#[cfg(target_os="linux")]
 mod linux {
 use super::*;
 use crate::pb::{MigrationPathState as P,MigrationDependencyState as D};
@@ -250,26 +252,40 @@ fn selected_target(ctx:&Context,p:&Path,table:&[Mount],protected:&[Seal],c:&Canc
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct StreamSeal{parent:Seal,stamp:Stamp,bytes:u64,digest:String}
-fn stream_capture(ctx:&Context,p:&Path,table:&[Mount],protected:&[Seal],c:&Cancel)->Result<(StreamSeal,Vec<u8>)>{
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum SelectedInput{Stream,Pack}
+fn selected_file_capture(ctx:&Context,p:&Path,table:&[Mount],protected:&[Seal],c:&Cancel,kind:SelectedInput)->Result<(StreamSeal,Vec<u8>)>{
     use cap_fs_ext::{FollowSymlinks,OpenOptionsFollowExt};use cap_std::fs::{OpenOptions,OpenOptionsExt};
-    if p.extension().and_then(|x|x.to_str())!=Some("stream")||[ctx.cwd.as_path(),Path::new(&ctx.repo.git_dir),Path::new(&ctx.repo.common_dir)].into_iter().any(|r|lexical(p,r)){return Err(invalid());}
+    let (extension,min_size)=match kind{SelectedInput::Stream=>("stream",13),SelectedInput::Pack=>("pack",0)};
+    if p.extension().and_then(|x|x.to_str())!=Some(extension)||[ctx.cwd.as_path(),Path::new(&ctx.repo.git_dir),Path::new(&ctx.repo.common_dir)].into_iter().any(|r|lexical(p,r)){return Err(invalid());}
     let parent=p.parent().ok_or_else(invalid)?;let name=p.file_name().ok_or_else(invalid)?;let w=walk(parent,table,c)?;let dir=w.dir.ok_or_else(unsupported)?;
     if protected.iter().any(|r|r.leaf.is_some_and(|leaf|w.seal.chain.iter().any(|v|same_physical(*v,leaf.identity)))){return Err(unsupported());}
     let selected=dir.symlink_metadata(name).map_err(|_|unsupported())?;
     const CAP:u64=384*1024;
-    if !selected.is_file()||selected.file_type().is_symlink()||UnixCapMetadata::nlink(&selected)!=1||selected.len()<13||selected.len()>CAP{return Err(unsupported());}
+    if !selected.is_file()||selected.file_type().is_symlink()||UnixCapMetadata::nlink(&selected)!=1||selected.len()<min_size||selected.len()>CAP{return Err(unsupported());}
     let mut opts=OpenOptions::new();opts.read(true).follow(FollowSymlinks::No).custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);
     let mut f=dir.open_with(name,&opts).map_err(|_|unsupported())?.into_std();
-    let capture=|f:&fs::File|->Result<(Stamp,u64)>{let m=f.metadata().map_err(|_|failed())?;if !m.is_file()||std::os::unix::fs::MetadataExt::nlink(&m)!=1||m.len()<13||m.len()>CAP{return Err(unsupported());}
+    let capture=|f:&fs::File|->Result<(Stamp,u64)>{let m=f.metadata().map_err(|_|failed())?;if !m.is_file()||std::os::unix::fs::MetadataExt::nlink(&m)!=1||m.len()<min_size||m.len()>CAP{return Err(unsupported());}
         let mount=crate::worktree_capture::mount_id(f)?;if Some(mount)!=w.seal.leaf.map(|v|v.identity.2){return Err(unsupported());}
         let absolute=fs::read_link(format!("/proc/self/fd/{}",f.as_raw_fd())).map_err(|_|unsupported())?;if absolute!=p{return Err(stale_selection());}
         Ok((Stamp{identity:(std::os::unix::fs::MetadataExt::dev(&m),std::os::unix::fs::MetadataExt::ino(&m),mount),mode:m.mode(),nlink:std::os::unix::fs::MetadataExt::nlink(&m),mtime:(m.mtime(),m.mtime_nsec()),ctime:(m.ctime(),m.ctime_nsec())},m.len()))};
     let exact_meta=|m:&CapMetadata,stamp:&Stamp,size:u64|m.is_file()&&meta_id(m)==(stamp.identity.0,stamp.identity.1)&&m.len()==size&&UnixCapMetadata::nlink(m)==stamp.nlink&&UnixCapMetadata::mode(m)==stamp.mode&&(UnixCapMetadata::mtime(m),UnixCapMetadata::mtime_nsec(m))==stamp.mtime&&(UnixCapMetadata::ctime(m),UnixCapMetadata::ctime_nsec(m))==stamp.ctime;
     let (before,size)=capture(&f)?;if !exact_meta(&selected,&before,size){return Err(stale_selection());}
     cancel(c)?;let mut bytes=Vec::new();(&mut f).take(CAP+1).read_to_end(&mut bytes).map_err(|_|failed())?;cancel(c)?;
-    if bytes.len()as u64!=size||!bytes.starts_with(b"feature done\n")||capture(&f)?!=(before,size)||stamp(&dir)?!=w.seal.leaf.ok_or_else(stale_selection)?{return Err(stale_selection());}
+    if bytes.len()as u64!=size||kind==SelectedInput::Stream&&!bytes.starts_with(b"feature done\n")||capture(&f)?!=(before,size)||stamp(&dir)?!=w.seal.leaf.ok_or_else(stale_selection)?{return Err(stale_selection());}
     let end=dir.symlink_metadata(name).map_err(|_|stale_selection())?;if !exact_meta(&end,&before,size){return Err(stale_selection());}
     let digest=format!("{:x}",Sha256::digest(&bytes));Ok((StreamSeal{parent:w.seal,stamp:before,bytes:size,digest},bytes))
+}
+fn stream_capture(ctx:&Context,p:&Path,table:&[Mount],protected:&[Seal],c:&Cancel)->Result<(StreamSeal,Vec<u8>)>{
+    selected_file_capture(ctx,p,table,protected,c,SelectedInput::Stream)
+}
+// GD139 exact selected .pack capture. The only caller receives bounded raw
+// bytes and a digest binding physical metadata, not arbitrary file access.
+pub(in crate::git) fn selected_pack_file(ctx:&Context,raw:&str,c:&Cancel)->Result<(String,Vec<u8>)>{
+    let p=path(raw)?;let table=mounts()?;let protected=stream_roots(ctx,&table,c)?;
+    let (seal,bytes)=selected_file_capture(ctx,&p,&table,&protected,c,SelectedInput::Pack)?;
+    let mut h=Sha256::new();h.update(b"gitdock/selected-pack-file/v1");h.update(format!("{:?}",seal).as_bytes());
+    Ok((format!("{:x}",h.finalize()),bytes))
 }
 impl Git{
     pub(super) async fn selected_stream_target_linux(&self,ctx:&Context,q:&SelectedStreamTargetQuery,c:Cancel)->Result<SelectedStreamTargetReview>{

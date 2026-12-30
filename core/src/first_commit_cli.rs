@@ -812,10 +812,18 @@ pub(crate) struct PreparedBranchRefs<'a>{
 }
 impl<'a> PreparedBranchRefs<'a>{
     pub(crate) async fn pin(root:&Path,executable:&Path,main:&str,old:Option<&str>,new:&str,target:&str,lease:&'a IndexLease)->Result<Self>{
+        Self::pin_scope(root,executable,main,old,new,target,false,lease).await
+    }
+    // Caller must independently prove the exact older ancestor and chosen
+    // reflog row from the current strict source/GDA before this gate.
+    pub(crate) async fn pin_historical(root:&Path,executable:&Path,main:&str,new:&str,target:&str,lease:&'a IndexLease)->Result<Self>{
+        Self::pin_scope(root,executable,main,None,new,target,true,lease).await
+    }
+    async fn pin_scope(root:&Path,executable:&Path,main:&str,old:Option<&str>,new:&str,target:&str,historical:bool,lease:&'a IndexLease)->Result<Self>{
         leaf(new)?;if new.eq_ignore_ascii_case("main"){return Err(Error::Unsupported);}
         if let Some(o)=old{leaf(o)?;if o.eq_ignore_ascii_case("main")||o.eq_ignore_ascii_case(new){return Err(Error::Unsupported);}}
         if !root.is_absolute()||!executable.is_absolute()||lease.root!=root||fs::canonicalize(root).map_err(|_|Error::Unverified)?!=root||
-            main!=target||!matches!(main.len(),40|64)||!main.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Unsupported);}
+            (if historical{old.is_some()||main==target||target.len()!=main.len()||target.bytes().all(|b|b==b'0')||!target.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}else{main!=target})||!matches!(main.len(),40|64)||!main.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Unsupported);}
         let before=Snapshot::read(root)?;if before.head!=b"ref: refs/heads/main\n"{return Err(Error::Stale);}lease.verify()?;
         let g=root.join(".git");let main_ref=regular(&g.join("refs/heads/main"))?;
         if main_ref.1!=format!("{main}\n").as_bytes(){return Err(Error::Stale);}

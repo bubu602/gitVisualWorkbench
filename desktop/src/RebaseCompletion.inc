@@ -6,7 +6,7 @@ void MainWindow::queryRebaseCompletion(){
     bool capture=!retained;
     if(retained){
         QMessageBox choose(QMessageBox::Question,tr("变基终态 · 同一实际回执"),tr("原分支：%1\n原尖端：%2\n目标基底：%3\n本应用不会执行继续、跳过、中止或推送。").arg(qs(rebaseCompletionReceipt_.branch()),qs(rebaseCompletionReceipt_.original_oid()),qs(rebaseCompletionReceipt_.onto_oid())),QMessageBox::Cancel,this);
-        auto *review=choose.addButton(tr("核对实际终态"),QMessageBox::ActionRole);auto *reset=choose.addButton(tr("重新记录当前变基"),QMessageBox::ActionRole);choose.setDefaultButton(QMessageBox::Cancel);choose.setTextFormat(Qt::PlainText);choose.exec();
+        auto *review=choose.addButton(tr("核对实际终态"),QMessageBox::ActionRole);review->setObjectName("rebaseCompletionReviewChoice");choose.setObjectName("rebaseCompletionChoiceDialog");auto *reset=choose.addButton(tr("重新记录当前变基"),QMessageBox::ActionRole);choose.setDefaultButton(QMessageBox::Cancel);choose.setTextFormat(Qt::PlainText);choose.exec();
         if(choose.clickedButton()!=review&&choose.clickedButton()!=reset)return;capture=choose.clickedButton()==reset;
     }
     if(!hasRepo_||active_||gen!=generation_||tree!=repo_.tree_id())return;
@@ -20,7 +20,7 @@ void MainWindow::showRebaseCompletionReceipt(const gitdock::v1::RebaseCompletion
     if(!v.has_query()||v.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||v.receipt_id().size()!=32||!v.active_merge_backend()||!v.private_graph_verified()||v.write_allowed()||!oid(v.original_oid())||!oid(v.onto_oid())||!oid(v.old_base_oid())||v.observed_detached_oid()!=repo_.head_oid()||v.branch().rfind("refs/heads/",0)!=0){offline(tr("实际回执核验失败，不会执行变基"));return;}
     rebaseCompletionReceipt_=v;
     QMessageBox info(QMessageBox::Information,tr("已记录实际变基现场"),tr("原分支：%1\n原尖端：%2\n旧基底：%3\n目标基底：%4\n此回执只用于当前核心会话中的实际终态复核。可在外部处理已授权的变基，再回到同一工作树核对。未进行任何写入。").arg(qs(v.branch()),qs(v.original_oid()),qs(v.old_base_oid()),qs(v.onto_oid())),QMessageBox::Close,this);
-    info.setTextFormat(Qt::PlainText);info.exec();
+    info.setObjectName("rebaseCompletionCaptured");info.setTextFormat(Qt::PlainText);info.exec();
 }
 void MainWindow::showRebaseCompletionReview(const gitdock::v1::RebaseCompletionReviewQuery &q,const gitdock::v1::RebaseCompletionReview &v){
     const auto &p=rebaseCompletionReceipt_;

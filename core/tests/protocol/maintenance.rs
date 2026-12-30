@@ -351,6 +351,42 @@ fn storage_pack_index_unpack_real_protocol_both_formats(){
 }
 #[cfg(target_os="linux")]
 #[test]
+fn gd139_selected_pack_damage_ranges_and_stale_recheck_both_formats(){
+    use gitdock_core::pb::{StoragePackQuery,SelectedPackUnpackQuery,SelectedPackUnpackState as S};use std::os::unix::fs::symlink;
+    for fmt in ["sha1","sha256"]{
+        let fixture=workspace_fixture(fmt);let source=fixture.path();std::fs::write(source.join("f.txt"),b"real source objects").unwrap();git(source,&["add","f.txt"]);git(source,&["commit","-qm","pack fixture"]);
+        let head=oid(source);let original=snapshot(source);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(source,true)else{panic!("open")};
+        let Reply::StoragePack(p)=c.call(Action::StoragePack(StoragePackQuery{tree_id:repo.tree_id.clone(),commit_oids:vec![head]}))else{panic!("actual native pack")};
+        let external=TempDir::new().unwrap();let base=external.path().canonicalize().unwrap();let path=base.join("selected actual.pack");std::fs::write(&path,&p.pack).unwrap();
+        let q=SelectedPackUnpackQuery{tree_id:repo.tree_id.clone(),pack_path:path.to_str().unwrap().into(),explicitly_read_selected:true,expected_observation_id:String::new()};
+        let call=|q:&SelectedPackUnpackQuery|Action::SelectedPackUnpack(q.clone());let width=if fmt=="sha1"{20}else{32};let len=p.pack.len();
+        let response=c.call(call(&q));let Reply::SelectedPackUnpack(v)=response else{panic!("actual selected pack {response:?}")};
+        assert_eq!(v.selection.as_ref(),Some(&q));assert_eq!(v.state,S::Verified as i32);assert!(v.selected_input_rechecked&&v.target_snapshot_rechecked&&v.checksum_checked&&v.checksum_matches&&v.native_strict_attempted&&v.native_strict_verified&&v.private_unpack_verified&&!v.execution_allowed);assert_eq!(v.observation_id.len(),64);assert_eq!(v.input_sha256,p.pack_sha256);assert_eq!(v.pack_id,p.pack_id);assert_eq!(v.existing_objects+v.missing_objects,p.objects);
+        let again=SelectedPackUnpackQuery{expected_observation_id:v.observation_id.clone(),..q.clone()};let Reply::SelectedPackUnpack(same)=c.call(call(&again))else{panic!("same selected pack recheck")};assert_eq!(same.observation_id,v.observation_id);
+        let mut broken=p.pack.clone();*broken.last_mut().unwrap()^=1;std::fs::write(&path,&broken).unwrap();
+        assert!(matches!(c.call(call(&again)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let Reply::SelectedPackUnpack(bad)=c.call(call(&q))else{panic!("actual checksum mismatch")};assert_eq!(bad.state,S::ChecksumMismatch as i32);assert!(bad.checksum_checked&&!bad.checksum_matches&&!bad.native_strict_attempted&&!bad.private_unpack_verified&&!bad.execution_allowed&&bad.observation_id.is_empty());assert_eq!((bad.range_start,bad.range_end_exclusive,bad.trailer_start),(0,len as u64,(len-width)as u64));assert_eq!(std::fs::read(&path).unwrap(),broken);
+        let mut magic=p.pack.clone();magic[0]=b'X';std::fs::write(&path,&magic).unwrap();let Reply::SelectedPackUnpack(bad)=c.call(call(&q))else{panic!("actual bad magic")};assert_eq!((bad.state,bad.range_start,bad.range_end_exclusive),(S::MagicInvalid as i32,0,4));assert!(!bad.checksum_checked&&!bad.native_strict_attempted);
+        std::fs::write(&path,b"PACK").unwrap();let Reply::SelectedPackUnpack(bad)=c.call(call(&q))else{panic!("actual short input")};assert_eq!((bad.state,bad.range_start,bad.range_end_exclusive),(S::Truncated as i32,0,4));assert!(!bad.native_strict_attempted);
+        // Real checksum with intentionally invalid reserved pack object type.
+        // Independent Linux checksum utility computes raw bytes, never Git
+        // object-framed hashing or an invented native rejection.
+        let mut malformed=p.pack[..12].to_vec();malformed.push(0u8);let body=base.join("malformed-body");std::fs::write(&body,&malformed).unwrap();
+        let output=Command::new(if fmt=="sha1"{"sha1sum"}else{"sha256sum"}).arg(&body).output().unwrap();assert!(output.status.success());
+        let text=String::from_utf8(output.stdout).unwrap();let hash=text.split_ascii_whitespace().next().unwrap();assert_eq!(hash.len(),width*2);
+        for at in (0..hash.len()).step_by(2){malformed.push(u8::from_str_radix(&hash[at..at+2],16).unwrap());}
+        std::fs::write(&path,&malformed).unwrap();let Reply::SelectedPackUnpack(bad)=c.call(call(&q))else{panic!("actual strict native rejection")};assert_eq!(bad.state,S::NativeStrictRejected as i32);assert!(bad.checksum_checked&&bad.checksum_matches&&bad.native_strict_attempted&&!bad.native_strict_verified&&!bad.private_unpack_verified&&bad.observation_id.is_empty());assert_eq!((bad.range_start,bad.range_end_exclusive),(12,13));assert_unchanged(&original,source);
+        std::fs::write(&path,&p.pack).unwrap();let Reply::SelectedPackUnpack(fresh)=c.call(call(&q))else{panic!("fresh verified input")};let stale=SelectedPackUnpackQuery{expected_observation_id:fresh.observation_id,..q.clone()};
+        std::fs::rename(&path,base.join("old.pack")).unwrap();std::fs::write(&path,&p.pack).unwrap();assert!(matches!(c.call(call(&stale)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let alias=base.join("alias.pack");symlink(&path,&alias).unwrap();assert!(matches!(c.call(call(&SelectedPackUnpackQuery{pack_path:alias.to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));
+        let hard=base.join("hard.pack");std::fs::hard_link(&path,&hard).unwrap();assert!(matches!(c.call(call(&q)),Reply::Failure(_)));std::fs::remove_file(&hard).unwrap();
+        assert!(matches!(c.call(call(&SelectedPackUnpackQuery{explicitly_read_selected:false,..q.clone()})),Reply::Failure(_)));assert_unchanged(&original,source);
+        let Reply::SelectedPackUnpack(fresh)=c.call(call(&q))else{panic!("recheck target plan")};git(source,&["commit","--allow-empty","-qm","external target change"]);let changed=snapshot(source);
+        assert!(matches!(c.call(call(&SelectedPackUnpackQuery{expected_observation_id:fresh.observation_id,..q})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&changed,source);assert_eq!(std::fs::read(&path).unwrap(),p.pack);
+    }
+}
+#[cfg(target_os="linux")]
+#[test]
 fn gd137_gd138_protected_pack_index_publication_both_formats(){
     use gitdock_core::pb::{StoragePackQuery,StoragePackInput,StoragePackPublishQuery};use std::os::unix::fs::PermissionsExt;
     for fmt in ["sha1","sha256"]{

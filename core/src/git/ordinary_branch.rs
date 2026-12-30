@@ -131,3 +131,20 @@ impl Git{
         #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
     }
 }
+
+
+#[cfg(target_os="linux")] pub(super) use linux::historical::HistoricalPlan;
+#[cfg(not(target_os="linux"))] pub(super) struct HistoricalPlan;
+impl Context{pub fn discard_ordinary_historical_branch(&mut self){self.ordinary_historical_branch=None;}}
+impl Git{
+    pub async fn ordinary_historical_branch_prepare(&self,ctx:&mut Context,q:crate::pb::OrdinaryHistoricalBranchPrepare,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryHistoricalBranchPlan>{
+        ctx.discard_ordinary_historical_branch();
+        #[cfg(target_os="linux")]{let p=Box::pin(linux::historical::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_historical_branch=Some(Arc::new(p));Ok(report)}
+        #[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}
+    }
+    pub async fn ordinary_historical_branch_confirm(&self,ctx:&mut Context,q:crate::pb::OrdinaryHistoricalBranchConfirm,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryHistoricalBranchResult>{
+        let p=ctx.ordinary_historical_branch.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性历史恢复分支计划；不要重复执行"))?;
+        #[cfg(target_os="linux")]{Box::pin(linux::historical::confirm(self,ctx,&p,q,generation,c)).await}
+        #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
+    }
+}

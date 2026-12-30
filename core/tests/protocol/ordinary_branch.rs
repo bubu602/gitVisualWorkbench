@@ -209,3 +209,67 @@ fn ordinary_first_unsigned_annotated_tag_actual_gda_bound_native_dual_format(){
         let second=private_dir();assert!(matches!(c.call(Action::OrdinaryAnnotatedTagPrepare(request(second.path()))),Reply::Failure(_)));assert_unchanged(&published,p);assert_eq!(std::fs::read(&path).unwrap(),gda);
     }
 }
+
+#[test]
+fn ordinary_historical_reflog_branch_actual_old_ancestor_gda_single_use_dual_format(){
+    use gitdock_core::pb::{OrdinaryHistoricalBranchPrepare,OrdinaryHistoricalBranchConfirm,RefListQuery,RefListKind};
+    let exe=pin_exe();let pinned=option_env!("GITDOCK_OWNED_GIT_SHA256")==Some(format!("{:x}",Sha256::digest(std::fs::read(&exe).unwrap())).as_str());
+    if !pinned{assert!(std::env::var_os("GITDOCK_REQUIRE_PINNED_OWNED_TEST").is_none());}
+    for fmt in ["sha1","sha256"]{
+        let root=private_dir();let p=root.path().canonicalize().unwrap();let p=&p;
+        fixture_git(&exe,p,&["init","-q","--template=","-b","main",&format!("--object-format={fmt}")]);
+        std::fs::write(p.join("file.txt"),b"old\n").unwrap();fixture_git(&exe,p,&["add","file.txt"]);fixture_git(&exe,p,&["-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","older"]);
+        let older=String::from_utf8(fixture_git(&exe,p,&["rev-parse","HEAD"])).unwrap().trim().to_owned();
+        std::fs::write(p.join("file.txt"),b"current\n").unwrap();fixture_git(&exe,p,&["-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qam","current"]);
+        std::fs::write(p.join("file.txt"),b"staged\n").unwrap();fixture_git(&exe,p,&["add","file.txt"]);std::fs::write(p.join("file.txt"),b"working\n").unwrap();
+        let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(_)));let Reply::Repository(repo)=c.open(p,true)else{panic!("ordinary open")};
+        let before=snapshot(p);let raw_head=std::fs::read(p.join(".git/logs/HEAD")).unwrap();let raw_main=std::fs::read(p.join(".git/logs/refs/heads/main")).unwrap();
+        let log_query=RefListQuery{tree_id:repo.tree_id.clone(),kind:RefListKind::RefListHeadReflog as i32};
+        let Reply::RefList(log)=c.call(Action::RefList(log_query.clone()))else{panic!("actual HEAD log")};assert!(!log.truncated);assert_eq!(log.refs.len(),2);assert_eq!(log.refs[0].oid,repo.head_oid);assert_eq!(log.refs[1].oid,older);
+        assert_eq!(log.head_reflog_sha256,Sha256::digest(&raw_head).to_vec());assert_unchanged(&before,p);
+        let backup=private_dir();let path=backup.path().canonicalize().unwrap().join("proof.gda");
+        let Reply::ResetRehearsal(r)=c.call(Action::ResetRehearsal(ResetRehearsalQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),..Default::default()}))else{panic!("backup review")};
+        let Reply::DurableBackupExport(b)=c.call(Action::DurableBackupExport(DurableBackupExportQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),expected_lease:r.lease,destination_path:path.to_str().unwrap().into(),explicitly_selected:true}))else{panic!("backup export")};
+        assert!(b.raw_index_verified&&b.logical_restore_verified&&b.source_match_at_readback);let gda=std::fs::read(&path).unwrap();
+        let request=|v:&Path|OrdinaryHistoricalBranchPrepare{tree_id:repo.tree_id.clone(),current_head_oid:repo.head_oid.clone(),target_oid:older.clone(),selected_row:1,head_reflog_sha256:log.head_reflog_sha256.clone(),name:"rescue-old".into(),backup_path:path.to_str().unwrap().into(),manifest_digest:b.manifest_digest.clone(),archive_sha256:b.archive_sha256.clone(),vault_path:v.canonicalize().unwrap().to_str().unwrap().into(),explicitly_selected_reflog:true,explicit_backup_and_vault:true};
+        let confirm=|v:&gitdock_core::pb::OrdinaryHistoricalBranchPlan|OrdinaryHistoricalBranchConfirm{tree_id:v.tree_id.clone(),current_head_oid:v.current_head_oid.clone(),target_oid:v.target_oid.clone(),name:v.name.clone(),selected_row:v.selected_row,head_reflog_sha256:v.head_reflog_sha256.clone(),plan_id:v.plan_id.clone(),receipt_digest:v.receipt_digest.clone(),challenge:v.challenge.clone(),explicitly_confirmed:true};
+        let v=private_dir();let q=request(v.path());
+        assert!(matches!(c.call(Action::OrdinaryHistoricalBranchPrepare(OrdinaryHistoricalBranchPrepare{selected_row:0,..q.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::OrdinaryHistoricalBranchPrepare(OrdinaryHistoricalBranchPrepare{head_reflog_sha256:vec![0;32],..q.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::OrdinaryHistoricalBranchPrepare(OrdinaryHistoricalBranchPrepare{name:"main".into(),..q.clone()})),Reply::Failure(_)));
+        let reply=c.call(Action::OrdinaryHistoricalBranchPrepare(q));
+        if !pinned{assert!(matches!(reply,Reply::Failure(_)));assert_unchanged(&before,p);continue;}
+        let Reply::OrdinaryHistoricalBranchPrepare(plan)=reply else{panic!("actual historical plan {reply:?}")};
+        assert!(plan.independently_restored&&plan.older_ancestor_verified&&plan.source_unchanged);assert_unchanged(&before,p);
+        let declined=confirm(&plan);assert!(matches!(c.call(Action::OrdinaryHistoricalBranchConfirm(OrdinaryHistoricalBranchConfirm{explicitly_confirmed:false,..declined.clone()})),Reply::Failure(_)));assert!(matches!(c.call(Action::OrdinaryHistoricalBranchConfirm(declined)),Reply::Failure(_)));
+        // External fixture winner, deliberately no reflog. Never overwritten.
+        let v=private_dir();let Reply::OrdinaryHistoricalBranchPrepare(plan)=c.call(Action::OrdinaryHistoricalBranchPrepare(request(v.path())))else{panic!("fresh historical plan")};
+        fixture_git(&exe,p,&["-c","core.logAllRefUpdates=false","update-ref","refs/heads/rescue-old",&repo.head_oid]);let winner=snapshot(p);
+        assert!(matches!(c.call(Action::OrdinaryHistoricalBranchConfirm(confirm(&plan))),Reply::Failure(_)));assert_unchanged(&winner,p);
+        let occupied=private_dir();assert!(matches!(c.call(Action::OrdinaryHistoricalBranchPrepare(request(occupied.path()))),Reply::Failure(_)));assert_unchanged(&winner,p);
+        fixture_git(&exe,p,&["-c","core.logAllRefUpdates=false","update-ref","-d","refs/heads/rescue-old",&repo.head_oid]);assert_unchanged(&before,p);
+        // Missing selected source object cannot become a recovery ref.
+        let missing_path=p.join(".git/objects").join(&older[..2]).join(&older[2..]);let hold=private_dir();let parked=hold.path().join("old-object");std::fs::rename(&missing_path,&parked).unwrap();let missing=snapshot(p);
+        let v=private_dir();assert!(matches!(c.call(Action::OrdinaryHistoricalBranchPrepare(request(v.path()))),Reply::Failure(_)));assert_unchanged(&missing,p);
+        std::fs::rename(&parked,&missing_path).unwrap();assert_unchanged(&before,p);
+        let v=private_dir();let Reply::OrdinaryHistoricalBranchPrepare(plan)=c.call(Action::OrdinaryHistoricalBranchPrepare(request(v.path())))else{panic!("fresh after restored fixture object")};
+        // Actual external native same-tip log write changes row identity
+        // without moving HEAD. Old selection/confirmation must be retired.
+        fixture_git(&exe,p,&["-c","user.name=Fixture","-c","user.email=f@example.invalid","reflog","write","HEAD",&repo.head_oid,&repo.head_oid,"independent fixture event"]);
+        let before=snapshot(p);let raw_head=std::fs::read(p.join(".git/logs/HEAD")).unwrap();
+        assert!(matches!(c.call(Action::OrdinaryHistoricalBranchConfirm(confirm(&plan))),Reply::Failure(_)));assert_unchanged(&before,p);
+        let Reply::RefList(fresh_log)=c.call(Action::RefList(log_query))else{panic!("fresh actual log")};
+        assert_eq!(fresh_log.head_reflog_sha256,Sha256::digest(&raw_head).to_vec());assert_ne!(fresh_log.head_reflog_sha256,log.head_reflog_sha256);assert_eq!(fresh_log.refs[2].oid,older);
+        let v=private_dir();let fresh_request=OrdinaryHistoricalBranchPrepare{selected_row:2,head_reflog_sha256:fresh_log.head_reflog_sha256,..request(v.path())};
+        let Reply::OrdinaryHistoricalBranchPrepare(plan)=c.call(Action::OrdinaryHistoricalBranchPrepare(fresh_request))else{panic!("fresh selected historical row")};
+        let yes=confirm(&plan);let reply=c.call(Action::OrdinaryHistoricalBranchConfirm(yes.clone()));let Reply::OrdinaryHistoricalBranchConfirm(done)=reply else{panic!("actual historical result {reply:?}")};
+        assert_eq!(done.state,"completed");assert!(done.index_head_worktree_reflogs_unchanged&&done.independently_restored);assert_eq!(done.verified_ref,"refs/heads/rescue-old");assert_eq!(done.verified_oid,older);
+        let mut after=snapshot(p);assert_eq!(after.remove(Path::new(".git/refs/heads/rescue-old")),Some(Some(format!("{older}\n").into_bytes())));assert_eq!(after,before);
+        assert_eq!(std::fs::read(p.join(".git/logs/HEAD")).unwrap(),raw_head);assert_eq!(std::fs::read(p.join(".git/logs/refs/heads/main")).unwrap(),raw_main);
+        assert_eq!(fixture_git(&exe,p,&["rev-parse","refs/heads/rescue-old"]),format!("{older}\n").as_bytes());assert_eq!(fixture_git(&exe,p,&["rev-parse","HEAD"]),format!("{}\n",repo.head_oid).as_bytes());
+        assert!(matches!(c.call(Action::OrdinaryHistoricalBranchConfirm(yes.clone())),Reply::Failure(_)));c.close_cleanly();
+        let db=rusqlite::Connection::open_with_flags(v.path().join("tasks.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();let count:i64=db.query_row("SELECT COUNT(*) FROM task WHERE state='completed'",[],|r|r.get(0)).unwrap();assert_eq!(count,1);drop(db);
+        let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(_)));let Reply::Repository(_)=c.open(p,true)else{panic!("reopen")};
+        let published=snapshot(p);assert!(matches!(c.call(Action::OrdinaryHistoricalBranchConfirm(yes)),Reply::Failure(_)));assert_unchanged(&published,p);assert_eq!(std::fs::read(&path).unwrap(),gda);
+    }
+}

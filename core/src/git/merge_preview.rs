@@ -92,6 +92,10 @@ impl Git{
         let known=|oid:&str|is_oid(oid,ctx.oid_len)&&(ctx.repo.head_oid==oid||ctx.repo.branches.iter().any(|b|b.oid==oid));
         if !known(&q.left_oid)||!known(&q.right_oid){return Err(invalid());}
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"合并预览所属仓库已改变"));}
+        super::fixed_graph::graph_layout(ctx)?;
+        let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
         if ctx.repo.shallow{return Err(failure(ErrorCode::Unsupported,"浅克隆不提供完整合并预览"));}
         let verify_shallow=|value:Vec<u8>|->Result<()>{if boolean(&value)?{Err(failure(ErrorCode::StaleContext,"浅克隆边界已变化，请重新打开仓库"))}else{Ok(())}};
         verify_shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
@@ -115,7 +119,8 @@ impl Git{
             .iter().map(|s|s.to_string()).collect::<Vec<_>>();
         let (code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(15),true,Some(dir),OUTPUT_LIMIT).await?;
         let (tree,mut entries,mut count)=parse_simulation(&raw,code,ctx.oid_len)?;
-        if code==Some(1)&&count==0{return Err(failure(ErrorCode::Unsupported,"单提交模拟有冲突但未返回路径；请人工复核"));}
+        // Conflict exit status is authoritative even when the native output
+        // enumerates no paths. Never convert this to a clean tree receipt.
         scratch_budget(&dir.join("objects"))?;
         if line(&self.query(dir,&["cat-file","-t",&tree],&cancel).await?)?!="tree"{return Err(failed());}
         let status=if code==Some(1){
@@ -133,6 +138,8 @@ impl Git{
         };
         verify_shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"合并预览所属仓库已改变"));}
         Ok(MergePreview{tree_id:q.tree_id.clone(),left_oid:q.left_oid.clone(),right_oid:q.right_oid.clone(),base_oid:base,
             // The result tree is ephemeral and is not valid as an execution
             // receipt or navigable Git object after the private view drops.

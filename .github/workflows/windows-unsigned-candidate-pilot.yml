@@ -216,9 +216,9 @@ jobs:
           cmake -S "$env:GITDOCK_WINDOWS_BUILD_SOURCE" -B "$build" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-gitdock-release -DVCPKG_HOST_TRIPLET=x64-windows-gitdock-release "-DVCPKG_OVERLAY_TRIPLETS=$env:GITDOCK_WINDOWS_BUILD_SOURCE/cmake/triplets" -DCMAKE_CONFIGURATION_TYPES=Release -DBUILD_TESTING=OFF -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=OFF -DGITDOCK_ENABLE_PREVIEW_PACKAGING=OFF -DGITDOCK_ENABLE_FORMAL_CANDIDATE_PACKAGING=ON "-DGITDOCK_CANDIDATE_COMMIT=$env:EXPECTED_COMMIT"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $cache = Get-Content (Join-Path $build 'CMakeCache.txt')
-          $home = @($cache | Where-Object { $_ -cmatch '^CMAKE_HOME_DIRECTORY:INTERNAL=' })
-          if ($home.Count -ne 1) { throw 'Missing exact CMake source identity' }
-          $cachedSource = $home[0].Substring('CMAKE_HOME_DIRECTORY:INTERNAL='.Length)
+          $cmakeSourceEntries = @($cache | Where-Object { $_ -cmatch '^CMAKE_HOME_DIRECTORY:INTERNAL=' })
+          if ($cmakeSourceEntries.Count -ne 1) { throw 'Missing exact CMake source identity' }
+          $cachedSource = $cmakeSourceEntries[0].Substring('CMAKE_HOME_DIRECTORY:INTERNAL='.Length)
           if ((Resolve-Path -LiteralPath $cachedSource).Path -cne (Resolve-Path -LiteralPath $env:GITDOCK_WINDOWS_BUILD_SOURCE).Path) { throw 'CMake selected another source root' }
           foreach ($expected in @('GITDOCK_ENABLE_ACCEPTANCE_SMOKE:BOOL=OFF','GITDOCK_ENABLE_PREVIEW_PACKAGING:BOOL=OFF','GITDOCK_ENABLE_FORMAL_CANDIDATE_PACKAGING:BOOL=ON',"GITDOCK_CANDIDATE_COMMIT:STRING=$env:EXPECTED_COMMIT")) {
             if ($cache -cnotcontains $expected) { throw 'Unexpected candidate build flag' }

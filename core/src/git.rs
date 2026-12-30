@@ -11,6 +11,7 @@ mod ordinary_receiver_import;
 mod workspace;
 mod ordinary_raw;
 mod ordinary_branch;
+mod reflog_selection;
 mod ordinary_stage_publication;
 mod ordinary_unborn_stage;
 mod branch_draft;
@@ -155,6 +156,7 @@ pub struct Context {
     ordinary_lightweight_tag:Option<Arc<ordinary_branch::Plan>>,
     ordinary_note:Option<Arc<ordinary_branch::NotePlan>>,
     ordinary_annotated_tag:Option<Arc<ordinary_branch::AnnotatedTagPlan>>,
+    ordinary_historical_branch:Option<Arc<ordinary_branch::HistoricalPlan>>,
     ordinary_rename:Option<Arc<ordinary_branch::RenamePlan>>,
     ordinary_delete:Option<Arc<ordinary_branch::DeletePlan>>,
     ordinary_detached:Option<Arc<ordinary_branch::DetachedPlan>>,
@@ -770,7 +772,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_historical_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
@@ -911,7 +913,7 @@ impl Git {
         let truncated=refs.len()>MAX_REFS;refs.truncate(MAX_REFS);
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         if let Some(id)=identity{if preview_context_identity(ctx)?!=id{return Err(failure(ErrorCode::StaleContext,"标签仓库已改变"));}}
-        Ok(crate::pb::RefList{tree_id:q.tree_id.clone(),kind:q.kind,refs,truncated})
+        Ok(crate::pb::RefList{tree_id:q.tree_id.clone(),kind:q.kind,refs,truncated,head_reflog_sha256:vec![]})
     }
 
     async fn local_reflog(&self,ctx:&Context,q:&crate::pb::RefListQuery,cancel:Cancel)->Result<crate::pb::RefList>{
@@ -923,6 +925,9 @@ impl Git {
         let width=if stash{5}else{4};
         const MAX:usize=200;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        // Optional strict raw-row evidence does not weaken the ordinary
+        // read-only reflog support on other layouts or incomplete logs.
+        let observed=if stash{None}else{reflog_selection::HeadLog::capture(ctx,&cancel).ok()};
         let (code,_)=self.run_status(Some(&ctx.cwd),&["reflog".into(),"exists".into(),reference.into()],cancel.clone()).await?;
         let mut refs=Vec::new();
         if code==Some(0){
@@ -959,7 +964,8 @@ impl Git {
         } else if code!=Some(1){return Err(failed());}
         let truncated=refs.len()>MAX;refs.truncate(MAX);
         self.check_context(ctx,&q.tree_id,&cancel).await?;
-        Ok(crate::pb::RefList{tree_id:q.tree_id.clone(),kind:q.kind,refs,truncated})
+        let head_reflog_sha256=observed.as_ref().filter(|r|!truncated&&r.matches(&refs)&&r.recheck(ctx,&cancel).is_ok()).map(|r|r.digest().to_vec()).unwrap_or_default();
+        Ok(crate::pb::RefList{tree_id:q.tree_id.clone(),kind:q.kind,refs,truncated,head_reflog_sha256})
     }
 
     pub async fn branch_comparison(&self,ctx:&Context,q:&crate::pb::BranchComparisonQuery,cancel:Cancel)

@@ -37,8 +37,18 @@ void MainWindow::prepareStorageInput(bool unpack){
     auto *path=new QLineEdit;path->setObjectName("storageInputPath");l->addWidget(path);
     auto *browse=button(tr("选择包文件…"));l->addWidget(browse);connect(browse,&QPushButton::clicked,&dialog,[&]{const auto s=QFileDialog::getOpenFileName(&dialog,tr("选择对象包"),{},tr("Git pack (*.pack)"));if(!s.isEmpty())path->setText(s);});
     auto *ok=button(unpack?tr("检查对象包"):tr("建立私有包索引"));ok->setObjectName("storageInputConfirm");l->addWidget(ok);connect(ok,&QPushButton::clicked,&dialog,&QDialog::accept);
+#ifdef Q_OS_LINUX
+    QCheckBox *selectedConsent=nullptr;
+    if(unpack){selectedConsent=new QCheckBox(tr("明确同意读取所选独立本机包的有限字节、核对物理身份并只读预检当前目标；不会导入"));selectedConsent->setObjectName("storageUnpackSelectedConsent");l->addWidget(selectedConsent);ok->setEnabled(false);
+        auto *consent=selectedConsent;connect(path,&QLineEdit::textChanged,&dialog,[consent,ok]{consent->setChecked(false);ok->setEnabled(false);});connect(consent,&QCheckBox::toggled,&dialog,[path,ok](bool checked){ok->setEnabled(checked&&!path->text().isEmpty());});
+        l->addWidget(label(tr("先验证包头、完整校验和与严格原生检查。发现损坏时停止并显示实际可确认的范围；没有正式导入。")));
+    }
+#endif
     auto *cancel=button(tr("取消"));l->addWidget(cancel);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree)return;
+#ifdef Q_OS_LINUX
+    if(unpack){if(!selectedConsent||!selectedConsent->isChecked()||!ok->isEnabled())return;leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request request;auto *v=request.mutable_selected_pack_unpack();v->set_tree_id(tree);v->set_pack_path(utf8(path->text()));v->set_explicitly_read_selected(true);queue({Kind::SelectedPackUnpack,std::move(request)});return;}
+#endif
     const auto bytes=readStoragePackFile(path->text());if(bytes.isEmpty()){setStatus(tr("输入包不可读、不是 PACK 文件、超限或发生变化；未提交预检。"));return;}
     leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;
     auto *v=unpack?q.mutable_storage_unpack():q.mutable_storage_index();v->set_tree_id(tree);v->set_pack(bytes.constData(),size_t(bytes.size()));
@@ -127,4 +137,36 @@ void MainWindow::showStoragePackPublish(const gitdock::v1::StoragePackPublishRes
     auto *directory=label(tr("原目标：%1").arg(visiblePath(qs(q.destination_directory()))));directory->setTextFormat(Qt::PlainText);l->addWidget(directory);
     auto member=[&](bool index){const bool selected=index?q.publish_index():q.publish_pack();if(!selected)return;const auto name=QStringLiteral("gitdock-pack-")+qs(q.file_id())+"-"+qs(q.pack_id())+(index?".idx":".pack");const bool present=index?v.has_index():v.has_pack();const auto &p=index?v.index():v.pack();const bool verified=present&&p.created()&&p.verified()&&qs(p.file_name())==name&&p.sha256()==(index?q.expected_index_sha256():q.expected_pack_sha256())&&p.bytes()==(index?q.expected_index_bytes():q.expected_pack_bytes());auto *row=label(verified?tr("%1\nSHA-256: %2\n%3 字节 · 已读回").arg(name,qs(p.sha256())).arg(p.bytes()):tr("%1 · 未核验完成；不作为有效交付。").arg(name));row->setTextFormat(Qt::PlainText);l->addWidget(row);};member(false);member(true);
     l->addStretch();auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);d.exec();
+}
+
+
+void MainWindow::showSelectedPackUnpack(const gitdock::v1::SelectedPackUnpackReview &v){
+    using namespace gitdock::v1;const auto &q=v.selection();const auto state=v.state();const int oidLen=repo_.object_format()=="sha256"?64:40;
+    const bool bound=q.explicitly_read_selected()&&v.selected_input_rechecked()&&v.target_snapshot_rechecked()&&!v.execution_allowed()&&v.input_bytes()<=384*1024&&QRegularExpression("^[0-9a-f]{64}$").match(qs(v.input_sha256())).hasMatch();
+    const bool fullTrailer=v.input_bytes()>=quint64(12+oidLen/2)&&v.trailer_start()==v.input_bytes()-quint64(oidLen/2);
+    const bool ready=bound&&state==SELECTED_PACK_UNPACK_STATE_VERIFIED&&fullTrailer&&v.range_start()==0&&v.range_end_exclusive()==0&&v.checksum_checked()&&v.checksum_matches()&&v.native_strict_attempted()&&v.native_strict_verified()&&v.private_unpack_verified()&&v.declared_objects()>0&&v.declared_objects()<=5000&&quint64(v.existing_objects())+v.missing_objects()==v.declared_objects()&&fullStorageOid(qs(v.pack_id()),oidLen)&&QRegularExpression("^[0-9a-f]{64}$").match(qs(v.observation_id())).hasMatch()&&(q.expected_observation_id().empty()||q.expected_observation_id()==v.observation_id());
+    QDialog d(this);d.setWindowTitle(tr("解包对象（仅预检）"));d.resize(880,520);auto *l=column(&d);l->addWidget(label(tr("存储与传输 / GD-139 所选输入的实际预检"),"section"));
+    auto *path=label(tr("所选输入：%1").arg(visiblePath(qs(q.pack_path()))));path->setTextFormat(Qt::PlainText);path->setToolTip(path->text());l->addWidget(path);
+    l->addWidget(label(tr("输入摘要 SHA-256：%1 · %2 字节").arg(qs(v.input_sha256())).arg(v.input_bytes())));
+    auto *target=label(tr("当前目标对象库（只读）：%1").arg(visiblePath(qs(repo_.common_dir()))));target->setTextFormat(Qt::PlainText);target->setToolTip(target->text());l->addWidget(target);
+    QString message=tr("预检未通过；无法核验结果，不继续。");
+    const bool blocked=bound&&!ready&&!v.private_unpack_verified()&&v.observation_id().empty()&&v.range_start()<=v.range_end_exclusive()&&v.range_end_exclusive()<=v.input_bytes();
+    if(ready)message=tr("严格校验通过；%1 个对象在独立空目标进行解包试运行，未导入。当前目标观测：已有 %2，缺失 %3。").arg(v.declared_objects()).arg(v.existing_objects()).arg(v.missing_objects());
+    else if(blocked){
+        if(state==SELECTED_PACK_UNPACK_STATE_TRUNCATED&&v.input_bytes()<quint64(12+oidLen/2)&&v.range_start()==0&&v.range_end_exclusive()==v.input_bytes()&&!v.checksum_checked()&&!v.native_strict_attempted())message=tr("校验失败：输入不足以包含完整包头与格式匹配的尾部校验值。");
+        else if(state==SELECTED_PACK_UNPACK_STATE_MAGIC_INVALID&&v.range_start()==0&&v.range_end_exclusive()==4&&!v.checksum_checked()&&!v.native_strict_attempted())message=tr("校验失败：包头标识不是 PACK。");
+        else if(state==SELECTED_PACK_UNPACK_STATE_VERSION_UNSUPPORTED&&v.range_start()==4&&v.range_end_exclusive()==8&&!v.checksum_checked()&&!v.native_strict_attempted())message=tr("包格式版本不在支持范围；不能判断其损坏。");
+        else if(state==SELECTED_PACK_UNPACK_STATE_COUNT_UNSUPPORTED&&v.range_start()==8&&v.range_end_exclusive()==12&&!v.checksum_checked()&&!v.native_strict_attempted())message=tr("包头对象声明数不在支持预算；不能判断其损坏。");
+        else if(state==SELECTED_PACK_UNPACK_STATE_CHECKSUM_MISMATCH&&fullTrailer&&v.range_start()==0&&v.range_end_exclusive()==v.input_bytes()&&v.checksum_checked()&&!v.checksum_matches()&&!v.native_strict_attempted()&&v.trailer_start()<v.input_bytes())message=tr("校验失败：包主体与记录的尾部校验值不一致。覆盖范围从 0 至 %1（不含尾部）；尾部 [%1, %2)。无法确定是主体、尾部还是哪个对象损坏。").arg(v.trailer_start()).arg(v.input_bytes());
+        else if(state==SELECTED_PACK_UNPACK_STATE_NATIVE_STRICT_REJECTED&&fullTrailer&&v.range_start()==12&&v.range_end_exclusive()==v.trailer_start()&&v.checksum_checked()&&v.checksum_matches()&&v.native_strict_attempted()&&!v.native_strict_verified())message=tr("严格原生校验失败：目标格式校验和匹配，但实际原生严格检查返回拒绝；对象候选区间已标出，具体对象和失败原因未知。");
+        if(!message.startsWith(tr("预检未通过")))message+=tr("\n检查范围 [%1, %2) 字节（左闭右开）；没有导入、没有忽略损坏。").arg(v.range_start()).arg(v.range_end_exclusive());
+    }
+    auto *status=label(message);status->setObjectName("storageUnpackStatus");status->setTextFormat(Qt::PlainText);l->addWidget(status);
+    if(ready){auto *proof=label(tr("实际核验包标识：%1\n预检标识：%2").arg(qs(v.pack_id()),qs(v.observation_id())));proof->setObjectName("storageUnpackObservation");proof->setTextFormat(Qt::PlainText);l->addWidget(proof);}
+    l->addWidget(label(tr("没有正式导入按钮。重新核对须匹配原输入物理身份、完整字节与目标对象/引用快照；变化后旧预检无效。")));
+    l->addStretch();auto *recheck=button(tr("重新核对原输入（不导入）"));recheck->setObjectName("storageUnpackRecheck");recheck->setEnabled(ready);l->addWidget(recheck);connect(recheck,&QPushButton::clicked,&d,[&]{if(recheck->isEnabled())d.done(2);});
+    auto *again=button(tr("重新选择输入"));again->setObjectName("storageUnpackChooseAgain");l->addWidget(again);connect(again,&QPushButton::clicked,&d,[&]{d.done(3);});auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    const auto gen=generation_;const auto next=d.exec();if(!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=q.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    if(next==2&&ready){Request request;*request.mutable_selected_pack_unpack()=q;request.mutable_selected_pack_unpack()->set_expected_observation_id(v.observation_id());queue({Kind::SelectedPackUnpack,std::move(request)});}
+    if(next==3)prepareStorageInput(true);
 }

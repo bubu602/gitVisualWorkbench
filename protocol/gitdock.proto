@@ -48,6 +48,8 @@ message Request {
     OrdinaryNoteConfirm ordinary_note_confirm = 695;
     OrdinaryAnnotatedTagPrepare ordinary_annotated_tag_prepare = 712;
     OrdinaryAnnotatedTagConfirm ordinary_annotated_tag_confirm = 713;
+    OrdinaryHistoricalBranchPrepare ordinary_historical_branch_prepare = 730;
+    OrdinaryHistoricalBranchConfirm ordinary_historical_branch_confirm = 731;
     // Separate action namespace; common fixed create-only request shape.
     OrdinaryBranchPrepare ordinary_lightweight_tag_prepare = 676;
     OrdinaryBranchConfirm ordinary_lightweight_tag_confirm = 677;
@@ -192,6 +194,7 @@ message Request {
     StoragePackInput storage_index = 153;
     StoragePackPublishQuery storage_pack_publish = 718;
     StoragePackInput storage_unpack = 154;
+    SelectedPackUnpackQuery selected_pack_unpack = 742;
     MaintenanceSpaceQuery storage_static_info = 155;
     StorageStaticExportQuery storage_static_export = 660;
     StorageCapabilityQuery storage_capability = 156;
@@ -518,6 +521,8 @@ message Response {
     OrdinaryNoteResult ordinary_note_confirm = 697;
     OrdinaryAnnotatedTagPlan ordinary_annotated_tag_prepare = 714;
     OrdinaryAnnotatedTagResult ordinary_annotated_tag_confirm = 715;
+    OrdinaryHistoricalBranchPlan ordinary_historical_branch_prepare = 732;
+    OrdinaryHistoricalBranchResult ordinary_historical_branch_confirm = 733;
     OrdinaryBranchPlan ordinary_lightweight_tag_prepare = 678;
     OrdinaryBranchResult ordinary_lightweight_tag_confirm = 679;
     OrdinaryBranchResult ordinary_branch_confirm = 329;
@@ -654,6 +659,7 @@ message Response {
     StorageIndexResult storage_index = 153;
     StoragePackPublishResult storage_pack_publish = 718;
     StorageUnpackResult storage_unpack = 154;
+    SelectedPackUnpackReview selected_pack_unpack = 742;
     StorageStaticInfo storage_static_info = 155;
     StorageStaticExportResult storage_static_export = 660;
     StorageCapability storage_capability = 156;
@@ -828,7 +834,10 @@ message RefEntry {
   string exact_tag_ref = 9; // safe exact direct local tag only; never reconstruct from a masked label
 
 }
-message RefList { string tree_id = 1; RefListKind kind = 2; repeated RefEntry refs = 3; bool truncated = 4; }
+message RefList { string tree_id = 1; RefListKind kind = 2; repeated RefEntry refs = 3; bool truncated = 4;
+  // Only exact complete direct HEAD log raw rows matched to native results.
+  bytes head_reflog_sha256 = 5;
+}
 // Compare pinned local branch/HEAD tips from the opened repository only.
 message BranchComparisonQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; }
 message BranchComparison {
@@ -1740,6 +1749,32 @@ message StoragePackPublishResult {
   string tree_id = 1; bytes export_plan_id = 2; string pack_id = 3;
   StoragePackMemberReceipt pack = 4; StoragePackMemberReceipt index = 5;
   bool source_snapshot_rechecked = 6; bool complete = 7;
+}
+// GD139 selected local file preflight; no execution token or raw payload.
+enum SelectedPackUnpackState {
+  SELECTED_PACK_UNPACK_STATE_UNSPECIFIED = 0;
+  SELECTED_PACK_UNPACK_STATE_VERIFIED = 1;
+  SELECTED_PACK_UNPACK_STATE_TRUNCATED = 2;
+  SELECTED_PACK_UNPACK_STATE_MAGIC_INVALID = 3;
+  SELECTED_PACK_UNPACK_STATE_VERSION_UNSUPPORTED = 4;
+  SELECTED_PACK_UNPACK_STATE_COUNT_UNSUPPORTED = 5;
+  SELECTED_PACK_UNPACK_STATE_CHECKSUM_MISMATCH = 6;
+  SELECTED_PACK_UNPACK_STATE_NATIVE_STRICT_REJECTED = 7;
+}
+message SelectedPackUnpackQuery {
+  string tree_id = 1; string pack_path = 2; bool explicitly_read_selected = 3;
+  string expected_observation_id = 4;
+}
+message SelectedPackUnpackReview {
+  SelectedPackUnpackQuery selection = 1; SelectedPackUnpackState state = 2;
+  string observation_id = 3; string input_sha256 = 4; uint64 input_bytes = 5;
+  uint64 range_start = 6; uint64 range_end_exclusive = 7;
+  uint64 trailer_start = 8; bool checksum_checked = 9; bool checksum_matches = 10;
+  bool native_strict_attempted = 11; bool native_strict_verified = 12;
+  bool private_unpack_verified = 13; uint32 declared_objects = 14;
+  uint32 existing_objects = 15; uint32 missing_objects = 16; string pack_id = 17;
+  bool selected_input_rechecked = 18; bool target_snapshot_rechecked = 19;
+  bool execution_allowed = 20;
 }
 message StorageUnpackResult {
   string tree_id = 1; string pack_id = 2; string pack_sha256 = 3; uint32 objects = 4; bool verified = 5; uint32 existing_objects = 6; uint32 missing_objects = 7;
@@ -2701,4 +2736,24 @@ message OrdinaryAnnotatedTagConfirm {
 message OrdinaryAnnotatedTagResult {
   OrdinaryAnnotatedTagConfirm query=1; int64 task_id=2; string state=3; string verified_tag_oid=4; string verified_target_oid=5;
   bool source_unchanged_except_tag_and_object=6; bool independently_readback_verified=7;
+}
+
+
+// Current main retained. Exact selected complete HEAD reflog row only.
+message OrdinaryHistoricalBranchPrepare {
+  string tree_id=1; string current_head_oid=2; string target_oid=3; uint32 selected_row=4;
+  bytes head_reflog_sha256=5; string name=6; string backup_path=7; string manifest_digest=8;
+  string archive_sha256=9; string vault_path=10; bool explicitly_selected_reflog=11; bool explicit_backup_and_vault=12;
+}
+message OrdinaryHistoricalBranchPlan {
+  string tree_id=1; string current_head_oid=2; string target_oid=3; uint32 selected_row=4; bytes head_reflog_sha256=5; string name=6;
+  bytes plan_id=7; bytes receipt_digest=8; bytes challenge=9; bool independently_restored=10; bool older_ancestor_verified=11; bool source_unchanged=12;
+}
+message OrdinaryHistoricalBranchConfirm {
+  string tree_id=1; string current_head_oid=2; string target_oid=3; string name=4; uint32 selected_row=5; bytes head_reflog_sha256=6;
+  bytes plan_id=7; bytes receipt_digest=8; bytes challenge=9; bool explicitly_confirmed=10;
+}
+message OrdinaryHistoricalBranchResult {
+  OrdinaryHistoricalBranchConfirm query=1; int64 task_id=2; string state=3; string verified_ref=4; string verified_oid=5;
+  bool index_head_worktree_reflogs_unchanged=6; bool independently_restored=7;
 }

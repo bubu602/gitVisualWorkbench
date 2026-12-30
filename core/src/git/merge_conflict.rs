@@ -49,6 +49,9 @@ impl Git{
     pub async fn merge_conflict(&self,ctx:&Context,q:&MergeConflictQuery,cancel:Cancel)->Result<MergeConflictContext>{
         if !valid_path(&q.path_key)||!is_oid(&q.base_oid,ctx.oid_len)||q.offset as usize>MAX_LINES||q.offset%PAGE!=0{return Err(invalid());}
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"冲突来源所属仓库已改变"));}
+        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
         // Only the privately retained actual conflict observation can open a
         // path. It is retired by unrelated queries, and never contains an
         // execution capability. All side objects are independently looked up
@@ -70,6 +73,8 @@ impl Git{
         if q.offset!=0&&q.offset>=total{return Err(invalid());}
         shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"冲突来源所属仓库已改变"));}
         Ok(MergeConflictContext{tree_id:q.tree_id.clone(),left_oid:q.left_oid.clone(),right_oid:q.right_oid.clone(),
             base_oid:q.base_oid.clone(),path_key:q.path_key.clone(),display_path:path_display(&q.path_key),offset:q.offset,
             sides,has_more:q.offset+PAGE<total})
