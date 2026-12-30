@@ -12,7 +12,8 @@ pub(crate) struct CommitSnapshot{
     pub tree:String,pub author:String,pub author_identity:Vec<u8>,
     pub entries:std::collections::BTreeMap<Vec<u8>,(String,String)>,
 }
-pub(crate) struct FetchSnapshot{pub pack_bytes:u64,pub commit:CommitSnapshot}
+pub(crate) struct FetchSnapshot{pub pack_bytes:u64,pub commit:CommitSnapshot,pub(crate) material:PackMaterial}
+pub(crate) struct PackMaterial{pub(crate) oid:String,pub(crate) pack:Vec<u8>,pub(crate) index:Vec<u8>}
 pub(crate) fn commit_snapshot(commit:&[u8],tree_rows:&[u8],format:&str)->Result<CommitSnapshot>{
     let fail=||failure(pb::ErrorCode::Unsupported,"提交或树条目超出可安全比较的范围");
     let len=match format{"sha1"=>40,"sha256"=>64,_=>return Err(fail())};
@@ -74,6 +75,12 @@ pub(crate) async fn ordinary_tracking_prepare(_:std::path::PathBuf,_:String,_:St
 pub(crate) async fn ordinary_tracking_confirm(_:std::path::PathBuf,_:String,_:pb::OrdinaryTrackingConfirm,_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryTrackingPublication>{Err(denied())}
 #[cfg(not(target_os="linux"))]
 pub(crate) async fn ordinary_tracking_recheck(_:std::path::PathBuf,_:String,_:pb::OrdinaryTrackingRecheck,_:Cancel)->Result<pb::OrdinaryTrackingPublication>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn controlled_import_prepare(_:std::path::PathBuf,_:String,_:String,_:String,_:String,_:String,_:[u8;32],_:PackMaterial,_:Cancel)->Result<pb::ControlledImportPublication>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn controlled_import_confirm(_:std::path::PathBuf,_:String,_:pb::ControlledImportConfirm,_:Cancel)->Result<pb::ControlledImportPublication>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn controlled_import_recheck(_:std::path::PathBuf,_:String,_:pb::ControlledImportRecheck,_:Cancel)->Result<pb::ControlledImportPublication>{Err(denied())}
 #[cfg(not(target_os="linux"))]
 pub struct Session;
 #[cfg(not(target_os="linux"))]
@@ -548,7 +555,12 @@ impl LiveTarget{
                 let served=serving.run(Repo::Receiver,&["upload-pack","--stateless-rpc","."],Some(&request),&c)?;
                 let pack=served.strip_prefix(b"0008NAK\n").filter(|v|v.starts_with(b"PACK")&&v.len()<=MAX_PACK).ok_or_else(stale)?;
                 if advertisement()?!=first||stable()?!=before{return Err(stale());}
-                fresh.run(Repo::Receiver,&["index-pack","--stdin","--strict"],Some(pack),&c)?;
+                let index_result=line(fresh.run(Repo::Receiver,&["-c","pack.writeReverseIndex=false","index-pack","--stdin","--strict"],Some(pack),&c)?)?;
+                let pack_oid=index_result.strip_prefix("pack\t").filter(|id|oid(id,&receipt.format)).ok_or_else(stale)?.to_owned();
+                let pack_dir=fresh.path(Repo::Receiver).join("objects/pack");
+                let pack_bytes=regular(&pack_dir.join(format!("pack-{pack_oid}.pack")),MAX_PACK)?;
+                let index_bytes=regular(&pack_dir.join(format!("pack-{pack_oid}.idx")),MAX_PACK)?;
+                if pack_bytes!=pack||index_bytes.is_empty(){return Err(stale());}
                 let zero="0".repeat(id.len());fresh.run(Repo::Receiver,&["update-ref","--no-deref",REF,&id,&zero],None,&c)?;
                 if fresh.read_ref(Repo::Receiver,&receipt.format,&c)?.as_deref()!=Some(id.as_str()){return Err(stale());}
                 fresh.run(Repo::Receiver,&["fsck","--full","--strict"],None,&c)?;
@@ -556,7 +568,7 @@ impl LiveTarget{
                 let rows=fresh.run(Repo::Receiver,&["ls-tree","-r","-z","--full-tree",&id],None,&c)?;
                 let commit=commit_snapshot(&commit,&rows,&receipt.format)?;
                 if fresh.read_ref(Repo::Receiver,&receipt.format,&c)?.as_deref()!=Some(id.as_str()){return Err(stale());}
-                Some(FetchSnapshot{pack_bytes:pack.len() as u64,commit})
+                Some(FetchSnapshot{pack_bytes:pack.len() as u64,commit,material:PackMaterial{oid:pack_oid,pack:pack_bytes,index:index_bytes}})
             }else{None};
             if advertisement()?!=first||stable()?!=before{return Err(stale());}
             let current=Enrollment::open(&root)?;
@@ -749,6 +761,7 @@ pub(crate) async fn publication_recheck(exe:PathBuf,source:String,q:pb::LiveFetc
 // Separate ordinary selected ref capability: no generic Native::run write
 // authority to the ordinary repository; only anchored native lock + no-replace.
 include!("ordinary_tracking.inc.rs");
+include!("controlled_import.inc.rs");
 struct ConfigurationLock{path:PathBuf,id:(u64,u64),published:bool}
 impl Drop for ConfigurationLock{
     fn drop(&mut self){
@@ -1218,4 +1231,4 @@ mod tests{
 #[cfg(target_os="linux")]
 pub use linux::{Session,policy_probe};
 #[cfg(target_os="linux")]
-pub(crate) use linux::{LiveTarget,publication_prepare,publication_confirm,publication_recheck,ordinary_tracking_prepare,ordinary_tracking_confirm,ordinary_tracking_recheck};
+pub(crate) use linux::{LiveTarget,publication_prepare,publication_confirm,publication_recheck,ordinary_tracking_prepare,ordinary_tracking_confirm,ordinary_tracking_recheck,controlled_import_prepare,controlled_import_confirm,controlled_import_recheck};

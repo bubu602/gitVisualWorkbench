@@ -105,8 +105,9 @@ impl OrdinaryAnchor{
         expected_ref(&d,format)
     }
     fn tip(&self,format:&str)->Result<Option<String>>{Ok(self.old_ref(format)?.map(|p|p.oid))}
-    fn publish_expected(&self,r:&OrdinaryReceipt,format:&str,c:&Cancel)->Result<()>{
-        self.check(c)?;if self.id!=r.source||key(&self.config()?)!=r.config||self.head(format)?!=r.candidate||self.namespace()?!=r.namespace||self.old_ref(format)?!=r.old{return Err(stale());}
+    fn publish_expected(&self,r:&OrdinaryReceipt,format:&str,c:&Cancel)->Result<()>{self.publish_expected_head(r,&r.candidate,format,c)}
+    fn publish_expected_head(&self,r:&OrdinaryReceipt,expected_head:&str,format:&str,c:&Cancel)->Result<()>{
+        self.check(c)?;if self.id!=r.source||key(&self.config()?)!=r.config||self.head(format)?!=expected_head||self.namespace()?!=r.namespace||self.old_ref(format)?!=r.old{return Err(stale());}
         let dir=self.tracking(r.old.is_none())?.ok_or_else(stale)?;
         let dir_key=dkey(&dir)?;
         let mode=r.old.as_ref().map(|x|x.mode).unwrap_or(0o644);
@@ -119,7 +120,7 @@ impl OrdinaryAnchor{
         let mut guard=Guard{d:&dir,id:(md.dev(),md.ino()),linked:false};
         f.write_all(format!("{}\n",r.candidate).as_bytes()).and_then(|_|f.set_permissions(fs::Permissions::from_mode(mode))).and_then(|_|f.sync_all()).map_err(|_|stale())?;
         self.check(c)?;
-        if self.id!=r.source||key(&self.config()?)!=r.config||self.head(format)?!=r.candidate||dkey(&self.tracking(false)?.ok_or_else(stale)?)?!=dir_key{return Err(stale());}
+        if self.id!=r.source||key(&self.config()?)!=r.config||self.head(format)?!=expected_head||dkey(&self.tracking(false)?.ok_or_else(stale)?)?!=dir_key{return Err(stale());}
         let lock=dir.symlink_metadata("main.lock").map_err(|_|stale())?;
         if !lock.is_file()||cnlink(&lock)!=1||cid(&lock)!=guard.id{return Err(stale());}
         // While holding the exact native Git lock, re-read old bytes, inode,

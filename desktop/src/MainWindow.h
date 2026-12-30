@@ -35,7 +35,7 @@ private:
     friend int runV3RepositoryEvidenceProbe(QApplication &, MainWindow &, const QString &, const QString &, const QString &);
     friend int runV3PrivateStageEvidenceProbe(QApplication &, MainWindow &, const QString &, const QString &);
 #endif
-    enum class Kind { OrdinaryTrackingPrepare, OrdinaryTrackingConfirm, OrdinaryTrackingRecheck, OrdinaryUntrackReview, OrdinaryUntrackBackup, OrdinaryUntrackConfirm, OrdinaryUntrackStatus, LiveFetchPublishPrepare, LiveFetchPublishConfirm, LiveFetchPublishRecheck, DurableRestoreTarget, OrdinaryStagePreview, OrdinaryStageBuild, NativeHistorySplit, NativeReplay, LiveFetchPreview, LiveRemotePrepare, LiveRemoteRead, RawWorktreePrepare, RawWorktreeRead, DurableBackupExport, DurableBackupRestore, OrdinaryFileKeys, OrdinaryFilePlan, OrdinaryFileRecheck, OrdinaryStashChoices, PrivateAuth, HistoryEditPreview, ReplayBasePreview, ReplayRangePreview, PrivateClone, AdvancedLog, IgnoreEditorOpen, IgnoreEditorPreview, IgnoreEditorSave, IgnoreEditorAdvance, UndoPreflight, UndoBackup, TransportSecurity, ResetRehearsal, BranchProtection, FileOperationPlan, FileOperationRead, FileOperationBackup, FileOperationExecute, FileOperationCleanRecheck, CommitIgnore, CollaborationLocal, SnapshotExport, WorktreeAddReview, OpenRelatedWorktree, RecoveryLive, RecoveryLabStart, RecoveryLabQuery, RecoveryLabResolve, RecoveryLabBackup, RecoveryLabAction, RecoveryLabOutcome, ComponentDiagnostic, MergeStrategy, ConnectionSecurity, MigrationBridge, MigrationQuilt, MigrationCvs, MigrationTool, MigrationWeb, IndexConflict, Mailmap, IndexObject, PrivateExport, TreeConstruct, CommitConstruct, TreeIndexDiff, ObjectPairDiff, StorageStream, StorageStreamImport, StorageStaticInfo, StorageCapability, StoragePack, StorageIndex, StorageUnpack, PatchExport, PatchInput, MaintenanceTask, EnrollmentPreflight, MaintenanceDiagnosticArchive, MaintenanceIssueDraft, RevisionFormat, IdentityVariable, TextPresentation, ArchiveOrigin, MaintenanceExpiry, RemoteEndpointDraft, ThreeWayFile, MergeMessage, StageCandidate, MaintenanceGcPlan, MaintenanceRedundant, RemoteReview, RefUpdateReview, SymbolicQuery, RevisionRange, RevisionResolve, MaintenanceRepackPreview, MaintenancePackRefsPreview, MaintenanceIntegrity, RefStorage, RefLookup, RepositoryStructure, MaintenanceGraph, MaintenanceMidx, ConfigDraft, BackupInspect, BackupRestorePrecheck, WriteOccupancy, MaintenancePrunePacked, CherryReview, ObjectInspect, IndexInspect, MaintenanceConfig, MaintenanceIndex, InitPreflight, MaintenanceSpace, MaintenancePack, FileHash, RefNameCheck, HistoricalChanges, LastModified, Replacements, CommitNote, TrackingDraft, CommitAncestors, PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, AliasConfig, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectDraft, CommitAttributes, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { LinkedStagePreview, LinkedStageGuard, OrdinaryDeleteBackup, OrdinaryDeletePrepare, OrdinaryDeleteConfirm, OrdinaryUnstageLinesPreview, OrdinaryUnstageLinesBuild, OrdinaryUnstageLinesBackup, OrdinaryUnstageLinesConfirm, OrdinaryUnstageLinesStatus, OrdinaryCleanReview, OrdinaryCleanBackup, OrdinaryCleanRecheck, OrdinaryCleanCancel, OrdinaryRenameBackup, OrdinaryRenamePrepare, OrdinaryRenameConfirm, OrdinaryStagePublicationReview, OrdinaryStagePublicationBackup, OrdinaryStagePublicationConfirm, OrdinaryStagePublicationStatus, OrdinaryUnstageReview, OrdinaryUnstageBackup, OrdinaryUnstageConfirm, OrdinaryUnstageStatus, OrdinaryRestoreReview, OrdinaryRestoreBackup, OrdinaryRestoreConfirm, OrdinaryRestoreStatus, OrdinaryBranchPrepare, OrdinaryBranchConfirm, ControlledImportPrepare, ControlledImportConfirm, ControlledImportRecheck, OrdinaryTrackingPrepare, OrdinaryTrackingConfirm, OrdinaryTrackingRecheck, OrdinaryUntrackReview, OrdinaryUntrackBackup, OrdinaryUntrackConfirm, OrdinaryUntrackStatus, LiveFetchPublishPrepare, LiveFetchPublishConfirm, LiveFetchPublishRecheck, DurableRestoreTarget, OrdinaryStagePreview, OrdinaryStageBuild, NativeHistorySplit, NativeReplay, LiveFetchPreview, LiveRemotePrepare, LiveRemoteRead, RawWorktreePrepare, RawWorktreeRead, DurableBackupExport, DurableBackupRestore, OrdinaryFileKeys, OrdinaryFilePlan, OrdinaryFileRecheck, OrdinaryStashChoices, PrivateAuth, HistoryEditPreview, ReplayBasePreview, ReplayRangePreview, PrivateClone, AdvancedLog, IgnoreEditorOpen, IgnoreEditorPreview, IgnoreEditorSave, IgnoreEditorAdvance, UndoPreflight, UndoBackup, TransportSecurity, ResetRehearsal, BranchProtection, FileOperationPlan, FileOperationRead, FileOperationBackup, FileOperationExecute, FileOperationCleanRecheck, CommitIgnore, CollaborationLocal, SnapshotExport, WorktreeAddReview, OpenRelatedWorktree, RecoveryLive, RecoveryLabStart, RecoveryLabQuery, RecoveryLabResolve, RecoveryLabBackup, RecoveryLabAction, RecoveryLabOutcome, ComponentDiagnostic, MergeStrategy, ConnectionSecurity, MigrationBridge, MigrationQuilt, MigrationCvs, MigrationTool, MigrationWeb, IndexConflict, Mailmap, IndexObject, PrivateExport, TreeConstruct, CommitConstruct, TreeIndexDiff, ObjectPairDiff, StorageStream, StorageStreamImport, StorageStaticInfo, StorageCapability, StoragePack, StorageIndex, StorageUnpack, PatchExport, PatchInput, MaintenanceTask, EnrollmentPreflight, MaintenanceDiagnosticArchive, MaintenanceIssueDraft, RevisionFormat, IdentityVariable, TextPresentation, ArchiveOrigin, MaintenanceExpiry, RemoteEndpointDraft, ThreeWayFile, MergeMessage, StageCandidate, MaintenanceGcPlan, MaintenanceRedundant, RemoteReview, RefUpdateReview, SymbolicQuery, RevisionRange, RevisionResolve, MaintenanceRepackPreview, MaintenancePackRefsPreview, MaintenanceIntegrity, RefStorage, RefLookup, RepositoryStructure, MaintenanceGraph, MaintenanceMidx, ConfigDraft, BackupInspect, BackupRestorePrecheck, WriteOccupancy, MaintenancePrunePacked, CherryReview, ObjectInspect, IndexInspect, MaintenanceConfig, MaintenanceIndex, InitPreflight, MaintenanceSpace, MaintenancePack, FileHash, RefNameCheck, HistoricalChanges, LastModified, Replacements, CommitNote, TrackingDraft, CommitAncestors, PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, AliasConfig, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectDraft, CommitAttributes, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
@@ -116,8 +116,13 @@ private:
     void cancelWorktreeRead(quint64 selectionId=0);
     void showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 inventoryId, bool includeUntracked);
     std::optional<gitdock::v1::RawWorktreePrepareQuery> ordinaryStageIntent_;
+    std::optional<gitdock::v1::OrdinaryStagePublicationReview> ordinaryStagePublicationReview_;
+    bool ordinaryStagePublicationConfirmed_=false;
     void showOrdinaryStagePreview(const gitdock::v1::OrdinaryStagePreview &,const gitdock::v1::OrdinaryStagePreviewQuery &,quint64);
     void showOrdinaryStageCandidate(const gitdock::v1::OrdinaryStageCandidate &,const gitdock::v1::OrdinaryStageBuildQuery &);
+    void showOrdinaryStagePublicationReview(const gitdock::v1::OrdinaryStagePublicationReview &,const gitdock::v1::OrdinaryStagePublicationReviewQuery &);
+    void showOrdinaryStagePublicationBackup(const gitdock::v1::OrdinaryStagePublicationBackup &,const gitdock::v1::OrdinaryStagePublicationBackupQuery &);
+    void showOrdinaryStagePublicationStatus(const gitdock::v1::OrdinaryStagePublicationStatus &,const std::string &,const std::string &);
     bool rawSelectionMatches(const gitdock::v1::RawWorktreePrepareQuery &) const;
     void showRawWorktreePlan(const gitdock::v1::RawWorktreePlan &,const gitdock::v1::RawWorktreePrepareQuery &,quint64);
     void showRawWorktreeRead(const gitdock::v1::RawWorktreeRead &,const gitdock::v1::RawWorktreeReadQuery &);
@@ -191,9 +196,26 @@ private:
     QWidget *componentSourcePage_ = nullptr;
     gitdock::v1::IgnoreEditorState ignoreEditorState_;
     gitdock::v1::IgnoreEditorPreviewQuery ignoreEditorDraft_;
+    gitdock::v1::OrdinaryUnstageLinesBuild ordinaryUnstageLinesReview_;
+    gitdock::v1::OrdinaryUnstageBackup ordinaryUnstageLinesBackup_;
+    bool ordinaryUnstageLinesConfirmed_=false;
+    gitdock::v1::OrdinaryUnstageReview ordinaryUnstageReview_;
+    gitdock::v1::OrdinaryUnstageBackup ordinaryUnstageBackup_;
+    bool ordinaryUnstageConfirmed_=false;
+    gitdock::v1::OrdinaryCleanReview ordinaryCleanReview_;
+    gitdock::v1::OrdinaryCleanBackup ordinaryCleanBackup_;
+    void queryOrdinaryClean();
+    void showOrdinaryCleanReview(const gitdock::v1::OrdinaryCleanReview &);
+    void showOrdinaryCleanBackup(const gitdock::v1::OrdinaryCleanBackup &);
+    void showOrdinaryCleanRecheck(const gitdock::v1::OrdinaryCleanRecheck &);
+    void showOrdinaryCleanCanceled(const gitdock::v1::OrdinaryCleanCanceled &);
+    void cancelOrdinaryCleanReview();
     gitdock::v1::OrdinaryUntrackReview ordinaryUntrackReview_;
     gitdock::v1::OrdinaryUntrackBackup ordinaryUntrackBackup_;
     bool ordinaryUntrackConfirmed_=false;
+    gitdock::v1::OrdinaryRestoreReview ordinaryRestoreReview_;
+    gitdock::v1::OrdinaryRestoreBackup ordinaryRestoreBackup_;
+    bool ordinaryRestoreConfirmed_=false;
     gitdock::v1::FileOperationState fileOperationState_,fileOperationOriginal_;
     gitdock::v1::RecoveryLabState recoveryLabSnapshot_;
     gitdock::v1::RecoveryLabOperation recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;
@@ -213,11 +235,29 @@ private:
     void showUndoPreflight(const gitdock::v1::UndoPreflight &plan);
     void queryUndoBackup();
     void showUndoBackup(const gitdock::v1::UndoBackupInventory &backup);
+    void requestLinkedStagePreview();
+    void showLinkedStagePreview(const gitdock::v1::LinkedStagePreview &preview);
+    void queryOrdinaryUnstageLines(bool fresh=false);
+    void showOrdinaryUnstageLinesPreview(const gitdock::v1::OrdinaryUnstageLinesPreview &preview);
+    void showOrdinaryUnstageLinesReview(const gitdock::v1::OrdinaryUnstageLinesBuild &review);
+    void showOrdinaryUnstageLinesBackup(const gitdock::v1::OrdinaryUnstageBackup &backup);
+    void queryOrdinaryUnstageLinesStatus();
+    void showOrdinaryUnstageLinesStatus(const gitdock::v1::OrdinaryUnstageStatus &status);
+    void queryOrdinaryUnstage(bool fresh=false);
+    void showOrdinaryUnstageReview(const gitdock::v1::OrdinaryUnstageReview &review);
+    void showOrdinaryUnstageBackup(const gitdock::v1::OrdinaryUnstageBackup &backup);
+    void queryOrdinaryUnstageStatus();
+    void showOrdinaryUnstageStatus(const gitdock::v1::OrdinaryUnstageStatus &status);
     void queryOrdinaryUntrack(bool fresh=false);
     void showOrdinaryUntrackReview(const gitdock::v1::OrdinaryUntrackReview &review);
     void showOrdinaryUntrackBackup(const gitdock::v1::OrdinaryUntrackBackup &backup);
     void queryOrdinaryUntrackStatus();
     void showOrdinaryUntrackStatus(const gitdock::v1::OrdinaryUntrackStatus &status);
+    void queryOrdinaryRestore(bool fresh=false);
+    void showOrdinaryRestoreReview(const gitdock::v1::OrdinaryRestoreReview &review);
+    void showOrdinaryRestoreBackup(const gitdock::v1::OrdinaryRestoreBackup &backup);
+    void queryOrdinaryRestoreStatus();
+    void showOrdinaryRestoreStatus(const gitdock::v1::OrdinaryRestoreStatus &status);
     void queryFileOperation(bool fresh=false);
     void showFileOperation(const gitdock::v1::FileOperationState &state);
     void showFileOperationBackup(const gitdock::v1::FileOperationBackup &backup);
@@ -286,6 +326,8 @@ private:
     void openLiveFetchPublicationRecheck();
     void showOrdinaryTrackingPublication(const gitdock::v1::OrdinaryTrackingPublication &publication,const gitdock::v1::Request &query);
     void openOrdinaryTrackingRecheck(const std::string &remote);
+    void showControlledImportPublication(const gitdock::v1::ControlledImportPublication &publication,const gitdock::v1::Request &query);
+    void openControlledImportRecheck(const std::string &remote);
     QPushButton *fetchReview_=nullptr,*pullReview_=nullptr,*pushReview_=nullptr;
     void showRemoteConfig(const gitdock::v1::RemoteConfigOverview &config);
     void showExactRefs(const gitdock::v1::ExactRefResults &refs);
@@ -333,6 +375,17 @@ private:
     void showSwitchRisk(const gitdock::v1::SwitchRisk &risk);
     void showTagDraft(const gitdock::v1::TagDraft &draft);
     void showDurableRestoreTarget(const gitdock::v1::DurableRestoreTargetQuery &,const gitdock::v1::DurableRestoreTargetResult &);
+    void openOrdinaryDeleteSelected();
+    void showOrdinaryDeleteBackup(const gitdock::v1::OrdinaryDeleteBackupQuery &,const gitdock::v1::OrdinaryDeleteBackupResult &);
+    void showOrdinaryDeletePlan(const gitdock::v1::OrdinaryDeletePrepare &,const gitdock::v1::OrdinaryDeletePlan &);
+    void showOrdinaryDeleteResult(const gitdock::v1::OrdinaryDeleteConfirm &,const gitdock::v1::OrdinaryDeleteResult &);
+    void openOrdinaryRenameSelected();
+    void showOrdinaryRenameBackup(const gitdock::v1::OrdinaryRenameBackupQuery &,const gitdock::v1::OrdinaryRenameBackupResult &);
+    void showOrdinaryRenamePlan(const gitdock::v1::OrdinaryRenamePrepare &,const gitdock::v1::OrdinaryRenamePlan &);
+    void showOrdinaryRenameResult(const gitdock::v1::OrdinaryRenameConfirm &,const gitdock::v1::OrdinaryRenameResult &);
+    void prepareOrdinaryBranch(const gitdock::v1::BranchDraft &);
+    void showOrdinaryBranchPlan(const gitdock::v1::OrdinaryBranchPrepare &,const gitdock::v1::OrdinaryBranchPlan &);
+    void showOrdinaryBranchResult(const gitdock::v1::OrdinaryBranchConfirm &,const gitdock::v1::OrdinaryBranchResult &);
     void showDurableBackupExport(const gitdock::v1::DurableBackupExportQuery &,const gitdock::v1::DurableBackupExportResult &);
     void showDurableBackupRestore(const gitdock::v1::DurableBackupRestoreQuery &,const gitdock::v1::DurableBackupRestoreResult &);
     void showResetRehearsal(const gitdock::v1::ResetRehearsalQuery &,const gitdock::v1::ResetRehearsalResult &);
@@ -403,7 +456,7 @@ private:
     QTableWidget *files_ = nullptr, *stagedFiles_ = nullptr;
     QPushButton *openRecent_ = nullptr, *recentRemove_ = nullptr, *recentRelocate_=nullptr, *refresh_ = nullptr,
         *cancel_ = nullptr, *moreButton_ = nullptr, *swapButton_ = nullptr,
-        *ordinaryUntrack_ = nullptr, *ordinaryFile_ = nullptr, *ordinaryStash_ = nullptr, *ignoreEditor_ = nullptr, *undoPreflight_ = nullptr, *fileOperation_ = nullptr, *commitIgnore_ = nullptr, *recoveryLive_ = nullptr, *recoveryLab_ = nullptr, *migrationBridge_ = nullptr, *migrationQuilt_ = nullptr, *migrationCvs_ = nullptr, *migrationTool_ = nullptr, *migrationWeb_ = nullptr, *storageStream_ = nullptr, *storageStreamImport_ = nullptr, *storageStatic_ = nullptr, *storageCapability_ = nullptr, *storagePack_ = nullptr, *storageIndex_ = nullptr, *storageUnpack_ = nullptr, *maintenanceTask_ = nullptr, *maintenanceDiagnostic_ = nullptr, *maintenanceIssue_ = nullptr, *maintenanceExpiry_ = nullptr, *maintenanceGc_ = nullptr, *maintenanceRedundant_ = nullptr, *maintenanceIntegrity_ = nullptr, *maintenanceSpace_ = nullptr, *trackingGraph_ = nullptr, *ancestorGraph_ = nullptr, *localConfig_ = nullptr, *aliasConfig_ = nullptr, *remoteConfig_ = nullptr, *reachableRefs_ = nullptr, *exactRefs_ = nullptr, *replacements_ = nullptr, *commitNote_ = nullptr, *signature_ = nullptr, *rangeContributors_ = nullptr, *contributors_ = nullptr, *versionOptions_ = nullptr, *version_ = nullptr, *copyOid_ = nullptr, *branchDraft_ = nullptr, *resetRisk_ = nullptr, *tagDraft_ = nullptr, *switchRisk_ = nullptr, *advancedSearch_ = nullptr, *contentSearch_ = nullptr, *largeFiles_ = nullptr, *historicalChanges_ = nullptr, *lastModified_ = nullptr, *commitTree_ = nullptr, *cherryPickPreview_ = nullptr, *revertPreview_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
+        *linkedStageGuard_ = nullptr, *ordinaryUnstageLines_ = nullptr, *ordinaryClean_ = nullptr, *ordinaryUnstage_ = nullptr, *ordinaryRestore_ = nullptr, *ordinaryUntrack_ = nullptr, *ordinaryFile_ = nullptr, *ordinaryStash_ = nullptr, *ignoreEditor_ = nullptr, *undoPreflight_ = nullptr, *fileOperation_ = nullptr, *commitIgnore_ = nullptr, *recoveryLive_ = nullptr, *recoveryLab_ = nullptr, *migrationBridge_ = nullptr, *migrationQuilt_ = nullptr, *migrationCvs_ = nullptr, *migrationTool_ = nullptr, *migrationWeb_ = nullptr, *storageStream_ = nullptr, *storageStreamImport_ = nullptr, *storageStatic_ = nullptr, *storageCapability_ = nullptr, *storagePack_ = nullptr, *storageIndex_ = nullptr, *storageUnpack_ = nullptr, *maintenanceTask_ = nullptr, *maintenanceDiagnostic_ = nullptr, *maintenanceIssue_ = nullptr, *maintenanceExpiry_ = nullptr, *maintenanceGc_ = nullptr, *maintenanceRedundant_ = nullptr, *maintenanceIntegrity_ = nullptr, *maintenanceSpace_ = nullptr, *trackingGraph_ = nullptr, *ancestorGraph_ = nullptr, *localConfig_ = nullptr, *aliasConfig_ = nullptr, *remoteConfig_ = nullptr, *reachableRefs_ = nullptr, *exactRefs_ = nullptr, *replacements_ = nullptr, *commitNote_ = nullptr, *signature_ = nullptr, *rangeContributors_ = nullptr, *contributors_ = nullptr, *versionOptions_ = nullptr, *version_ = nullptr, *copyOid_ = nullptr, *branchDraft_ = nullptr, *resetRisk_ = nullptr, *tagDraft_ = nullptr, *switchRisk_ = nullptr, *advancedSearch_ = nullptr, *contentSearch_ = nullptr, *largeFiles_ = nullptr, *historicalChanges_ = nullptr, *lastModified_ = nullptr, *commitTree_ = nullptr, *cherryPickPreview_ = nullptr, *revertPreview_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
         *workspaceNav_ = nullptr, *tagList_ = nullptr, *remoteRefs_ = nullptr, *reflog_ = nullptr, *stashList_ = nullptr, *worktreeList_ = nullptr, *submoduleList_ = nullptr, *repoOverview_ = nullptr, *topStash_ = nullptr, *topMerge_ = nullptr, *bisectDraft_ = nullptr, *branchCompare_ = nullptr, *stagedRefresh_ = nullptr, *commitReview_=nullptr, *amendDraft_=nullptr, *previewOpen_=nullptr,
         *stagedPreviewOpen_=nullptr, *previewBack_=nullptr,
         *previewNext_=nullptr, *previewRetry_=nullptr;

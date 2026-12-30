@@ -87,9 +87,11 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     push->addWidget(plain(p.graph_known()&&p.behind()?tr("观测到本地上游存在本地没有的提交，目标若仍是该尖端，普通推送可能非快进被拒绝。"):tr("服务器尖端、保护规则、租约和认证状态未知；没有观察到实际服务器拒绝结果。")));
     push->addWidget(plain(tr("不会自动强推、使用租约、重放旧请求或把局部快照称为实际发布成功。独立推送 URL 与抓取 URL 可能不同。")));push->addStretch();
     auto *actions=new QHBoxLayout;v->addLayout(actions);auto *edit=new QPushButton(tr("编辑选中远端（草稿）"));actions->addWidget(edit);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *live=new QPushButton(tr("实时读取资格复核"));live->setObjectName("liveRemotePrepare");live->setEnabled(p.fetch_urls()==1&&p.include_count()==0&&!p.rewrite_rules_present());actions->addWidget(live);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
+    auto *recoverActions=new QHBoxLayout;v->addLayout(recoverActions);
     auto *publicationRecover=new QPushButton(tr("跟踪发布只读核验"));publicationRecover->setObjectName("liveFetchPublicationRecover");
-    publicationRecover->setEnabled(p.remote_name()=="owned"&&repo_.root().rfind("/tmp/gitdock-owned-remote-",0)==0);actions->addWidget(publicationRecover);
-    auto *ordinaryRecover=new QPushButton(tr("普通跟踪核验"));ordinaryRecover->setObjectName("ordinaryTrackingRecover");actions->addWidget(ordinaryRecover);bool ordinaryReadback=false;
+    publicationRecover->setEnabled(p.remote_name()=="owned"&&repo_.root().rfind("/tmp/gitdock-owned-remote-",0)==0);recoverActions->addWidget(publicationRecover);
+    auto *importRecover=new QPushButton(tr("对象导入核验"));importRecover->setObjectName("controlledImportRecover");recoverActions->addWidget(importRecover);bool importReadback=false;connect(importRecover,&QPushButton::clicked,&dialog,[&]{importReadback=true;dialog.accept();});
+    auto *ordinaryRecover=new QPushButton(tr("普通跟踪核验"));ordinaryRecover->setObjectName("ordinaryTrackingRecover");recoverActions->addWidget(ordinaryRecover);bool ordinaryReadback=false;
     connect(ordinaryRecover,&QPushButton::clicked,&dialog,[&]{ordinaryReadback=true;dialog.accept();});
     bool publicationReadback=false;connect(publicationRecover,&QPushButton::clicked,&dialog,[&]{publicationReadback=true;dialog.accept();});
     bool retry=false,editing=false,liveRead=false;connect(live,&QPushButton::clicked,&dialog,[&]{liveRead=true;dialog.accept();});connect(edit,&QPushButton::clicked,&dialog,[&]{editing=true;dialog.accept();});connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
@@ -97,6 +99,7 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     dialog.resize(1050,620);dialog.exec();
     remoteReviewTab_=tabs->currentIndex();
     if(editing&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openRemoteEndpointDraft(p.remote_name(),p.tree_id());
+    if(importReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openControlledImportRecheck(p.remote_name());
     if(ordinaryReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openOrdinaryTrackingRecheck(p.remote_name());
     if(publicationReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openLiveFetchPublicationRecheck();
     if(liveRead&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
@@ -203,7 +206,7 @@ void MainWindow::showLiveRemoteObservation(const gitdock::v1::LiveRemoteObservat
 void MainWindow::showLiveFetchObservation(const gitdock::v1::LiveFetchObservation &p,const gitdock::v1::LiveFetchPreview &q){
     const auto len=repo_.object_format()=="sha256"?64u:40u;
     auto oid=[&](const std::string &s){return s.size()==len&&s.find_first_not_of("0123456789abcdef")==std::string::npos&&s.find_first_not_of('0')!=std::string::npos;};
-    const bool valid=(p.ordinary_publication_challenge().empty()||p.ordinary_publication_challenge().size()==32&&p.local_oid()==p.remote_oid()&&p.publication_challenge().empty())&&(p.publication_challenge().empty()||p.publication_challenge().size()==32&&p.local_oid()==p.remote_oid()&&p.remote_name()=="owned")&&p.object_format()==repo_.object_format()&&p.local_oid()==q.reviewed_local_oid()&&p.remote_oid()==q.reviewed_remote_oid()&&p.local_oid()==repo_.head_oid()&&oid(p.local_oid())&&oid(p.remote_oid())&&oid(p.local_tree_oid())&&oid(p.remote_tree_oid())&&
+    const bool valid=(p.import_challenge().empty()||p.import_challenge().size()==32&&p.local_oid()!=p.remote_oid()&&p.ordinary_publication_challenge().empty()&&p.publication_challenge().empty())&&(p.ordinary_publication_challenge().empty()||p.ordinary_publication_challenge().size()==32&&p.local_oid()==p.remote_oid()&&p.publication_challenge().empty())&&(p.publication_challenge().empty()||p.publication_challenge().size()==32&&p.local_oid()==p.remote_oid()&&p.remote_name()=="owned")&&p.object_format()==repo_.object_format()&&p.local_oid()==q.reviewed_local_oid()&&p.remote_oid()==q.reviewed_remote_oid()&&p.local_oid()==repo_.head_oid()&&oid(p.local_oid())&&oid(p.remote_oid())&&oid(p.local_tree_oid())&&oid(p.remote_tree_oid())&&
       !p.local_author().empty()&&!p.remote_author().empty()&&p.local_author().size()<=256&&p.remote_author().size()<=256&&p.pack_bytes()>0&&p.pack_bytes()<=4*1024*1024&&
       p.private_receiver_verified()&&p.source_config_unchanged()&&p.source_head_unchanged()&&!p.network_used()&&p.added()+p.modified()+p.unchanged()<=2000&&p.removed()+p.modified()+p.unchanged()<=2000&&
       (p.local_tree_oid()!=p.remote_tree_oid()||(p.added()==0&&p.removed()==0&&p.modified()==0));
@@ -219,8 +222,15 @@ void MainWindow::showLiveFetchObservation(const gitdock::v1::LiveFetchObservatio
     auto *ordinaryReview=new QPushButton(tr("复核普通仓库跟踪引用及批准的 vault"));ordinaryReview->setObjectName("ordinaryTrackingPrepare");ordinaryReview->setEnabled(false);v->addWidget(ordinaryReview);
     connect(vaultConsent,&QCheckBox::toggled,&dialog,[&](bool yes){ordinaryReview->setEnabled(yes&&p.ordinary_publication_challenge().size()==32);});bool ordinaryProceed=false;
     connect(ordinaryReview,&QPushButton::clicked,&dialog,[&]{ordinaryProceed=true;dialog.accept();});
+    auto *importVault=new QCheckBox(tr("同意将受控远端的实际 pack/idx、旧 tracking 状态及计划收据保存至源仓库之外的私有 vault：%1；此步不写源对象。").arg(text(p.workspace_id())));
+    importVault->setObjectName("controlledImportVaultConsent");importVault->setEnabled(p.import_challenge().size()==32);v->addWidget(importVault);
+    auto *importReview=new QPushButton(tr("生成缺失对象导入的持久复核"));importReview->setObjectName("controlledImportPrepare");importReview->setEnabled(false);v->addWidget(importReview);bool importProceed=false;
+    connect(importVault,&QCheckBox::toggled,&dialog,[&](bool yes){importReview->setEnabled(yes&&p.import_challenge().size()==32);});connect(importReview,&QPushButton::clicked,&dialog,[&]{importProceed=true;dialog.accept();});
     auto *close=new QPushButton(tr("关闭"));close->setDefault(true);v->addWidget(close);bool proceed=false;const auto gen=generation_;
-    connect(review,&QPushButton::clicked,&dialog,[&]{proceed=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(780,500);dialog.exec();
+    connect(review,&QPushButton::clicked,&dialog,[&]{proceed=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(820,570);dialog.exec();
+    if(importProceed&&importVault->isChecked()&&p.import_challenge().size()==32&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request r;auto *next=r.mutable_controlled_import_prepare();next->set_tree_id(p.tree_id());next->set_workspace_id(p.workspace_id());next->set_remote_name(p.remote_name());next->set_challenge(p.import_challenge());next->set_explicitly_review(true);next->set_explicitly_approve_vault(true);queue({Kind::ControlledImportPrepare,std::move(r)});
+    }
     if(ordinaryProceed&&vaultConsent->isChecked()&&p.ordinary_publication_challenge().size()==32&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request r;auto *next=r.mutable_ordinary_tracking_prepare();next->set_tree_id(p.tree_id());next->set_workspace_id(p.workspace_id());next->set_remote_name(p.remote_name());next->set_challenge(p.ordinary_publication_challenge());next->set_explicitly_review(true);next->set_explicitly_approve_vault(true);queue({Kind::OrdinaryTrackingPrepare,std::move(r)});
     }
@@ -298,4 +308,40 @@ void MainWindow::openOrdinaryTrackingRecheck(const std::string &remote){
     connect(vault,&QLineEdit::textChanged,&dialog,refresh);connect(plan,&QLineEdit::textChanged,&dialog,refresh);connect(go,&QPushButton::clicked,&dialog,&QDialog::accept);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(620,220);
     if(dialog.exec()!=QDialog::Accepted||!go->isEnabled()||!hasRepo_||active_||generation_!=gen||pages_->currentWidget()!=historyPage_)return;
     gitdock::v1::Request r;auto *n=r.mutable_ordinary_tracking_recheck();n->set_tree_id(repo_.tree_id());n->set_workspace_id(vault->text().toStdString());n->set_remote_name(remote);n->set_plan_id(QByteArray::fromHex(plan->text().toLatin1()).toStdString());queue({Kind::OrdinaryTrackingRecheck,std::move(r)});
+}
+
+
+void MainWindow::showControlledImportPublication(const gitdock::v1::ControlledImportPublication &p,const gitdock::v1::Request &q){
+    const bool plan=q.has_controlled_import_prepare();const auto len=repo_.object_format()=="sha256"?64u:40u;
+    auto oid=[&](const std::string &s){return s.size()==len&&s.find_first_not_of("0123456789abcdef")==std::string::npos&&s.find_first_not_of('0')!=std::string::npos;};
+    const auto workspace=plan?q.controlled_import_prepare().workspace_id():q.has_controlled_import_confirm()?q.controlled_import_confirm().workspace_id():q.controlled_import_recheck().workspace_id();
+    const auto remote=plan?q.controlled_import_prepare().remote_name():q.has_controlled_import_confirm()?q.controlled_import_confirm().remote_name():q.controlled_import_recheck().remote_name();
+    const auto expectedPlan=plan?p.plan_id():q.has_controlled_import_confirm()?q.controlled_import_confirm().plan_id():q.controlled_import_recheck().plan_id();
+    const auto &name=p.pack_filename();const auto packId=name.size()==5+len+5&&name.rfind("pack-",0)==0&&name.substr(name.size()-5)==".pack"?name.substr(5,len):std::string();
+    const bool valid=workspace==p.workspace_id()&&remote==p.remote_name()&&expectedPlan==p.plan_id()&&p.plan_id().size()==32&&p.receipt_digest().size()==32&&oid(p.source_head_oid())&&oid(p.candidate_oid())&&p.source_head_oid()!=p.candidate_oid()&&oid(packId)&&p.index_filename()=="pack-"+packId+".idx"&&p.tracking_ref()=="refs/remotes/"+remote+"/main"&&p.pack_bytes()>0&&p.pack_bytes()<=4*1024*1024&&p.index_bytes()>0&&p.index_bytes()<=4*1024*1024&&p.exact_backup_and_material()&&
+      (p.expected_old_oid().empty()?!p.fast_forward_verified():oid(p.expected_old_oid())&&p.expected_old_oid()!=p.candidate_oid()&&p.fast_forward_verified())&&
+      (plan?p.plan_ready()&&p.challenge().size()==32&&p.source_head_oid()==repo_.head_oid()&&p.task_id()==0&&!p.completed()&&!p.unknown():!p.plan_ready()&&p.challenge().empty()&&p.task_id()>0&&p.sequence()>0&&p.completed()!=p.unknown()&&(!p.completed()||(p.pack_present_verified()&&p.index_present_verified()&&p.source_object_closure_verified()&&p.source_config_head_verified()&&p.receiver_unchanged()&&p.observed_tracking_oid()==p.candidate_oid())));
+    if(!valid){offline(tr("受控对象导入证据不一致。"));return;}
+    const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(plan?tr("受控缺失对象导入 · 独立确认"):tr("受控对象导入核验"));auto *layout=new QVBoxLayout(&dialog);
+    const auto planId=QString::fromLatin1(QByteArray(p.plan_id().data(),qsizetype(p.plan_id().size())).toHex());
+    auto *status=plain(plan?tr("源仓库：%1\n批准的源外 vault：%2\n已独立验证并持久保存真实 pack/idx 和旧跟踪备份。仅将以下两个不存在的不可变文件原子逐一发布；不覆盖相同或外来文件。\n%3（%4 字节）\n%5（%6 字节）\n本地 HEAD 保持：%7\n旧 tracking：%8；候选：%9\n源对象闭包核验后才建立或快进 tracking。部分结果保持未知，不会回滚、重试或清理。").arg(text(repo_.root()),text(workspace),text(p.pack_filename())).arg(p.pack_bytes()).arg(text(p.index_filename())).arg(p.index_bytes()).arg(text(p.source_head_oid()),p.expected_old_oid().empty()?tr("不存在"):text(p.expected_old_oid()),text(p.candidate_oid())):
+      tr("任务 %1 · 序号 %2\n%3\n%4：%5\n%6：%7\n当前 tracking：%8\n本地 HEAD 与配置：%9").arg(p.task_id()).arg(p.sequence()).arg(p.completed()?tr("实际两对象文件、源对象闭包及 tracking 已核验。"):tr("结果未知或部分发布；不会回滚、重试或清理。"),text(p.pack_filename()),p.pack_present_verified()?tr("已核验存在"):tr("未核验存在"),text(p.index_filename()),p.index_present_verified()?tr("已核验存在"):tr("未核验存在"),p.observed_tracking_oid().empty()?tr("未核实/不存在"):text(p.observed_tracking_oid()),p.source_config_head_verified()?tr("已核验"):tr("未核验")));
+    status->setObjectName("controlledImportStatus");status->setTextInteractionFlags(Qt::TextSelectableByMouse);layout->addWidget(status);
+    layout->addWidget(plain(tr("核验计划标识：%1").arg(planId)));auto *copy=new QPushButton(tr("复制 vault 与核验计划 ID"));layout->addWidget(copy);connect(copy,&QPushButton::clicked,&dialog,[&]{QApplication::clipboard()->setText(text(workspace)+"\n"+planId);});
+    auto *consent=new QCheckBox(tr("独立确认仅发布上述两个新对象文件及预期 tracking CAS；不可逆部分可能保留"));consent->setObjectName("controlledImportConsent");consent->setVisible(plan);layout->addWidget(consent);
+    auto *go=new QPushButton(plan?tr("确认受控对象导入"):tr("只读重新核验"));go->setObjectName(plan?"controlledImportConfirm":"controlledImportRecheck");go->setEnabled(!plan);layout->addWidget(go);
+    connect(consent,&QCheckBox::toggled,go,&QPushButton::setEnabled);bool proceed=false;connect(go,&QPushButton::clicked,&dialog,[&]{proceed=true;dialog.accept();});
+    auto *close=new QPushButton(tr("关闭"));close->setDefault(true);layout->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(850,550);dialog.exec();
+    if(!proceed||!hasRepo_||active_||gen!=generation_||repo_.tree_id()!=p.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request r;
+    if(plan&&consent->isChecked()){auto *n=r.mutable_controlled_import_confirm();n->set_tree_id(p.tree_id());n->set_workspace_id(workspace);n->set_remote_name(remote);n->set_plan_id(p.plan_id());n->set_receipt_digest(p.receipt_digest());n->set_challenge(p.challenge());n->set_explicitly_confirmed(true);queue({Kind::ControlledImportConfirm,std::move(r)});}
+    else if(!plan){auto *n=r.mutable_controlled_import_recheck();n->set_tree_id(p.tree_id());n->set_workspace_id(workspace);n->set_remote_name(remote);n->set_plan_id(p.plan_id());queue({Kind::ControlledImportRecheck,std::move(r)});}
+}
+void MainWindow::openControlledImportRecheck(const std::string &remote){
+    const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(tr("受控对象导入只读核验"));auto *layout=new QVBoxLayout(&dialog);auto *vault=new QLineEdit;vault->setMaxLength(16);vault->setPlaceholderText(tr("此前批准的 vault ID"));layout->addWidget(vault);auto *plan=new QLineEdit;plan->setMaxLength(64);plan->setPlaceholderText(tr("此前持久计划标识"));layout->addWidget(plan);
+    auto *go=new QPushButton(tr("只读核验对象与 tracking"));go->setEnabled(false);layout->addWidget(go);auto *close=new QPushButton(tr("取消"));layout->addWidget(close);
+    auto refresh=[&]{const auto id=vault->text().toStdString(),p=plan->text().toStdString();go->setEnabled(id.size()==16&&id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")==std::string::npos&&p.size()==64&&p.find_first_not_of("0123456789abcdef")==std::string::npos);};
+    connect(vault,&QLineEdit::textChanged,&dialog,refresh);connect(plan,&QLineEdit::textChanged,&dialog,refresh);connect(go,&QPushButton::clicked,&dialog,&QDialog::accept);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(640,230);
+    if(dialog.exec()!=QDialog::Accepted||!go->isEnabled()||!hasRepo_||active_||generation_!=gen||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request r;auto *n=r.mutable_controlled_import_recheck();n->set_tree_id(repo_.tree_id());n->set_workspace_id(vault->text().toStdString());n->set_remote_name(remote);n->set_plan_id(QByteArray::fromHex(plan->text().toLatin1()).toStdString());queue({Kind::ControlledImportRecheck,std::move(r)});
 }

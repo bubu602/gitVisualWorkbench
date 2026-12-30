@@ -185,7 +185,7 @@ fn path_matches(parts: &[Part], path: &[&[u8]], remaining: &mut usize) -> Result
     Ok(p == parts.len())
 }
 
-pub(super) struct Rules {
+pub(crate) struct Rules {
     active: Vec<Rule>,
     bytes: usize,
     count: usize,
@@ -193,12 +193,12 @@ pub(super) struct Rules {
 }
 
 impl Rules {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { active: Vec::new(), bytes: 0, count: 0, remaining: MAX_STEPS }
     }
 
-    pub(super) fn checkpoint(&self) -> usize { self.active.len() }
-    pub(super) fn leave(&mut self, offset: usize) { self.active.truncate(offset); }
+    pub(crate) fn checkpoint(&self) -> usize { self.active.len() }
+    pub(crate) fn leave(&mut self, offset: usize) { self.active.truncate(offset); }
 
     pub(super) fn capture(&mut self, reader: &Reader, key: &[u8], parent: &[u8],
         cancel: &Cancel) -> Result<ObservationSeal> {
@@ -211,7 +211,7 @@ impl Rules {
         Ok(source.seal())
     }
 
-    fn push(&mut self, data: &[u8], parent: &[u8]) -> Result<()> {
+    pub(crate) fn push(&mut self, data: &[u8], parent: &[u8]) -> Result<()> {
         self.bytes += data.len();
         if self.bytes > MAX_RULE_BYTES { return Err(limited()); }
         if data.contains(&0) { return Err(exclusions()); }
@@ -227,7 +227,7 @@ impl Rules {
         Ok(())
     }
 
-    pub(super) fn ignored(&mut self, key: &[u8], directory: bool) -> Result<bool> {
+    pub(crate) fn ignored(&mut self, key: &[u8], directory: bool) -> Result<bool> {
         let path: Vec<_> = key.split(|b| *b == b'/').collect();
         let name = path.last().ok_or_else(exclusions)?;
         // Later rules in the same file, then deeper files, take priority.

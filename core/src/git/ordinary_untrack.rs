@@ -13,9 +13,9 @@ fn bad()->Failure{failure(ErrorCode::InvalidRequest,"普通移除跟踪请求未
 #[cfg(not(target_os="linux"))]
 pub(super) struct Session;
 #[cfg(target_os="linux")]
-mod linux;
+pub(super) mod linux;
 #[cfg(target_os="linux")]
-pub(super) use linux::Session;
+pub(super) use linux::{Session,StageSession};
 
 impl Git{
     pub async fn ordinary_untrack_review(&self,ctx:&mut Context,q:&OrdinaryUntrackReviewQuery,cancel:Cancel)->Result<OrdinaryUntrackReview>{
@@ -57,3 +57,9 @@ impl Git{
         }
     }
 }
+
+#[cfg(target_os="linux")]
+pub(super) use linux::UnstageSession;
+
+#[cfg(target_os="linux")]
+pub(super) use linux::LineSession;

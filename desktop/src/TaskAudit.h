@@ -55,6 +55,7 @@ private:
     QHash<quint64,QString> pending_;
     quint64 openRequest_=0,openGeneration_=0;
     qint64 openStarted_=0;
+    bool relatedOpen_=false;
     QString repository_,tree_;
     std::string treeId_;
     bool storageError_=false;

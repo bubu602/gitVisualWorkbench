@@ -159,7 +159,7 @@ jobs:
           python tests/verify_smoke_diagnostics.py
           python -m unittest discover -s tests -p test_acceptance_report.py
           PYTHONPATH=tests python -m unittest test_v3_release_gate
-          PYTHONPATH=tests python -m unittest test_formal_candidate_packaging test_native_candidate_signature
+          PYTHONPATH=tests python -m unittest test_formal_candidate_packaging test_native_candidate_signature test_source_visual_manifest
           python tools/v3_release_gate.py --check-ledger
           PYTHONPATH=tests python -m unittest test_package_smoke.ArtifactIdentityTest
           python tests/verify_worktree_attributes.py
@@ -244,18 +244,41 @@ jobs:
           # flag. The ordinary packaged candidate below remains unpinned.
           GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
             CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
-            cargo test --locked --manifest-path core/Cargo.toml --test owned_first_runtime --test owned_remote_runtime \
+            cargo test --locked --manifest-path core/Cargo.toml --test owned_first_runtime --test owned_remote_runtime --test ordinary_first_runtime \
               --config 'profile.dev.package.sha2.opt-level=3' \
               --config 'profile.dev.package.digest.opt-level=3'
           GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
             CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
-            cargo test --locked --manifest-path core/Cargo.toml --test protocol ordinary_untrack_ \
+            cargo test --locked --manifest-path core/Cargo.toml --test protocol ordinary_ \
               --config 'profile.dev.package.sha2.opt-level=3' \
               --config 'profile.dev.package.digest.opt-level=3'
       - name: Build desktop and core
         run: cmake --build build --config Release --parallel 2
+      - name: Prepare optional source-build visual evidence directory
+        if: github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')
+        shell: bash
+        run: cmake -E make_directory acceptance/source-visual
       - name: Desktop model tests
-        run: ctest --test-dir build -C Release --output-on-failure --timeout 60
+        env:
+          GITDOCK_COMMON_SOURCE_CAPTURE: ${{ (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) && format('{0}/acceptance/source-visual',github.workspace) || '' }}
+          GITDOCK_SOURCE_CAPTURE_UNIQUE: '1'
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 90
+      - name: Bind source-only captured screen artifacts
+        if: always() && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SOURCE_TEST_STATUS: ${{ job.status }}
+        run: |
+          python tools/source_visual_manifest.py --directory acceptance/source-visual --candidate "$VERIFIED_COMMIT" --platform "${{ matrix.os }}" --run-id "$GITHUB_RUN_ID" --test-status "$SOURCE_TEST_STATUS"
+      - name: Upload source-build visual evidence (not installed acceptance)
+        if: always() && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-source-visual-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/source-visual/
+          if-no-files-found: warn
+          retention-days: 30
       - name: Windows installer tooling
         if: runner.os == 'Windows'
         shell: pwsh

@@ -19,6 +19,8 @@ impl Session{
 mod unix{
     use super::*;
     pub(super) mod stage { include!("owned_stage.rs"); }
+    #[cfg(target_os="linux")]
+    pub(super) mod ordinary { include!("ordinary_first.rs"); }
     use crate::{backup_archive::{Archive,write_archive},backup_manifest::{self as bm,Manifest,ContentRef,IndexEntry,WorktreeEntry,EntryKind,ObjectFormat,Platform,UNBORN_VERSION},
         first_commit::{self as fc,CommitStamp,Image},first_commit_cli::{IndexLease,AbsentCreate},index_transaction::{Error,Publication,Result as TxResult},
         task_ledger::{Key,Ledger,State,Task},task_store::{Store,RecordSpec,Kind},unborn_restore::{UnbornImage,UnbornRestoreTarget,restore_unborn},process_isolation};
@@ -494,4 +496,21 @@ impl ReplaySession{
     pub async fn prepare(_:pb::OwnedReplayPlanRequest,_:u64,_:Cancel)->Result<(pb::OwnedReplayPlan,Self)>{Err(denied())}
     pub async fn confirm(self,_:pb::OwnedReplayConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedChangeStatus>,Self){(Err(denied()),self)}
     pub async fn recover(_:pb::OwnedReplayRecoverRequest,_:Cancel)->Result<pb::OwnedChangeStatus>{Err(denied())}
+}
+#[cfg(target_os="linux")]
+pub use unix::ordinary::OrdinaryFirstSession;
+#[cfg(not(target_os="linux"))]
+pub struct OrdinaryFirstSession;
+#[cfg(not(target_os="linux"))]
+impl OrdinaryFirstSession{pub async fn prepare(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{Err(denied())}}
+
+#[cfg(not(target_os="linux"))]
+impl OrdinaryFirstSession{pub async fn confirm(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedFirstStatus>,Self){(Err(denied()),self)}
+pub async fn recover(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}}
+
+#[cfg(not(target_os="linux"))]
+impl OrdinaryFirstSession{
+    pub async fn prepare_multi(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstMultiPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{Err(denied())}
+    pub async fn confirm_multi(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedFirstStatus>,Self){(Err(denied()),self)}
+    pub async fn recover_multi(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
 }

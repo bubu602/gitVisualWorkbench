@@ -66,6 +66,12 @@ mod workspace;
 
 #[path = "protocol/ordinary_file.rs"]
 mod ordinary_file;
+#[path = "protocol/linked_stage_flow.rs"]
+mod linked_stage_flow;
+#[path = "protocol/ordinary_unstage_lines.rs"]
+mod ordinary_unstage_lines;
+#[path = "protocol/ordinary_unstage.rs"]
+mod ordinary_unstage;
 #[path = "protocol/ordinary_untrack.rs"]
 mod ordinary_untrack;
 
@@ -2492,3 +2498,20 @@ fn durable_restore_new_directory_is_independent_no_overwrite_and_rejects_changed
         assert!(!parent.join("archive-stale").exists());assert_eq!(std::fs::read(saved).unwrap(),archive_bytes);assert_unchanged(&original,p);
     }
 }
+#[path="protocol/ordinary_branch.rs"]
+mod ordinary_branch;
+
+#[path = "protocol/ordinary_restore.rs"]
+mod ordinary_restore;
+
+#[path="protocol/ordinary_stage_publication.rs"]
+mod ordinary_stage_publication;
+#[cfg(target_os="linux")]
+#[path="protocol/ordinary_rename.rs"]
+mod ordinary_rename;
+
+#[path="protocol/ordinary_clean.rs"]
+mod ordinary_clean;
+#[cfg(target_os="linux")]
+#[path="protocol/ordinary_delete.rs"]
+mod ordinary_delete;

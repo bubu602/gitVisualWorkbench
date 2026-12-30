@@ -94,6 +94,32 @@ private slots:
         QSettings read;for(const auto &k:read.allKeys())for(const auto &v:read.value(k).toMap())
             QVERIFY(!v.toString().contains("SECRET")&&!v.toString().contains("fixture/private"));
     }
+    void relatedWorktreeSwitchKeepsOldTaskAndBindsNewScope(){
+        using namespace gitdock::v1;QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        TaskAudit audit;Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);
+        Response first;first.set_request_id(1);first.set_generation(1);first.mutable_repository()->set_repo_id("shared");first.mutable_repository()->set_tree_id("A");audit.responded(first);
+        const auto a=audit.currentTree();QVERIFY(!a.isEmpty());
+        Request guard;guard.set_request_id(2);guard.set_generation(2);guard.mutable_linked_stage_guard()->set_tree_id("A");guard.mutable_linked_stage_guard()->set_path_key("PRIVATE_PATH");audit.submitted(guard);
+        Request linked;linked.set_request_id(3);linked.set_generation(3);linked.mutable_worktree_open()->set_tree_id("A");linked.mutable_worktree_open()->set_path_key("PRIVATE_B");linked.mutable_worktree_open()->set_trusted(true);audit.submitted(linked);
+        Response switched;switched.set_request_id(3);switched.set_generation(3);switched.mutable_repository()->set_repo_id("shared");switched.mutable_repository()->set_tree_id("B");audit.responded(switched);
+        const auto b=audit.currentTree();QVERIFY(a!=b);
+        Response late;late.set_request_id(2);late.set_generation(2);late.mutable_failure()->set_code(BUSY);late.mutable_failure()->set_message("PRIVATE_LOCK_TOKEN");audit.responded(late);
+        QCOMPARE(audit.currentTree(),b);
+        Request staged;staged.set_request_id(4);staged.set_generation(4);staged.mutable_staged()->set_tree_id("B");audit.submitted(staged);
+        Response status;status.set_request_id(4);status.set_generation(4);status.mutable_staged()->set_tree_id("B");audit.responded(status);
+        bool old=false,transition=false,newStatus=false;for(const auto &r:audit.records()){
+            QVERIFY(!TaskAudit::redacted(r).contains("PRIVATE"));
+            if(r.request==2){old=true;QCOMPARE(r.tree,a);QCOMPARE(r.error,int(BUSY));QCOMPARE(r.state,int(TaskAudit::Failed));}
+            if(r.request==3){transition=true;QCOMPARE(r.tree,a);QCOMPARE(r.state,int(TaskAudit::Completed));}
+            if(r.request==4){newStatus=true;QCOMPARE(r.tree,b);}
+        }
+        QVERIFY(old&&transition&&newStatus);
+        // Failed related switch must preserve B; an unmatched delayed
+        // response is unable to change current scope.
+        linked.set_request_id(5);linked.set_generation(5);linked.mutable_worktree_open()->set_tree_id("B");audit.submitted(linked);
+        Response failed;failed.set_request_id(5);failed.set_generation(5);failed.mutable_failure()->set_code(STALE_CONTEXT);audit.responded(failed);
+        QCOMPARE(audit.currentTree(),b);audit.responded(switched);QCOMPARE(audit.currentTree(),b);
+    }
     void ownedRemoteStatusUnknownUntilReadbackAndOptInSeparate(){
         QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
         using namespace gitdock::v1;

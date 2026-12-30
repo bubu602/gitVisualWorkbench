@@ -203,6 +203,14 @@ impl Reader {
             self.protected[0].1!=expected[1]{return Err(stale());}
         self.root_checked()?;Ok(())
     }
+    /// Separate read-only linked scope. This never substitutes for the
+    /// existing direct-only require_bound_identity used by write-capable
+    /// candidates. Both distinct metadata identities must be protected.
+    pub(crate) fn require_linked_read_identity(&self,expected:[(u64,u64);3])->Result<()>{
+        if expected[1]==expected[2]||self.root_id!=expected[0]||self.protected.len()!=2||
+            self.protected[0].1!=expected[1]||self.protected[1].1!=expected[2]{return Err(stale());}
+        self.root_checked()?;Ok(())
+    }
     // OS mount identity is part of an in-memory comparison seal, never a
     // substitute for invoking root_checked/require_bound_identity again.
     pub(crate) fn observed_mount(&self)->u64{self.mount}

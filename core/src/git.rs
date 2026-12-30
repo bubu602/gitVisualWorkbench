@@ -6,6 +6,8 @@ mod transport_security;
 mod private_auth;
 mod workspace;
 mod ordinary_raw;
+mod ordinary_branch;
+mod ordinary_stage_publication;
 mod branch_draft;
 mod branch_protection;
 mod reset_draft;
@@ -55,6 +57,11 @@ mod merge_strategy;
 mod local_inventory;
 mod ordinary_file_preflight;
 mod ordinary_untrack;
+mod ordinary_restore;
+mod ordinary_unstage;
+mod ordinary_clean;
+mod ordinary_unstage_lines;
+mod linked_stage_guard;
 mod repository_structure;
 mod commit_inventory;
 mod merge_conflict;
@@ -118,7 +125,16 @@ pub struct Context {
     ordinary_preflight:Option<Arc<ordinary_file_preflight::PlanSeal>>,
     ordinary_raw_plan:Option<Arc<ordinary_raw::RawPlan>>,
     ordinary_stage_plan:Option<Arc<ordinary_raw::StagePlan>>,
+    ordinary_restore:Option<Arc<std::sync::Mutex<ordinary_restore::Session>>>,
+    linked_stage_plan:Option<Arc<std::sync::Mutex<linked_stage_guard::GuardPlan>>>,
+    ordinary_unstage_lines:Option<Arc<std::sync::Mutex<ordinary_unstage_lines::Session>>>,
+    ordinary_unstage:Option<Arc<std::sync::Mutex<ordinary_unstage::Session>>>,
+    ordinary_stage_publication:Option<Arc<std::sync::Mutex<ordinary_stage_publication::StageSession>>>,
+    ordinary_clean:Option<Arc<std::sync::Mutex<ordinary_clean::Session>>>,
     ordinary_untrack:Option<Arc<std::sync::Mutex<ordinary_untrack::Session>>>,
+    ordinary_branch:Option<Arc<ordinary_branch::Plan>>,
+    ordinary_rename:Option<Arc<ordinary_branch::RenamePlan>>,
+    ordinary_delete:Option<Arc<ordinary_branch::DeletePlan>>,
     pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String,
     index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>>,
     unstage: Option<unstage::Cursor>,
@@ -132,6 +148,8 @@ pub struct Context {
     live_publication_plan: Option<Arc<config_overview::LivePublicationPlan>>,
     ordinary_offer:Option<Arc<config_overview::LivePublicationOffer>>,
     ordinary_plan:Option<Arc<config_overview::OrdinaryPublicationPlan>>,
+    import_offer:Option<Arc<config_overview::LivePublicationOffer>>,
+    import_plan:Option<Arc<config_overview::ControlledImportPlan>>,
     merge_preview: Option<Arc<crate::pb::MergePreview>>,
     private_exports: Arc<std::sync::Mutex<Vec<cache_lease::Cache>>>,
 }
@@ -441,6 +459,7 @@ impl Context {
     pub fn discard_index(&mut self) { self.index = None; }
     pub fn discard_preview(&mut self){self.preview=None;}
     pub fn discard_unstage(&mut self) { self.unstage = None; }
+    pub fn discard_ordinary_clean(&mut self){self.ordinary_clean=None;}
     pub fn discard_ordinary_untrack(&mut self){self.ordinary_untrack=None;}
     /// A bounded observation of the actual conflict list, not an execution
     /// plan. Superseded by any unrelated query or a new preview.
@@ -712,7 +731,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,ordinary_preflight:None,ordinary_untrack:None,ordinary_raw_plan:None,ordinary_stage_plan:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_untrack:None,ordinary_clean:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
@@ -1061,6 +1080,21 @@ impl Git {
         self.check_context(ctx,&tree,&cancel).await?;
         if ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
         Ok(report)
+    }
+    pub fn ordinary_first_context(&self,ctx:&Context,tree_id:&str)->Result<(Repository,[(u64,u64);3])>{
+        if tree_id!=ctx.repo.tree_id||ctx.head_ref_raw!="refs/heads/main"{return Err(unsupported());}
+        let identity=repository_identity(&ctx.repo)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库已变化，请重新打开"));}
+        Ok((ctx.repo.clone(),identity))
+    }
+    pub async fn ordinary_first_multi_plan(&self,ctx:&Context,q:crate::pb::OrdinaryFirstMultiPlanRequest,generation:u64,cancel:Cancel)->Result<(crate::pb::OrdinaryFirstPlan,crate::owned_first::OrdinaryFirstSession)>{
+        if q.tree_id!=ctx.repo.tree_id||ctx.head_ref_raw!="refs/heads/main"||!ctx.repo.head_oid.is_empty(){return Err(unsupported());}
+        let identity=repository_identity(&ctx.repo)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库已变化，请重新打开"));}
+        crate::owned_first::OrdinaryFirstSession::prepare_multi(self.exe.clone(),ctx.repo.clone(),identity,q,generation,cancel).await
+    }
+    pub async fn ordinary_first_plan(&self,ctx:&Context,q:crate::pb::OrdinaryFirstPlanRequest,generation:u64,cancel:Cancel)->Result<(crate::pb::OrdinaryFirstPlan,crate::owned_first::OrdinaryFirstSession)>{
+        if q.tree_id!=ctx.repo.tree_id||ctx.head_ref_raw!="refs/heads/main"||!ctx.repo.head_oid.is_empty(){return Err(unsupported());}
+        let identity=repository_identity(&ctx.repo)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库已变化，请重新打开"));}
+        crate::owned_first::OrdinaryFirstSession::prepare(self.exe.clone(),ctx.repo.clone(),identity,q,generation,cancel).await
     }
     pub async fn enrollment_preflight(&self,ctx:&Context,q:crate::pb::EnrollmentPreflightQuery,cancel:Cancel)->Result<crate::pb::EnrollmentPreflight>{
         if q.tree_id!=ctx.repo.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换，请刷新"));}

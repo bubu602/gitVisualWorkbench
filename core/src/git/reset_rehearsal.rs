@@ -65,13 +65,19 @@ impl Git{
             if !path_ok(p)||out.len()>=PATHS||!out.insert(p.to_vec()){return Err(unsupported());}
         }}Ok(out)
     }
-    async fn restore_rehearsal(&self,dir:&Path,archive:&mut Archive<std::fs::File>,c:&Cancel)->Result<bool>{
+    pub(super) async fn restore_rehearsal(&self,dir:&Path,archive:&mut Archive<std::fs::File>,c:&Cancel)->Result<bool>{
+        Box::pin(self.restore_rehearsal_refs(dir,archive,None,c)).await
+    }
+    // Dedicated ref-only rename proof path. Generic backup restoration still
+    // accepts exactly its original one ref (or detached HEAD) only.
+    pub(super) async fn restore_rehearsal_refs(&self,dir:&Path,archive:&mut Archive<std::fs::File>,extra_old:Option<&str>,c:&Cancel)->Result<bool>{
         let m=archive.manifest().clone();
         let (format,len)=match m.object_format(){ObjectFormat::Sha1=>("sha1",40),ObjectFormat::Sha256=>("sha256",64),_=>return Err(unsupported())};
         let head=std::str::from_utf8(&m.head_oid).map_err(|_|failed())?;
         let target=std::str::from_utf8(&m.target_oid).map_err(|_|failed())?;
         let head_ref=std::str::from_utf8(&m.head_ref).map_err(|_|failed())?;
-        let expected_refs=if head_ref.is_empty(){vec![]}else{vec![RefState{name:m.head_ref.clone(),oid:m.head_oid.clone()}]};
+        let mut expected_refs=if head_ref.is_empty(){vec![]}else{vec![RefState{name:m.head_ref.clone(),oid:m.head_oid.clone()}]};
+        let extra=if let Some(old)=extra_old{if head_ref!="refs/heads/main"||target!=head||old.is_empty()||old.len()>80||old.eq_ignore_ascii_case("main")||old.eq_ignore_ascii_case("HEAD")||old.starts_with(['.','-'])||old.ends_with('.')||old.contains("..")||old.to_ascii_lowercase().ends_with(".lock")||!old.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)){return Err(unsupported());}let full=format!("refs/heads/{old}");expected_refs.push(RefState{name:full.as_bytes().to_vec(),oid:m.head_oid.clone()});expected_refs.sort_by(|a,b|a.name.cmp(&b.name));Some(full)}else{None};
         let paths=m.index.iter().map(|e|e.path_key.clone()).chain(m.worktree.iter().map(|e|e.path_key.clone())).collect::<BTreeSet<_>>();
         if m.version!=1||m.platform()!=Platform::Unix||m.refs!=expected_refs||!is_oid(head,len)||!is_oid(target,len)||
             paths.len()>PATHS||paths.iter().any(|p|!path_ok(p))||paths.iter().map(|p|p.to_ascii_lowercase()).collect::<BTreeSet<_>>().len()!=paths.len()||
@@ -101,6 +107,9 @@ impl Git{
             self.query(dir,&["update-ref",head_ref,head,&"0".repeat(len)],c).await?;
             self.query(dir,&["symbolic-ref","HEAD",head_ref],c).await?;
         }
+        if let Some(old)=&extra{self.query(dir,&["-c","core.logAllRefUpdates=false","update-ref","--no-deref",old,head,&"0".repeat(len)],c).await?;
+            let expected=expected_refs.iter().map(|r|format!("{} {}\n",String::from_utf8_lossy(&r.name),String::from_utf8_lossy(&r.oid))).collect::<String>();
+            if self.query(dir,&["for-each-ref","--sort=refname","--format=%(refname) %(objectname)"],c).await?!=expected.as_bytes(){return Err(failed());}}
         let mut index_input=Vec::new();let mut index=Index::new();
         for e in &m.index{
             let mut bytes=vec![];archive.copy_to(e.blob.as_ref().ok_or_else(failed)?,&mut bytes,||*c.borrow()).map_err(|_|failed())?;

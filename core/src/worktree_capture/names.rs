@@ -2,6 +2,7 @@
 //! content, recurse through a link, or ask Git to scan an uncontrolled tree.
 //! Only explicitly requested, fixed repository ignore sources may be read.
 mod ignore;
+pub(crate) use ignore::Rules as CleanRules;
 use super::*;
 use std::collections::{BTreeMap, HashSet};
 

@@ -1,0 +1,45 @@
+//! Ordinary Open -> explicit create-only local branch. This intentionally does
+//! not enroll an app-owned workspace, switch HEAD, update index or publish.
+use super::*;
+use crate::pb::{OrdinaryBranchPrepare,OrdinaryBranchPlan,OrdinaryBranchConfirm,OrdinaryBranchResult,OrdinaryRenameBackupQuery,OrdinaryRenameBackupResult,OrdinaryRenamePrepare,OrdinaryRenamePlan,OrdinaryRenameConfirm,OrdinaryRenameResult,OrdinaryDeleteBackupQuery,OrdinaryDeleteBackupResult,OrdinaryDeletePrepare,OrdinaryDeletePlan,OrdinaryDeleteConfirm,OrdinaryDeleteResult};
+#[cfg(target_os="linux")]
+mod linux;
+#[cfg(target_os="linux")]
+pub(super) use linux::Plan;
+#[cfg(target_os="linux")]
+pub(super) use linux::rename::RenamePlan;
+#[cfg(target_os="linux")]
+pub(super) use linux::delete::DeletePlan;
+#[cfg(not(target_os="linux"))]
+pub(super) struct DeletePlan;
+#[cfg(not(target_os="linux"))]
+pub(super) struct RenamePlan;
+#[cfg(not(target_os="linux"))]
+pub(super) struct Plan;
+impl Context{pub fn discard_ordinary_branch(&mut self){self.ordinary_branch=None;}}
+impl Git{
+    pub async fn ordinary_branch_prepare(&self,ctx:&mut Context,q:OrdinaryBranchPrepare,generation:u64,c:Cancel)->Result<OrdinaryBranchPlan>{
+        ctx.discard_ordinary_branch();
+        #[cfg(target_os="linux")]{let p=Box::pin(linux::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_branch=Some(Arc::new(p));return Ok(report);}
+        #[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}
+    }
+    pub async fn ordinary_branch_confirm(&self,ctx:&mut Context,q:OrdinaryBranchConfirm,generation:u64,c:Cancel)->Result<OrdinaryBranchResult>{
+        let p=ctx.ordinary_branch.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性分支计划；不要重复执行"))?;
+        #[cfg(target_os="linux")]{Box::pin(linux::confirm(self,ctx,&p,q,generation,c)).await}
+        #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
+    }
+}
+
+impl Context{pub fn discard_ordinary_rename(&mut self){self.ordinary_rename=None;}}
+impl Git{
+    pub async fn ordinary_rename_backup(&self,ctx:&Context,q:OrdinaryRenameBackupQuery,c:Cancel)->Result<OrdinaryRenameBackupResult>{#[cfg(target_os="linux")]{Box::pin(linux::rename::backup(self,ctx,q,c)).await}#[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(unsupported())}}
+    pub async fn ordinary_rename_prepare(&self,ctx:&mut Context,q:OrdinaryRenamePrepare,generation:u64,c:Cancel)->Result<OrdinaryRenamePlan>{ctx.discard_ordinary_rename();#[cfg(target_os="linux")]{let p=Box::pin(linux::rename::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_rename=Some(Arc::new(p));Ok(report)}#[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}}
+    pub async fn ordinary_rename_confirm(&self,ctx:&mut Context,q:OrdinaryRenameConfirm,generation:u64,c:Cancel)->Result<OrdinaryRenameResult>{let p=ctx.ordinary_rename.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性重命名计划；不要重复执行"))?;#[cfg(target_os="linux")]{Box::pin(linux::rename::confirm(self,ctx,&p,q,generation,c)).await}#[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}}
+}
+
+impl Context{pub fn discard_ordinary_delete(&mut self){self.ordinary_delete=None;}}
+impl Git{
+    pub async fn ordinary_delete_backup(&self,ctx:&Context,q:OrdinaryDeleteBackupQuery,c:Cancel)->Result<OrdinaryDeleteBackupResult>{#[cfg(target_os="linux")]{Box::pin(linux::delete::backup(self,ctx,q,c)).await}#[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(unsupported())}}
+    pub async fn ordinary_delete_prepare(&self,ctx:&mut Context,q:OrdinaryDeletePrepare,generation:u64,c:Cancel)->Result<OrdinaryDeletePlan>{ctx.discard_ordinary_delete();#[cfg(target_os="linux")]{let p=Box::pin(linux::delete::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_delete=Some(Arc::new(p));Ok(report)}#[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}}
+    pub async fn ordinary_delete_confirm(&self,ctx:&mut Context,q:OrdinaryDeleteConfirm,generation:u64,c:Cancel)->Result<OrdinaryDeleteResult>{let p=ctx.ordinary_delete.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性删除计划；不要重复执行"))?;#[cfg(target_os="linux")]{Box::pin(linux::delete::confirm(self,ctx,&p,q,generation,c)).await}#[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}}
+}

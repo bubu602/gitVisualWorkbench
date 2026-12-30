@@ -524,3 +524,13 @@ impl Session{
             readback_verified:verified,working_file_retained:verified&&self.phase==P::Completed,index_only:true,message})
     }
 }
+
+pub(in crate::git) mod restore_publish;
+mod unstage_publish;
+pub(in crate::git) use unstage_publish::UnstageSession;
+// Independent selected-line stage specialization; existing untrack gate unchanged.
+mod stage_publish;
+pub(in crate::git) use stage_publish::StageSession;
+pub(in crate::git) mod clean_review;
+
+pub(in crate::git) use unstage_publish::LineSession;

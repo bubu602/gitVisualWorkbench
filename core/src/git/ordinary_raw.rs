@@ -106,7 +106,8 @@ impl Git{
 
 use crate::pb::{OrdinaryStagePreviewQuery,OrdinaryStagePreview,OrdinaryStageBuildQuery,OrdinaryStageCandidate};
 pub(super) struct StagePlan{
-    id:u64,started:Instant,selection:RawWorktreePrepareQuery,seal:RawPairSeal,total:usize,
+    pub(in crate::git) id:u64,pub(in crate::git) started:Instant,pub(in crate::git) selection:RawWorktreePrepareQuery,
+    pub(in crate::git) seal:RawPairSeal,pub(in crate::git) total:usize,pub(in crate::git) index_digest:[u8;32],
 }
 impl Context{
     pub fn discard_ordinary_stage_plan(&mut self){self.ordinary_stage_plan=None;}
@@ -121,7 +122,7 @@ fn stage_selection_error(e:selection::Error)->Failure{
     }
 }
 #[cfg(target_os="linux")]
-fn stage_binding(q:&RawWorktreePrepareQuery,id:u64)->selection::Binding{
+pub(in crate::git) fn stage_binding(q:&RawWorktreePrepareQuery,id:u64)->selection::Binding{
     selection::Binding{repository:q.tree_id.clone(),snapshot:q.staged_snapshot_id.clone(),generation:id,path_key:q.path_key.clone(),intent:selection::Intent::Stage}
 }
 #[cfg(target_os="linux")]
@@ -183,7 +184,7 @@ impl Git{
         if raw.started.elapsed()>=WORKTREE_PREVIEW_TTL||validate_selection(ctx,selected)?!=identity{return Err(stale_worktree_preview());}
         let out=OrdinaryStagePreview{selection:Some(selected.clone()),session_id:id,old_index_oid:raw.index_oid.clone(),total_rows:total as u32,lines,raw_only:true,execution_allowed:false};
         if out.encoded_len()>crate::framing::MAX_FRAME-64{return Err(limited());}
-        ctx.ordinary_stage_plan=Some(Arc::new(StagePlan{id,started:raw.started,selection:selected.clone(),seal,total}));
+        ctx.ordinary_stage_plan=Some(Arc::new(StagePlan{id,started:raw.started,selection:selected.clone(),seal,total,index_digest:cap.digest.ok_or_else(unsupported)?}));
         Ok(out)
     }
 

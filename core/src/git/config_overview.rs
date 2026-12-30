@@ -80,7 +80,10 @@ pub(super) struct LiveFetchPrepared{
 pub(super) struct LivePublicationOffer{fetch:Arc<LiveFetchPrepared>,challenge:[u8;32]}
 pub(super) struct LivePublicationPlan{offer:Arc<LivePublicationOffer>,plan:crate::pb::LiveFetchPublication}
 pub(super) struct OrdinaryPublicationPlan{offer:Arc<LivePublicationOffer>,plan:crate::pb::OrdinaryTrackingPublication}
+pub(super) struct ControlledImportPlan{offer:Arc<LivePublicationOffer>,plan:crate::pb::ControlledImportPublication}
 impl Context{
+    pub fn discard_import_offer(&mut self){self.import_offer=None;}
+    pub fn discard_import_plan(&mut self){self.import_plan=None;}
     pub fn discard_ordinary_offer(&mut self){self.ordinary_offer=None;}
     pub fn discard_ordinary_plan(&mut self){self.ordinary_plan=None;}
     pub fn discard_publication_offer(&mut self){self.live_publication_offer=None;}
@@ -249,8 +252,8 @@ impl Git{
         for path in local.entries.keys(){if !remote.entries.contains_key(path){removed+=1;}}
         // This offer is not write authority. Only the exact normal source
         // under the same durable enrollment can receive a publication plan.
-        ctx.discard_publication_offer();ctx.discard_ordinary_offer();
-        let mut publication_challenge=vec![];let mut ordinary_publication_challenge=vec![];
+        ctx.discard_publication_offer();ctx.discard_ordinary_offer();ctx.discard_import_offer();
+        let mut publication_challenge=vec![];let mut ordinary_publication_challenge=vec![];let mut import_challenge=vec![];
         if q.remote_name=="owned"&&p.local==p.remote&&ctx.repo.root==format!("/tmp/gitdock-owned-remote-{}/source",q.workspace_id){
             let challenge=live_challenge()?;publication_challenge=challenge.to_vec();
             ctx.live_publication_offer=Some(Arc::new(LivePublicationOffer{fetch:p.clone(),challenge}));
@@ -260,10 +263,23 @@ impl Git{
                 let challenge=live_challenge()?;ordinary_publication_challenge=challenge.to_vec();
                 ctx.ordinary_offer=Some(Arc::new(LivePublicationOffer{fetch:p.clone(),challenge}));
             }
+        }else if p.local!=p.remote&&!ctx.repo.bare&&!ctx.repo.shallow&&ctx.head_ref_raw=="refs/heads/main"{
+            let raw=Box::pin(self.direct_config_records(ctx,&LocalConfigQuery{tree_id:q.tree_id.clone()},&cancel)).await?;
+            if ordinary_profile(&raw,&q.remote_name,&q.workspace_id,&ctx.repo.object_format).is_ok(){
+                // Only offer missing candidate closure. Actual anchored native
+                // source verification repeats after vault approval.
+                let view=self.private_object_view(ctx,&cancel).await?;
+                let args=["cat-file".into(),"--batch-check=%(objectname) %(objecttype)".into()];
+                let (code,bytes)=self.run_child(self.command(Some(view.path()),&args),Some(format!("{}\n",p.remote).into_bytes()),cancel.clone(),Duration::from_secs(15),true,None,128).await?;
+                if code==Some(0)&&bytes==format!("{} missing\n",p.remote).as_bytes(){
+                    let challenge=live_challenge()?;import_challenge=challenge.to_vec();
+                    ctx.import_offer=Some(Arc::new(LivePublicationOffer{fetch:p.clone(),challenge}));
+                }
+            }
         }
         Ok(crate::pb::LiveFetchObservation{tree_id:q.tree_id.clone(),remote_name:q.remote_name.clone(),workspace_id:q.workspace_id.clone(),object_format:ctx.repo.object_format.clone(),
             remote_oid:p.remote.clone(),local_oid:p.local.clone(),remote_tree_oid:remote.tree,local_tree_oid:local.tree,remote_author:remote.author,local_author:local.author,
-            author_same:remote.author_identity==local.author_identity,added,removed,modified,unchanged,pack_bytes:fetched.pack_bytes,private_receiver_verified:true,source_config_unchanged:true,source_head_unchanged:true,network_used:false,publication_challenge,ordinary_publication_challenge})
+            author_same:remote.author_identity==local.author_identity,added,removed,modified,unchanged,pack_bytes:fetched.pack_bytes,private_receiver_verified:true,source_config_unchanged:true,source_head_unchanged:true,network_used:false,publication_challenge,ordinary_publication_challenge,import_challenge})
     }
     pub async fn live_fetch_publish_prepare(&self,ctx:&mut Context,q:&crate::pb::LiveFetchPublishPrepare,cancel:Cancel)->Result<crate::pb::LiveFetchPublication>{
         if !q.explicitly_review||q.challenge.len()!=32{return Err(invalid());}
@@ -336,6 +352,37 @@ impl Git{
         if q.plan_id.len()!=32{return Err(invalid());}
         self.ordinary_source_profile(ctx,&q.tree_id,&q.remote_name,&q.workspace_id,&cancel).await?;
         crate::owned_remote::ordinary_tracking_recheck(self.exe.clone(),ctx.repo.root.clone(),q,cancel).await
+    }
+    pub async fn controlled_import_prepare(&self,ctx:&mut Context,q:&crate::pb::ControlledImportPrepare,cancel:Cancel)->Result<crate::pb::ControlledImportPublication>{
+        if !q.explicitly_review||!q.explicitly_approve_vault||q.challenge.len()!=32{return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"受控对象导入预核验已失效，请重新读取");
+        let offer=ctx.import_offer.as_ref().filter(|p|p.challenge==q.challenge.as_slice()&&p.fetch.live.tree==q.tree_id&&p.fetch.live.name==q.remote_name&&p.fetch.live.target.workspace_id()==q.workspace_id).ok_or_else(stale)?.clone();
+        self.ordinary_source_profile(ctx,&q.tree_id,&q.remote_name,&q.workspace_id,&cancel).await?;
+        let digest=Sha256::digest(offer.fetch.live.config.bytes()?).into();
+        let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;
+        let fetched=offer.fetch.live.target.fetch(self.exe.clone(),offer.fetch.remote.clone(),cancel.clone()).await?;
+        let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;
+        let mut plan=crate::owned_remote::controlled_import_prepare(self.exe.clone(),ctx.repo.root.clone(),q.workspace_id.clone(),q.remote_name.clone(),offer.fetch.local.clone(),offer.fetch.remote.clone(),digest,fetched.material,cancel.clone()).await?;
+        plan.tree_id=q.tree_id.clone();
+        let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;
+        ctx.import_plan=Some(Arc::new(ControlledImportPlan{offer,plan:plan.clone()}));Ok(plan)
+    }
+    pub async fn controlled_import_confirm(&self,ctx:&Context,q:crate::pb::ControlledImportConfirm,cancel:Cancel)->Result<crate::pb::ControlledImportPublication>{
+        if !q.explicitly_confirmed||q.challenge.len()!=32||q.plan_id.len()!=32||q.receipt_digest.len()!=32{return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"受控对象导入确认已失效；不会重放");
+        let p=ctx.import_plan.as_ref().filter(|p|p.plan.tree_id==q.tree_id&&p.plan.workspace_id==q.workspace_id&&p.plan.remote_name==q.remote_name&&p.plan.plan_id==q.plan_id&&p.plan.receipt_digest==q.receipt_digest&&p.plan.challenge==q.challenge).ok_or_else(stale)?.clone();
+        self.ordinary_source_profile(ctx,&q.tree_id,&q.remote_name,&q.workspace_id,&cancel).await?;
+        let worker=cancel.clone();let prior=p.clone();tokio::task::spawn_blocking(move||prior.offer.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;
+        crate::owned_remote::controlled_import_confirm(self.exe.clone(),ctx.repo.root.clone(),q,cancel).await
+    }
+    pub async fn controlled_import_recheck(&self,ctx:&Context,q:crate::pb::ControlledImportRecheck,cancel:Cancel)->Result<crate::pb::ControlledImportPublication>{
+        if q.plan_id.len()!=32{return Err(invalid());}
+        self.ordinary_source_profile(ctx,&q.tree_id,&q.remote_name,&q.workspace_id,&cancel).await?;
+        crate::owned_remote::controlled_import_recheck(self.exe.clone(),ctx.repo.root.clone(),q,cancel).await
     }
     async fn remote_review_refs(&self,ctx:&Context,prefix:&str,cancel:&Cancel)->Result<Vec<u8>>{
         let args=["for-each-ref","--sort=refname","--count=101","--format=%(refname)%00%(objectname)%00%(symref)",prefix].map(str::to_owned);

@@ -15,6 +15,9 @@
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QTableWidget>
+#include <QLineEdit>
+#include <QCheckBox>
+#include <QFileDialog>
 #include <utility>
 
 namespace {
@@ -214,7 +217,7 @@ void MainWindow::showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 
     if(list.raw_selected_available()&&!list.preview_available()){
         worktreePane_->setRawReadRequest([this](const Pane::Selection &selection){
             if(active_||!hasRepo_||pages_->currentWidget()!=worktreePage_)return;
-            ordinaryStageIntent_.reset();gitdock::v1::Request r;auto *q=r.mutable_raw_worktree_prepare();
+            ordinaryStageIntent_.reset();ordinaryStagePublicationReview_.reset();ordinaryStagePublicationConfirmed_=false;gitdock::v1::Request r;auto *q=r.mutable_raw_worktree_prepare();
             q->set_tree_id(selection.treeId.toStdString());q->set_staged_snapshot_id(selection.stagedSnapshotId.toStdString());q->set_path_key(selection.pathKey.toStdString());
             if(!rawSelectionMatches(*q)){setStatus(tr("所选索引路径已变化，未读取。"));return;}
             queue({Kind::RawWorktreePrepare,std::move(r)});
@@ -490,9 +493,16 @@ void MainWindow::showOrdinaryStagePreview(const gitdock::v1::OrdinaryStagePrevie
         for(int i=0;i<p.lines_size();++i)if(p.lines(i).hunk()==hunk)table->selectionModel()->select(table->model()->index(i,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);
     });
     auto *run=buttons->addButton(tr("创建所选行的私有候选"),QDialogButtonBox::AcceptRole);run->setObjectName("ordinaryStageBuild");run->setEnabled(false);
+    auto *publish=buttons->addButton(tr("实际暂存预检（严格条件）"),QDialogButtonBox::ActionRole);publish->setObjectName("ordinaryStagePublicationReviewOpen");publish->setEnabled(false);
+    bool realReview=false;
     auto *close=buttons->addButton(tr("取消"),QDialogButtonBox::RejectRole);close->setDefault(true);
-    connect(table,&QTableWidget::itemSelectionChanged,&d,[&]{run->setEnabled(!table->selectionModel()->selectedRows().isEmpty());});
-    connect(run,&QPushButton::clicked,&d,&QDialog::accept);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    connect(table,&QTableWidget::itemSelectionChanged,&d,[&]{
+        const bool selected=!table->selectionModel()->selectedRows().isEmpty();run->setEnabled(selected);
+#if defined(Q_OS_LINUX)
+        publish->setEnabled(selected&&!repo_.head_oid().empty());
+#endif
+    });
+    connect(run,&QPushButton::clicked,&d,&QDialog::accept);connect(publish,&QPushButton::clicked,&d,[&]{realReview=true;d.accept();});connect(close,&QPushButton::clicked,&d,&QDialog::reject);
     if(d.exec()!=QDialog::Accepted||active_||!rawSelectionMatches(q.selection())){decline();return;}
     const auto rows=table->selectionModel()->selectedRows();
     if(rows.isEmpty()){decline();return;}
@@ -514,7 +524,13 @@ void MainWindow::showOrdinaryStagePreview(const gitdock::v1::OrdinaryStagePrevie
         if(extra.exec()!=QMessageBox::Yes||active_||!rawSelectionMatches(q.selection())){decline();return;}
         build->set_confirm_masked_rows(true);
     }
-    queue({Kind::OrdinaryStageBuild,std::move(r)});
+    if(realReview){
+        QMessageBox actual(QMessageBox::Question,tr("授权严格实际暂存预检"),tr("仅核对已经存在于源对象库的候选 blob 和原始选区；尚不写入真实索引。需要另外创建持久备份并最终确认。"),QMessageBox::Yes|QMessageBox::Cancel,this);
+        actual.setObjectName("ordinaryStagePublicationReviewConsent");actual.setTextFormat(Qt::PlainText);actual.setDefaultButton(QMessageBox::Cancel);
+        if(actual.exec()!=QMessageBox::Yes||active_||!rawSelectionMatches(q.selection())){decline();return;}
+        OrdinaryStageBuildQuery selected=*build;r.clear_action();auto *request=r.mutable_ordinary_stage_publication_review();*request->mutable_selection()=std::move(selected);request->set_explicitly_review_real_stage(true);
+        ordinaryStagePublicationReview_.reset();ordinaryStagePublicationConfirmed_=false;queue({Kind::OrdinaryStagePublicationReview,std::move(r)});
+    }else queue({Kind::OrdinaryStageBuild,std::move(r)});
 }
 void MainWindow::showOrdinaryStageCandidate(const gitdock::v1::OrdinaryStageCandidate &v,const gitdock::v1::OrdinaryStageBuildQuery &q){
     using namespace gitdock::v1;
@@ -541,4 +557,77 @@ void MainWindow::showOrdinaryStageCandidate(const gitdock::v1::OrdinaryStageCand
         table->setItem(i,0,new QTableWidgetItem(QString::number(row.line_number())));table->setItem(i,1,new QTableWidgetItem(ending));table->setItem(i,2,new QTableWidgetItem(value));
     }
     auto *close=new QPushButton(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);d.exec();
+}
+
+// Strict ordinary selected-line transaction. No implicit stage from private
+// candidate; separate vault and final consent before native publication.
+void MainWindow::showOrdinaryStagePublicationReview(const gitdock::v1::OrdinaryStagePublicationReview &v,const gitdock::v1::OrdinaryStagePublicationReviewQuery &q){
+    using namespace gitdock::v1;
+    if(!q.explicitly_review_real_stage()||!q.has_selection()||!q.selection().has_selection()||!v.has_selection()||
+       v.selection().SerializeAsString()!=q.selection().selection().SerializeAsString()||v.session_id()!=q.selection().session_id()||
+       v.plan_id().size()!=32||v.head_oid()!=repo_.head_oid()||!v.source_candidate_exists()||!v.private_index_verified()||!v.raw_only()||
+       v.selected_edits()!=uint32_t(q.selection().selected_size())||v.selected_edits()+v.unselected_edits()!=q.selection().total_rows()){
+        offline(tr("实际暂存预检响应不一致"));return;
+    }
+    if(!rawSelectionMatches(v.selection())){setStatus(tr("实际暂存预检属于旧选择。"));return;}
+    ordinaryStagePublicationReview_=v;ordinaryStagePublicationConfirmed_=false;
+    QDialog d(this);d.setWindowTitle(tr("实际所选行暂存 · 严格预检"));d.resize(850,400);auto *l=new QVBoxLayout(&d);
+    auto *summary=new QLabel(tr("路径：%1\nHEAD：%2\n原索引对象：%3\n已存在候选对象：%4\n选中 %5 行；未选 %6 行。独立原生候选已验证，实际索引未写入。")
+      .arg(QString::fromUtf8(QByteArray::fromStdString(v.selection().path_key())),QString::fromStdString(v.head_oid()),QString::fromStdString(v.old_index_oid()),QString::fromStdString(v.candidate_oid())).arg(v.selected_edits()).arg(v.unselected_edits()));
+    summary->setObjectName("ordinaryStagePublicationReviewStatus");summary->setTextFormat(Qt::PlainText);summary->setWordWrap(true);l->addWidget(summary);
+    auto *policy=new QLabel(tr("仅受支持 Linux、构建固定 Git、直接仓库、严格配置及无属性转换、已存在候选对象。真实操作使用所选原始字节，不运行环境转换，也不宣称环境 Git 状态等价。"));policy->setWordWrap(true);l->addWidget(policy);
+    auto *vault=new QLineEdit;vault->setObjectName("ordinaryStagePublicationVault");vault->setPlaceholderText(tr("空的项目外私有 0700 持久备份目录"));l->addWidget(vault);
+    auto *browse=new QPushButton(tr("选择备份目录…"));l->addWidget(browse);
+    connect(browse,&QPushButton::clicked,&d,[&]{auto path=QFileDialog::getExistingDirectory(&d,tr("选择空的私有持久备份目录"));if(!path.isEmpty())vault->setText(path);});
+    auto *consent=new QCheckBox(tr("授权再次读取所选文件，备份完整原索引、原索引 blob 与含潜在敏感数据的工作文件"));consent->setObjectName("ordinaryStagePublicationBackupConsent");l->addWidget(consent);
+    auto *backup=new QPushButton(tr("独立持久备份"));backup->setObjectName("ordinaryStagePublicationBackupRun");backup->setEnabled(false);l->addWidget(backup);
+    auto enable=[&]{backup->setEnabled(consent->isChecked()&&!vault->text().isEmpty());};
+    connect(vault,&QLineEdit::textChanged,&d,[&](const QString&){enable();});connect(consent,&QCheckBox::toggled,&d,[&](bool){enable();});
+    connect(backup,&QPushButton::clicked,&d,&QDialog::accept);auto *close=new QPushButton(tr("取消"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);close->setFocus();
+    if(d.exec()!=QDialog::Accepted||active_||!rawSelectionMatches(v.selection())||!consent->isChecked())return;
+    Request r;auto *b=r.mutable_ordinary_stage_publication_backup();b->set_tree_id(v.selection().tree_id());b->set_plan_id(v.plan_id());
+    b->set_vault_directory(vault->text().toUtf8().toStdString());b->set_explicitly_create_backup(true);b->set_explicitly_recheck_selected(true);
+    queue({Kind::OrdinaryStagePublicationBackup,std::move(r)});
+}
+void MainWindow::showOrdinaryStagePublicationBackup(const gitdock::v1::OrdinaryStagePublicationBackup &v,const gitdock::v1::OrdinaryStagePublicationBackupQuery &q){
+    using namespace gitdock::v1;
+    if(!ordinaryStagePublicationReview_||!q.explicitly_create_backup()||!q.explicitly_recheck_selected()||!v.independently_verified()||
+       v.tree_id()!=q.tree_id()||v.plan_id()!=q.plan_id()||v.plan_id()!=ordinaryStagePublicationReview_->plan_id()||v.vault_directory()!=q.vault_directory()||
+       v.receipt_digest().size()!=32||v.backup_digest().size()!=32||v.challenge().size()!=32||v.backup_relative_path().empty()||v.receipt_relative_path().empty()){
+        offline(tr("实际暂存备份响应不一致"));return;
+    }
+    const auto review=*ordinaryStagePublicationReview_;if(!rawSelectionMatches(review.selection())){setStatus(tr("备份属于旧选择，实际索引未写入。"));return;}
+    QDialog d(this);d.setWindowTitle(tr("实际所选行暂存 · 持久备份及最终确认"));d.resize(850,420);auto *l=new QVBoxLayout(&d);
+    auto *summary=new QLabel(tr("路径：%1\n候选：%2\n备份：%3/%4\n收据：%5\n原索引、原 blob 及工作文件已独立核对。最终确认前不会写入源。")
+        .arg(QString::fromUtf8(QByteArray::fromStdString(review.selection().path_key())),QString::fromStdString(review.candidate_oid()),
+             QString::fromStdString(v.vault_directory()),QString::fromStdString(v.backup_relative_path()),QString::fromStdString(v.receipt_relative_path())));
+    summary->setObjectName("ordinaryStagePublicationBackupStatus");summary->setTextFormat(Qt::PlainText);summary->setWordWrap(true);l->addWidget(summary);
+    auto *consent=new QCheckBox(tr("确认将仅选中的原始行（含已确认遮盖行的原字节）写入真实索引，工作文件与 HEAD 不变，并同意再次核对"));
+    consent->setObjectName("ordinaryStagePublicationFinalConsent");l->addWidget(consent);
+    auto *run=new QPushButton(tr("最终确认真实暂存"));run->setObjectName("ordinaryStagePublicationConfirmRun");run->setEnabled(false);l->addWidget(run);
+    connect(consent,&QCheckBox::toggled,run,&QPushButton::setEnabled);connect(run,&QPushButton::clicked,&d,&QDialog::accept);
+    auto *close=new QPushButton(tr("取消（保留备份）"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);close->setFocus();
+    if(d.exec()!=QDialog::Accepted||active_||!rawSelectionMatches(review.selection())||!consent->isChecked()||ordinaryStagePublicationConfirmed_)return;
+    QMessageBox final(QMessageBox::Warning,tr("确认真实索引修改"),tr("只写入已验证的所选行候选；不写工作文件、不提交、不联网。失败或未知不重试。"),QMessageBox::Yes|QMessageBox::Cancel,this);
+    final.setObjectName("ordinaryStagePublicationFinalConfirm");final.setTextFormat(Qt::PlainText);final.setDefaultButton(QMessageBox::Cancel);
+    if(final.exec()!=QMessageBox::Yes||active_||!rawSelectionMatches(review.selection()))return;
+    ordinaryStagePublicationConfirmed_=true;Request r;auto *b=r.mutable_ordinary_stage_publication_confirm();b->set_tree_id(v.tree_id());b->set_plan_id(v.plan_id());
+    b->set_receipt_digest(v.receipt_digest());b->set_challenge(v.challenge());b->set_explicitly_confirmed(true);b->set_explicitly_recheck_selected(true);
+    queue({Kind::OrdinaryStagePublicationConfirm,std::move(r)});
+}
+void MainWindow::showOrdinaryStagePublicationStatus(const gitdock::v1::OrdinaryStagePublicationStatus &v,const std::string &tree,const std::string &plan){
+    using namespace gitdock::v1;
+    if(!ordinaryStagePublicationReview_||!ordinaryStagePublicationConfirmed_||v.tree_id()!=tree||v.plan_id()!=plan||
+       v.plan_id()!=ordinaryStagePublicationReview_->plan_id()||!v.index_only()||
+       (v.phase()==ORDINARY_STAGE_PUBLICATION_PHASE_COMPLETED&&(!v.readback_verified()||!v.durable_backup_verified()||!v.working_file_retained()||v.verified_candidate_oid()!=ordinaryStagePublicationReview_->candidate_oid()))){
+        offline(tr("实际暂存结果无法证实，需人工核对源索引及持久备份，禁止重试。"));return;
+    }
+    QDialog d(this);d.setWindowTitle(tr("实际所选行暂存 · 事务结果"));d.resize(820,320);auto *l=new QVBoxLayout(&d);
+    auto *status=new QLabel(tr("%1\n持久备份：%2；源索引读回：%3；工作文件保留：%4\n已验证对象：%5")
+        .arg(QString::fromStdString(v.message()),v.durable_backup_verified()?tr("已核验"):tr("未核验"),
+            v.readback_verified()?tr("已核验"):tr("未证实"),v.working_file_retained()?tr("已核验"):tr("未证实"),
+            QString::fromStdString(v.verified_candidate_oid())));
+    status->setObjectName("ordinaryStagePublicationResult");status->setWordWrap(true);status->setTextFormat(Qt::PlainText);l->addWidget(status);
+    auto *close=new QPushButton(tr("关闭并刷新工作区"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);d.exec();
+    if(hasRepo_&&!active_&&repo_.tree_id()==tree){ordinaryStagePublicationReview_.reset();leavePreview();pages_->setCurrentWidget(workspacePage_);loadStaged();}
 }
