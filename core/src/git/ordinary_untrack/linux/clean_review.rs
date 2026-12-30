@@ -233,12 +233,12 @@ impl CleanSession{
 // to native Git. Unsupported/over-limit profiles produce no partial count.
 struct BatchTracked {
     observations:Vec<(ObservationSeal,AttributeAbsence)>,
-    modified:u32,missing:u32,
+    modified:BTreeSet<Vec<u8>>,missing:BTreeSet<Vec<u8>>,
 }
 fn batch_tracked(source:&Source,native:&Native,cand:&Path,records:&[Record],c:&Cancel)->Result<BatchTracked>{
     let reader=Reader::open(source.root(),&source.git(),&source.git())?;
     reader.require_bound_identity(source.identity)?;
-    let mut out=BatchTracked{observations:vec![],modified:0,missing:0};
+    let mut out=BatchTracked{observations:vec![],modified:BTreeSet::new(),missing:BTreeSet::new()};
     let mut bytes=0usize;
     for record in records {
         canceled_check(c)?;
@@ -250,12 +250,12 @@ fn batch_tracked(source:&Source,native:&Native,cand:&Path,records:&[Record],c:&C
         bytes=bytes.checked_add(blob.len()).ok_or_else(limited)?;
         let observed=reader.capture(&record.path,c)?;
         match &observed.body{
-            Body::Missing=>out.missing+=1,
+            Body::Missing=>{out.missing.insert(record.path.clone());},
             Body::Regular{bytes:live,mode:Some(mode),..}=>{
                 let(again,seal,actual_mode)=selected.live(&attrs,c)?;
                 if live!=&again||*mode!=actual_mode||seal!=observed.seal(){return Err(conflict());}
                 bytes=bytes.checked_add(live.len()).ok_or_else(limited)?;
-                if live!=&blob||*mode!=record.mode&0o777{out.modified+=1;}
+                if live!=&blob||*mode!=record.mode&0o777{out.modified.insert(record.path.clone());}
             },
             _=>return Err(refuse()),
         }
@@ -280,11 +280,11 @@ pub(in crate::git) fn batch_status(repo:Repository,identity:[Id;3],raw_head:Stri
     let cand=scratch.path().join("candidate");Session::candidate_repo(&native,&cand,&source,&raw,&c)?;
     Session::verify_catalog(&native,&cand,&records,&c)?;
     let diff=native.run(&cand,&["-c","diff.autoRefreshIndex=false","diff-index","--cached","--name-only","--no-renames","--no-ext-diff","--no-textconv","-z",&source.head,"--"],None,&c)?;
-    let staged=if diff.is_empty(){0}else{
+    let staged=if diff.is_empty(){BTreeSet::new()}else{
         if diff.last()!=Some(&0){return Err(conflict());}
-        let paths=diff[..diff.len()-1].split(|b|*b==0).collect::<BTreeSet<_>>();
+        let paths=diff[..diff.len()-1].split(|b|*b==0).map(|p|p.to_vec()).collect::<BTreeSet<_>>();
         if paths.len()>MAX_RECORDS||paths.iter().any(|p|components_clean(p).is_err()){return Err(refuse());}
-        paths.len() as u32
+        paths
     };
     let scope=OrdinaryCleanReviewQuery{tree_id:q.tree_id.clone(),scope_key:vec![],include_dirs:true,include_ignored:false,explicitly_scan_and_read:true};
     let untracked=CleanSession::inventory(&source,&scope,&records,&c)?;
@@ -303,7 +303,11 @@ pub(in crate::git) fn batch_status(repo:Repository,identity:[Id;3],raw_head:Stri
     Session::verify_catalog(&native,&cand,&records,&c)?;
     if source.structural(false,&c)?!=structure||source.raw_index()?!=raw{return Err(conflict());}
     canceled_check(&c)?;
-    Ok(crate::pb::OrdinaryBatchStatus{tree_id:q.tree_id,head_oid:source.head.clone(),tracked_count:records.len() as u32,staged_count:staged,
-        modified_count:tracked.modified,missing_count:tracked.missing,untracked_count:untracked.items.len() as u32,
-        independently_rechecked:true,object_format:source.format.clone()})
+    let keys=staged.iter().chain(tracked.modified.iter()).chain(tracked.missing.iter()).chain(untracked.items.keys()).cloned().collect::<BTreeSet<_>>();
+    let paths=if q.explicitly_list_blocking_paths{keys.into_iter().map(|path_key|crate::pb::OrdinaryBatchStatusPath{
+        display_path:path_display(&path_key),staged:staged.contains(&path_key),modified:tracked.modified.contains(&path_key),
+        missing:tracked.missing.contains(&path_key),untracked:untracked.items.contains_key(&path_key),path_key}).collect()}else{Vec::new()};
+    Ok(crate::pb::OrdinaryBatchStatus{tree_id:q.tree_id,head_oid:source.head.clone(),tracked_count:records.len() as u32,staged_count:staged.len() as u32,
+        modified_count:tracked.modified.len() as u32,missing_count:tracked.missing.len() as u32,untracked_count:untracked.items.len() as u32,
+        independently_rechecked:true,object_format:source.format.clone(),paths})
 }

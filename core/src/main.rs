@@ -75,7 +75,7 @@ fn mutation_outcome_required(action:Option<&Action>)->bool{
         Some(Action::OrdinaryFirstPlan(q))=>q.explicitly_review&&q.explicitly_private_backup,
         Some(Action::OrdinaryStashKeepPlan(q))=>q.explicitly_keep_index&&q.explicitly_private_backup&&q.explicitly_first_stash&&q.explicitly_staged_only&&!q.include_untracked,
         Some(Action::OrdinaryStashKeepConfirm(q))=>q.explicitly_confirmed,
-        Some(Action::OrdinaryAmendPlan(q))=>q.explicitly_rewrite_message&&q.explicitly_private_backup&&q.explicitly_preserve_live&&q.explicitly_preserve_index,
+        Some(Action::OrdinaryAmendPlan(q))=>q.explicitly_rewrite_message&&q.explicitly_private_backup&&q.explicitly_preserve_live&&q.explicitly_preserve_index&&q.explicitly_not_shared,
         Some(Action::OrdinaryAmendConfirm(q))=>q.explicitly_confirmed,
         Some(Action::OrdinaryBornFourPlan(q))=>q.explicitly_preserve_fourth&&q.plan.as_ref().is_some_and(|p|p.explicitly_all_staged_changes&&p.explicitly_private_backup&&p.explicitly_preserve_live),
         Some(Action::OrdinaryBornFourConfirm(q))=>q.explicitly_confirmed,

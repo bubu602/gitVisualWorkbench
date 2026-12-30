@@ -9,8 +9,12 @@ physical source identities, build-pinned Git, explicit trusted Open.
 
 The amend profile requires an existing unsigned commit with a root or a single
 parent and no extra commit headers. The exact old tree and raw parent header
-are retained; new message must differ. The explicitly supplied author/committer
-identity and current UTC date replace those fields. There is no signature
+are retained; new message must differ. The original complete, bounded UTF-8 author header (identity, author date and
+offset) is retained byte for byte. Explicitly supplied committer identity and
+current UTC date replace only the committer header. The user must attest that
+the commit has not been shared or pushed; no local observation can prove that
+negative against unknown prior recipients. Remote/upstream configuration is
+not supported by this strict local source profile. There is no signature
 regeneration. This is a history rewrite, not an append.
 
 The existing staged tree is reconstructed from copied raw index and staged
@@ -47,3 +51,33 @@ cross-profile recovery refusal. Existing actual born positive and
 foreign-lock/inode/live/external-winner refusal tests also passed. Generated
 Qt protobuf plus focused OwnedFirstDialog.cpp syntax passed; no integrated
 Qt runtime or Windows/macOS write acceptance claimed.
+
+
+## Wave27 original-author hardening (source candidate)
+
+The earlier verified Wave14 runtime allowed a replacement author and author
+date. That was not message-only in the ordinary Git sense. This source
+tightening retains the exact original author header, verifies it twice (the
+review and prepared native expected-old ref gate), exposes it in typed plan
+proof and the Qt final review, and labels the explicit new identity as
+committer. Requests from older clients without the private/unshared
+attestation refuse; no network lookup, remote write or shared-history
+authorization is added. The candidate must be natively observed absent before
+review completion and immediately before immutable native object import under
+the existing source index lease, and its exact raw bytes must read back before
+the main update. This is not an object namespace-exclusive lock: Git's
+existing immutable object import and expected-old native ref CAS remain the
+publication primitives, with no replay or cleanup of concurrent objects.
+
+Independent disposable pinned native Git primitive tests: 4/4 (SHA1/SHA256,
+root/single parent) with original author timestamp +0530, original tree and
+parents, fresh new committer/message, exact candidate absence and update-ref,
+raw index and staged/live unchanged. These are native CLI primitive tests,
+not the exact product protocol runtime. Source expands mandatory
+`ordinary_amend_exact_original_tree_and_parents_keep_staged_and_live_both_formats`
+and adds
+`ordinary_amend_unshared_remote_and_stale_external_winner_refused_both_formats`
+in `ordinary_born_runtime`, including explicit attestation absence, real
+remote/upstream config refusal and external native ref winner after plan.
+New exact product and Qt acceptance are pending; no wider scope or signed
+installed claim.

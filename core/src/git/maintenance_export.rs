@@ -2,7 +2,7 @@
 //! no source path, config, identity, ref name, OID, environment or credentials.
 //! The core cannot receive an output filename or write a user destination.
 use super::*;
-use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenanceDiagnosticArchive,MaintenanceDiagnosticEntry,MaintenanceIssueDraft};
+use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenanceDiagnosticArchive,MaintenanceDiagnosticEntry,MaintenanceDiagnosticPrivacy,MaintenanceIssueDraft};
 use sha2::{Digest,Sha256};
 const ZIP_CAP:usize=64*1024;
 
@@ -94,13 +94,14 @@ impl Git{
     pub async fn maintenance_diagnostic_archive(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<MaintenanceDiagnosticArchive>{
         let stats=self.report_stats(ctx,q,&cancel).await?;
         let version=version_number(&self.version);
-        let summary=stats_json(&ctx.repo.object_format,&version,stats.as_ref(),fs2::available_space(Path::new(&ctx.repo.common_dir)).ok());
-        let readme="GitDock 统计级诊断包。未包含 Git diagnose 原始输出、路径、引用、对象标识、日志、凭据或配置。库大小、可用空间、平台和数字版本仍属于元数据，分享前请检查。未执行上传或分享。不可用的统计不是零。\n";
+        let disk=fs2::available_space(Path::new(&ctx.repo.common_dir)).ok();
+        let summary=stats_json(&ctx.repo.object_format,&version,stats.as_ref(),disk);
+        let readme="GitDock 统计级诊断包。未包含 Git diagnose 原始输出、路径、引用、对象标识、日志、凭据或配置。库大小、可用空间、平台、架构、对象格式和数字版本仍可能识别环境；无法保证匿名化或彻底清除敏感信息。只允许保存到本机，禁止直接分享。未执行上传或分享。不可用的统计不是零。\n";
         let entries=[("summary.json",summary.into_bytes()),("README.txt",readme.as_bytes().to_vec())];
         let archive=zip_store(&entries)?;
         super::config_overview::direct_context(ctx,&q.tree_id)?;
         if *cancel.borrow(){return Err(canceled());}
-        Ok(MaintenanceDiagnosticArchive{tree_id:q.tree_id.clone(),sha256:digest(&archive),data:archive,stats_available:stats.is_some(),
+        Ok(MaintenanceDiagnosticArchive{tree_id:q.tree_id.clone(),sha256:digest(&archive),data:archive,stats_available:stats.is_some(),privacy:MaintenanceDiagnosticPrivacy::DiagnosticMetadataReviewRequired as i32,volume_free_observed:disk.is_some(),
             entries:entries.into_iter().map(|(name,data)|MaintenanceDiagnosticEntry{name:name.into(),bytes:data.len() as u32,sha256:digest(&data)}).collect()})
     }
     pub async fn maintenance_issue_draft(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<MaintenanceIssueDraft>{

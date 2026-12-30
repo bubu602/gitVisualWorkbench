@@ -2,7 +2,7 @@
 //! fresh private leases. Input byte payloads are explicitly selected by the UI;
 //! never interpret caller paths, execute send-email/imap-send/am, or network.
 use super::*;
-use crate::pb::{PatchExportQuery,PatchExportResult,PatchMailFile,PatchInputQuery,PatchInputResult,PatchInputMode,PatchApplyRow,MailParseDiagnostic,MailTransferCheck as Transfer,MailParseReason as Reason};
+use crate::pb::{PatchExportQuery,PatchExportResult,PatchMailFile,PatchInputQuery,PatchInputResult,PatchInputMode,PatchApplyRow,PatchReceiverState,MailParseDiagnostic,MailTransferCheck as Transfer,MailParseReason as Reason};
 use sha2::{Digest,Sha256};
 const BYTES:usize=384*1024;
 const FILES:usize=9;
@@ -135,6 +135,10 @@ impl Git{
     pub async fn patch_export(&self,ctx:&Context,q:&PatchExportQuery,c:Cancel)->Result<PatchExportResult>{
         if ctx.repo.tree_id!=q.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
         if !is_oid(&q.base_oid,ctx.oid_len)||!is_oid(&q.tip_oid,ctx.oid_len){return Err(invalid());}
+        if q.explicitly_read_local_receiver&&!q.request_summary{return Err(invalid());}
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"合入请求所属仓库已改变"));}
+
         super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&c)).await?;self.check_context(ctx,&q.tree_id,&c).await?;self.graph_shallow_guard(ctx,&c).await?;
         let private=self.private_object_view(ctx,&c).await?;let dir=private.path();
         for id in [&q.base_oid,&q.tip_oid]{if line(&self.query(dir,&["cat-file","-t",id],&c).await?)?!="commit"{return Err(invalid());}}
@@ -163,8 +167,22 @@ impl Git{
                 let observed=match observe().await{Ok(v)=>v,Err(f) if f.code==ErrorCode::Unsupported as i32=>String::new(),Err(e)=>return Err(e)};
                 result.observed_remote_oid=observed.clone();
                 result.local_tracking_matches=observed==q.tip_oid;
+                if q.explicitly_read_local_receiver{
+                    let name=q.remote_ref.strip_prefix("refs/remotes/").and_then(|v|v.strip_suffix("/main"))
+                        .filter(|v|super::config_overview::review_remote_name(v)).ok_or_else(invalid)?;
+                    let (state,actual)=Box::pin(self.request_local_receiver(ctx,name,&q.tip_oid,&c)).await?;
+                    result.receiver_state=state as i32;result.receiver_main_oid=actual;
+                    if state!=PatchReceiverState::PatchReceiverUnknown{result.receiver_observed_unix_ms=i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|failed())?.as_millis()).map_err(|_|failed())?;}
+                    result.summary.push_str(&format!("\nLocal controlled receiver main: {}\n",match state{
+                        PatchReceiverState::PatchReceiverMatch=>"matches expected tip (local only)".into(),
+                        PatchReceiverState::PatchReceiverMismatch=>format!("MISMATCH: observed {}",result.receiver_main_oid),
+                        PatchReceiverState::PatchReceiverAbsent=>"ABSENT: receiver has no main yet".into(),
+                        _=>"UNKNOWN: receiver not verified".into(),
+                    }));
+                }
                 let after=match observe().await{Ok(v)=>v,Err(f) if f.code==ErrorCode::Unsupported as i32=>String::new(),Err(e)=>return Err(e)};if after!=observed{return Err(failure(ErrorCode::StaleContext,"跟踪引用已变化"));}
-            }
+            }else if q.explicitly_read_local_receiver{return Err(invalid());}
+            result.summary.push_str("\nDRAFT ONLY: external publication not verified; not ready to send.\n");
         }else{
             if !q.remote_ref.is_empty(){return Err(invalid());}
             if n>0{
@@ -180,7 +198,42 @@ impl Git{
             }
         }
         self.graph_shallow_guard(ctx,&c).await?;self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"合入请求所属仓库已改变"));}
         Ok(result)
+    }
+    // Only the existing pinned enrolled local receiver is eligible. No raw
+    // URL from caller, network, credential/helper, fetch, push or import.
+    async fn request_local_receiver(&self,ctx:&Context,name:&str,expected:&str,c:&Cancel)->Result<(PatchReceiverState,String)>{
+        use super::config_overview::{direct_context,live_endpoint};
+        let unknown=||(PatchReceiverState::PatchReceiverUnknown,String::new());
+        let local=crate::pb::LocalConfigQuery{tree_id:ctx.repo.tree_id.clone()};
+        let raw=match Box::pin(self.direct_config_records(ctx,&local,c)).await{
+            Ok(v)=>v,Err(e) if e.code==ErrorCode::Unsupported as i32=>return Ok(unknown()),Err(e)=>return Err(e),
+        };
+        direct_context(ctx,&local.tree_id)?;
+        let url=match live_endpoint(&raw,name){Ok(u)=>u,Err(e) if e.code==ErrorCode::Unsupported as i32=>return Ok(unknown()),Err(e)=>return Err(e)};
+        let target=match crate::owned_remote::LiveTarget::prepare(self.exe.clone(),url,c.clone()).await{
+            Ok(t)=>t,Err(e) if e.code==ErrorCode::Unsupported as i32=>return Ok(unknown()),Err(e)=>return Err(e),
+        };
+        let first=match target.read(self.exe.clone(),c.clone()).await{
+            Ok(v)=>v,Err(e) if e.code==ErrorCode::Unsupported as i32||e.code==ErrorCode::Timeout as i32=>return Ok(unknown()),Err(e)=>return Err(e),
+        };
+        if first.0!=ctx.repo.object_format{return Err(failure(ErrorCode::StaleContext,"接收器对象格式与当前仓库不同"));}
+        if Box::pin(self.direct_config_records(ctx,&local,c)).await?!=raw{
+            return Err(failure(ErrorCode::StaleContext,"所选接收器配置已变化，请重新生成草稿"));
+        }
+        let second=match target.read(self.exe.clone(),c.clone()).await{
+            Ok(v)=>v,Err(e) if e.code==ErrorCode::Unsupported as i32||e.code==ErrorCode::Timeout as i32=>return Ok(unknown()),Err(e)=>return Err(e),
+        };
+        if second!=first{
+            return Err(failure(ErrorCode::StaleContext,"所选接收器或配置已变化，请重新生成草稿"));
+        }
+        if *c.borrow(){return Err(canceled());}
+        match first.1{
+            None=>Ok((PatchReceiverState::PatchReceiverAbsent,String::new())),
+            Some(oid) if is_oid(&oid,ctx.oid_len)&&oid.bytes().any(|b|b!=b'0')=>Ok((if oid==expected{PatchReceiverState::PatchReceiverMatch}else{PatchReceiverState::PatchReceiverMismatch},oid)),
+            _=>Err(failed()),
+        }
     }
     async fn parse_mail(&self,dir:&Path,raw:&[u8],ordinal:usize,c:&Cancel)->Result<ParsedMail>{
         if ordinal>FILES{return Err(limited());}

@@ -317,7 +317,7 @@ private slots:
         Response reply;auto *p=reply.mutable_ordinary_amend_plan();p->set_tree_id(tree);p->set_vault_id(vault);
         p->set_plan_id(std::string(32,'p'));p->set_receipt_digest(std::string(32,'r'));p->set_challenge(std::string(32,'c'));p->set_raw_index_digest(std::string(32,'i'));
         p->set_candidate_oid(std::string(64,'a'));p->set_expected_old_oid(std::string(64,'b'));p->set_tree_oid(std::string(64,'c'));
-        p->set_independently_restored(true);p->set_source_unchanged(true);p->set_amend_preserves_index(true);p->set_amend_original_tree_oid(p->tree_oid());
+        p->set_independently_restored(true);p->set_source_unchanged(true);p->set_amend_preserves_index(true);p->set_amend_original_tree_oid(p->tree_oid());p->set_amend_preserved_author_header("author Original <original@example.invalid> 1700000000 +0530");
         auto *m=p->add_members();m->set_path_key("SECRET_MEMBER");m->set_staged_oid(std::string(64,'d'));m->set_staged_bytes(17);m->set_live_bytes(19);
         QCOMPARE(send(plan,reply,2),int(TaskAudit::Completed)); // root; no changed keys is the correct amend profile
         p->add_amend_preserved_parent_oids(std::string(64,'e'));QCOMPARE(send(plan,reply,3),int(TaskAudit::Completed));

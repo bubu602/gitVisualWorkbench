@@ -124,19 +124,21 @@ fn ordinary_amend_exact_original_tree_and_parents_keep_staged_and_live_both_form
         // original tree using the native fixture setup only, then restage.
         if parents==1{
             git(&exe,&root,&["restore","--staged","--","config.ini"]);
-            git(&exe,&root,&["-c","user.name=Initial Fixture","-c","user.email=initial@example.invalid","commit","--allow-empty","-qm","second"]);
+            git(&exe,&root,&["-c","user.name=Initial Fixture","-c","user.email=initial@example.invalid","commit","--allow-empty","--date=1700000000 +0530","-qm","second"]);
             fs::write(root.join("config.ini"),STAGED).unwrap();git(&exe,&root,&["add","--","config.ini"]);fs::write(root.join("config.ini"),LIVE).unwrap();
         }
         let old=String::from_utf8(git(&exe,&root,&["rev-parse","HEAD"])).unwrap().trim().to_owned();
         let old_tree=String::from_utf8(git(&exe,&root,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
+        let old_raw=git(&exe,&root,&["cat-file","commit",&old]);let old_author=std::str::from_utf8(&old_raw).unwrap().lines().find(|l|l.starts_with("author ")).unwrap();
         let raw=fs::read(root.join(".git/index")).unwrap();let before=snapshot(&root);
         let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("amend open")};
         let q=pb::OrdinaryAmendPlanRequest{tree_id:r.tree_id,expected_old_oid:old.clone(),author_name:"Amend Author".into(),
             author_email:"amend@example.invalid".into(),message:"corrected message only".into(),explicitly_rewrite_message:true,
-            explicitly_private_backup:true,explicitly_preserve_live:true,explicitly_preserve_index:true};
+            explicitly_private_backup:true,explicitly_preserve_live:true,explicitly_preserve_index:true,explicitly_not_shared:true};
+        let mut wrong=q.clone();wrong.explicitly_not_shared=false;assert!(matches!(c.call(3,Action::OrdinaryAmendPlan(wrong)),Reply::Failure(_)));
         let mut wrong=q.clone();wrong.explicitly_preserve_index=false;assert!(matches!(c.call(3,Action::OrdinaryAmendPlan(wrong)),Reply::Failure(_)));
         let reply=c.call(3,Action::OrdinaryAmendPlan(q.clone()));let Reply::OrdinaryAmendPlan(p)=reply else{panic!("amend plan {reply:?}")};
-        assert_eq!(p.tree_oid,old_tree);assert_eq!(p.amend_original_tree_oid,old_tree);assert!(p.amend_preserves_index);
+        assert_eq!(p.tree_oid,old_tree);assert_eq!(p.amend_original_tree_oid,old_tree);assert!(p.amend_preserves_index);assert_eq!(p.amend_preserved_author_header,old_author);
         assert!(p.changed_path_keys.is_empty()&&p.independently_restored&&p.source_unchanged);
         assert_eq!(p.amend_preserved_parent_oids,if parents==1{vec![initial.clone()]}else{vec![]});
         assert_eq!(p.raw_index_digest,Sha256::digest(&raw).to_vec());assert_snapshot(&root,&before);
@@ -152,6 +154,10 @@ fn ordinary_amend_exact_original_tree_and_parents_keep_staged_and_live_both_form
         assert_eq!(done.state,pb::FirstCommitTaskState::Completed as i32);
         assert_eq!(git(&exe,&root,&["rev-parse","HEAD"]),format!("{}\n",p.candidate_oid).as_bytes());
         assert_eq!(git(&exe,&root,&["rev-parse","HEAD^{tree}"]),format!("{old_tree}\n").as_bytes());
+        let amended_raw=git(&exe,&root,&["cat-file","commit","HEAD"]);let amended_text=std::str::from_utf8(&amended_raw).unwrap();
+        assert_eq!(amended_text.lines().find(|l|l.starts_with("author ")),Some(old_author));
+        assert!(amended_text.lines().any(|l|l.starts_with("committer Amend Author <amend@example.invalid> ")));
+        assert_eq!(amended_text.split_once("\n\n").unwrap().1,q.message);
         assert_eq!(git(&exe,&root,&["rev-list","--count","HEAD"]),format!("{}\n",parents+1).as_bytes());
         if parents==1{assert_eq!(git(&exe,&root,&["rev-parse","HEAD^"]),format!("{initial}\n").as_bytes());}
         assert_eq!(git(&exe,&root,&["show","HEAD:config.ini"]),b"old=0\n");assert_eq!(git(&exe,&root,&["show",":config.ini"]),STAGED);
@@ -163,6 +169,30 @@ fn ordinary_amend_exact_original_tree_and_parents_keep_staged_and_live_both_form
         assert!(matches!(c.call(5,Action::OrdinaryAmendRecover(recover)),Reply::OrdinaryAmendRecover(t)if t.task_id==done.task_id&&t.verified_commit_oid==p.candidate_oid));assert_snapshot(&root,&after);
         fs::remove_dir_all(vault).unwrap();
     }}
+}
+
+#[test]
+fn ordinary_amend_unshared_remote_and_stale_external_winner_refused_both_formats(){
+    let exe=exe();if !pinned(&exe){return;}
+    for fmt in ["sha1","sha256"]{
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let old=fixture(&exe,&root,fmt);
+        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("amend open")};
+        let q=pb::OrdinaryAmendPlanRequest{tree_id:r.tree_id,expected_old_oid:old.clone(),author_name:"Amend Committer".into(),author_email:"new@example.invalid".into(),message:"new description".into(),explicitly_rewrite_message:true,explicitly_private_backup:true,explicitly_preserve_live:true,explicitly_preserve_index:true,explicitly_not_shared:true};
+        git(&exe,&root,&["config","remote.origin.url","https://invalid.example.invalid/disposable"]);
+        git(&exe,&root,&["config","branch.main.remote","origin"]);git(&exe,&root,&["config","branch.main.merge","refs/heads/main"]);
+        let remote=snapshot(&root);assert!(matches!(c.call(3,Action::OrdinaryAmendPlan(q.clone())),Reply::Failure(_)));assert_snapshot(&root,&remote);
+        git(&exe,&root,&["config","--remove-section","branch.main"]);git(&exe,&root,&["config","--remove-section","remote.origin"]);
+        let Reply::Repository(r)=c.call(4,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("amend re-open")};
+        let mut q=q;q.tree_id=r.tree_id;
+        let reply=c.call(5,Action::OrdinaryAmendPlan(q.clone()));let Reply::OrdinaryAmendPlan(p)=reply else{panic!("amend plan {reply:?}")};
+        let tree=String::from_utf8(git(&exe,&root,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
+        let winner=String::from_utf8(git(&exe,&root,&["-c","user.name=External Fixture","-c","user.email=external@example.invalid","commit-tree",&tree,"-m","external winner"])).unwrap().trim().to_owned();
+        git(&exe,&root,&["update-ref","refs/heads/main",&winner,&old]);
+        let after=snapshot(&root);
+        let confirm=pb::OrdinaryBornConfirmRequest{tree_id:q.tree_id,vault_id:p.vault_id.clone(),plan_id:p.plan_id,receipt_digest:p.receipt_digest,challenge:p.challenge,expected_old_oid:old,explicitly_confirmed:true};
+        for _ in 0..2{assert!(matches!(c.call(5,Action::OrdinaryAmendConfirm(confirm.clone())),Reply::Failure(_)));assert_snapshot(&root,&after);}
+        fs::remove_dir_all(Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-ordinary-amend-{}",p.vault_id))).unwrap();
+    }
 }
 
 #[test]

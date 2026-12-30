@@ -1007,8 +1007,10 @@ message CommitNote { string tree_id = 1; string oid = 2; string notes_tip = 3; s
 message ObjectMetadataQuery { string tree_id = 1; string oid = 2; }
 message ObjectMetadata { string tree_id = 1; string oid = 2; string object_type = 3; uint64 size = 4; }
 
-message BisectDraftQuery { string tree_id = 1; string good_oid = 2; string bad_oid = 3; repeated string skipped_oids = 4; }
-message BisectDraft { string tree_id = 1; string good_oid = 2; string bad_oid = 3; string candidate_oid = 4; uint32 count = 5; bool linear = 6; repeated string range_oids = 7; repeated string skipped_oids = 8; repeated string possible_oids = 9; bool ambiguous = 10; }
+message BisectDraftQuery { string tree_id = 1; string good_oid = 2; string bad_oid = 3; repeated string skipped_oids = 4; bool explicitly_review_save_scope = 5; }
+message BisectDraft { string tree_id = 1; string good_oid = 2; string bad_oid = 3; string candidate_oid = 4; uint32 count = 5; bool linear = 6; repeated string range_oids = 7; repeated string skipped_oids = 8; repeated string possible_oids = 9; bool ambiguous = 10;
+  bool explicitly_review_save_scope = 11; StagedList observed_staged_blockers = 12; OrdinaryBatchStatus observed_raw_blockers = 13;
+}
 
 message MergeConflictQuery {
   string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
@@ -1668,9 +1670,16 @@ message MaintenanceExpiryPreview {
 }
 
 message MaintenanceDiagnosticEntry { string name = 1; uint32 bytes = 2; string sha256 = 3; }
+// A statistics-only allowlist is not an anonymization certificate.
+// Unknown/absent values must never authorize direct sharing.
+enum MaintenanceDiagnosticPrivacy {
+  MAINTENANCE_DIAGNOSTIC_PRIVACY_UNSPECIFIED = 0;
+  DIAGNOSTIC_METADATA_REVIEW_REQUIRED = 1;
+}
 message MaintenanceDiagnosticArchive {
   string tree_id = 1; bytes data = 2; string sha256 = 3;
   repeated MaintenanceDiagnosticEntry entries = 4; bool stats_available = 5;
+  MaintenanceDiagnosticPrivacy privacy = 6; bool volume_free_observed = 7;
 }
 message MaintenanceIssueDraft { string tree_id = 1; string text = 2; string sha256 = 3; bool stats_available = 4; }
 
@@ -1726,9 +1735,10 @@ message MaintenanceTaskSimulation {
   uint32 generated_layers = 7; string result = 8;
 }
 
-message PatchExportQuery { string tree_id = 1; string base_oid = 2; string tip_oid = 3; bool cover_letter = 4; bool request_summary = 5; string remote_ref = 6; }
+message PatchExportQuery { string tree_id = 1; string base_oid = 2; string tip_oid = 3; bool cover_letter = 4; bool request_summary = 5; string remote_ref = 6; bool explicitly_read_local_receiver = 7; }
 message PatchMailFile { string name = 1; string subject = 2; string author = 3; bytes data = 4; bool cover = 5; bool embedded_addresses = 6; string status = 7; repeated string recipient_hints = 8; }
-message PatchExportResult { PatchExportQuery query = 1; repeated PatchMailFile files = 2; string summary = 3; string observed_remote_oid = 4; bool local_tracking_matches = 5; }
+enum PatchReceiverState { PATCH_RECEIVER_NOT_REQUESTED = 0; PATCH_RECEIVER_UNKNOWN = 1; PATCH_RECEIVER_ABSENT = 2; PATCH_RECEIVER_MISMATCH = 3; PATCH_RECEIVER_MATCH = 4; }
+message PatchExportResult { PatchExportQuery query = 1; repeated PatchMailFile files = 2; string summary = 3; string observed_remote_oid = 4; bool local_tracking_matches = 5; PatchReceiverState receiver_state = 6; string receiver_main_oid = 7; int64 receiver_observed_unix_ms = 8; }
 enum PatchInputMode { PATCH_INPUT_UNSPECIFIED = 0; PATCH_APPLY_CHECK = 1; PATCH_MAIL_PARSE = 2; PATCH_MAIL_SPLIT = 3; PATCH_TRAILERS = 4; PATCH_STRIPSPACE = 5; PATCH_ID_INPUT = 6; PATCH_MAIL_IMPORT_CHECK = 7; }
 message PatchInputQuery { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; bytes input = 4; bool strip_comments = 5; }
 message PatchApplyRow { bytes path_key = 1; string display_path = 2; uint64 added = 3; uint64 deleted = 4; bool binary = 5; bool checked = 6; }
@@ -2626,7 +2636,7 @@ message OrdinaryFileDeleteRecheck { string tree_id=1; bytes plan_id=2; bool sour
 message OrdinaryFileDeleteCancelQuery { string tree_id=1; bytes plan_id=2; bytes receipt_digest=3; bool explicitly_cancel=4; }
 message OrdinaryFileDeleteCanceled { string tree_id=1; bytes plan_id=2; bool backup_retained=3; string cancel_relative_path=4; bool execution_allowed=5; }
 message OrdinaryBornPlanRequest { string tree_id=1; string expected_old_oid=2; repeated bytes changed_path_keys=3; string author_name=4; string author_email=5; string message=6; bool explicitly_all_staged_changes=7; bool explicitly_private_backup=8; bool explicitly_preserve_live=9; }
-message OrdinaryBornPlan { string tree_id=1; string vault_id=2; bytes plan_id=3; bytes receipt_digest=4; bytes challenge=5; string candidate_oid=6; string tree_oid=7; string expected_old_oid=8; string author=9; string message=10; bytes raw_index_digest=11; bool independently_restored=12; bool source_unchanged=13; bool publication_authorized=14; repeated OrdinaryFirstMember members=15; repeated bytes changed_path_keys=16; string amend_original_tree_oid=17; repeated string amend_preserved_parent_oids=18; bool amend_preserves_index=19; string stash_index_oid=20; bool stash_keeps_index=21; bool exact_fourth_verified=22; bytes kept_path=23; uint32 kept_mode=24; uint64 kept_bytes=25; }
+message OrdinaryBornPlan { string tree_id=1; string vault_id=2; bytes plan_id=3; bytes receipt_digest=4; bytes challenge=5; string candidate_oid=6; string tree_oid=7; string expected_old_oid=8; string author=9; string message=10; bytes raw_index_digest=11; bool independently_restored=12; bool source_unchanged=13; bool publication_authorized=14; repeated OrdinaryFirstMember members=15; repeated bytes changed_path_keys=16; string amend_original_tree_oid=17; repeated string amend_preserved_parent_oids=18; bool amend_preserves_index=19; string stash_index_oid=20; bool stash_keeps_index=21; bool exact_fourth_verified=22; bytes kept_path=23; uint32 kept_mode=24; uint64 kept_bytes=25; string amend_preserved_author_header=26; }
 message OrdinaryBornConfirmRequest { string tree_id=1; string vault_id=2; bytes plan_id=3; bytes receipt_digest=4; bytes challenge=5; string expected_old_oid=6; bool explicitly_confirmed=7; }
 message OrdinaryBornRecoverRequest { string tree_id=1; string vault_id=2; }
 // GD037 strict same-tip existing local branch switch, no stash/content checkout.
@@ -2638,10 +2648,11 @@ message OrdinarySameTipSwitchConfirm { string tree_id=1; string target_name=2; s
 message OrdinarySameTipSwitchResult { OrdinarySameTipSwitchConfirm query=1; int64 task_id=2; string state=3; bool confirmed_switched=4; string verified_head_ref=5; string verified_oid=6; bool refs_index_worktree_objects_unchanged=7; bool post_switch_independent_restore=8; }
 
 // Bounded raw direct repository observation; not general semantic Git status.
-message OrdinaryBatchStatusQuery { string tree_id=1; string head_oid=2; bool explicitly_read_selected_repository=3; }
-message OrdinaryBatchStatus { string tree_id=1; string head_oid=2; uint32 tracked_count=3; uint32 staged_count=4; uint32 modified_count=5; uint32 missing_count=6; uint32 untracked_count=7; bool independently_rechecked=8; string object_format=9; }
+message OrdinaryBatchStatusQuery { string tree_id=1; string head_oid=2; bool explicitly_read_selected_repository=3; bool explicitly_list_blocking_paths=4; }
+message OrdinaryBatchStatus { string tree_id=1; string head_oid=2; uint32 tracked_count=3; uint32 staged_count=4; uint32 modified_count=5; uint32 missing_count=6; uint32 untracked_count=7; bool independently_rechecked=8; string object_format=9; repeated OrdinaryBatchStatusPath paths=10; }
+message OrdinaryBatchStatusPath { bytes path_key=1; string display_path=2; bool staged=3; bool modified=4; bool missing=5; bool untracked=6; }
 
-message OrdinaryAmendPlanRequest { string tree_id=1; string expected_old_oid=2; string author_name=3; string author_email=4; string message=5; bool explicitly_rewrite_message=6; bool explicitly_private_backup=7; bool explicitly_preserve_live=8; bool explicitly_preserve_index=9; }
+message OrdinaryAmendPlanRequest { string tree_id=1; string expected_old_oid=2; string author_name=3; string author_email=4; string message=5; bool explicitly_rewrite_message=6; bool explicitly_private_backup=7; bool explicitly_preserve_live=8; bool explicitly_preserve_index=9; bool explicitly_not_shared=10; }
 
 // GD019 direct-local exact-value list/preview. No write or authorization token.
 enum MaintenanceRegistrationOperation { MAINT_REG_UNSPECIFIED=0; MAINT_REG_LIST=1; MAINT_REG_REGISTER=2; MAINT_REG_REMOVE=3; }

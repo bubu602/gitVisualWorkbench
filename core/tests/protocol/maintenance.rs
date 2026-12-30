@@ -275,6 +275,7 @@ fn maintenance_diagnostic_archive_and_issue_draft_both_formats(){
         let before=snapshot(dir);
         let Reply::MaintenanceDiagnosticArchive(a)=c.call(archive())else{panic!("archive")};
         assert!(a.stats_available&&a.entries.len()==2&&a.data.starts_with(b"PK\x03\x04"));
+        assert_eq!(a.privacy,gitdock_core::pb::MaintenanceDiagnosticPrivacy::DiagnosticMetadataReviewRequired as i32);
         assert_eq!(a.sha256,format!("{:x}",Sha256::digest(&a.data)));
         let mut at=0;let mut content=String::new();
         for entry in &a.entries{
@@ -287,6 +288,8 @@ fn maintenance_diagnostic_archive_and_issue_draft_both_formats(){
             content.push_str(std::str::from_utf8(data).unwrap());at+=size;
         }
         assert_eq!(&a.data[at..at+4],b"PK\x01\x02");assert!(content.contains("\"stats_available\": true"));
+        assert!(content.contains("无法保证匿名化")&&content.contains("禁止直接分享")&&content.contains("architecture"));
+        assert_eq!(content.contains("\"observed_volume_free_bytes\""),a.volume_free_observed);
         assert!(!content.contains("fixture-secret")&&!content.contains("secret-fixture-message")&&!content.contains(&head)&&!content.contains(dir.to_str().unwrap()));
         let Reply::MaintenanceIssueDraft(draft)=c.call(issue())else{panic!("draft")};
         assert!(draft.stats_available&&draft.text.contains("Reproduction steps")&&!draft.text.contains("fixture-secret")&&!draft.text.contains(&head)&&!draft.text.contains(dir.to_str().unwrap()));
@@ -295,6 +298,7 @@ fn maintenance_diagnostic_archive_and_issue_draft_both_formats(){
         let before=snapshot(dir);
         let Reply::MaintenanceDiagnosticArchive(a)=c.call(archive())else{panic!("unavailable stats")};
         assert!(!a.stats_available&&!String::from_utf8_lossy(&a.data).contains("fixture-private-external-path"));
+        assert_eq!(a.privacy,gitdock_core::pb::MaintenanceDiagnosticPrivacy::DiagnosticMetadataReviewRequired as i32);
         let Reply::MaintenanceIssueDraft(d)=c.call(issue())else{panic!("unavailable draft")};
         assert!(!d.stats_available&&!d.text.contains("loose_objects")&&!d.text.contains("fixture-private-external-path"));assert_eq!(before,snapshot(dir));
     }

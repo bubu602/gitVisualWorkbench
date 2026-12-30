@@ -925,6 +925,48 @@ mod linux {
         assert!(check.unknown&&!check.completed&&check.pack_present_verified&&!check.index_present_verified&&check.task_id==terminal.task_id);
         assert_eq!(fs::read(&pack).unwrap(),exact);assert!(!index.exists());c.finish();
     }
+    #[test]
+    fn patch_request_gd088_actual_local_receiver_mismatch_even_when_tracking_matches_both_formats(){
+        use pb::PatchReceiverState as State;
+        let exe=exe();if !pin_matches(&exe){return;}
+        fn seal(root:&Path)->Vec<(PathBuf,Vec<u8>)>{
+            fn walk(root:&Path,path:&Path,out:&mut Vec<(PathBuf,Vec<u8>)>){
+                for e in fs::read_dir(path).unwrap(){let p=e.unwrap().path();if p.is_dir(){walk(root,&p,out);}else if p.is_file(){out.push((p.strip_prefix(root).unwrap().to_owned(),fs::read(p).unwrap()));}}
+            }let mut out=vec![];walk(root,root,&mut out);out.sort_by(|a,b|a.0.cmp(&b.0));out
+        }
+        for format in ["sha1","sha256"]{
+            let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(plan)=producer.call(7,prepare(format))else{panic!("actual controlled receiver")};
+            let fixture=Fixture::new(&plan);
+            assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&plan))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
+            let dir=tempfile::tempdir().unwrap();let p=dir.path();
+            git(&exe,p,&["init","-q","-b","main",&format!("--object-format={format}")]);
+            git(&exe,p,&["config","user.name","Fixture"]);git(&exe,p,&["config","user.email","fixture@example.invalid"]);
+            fs::write(p.join("f"),b"base\n").unwrap();git(&exe,p,&["add","f"]);git(&exe,p,&["commit","-qm","base"]);
+            let base=String::from_utf8(git(&exe,p,&["rev-parse","HEAD"])).unwrap().trim().to_owned();
+            fs::write(p.join("f"),b"expected unpublished tip\n").unwrap();git(&exe,p,&["commit","-qam","expected update"]);
+            let tip=String::from_utf8(git(&exe,p,&["rev-parse","HEAD"])).unwrap().trim().to_owned();assert_ne!(tip,plan.candidate_oid);
+            git(&exe,p,&["remote","add","origin",&format!("file://{}",fixture.receiver().display())]);
+            // Local record says expected published; actual native receiver
+            // deliberately has the different independently verified commit.
+            git(&exe,p,&["update-ref","refs/remotes/origin/main",&tip]);
+            let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(3,Action::Open(pb::Open{directory:p.to_str().unwrap().into(),trusted:true}))else{panic!("open")};
+            let before=seal(p);let receiver_before=seal(&fixture.receiver());
+            let q=pb::PatchExportQuery{tree_id:r.tree_id.clone(),base_oid:base,tip_oid:tip.clone(),request_summary:true,remote_ref:"refs/remotes/origin/main".into(),..Default::default()};
+            let Reply::PatchExport(v)=c.call(4,Action::PatchExport(q.clone()))else{panic!("unconsented local summary")};
+            assert_eq!(v.receiver_state,State::PatchReceiverNotRequested as i32);assert!(v.receiver_main_oid.is_empty());assert!(v.local_tracking_matches);
+            assert!(v.summary.contains("DRAFT ONLY:")&&!v.summary.contains("Local controlled receiver main:"));
+            let q=pb::PatchExportQuery{explicitly_read_local_receiver:true,..q};
+            let reply=c.call(5,Action::PatchExport(q.clone()));let Reply::PatchExport(v)=reply else{panic!("actual controlled receiver mismatch: {reply:?}")};
+            assert_eq!(v.query,Some(q.clone()));assert_eq!(v.receiver_state,State::PatchReceiverMismatch as i32);assert_eq!(v.receiver_main_oid,plan.candidate_oid);assert!(v.receiver_observed_unix_ms>0);
+            assert!(v.local_tracking_matches);assert_eq!(v.observed_remote_oid,tip);assert!(v.files.is_empty());
+            assert!(v.summary.contains(&format!("MISMATCH: observed {}",plan.candidate_oid))&&v.summary.contains("not ready to send")&&v.summary.contains("expected update"));
+            assert!(!v.summary.contains("file://")&&!v.summary.contains(&fixture.0.to_string_lossy().to_string()));assert_eq!(fixture.tip().as_deref(),Some(plan.candidate_oid.as_str()));
+            assert_eq!(seal(p),before);assert_eq!(seal(&fixture.receiver()),receiver_before);
+            assert!(matches!(c.call(6,Action::PatchExport(pb::PatchExportQuery{remote_ref:"refs/remotes/origin/other".into(),..q.clone()})),Reply::Failure(f) if f.code==pb::ErrorCode::InvalidRequest as i32));
+            assert!(matches!(c.call(6,Action::PatchExport(pb::PatchExportQuery{tree_id:"wrong".into(),..q.clone()})),Reply::Failure(f) if f.code==pb::ErrorCode::StaleContext as i32));
+            assert_eq!(seal(p),before);assert_eq!(seal(&fixture.receiver()),receiver_before);c.finish();
+        }
+    }
     struct Fixture(PathBuf);
     impl Fixture{
         fn new(p:&pb::OwnedRemotePlan)->Self{

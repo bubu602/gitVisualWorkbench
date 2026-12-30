@@ -87,7 +87,7 @@ MaintenancePublishResult publishMaintenanceFile(const QString &directory,const Q
     return {target,QObject::tr("已生成本机文件并读回校验：%1\nSHA-256: %2").arg(visiblePath(target),maintenanceDigest(data)),true};
 }
 bool verifyMaintenanceManifest(const gitdock::v1::MaintenanceDiagnosticArchive &a,const QByteArray &raw){
-    if(raw.size()>64*1024||raw.isEmpty()||maintenanceDigest(raw)!=qs(a.sha256())||a.entries_size()!=2)return false;
+    if(a.privacy()!=gitdock::v1::DIAGNOSTIC_METADATA_REVIEW_REQUIRED||raw.size()>64*1024||raw.isEmpty()||maintenanceDigest(raw)!=qs(a.sha256())||a.entries_size()!=2)return false;
     qsizetype at=0;QSet<QString> names;
     for(const auto &entry:a.entries()){
         const QString name=qs(entry.name());if((name!="summary.json"&&name!="README.txt")||names.contains(name)||at+30>raw.size())return false;names.insert(name);
@@ -111,7 +111,11 @@ void MainWindow::showMaintenanceDiagnosticArchive(const gitdock::v1::Maintenance
     l->addWidget(label(tr("报告标识")));auto *id=new QLineEdit("diagnostic");id->setObjectName("maintenanceDiagnosticId");l->addWidget(id);
     l->addWidget(label(tr("采集范围：GitDock 统计模式")));
     auto *full=new QCheckBox(tr("包含完整元数据（不可用）"));full->setEnabled(false);l->addWidget(full);
-    l->addWidget(label(tr("不采集原始 git diagnose、路径、对象标识、配置、日志或身份。统计量和版本仍可能敏感；不自动分享或上传。")));l->addStretch();
+    l->addWidget(label(tr("不采集原始 git diagnose、路径、对象标识、配置、日志或身份。")));
+    auto *risk=label(tr("隐私风险：无法保证匿名化或彻底清除敏感信息。平台、架构、对象格式和数字版本可能识别环境。"));
+    risk->setObjectName("maintenanceDiagnosticPrivacyRisk");risk->setTextFormat(Qt::PlainText);risk->setWordWrap(true);l->addWidget(risk);
+    auto *observed=label(tr("本次统计：%1；卷可用空间：%2。").arg(archive.stats_available()?tr("包含对象数量及大小"):tr("不可用（未填零）"),archive.volume_free_observed()?tr("已包含"):tr("未包含")));observed->setObjectName("maintenanceDiagnosticObservedMetadata");observed->setWordWrap(true);l->addWidget(observed);
+    auto *share=button(tr("直接分享 / 上传（已禁用）"));share->setObjectName("maintenanceDiagnosticShare");share->setEnabled(false);share->setToolTip(tr("没有匿名化保证或分享授权；仅允许保存到本机。"));l->addWidget(share);l->addStretch();
     auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
     r->addWidget(label(tr("诊断包清单"),"section"));
     auto *table=new QTableWidget(archive.entries_size(),3);table->setObjectName("maintenanceDiagnosticManifest");r->addWidget(table);

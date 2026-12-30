@@ -2727,3 +2727,6 @@ mod merge_review_boundaries;
 
 #[path = "protocol/patch_trailer_boundaries.rs"]
 mod patch_trailer_boundaries;
+
+#[path = "protocol/mailmap_request_boundaries.rs"]
+mod mailmap_request_boundaries;

@@ -23,7 +23,7 @@ fn parent(raw:&[u8],old:&CommitStamp,candidate:&CommitStamp)->Result<()>{
         candidate.message_digest!=Key(Sha256::digest(&raw[n+2..]).into()){return Err(Error::Unverified);}Ok(())
 }
 /// Strict amend profile: unsigned, direct root or one-parent commit, exact
-/// same tree and exact parent bytes. Explicit identity may replace old author.
+/// same tree, exact parent bytes and exact original author identity/date.
 pub(crate) fn amend_parents(raw:&[u8],stamp:&CommitStamp)->Result<Vec<u8>>{
     if raw.len()>16*1024*1024||stamp.parents>1||stamp.payload_digest!=Key(Sha256::digest(raw).into()){return Err(Error::Unverified);}
     let n=raw.windows(2).position(|v|v==b"\n\n").ok_or(Error::Unverified)?;
@@ -40,9 +40,27 @@ pub(crate) fn amend_parents(raw:&[u8],stamp:&CommitStamp)->Result<Vec<u8>>{
     if !lines.next().is_some_and(|x|x.starts_with(b"author "))||!lines.next().is_some_and(|x|x.starts_with(b"committer "))||lines.next().is_some(){return Err(Error::Unsupported);}
     Ok(parent)
 }
+/// Keep the byte-exact original author header, including timestamp and offset.
+pub(crate) fn amend_author<'a>(raw:&'a [u8],stamp:&CommitStamp)->Result<&'a str>{
+    amend_parents(raw,stamp)?;
+    let n=raw.windows(2).position(|v|v==b"\n\n").ok_or(Error::Unverified)?;
+    let line=raw[..n].split(|b|*b==b'\n').nth(1+stamp.parents as usize).ok_or(Error::Unverified)?;
+    let text=std::str::from_utf8(line).map_err(|_|Error::Unsupported)?;
+    if text.len()>512||text.chars().any(char::is_control){return Err(Error::Unsupported);}
+    let value=text.strip_prefix("author ").ok_or(Error::Unverified)?;
+    let (identity,date)=value.rsplit_once("> ").ok_or(Error::Unsupported)?;
+    let (name,email)=identity.split_once(" <").ok_or(Error::Unsupported)?;
+    if name.is_empty()||name.trim()!=name||email.is_empty()||name.contains(['<','>'])||email.contains(['<','>',' ']){return Err(Error::Unsupported);}
+    let (secs,zone)=date.split_once(' ').ok_or(Error::Unsupported)?;
+    if secs.is_empty()||!secs.bytes().all(|b|b.is_ascii_digit())||secs.parse::<u64>().is_err()||
+        zone.len()!=5||!matches!(zone.as_bytes()[0],b'+'|b'-')||!zone.as_bytes()[1..].iter().all(u8::is_ascii_digit)||
+        &zone[1..3]>"23"||&zone[3..5]>"59"{return Err(Error::Unsupported);}
+    Ok(text)
+}
 pub(crate) fn verify_amend(old_raw:&[u8],old:&CommitStamp,candidate_raw:&[u8],candidate:&CommitStamp)->Result<()>{
     if old.tree_oid!=candidate.tree_oid||old.parents!=candidate.parents||old.oid==candidate.oid||old.message_digest==candidate.message_digest||
-        amend_parents(old_raw,old)?!=amend_parents(candidate_raw,candidate)?{return Err(Error::Unverified);}
+        amend_parents(old_raw,old)?!=amend_parents(candidate_raw,candidate)?||
+        amend_author(old_raw,old)?!=amend_author(candidate_raw,candidate)?{return Err(Error::Unverified);}
     Ok(())
 }
 /// Validate the native two-parent tracked-only stash and its native index

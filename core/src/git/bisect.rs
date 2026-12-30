@@ -61,6 +61,32 @@ impl Git {
         }
         check(self.query(&ctx.cwd, &["rev-parse","--is-shallow-repository"], &cancel).await?)?;
         self.check_context(ctx, &q.tree_id, &cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
-        Ok(BisectDraft { tree_id:q.tree_id.clone(), good_oid:q.good_oid.clone(), bad_oid:q.bad_oid.clone(), candidate_oid, count, linear,range_oids,skipped_oids:q.skipped_oids.clone(),possible_oids,ambiguous })
+        let (observed_staged_blockers,observed_raw_blockers)=if q.explicitly_review_save_scope {
+            if !q.skipped_oids.is_empty(){return Err(invalid());}
+            let cap=match Box::pin(self.capture_staged(ctx,&q.tree_id,cancel.clone())).await{
+                Ok(v)=>Some(v),
+                Err(e) if matches!(ErrorCode::try_from(e.code),Ok(ErrorCode::Canceled|ErrorCode::StaleContext))=>return Err(e),
+                Err(_)=>None,
+            };
+            // Only the explicit save-scope review may invoke the existing
+            // narrow attested ordinary raw scan. Other platforms/profiles
+            // retain an independently observed index-only blocker list.
+            let raw=match Box::pin(self.ordinary_batch_status(ctx,&crate::pb::OrdinaryBatchStatusQuery{
+                tree_id:q.tree_id.clone(),head_oid:ctx.repo.head_oid.clone(),explicitly_read_selected_repository:true,explicitly_list_blocking_paths:true},cancel.clone())).await{
+                Ok(v)=>Some(v),
+                Err(e) if matches!(ErrorCode::try_from(e.code),Ok(ErrorCode::Canceled|ErrorCode::StaleContext))=>return Err(e),
+                Err(_)=>None,
+            };
+            if let Some(ref cap)=cap{Box::pin(self.verify_staged_capture(ctx,cap,&cancel)).await?;}
+            if let (Some(cap),Some(raw))=(&cap,&raw){
+                let staged=cap.list.files.iter().map(|f|&f.path_key).collect::<HashSet<_>>();
+                let actual=raw.paths.iter().filter(|p|p.staged).map(|p|&p.path_key).collect::<HashSet<_>>();
+                if staged!=actual{return Err(failure(ErrorCode::StaleContext,"工作区阻塞文件观察不一致；请重新核对"));}
+            }
+            (cap.map(|v|v.list),raw)
+        }else{(None,None)};
+        self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+        Ok(BisectDraft { tree_id:q.tree_id.clone(), good_oid:q.good_oid.clone(), bad_oid:q.bad_oid.clone(), candidate_oid, count, linear,range_oids,skipped_oids:q.skipped_oids.clone(),possible_oids,ambiguous,
+            explicitly_review_save_scope:q.explicitly_review_save_scope,observed_staged_blockers,observed_raw_blockers })
     }
 }

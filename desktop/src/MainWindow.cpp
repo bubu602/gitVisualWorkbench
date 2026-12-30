@@ -12,6 +12,7 @@
 #include "OwnedUpstreamDialog.h"
 #include "WorktreePreviewPane.h"
 #include <QApplication>
+#include <QMap>
 #include <QShortcut>
 #include <QAction>
 #include <QStyleOption>
@@ -3380,11 +3381,13 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         }
         if(!responseMatched&&(kind==Kind::Mailmap && r.has_mailmap())) {responseMatched=true;
             const auto &v=r.mailmap();const auto &q=finished.request.mailmap();
-            if(!v.has_query()||v.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||v.mapped()!=(v.normalized()!=q.identity())){offline(tr("身份映射响应不一致"));return;}
+            const auto len=repo_.object_format()=="sha256"?64u:40u;const auto &blob=v.mailmap_blob();
+            if(!v.has_query()||v.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||v.mapped()!=(v.normalized()!=q.identity())||
+                (v.mapped()&&blob.empty())||(!blob.empty()&&(blob.size()!=len||blob.find_first_not_of("0123456789abcdef")!=std::string::npos||blob.find_first_not_of('0')==std::string::npos))){offline(tr("身份映射响应不一致"));return;}
             if(pages_->currentWidget()==historyPage_&&detailOid_==qs(q.oid())){
                 QDialog dlg(this);dlg.setWindowTitle(tr("作者身份映射结果"));auto *l=column(&dlg);
-                auto *state=label(v.mailmap_blob().empty()?tr("固定提交无 .mailmap；保留原身份"):v.mapped()?tr("已映射"):tr("未映射；保留原身份"));state->setObjectName("mailmapStatus");l->addWidget(state);
-                auto *source=label(tr("固定提交：%1\n.mailmap 对象：%2").arg(qs(q.oid()),qs(v.mailmap_blob())));source->setTextFormat(Qt::PlainText);l->addWidget(source);
+                auto *state=label(v.mailmap_blob().empty()?tr("未映射；固定提交无 .mailmap，保留原身份"):v.mapped()?tr("已映射"):tr("未映射（未观察到规范化变化）；保留原身份"));state->setObjectName("mailmapStatus");state->setTextFormat(Qt::PlainText);l->addWidget(state);
+                auto *source=label(tr("固定提交：%1\n.mailmap 对象：%2").arg(qs(q.oid()),qs(v.mailmap_blob())));source->setObjectName("mailmapSource");source->setTextFormat(Qt::PlainText);l->addWidget(source);
                 auto *table=new QTableWidget(1,2,&dlg);table->setObjectName("mailmapResults");table->setHorizontalHeaderLabels({tr("原身份"),tr("规范身份")});table->setItem(0,0,new QTableWidgetItem(qs(q.identity())));table->setItem(0,1,new QTableWidgetItem(qs(v.normalized())));table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);l->addWidget(table);
                 auto *close=new QDialogButtonBox(QDialogButtonBox::Close,&dlg);l->addWidget(close);connect(close,&QDialogButtonBox::rejected,&dlg,&QDialog::reject);dlg.resize(800,320);dlg.exec();
             }
@@ -3607,9 +3610,14 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         if(!responseMatched&&(kind==Kind::ObjectMetadata&&r.has_object_metadata()&&r.object_metadata().tree_id()==repo_.tree_id()&&r.object_metadata().oid()==finished.request.object_metadata().oid())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showObjectMetadata(r.object_metadata());
         }
-        if(!responseMatched&&(kind==Kind::BisectDraft && r.has_bisect_draft() && r.bisect_draft().tree_id()==repo_.tree_id() &&
+        if(!responseMatched&&((kind==Kind::BisectDraft||kind==Kind::BisectBoundaryReview) && r.has_bisect_draft() && r.bisect_draft().tree_id()==repo_.tree_id() &&
+                  r.bisect_draft().explicitly_review_save_scope()==(kind==Kind::BisectBoundaryReview)&&
+                  r.bisect_draft().explicitly_review_save_scope()==finished.request.bisect_draft().explicitly_review_save_scope()&&
                   r.bisect_draft().good_oid()==finished.request.bisect_draft().good_oid() && r.bisect_draft().bad_oid()==finished.request.bisect_draft().bad_oid()&&r.bisect_draft().skipped_oids_size()==finished.request.bisect_draft().skipped_oids_size()&&std::equal(r.bisect_draft().skipped_oids().begin(),r.bisect_draft().skipped_oids().end(),finished.request.bisect_draft().skipped_oids().begin()))){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_)showBisectDraft(r.bisect_draft());
+            if(!cancellationRequested&&pages_->currentWidget()==historyPage_){
+                if(kind==Kind::BisectBoundaryReview)showBisectBoundary(&r.bisect_draft());
+                else showBisectDraft(r.bisect_draft());
+            }
         }
         if(!responseMatched&&((kind==Kind::CherryPickPreview&&r.has_cherry_pick_preview())||
                   (kind==Kind::RevertPreview&&r.has_revert_preview()))){responseMatched=true;
@@ -4916,9 +4924,16 @@ void MainWindow::showSubmodules(const gitdock::v1::SubmoduleList &list,const QBy
 void MainWindow::startBisectDraft(){
     if(!hasRepo_||active_||repo_.shallow())return;
     leavePreview();pages_->setCurrentWidget(historyPage_);
-    const auto tree=repo_.tree_id();const auto selectedGeneration=generation_;
+    const auto tree=repo_.tree_id();
     if(bisectSessions_.contains(qs(tree))){gitdock::v1::Request r;*r.mutable_bisect_draft()=bisectSessions_.value(qs(tree));queue({Kind::BisectDraft,std::move(r)});return;}
-    QDialog dialog(this);dialog.setWindowTitle(tr("二分定位：选择边界"));dialog.resize(960,520);
+    showBisectBoundary();
+}
+void MainWindow::showBisectBoundary(const gitdock::v1::BisectDraft *review){
+    const auto tree=repo_.tree_id();const auto selectedGeneration=generation_;
+    if(!hasRepo_||active_||pages_->currentWidget()!=historyPage_)return;
+    if(review&&(!review->explicitly_review_save_scope()||review->tree_id()!=tree||!bisectBoundary_||bisectBoundaryGeneration_!=selectedGeneration||
+        review->good_oid()!=bisectBoundary_->good_oid()||review->bad_oid()!=bisectBoundary_->bad_oid()))return;
+    QDialog dialog(this);dialog.setWindowTitle(tr("二分定位：选择边界"));dialog.resize(review?1080:960,review?700:520);
     auto *layout=column(&dialog,20);
     layout->addWidget(label(tr("从已加载历史或固定分支尖端选择两个不同提交。正常提交必须是异常提交的祖先。")));
     auto *good=new QComboBox(&dialog);auto *bad=new QComboBox(&dialog);
@@ -4930,21 +4945,73 @@ void MainWindow::startBisectDraft(){
     add(repo_.head_oid(),tr("打开时 HEAD"));for(const auto &b:repo_.branches())add(b.oid(),qs(b.name()));
     if(good->count()<2){setStatus(tr("至少需要两个不同提交。请先加载提交历史。"));return;}
     good->setCurrentIndex(1);
+    if(bisectBoundary_&&bisectBoundaryGeneration_==selectedGeneration&&bisectBoundary_->tree_id()==tree){
+        const auto g=good->findData(qs(bisectBoundary_->good_oid())),b=bad->findData(qs(bisectBoundary_->bad_oid()));
+        if(g>=0&&b>=0){good->setCurrentIndex(g);bad->setCurrentIndex(b);}
+        else if(review){setStatus(tr("所选二分边界已不在当前历史中；请重新选择。"));return;}
+    }
     auto *columns=new QSplitter(Qt::Horizontal);columns->setObjectName("bisectBoundarySplit");auto *paramPane=new QWidget;auto *params=column(paramPane,14);params->addWidget(label(tr("参数配置 · git bisect"),"section"));
     params->addWidget(label(tr("已知异常（bad）")));bad->setObjectName("bisectBad");params->addWidget(bad);params->addWidget(label(tr("已知正常（good）")));good->setObjectName("bisectGood");params->addWidget(good);params->addStretch();columns->addWidget(paramPane);
     auto *protectionPane=new QWidget;auto *protection=column(protectionPane,14);protection->addWidget(label(tr("工作区保护与命令预览"),"section"));
-    protection->addWidget(label(tr("真实工作区是否干净、哪些文件需保存尚未核验。没有任何自动贮藏、检出或 Git bisect 会话启动。"),"info"));
+    auto *protectionState=label(tr("真实工作区是否干净、哪些文件需保存尚未核验。没有任何自动贮藏、检出或 Git bisect 会话启动。"),"info");protectionState->setObjectName("bisectProtectionState");protection->addWidget(protectionState);
+    auto *reviewFiles=button(tr("核对需保存的文件（只读）"));reviewFiles->setObjectName("bisectReviewFiles");reviewFiles->setToolTip(tr("先验证所选边界；单独核对实际索引，严格受支持范围另读取工作区，不贮藏、不检出。"));protection->addWidget(reviewFiles);
+    auto *blockers=new QTableWidget(0,2,&dialog);blockers->setObjectName("bisectBlockingFiles");blockers->setHorizontalHeaderLabels({tr("实际路径"),tr("阻塞原因")});blockers->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);blockers->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);blockers->setEditTriggers(QAbstractItemView::NoEditTriggers);blockers->setSelectionBehavior(QAbstractItemView::SelectRows);blockers->setMinimumHeight(150);protection->addWidget(blockers,1);blockers->hide();
+    QMap<QByteArray,QPair<QString,QStringList>> rows;
+    bool rawVerified=false,indexVerified=false,reviewValid=true,reviewCurrent=review!=nullptr;
+    const auto addRow=[&](const std::string &key,const std::string &name,const QStringList &reasons){
+        if(key.empty()||key.size()>4096||key.find('\0')!=std::string::npos||name.empty()||reasons.isEmpty()){reviewValid=false;return;}
+        const QByteArray id=QByteArray::fromStdString(key);if(rows.contains(id)){reviewValid=false;return;}
+        rows.insert(id,{qs(name),reasons});
+    };
+    if(review){
+        if(review->has_observed_staged_blockers()){
+            const auto &v=review->observed_staged_blockers();
+            indexVerified=v.tree_id()==tree&&v.head_oid()==repo_.head_oid()&&v.snapshot_id().size()==64&&v.snapshot_id().find_first_not_of("0123456789abcdef")==std::string::npos;
+            if(!indexVerified)reviewValid=false;
+        }
+        if(review->has_observed_raw_blockers()){
+            const auto &v=review->observed_raw_blockers();unsigned staged=0,modified=0,missing=0,untracked=0;
+            rawVerified=v.tree_id()==tree&&v.head_oid()==repo_.head_oid()&&v.object_format()==repo_.object_format()&&v.independently_rechecked()&&v.tracked_count()<=32&&v.untracked_count()<=128;
+            for(const auto &p:v.paths()){
+                QStringList reasons;if(p.staged()){++staged;reasons<<tr("已暂存");}if(p.modified()){++modified;reasons<<tr("未暂存修改");}if(p.missing()){++missing;reasons<<tr("工作文件缺失");}if(p.untracked()){++untracked;reasons<<tr("未跟踪");}
+                addRow(p.path_key(),p.display_path(),reasons);
+            }
+            if(!rawVerified||staged!=v.staged_count()||modified!=v.modified_count()||missing!=v.missing_count()||untracked!=v.untracked_count()||modified+missing>v.tracked_count())reviewValid=false;
+        }else if(indexVerified){
+            for(const auto &p:review->observed_staged_blockers().files())addRow(p.path_key(),p.display_path(),{tr("已暂存")});
+        }
+        if(!reviewValid){offline(tr("二分工作区阻塞证据不一致，请重新打开仓库。"));return;}
+        for(auto i=rows.cbegin();i!=rows.cend();++i){
+            const int row=blockers->rowCount();blockers->insertRow(row);auto *path=new QTableWidgetItem(i.value().first);path->setData(Qt::UserRole,i.key());path->setToolTip(i.value().first.toHtmlEscaped());blockers->setItem(row,0,path);blockers->setItem(row,1,new QTableWidgetItem(i.value().second.join(tr("、"))));
+        }
+        blockers->show();
+        protectionState->setText(!rows.isEmpty()?tr("停在起点：观察到 %1 个阻塞路径。没有安全保存授权，未启动二分。%2").arg(rows.size()).arg(rawVerified?tr("严格原始范围已独立核对，忽略文件未检查。"):tr("仅已暂存范围已核对；未暂存与未跟踪状态仍未知。")):
+            rawVerified?tr("严格原始范围未观察到非忽略变更；忽略文件未检查，安全保存与实际启动仍未开放。"):
+            indexVerified?tr("索引未观察到暂存变更；未暂存与未跟踪仍未知。不能确认工作区干净或启动。"):
+            tr("实际工作区与索引无法在支持范围核对；状态未知。不能确认干净、保存或启动。"));
+    }
     auto *args=commandPreviewLabel({},"bisectCommandPreview");args->setMinimumHeight(72);auto *argsPane=commandPreviewPane(args,"bisectCommandPreviewScroll");protection->addWidget(argsPane);auto *copy=button(tr("仅复制命令"));copy->setObjectName("bisectCopyCommand");protection->addWidget(copy);
     auto *start=blocked(tr("贮藏并开始（尚未开放）"));start->setObjectName("bisectStartBlocked");protection->addStretch();columns->addWidget(protectionPane);columns->setSizes({470,430});layout->addWidget(columns,1);
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&dialog);buttons->addButton(start,QDialogButtonBox::ActionRole);auto *go=buttons->addButton(tr("计算候选提交"),QDialogButtonBox::AcceptRole);
-    auto update=[=]{const bool different=good->currentData()!=bad->currentData();go->setEnabled(different);copy->setEnabled(different);args->setText(different?QStringLiteral("git bisect start %1 %2").arg(bad->currentData().toString(),good->currentData().toString()):tr("请选择不同的边界。"));argsPane->horizontalScrollBar()->setValue(0);};
+    auto update=[=,&reviewCurrent]{const bool different=good->currentData()!=bad->currentData();go->setEnabled(different);copy->setEnabled(different);reviewFiles->setEnabled(different&&!repo_.bare());args->setText(different?QStringLiteral("git bisect start %1 %2").arg(bad->currentData().toString(),good->currentData().toString()):tr("请选择不同的边界。"));argsPane->horizontalScrollBar()->setValue(0);
+        if(reviewCurrent&&(good->currentData().toString()!=qs(review->good_oid())||bad->currentData().toString()!=qs(review->bad_oid()))){reviewCurrent=false;blockers->setRowCount(0);blockers->hide();protectionState->setText(tr("边界已变化；原阻塞观察已失效，请重新核对。未启动。"));}
+    };
+    bool inspect=false;connect(reviewFiles,&QPushButton::clicked,&dialog,[&]{if(reviewFiles->isEnabled()){inspect=true;dialog.accept();}});
     connect(copy,&QPushButton::clicked,&dialog,[=]{if(copy->isEnabled())QApplication::clipboard()->setText(args->text());});update();
     connect(good,&QComboBox::currentIndexChanged,&dialog,update);connect(bad,&QComboBox::currentIndexChanged,&dialog,update);
     connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
-    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||generation_!=selectedGeneration||pages_->currentWidget()!=historyPage_)return;
+    const bool accepted=dialog.exec()==QDialog::Accepted;
+    if(!hasRepo_||active_||repo_.tree_id()!=tree||generation_!=selectedGeneration||pages_->currentWidget()!=historyPage_)return;
+    if(good->currentData()==bad->currentData())return;
     gitdock::v1::Request r;auto *q=r.mutable_bisect_draft();q->set_tree_id(tree);
     q->set_good_oid(utf8(good->currentData().toString()));q->set_bad_oid(utf8(bad->currentData().toString()));
-    queue({Kind::BisectDraft,std::move(r)});
+    bisectBoundary_=*q;bisectBoundaryGeneration_=selectedGeneration;
+    if(!accepted)return;
+    q->set_explicitly_review_save_scope(inspect);
+    // queue() advances generation exactly once; retain the exact selected
+    // bounds only for this requested read-only blocker receipt.
+    if(inspect)bisectBoundaryGeneration_=generation_+1;
+    queue({inspect?Kind::BisectBoundaryReview:Kind::BisectDraft,std::move(r)});
 }
 void MainWindow::showBisectDraft(const gitdock::v1::BisectDraft &d){
     const auto id=qs(d.candidate_oid());const int len=repo_.object_format()=="sha256"?64:40;

@@ -19,7 +19,10 @@ void MainWindow::queryPatchExport(bool summary){
     auto *base=new QLineEdit(baseOid_,&d);base->setObjectName("patchExportBase");auto *tip=new QLineEdit(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_,&d);tip->setObjectName("patchExportTip");
     l->addWidget(label(tr("范围起点（完整提交 ID，排除自身）")));l->addWidget(base);l->addWidget(label(tr("终点（完整提交 ID）")));l->addWidget(tip);
     auto *cover=new QCheckBox(tr("包含封面（草稿身份占位，不可直接发送）"),&d);cover->setChecked(true);l->addWidget(cover);cover->setVisible(!summary);
-    auto *ref=new QLineEdit(&d);ref->setPlaceholderText("refs/remotes/origin/branch");auto *refLabel=label(tr("本地远程跟踪引用（可选；不是服务器发布确认）"));l->addWidget(refLabel);l->addWidget(ref);refLabel->setVisible(summary);ref->setVisible(summary);
+    auto *ref=new QLineEdit(&d);ref->setObjectName("patchRequestRemoteRef");ref->setPlaceholderText("refs/remotes/origin/main");auto *refLabel=label(tr("本地远程跟踪引用（可选；不是服务器发布确认）"));l->addWidget(refLabel);l->addWidget(ref);refLabel->setVisible(summary);ref->setVisible(summary);
+    auto *localRead=new QCheckBox(tr("明确同意只读核验所选已登记本地接收器的 main（不联网）"),&d);localRead->setObjectName("patchRequestLocalConsent");localRead->setVisible(summary);localRead->setEnabled(false);l->addWidget(localRead);
+    connect(ref,&QLineEdit::textChanged,&d,[localRead](const QString &s){localRead->setChecked(false);const QRegularExpression exact("^refs/remotes/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/main$");localRead->setEnabled(exact.match(s.trimmed()).hasMatch());});
+    for(auto *input:{base,tip})connect(input,&QLineEdit::textChanged,&d,[localRead]{localRead->setChecked(false);});
     l->addWidget(label(tr("至多8条线性提交。生成的补丁字节可包含真实作者邮箱和源代码，只有另存时写入你选择的新文件，不会自动发送。")));
     auto *b=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&d);
     b->button(QDialogButtonBox::Ok)->setText(summary?tr("生成本地摘要"):tr("生成本地清单"));b->button(QDialogButtonBox::Ok)->setProperty("primary",true);
@@ -27,7 +30,7 @@ void MainWindow::queryPatchExport(bool summary){
     l->addWidget(b);connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     const auto gen=generation_;const auto tree=repo_.tree_id();
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||gen!=generation_||tree!=repo_.tree_id()||pages_->currentWidget()!=historyPage_)return;
-    gitdock::v1::Request r;auto *q=r.mutable_patch_export();q->set_tree_id(tree);q->set_base_oid(utf8(base->text().trimmed()));q->set_tip_oid(utf8(tip->text().trimmed()));q->set_cover_letter(!summary&&cover->isChecked());q->set_request_summary(summary);if(summary)q->set_remote_ref(utf8(ref->text().trimmed()));queue({Kind::PatchExport,std::move(r)});
+    gitdock::v1::Request r;auto *q=r.mutable_patch_export();q->set_tree_id(tree);q->set_base_oid(utf8(base->text().trimmed()));q->set_tip_oid(utf8(tip->text().trimmed()));q->set_cover_letter(!summary&&cover->isChecked());q->set_request_summary(summary);if(summary){q->set_remote_ref(utf8(ref->text().trimmed()));q->set_explicitly_read_local_receiver(localRead->isEnabled()&&localRead->isChecked());}queue({Kind::PatchExport,std::move(r)});
 }
 void MainWindow::queryPatchInput(int mode){
     if(!hasRepo_||active_)return;
@@ -190,16 +193,39 @@ void MainWindow::previewMailDelivery(const google::protobuf::RepeatedPtrField<gi
 void MainWindow::showPatchExport(const gitdock::v1::PatchExportQuery &q,const gitdock::v1::PatchExportResult &r){
     if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||!validPatchFiles(r.files())||r.summary().size()>32*1024||(q.request_summary()&&!r.files().empty())||(!q.request_summary()&&!r.summary().empty())){offline(tr("补丁生成响应不一致"));return;}
     if(pages_->currentWidget()!=historyPage_)return;
+    const auto len=repo_.object_format()=="sha256"?64u:40u;auto valid=[len](const std::string &oid){return oid.size()==len&&oid.find_first_not_of("0123456789abcdef")==std::string::npos&&oid.find_first_not_of('0')!=std::string::npos;};
+    const auto receiver=r.receiver_state();const bool actual=receiver==gitdock::v1::PATCH_RECEIVER_MATCH||receiver==gitdock::v1::PATCH_RECEIVER_MISMATCH;
+    if((!r.observed_remote_oid().empty()&&!valid(r.observed_remote_oid()))||
+        r.local_tracking_matches()!=(!r.observed_remote_oid().empty()&&r.observed_remote_oid()==q.tip_oid())||
+        (q.remote_ref().empty()&&!r.observed_remote_oid().empty())||
+        (!q.explicitly_read_local_receiver()&&(receiver!=gitdock::v1::PATCH_RECEIVER_NOT_REQUESTED||!r.receiver_main_oid().empty()))||
+        (q.explicitly_read_local_receiver()&&(!q.request_summary()||q.remote_ref().empty()||
+            (receiver!=gitdock::v1::PATCH_RECEIVER_UNKNOWN&&receiver!=gitdock::v1::PATCH_RECEIVER_ABSENT&&!actual)))||
+        ((actual||receiver==gitdock::v1::PATCH_RECEIVER_ABSENT)?r.receiver_observed_unix_ms()<=0:r.receiver_observed_unix_ms()!=0)||
+        (actual?(!valid(r.receiver_main_oid())||((receiver==gitdock::v1::PATCH_RECEIVER_MATCH)!=(r.receiver_main_oid()==q.tip_oid()))):!r.receiver_main_oid().empty())||
+        (q.request_summary()&&r.summary().find("DRAFT ONLY:") == std::string::npos)){offline(tr("合入请求接收器观测不一致"));return;}
     QDialog d(this);d.resize(950,560);d.setWindowTitle(q.request_summary()?tr("本地合入请求草稿"):tr("生成补丁系列"));auto *l=column(&d);
     auto *range=label(q.request_summary()?tr("固定范围：%1..%2。仅本地产生，不发送、上传或联网。").arg(qs(q.base_oid()),qs(q.tip_oid())):
         tr("固定范围（排除起点）\n起点：%1\n终点：%2").arg(qs(q.base_oid()),qs(q.tip_oid())));
     range->setToolTip(range->text());l->addWidget(range);
     auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);b->button(QDialogButtonBox::Close)->setText(tr("关闭"));connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     if(q.request_summary()){
-        l->addWidget(label(q.remote_ref().empty()?tr("未选择跟踪引用；远程发布状态未知。"):r.local_tracking_matches()?tr("本地跟踪引用与尖端匹配；真实远程发布状态仍未知。"):tr("本地跟踪引用未找到或与尖端不一致；草稿不能直接发送。")));
+        auto *tracking=label(q.remote_ref().empty()?tr("未选择跟踪引用；远程发布状态未知。"):tr("本地跟踪引用：%1\n期望尖端：%2\n本地观察：%3 · %4").arg(qs(q.remote_ref()),qs(q.tip_oid()),r.observed_remote_oid().empty()?tr("未确认"):qs(r.observed_remote_oid()),r.local_tracking_matches()?tr("匹配（本地记录）"):tr("未找到或不一致")));
+        tracking->setObjectName("patchRequestTracking");tracking->setTextFormat(Qt::PlainText);l->addWidget(tracking);
+        QString observed;
+        switch(receiver){
+        case gitdock::v1::PATCH_RECEIVER_MATCH:observed=tr("已核验本地接收器 main 与期望尖端匹配：%1。").arg(qs(r.receiver_main_oid()));break;
+        case gitdock::v1::PATCH_RECEIVER_MISMATCH:observed=tr("已核验本地接收器 main 与期望尖端不一致：%1。未发布期望尖端。").arg(qs(r.receiver_main_oid()));break;
+        case gitdock::v1::PATCH_RECEIVER_ABSENT:observed=tr("已核验本地接收器尚无 main；未发布期望尖端。");break;
+        case gitdock::v1::PATCH_RECEIVER_UNKNOWN:observed=tr("所选接收器未通过核验；实际尖端未知，不能视为不存在。");break;
+        default:observed=tr("未授权读取本地接收器；实际尖端未知。");break;
+        }
+        if(r.receiver_observed_unix_ms()>0)observed+=tr("\n本地观测时间：%1").arg(QDateTime::fromMSecsSinceEpoch(r.receiver_observed_unix_ms(),Qt::UTC).toLocalTime().toString(Qt::ISODate));
+        auto *receiverStatus=label(observed+tr("\n真实网络远程发布状态未知。仅供本地草稿，不可直接发送。"),"info");receiverStatus->setObjectName("patchRequestReceiver");receiverStatus->setTextFormat(Qt::PlainText);l->addWidget(receiverStatus);
+        auto *send=blocked(tr("发送请求（未开放）"));send->setObjectName("patchRequestSendBlocked");l->addWidget(send);
         // The widget is dialog-owned, but this block-local pointer variable
         // dies before d.exec(). The click happens later: retain its value.
-        auto *edit=new QTextEdit(&d);edit->setPlainText(qs(r.summary()));l->addWidget(edit);auto *copy=button(tr("复制可编辑请求摘要"));connect(copy,&QPushButton::clicked,&d,[edit]{QApplication::clipboard()->setText(edit->toPlainText());});l->addWidget(copy);l->addWidget(b);
+        auto *edit=new QTextEdit(&d);edit->setObjectName("patchRequestSummary");edit->setPlainText(qs(r.summary()));l->addWidget(edit);auto *copy=button(tr("复制可编辑请求摘要"));connect(copy,&QPushButton::clicked,&d,[edit]{QApplication::clipboard()->setText(edit->toPlainText());});l->addWidget(copy);l->addWidget(b);
     }else{
         auto *heading=new QHBoxLayout;heading->addWidget(label(tr("输出清单"),"title"));heading->addWidget(label(QString::number(r.files_size()),"info"));heading->addStretch();heading->addWidget(label(tr("本地候选 · 不联网"),"info"));l->addLayout(heading);
         auto *t=new QTableWidget(r.files_size(),4,&d);t->setObjectName("patchExportRows");t->setHorizontalHeaderLabels({tr("文件名"),tr("主题"),tr("类型"),tr("字节")});

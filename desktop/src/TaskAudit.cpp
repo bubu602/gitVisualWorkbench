@@ -94,8 +94,9 @@ bool verifiedBornPlanShape(const gitdock::v1::OrdinaryBornPlan &v,bool amend=fal
            v.stash_index_oid()==v.candidate_oid()||v.stash_index_oid()==v.expected_old_oid()||v.changed_path_keys_size()<1||
            v.amend_preserves_index()||!v.amend_original_tree_oid().empty()||v.amend_preserved_parent_oids_size()!=0)return false;
     }else if(v.stash_keeps_index()||!v.stash_index_oid().empty())return false;
+    if(!amend&&!v.amend_preserved_author_header().empty())return false;
     if(amend){
-        if(!v.amend_preserves_index()||v.amend_original_tree_oid()!=v.tree_oid()||
+        if(v.amend_preserved_author_header().rfind("author ",0)!=0||v.amend_preserved_author_header().size()>512||!v.amend_preserves_index()||v.amend_original_tree_oid()!=v.tree_oid()||
            v.amend_preserved_parent_oids_size()>1||v.changed_path_keys_size()!=0||
            (v.amend_preserved_parent_oids_size()==1&&(!validBornOid(v.amend_preserved_parent_oids(0))||
             v.amend_preserved_parent_oids(0).size()!=width)))return false;

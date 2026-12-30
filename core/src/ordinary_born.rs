@@ -169,7 +169,7 @@ impl OrdinaryBornSession{
         tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,q,generation,Profile::Born,None,c)).await.map_err(|_|bad())?
     }
     pub async fn prepare_amend(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryAmendPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{
-        if !q.explicitly_rewrite_message||!q.explicitly_preserve_index{return Err(od());}
+        if !q.explicitly_rewrite_message||!q.explicitly_preserve_index||!q.explicitly_not_shared{return Err(od());}
         let q=pb::OrdinaryBornPlanRequest{tree_id:q.tree_id,expected_old_oid:q.expected_old_oid,changed_path_keys:Vec::new(),author_name:q.author_name,author_email:q.author_email,message:q.message,explicitly_all_staged_changes:false,explicitly_private_backup:q.explicitly_private_backup,explicitly_preserve_live:q.explicitly_preserve_live};
         tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,q,generation,Profile::Amend,None,c)).await.map_err(|_|bad())?
     }
@@ -255,10 +255,12 @@ impl OrdinaryBornSession{
             (String::from_utf8(old.tree_oid.clone()).map_err(|_|bad())?,String::from_utf8(parents).map_err(|_|bad())?,Some(raw))
         }else{(staged_tree.clone(),format!("parent {old_oid}\n"),None)};
         let time=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|bad())?.as_secs();
-        let raw=format!("tree {tree}\n{parent}author {author} {time} +0000\ncommitter {author} {time} +0000\n\n{}",q.message).into_bytes();
+        let author_header=if let Some(raw)=&old_raw{bc::amend_author(raw,&old).map_err(map)?.to_owned()}else{format!("author {author} {time} +0000")};
+        let raw=format!("tree {tree}\n{parent}{author_header}\ncommitter {author} {time} +0000\n\n{}",q.message).into_bytes();
         let next=line(n.run(&candidate_path,&["hash-object","-w","-t","commit","--stdin"],Some(&raw),&c)?)?;
         if n.run(&candidate_path,&["cat-file","commit",&next],None,&c)?!=raw{return Err(bad());}
         let candidate=stamp(&n,&candidate_path,&next,&c)?;
+        if amend&&!absent_amend_object(&n,&source,&next,&c)?{return Err(od());}
             (tree,next,raw,old_raw,candidate,None)
         };
         // Existing complete old DAG is independently restored above. Export
@@ -303,8 +305,9 @@ impl OrdinaryBornSession{
             let p=bc::amend_parents(old_raw,&old).map_err(map)?;
             if p.is_empty(){Vec::new()}else{vec![String::from_utf8(p[7..p.len()-1].to_vec()).map_err(|_|bad())?]}
         }else{Vec::new()};
+        let amend_preserved_author_header=if let Some(raw)=&old_raw{bc::amend_author(raw,&old).map_err(map)?.to_owned()}else{String::new()};
         let p=pb::OrdinaryBornPlan{tree_id:q.tree_id,vault_id:id.clone(),plan_id:plan.0.to_vec(),receipt_digest:stored.digest.0.to_vec(),challenge:challenge.to_vec(),
-            candidate_oid:next,tree_oid:tree,expected_old_oid:old_oid,author,message:q.message,raw_index_digest:source.raw.0.to_vec(),
+            candidate_oid:next,tree_oid:tree,expected_old_oid:old_oid,author,message:q.message,amend_preserved_author_header,raw_index_digest:source.raw.0.to_vec(),
             independently_restored:true,source_unchanged:true,publication_authorized:true,members,amend_original_tree_oid:if amend{String::from_utf8(old.tree_oid.clone()).map_err(|_|bad())?}else{String::new()},amend_preserved_parent_oids:amend_parent_oids,amend_preserves_index:amend,stash_index_oid:if let Some((index,_))=&stash_index{String::from_utf8(index.oid.clone()).map_err(|_|bad())?}else{String::new()},stash_keeps_index:stash,changed_path_keys:if amend{Vec::new()}else{changed.into_iter().map(String::into_bytes).collect()},exact_fourth_verified:source.extra.is_some(),kept_path:source.extra.as_ref().map(|m|m.file.as_bytes().to_vec()).unwrap_or_default(),kept_mode:source.extra.as_ref().map(|m|m.mode).unwrap_or_default(),kept_bytes:source.extra.as_ref().and_then(|m|initial.catalog.worktree.iter().find(|w|w.path_key==m.file.as_bytes())).and_then(|w|w.content.as_ref()).map(|r|r.length).unwrap_or_default()};
         Ok((p,Self{id,n,source,old,candidate,raw,old_raw,stash,pack,author_name:q.author_name,author_email:q.author_email,prepared:Some(prepared),receipt,store,ledger:Some(ledger),
             records:Records{backup,receipt:stored},raw_record,challenge,generation,task:None}))
@@ -313,6 +316,9 @@ impl OrdinaryBornSession{
 fn born_raw(store:&Store,raw:RecordSpec,source:&OrdinarySource,c:&Cancel)->TxResult<Vec<u8>>{
     verify_raw(store,raw,source,c)?;
     let mut bytes=Vec::new();store.read(raw,||*c.borrow()).map_err(|_|Error::Unverified)?.read_to_end(&mut bytes).map_err(|_|Error::Unverified)?;Ok(bytes)
+}
+fn absent_amend_object(n:&Native,s:&OrdinarySource,oid:&str,c:&Cancel)->Result<bool>{
+    Ok(n.run(&s.root,&["cat-file","--batch-check"],Some(format!("{oid}\n").as_bytes()),c)?==format!("{oid} missing\n").as_bytes())
 }
 struct BornPublisher<'a>{s:&'a OrdinaryBornSession,lease:IndexLease,c:Cancel,before:Key}
 impl bc::LockedBornCommit for BornPublisher<'_>{
@@ -326,8 +332,10 @@ impl bc::LockedBornCommit for BornPublisher<'_>{
         let s=self.s;let c=&self.c;
         let Ok(initial)=self.observe()else{return Publication::Rejected;};
         if *c.borrow()||initial.fingerprint()!=Ok(self.before)||s.n.attest().is_err(){return Publication::Rejected;}
-        if s.n.run(&s.source.root,&["unpack-objects"],Some(&s.pack),c).is_err(){return Publication::Unknown;}
         let Ok(oid)=std::str::from_utf8(&s.candidate.oid)else{return Publication::Unknown;};
+        if s.old_raw.is_some()&&!matches!(absent_amend_object(&s.n,&s.source,oid,c),Ok(true)){return Publication::Rejected;}
+        if s.n.run(&s.source.root,&["unpack-objects"],Some(&s.pack),c).is_err(){return Publication::Unknown;}
+        if s.old_raw.is_some()&&s.n.run(&s.source.root,&["cat-file","commit",oid],None,c).ok().as_ref()!=Some(&s.raw){return Publication::Unknown;}
         let Ok(tree)=std::str::from_utf8(&s.candidate.tree_oid)else{return Publication::Unknown;};
         if stamp(&s.n,&s.source.root,oid,c).ok().as_ref()!=Some(&s.candidate){return Publication::Unknown;}
         let (Ok(expected),Ok(staged))=(s.n.run(&s.source.root,&["ls-tree","-r","-z",tree],None,c),s.n.run(&s.source.root,&["ls-files","--stage","-z"],None,c))else{return Publication::Unknown;};
