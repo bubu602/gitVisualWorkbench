@@ -53,6 +53,47 @@ fn private_index_read_write_mode_and_exports_real_protocol_both_formats(){
     }
 }
 #[test]
+fn gd100_fresh_private_read_tree_and_independent_real_staged_both_formats(){
+    use gitdock_core::pb::IndexObjectQuery;
+    use sha2::Digest;
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        std::fs::write(dir.join("focus.txt"),b"head\n").unwrap();git(dir,&["add","focus.txt"]);git(dir,&["commit","-qm","base"]);
+        let tree=git_id(dir,&["rev-parse","HEAD^{tree}"]);let head_blob=git_id(dir,&["rev-parse","HEAD:focus.txt"]);
+        std::fs::write(dir.join("focus.txt"),b"actual staged\n").unwrap();git(dir,&["add","focus.txt"]);let staged_blob=git_id(dir,&["rev-parse",":focus.txt"]);
+        std::fs::write(dir.join("focus.txt"),b"actual live\n").unwrap();let before=snapshot(dir);let source_index=std::fs::read(dir.join(".git/index")).unwrap();
+        let mut private=Client::new();private.hello();let Reply::Repository(repo)=private.open(dir,true)else{panic!("private Open")};
+        let mut real=Client::new();real.hello();let Reply::Repository(actual)=real.open(dir,true)else{panic!("real staged Open")};assert_eq!(actual.tree_id,repo.tree_id);
+        let q=IndexObjectQuery{tree_id:repo.tree_id.clone(),mode:"read_tree".into(),tree_oid:tree.clone(),..Default::default()};
+        let staged_query=StagedQuery{tree_id:repo.tree_id.clone()};
+        // Actual independent native processes read concurrently. Neither
+        // query is a stand-in or uses the other query's private index.
+        let gate=std::sync::Barrier::new(2);
+        let (slot,stage)=std::thread::scope(|scope|{
+            let a=scope.spawn(||{gate.wait();private.call(Action::IndexObject(q.clone()))});
+            let b=scope.spawn(||{gate.wait();real.call(Action::Staged(staged_query.clone()))});
+            (a.join().unwrap(),b.join().unwrap())
+        });
+        let Reply::IndexObject(slot)=slot else{panic!("actual private read-tree")};
+        let Reply::Staged(stage)=stage else{panic!("actual independent staged view")};
+        assert!(slot.private_only&&slot.private_slot_absent_verified&&slot.source_index_observed&&slot.source_index_present&&slot.source_index_unchanged);
+        assert_eq!(slot.status,"loaded_private");assert_eq!(slot.tree_oid,tree);assert_eq!(slot.selection.as_ref(),Some(&q));
+        assert_eq!(slot.source_index_digest,format!("{:x}",sha2::Sha256::digest(&source_index)));assert_eq!(slot.private_slot_id.len(),64);assert_eq!(slot.private_index_digest.len(),64);assert_eq!(slot.source_index_identity.len(),64);
+        assert_eq!(slot.rows.len(),1);assert_eq!(slot.rows[0].path_key,b"focus.txt");assert_eq!(slot.rows[0].stages[0].oid,head_blob);
+        assert_eq!(stage.files.len(),1);assert_eq!(stage.files[0].path_key,b"focus.txt");assert_eq!(stage.files[0].new_oid,staged_blob);assert_ne!(head_blob,staged_blob);
+        let Reply::IndexObject(second)=private.call(Action::IndexObject(q.clone()))else{panic!("fresh actual private slot")};assert!(second.private_slot_absent_verified&&second.source_index_unchanged);assert_ne!(second.private_slot_id,slot.private_slot_id);assert_eq!(second.rows,slot.rows);assert_eq!(second.source_index_identity,slot.source_index_identity);
+        for invalid in [IndexObjectQuery{path_key:dir.join(".git/index").to_string_lossy().as_bytes().to_vec(),..q.clone()},IndexObjectQuery{path_key:b"index.lock".to_vec(),..q.clone()},IndexObjectQuery{production_write:true,..q.clone()},IndexObjectQuery{sync_worktree:true,..q.clone()}]{assert!(matches!(private.call(Action::IndexObject(invalid)),Reply::Failure(_)));}
+        assert_unchanged(&before,dir);
+        // Separate fixture actor changes only actual staged selection while
+        // prior private receipt remains immutable and must not be re-applied.
+        std::fs::write(dir.join("focus.txt"),b"new actual index\n").unwrap();git(dir,&["add","focus.txt"]);let newer=git_id(dir,&["rev-parse",":focus.txt"]);let external=snapshot(dir);
+        let Reply::Staged(current)=real.call(Action::Staged(staged_query))else{panic!("fresh actual staged")};
+        assert_eq!(current.files[0].new_oid,newer);assert_ne!(current.snapshot_id,stage.snapshot_id);assert_eq!(slot.rows[0].stages[0].oid,head_blob);assert_unchanged(&external,dir);
+        private.close_cleanly();real.close_cleanly();
+    }
+}
+
+#[test]
 fn private_extract_gd105_actual_type_handoff_independent_same_name_both_formats(){
     use gitdock_core::pb::{PrivateExportQuery,ObjectInspectQuery};
     use sha2::Digest;

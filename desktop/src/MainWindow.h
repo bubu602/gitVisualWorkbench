@@ -222,7 +222,7 @@ private:
     void showBranchSelection(const gitdock::v1::BranchSelectionResult &);
     void openSelectedBranchWorktree();
     void showRebasePlan(const gitdock::v1::RebasePlan &plan);
-    void showContributors(const gitdock::v1::ContributorStats &stats);
+    void showContributors(const gitdock::v1::ContributorStats &,const gitdock::v1::ContributorQuery &);
     void showLocalConfig(const gitdock::v1::LocalConfigOverview &config);
     void showLocalIdentityDraft(const gitdock::v1::IdentityLocalDraftReadResult &identity);
     void showEnvironment();

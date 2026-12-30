@@ -41,6 +41,24 @@ fn private_export_readback(root:&Dir,relative:&Path,size:u64,expected_sha:&str,e
     if raw.len()as u64!=size||format!("{:x}",Sha256::digest(&raw))!=expected_sha||!after.is_file()||CapMetadataExt::nlink(&after)!=1||after.len()!=size||cap_identity(&after)!=expected_identity{return Err(failed());}
     Ok(())
 }
+/// A generated private directory is not a user-selectable index path. Check
+/// the canonical root is distinct from all actual repository roots and both
+/// fixed Git index names are absent via a non-following directory lookup.
+/// Caller holds the live private-cache lease; a collision stops the task.
+fn read_tree_slot_absent(view:&cache_lease::Cache,source_roots:&[&Path])->Result<bool>{
+    let dir=view.path();let actual=dir.canonicalize().map_err(|_|unsupported())?;
+    if actual!=dir{return Err(unsupported());}
+    for source in source_roots{
+        let canonical=source.canonicalize().map_err(|_|unsupported())?;
+        if actual.starts_with(&canonical)||canonical.starts_with(&actual){return Err(unsupported());}
+    }
+    view.fixed_index_names_absent().map_err(|_|unsupported())
+}
+fn read_tree_slot_id(dir:&Path)->Result<String>{
+    let name=dir.file_name().and_then(|x|x.to_str()).ok_or_else(unsupported)?;
+    let mut h=Sha256::new();h.update(b"gitdock/private-read-tree-slot/v1\0");h.update(name.as_bytes());
+    Ok(format!("{:x}",h.finalize()))
+}
 #[derive(Clone,PartialEq,Eq)]
 pub(super) struct TreePreview{
     pub tree_id:String,pub tree_oid:String,pub physical:staged_index::PhysicalSnapshot,
@@ -144,8 +162,11 @@ impl Git{
         if q.explicitly_verify_live{
             if !cfg!(target_os="linux")||q.mode!="chmod"||q.expected_snapshot.len()!=64||!is_oid(&q.expected_snapshot,64)||!is_oid(&q.expected_index_identity,64)||!q.tree_oid.is_empty(){return Err(unsupported());}
         }
-        let physical=if q.mode=="write_tree"{
-            *ctx.private_tree_preview.lock().map_err(|_|failed())?=None;
+        if q.mode=="read_tree"&&(!q.path_key.is_empty()||q.executable||!q.expected_snapshot.is_empty()||!q.expected_index_identity.is_empty()){
+            return Err(unsupported());
+        }
+        let physical=if q.mode=="write_tree"||q.mode=="read_tree"{
+            if q.mode=="write_tree"{*ctx.private_tree_preview.lock().map_err(|_|failed())?=None;}
             paths(ctx,&q.tree_id)?;
             self.physical_index_preview(ctx,&cancel).await?
         }else{None};
@@ -159,11 +180,43 @@ impl Git{
         if copy&&!q.expected_snapshot.is_empty()&&q.expected_snapshot!=result.snapshot_id{return Err(failure(ErrorCode::StaleContext,"索引快照不一致"));}
         if q.mode=="read_tree"{
             strict_oid(q.tree_oid.as_bytes(),ctx.oid_len).map_err(|_|invalid())?;
-            if self.immutable_object_type(dir,&q.tree_oid,ctx.oid_len,&cancel).await?!="tree"{return Err(unsupported());}
-            match std::fs::symlink_metadata(dir.join("index")){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},_=>return Err(unsupported())}
-            let args=["read-tree".to_owned(),q.tree_oid.clone()];let(code,_)=self.private_index_cmd(dir,&args,None,128,&cancel).await?;
-            if code!=Some(0){return Err(unsupported());}
-            result.rows=self.index_rows(dir,ctx.oid_len,&cancel).await?;result.tree_oid=q.tree_oid.clone();result.status="loaded_private".into();
+            let lease=view.begin().map_err(|_|unsupported())?;
+            let source_roots=[ctx.cwd.as_path(),Path::new(&ctx.repo.git_dir),Path::new(&ctx.repo.common_dir)];
+            result.private_slot_id=read_tree_slot_id(dir)?;
+            result.source_index_observed=true;result.source_index_present=physical.is_some();
+            result.source_index_digest=digest_label(physical.as_ref().map(|p|p.digest));
+            result.source_index_identity=physical.as_ref().map(|p|p.identity_token()).unwrap_or_default();
+            result.private_slot_absent_verified=read_tree_slot_absent(&view,&source_roots)?;
+            if !result.private_slot_absent_verified{
+                // No native read-tree was launched. Never switch to a real
+                // index or overwrite the collided fixed names. A new explicit
+                // request allocates an independent generated private cache.
+                result.status="private_slot_occupied".into();
+            }else{
+                if self.immutable_object_type(dir,&q.tree_oid,ctx.oid_len,&cancel).await?!="tree"{return Err(unsupported());}
+                // Recheck immediately before the fixed native invocation.
+                if !read_tree_slot_absent(&view,&source_roots)?{
+                    result.private_slot_absent_verified=false;
+                    result.status="private_slot_occupied".into();
+                }else{
+                    let args=["read-tree".to_owned(),q.tree_oid.clone()];let(code,_)=self.private_index_cmd(dir,&args,None,128,&cancel).await?;
+                    if code!=Some(0){return Err(unsupported());}
+                    match std::fs::symlink_metadata(dir.join("index.lock")){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(unsupported())}
+                    // Native readback and physical file proof are independent
+                    // of the before/after real index comparison. No raw bytes
+                    // or temporary pathname are returned to the caller.
+                    let private_dir=dir.to_path_buf();let worker=cancel.clone();
+                    let private=tokio::task::spawn_blocking(move||staged_index::capture_physical(&private_dir,None,&worker)).await.map_err(|_|failed())??.ok_or_else(failed)?;
+                    result.rows=self.index_rows(dir,ctx.oid_len,&cancel).await?;
+                    let repeat_dir=dir.to_path_buf();let worker=cancel.clone();
+                    let repeated=tokio::task::spawn_blocking(move||staged_index::capture_physical(&repeat_dir,None,&worker)).await.map_err(|_|failed())??.ok_or_else(failed)?;
+                    if private!=repeated{return Err(failed());}
+                    match std::fs::symlink_metadata(dir.join("index.lock")){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(unsupported())}
+                    result.private_index_digest=digest_label(Some(private.digest));
+                    result.tree_oid=q.tree_oid.clone();result.status="loaded_private".into();
+                }
+            }
+            lease.finish().map_err(|_|failed())?;
         }else if digest.is_none(){if q.explicitly_verify_live{return Err(failure(ErrorCode::StaleContext,"实际索引已不存在，请重新读取"));}result.status="index_absent".into();}
         else{
             if q.mode=="write_tree"{
@@ -208,6 +261,11 @@ impl Git{
                 return Err(failure(ErrorCode::StaleContext,"选中的活文件或索引在模式复核期间变化，请刷新差异"));
             }
             config.recheck(&cancel).await?;
+        }
+        if q.mode=="read_tree"{
+            let again=self.physical_index_preview(ctx,&cancel).await?;
+            if physical!=again{return Err(failure(ErrorCode::StaleContext,"实际索引在临时索引任务期间已变化；未应用临时结果"));}
+            result.source_index_unchanged=true;
         }
         if q.mode=="write_tree"{
             let again=self.physical_index_preview(ctx,&cancel).await?;
@@ -314,5 +372,43 @@ impl Git{
         let mut retained=ctx.private_exports.lock().map_err(|_|failed())?;
         if retained.len()>=4{return Err(limited());}retained.push(output);
         Ok(result)
+    }
+}
+
+
+#[cfg(test)]
+mod read_tree_slots{
+    use super::*;
+    #[test]
+    fn actual_generated_slot_collision_lock_and_source_alias_refused(){
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();
+        let source=root.join("source");std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("index"),b"actual source fixture index").unwrap();
+        let first=cache_lease::Cache::new(&root).unwrap();let first_use=first.begin().unwrap();
+        assert!(read_tree_slot_absent(&first,&[&source]).unwrap());
+        // A pre-existing leaf or lock is an actual collision, not permission
+        // to overwrite or run read-tree against the original index.
+        std::fs::write(first.path().join("index"),b"occupied fixture").unwrap();
+        assert!(!read_tree_slot_absent(&first,&[&source]).unwrap());
+        assert_eq!(std::fs::read(first.path().join("index")).unwrap(),b"occupied fixture");
+        std::fs::remove_file(first.path().join("index")).unwrap();std::fs::write(first.path().join("index.lock"),b"occupied lock").unwrap();
+        assert!(!read_tree_slot_absent(&first,&[&source]).unwrap());
+        assert_eq!(std::fs::read(first.path().join("index.lock")).unwrap(),b"occupied lock");
+        std::fs::remove_file(first.path().join("index.lock")).unwrap();
+        assert!(read_tree_slot_absent(&first,&[first.path()]).is_err());
+        #[cfg(unix)]{
+            std::os::unix::fs::symlink(source.join("index"),first.path().join("index")).unwrap();
+            assert!(!read_tree_slot_absent(&first,&[&source]).unwrap());
+            std::fs::remove_file(first.path().join("index")).unwrap();
+            std::fs::hard_link(source.join("index"),first.path().join("index")).unwrap();
+            assert!(!read_tree_slot_absent(&first,&[&source]).unwrap());
+            std::fs::remove_file(first.path().join("index")).unwrap();
+        }
+        assert_eq!(std::fs::read(source.join("index")).unwrap(),b"actual source fixture index");
+        // A fresh explicit allocation never reuses collided slot identity.
+        let second=cache_lease::Cache::new(&root).unwrap();let second_use=second.begin().unwrap();
+        assert_ne!(read_tree_slot_id(first.path()).unwrap(),read_tree_slot_id(second.path()).unwrap());
+        assert!(read_tree_slot_absent(&second,&[&source]).unwrap());
+        second_use.finish().unwrap();first_use.finish().unwrap();
     }
 }

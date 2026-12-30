@@ -612,12 +612,12 @@ fn isolated_merge_preview_distinguishes_conflict_clean_fast_forward_and_refuses_
     for format in ["sha1","sha256"]{
         let d=workspace_fixture(format);let dir=d.path();
         std::fs::write(dir.join(".gitattributes"),b"conflict.txt merge=fixture\n").unwrap();
-        std::fs::write(dir.join("conflict.txt"),b"common base\n").unwrap();std::fs::write(dir.join("delete.txt"),b"remove later\n").unwrap();
+        std::fs::write(dir.join("conflict.txt"),b"common base\n").unwrap();std::fs::write(dir.join("delete.txt"),b"remove later\n").unwrap();std::fs::write(dir.join("modify.txt"),b"old metadata\n").unwrap();
         git(dir,&["add","--","."]);git(dir,&["commit","-qm","base"]);let base=oid(dir);
         git(dir,&["switch","-qc","left"]);std::fs::write(dir.join("conflict.txt"),b"left change\n").unwrap();git(dir,&["commit","-qam","left"]);let left=oid(dir);
         git(dir,&["switch","-qc","right",&base]);std::fs::write(dir.join("conflict.txt"),b"right change\n").unwrap();git(dir,&["commit","-qam","right"]);let right=oid(dir);
         git(dir,&["switch","-qc","clean",&base]);std::fs::write(dir.join("- clean [中文].txt"),b"new fixture\n").unwrap();
-        git(dir,&["add","--","- clean [中文].txt"]);git(dir,&["rm","--","delete.txt"]);git(dir,&["commit","-qm","clean"]);let clean=oid(dir);
+        std::fs::write(dir.join("modify.txt"),b"new metadata\n").unwrap();git(dir,&["add","--","- clean [中文].txt","modify.txt"]);git(dir,&["rm","--","delete.txt"]);git(dir,&["commit","-qm","clean"]);let clean=oid(dir);
         git(dir,&["switch","-qc","oversized",&base]);std::fs::write(dir.join("large.bin"),vec![b'x';2*1024*1024+1]).unwrap();
         git(dir,&["add","--","large.bin"]);git(dir,&["commit","-qm","large"]);let large=oid(dir);
         git(dir,&["switch","-qc","special",&base]);git(dir,&["update-index","--add","--cacheinfo",&format!("160000,{base},child")]);
@@ -632,19 +632,32 @@ fn isolated_merge_preview_distinguishes_conflict_clean_fast_forward_and_refuses_
         std::fs::write(dir.join("delete.txt"),b"staged local fixture\n").unwrap();git(dir,&["add","--","delete.txt"]);
         std::fs::write(dir.join("delete.txt"),b"dirty local fixture\n").unwrap();
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
+        // Independent empty bare store copies all actual disposable source
+        // object bytes, no source config, alternates or source output writes.
+        fn copy_objects(from:&Path,to:&Path){std::fs::create_dir_all(to).unwrap();for item in std::fs::read_dir(from).unwrap(){let item=item.unwrap();let dest=to.join(item.file_name());if item.file_type().unwrap().is_dir(){copy_objects(&item.path(),&dest);}else{assert!(item.file_type().unwrap().is_file());std::fs::copy(item.path(),dest).unwrap();}}}
+        let oracle=TempDir::new().unwrap();let private=oracle.path();git(private,&["init","-q","--bare","--template=",&format!("--object-format={format}")]);copy_objects(&dir.join(".git/objects"),&private.join("objects"));
+        let raw=git(private,&["merge-tree","--write-tree","--name-only","--no-messages","-z",&left,&clean]);let expected_tree=std::str::from_utf8(raw.strip_suffix(&[0]).unwrap()).unwrap();
+        let tree_bytes=git(private,&["cat-file","tree",expected_tree]);std::fs::write(private.join("tree.raw"),tree_bytes).unwrap();assert_eq!(String::from_utf8(git(private,&["hash-object","-t","tree","tree.raw"])).unwrap().trim(),expected_tree);
+        let oracle_changes=git(private,&["diff-tree","--no-commit-id","--name-status","-r","-z","--no-renames",&left,expected_tree,"--"]);
+        let object_path=dir.join(".git/objects").join(&expected_tree[..2]).join(&expected_tree[2..]);assert!(!object_path.exists());
+        let catalog=|tree:&str|{let raw=git(private,&["ls-tree","-r","-l","-z",tree,"--"]);let mut rows=std::collections::BTreeMap::new();for row in raw.strip_suffix(&[0]).unwrap().split(|b|*b==0){let tab=row.iter().position(|b|*b==b'\t').unwrap();let fields=std::str::from_utf8(&row[..tab]).unwrap().split_whitespace().collect::<Vec<_>>();rows.insert(row[tab+1..].to_vec(),(fields[2].to_owned(),u32::from_str_radix(fields[0],8).unwrap(),fields[3].parse::<u64>().unwrap()));}rows};
+        let left_catalog=catalog(&left);let result_catalog=catalog(expected_tree);
         let query=|left:&str,right:&str|Action::MergePreview(MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.into(),right_oid:right.into()});
         let Reply::MergePreview(conflict)=c.call(query(&left,&right)) else{panic!("conflict merge")};
         assert_eq!(conflict.status,Status::MergePreviewConflict as i32);assert_eq!(conflict.base_oid,base);
-        assert!(conflict.result_tree_oid.is_empty());assert_eq!(conflict.total,1);assert_eq!(conflict.entries[0].path_key,b"conflict.txt");
+        assert!(conflict.result_tree_oid.is_empty()&&!conflict.result_tree_hash_verified&&!conflict.relative_changes_verified&&conflict.file_proofs.is_empty());assert_eq!(conflict.total,1);assert_eq!(conflict.entries[0].path_key,b"conflict.txt");
         assert_eq!(conflict.entries[0].kind,Change::MergeChangeConflict as i32);
         let Reply::MergePreview(result)=c.call(query(&left,&clean)) else{panic!("clean merge")};
-        assert_eq!(result.status,Status::MergePreviewClean as i32);assert_eq!(result.total,2);
+        assert_eq!(result.status,Status::MergePreviewClean as i32);assert_eq!(result.total,3);assert_eq!(result.result_tree_oid,expected_tree);assert!(result.result_tree_hash_verified&&result.relative_changes_verified);assert_eq!(result.file_proofs.len(),3);
         assert!(result.entries.iter().any(|e|e.path_key=="- clean [中文].txt".as_bytes()&&e.kind==Change::MergeChangeAdded as i32));
         assert!(result.entries.iter().any(|e|e.path_key==b"delete.txt"&&e.kind==Change::MergeChangeDeleted as i32));
-        assert_eq!(result.result_tree_oid.len(),left.len());assert!(!result.truncated);
+        assert!(result.entries.iter().any(|e|e.path_key==b"modify.txt"&&e.kind==Change::MergeChangeModified as i32));
+        let mut expected=Vec::new();for entry in &result.entries{let marker=match Change::try_from(entry.kind).unwrap(){Change::MergeChangeAdded=>b'A',Change::MergeChangeDeleted=>b'D',Change::MergeChangeModified=>b'M',_=>panic!("unexpected kind")};expected.push(marker);expected.push(0);expected.extend(&entry.path_key);expected.push(0);}assert_eq!(expected,oracle_changes);
+        for (entry,proof) in result.entries.iter().zip(&result.file_proofs){assert_eq!(entry.path_key,proof.path_key);let absent=(String::new(),0,0);assert_eq!((&proof.left_blob_oid,proof.left_mode,proof.left_bytes),{let t=left_catalog.get(&proof.path_key).unwrap_or(&absent);(&t.0,t.1,t.2)});assert_eq!((&proof.result_blob_oid,proof.result_mode,proof.result_bytes),{let t=result_catalog.get(&proof.path_key).unwrap_or(&absent);(&t.0,t.1,t.2)});}
+        assert_eq!(result.result_tree_oid.len(),left.len());assert!(!result.truncated&&!object_path.exists());
         let Reply::MergePreview(fast)=c.call(query(&base,&right)) else{panic!("fast forward")};assert_eq!(fast.status,Status::MergePreviewFastForward as i32);
-        assert_eq!(fast.total,1);assert_eq!(fast.entries[0].kind,Change::MergeChangeModified as i32);
-        let Reply::MergePreview(contained)=c.call(query(&left,&base)) else{panic!("contained")};assert_eq!(contained.status,Status::MergePreviewAlreadyContained as i32);assert_eq!(contained.total,0);
+        assert!(fast.result_tree_hash_verified&&fast.relative_changes_verified&&fast.file_proofs.len()==1);assert_eq!(fast.total,1);assert_eq!(fast.entries[0].kind,Change::MergeChangeModified as i32);
+        let Reply::MergePreview(contained)=c.call(query(&left,&base)) else{panic!("contained")};assert_eq!(contained.status,Status::MergePreviewAlreadyContained as i32);assert_eq!(contained.total,0);assert!(contained.result_tree_hash_verified&&contained.relative_changes_verified&&contained.file_proofs.is_empty());
         assert!(matches!(c.call(query("HEAD",&right)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
         assert!(matches!(c.call(query(&left,&large)),Reply::Failure(f) if f.code==ErrorCode::ResourceLimit as i32));
         assert!(matches!(c.call(query(&left,&special)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
@@ -1585,7 +1598,7 @@ fn history_insights_pinned_sample_raw_authors_and_local_describe() {
         for secret in [b"fixture@example.invalid".as_slice(),b"different@example.invalid",b"Mapped"]{
             assert!(!encoded.windows(secret.len()).any(|w|w==secret));
         }
-        let fixed=ContributorQuery{tree_id:tree.clone(),scope:String::new(),sample_limit:100,base_oid:first.clone(),tip_oid:third.clone(),committer:true};
+        let fixed=ContributorQuery{tree_id:tree.clone(),scope:String::new(),sample_limit:100,base_oid:first.clone(),tip_oid:third.clone(),committer:true,..Default::default()};
         let Reply::Contributors(range)=c.call(Action::Contributors(fixed.clone()))else{panic!("fixed range")};assert_eq!(range.sampled,2);assert_eq!(range.groups[0].commit_oids,[third.clone(),second.clone()]);
         let Reply::Contributors(empty)=c.call(Action::Contributors(ContributorQuery{base_oid:third.clone(),..fixed}))else{panic!("empty fixed range")};assert_eq!(empty.sampled,0);assert!(empty.groups.is_empty());
         let Reply::VersionDescription(long)=c.call(Action::VersionDescription(VersionQuery{tree_id:tree.clone(),oid:second.clone(),force_long:true,..Default::default()}))else{panic!("long")};assert_eq!(long.description,format!("v1.0-0-g{}",long.abbreviation));assert_eq!(long.tag,"v1.0");
@@ -3002,3 +3015,6 @@ fn explicit_selected_direct_identity_pair_and_separate_native_author_committer_b
 
 #[path = "protocol/preview_metadata_scope.rs"]
 mod preview_metadata_scope;
+
+#[path = "protocol/contributor_expansion.rs"]
+mod contributor_expansion;

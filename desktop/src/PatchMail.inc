@@ -197,8 +197,9 @@ void MainWindow::showSplitPublication(const gitdock::v1::PatchInputQuery &q,cons
 void MainWindow::savePatchFiles(const google::protobuf::RepeatedPtrField<gitdock::v1::PatchMailFile> &files){
     if(!validPatchFiles(files)||files.empty()||!hasRepo_||active_)return;
     if(std::any_of(files.begin(),files.end(),[](const auto &f){return f.status()=="partial_unverified";})){setStatus(tr("邮件候选未完整核验，不作为有效文件另存。"));return;}
-    const auto tree=repo_.tree_id();const auto gen=generation_;const auto selected=QFileDialog::getExistingDirectory(this,tr("选择另存目录（不会覆盖）"));if(selected.isEmpty())return;
-    if(!hasRepo_||active_||tree!=repo_.tree_id()||gen!=generation_)return;
+    const auto tree=repo_.tree_id();const auto gen=generation_;auto current=[&]{return hasRepo_&&!active_&&tree==repo_.tree_id()&&gen==generation_&&pages_->currentWidget()==historyPage_;};
+    while(current()){
+    const auto selected=QFileDialog::getExistingDirectory(this,tr("选择另存目录（不会覆盖）"));if(selected.isEmpty()||!current())return;
     const auto canonical=QFileInfo(selected).canonicalFilePath();
 #ifdef Q_OS_WIN
     const auto cs=Qt::CaseInsensitive;
@@ -209,9 +210,16 @@ void MainWindow::savePatchFiles(const google::protobuf::RepeatedPtrField<gitdock
     for(const auto &root:{repo_.root(),repo_.git_dir(),repo_.common_dir()}){
         auto value=QDir::cleanPath(qs(root));auto path=QDir::cleanPath(canonical);if(path.compare(value,cs)==0||path.startsWith(value+"/",cs)){setStatus(tr("另存目录必须位于当前源仓库和 Git 元数据之外。"));return;}
     }
-    QDir dir(canonical);for(const auto &f:files){QFileInfo info(dir.filePath(qs(f.name())));if(info.exists()||info.isSymLink()){QMessageBox warning(QMessageBox::Warning,tr("同名文件"),tr("目标目录已存在 %1，未覆盖任何文件。").arg(qs(f.name())),QMessageBox::Ok,this);warning.setObjectName("patchSaveDuplicateWarning");warning.setTextFormat(Qt::PlainText);warning.setDefaultButton(QMessageBox::Ok);warning.exec();return;}}
+    QDir dir(canonical);QStringList occupied;for(const auto &f:files){QFileInfo info(dir.filePath(qs(f.name())));if(info.exists()||info.isSymLink())occupied<<qs(f.name());}
+    if(!occupied.isEmpty()){
+        QMessageBox warning(QMessageBox::Warning,tr("同名文件"),tr("目标目录已有同名项：%1。此次未开始写入，未覆盖任何文件。可另选目录或取消。").arg(occupied.join(tr("、"))),QMessageBox::Ok,this);
+        warning.setObjectName("patchSaveDuplicateWarning");warning.setTextFormat(Qt::PlainText);
+        auto *retry=warning.addButton(tr("选择其他另存目录"),QMessageBox::ActionRole);retry->setObjectName("patchSaveChooseAnother");warning.button(QMessageBox::Ok)->setText(tr("取消"));warning.setDefaultButton(QMessageBox::Ok);warning.setEscapeButton(warning.button(QMessageBox::Ok));warning.exec();
+        if(warning.clickedButton()==retry&&current())continue;return;
+    }
     int written=0;for(const auto &f:files){if(QFileInfo(selected).canonicalFilePath().compare(canonical,cs)!=0||QFileInfo(selected).isSymLink()){QMessageBox::warning(this,tr("另存停止"),tr("目录已变化。已完成 %1 项，未继续。").arg(written));return;}QFile out(dir.filePath(qs(f.name())));if(!out.open(QIODevice::WriteOnly|QIODevice::NewOnly)||out.write(f.data().data(),static_cast<qint64>(f.data().size()))!=static_cast<qint64>(f.data().size())||!out.flush()){QMessageBox::warning(this,tr("另存停止"),tr("已完成 %1 个新文件；剩余文件未写入或当前文件写入不完整，不覆盖已有文件。").arg(written));return;}++written;}
-    setStatus(tr("已另存 %1 个本地新文件；未发送或应用。").arg(written));
+    setStatus(tr("已另存 %1 个本地新文件；未发送或应用。").arg(written));return;
+    }
 }
 void MainWindow::previewMailDelivery(const google::protobuf::RepeatedPtrField<gitdock::v1::PatchMailFile> &files){
     if(std::any_of(files.begin(),files.end(),[](const auto &f){return f.status()=="partial_unverified";})){setStatus(tr("邮件候选未完整核验，不进入发送草稿。"));return;}
@@ -376,7 +384,7 @@ void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitd
     if((mail&&!exactMailParseResult(r,bytes.size()))||(!mail&&r.has_mail_parse())){offline(tr("邮件提取诊断响应不一致；不公布文件。"));return;}
     const bool partial=mail&&r.mail_parse().partial();
     auto statusText=[this](const std::string &s){if(s=="applicable")return tr("固定索引检查通过");if(s=="rejected")return tr("检查未通过");if(s=="not_computable")return tr("不可计算：没有有效差异");if(s=="no_trailers")return tr("未发现有效附加字段");if(s=="empty_normalized")return tr("清理后为空");if(s=="empty_patch"||s=="empty")return tr("没有有效内容");if(s=="parsed")return tr("解析完成");if(s=="parsed_partial")return tr("仅恢复可解析部分，未完整核验");if(s=="partial_unverified")return tr("部分候选 · 不可交付");if(s=="split")return tr("拆分完成");if(s=="private_preview_complete")return tr("私有索引预演完成");if(s=="paused_private_preview")return tr("预演暂停");if(s=="ready")return tr("预览完成");if(s=="no_patch")return tr("无补丁内容（封面或说明）");if(s=="applied_private_index")return tr("已应用至私有索引");if(s=="pending")return tr("待处理");if(s=="parse_failed")return tr("邮件解析失败");if(s=="unsupported_patch")return tr("不支持二进制或特殊文件");return qs(s);};
-    const auto gen=generation_;bool adjustStrip=false,splitSave=false,recheckApply=false;
+    const auto gen=generation_;bool adjustStrip=false,splitSave=false,recheckApply=false,editApply=false;
     QDialog d(this);d.resize(950,580);d.setWindowTitle(tr("补丁 / 邮件只读预览"));auto *l=column(&d);auto *finding=label(tr("输入摘要：%1\n结果：%2。未将补丁应用到源仓库，未发送或上传。").arg(QString::fromLatin1(hash),statusText(r.status())));finding->setObjectName("patchInputFinding");l->addWidget(finding);
     if(mail){const auto &m=r.mail_parse();using namespace gitdock::v1;
         QString reason=tr("原生 mailinfo 提取成功；未验证整棵 MIME 结构、声明字符集或签名。");
@@ -417,6 +425,13 @@ void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitd
         if(r.has_apply_check()){auto *ev=label(tr("原生 Git 退出码：%1；隔离索引已逐字节回读不变。").arg(r.apply_check().native_exit_code()));ev->setObjectName("patchApplyNativeEvidence");l->addWidget(ev);}
         auto *applyNow=blocked(tr("直接应用（未开放）"));applyNow->setObjectName("patchApplyExecuteBlocked");l->addWidget(applyNow);
         auto *again=button(tr("重新选择补丁并检查"));again->setObjectName("patchApplyRecheck");connect(again,&QPushButton::clicked,&d,[&]{recheckApply=true;d.accept();});l->addWidget(again);
+        // Only offer a local draft editor for bytes that survive the text
+        // widget losslessly. Other input must use the exact file selector.
+        const auto candidateText=QString::fromUtf8(bytes);
+        auto *editInput=button(tr("编辑当前补丁草稿 / 重新检查"));editInput->setObjectName("patchApplyEditInput");
+        const bool textCandidate=!bytes.isEmpty()&&!bytes.contains('\0')&&!bytes.contains('\r')&&candidateText.toUtf8()==bytes;
+        editInput->setEnabled(textCandidate);
+        connect(editInput,&QPushButton::clicked,&d,[&,textCandidate]{if(textCandidate){editApply=true;d.accept();}});l->addWidget(editInput);
     }else if(r.files_size()||mail||q.mode()==gitdock::v1::PATCH_MAIL_IMPORT_CHECK){
         if(!r.ephemeral_tree_oid().empty())l->addWidget(label(tr("私有索引生成临时树：%1；不是持久化提交或源仓库状态。").arg(qs(r.ephemeral_tree_oid()))));
         auto *t=new QTableWidget(r.files_size(),5,&d);t->setHorizontalHeaderLabels({tr("文件"),tr("主题"),tr("作者"),tr("字节"),tr("状态")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);for(int i=0;i<r.files_size();++i){const auto &f=r.files(i);t->setItem(i,0,new QTableWidgetItem(qs(f.name())));t->setItem(i,1,new QTableWidgetItem(qs(f.subject())));t->setItem(i,2,new QTableWidgetItem(qs(f.author())));t->setItem(i,3,new QTableWidgetItem(QString::number(f.data().size())));t->setItem(i,4,new QTableWidgetItem(statusText(f.status())));}if(mail)t->setObjectName("patchMailParseRows");if(split){t->setObjectName("patchMailSplitRows");for(int i=0;i<t->rowCount();++i)t->item(i,4)->setText(tr("候选 · 未另存"));}l->addWidget(t);
@@ -436,6 +451,37 @@ void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitd
     }
     auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);d.exec();
     if(recheckApply&&apply&&hasRepo_&&!active_&&gen==generation_&&q.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_)queryPatchInput(gitdock::v1::PATCH_APPLY_CHECK);
+    if(editApply&&apply&&hasRepo_&&!active_&&gen==generation_&&q.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_&&
+       qs(q.oid())==(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_)){
+        // Closing the old result is irrevocable for this continuation. This
+        // dialog owns a draft, never a reusable application plan.
+        const auto editGeneration=++generation_;
+        QDialog editor(this);editor.setObjectName("patchApplyDraftDialog");editor.setWindowTitle(tr("编辑补丁草稿 · 重新检查"));editor.resize(950,620);
+        auto *layout=column(&editor);
+        auto *stale=label(tr("旧检查已失效，不得继续使用。固定目标：%1；旧输入 SHA-256：%2。").arg(qs(q.oid()),QString::fromLatin1(hash)),"info");
+        stale->setObjectName("patchApplyRetiredInput");layout->addWidget(stale);
+        auto *draft=new QPlainTextEdit(&editor);draft->setObjectName("patchApplyDraftInput");draft->setPlainText(QString::fromUtf8(bytes));layout->addWidget(draft,1);
+        if(draft->toPlainText().toUtf8()!=bytes){setStatus(tr("文本编辑器无法无损表示原始补丁；请选择本地文件重新检查。"));return;}
+        auto *digest=label({});digest->setObjectName("patchApplyDraftDigest");layout->addWidget(digest);
+        auto *status=label(tr("草稿仅保留在当前页面；不会写回原文件，也不会应用到源仓库。"));status->setObjectName("patchApplyDraftStatus");layout->addWidget(status);
+        auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&editor);
+        auto *check=buttons->addButton(tr("重新检查当前输入"),QDialogButtonBox::AcceptRole);check->setObjectName("patchApplyDraftCheck");
+        auto refresh=[&]{const auto current=draft->toPlainText().toUtf8();
+            digest->setText(tr("当前草稿 SHA-256：%1").arg(QString::fromLatin1(QCryptographicHash::hash(current,QCryptographicHash::Sha256).toHex())));
+            check->setEnabled(!current.isEmpty()&&current.size()<=384*1024&&!current.contains('\0')&&!current.contains('\r'));
+        };
+        connect(draft,&QPlainTextEdit::textChanged,&editor,refresh);refresh();
+        connect(check,&QPushButton::clicked,&editor,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&editor,&QDialog::reject);layout->addWidget(buttons);
+        if(editor.exec()!=QDialog::Accepted||!check->isEnabled()||!hasRepo_||active_||generation_!=editGeneration||q.tree_id()!=repo_.tree_id()||
+           pages_->currentWidget()!=historyPage_||qs(q.oid())!=(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_)){
+            setStatus(tr("旧补丁检查已失效；未应用任何补丁。请重新检查当前输入。"));return;
+        }
+        const auto edited=draft->toPlainText().toUtf8();
+        // Fresh typed read-only request; never copy a prior plan or output
+        // capability. Exact new bytes are independently bound by the response.
+        gitdock::v1::Request request;auto *next=request.mutable_patch_input();next->set_tree_id(q.tree_id());next->set_mode(gitdock::v1::PATCH_APPLY_CHECK);
+        next->set_oid(q.oid());next->set_input(edited.constData(),edited.size());queue({Kind::PatchInput,std::move(request)});
+    }
     if(splitSave&&split&&hasRepo_&&!active_&&gen==generation_&&q.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_)saveSplitMailFiles(q,r);
     if(adjustStrip&&stripspace&&hasRepo_&&!active_&&gen==generation_&&q.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_)queryPatchInput(gitdock::v1::PATCH_STRIPSPACE,&q);
 }

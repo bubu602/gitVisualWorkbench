@@ -75,6 +75,22 @@ impl Cache {
         Ok(root)
     }
 
+    /// Only the two fixed native index names in this verified live private
+    /// cache. A non-following metadata lookup treats files, directories,
+    /// links and lock files alike as occupied; no overwrite or cleanup here.
+    pub(crate) fn fixed_index_names_absent(&self)->io::Result<bool>{
+        let state=self.state.lock().map_err(|_|rejected())?;
+        if !state.active{return Err(rejected());}
+        let root=self.checked_live_root(&state.file)?;
+        for name in ["index","index.lock"]{
+            match root.symlink_metadata(name){
+                Ok(_)=>return Ok(false),
+                Err(e)if e.kind()==io::ErrorKind::NotFound=>(),
+                Err(e)=>return Err(e),
+            }
+        }
+        Ok(true)
+    }
     // A second handle cannot read an exclusively locked lease on Windows.
     // Test the entire private fixture, including its marker bytes and mtime,
     // through the original handle without dropping the lock or changing its cursor.

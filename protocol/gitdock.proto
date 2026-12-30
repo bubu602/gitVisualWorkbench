@@ -379,11 +379,13 @@ message Request {
   }
 }
 // Fixed opened history scope and capped sample; no identity emails or mailmap.
-message ContributorQuery { string tree_id = 1; string scope = 2; uint32 sample_limit = 3; string base_oid = 4; string tip_oid = 5; bool committer = 6; }
+message ContributorQuery { string tree_id = 1; string scope = 2; uint32 sample_limit = 3; string base_oid = 4; string tip_oid = 5; bool committer = 6; ContributorExpansion expansion=7; }
+message ContributorExpansion { string expected_sample_id=1; repeated string expected_group_oids=2; }
 message ContributorGroup { string display_author = 1; repeated string commit_oids = 2; }
 message ContributorStats {
   string tree_id = 1; string scope = 2; uint32 sampled = 3; bool truncated = 4;
   repeated ContributorGroup groups = 5; string base_oid = 6; string tip_oid = 7; bool committer = 8;
+  string sample_id=9; uint32 sample_limit=10; ContributorGroup expanded_group=11;
 }
 // Direct fixed common config only. Never return raw values, URLs or effective settings.
 message LocalConfigQuery { string tree_id = 1; }
@@ -951,10 +953,19 @@ message MergePreviewQuery { string tree_id = 1; string left_oid = 2; string righ
 enum MergePreviewStatus { MERGE_PREVIEW_UNSPECIFIED = 0; MERGE_PREVIEW_CLEAN = 1; MERGE_PREVIEW_CONFLICT = 2; MERGE_PREVIEW_FAST_FORWARD = 3; MERGE_PREVIEW_ALREADY_CONTAINED = 4; }
 enum MergePreviewChange { MERGE_CHANGE_UNSPECIFIED = 0; MERGE_CHANGE_ADDED = 1; MERGE_CHANGE_MODIFIED = 2; MERGE_CHANGE_DELETED = 3; MERGE_CHANGE_TYPE_CHANGED = 4; MERGE_CHANGE_CONFLICT = 5; }
 message MergePreviewEntry { bytes path_key = 1; string display_path = 2; MergePreviewChange kind = 3; }
+message MergePreviewFileProof {
+  bytes path_key = 1;
+  string left_blob_oid = 2; uint32 left_mode = 3; uint64 left_bytes = 4;
+  string result_blob_oid = 5; uint32 result_mode = 6; uint64 result_bytes = 7;
+}
 message MergePreview {
   string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
   string result_tree_oid = 5; MergePreviewStatus status = 6; uint32 total = 7;
   repeated MergePreviewEntry entries = 8; bool truncated = 9;
+  // Clean native simulation only: raw root tree rehash, complete relative
+  // path/catalog cross-check. IDs are ephemeral evidence, not write permission.
+  bool result_tree_hash_verified = 10; bool relative_changes_verified = 11;
+  repeated MergePreviewFileProof file_proofs = 12;
 }
 // Local metadata only. Raw registered directory key is never opened or used
 // as a Git argument by this query; only known complete commit IDs may be opened.
@@ -989,7 +1000,7 @@ message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 
 message IndexObjectQuery { string tree_id=1; string mode=2; string tree_oid=3; bytes path_key=4; bool executable=5; bool production_write=6; bool sync_worktree=7; string expected_snapshot=8; bool explicitly_verify_live=9; string expected_index_identity=10; }
 enum IndexPreflightBlockerReason { INDEX_PREFLIGHT_UNSPECIFIED=0; INDEX_PREFLIGHT_UNMERGED=1; INDEX_PREFLIGHT_SPECIAL_OR_FLAGS=2; }
 message IndexPreflightBlocker { IndexInspectRow row=1; IndexPreflightBlockerReason reason=2; }
-message IndexObjectResult { IndexObjectQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string tree_oid=5; uint32 old_mode=6; uint32 new_mode=7; string content_oid=8; repeated IndexInspectRow rows=9; string live_oid=10; uint64 live_bytes=11; bool live_raw_verified=12; bool private_mode_candidate_verified=13; string index_identity=14; repeated IndexPreflightBlocker blockers=15; }
+message IndexObjectResult { IndexObjectQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string tree_oid=5; uint32 old_mode=6; uint32 new_mode=7; string content_oid=8; repeated IndexInspectRow rows=9; string live_oid=10; uint64 live_bytes=11; bool live_raw_verified=12; bool private_mode_candidate_verified=13; string index_identity=14; repeated IndexPreflightBlocker blockers=15; string private_slot_id=16; bool private_slot_absent_verified=17; bool source_index_observed=18; bool source_index_unchanged=19; string source_index_digest=20; string source_index_identity=21; string private_index_digest=22; bool source_index_present=23; }
 message PrivateExportQuery { string tree_id=1; string mode=2; repeated bytes paths=3; bool all=4; string blob_oid=5; bool confirm_private=6; bool external_destination=7; bool auto_open=8; string expected_snapshot=9; string expected_index_identity=10; }
 message PrivateExportResult { PrivateExportQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string output_path=5; repeated PrivateExportRow rows=6; repeated string conflicts=7; string index_identity=8; repeated IndexPreflightBlocker blockers=9; bool private_output_verified=10; string observed_object_type=11; }
 message PrivateExportRow { string display_path=1; string oid=2; uint64 size=3; uint32 mode=4; string sha256=5; bool readback_verified=6; bytes path_key=7; }
