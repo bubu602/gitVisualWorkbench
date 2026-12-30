@@ -114,3 +114,20 @@ impl Git{
         #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
     }
 }
+
+
+#[cfg(target_os="linux")] pub(super) use linux::annotated_tag::AnnotatedTagPlan;
+#[cfg(not(target_os="linux"))] pub(super) struct AnnotatedTagPlan;
+impl Context{pub fn discard_ordinary_annotated_tag(&mut self){self.ordinary_annotated_tag=None;}}
+impl Git{
+    pub async fn ordinary_annotated_tag_prepare(&self,ctx:&mut Context,q:crate::pb::OrdinaryAnnotatedTagPrepare,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryAnnotatedTagPlan>{
+        ctx.discard_ordinary_annotated_tag();
+        #[cfg(target_os="linux")]{let p=Box::pin(linux::annotated_tag::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_annotated_tag=Some(Arc::new(p));Ok(report)}
+        #[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}
+    }
+    pub async fn ordinary_annotated_tag_confirm(&self,ctx:&mut Context,q:crate::pb::OrdinaryAnnotatedTagConfirm,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryAnnotatedTagResult>{
+        let p=ctx.ordinary_annotated_tag.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性附注标签计划；不要重复执行"))?;
+        #[cfg(target_os="linux")]{Box::pin(linux::annotated_tag::confirm(self,ctx,&p,q,generation,c)).await}
+        #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
+    }
+}

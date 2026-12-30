@@ -68,12 +68,29 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Source checkout not clean' }
           $ignored = @(git ls-files --others --ignored --exclude-standard)
           if ($LASTEXITCODE -ne 0 -or $ignored.Count -ne 0) { throw 'Unexpected ignored source files' }
+          $out = Join-Path $env:RUNNER_TEMP 'gitdock-windows-candidate-checkout-observations'
+          $checkerDir = Join-Path $env:RUNNER_TEMP 'gitdock-windows-candidate-checker'
+          if ((Test-Path -LiteralPath $out) -or (Test-Path -LiteralPath $checkerDir)) { throw 'Checkout diagnostic locations must be new' }
+          New-Item -ItemType Directory -Path $out,$checkerDir | Out-Null
+          $original = (python -B -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$env:GITHUB_WORKSPACE" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $original) { throw 'Cannot establish canonical original checkout' }
+          $checker = Join-Path $checkerDir 'check_candidate_checkout.py'
+          Copy-Item -LiteralPath (Join-Path $original 'tools/check_candidate_checkout.py') -Destination $checker
+          $checkerHash = (Get-FileHash -LiteralPath $checker -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($checkerHash -cne (Get-FileHash -LiteralPath (Join-Path $original 'tools/check_candidate_checkout.py') -Algorithm SHA256).Hash.ToLowerInvariant()) { throw 'Checkout checker copy differs' }
+          python -B "$checker" --repo "$original" --candidate "$env:EXPECTED_COMMIT" --format "$env:EXPECTED_FORMAT" --phase before-provisioning --report "$out/before-provisioning.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact original checkout verification failed' }
+          "GITDOCK_WINDOWS_ORIGINAL_SOURCE=$original" >> $env:GITHUB_ENV
+          "GITDOCK_WINDOWS_CHECKER=$checker" >> $env:GITHUB_ENV
+          "GITDOCK_WINDOWS_CHECKER_SHA256=$checkerHash" >> $env:GITHUB_ENV
       - name: Source-only artifact parser refusal tests
         shell: pwsh
         run: |
           python -B tools/external-ui/test_windows_candidate_artifact.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B tools/external-ui/test_provision_pinned_nsis.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/tests/test_candidate_checkout_diagnostic.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
@@ -84,10 +101,41 @@ jobs:
           arch: win64_msvc2022_64
           dir: ${{ runner.temp }}/gitdock-candidate-qt
           cache: false
+      - name: Exact checkout recheck after Qt provisioning; preserve generated files
+        shell: pwsh
+        env:
+          EXPECTED_FORMAT: ${{ steps.object_format.outputs.format }}
+        run: |
+          $original = $env:GITDOCK_WINDOWS_ORIGINAL_SOURCE
+          $checker = $env:GITDOCK_WINDOWS_CHECKER
+          $out = Join-Path $env:RUNNER_TEMP 'gitdock-windows-candidate-checkout-observations'
+          if ((Get-FileHash -LiteralPath $checker -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:GITDOCK_WINDOWS_CHECKER_SHA256) { throw 'Exact checkout checker changed' }
+          python -B "$checker" --repo "$original" --candidate "$env:EXPECTED_COMMIT" --format "$env:EXPECTED_FORMAT" --phase after-qt-provisioning --allow-generated --report "$out/after-qt-provisioning.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Original checkout has tracked changes, unknown entries or unsafe identity; no build' }
+          $observation = Get-Content -LiteralPath "$out/after-qt-provisioning.json" -Raw | ConvertFrom-Json
+          if ($observation.state -ceq 'clean') { $source = $original }
+          elseif ($observation.state -ceq 'known_generated_only') {
+            # Retain all known generated files in the original. A separate
+            # exact detached checkout must independently be completely clean.
+            $source = Join-Path $env:RUNNER_TEMP 'gitdock-windows-detached-clean-source'
+            $hooks = Join-Path $env:RUNNER_TEMP 'gitdock-windows-empty-hooks'
+            if ((Test-Path -LiteralPath $source) -or (Get-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $hooks) -or (Get-Item -LiteralPath $hooks -Force -ErrorAction SilentlyContinue)) { throw 'Fresh source or hooks location occupied' }
+            New-Item -ItemType Directory -Path $hooks | Out-Null
+            if (@(Get-ChildItem -LiteralPath $hooks -Force).Count -ne 0) { throw 'Fresh hooks directory not empty' }
+            git -C "$original" -c "core.hooksPath=$hooks" worktree add --detach "$source" "$env:EXPECTED_COMMIT"
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot construct exact detached build source' }
+            if (@(Get-ChildItem -LiteralPath $hooks -Force).Count -ne 0) { throw 'Fresh hooks directory changed' }
+            $source = (python -B -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$source" | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $source -or $source -ceq $original) { throw 'Separate checkout canonical identity failed' }
+          } else { throw 'Unexpected checkout observation; no build' }
+          python -B "$checker" --repo "$source" --candidate "$env:EXPECTED_COMMIT" --format "$env:EXPECTED_FORMAT" --phase selected-build-source --report "$out/selected-build-source.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Selected source is not exact and clean' }
+          "GITDOCK_WINDOWS_BUILD_SOURCE=$source" >> $env:GITHUB_ENV
       - name: Provision exact immutable official NSIS 3.13 portable toolchain
         timeout-minutes: 10
         shell: pwsh
         run: |
+          Set-Location -LiteralPath $env:GITDOCK_WINDOWS_BUILD_SOURCE
           $base = Join-Path $env:RUNNER_TEMP 'gitdock-pinned-nsis-3.13'
           $out = Join-Path $env:RUNNER_TEMP 'gitdock-nsis-toolchain-observations'
           if ((Test-Path $base) -or (Test-Path $out)) { throw 'NSIS diagnostic locations must be new' }
@@ -99,7 +147,7 @@ jobs:
           curl.exe --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 300 --max-filesize 67108864 --retry 2 --output "$zip" "$url"
           if ($LASTEXITCODE -ne 0) { throw 'Official immutable NSIS ZIP download failed' }
           if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $pin) { throw 'Official NSIS ZIP SHA256 mismatch; no extraction' }
-          python -B tools/external-ui/provision_pinned_nsis.py prepare --archive "$zip" --root "$root" --report "$out/prepare.json" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:GITHUB_RUN_ATTEMPT"
+          python -B "$env:GITDOCK_WINDOWS_BUILD_SOURCE/tools/external-ui/provision_pinned_nsis.py" prepare --archive "$zip" --root "$root" --report "$out/prepare.json" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:GITHUB_RUN_ATTEMPT"
           if ($LASTEXITCODE -ne 0) { throw 'Bounded pinned NSIS extraction/readback failed' }
           $exe = Join-Path $root 'nsis-3.13/makensis.exe'
           $bin = Join-Path $root 'nsis-3.13/Bin/makensis.exe'
@@ -121,38 +169,78 @@ jobs:
         env:
           VCPKG_BINARY_SOURCES: clear
         run: |
+          Set-Location -LiteralPath $env:GITDOCK_WINDOWS_BUILD_SOURCE
           $vcpkg = $env:VCPKG_INSTALLATION_ROOT
           if (-not $vcpkg -or -not (Test-Path "$vcpkg/vcpkg.exe" -PathType Leaf)) { throw 'Native vcpkg unavailable' }
           & "$vcpkg/vcpkg.exe" version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash -Algorithm SHA256 "$vcpkg/ports/protobuf/portfile.cmake"
-          & "$vcpkg/vcpkg.exe" install protobuf --triplet x64-windows-gitdock-release --host-triplet x64-windows-gitdock-release "--overlay-triplets=$env:GITHUB_WORKSPACE/cmake/triplets"
+          & "$vcpkg/vcpkg.exe" install protobuf --triplet x64-windows-gitdock-release --host-triplet x64-windows-gitdock-release "--overlay-triplets=$env:GITDOCK_WINDOWS_BUILD_SOURCE/cmake/triplets"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Configure exact native unsigned production identity (no preview hooks)
         shell: pwsh
+        env:
+          EXPECTED_FORMAT: ${{ steps.object_format.outputs.format }}
         run: |
           $build = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-candidate-build'
           if (Test-Path $build) { throw 'Build location must be new' }
-          $changes = @(git status --porcelain --untracked-files=all)
-          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Source checkout not clean' }
-          $ignored = @(git ls-files --others --ignored --exclude-standard)
-          if ($LASTEXITCODE -ne 0 -or $ignored.Count -ne 0) { throw 'Unexpected ignored source files' }
-          cmake -S "$env:GITHUB_WORKSPACE" -B "$build" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-gitdock-release -DVCPKG_HOST_TRIPLET=x64-windows-gitdock-release "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE/cmake/triplets" -DCMAKE_CONFIGURATION_TYPES=Release -DBUILD_TESTING=OFF -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=OFF -DGITDOCK_ENABLE_PREVIEW_PACKAGING=OFF -DGITDOCK_ENABLE_FORMAL_CANDIDATE_PACKAGING=ON "-DGITDOCK_CANDIDATE_COMMIT=$env:EXPECTED_COMMIT"
+          $out = Join-Path $env:RUNNER_TEMP 'gitdock-windows-candidate-checkout-observations'
+          $checker = $env:GITDOCK_WINDOWS_CHECKER
+          if ((Get-FileHash -LiteralPath $checker -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:GITDOCK_WINDOWS_CHECKER_SHA256) { throw 'Exact checkout checker changed' }
+          $original = $env:GITDOCK_WINDOWS_ORIGINAL_SOURCE
+          if ($env:GITDOCK_WINDOWS_BUILD_SOURCE -ceq $original) {
+            # A known provisioning log may first appear during native
+            # dependencies rather than during Qt. Audit again; never infer
+            # the reason from the earlier CI error or build through dirt.
+            python -B "$checker" --repo "$original" --candidate "$env:EXPECTED_COMMIT" --format "$env:EXPECTED_FORMAT" --phase after-native-dependencies --allow-generated --report "$out/after-native-dependencies.json"
+            if ($LASTEXITCODE -ne 0) { throw 'Original source changed unexpectedly during dependencies; no build' }
+            $observation = Get-Content -LiteralPath "$out/after-native-dependencies.json" -Raw | ConvertFrom-Json
+            if ($observation.state -ceq 'known_generated_only') {
+              $source = Join-Path $env:RUNNER_TEMP 'gitdock-windows-detached-clean-source'
+              $hooks = Join-Path $env:RUNNER_TEMP 'gitdock-windows-empty-hooks'
+              if ((Test-Path -LiteralPath $source) -or (Get-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $hooks) -or (Get-Item -LiteralPath $hooks -Force -ErrorAction SilentlyContinue)) { throw 'Fresh source or hooks location occupied' }
+              New-Item -ItemType Directory -Path $hooks | Out-Null
+              if (@(Get-ChildItem -LiteralPath $hooks -Force).Count -ne 0) { throw 'Fresh hooks directory not empty' }
+              git -C "$original" -c "core.hooksPath=$hooks" worktree add --detach "$source" "$env:EXPECTED_COMMIT"
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot construct exact detached build source after dependencies' }
+              if (@(Get-ChildItem -LiteralPath $hooks -Force).Count -ne 0) { throw 'Fresh hooks directory changed' }
+              $source = (python -B -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$source" | Out-String).Trim()
+              if ($LASTEXITCODE -ne 0 -or -not $source -or $source -ceq $original) { throw 'Separate checkout canonical identity failed' }
+              $env:GITDOCK_WINDOWS_BUILD_SOURCE = $source
+              "GITDOCK_WINDOWS_BUILD_SOURCE=$source" >> $env:GITHUB_ENV
+            } elseif ($observation.state -cne 'clean') { throw 'Unexpected dependency checkout observation; no build' }
+          }
+          python -B "$checker" --repo "$env:GITDOCK_WINDOWS_BUILD_SOURCE" --candidate "$env:EXPECTED_COMMIT" --format "$env:EXPECTED_FORMAT" --phase before-configure --report "$out/before-configure.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Selected source changed after native dependencies; no build' }
+          Set-Location -LiteralPath $env:GITDOCK_WINDOWS_BUILD_SOURCE
+          cmake -S "$env:GITDOCK_WINDOWS_BUILD_SOURCE" -B "$build" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-gitdock-release -DVCPKG_HOST_TRIPLET=x64-windows-gitdock-release "-DVCPKG_OVERLAY_TRIPLETS=$env:GITDOCK_WINDOWS_BUILD_SOURCE/cmake/triplets" -DCMAKE_CONFIGURATION_TYPES=Release -DBUILD_TESTING=OFF -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=OFF -DGITDOCK_ENABLE_PREVIEW_PACKAGING=OFF -DGITDOCK_ENABLE_FORMAL_CANDIDATE_PACKAGING=ON "-DGITDOCK_CANDIDATE_COMMIT=$env:EXPECTED_COMMIT"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $cache = Get-Content (Join-Path $build 'CMakeCache.txt')
+          $home = @($cache | Where-Object { $_ -cmatch '^CMAKE_HOME_DIRECTORY:INTERNAL=' })
+          if ($home.Count -ne 1) { throw 'Missing exact CMake source identity' }
+          $cachedSource = $home[0].Substring('CMAKE_HOME_DIRECTORY:INTERNAL='.Length)
+          if ((Resolve-Path -LiteralPath $cachedSource).Path -cne (Resolve-Path -LiteralPath $env:GITDOCK_WINDOWS_BUILD_SOURCE).Path) { throw 'CMake selected another source root' }
           foreach ($expected in @('GITDOCK_ENABLE_ACCEPTANCE_SMOKE:BOOL=OFF','GITDOCK_ENABLE_PREVIEW_PACKAGING:BOOL=OFF','GITDOCK_ENABLE_FORMAL_CANDIDATE_PACKAGING:BOOL=ON',"GITDOCK_CANDIDATE_COMMIT:STRING=$env:EXPECTED_COMMIT")) {
             if ($cache -cnotcontains $expected) { throw 'Unexpected candidate build flag' }
           }
       - name: Build and package actual unsigned Windows candidate
         shell: pwsh
+        env:
+          EXPECTED_FORMAT: ${{ steps.object_format.outputs.format }}
         run: |
+          Set-Location -LiteralPath $env:GITDOCK_WINDOWS_BUILD_SOURCE
           $build = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-candidate-build'
           $dist = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-candidate-dist'
           if (Test-Path $dist) { throw 'Package location must be new' }
           cmake --build "$build" --config Release --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $checkoutOut = Join-Path $env:RUNNER_TEMP 'gitdock-windows-candidate-checkout-observations'
+          $checker = $env:GITDOCK_WINDOWS_CHECKER
+          if ((Get-FileHash -LiteralPath $checker -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:GITDOCK_WINDOWS_CHECKER_SHA256) { throw 'Exact checkout checker changed' }
+          python -B "$checker" --repo "$env:GITDOCK_WINDOWS_BUILD_SOURCE" --candidate "$env:EXPECTED_COMMIT" --format "$env:EXPECTED_FORMAT" --phase after-build --report "$checkoutOut/after-build.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Selected build source changed; no packaging' }
           $out = Join-Path $env:RUNNER_TEMP 'gitdock-nsis-toolchain-observations'
-          python -B tools/external-ui/provision_pinned_nsis.py verify --archive "$env:GITDOCK_NSIS_ZIP" --root "$env:GITDOCK_NSIS_ROOT" --report "$out/pre-cpack.json" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:GITHUB_RUN_ATTEMPT"
+          python -B "$env:GITDOCK_WINDOWS_BUILD_SOURCE/tools/external-ui/provision_pinned_nsis.py" verify --archive "$env:GITDOCK_NSIS_ZIP" --root "$env:GITDOCK_NSIS_ROOT" --report "$out/pre-cpack.json" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:GITHUB_RUN_ATTEMPT"
           if ($LASTEXITCODE -ne 0) { throw 'NSIS runtime changed before CPack' }
           $exe = $env:GITDOCK_NSIS_EXE
           $env:PATH = (Split-Path -Parent $exe) + ';' + $env:PATH
@@ -164,21 +252,33 @@ jobs:
           # Absolute override and exact PATH resolution; never registry/system fallback.
           cpack --verbose --config "$build/CPackConfig.cmake" -C Release -B "$dist" -D "CPACK_NSIS_EXECUTABLE=$exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B tools/external-ui/provision_pinned_nsis.py verify --archive "$env:GITDOCK_NSIS_ZIP" --root "$env:GITDOCK_NSIS_ROOT" --report "$out/post-cpack.json" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:GITHUB_RUN_ATTEMPT"
+          python -B "$env:GITDOCK_WINDOWS_BUILD_SOURCE/tools/external-ui/provision_pinned_nsis.py" verify --archive "$env:GITDOCK_NSIS_ZIP" --root "$env:GITDOCK_NSIS_ROOT" --report "$out/post-cpack.json" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:GITHUB_RUN_ATTEMPT"
           if ($LASTEXITCODE -ne 0) { throw 'NSIS runtime changed after CPack' }
       - name: Bind actual CPack payload, x64 PE, package SHA and manifest
         id: bind
         shell: pwsh
+        env:
+          EXPECTED_FORMAT: ${{ steps.object_format.outputs.format }}
         run: |
-          $actual = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0 -or $actual.Trim() -cne $env:EXPECTED_COMMIT) { throw 'Source candidate changed' }
-          $changes = @(git status --porcelain --untracked-files=all)
-          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Source checkout changed' }
-          $ignored = @(git ls-files --others --ignored --exclude-standard)
-          if ($LASTEXITCODE -ne 0 -or $ignored.Count -ne 0) { throw 'Source checkout gained ignored files' }
+          $out = Join-Path $env:RUNNER_TEMP 'gitdock-windows-candidate-checkout-observations'
+          $checker = $env:GITDOCK_WINDOWS_CHECKER
+          if ((Get-FileHash -LiteralPath $checker -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:GITDOCK_WINDOWS_CHECKER_SHA256) { throw 'Exact checkout checker changed' }
+          python -B "$checker" --repo "$env:GITDOCK_WINDOWS_BUILD_SOURCE" --candidate "$env:EXPECTED_COMMIT" --format "$env:EXPECTED_FORMAT" --phase after-cpack --report "$out/after-cpack.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Selected build source changed; no publish' }
+          if ($env:GITDOCK_WINDOWS_BUILD_SOURCE -cne $env:GITDOCK_WINDOWS_ORIGINAL_SOURCE) {
+            python -B "$checker" --repo "$env:GITDOCK_WINDOWS_ORIGINAL_SOURCE" --candidate "$env:EXPECTED_COMMIT" --format "$env:EXPECTED_FORMAT" --phase original-preserved --allow-generated --report "$out/original-preserved.json"
+            if ($LASTEXITCODE -ne 0) { throw 'Original source gained unsafe changes; no publish' }
+            $baseline = if (Test-Path -LiteralPath "$out/after-native-dependencies.json" -PathType Leaf) { "$out/after-native-dependencies.json" } else { "$out/after-qt-provisioning.json" }
+            $originalBefore = Get-Content -LiteralPath $baseline -Raw | ConvertFrom-Json
+            $originalAfter = Get-Content -LiteralPath "$out/original-preserved.json" -Raw | ConvertFrom-Json
+            if ($originalAfter.state -cne $originalBefore.state -or $originalAfter.known_generated_count -ne $originalBefore.known_generated_count -or $originalAfter.untracked_count -ne $originalBefore.untracked_count -or $originalAfter.ignored_count -ne $originalBefore.ignored_count) { throw 'Original provisioning inventory not preserved' }
+          }
+          Set-Location -LiteralPath $env:GITDOCK_WINDOWS_BUILD_SOURCE
           $dist = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-candidate-dist'
-          python -B tools/external-ui/windows_candidate_artifact.py prepare --dist "$dist" --cpack-stage-parent "$dist/_CPack_Packages" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:GITHUB_RUN_ATTEMPT"
+          python -B "$env:GITDOCK_WINDOWS_BUILD_SOURCE/tools/external-ui/windows_candidate_artifact.py" prepare --dist "$dist" --cpack-stage-parent "$dist/_CPack_Packages" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:GITHUB_RUN_ATTEMPT"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B "$checker" --repo "$env:GITDOCK_WINDOWS_BUILD_SOURCE" --candidate "$env:EXPECTED_COMMIT" --format "$env:EXPECTED_FORMAT" --phase final-artifact --report "$out/final-artifact.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Final selected source changed; no publish' }
           $record = Get-Content (Join-Path $dist 'candidate-artifact.json') -Raw | ConvertFrom-Json
           $artifact = "GitDock-Windows-candidate-unsigned-$env:EXPECTED_COMMIT-$env:GITHUB_RUN_ATTEMPT"
           "candidate=$($record.candidate)" >> $env:GITHUB_OUTPUT
@@ -195,6 +295,14 @@ jobs:
             ${{ runner.temp }}/gitdock-unsigned-candidate-dist/independent-payload.json
             ${{ runner.temp }}/gitdock-unsigned-candidate-dist/candidate-artifact.json
           if-no-files-found: error
+          retention-days: 14
+      - name: Preserve separate exact checkout observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-Windows-candidate-checkout-observations-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gitdock-windows-candidate-checkout-observations/
+          if-no-files-found: warn
           retention-days: 14
       - name: Preserve separate pinned NSIS toolchain observations
         if: always()

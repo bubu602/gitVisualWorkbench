@@ -135,6 +135,7 @@ pub struct Git {
 pub struct Context {
     opened_identity:Option<[(u64,u64);3]>,
     static_export:Option<Arc<storage_diagnostics::StaticExportPlan>>,
+    storage_pack_export:Option<Arc<storage_pack::PackExportPlan>>,
     reset_readback:Option<Arc<reset_rehearsal::readback::Plan>>,
     ordinary_preflight:Option<Arc<ordinary_file_preflight::PlanSeal>>,
     ordinary_raw_plan:Option<Arc<ordinary_raw::RawPlan>>,
@@ -153,6 +154,7 @@ pub struct Context {
     ordinary_branch:Option<Arc<ordinary_branch::Plan>>,
     ordinary_lightweight_tag:Option<Arc<ordinary_branch::Plan>>,
     ordinary_note:Option<Arc<ordinary_branch::NotePlan>>,
+    ordinary_annotated_tag:Option<Arc<ordinary_branch::AnnotatedTagPlan>>,
     ordinary_rename:Option<Arc<ordinary_branch::RenamePlan>>,
     ordinary_delete:Option<Arc<ordinary_branch::DeletePlan>>,
     ordinary_detached:Option<Arc<ordinary_branch::DetachedPlan>>,
@@ -768,7 +770,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
@@ -873,6 +875,12 @@ impl Git {
             Ok(RefListKind::RefListRemoteTracking)=>"refs/remotes/",
             _=>return Err(invalid()),
         };
+        let tags=prefix=="refs/tags/";
+        let identity=if tags{
+            let id=preview_context_identity(ctx)?;
+            if ctx.opened_identity!=Some(id){return Err(failure(ErrorCode::StaleContext,"标签仓库已改变"));}
+            Some(id)
+        }else{None};
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         let args=["for-each-ref","--sort=refname","--count=201",
             "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(symref)",prefix]
@@ -893,12 +901,16 @@ impl Git {
                 (!peeled.is_empty()&&(!is_oid(peeled,ctx.oid_len)||!valid_type(peeled_type)))||
                 (!fields[5].is_empty()&&!fields[5].starts_with(b"refs/")) {return Err(failed());}
             let commit_oid=if object_type=="commit"{oid}else if object_type=="tag"&&peeled_type=="commit"{peeled}else{""};
+            let exact_tag_ref=if tags&&fields[5].is_empty(){
+                std::str::from_utf8(fields[0]).ok().filter(|name|ref_signature::safe_tag_ref(name)).unwrap_or("").to_owned()
+            }else{String::new()};
             refs.push(RefEntry{display_name:display(&String::from_utf8_lossy(&fields[0][prefix.len()..]),512),oid:oid.into(),
                 object_type:object_type.into(),commit_oid:commit_oid.into(),symbolic_target:display(&String::from_utf8_lossy(fields[5]),512),
-                reflog_message:String::new(),reflog_actor:String::new(),stash_parents:vec![]});
+                reflog_message:String::new(),reflog_actor:String::new(),stash_parents:vec![],exact_tag_ref});
         }
         let truncated=refs.len()>MAX_REFS;refs.truncate(MAX_REFS);
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if let Some(id)=identity{if preview_context_identity(ctx)?!=id{return Err(failure(ErrorCode::StaleContext,"标签仓库已改变"));}}
         Ok(crate::pb::RefList{tree_id:q.tree_id.clone(),kind:q.kind,refs,truncated})
     }
 
@@ -941,7 +953,7 @@ impl Git {
                     }
                     refs.push(RefEntry{display_name:display(&String::from_utf8_lossy(row[1]),128),oid:oid.into(),
                         object_type:"commit".into(),commit_oid:oid.into(),symbolic_target:String::new(),
-                        reflog_message:display(&String::from_utf8_lossy(row[2]),512),reflog_actor:display(&String::from_utf8_lossy(row[3]),128),stash_parents:parents});
+                        reflog_message:display(&String::from_utf8_lossy(row[2]),512),reflog_actor:display(&String::from_utf8_lossy(row[3]),128),stash_parents:parents,exact_tag_ref:String::new()});
                 }
             }
         } else if code!=Some(1){return Err(failed());}

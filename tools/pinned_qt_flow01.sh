@@ -64,9 +64,22 @@ shell_pin="$(sha256sum "$(readlink -f /bin/sh)" | cut -d' ' -f1)"
 export GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 GITDOCK_REQUIRE_PINNED_HOOK_TEST=1
 export GITDOCK_COMMON_SOURCE_CAPTURE="$out/visual" GITDOCK_SOURCE_CAPTURE_UNIQUE=1
 export QT_QPA_PLATFORM=offscreen HOME="$work/home" XDG_CACHE_HOME="$work/cache" XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config"
+# Isolate each actual data row so a fatal Qt watchdog or platform modal
+# regression cannot silently suppress the other independent object format
+# and preinstalled-hook fixture. Per-phase fixture watchdogs still enforce
+# bounded semantic progress and log the exact phase/modal on failure.
 set +e
-timeout 900 "$work/workspace_flow_test" unbornStageActualFiveOfSeven preinstalledAuditedHookFlow01 -o -,txt 2>&1 | tee "$out/qt-flow01.log"
-rc=${PIPESTATUS[0]}
+rc=0
+for row in 'unbornStageActualFiveOfSeven:sha1-absent' 'unbornStageActualFiveOfSeven:sha256-existing' \
+           'preinstalledAuditedHookFlow01:sha1' 'preinstalledAuditedHookFlow01:sha256'; do
+  limit=250; qt_limit=240000
+  if [[ "$row" == preinstalledAuditedHookFlow01:* ]]; then limit=490; qt_limit=480000; fi
+  printf '\n=== actual pinned Qt row %s ===\n' "$row" | tee -a "$out/qt-flow01.log"
+  QTEST_FUNCTION_TIMEOUT="$qt_limit" timeout "$limit" "$work/workspace_flow_test" "$row" -o -,txt 2>&1 | tee -a "$out/qt-flow01.log"
+  row_rc=${PIPESTATUS[0]}
+  printf 'actual row %s exit=%s\n' "$row" "$row_rc" | tee -a "$out/qt-flow01.log"
+  if (( rc == 0 && row_rc != 0 )); then rc=$row_rc; fi
+done
 set -e
 # A skip or a zero-test false green is not a valid pinned source check.
 if (( rc == 0 )); then

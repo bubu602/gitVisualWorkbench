@@ -46,6 +46,8 @@ message Request {
     OrdinaryBranchConfirm ordinary_branch_confirm = 327;
     OrdinaryNotePrepare ordinary_note_prepare = 694;
     OrdinaryNoteConfirm ordinary_note_confirm = 695;
+    OrdinaryAnnotatedTagPrepare ordinary_annotated_tag_prepare = 712;
+    OrdinaryAnnotatedTagConfirm ordinary_annotated_tag_confirm = 713;
     // Separate action namespace; common fixed create-only request shape.
     OrdinaryBranchPrepare ordinary_lightweight_tag_prepare = 676;
     OrdinaryBranchConfirm ordinary_lightweight_tag_confirm = 677;
@@ -188,6 +190,7 @@ message Request {
     MaintenanceTaskQuery maintenance_task = 151;
     StoragePackQuery storage_pack = 152;
     StoragePackInput storage_index = 153;
+    StoragePackPublishQuery storage_pack_publish = 718;
     StoragePackInput storage_unpack = 154;
     MaintenanceSpaceQuery storage_static_info = 155;
     StorageStaticExportQuery storage_static_export = 660;
@@ -235,6 +238,7 @@ message Request {
     LocalConfigQuery remote_config = 62;
     ExactRefQuery exact_refs = 51;
     SignatureMetadataQuery signature_metadata = 52;
+    TagSignatureReviewQuery tag_signature_review = 706;
     ContributorQuery contributors = 43;
     VersionQuery version_description = 44;
     TrackingDraftQuery tracking_draft = 67;
@@ -433,6 +437,17 @@ message SignatureMetadata {
   string tree_id = 1; string oid = 2; string object_type = 3; string target_oid = 4;
   string format_hint = 5; bool present = 6; bool object_hash_verified = 7; bool envelope_complete = 8; string verification_state = 9; bool helper_executed = 10; string target_type = 11;
 }
+// GD081 exact selected safe local tag; light tags have no tag object.
+// Neither target hash verification nor armor metadata is signature validity.
+message TagSignatureReviewQuery {
+  string tree_id = 1; string exact_ref = 2; string expected_oid = 3;
+  string expected_type = 4; string expected_commit_oid = 5;
+}
+message TagSignatureReview {
+  TagSignatureReviewQuery query = 1; bool has_tag_object = 2;
+  string target_oid = 3; string target_type = 4; bool target_hash_verified = 5;
+  SignatureMetadata tag_metadata = 6; bool verifier_executed = 7;
+}
 message VersionQuery { string tree_id = 1; string oid = 2; bool annotated_only = 3; bool force_long = 4; }
 message VersionDescription { string tree_id = 1; string oid = 2; string description = 3; string abbreviation = 4; string tag = 5; uint32 distance = 6; bool annotated_only = 7; bool force_long = 8; }
 
@@ -501,6 +516,8 @@ message Response {
     OrdinaryBranchPlan ordinary_branch_prepare = 328;
     OrdinaryNotePlan ordinary_note_prepare = 696;
     OrdinaryNoteResult ordinary_note_confirm = 697;
+    OrdinaryAnnotatedTagPlan ordinary_annotated_tag_prepare = 714;
+    OrdinaryAnnotatedTagResult ordinary_annotated_tag_confirm = 715;
     OrdinaryBranchPlan ordinary_lightweight_tag_prepare = 678;
     OrdinaryBranchResult ordinary_lightweight_tag_confirm = 679;
     OrdinaryBranchResult ordinary_branch_confirm = 329;
@@ -635,6 +652,7 @@ message Response {
     MaintenanceTaskSimulation maintenance_task = 151;
     StoragePackResult storage_pack = 152;
     StorageIndexResult storage_index = 153;
+    StoragePackPublishResult storage_pack_publish = 718;
     StorageUnpackResult storage_unpack = 154;
     StorageStaticInfo storage_static_info = 155;
     StorageStaticExportResult storage_static_export = 660;
@@ -679,6 +697,7 @@ message Response {
     RemoteConfigOverview remote_config = 63;
     ExactRefResults exact_refs = 52;
     SignatureMetadata signature_metadata = 53;
+    TagSignatureReview tag_signature_review = 707;
     ContributorStats contributors = 44;
     VersionDescription version_description = 45;
     HelloResult hello = 10;
@@ -806,6 +825,8 @@ message RefEntry {
   // Empty for non-commit targets or tags not directly peeled to a commit.
   string commit_oid = 4; string symbolic_target = 5;
   string reflog_message = 6; string reflog_actor = 7; repeated string stash_parents = 8;
+  string exact_tag_ref = 9; // safe exact direct local tag only; never reconstruct from a masked label
+
 }
 message RefList { string tree_id = 1; RefListKind kind = 2; repeated RefEntry refs = 3; bool truncated = 4; }
 // Compare pinned local branch/HEAD tips from the opened repository only.
@@ -1700,9 +1721,25 @@ message StoragePackInput { string tree_id = 1; bytes pack = 2; }
 message StoragePackResult {
   string tree_id = 1; repeated string commit_oids = 2; string pack_id = 3;
   bytes pack = 4; bytes index = 5; string pack_sha256 = 6; string index_sha256 = 7; uint32 objects = 8;
+  bytes export_plan_id = 9;
 }
 message StorageIndexResult {
   string tree_id = 1; string pack_id = 2; bytes index = 3; string pack_sha256 = 4; string index_sha256 = 5; uint32 objects = 6;
+  bytes export_plan_id = 7;
+}
+// GD137/138: only retained, native-verified exact bytes may be published
+// under explicitly chosen new names. Each member has its own true receipt.
+message StoragePackPublishQuery {
+  string tree_id = 1; bytes export_plan_id = 2; string pack_id = 3;
+  string destination_directory = 4; string file_id = 5; bool explicitly_publish_local = 6;
+  bool publish_pack = 7; bool publish_index = 8; string expected_pack_sha256 = 9;
+  string expected_index_sha256 = 10; uint64 expected_pack_bytes = 11; uint64 expected_index_bytes = 12;
+}
+message StoragePackMemberReceipt { string file_name = 1; string sha256 = 2; uint64 bytes = 3; bool created = 4; bool verified = 5; }
+message StoragePackPublishResult {
+  string tree_id = 1; bytes export_plan_id = 2; string pack_id = 3;
+  StoragePackMemberReceipt pack = 4; StoragePackMemberReceipt index = 5;
+  bool source_snapshot_rechecked = 6; bool complete = 7;
 }
 message StorageUnpackResult {
   string tree_id = 1; string pack_id = 2; string pack_sha256 = 3; uint32 objects = 4; bool verified = 5; uint32 existing_objects = 6; uint32 missing_objects = 7;
@@ -2644,4 +2681,24 @@ message OrdinaryNoteConfirm {
 message OrdinaryNoteResult {
   OrdinaryNoteConfirm query=1; int64 task_id=2; string state=3; string verified_notes_oid=4; string verified_blob_oid=5;
   bool source_unchanged_except_notes_and_objects=6; bool independently_readback_verified=7;
+}
+
+
+// Strict first local annotated tag, no signing or overwrite.
+message OrdinaryAnnotatedTagPrepare {
+  string tree_id=1; string target_oid=2; string name=3; bytes message=4; string tagger_name=5; string tagger_email=6;
+  string backup_path=7; string manifest_digest=8; string archive_sha256=9; string vault_path=10;
+  bool explicitly_first_unsigned_annotated_tag=11; bool explicit_backup_and_vault=12;
+}
+message OrdinaryAnnotatedTagPlan {
+  string tree_id=1; string target_oid=2; string name=3; string candidate_tag_oid=4; bytes message_sha256=5;
+  bytes plan_id=6; bytes receipt_digest=7; bytes challenge=8; bool independently_restored=9; bool source_unchanged=10;
+}
+message OrdinaryAnnotatedTagConfirm {
+  string tree_id=1; string target_oid=2; string name=3; string candidate_tag_oid=4; bytes plan_id=5; bytes receipt_digest=6;
+  bytes challenge=7; bool explicitly_confirmed=8;
+}
+message OrdinaryAnnotatedTagResult {
+  OrdinaryAnnotatedTagConfirm query=1; int64 task_id=2; string state=3; string verified_tag_oid=4; string verified_target_oid=5;
+  bool source_unchanged_except_tag_and_object=6; bool independently_readback_verified=7;
 }

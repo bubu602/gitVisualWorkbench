@@ -349,6 +349,34 @@ fn storage_pack_index_unpack_real_protocol_both_formats(){
         assert!(u.verified&&u.existing_objects==0&&u.missing_objects==p.objects);assert_eq!(untouched,snapshot(empty.path()));
     }
 }
+#[cfg(target_os="linux")]
+#[test]
+fn gd137_gd138_protected_pack_index_publication_both_formats(){
+    use gitdock_core::pb::{StoragePackQuery,StoragePackInput,StoragePackPublishQuery};use std::os::unix::fs::PermissionsExt;
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::write(dir.join("fixture.txt"),b"exact pack fixture\\n").unwrap();git(dir,&["add","fixture.txt"]);git(dir,&["commit","-qm","fixture"]);
+        let head=oid(dir);let before=snapshot(dir);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let query=||Action::StoragePack(StoragePackQuery{tree_id:repo.tree_id.clone(),commit_oids:vec![head.clone()]});
+        let output=TempDir::new().unwrap();std::fs::set_permissions(output.path(),std::fs::Permissions::from_mode(0o700)).unwrap();let out=output.path().canonicalize().unwrap();
+        let request=|p:&gitdock_core::pb::StoragePackResult,id:&str|StoragePackPublishQuery{tree_id:repo.tree_id.clone(),export_plan_id:p.export_plan_id.clone(),pack_id:p.pack_id.clone(),destination_directory:out.to_str().unwrap().into(),file_id:id.into(),explicitly_publish_local:true,publish_pack:true,publish_index:true,expected_pack_sha256:p.pack_sha256.clone(),expected_index_sha256:p.index_sha256.clone(),expected_pack_bytes:p.pack.len()as u64,expected_index_bytes:p.index.len()as u64};
+        let Reply::StoragePack(p)=c.call(query())else{panic!("actual pack")};assert_eq!(p.export_plan_id.len(),32);
+        let q=request(&p,"fixture");let pack=out.join(format!("gitdock-pack-fixture-{}.pack",p.pack_id));let index=out.join(format!("gitdock-pack-fixture-{}.idx",p.pack_id));
+        let response=c.call(Action::StoragePackPublish(q.clone()));let Reply::StoragePackPublish(v)=response else{panic!("actual protected pair: {response:?}; .git ancestor={}",out.ancestors().any(|p|std::fs::symlink_metadata(p.join(".git")).is_ok()))};assert!(v.complete&&v.source_snapshot_rechecked);
+        let pr=v.pack.as_ref().unwrap();let ir=v.index.as_ref().unwrap();assert!(pr.created&&pr.verified&&ir.created&&ir.verified);assert_eq!((pr.sha256.as_str(),ir.sha256.as_str()),(p.pack_sha256.as_str(),p.index_sha256.as_str()));
+        assert_eq!(std::fs::read(&pack).unwrap(),p.pack);assert_eq!(std::fs::read(&index).unwrap(),p.index);let verification=git(dir,&["verify-pack","-v",index.to_str().unwrap()]);assert!(String::from_utf8_lossy(&verification).contains("ok"));
+        assert!(matches!(c.call(Action::StoragePackPublish(q)),Reply::Failure(_)));
+        let Reply::StoragePack(fresh)=c.call(query())else{panic!("new plan")};assert!(matches!(c.call(Action::StoragePackPublish(request(&fresh,"fixture"))),Reply::Failure(_)));assert_eq!(std::fs::read(&pack).unwrap(),p.pack);assert_eq!(std::fs::read(&index).unwrap(),p.index);
+        let Reply::StoragePack(fresh)=c.call(query())else{panic!("new plan")};let collision=out.join(format!("gitdock-pack-pair-{}.idx",fresh.pack_id));std::fs::write(&collision,b"external collision").unwrap();assert!(matches!(c.call(Action::StoragePackPublish(request(&fresh,"pair"))),Reply::Failure(_)));assert!(!out.join(format!("gitdock-pack-pair-{}.pack",fresh.pack_id)).exists());assert_eq!(std::fs::read(&collision).unwrap(),b"external collision");
+        let input=||StoragePackInput{tree_id:repo.tree_id.clone(),pack:p.pack.clone()};let Reply::StorageIndex(idx)=c.call(Action::StorageIndex(input()))else{panic!("independent strict index")};
+        let index_q=StoragePackPublishQuery{tree_id:repo.tree_id.clone(),export_plan_id:idx.export_plan_id.clone(),pack_id:idx.pack_id.clone(),destination_directory:out.to_str().unwrap().into(),file_id:"reindex".into(),explicitly_publish_local:true,publish_pack:false,publish_index:true,expected_pack_sha256:idx.pack_sha256.clone(),expected_index_sha256:idx.index_sha256.clone(),expected_pack_bytes:0,expected_index_bytes:idx.index.len()as u64};
+        let response=c.call(Action::StoragePackPublish(index_q));let Reply::StoragePackPublish(v)=response else{panic!("actual protected index: {response:?}")};assert!(v.complete&&v.pack.is_none()&&v.index.as_ref().is_some_and(|i|i.created&&i.verified));assert_eq!(std::fs::read(out.join(format!("gitdock-pack-reindex-{}.idx",p.pack_id))).unwrap(),p.index);
+        let Reply::StoragePack(fresh)=c.call(query())else{panic!("new plan")};assert!(matches!(c.call(Action::StoragePackPublish(StoragePackPublishQuery{explicitly_publish_local:false,..request(&fresh,"refused")})),Reply::Failure(_)));
+        let Reply::StoragePack(fresh)=c.call(query())else{panic!("new plan")};assert!(matches!(c.call(Action::StoragePackPublish(StoragePackPublishQuery{destination_directory:dir.to_str().unwrap().into(),..request(&fresh,"source")})),Reply::Failure(_)));
+        let Reply::StoragePack(fresh)=c.call(query())else{panic!("new plan")};assert!(matches!(c.call(Action::StoragePackPublish(StoragePackPublishQuery{expected_index_sha256:"0".repeat(64),..request(&fresh,"wrong")})),Reply::Failure(_)));assert_unchanged(&before,dir);
+        let Reply::StoragePack(fresh)=c.call(query())else{panic!("new plan")};git(dir,&["commit","--allow-empty","-qm","external change"]);let changed=snapshot(dir);assert!(matches!(c.call(Action::StoragePackPublish(request(&fresh,"stale"))),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&changed,dir);
+        assert!(!std::fs::read_dir(&out).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".gitdock-pending")));
+    }
+}
 #[test]
 fn storage_static_and_component_diagnostics_both_formats(){
     use gitdock_core::pb::{StorageCapabilityQuery,StorageComponentKind as K};

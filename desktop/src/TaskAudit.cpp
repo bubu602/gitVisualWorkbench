@@ -256,6 +256,11 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
     r.action=q.action_case();r.started=now();add(r);
     if(find(q.request_id())){
         switch(q.action_case()){
+        case R::kStoragePackPublish:{const auto &v=q.storage_pack_publish();if(v.explicitly_publish_local()&&v.export_plan_id().size()==32){
+            const auto base=v.export_plan_id()+v.pack_id()+"gitdock-pack-"+v.file_id()+"-"+v.pack_id();
+            if(v.publish_pack())sameTipQueryDigest_.insert(q.request_id(),scope(base+".pack"+v.expected_pack_sha256()+std::to_string(v.expected_pack_bytes())));
+            if(v.publish_index())conflictQueryDigest_.insert(q.request_id(),scope(base+".idx"+v.expected_index_sha256()+std::to_string(v.expected_index_bytes())));
+        }break;}
         case R::kStorageStaticExport:{const auto &v=q.storage_static_export();if(v.explicitly_publish_local()&&v.export_plan_id().size()==32&&v.expected_zip_sha256().size()==64&&v.expected_zip_bytes()>0&&v.expected_zip_bytes()<=64*1024)sameTipQueryDigest_.insert(q.request_id(),scope(v.export_plan_id()+v.expected_zip_sha256()+std::to_string(v.expected_zip_bytes())));break;}
         case R::kSelectedAuthRun:{
             const auto &v=q.selected_auth_run();
@@ -407,6 +412,10 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                    v.pack_bytes()>0&&v.pack_bytes()<=4u*1024u*1024u){
                     r->state=Completed;verifiedFetchBytes_.insert(r->id,v.pack_bytes());
                 }
+            }break;
+        case R::kStoragePackPublish:
+            if(q.has_storage_pack_publish()){const auto &v=q.storage_pack_publish();const auto check=[&](const gitdock::v1::StoragePackMemberReceipt &m,const QString &expected,uint cap){return !expected.isEmpty()&&m.created()&&m.verified()&&digest(QString::fromStdString(m.sha256()))&&m.bytes()>0&&m.bytes()<=cap&&scope(v.export_plan_id()+v.pack_id()+m.file_name()+m.sha256()+std::to_string(m.bytes()))==expected;};
+                if(sameTree(v.tree_id())&&v.export_plan_id().size()==32&&validBornOid(v.pack_id())&&v.complete()&&v.source_snapshot_rechecked()&&(!sameTipDigest.isEmpty()||!conflictDigest.isEmpty())&&(sameTipDigest.isEmpty()?!v.has_pack():v.has_pack()&&check(v.pack(),sameTipDigest,384u*1024u))&&(conflictDigest.isEmpty()?!v.has_index():v.has_index()&&check(v.index(),conflictDigest,192u*1024u)))r->state=Completed;
             }break;
         case R::kStorageStaticExport:
             if(q.has_storage_static_export()){
@@ -773,6 +782,14 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                     else if(v.phase()==gitdock::v1::ORDINARY_RESTORE_PHASE_REFUSED&&!v.readback_verified()&&!v.working_file_restored()&&!v.index_unchanged())r->state=Failed;
                 }
             }break;
+        case R::kOrdinaryAnnotatedTagPrepare:
+            if(q.has_ordinary_annotated_tag_prepare()){
+                const auto &v=q.ordinary_annotated_tag_prepare();if(sameTree(v.tree_id())&&v.independently_restored()&&v.source_unchanged()&&v.plan_id().size()==32&&v.receipt_digest().size()==32&&v.message_sha256().size()==32&&validBornOid(v.candidate_tag_oid())&&validBornOid(v.target_oid()))r->state=Completed;
+            }break;
+        case R::kOrdinaryAnnotatedTagConfirm:
+            if(q.has_ordinary_annotated_tag_confirm()){
+                const auto &v=q.ordinary_annotated_tag_confirm();if(v.has_query()&&sameTree(v.query().tree_id())&&v.state()=="completed"&&v.source_unchanged_except_tag_and_object()&&v.independently_readback_verified()&&v.verified_tag_oid()==v.query().candidate_tag_oid()&&v.verified_target_oid()==v.query().target_oid()&&v.task_id()>0)r->state=Completed;
+            }break;
         case R::kOrdinaryNotePrepare:
             if(q.has_ordinary_note_prepare()){
                 const auto &v=q.ordinary_note_prepare();if(sameTree(v.tree_id())&&v.independently_restored()&&v.source_unchanged()&&v.plan_id().size()==32&&v.receipt_digest().size()==32&&v.note_sha256().size()==32&&validBornOid(v.candidate_notes_oid())&&validBornOid(v.note_blob_oid()))r->state=Completed;
@@ -925,6 +942,7 @@ QString TaskAudit::actionName(int n){
         case R::kMaintenanceRegistration:return tr("本仓库注册配置只读复核");case R::kOrdinaryBatchStatus:return tr("所选仓库原始状态独立核验");
         case R::kRebaseStagedContinue:return tr("继续前完整暂存路径只读核对");case R::kOrdinaryRebaseAction:return tr("实际变基现场私有继续 / 跳过复核");case R::kFlow10StashPreview:return tr("所选贮藏固定目标私有预演");case R::kFlow08Review:return tr("分离提交与分支占用复核");case R::kWorktreeOpen:return tr("打开关联工作树");case R::kLinkedStagePreview:return tr("关联工作树原始选行预览");case R::kLinkedStageGuard:return tr("关联工作树暂存请求（写入阻止核查）");case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");
         case R::kAdvancedLog:return tr("高级只读日志查询");
+        case R::kStoragePackPublish:return tr("已核验对象包/索引本机输出");
         case R::kSelectedStreamTarget:return tr("所选历史流与实际空目标只读核验");
         case R::kMigrationTargetReview:return tr("所选迁移目录只读核验");
         case R::kResetReadbackPrepare:return tr("既有外部结果前态核验");case R::kResetReadback:return tr("既有外部结果只读复核");
@@ -950,6 +968,7 @@ QString TaskAudit::actionName(int n){
         case R::kOrdinaryConflictIndexReview:return tr("实际冲突索引候选复核");case R::kOrdinaryConflictIndexBackup:return tr("实际冲突索引持久备份");case R::kOrdinaryConflictIndexConfirm:return tr("实际冲突索引解决");case R::kOrdinaryConflictIndexStatus:return tr("冲突索引终态复核");
         case R::kOrdinaryRestoreBackup:return tr("恢复缺失文件持久备份");case R::kOrdinaryRestoreConfirm:return tr("恢复缺失文件确认");case R::kOrdinaryRestoreStatus:return tr("缺失文件恢复结果复核");
         case R::kOrdinaryBranchPrepare:return tr("普通分支创建复核");case R::kOrdinaryBranchConfirm:return tr("普通分支创建确认");
+        case R::kOrdinaryAnnotatedTagPrepare:return tr("普通首次附注标签复核");case R::kOrdinaryAnnotatedTagConfirm:return tr("普通首次附注标签确认");
         case R::kOrdinaryNotePrepare:return tr("普通首次默认注释复核");case R::kOrdinaryNoteConfirm:return tr("普通首次默认注释确认");
         case R::kOrdinaryLightweightTagPrepare:return tr("普通轻量标签创建复核");case R::kOrdinaryLightweightTagConfirm:return tr("普通轻量标签创建确认");
         case R::kOrdinaryStashKeepPlan:return tr("首次贮藏候选");case R::kOrdinaryStashKeepConfirm:return tr("首次贮藏确认");case R::kOrdinaryStashKeepRecover:return tr("首次贮藏结果复核");

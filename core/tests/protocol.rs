@@ -2649,3 +2649,6 @@ mod commit_line_scope;
 
 #[path = "protocol/history_fallback_boundaries.rs"]
 mod history_fallback_boundaries;
+
+#[path = "protocol/tag_signature_scope.rs"]
+mod tag_signature_scope;

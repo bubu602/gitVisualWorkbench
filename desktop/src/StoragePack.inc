@@ -44,7 +44,7 @@ void MainWindow::prepareStorageInput(bool unpack){
     auto *v=unpack?q.mutable_storage_unpack():q.mutable_storage_index();v->set_tree_id(tree);v->set_pack(bytes.constData(),size_t(bytes.size()));
     queue({unpack?Kind::StorageUnpack:Kind::StorageIndex,std::move(q)});
 }
-void MainWindow::showStoragePack(const gitdock::v1::StoragePackResult &pack){
+void MainWindow::showStoragePack(const gitdock::v1::StoragePackResult &pack,quint64 requestId){
     const QByteArray data(pack.pack().data(),qsizetype(pack.pack().size())),index(pack.index().data(),qsizetype(pack.index().size()));
     const bool valid=!data.isEmpty()&&data.size()<=storagePackLimit&&!index.isEmpty()&&index.size()<=storageIndexLimit&&
         maintenanceDigest(data)==qs(pack.pack_sha256())&&maintenanceDigest(index)==qs(pack.index_sha256())&&fullStorageOid(qs(pack.pack_id()),repo_.object_format()=="sha256"?64:40);
@@ -60,13 +60,27 @@ void MainWindow::showStoragePack(const gitdock::v1::StoragePackResult &pack){
     auto *status=label(valid?tr("包和配套索引已在隔离目标严格校验。分别选择输出文件；不会覆盖。"):tr("包或索引校验不一致，禁止输出。"));status->setObjectName("storagePackStatus");r->addWidget(status);
     auto *packButton=button(tr("保存 .pack（新文件）"));packButton->setObjectName("storagePackWrite");r->addWidget(packButton);packButton->setEnabled(valid);
     auto *indexButton=button(tr("保存 .idx（新文件）"));indexButton->setObjectName("storagePackIndexWrite");r->addWidget(indexButton);indexButton->setEnabled(valid);
+#ifdef Q_OS_LINUX
+    const bool ready=valid&&pack.export_plan_id().size()==32;const auto gen=generation_;
+    auto *companion=new QCheckBox(tr("同时输出匹配的 .idx（独立新文件）"));companion->setObjectName("storagePackCompanion");companion->setChecked(true);r->addWidget(companion);
+    auto *consent=new QCheckBox(tr("明确同意将实际历史与文件内容保存至所选本机独立目录；不覆盖、不上传"));consent->setObjectName("storagePackConsent");l->addWidget(consent);
+    auto update=[&]{const bool allowed=ready&&consent->isChecked()&&!dir->text().isEmpty()&&QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$").match(id->text()).hasMatch();packButton->setEnabled(allowed);indexButton->setEnabled(allowed);};
+    connect(dir,&QLineEdit::textChanged,&dialog,[&]{consent->setChecked(false);update();});connect(id,&QLineEdit::textChanged,&dialog,[&]{consent->setChecked(false);update();});connect(companion,&QCheckBox::toggled,&dialog,[&]{consent->setChecked(false);update();});connect(consent,&QCheckBox::toggled,&dialog,[&]{update();});update();
+    status->setText(ready?tr("严格校验完成；明确授权后，先核对两个新文件名，再逐一持久化和读回。若第二项失败，保留第一项并标注不完整。不会覆盖。"):tr("无法取得安全输出计划；只显示校验摘要，不输出文件。"));
+    bool wantPack=false,wantIndex=false;connect(packButton,&QPushButton::clicked,&dialog,[&]{if(packButton->isEnabled()){wantPack=true;wantIndex=companion->isChecked();dialog.accept();}});connect(indexButton,&QPushButton::clicked,&dialog,[&]{if(indexButton->isEnabled()){wantIndex=true;dialog.accept();}});
+    auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    if(dialog.exec()==QDialog::Accepted&&ready&&consent->isChecked()&&(wantPack||wantIndex)&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==pack.tree_id()&&pages_->currentWidget()==historyPage_){gitdock::v1::Request q;auto *v=q.mutable_storage_pack_publish();v->set_tree_id(pack.tree_id());v->set_export_plan_id(pack.export_plan_id());v->set_pack_id(pack.pack_id());v->set_destination_directory(utf8(dir->text()));v->set_file_id(utf8(id->text()));v->set_explicitly_publish_local(true);v->set_publish_pack(wantPack);v->set_publish_index(wantIndex);v->set_expected_pack_sha256(pack.pack_sha256());v->set_expected_index_sha256(pack.index_sha256());v->set_expected_pack_bytes(data.size());v->set_expected_index_bytes(index.size());queue({Kind::StoragePackPublish,std::move(q)});}
+    else if(ready&&!active_&&generation_==gen)retireScopedReadReceipt(requestId);
+#else
+    Q_UNUSED(requestId);
     auto publish=[&](const QByteArray &bytes,const QString &suffix,qsizetype cap){if(!valid||!hasRepo_||repo_.tree_id()!=pack.tree_id())return;
         const auto result=publishMaintenanceFile(dir->text(),id->text(),"gitdock-pack-",suffix,bytes,{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())},cap);status->setText(result.message);};
     connect(packButton,&QPushButton::clicked,&dialog,[&]{publish(data,"-"+qs(pack.pack_id())+".pack",storagePackLimit);});
     connect(indexButton,&QPushButton::clicked,&dialog,[&]{publish(index,"-"+qs(pack.pack_id())+".idx",storageIndexLimit);});
     auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
+#endif
 }
-void MainWindow::showStorageIndex(const gitdock::v1::StorageIndexResult &index,const gitdock::v1::StoragePackInput &input){
+void MainWindow::showStorageIndex(const gitdock::v1::StorageIndexResult &index,const gitdock::v1::StoragePackInput &input,quint64 requestId){
     const QByteArray data(index.index().data(),qsizetype(index.index().size())),pack(input.pack().data(),qsizetype(input.pack().size()));
     const bool valid=!data.isEmpty()&&data.size()<=storageIndexLimit&&maintenanceDigest(data)==qs(index.index_sha256())&&maintenanceDigest(pack)==qs(index.pack_sha256())&&fullStorageOid(qs(index.pack_id()),repo_.object_format()=="sha256"?64:40);
     QDialog dialog(this);dialog.setWindowTitle(tr("创建包索引（本地）"));dialog.resize(870,460);auto *l=column(&dialog);
@@ -77,9 +91,20 @@ void MainWindow::showStorageIndex(const gitdock::v1::StorageIndexResult &index,c
     auto *id=new QLineEdit("export");id->setObjectName("storageIndexId");l->addWidget(label(tr("文件前缀")));l->addWidget(id);
     auto *status=label(valid?tr("索引及输入摘要已校验；尚未输出。"):tr("索引摘要不一致，禁止输出。"));status->setObjectName("storageIndexStatus");l->addWidget(status);
     auto *write=button(tr("保存 .idx（新文件）"));write->setObjectName("storageIndexWrite");write->setEnabled(valid);l->addWidget(write);
+#ifdef Q_OS_LINUX
+    const bool ready=valid&&index.export_plan_id().size()==32;const auto gen=generation_;
+    auto *consent=new QCheckBox(tr("明确同意仅保存与已核验输入包快照匹配的新索引；不导入、不覆盖"));consent->setObjectName("storageIndexConsent");l->addWidget(consent);
+    auto update=[&]{write->setEnabled(ready&&consent->isChecked()&&!dir->text().isEmpty()&&QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$").match(id->text()).hasMatch());};connect(dir,&QLineEdit::textChanged,&dialog,[&]{consent->setChecked(false);update();});connect(id,&QLineEdit::textChanged,&dialog,[&]{consent->setChecked(false);update();});connect(consent,&QCheckBox::toggled,&dialog,[&]{update();});update();
+    status->setText(ready?tr("严格输入快照及索引摘要已核验；另行授权本机持久化输出，不导入当前对象库。") : tr("无法取得安全新文件输出计划；不公布索引。"));
+    connect(write,&QPushButton::clicked,&dialog,[&]{if(write->isEnabled())dialog.accept();});auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    if(dialog.exec()==QDialog::Accepted&&ready&&consent->isChecked()&&write->isEnabled()&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==index.tree_id()&&pages_->currentWidget()==historyPage_){gitdock::v1::Request q;auto *v=q.mutable_storage_pack_publish();v->set_tree_id(index.tree_id());v->set_export_plan_id(index.export_plan_id());v->set_pack_id(index.pack_id());v->set_destination_directory(utf8(dir->text()));v->set_file_id(utf8(id->text()));v->set_explicitly_publish_local(true);v->set_publish_index(true);v->set_expected_pack_sha256(index.pack_sha256());v->set_expected_index_sha256(index.index_sha256());v->set_expected_pack_bytes(0);v->set_expected_index_bytes(data.size());queue({Kind::StoragePackPublish,std::move(q)});}
+    else if(ready&&!active_&&generation_==gen)retireScopedReadReceipt(requestId);
+#else
+    Q_UNUSED(requestId);
     connect(write,&QPushButton::clicked,&dialog,[&]{if(!valid||!hasRepo_||repo_.tree_id()!=index.tree_id())return;
         status->setText(publishMaintenanceFile(dir->text(),id->text(),"gitdock-pack-","-"+qs(index.pack_id())+".idx",data,{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())},storageIndexLimit).message);});
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
+#endif
 }
 void MainWindow::showStorageUnpack(const gitdock::v1::StorageUnpackResult &preview,const gitdock::v1::StoragePackInput &input){
     const QByteArray pack(input.pack().data(),qsizetype(input.pack().size()));
@@ -93,4 +118,13 @@ void MainWindow::showStorageUnpack(const gitdock::v1::StorageUnpackResult &previ
     auto *again=button(tr("重新选择输入"));l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==preview.tree_id())prepareStorageInput(true);
+}
+
+
+void MainWindow::showStoragePackPublish(const gitdock::v1::StoragePackPublishResult &v,const gitdock::v1::StoragePackPublishQuery &q){
+    const bool complete=exactStoragePackReceipt(v,q);QDialog d(this);d.setWindowTitle(tr("对象包与索引本机输出结果"));d.resize(880,450);auto *l=column(&d);
+    auto *status=label(complete?tr("请求的本机新文件已逐一持久化及独立读回校验，源仓库未写入。") : tr("未完成或部分输出；请核对原目录中的实际文件。不会删除已经产生的文件或自动重试。"));status->setTextFormat(Qt::PlainText);status->setObjectName("storagePackPublishStatus");l->addWidget(status);
+    auto *directory=label(tr("原目标：%1").arg(visiblePath(qs(q.destination_directory()))));directory->setTextFormat(Qt::PlainText);l->addWidget(directory);
+    auto member=[&](bool index){const bool selected=index?q.publish_index():q.publish_pack();if(!selected)return;const auto name=QStringLiteral("gitdock-pack-")+qs(q.file_id())+"-"+qs(q.pack_id())+(index?".idx":".pack");const bool present=index?v.has_index():v.has_pack();const auto &p=index?v.index():v.pack();const bool verified=present&&p.created()&&p.verified()&&qs(p.file_name())==name&&p.sha256()==(index?q.expected_index_sha256():q.expected_pack_sha256())&&p.bytes()==(index?q.expected_index_bytes():q.expected_pack_bytes());auto *row=label(verified?tr("%1\nSHA-256: %2\n%3 字节 · 已读回").arg(name,qs(p.sha256())).arg(p.bytes()):tr("%1 · 未核验完成；不作为有效交付。").arg(name));row->setTextFormat(Qt::PlainText);l->addWidget(row);};member(false);member(true);
+    l->addStretch();auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);d.exec();
 }

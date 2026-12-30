@@ -7,6 +7,14 @@ fn safe_name(name:&str)->bool{
         !name.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')) &&
         !name.contains(['~','^',':','?','*','[','\\']) && !name.contains("..") && !name.contains("@{")
 }
+// Exact, non-secret, ordinary direct tag scope. Never use a display
+// label (which can be masked/truncated) as a command operand.
+pub(super) fn safe_tag_ref(name:&str)->bool {
+    let Some(tail)=name.strip_prefix("refs/tags/")else{return false;};
+    safe_name(name)&&display(name,240)==name&&
+        tail.split('/').all(|part|!part.is_empty()&&!part.starts_with('.')&&!part.ends_with('.')&&!part.to_ascii_lowercase().ends_with(".lock")&&
+            part.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)))
+}
 fn armor(raw:&[u8])->&'static str{
     if raw==b"-----BEGIN PGP SIGNATURE-----"{ "openpgp" }
     else if raw==b"-----BEGIN SSH SIGNATURE-----"{ "ssh" }
@@ -120,23 +128,33 @@ impl Git{
         self.graph_shallow_guard(ctx,&c).await?;self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;
         Ok(result)
     }
-    pub async fn signature_metadata(&self,ctx:&Context,q:&SignatureMetadataQuery,cancel:Cancel)->Result<SignatureMetadata>{
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
-        if !is_oid(&q.oid,ctx.oid_len){return Err(invalid());}
-        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
-        let scratch=self.private_object_view(ctx,&cancel).await?;
-        let private=scratch.path();
-        let kind=line(&self.query(private,&["cat-file","-t",&q.oid],&cancel).await?)?;
-        if !matches!(kind.as_str(),"commit"|"tag"){return Err(unsupported());}
-        let size=line(&self.query(private,&["cat-file","-s",&q.oid],&cancel).await?)?.parse::<usize>().map_err(|_|failed())?;
+    async fn signature_verified_object(&self,private:&Path,oid:&str,cancel:&Cancel)->Result<(String,Vec<u8>)>{
+        let kind=line(&self.query(private,&["cat-file","-t",oid],cancel).await?)?;
+        if !matches!(kind.as_str(),"commit"|"tag"|"tree"|"blob"){return Err(unsupported());}
+        let size=line(&self.query(private,&["cat-file","-s",oid],cancel).await?)?.parse::<usize>().map_err(|_|failed())?;
         if size>128*1024{return Err(limited());}
-        let args=["cat-file",kind.as_str(),&q.oid].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let args=["cat-file",kind.as_str(),oid].map(str::to_owned);
         let (code,raw)=self.run_child(self.command(Some(private),&args),None,cancel.clone(),Duration::from_secs(15),true,None,128*1024).await?;
         if code!=Some(0)||raw.len()!=size{return Err(failed());}
         let args=["hash-object","-t",&kind,"--stdin"].map(str::to_owned);
         let (code,digest)=Box::pin(self.run_child(self.command(Some(private),&args),Some(raw.clone()),cancel.clone(),Duration::from_secs(8),true,None,256)).await?;
-        if code!=Some(0)||line(&digest)?!=q.oid{return Err(failure(ErrorCode::Unsupported,"对象内容哈希与选中标识不一致"));}
-
+        if code!=Some(0)||line(&digest)?!=oid{return Err(failure(ErrorCode::Unsupported,"对象内容哈希与选中标识不一致"));}
+        Ok((kind,raw))
+    }
+    pub async fn signature_metadata(&self,ctx:&Context,q:&SignatureMetadataQuery,cancel:Cancel)->Result<SignatureMetadata>{
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if !is_oid(&q.oid,ctx.oid_len){return Err(invalid());}
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"签名对象所属仓库已改变"));}
+        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
+        let scratch=self.private_object_view(ctx,&cancel).await?;
+        let private=scratch.path();
+        // Refuse non-signature object types before reading bytes. Exact
+        // lightweight-tag target proof uses the separate tagged route.
+        let expected=line(&self.query(private,&["cat-file","-t",&q.oid],&cancel).await?)?;
+        if !matches!(expected.as_str(),"commit"|"tag"){return Err(unsupported());}
+        let (kind,raw)=Box::pin(self.signature_verified_object(private,&q.oid,&cancel)).await?;
+        if kind!=expected{return Err(failed());}
         let split=raw.windows(2).position(|w|w==b"\n\n").ok_or_else(failed)?;
         let header=&raw[..split];let body=&raw[split+2..];
         let mut result=SignatureMetadata{tree_id:q.tree_id.clone(),oid:q.oid.clone(),object_type:kind.clone(),object_hash_verified:true,..Default::default()};
@@ -174,6 +192,53 @@ impl Git{
         }
         result.verification_state=(if !result.present{"unsigned"}else if result.format_hint=="unknown"{"unknown_format"}else if !result.envelope_complete{"malformed_envelope"}else{"unverified"}).into();
         self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"签名对象所属仓库已改变"));}
+        if *cancel.borrow(){return Err(canceled());}
         Ok(result)
+    }
+
+    pub async fn tag_signature_review(&self,ctx:&Context,q:&crate::pb::TagSignatureReviewQuery,cancel:Cancel)->Result<crate::pb::TagSignatureReview>{
+        use crate::pb::TagSignatureReview;
+        let valid_kind=|s:&str|matches!(s,"commit"|"tag"|"tree"|"blob");
+        let stale=||failure(ErrorCode::StaleContext,"所选标签、对象或仓库已变化，请重新选择");
+        if !safe_tag_ref(&q.exact_ref)||!is_oid(&q.expected_oid,ctx.oid_len)||!valid_kind(&q.expected_type)||
+            (!q.expected_commit_oid.is_empty()&&!is_oid(&q.expected_commit_oid,ctx.oid_len)){return Err(invalid());}
+        if q.tree_id!=ctx.repo.tree_id{return Err(stale());}
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(stale());}
+        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let scratch=self.private_object_view(ctx,&cancel).await?;let private=scratch.path();
+        self.query(private,&["check-ref-format",&q.exact_ref],&cancel).await?;
+        let args=["for-each-ref","--sort=refname","--count=2","--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(symref)",&q.exact_ref];
+        let initial=self.query(&ctx.cwd,&args,&cancel).await?;
+        let record=initial.strip_suffix(b"\n").ok_or_else(stale)?;
+        if record.contains(&b'\n'){return Err(stale());}
+        let fields=record.split(|b|*b==0).collect::<Vec<_>>();
+        if fields.len()!=6||fields[0]!=q.exact_ref.as_bytes()||fields[1]!=q.expected_oid.as_bytes()||fields[2]!=q.expected_type.as_bytes()||!fields[5].is_empty(){return Err(stale());}
+        let peeled=std::str::from_utf8(fields[3]).map_err(|_|failed())?;
+        let peeled_kind=std::str::from_utf8(fields[4]).map_err(|_|failed())?;
+        if peeled.is_empty()!=peeled_kind.is_empty()||(!peeled.is_empty()&&(!is_oid(peeled,ctx.oid_len)||!valid_kind(peeled_kind))){return Err(stale());}
+        let commit=if q.expected_type=="commit"{q.expected_oid.as_str()}else if q.expected_type=="tag"&&peeled_kind=="commit"{peeled}else{""};
+        if commit!=q.expected_commit_oid{return Err(stale());}
+        let (target,kind,metadata)=if q.expected_type=="tag"{
+            let signed=Box::pin(self.signature_metadata(ctx,&SignatureMetadataQuery{tree_id:q.tree_id.clone(),oid:q.expected_oid.clone()},cancel.clone())).await?;
+            if signed.object_type!="tag"||signed.target_oid!=peeled||signed.target_type!=peeled_kind||signed.helper_executed||!signed.object_hash_verified{return Err(stale());}
+            let (kind,_)=Box::pin(self.signature_verified_object(private,&signed.target_oid,&cancel)).await?;
+            if kind!=signed.target_type{return Err(stale());}
+            (signed.target_oid.clone(),kind,Some(signed))
+        }else{
+            if !peeled.is_empty(){return Err(stale());}
+            // A lightweight tag directly points to an object. Hash that
+            // object but do NOT parse or attribute its commit signature.
+            let (kind,_)=Box::pin(self.signature_verified_object(private,&q.expected_oid,&cancel)).await?;
+            if kind!=q.expected_type{return Err(stale());}
+            (q.expected_oid.clone(),kind,None)
+        };
+        self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+        if self.query(&ctx.cwd,&args,&cancel).await?!=initial||preview_context_identity(ctx)?!=identity{return Err(stale());}
+        if *cancel.borrow(){return Err(canceled());}
+        Ok(TagSignatureReview{query:Some(q.clone()),has_tag_object:metadata.is_some(),target_oid:target,target_type:kind,
+            target_hash_verified:true,tag_metadata:metadata,verifier_executed:false})
     }
 }

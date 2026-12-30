@@ -24,9 +24,9 @@ fn no_notes(ctx:&Context,image:&Image,m:&Manifest)->Result<()>{
 }
 fn oid(v:&str,n:usize)->bool{is_oid(v,n)&&!v.bytes().all(|b|b==b'0')}
 #[derive(Clone)]
-struct Material{oid:String,compressed:Vec<u8>,record:RecordSpec}
+pub(super) struct Material{pub(super) oid:String,pub(super) compressed:Vec<u8>,pub(super) record:RecordSpec}
 impl Material{
-    fn rel(&self)->String{format!(".git/objects/{}/{}",&self.oid[..2],&self.oid[2..])}
+    pub(super) fn rel(&self)->String{format!(".git/objects/{}/{}",&self.oid[..2],&self.oid[2..])}
 }
 pub(in crate::git) struct NotePlan{
     pub(in crate::git) report:OrdinaryNotePlan,q:OrdinaryNotePrepare,generation:u64,image:Image,registration:Key,backup:RecordSpec,
@@ -115,7 +115,7 @@ pub(in crate::git) async fn prepare(g:&Git,ctx:&Context,q:OrdinaryNotePrepare,ge
 }
 // A same-mounted unnamed file, immutable, synced, then linked new-only.
 // No source native unpack, temp pathname, overwrite or automatic cleanup.
-fn sync_dir(d:&Dir)->Result<()>{
+pub(super) fn sync_dir(d:&Dir)->Result<()>{
     let mut o=OpenOptions::new();o.read(true).follow(FollowSymlinks::No).custom_flags(libc::O_NONBLOCK|libc::O_DIRECTORY);
     let f=d.open_with(".",&o).map_err(|_|stale())?.into_std();if mount(&f)?!=dir_mount(d)?{return Err(stale());}f.sync_all().map_err(|_|stale())
 }
@@ -137,7 +137,7 @@ fn fanout(objects:&Dir,prefix:&str,expected:&Image,dev:u64,mnt:u64)->Result<Opti
     }
 }
 fn absent_at(dir:&Dir,leaf:&str)->Result<()>{match dir.symlink_metadata(leaf){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),_=>Err(stale())}}
-fn put_object(ctx:&Context,expected:&mut Image,item:&Material,locks:&BTreeSet<String>,c:&Cancel)->Result<()>{
+pub(super) fn put_object(ctx:&Context,expected:&mut Image,item:&Material,locks:&BTreeSet<String>,c:&Cancel)->Result<()>{
     if *c.borrow()||stable_image(ctx,locks,c)?!=*expected{return Err(stale());}
     let (objects,dev,mnt)=anchored_objects(ctx,expected)?;let (prefix,leaf)=item.oid.split_at(2);let existing=fanout(&objects,prefix,expected,dev,mnt)?;
     if let Some(d)=&existing{absent_at(d,leaf)?;}

@@ -111,7 +111,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     # The V3 typed schema and full tests are much larger than the original preview.
     # Bound cold native builds without cutting off actual validation prematurely.
-    timeout-minutes: ${{ matrix.os == 'windows-2025' && 75 || 60 }}
+    # The Linux formal lane now runs independent mandatory native and five Qt
+    # fixtures. Each fixture retains its own timeout and failure status.
+    timeout-minutes: ${{ matrix.os == 'windows-2025' && 75 || (matrix.os == 'ubuntu-24.04' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))) && 100 || 60 }}
     steps:
       - name: Detect repository object format
         id: object_format
@@ -415,6 +417,36 @@ jobs:
         with:
           name: GitDock-pinned-qt-flow03-source-${{ matrix.os }}-${{ github.run_attempt }}
           path: acceptance/pinned-qt-flow03/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Isolated build-pinned native Qt FLOW04 source fixture
+        id: pinned_qt_flow04
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+        run: bash tools/pinned_qt_flow04.sh
+      - name: Upload pinned Qt FLOW04 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_flow04.outcome != 'skipped' && steps.pinned_qt_flow04.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-flow04-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/pinned-qt-flow04/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Isolated build-pinned native Qt ordinary transaction source views
+        id: pinned_qt_transaction_views
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+        run: bash tools/pinned_qt_transaction_views.sh
+      - name: Upload pinned Qt ordinary transaction source views evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_transaction_views.outcome != 'skipped' && steps.pinned_qt_transaction_views.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-transaction-views-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/pinned-qt-transaction-views/
           if-no-files-found: error
           retention-days: 30
       - name: Prepare optional source-build visual evidence directory

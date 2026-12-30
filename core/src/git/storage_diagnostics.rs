@@ -79,7 +79,7 @@ fn static_ref_rows(raw:&[u8],separator:char,len:usize,refs:&BTreeMap<String,Stri
 pub(super) struct StaticExportPlan{
     generation:u64,token:Vec<u8>,zip:Vec<u8>,files_digest:[u8;32],roots:Roots,identity:[(u64,u64);3],
 }
-fn files_digest(files:&BTreeMap<String,Vec<u8>>)->[u8;32]{
+pub(super) fn files_digest(files:&BTreeMap<String,Vec<u8>>)->[u8;32]{
     let mut h=Sha256::new();h.update(b"gitdock-static-object-catalog-v1");
     for (name,data) in files{h.update((name.len()as u64).to_be_bytes());h.update(name.as_bytes());h.update((data.len()as u64).to_be_bytes());h.update(data);}
     h.finalize().into()

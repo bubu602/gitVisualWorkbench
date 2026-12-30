@@ -10,7 +10,9 @@ void MainWindow::openUnbornSelection(bool removing){
 #if defined(Q_OS_LINUX)
     if(!(removing?unbornUnstageOpen_:unbornStageOpen_)->isEnabled()||active_)return;
     const auto gen=generation_;
-    const auto file=QFileDialog::getOpenFileName(this,removing?tr("明确选择已暂存的根目录文件"):tr("明确选择尚未暂存的新根目录文件"),qs(repo_.root()));
+    QFileDialog picker(this,removing?tr("明确选择已暂存的根目录文件"):tr("明确选择尚未暂存的新根目录文件"),qs(repo_.root()));
+    picker.setObjectName("unbornStagePathPicker");picker.setFileMode(QFileDialog::ExistingFile);picker.setAcceptMode(QFileDialog::AcceptOpen);
+    const auto file=picker.exec()==QDialog::Accepted&&picker.selectedFiles().size()==1?picker.selectedFiles().first():QString{};
     if(file.isEmpty()||active_||gen!=generation_)return;
     const QFileInfo info(file);const auto root=QDir(qs(repo_.root())).absolutePath();
     if(info.absolutePath()!=root||info.isSymLink()||!info.isFile()){setStatus(tr("仅支持当前未出生仓库根目录中的安全普通文件。"));return;}
@@ -29,7 +31,7 @@ void MainWindow::showUnbornStagePreview(const gitdock::v1::UnbornStagePreview &p
        p.session_id()!=id||!p.empty_base()||!p.raw_only()||p.execution_allowed()||p.total_rows()<1||p.total_rows()>200||p.lines_size()!=int(p.total_rows())){offline(tr("新文件原始预览响应不一致。"));return;}
     if(!unbornStageSelectionMatches(q.selection()))return;
     const auto gen=generation_;
-    QDialog d(this);d.setWindowTitle(unbornStageRemoving_?tr("未出生索引 · 逐行取消暂存"):tr("未出生新文件 · 逐行暂存"));d.resize(1080,640);auto *l=column(&d);
+    QDialog d(this);d.setObjectName("unbornStageSelectionDialog");d.setWindowTitle(unbornStageRemoving_?tr("未出生索引 · 逐行取消暂存"):tr("未出生新文件 · 逐行暂存"));d.resize(1080,640);auto *l=column(&d);
     auto *summary=label((unbornStageRemoving_?tr("文件：%1 · 空基底 · 已暂存 %2 行 · %3"):tr("文件：%1 · 空基底 · 工作文件 %2 行 · %3")).arg(qs(q.selection().path_key())).arg(p.total_rows()).arg(p.index_present()?tr("已有其他索引记录"):tr("物理索引尚不存在")));
     summary->setObjectName("unbornStageSelectionSummary");l->addWidget(summary);
     auto *split=new QSplitter(Qt::Horizontal,&d);l->addWidget(split,1);
@@ -69,7 +71,7 @@ void MainWindow::showUnbornStageReview(const gitdock::v1::UnbornStageReview &x,c
        v.selected_edits()+v.unselected_edits()!=build.total_rows()||v.candidate_oid().size()!=(repo_.object_format()=="sha256"?64u:40u)||v.candidate_oid().find_first_not_of("0123456789abcdef")!=std::string::npos||
        x.result_lines()!=(unbornStageRemoving_?v.unselected_edits():v.selected_edits())||x.candidate_rows_size()!=int(x.result_lines())||x.result_bytes()==0){offline(tr("未出生原生候选响应不一致。"));return;}
     if(!unbornStageSelectionMatches(v.selection()))return;const auto gen=generation_;unbornStageReview_=v;unbornStageConfirmed_=false;
-    QDialog d(this);d.setWindowTitle(unbornStageRemoving_?tr("未出生取消暂存 · 独立候选"):tr("未出生实际暂存 · 独立候选"));d.resize(900,620);auto *l=column(&d);
+    QDialog d(this);d.setObjectName("unbornStageCandidateDialog");d.setWindowTitle(unbornStageRemoving_?tr("未出生取消暂存 · 独立候选"):tr("未出生实际暂存 · 独立候选"));d.resize(900,620);auto *l=column(&d);
     auto *summary=label((unbornStageRemoving_?tr("文件：%1\n原生候选：%2\n索引 %3 行 · 原索引 %4 行 · 保留 %5 行\n其他原始索引条目 %6 · 完整工作文件保留 · 源索引仍未写入。"):tr("文件：%1\n原生候选：%2\n索引 %3 行 · 工作文件保留 %4 行 · 未选 %5 行\n其他原始索引条目 %6 · 实际源索引仍未写入。")).arg(qs(v.selection().path_key()),qs(v.candidate_oid())).arg(x.result_lines()).arg(build.total_rows()).arg(v.unselected_edits()).arg(x.other_index_records_verified()));summary->setObjectName("unbornStageCandidateSummary");l->addWidget(summary);
     auto *table=new QTableWidget(x.candidate_rows_size(),2);table->setObjectName("unbornStageCandidateRows");table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("验证后索引行"),tr("脱敏候选")});table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);l->addWidget(table,1);
     for(int i=0;i<x.candidate_rows_size();++i){const auto &row=x.candidate_rows(i);if(row.line_number()!=uint32_t(i+1)||row.display_text().size()>1024||(row.kind()!=PREVIEW_TEXT&&row.kind()!=PREVIEW_MASKED&&row.kind()!=PREVIEW_NON_UTF8)||(row.kind()!=PREVIEW_TEXT&&!row.display_text().empty())){offline(tr("候选显示行不一致。"));return;}
@@ -86,7 +88,7 @@ void MainWindow::showUnbornStageBackup(const gitdock::v1::OrdinaryStagePublicati
     using namespace gitdock::v1;
     if(!unbornStageReview_||!q.explicitly_create_backup()||!q.explicitly_recheck_selected()||!v.independently_verified()||v.tree_id()!=q.tree_id()||v.plan_id()!=q.plan_id()||v.plan_id()!=unbornStageReview_->plan_id()||v.vault_directory()!=q.vault_directory()||v.receipt_digest().size()!=32||v.backup_digest().size()!=32||v.challenge().size()!=32||v.backup_relative_path().empty()||v.receipt_relative_path().empty()){offline(tr("未出生持久备份响应不一致。"));return;}
     const auto review=*unbornStageReview_;if(!unbornStageSelectionMatches(review.selection()))return;const auto gen=generation_;
-    QDialog d(this);d.setWindowTitle(tr("未出生实际暂存 · 最终确认"));d.resize(820,380);auto *l=column(&d);
+    QDialog d(this);d.setObjectName("unbornStageBackupDialog");d.setWindowTitle(tr("未出生实际暂存 · 最终确认"));d.resize(820,380);auto *l=column(&d);
     l->addWidget(label(tr("备份：%1/%2\n已验证候选：%3\n实际索引未写入，HEAD 仍未出生；不会创建提交。").arg(visiblePath(qs(v.vault_directory())),qs(v.backup_relative_path()),qs(review.candidate_oid()))));
     auto *consent=new QCheckBox(unbornStageRemoving_?tr("只从真实索引移除精确所选行，不改工作文件、不提交、不扩大选区"):tr("只发布精确选中的行到真实索引，不改工作文件、不提交、不扩大选区"));consent->setObjectName("unbornStageFinalConsent");l->addWidget(consent);
     auto *blob=new QCheckBox(tr("授权唯一的新原生 blob；失败可能保留未引用对象，不清理、不重试"));blob->setObjectName("unbornStageNewBlobFinalConsent");blob->setVisible(review.new_blob_required());l->addWidget(blob);
@@ -104,10 +106,10 @@ void MainWindow::showUnbornStageStatus(const gitdock::v1::OrdinaryStagePublicati
     const bool done=v.phase()==ORDINARY_STAGE_PUBLICATION_PHASE_COMPLETED;
     if(done&&(!v.durable_backup_verified()||!v.readback_verified()||!v.working_file_retained()||v.verified_candidate_oid()!=unbornStageReview_->candidate_oid()||
         (unbornStageReview_->new_blob_required()&&(!v.new_blob_may_exist()||!v.new_blob_verified())))){offline(tr("实际未出生暂存结果未证实；不重试。"));return;}
-    QDialog d(this);d.setWindowTitle(unbornStageRemoving_?tr("未出生实际选行取消暂存结果"):tr("未出生实际选行暂存结果"));d.resize(820,340);auto *l=column(&d);
+    QDialog d(this);d.setObjectName("unbornStageResultDialog");d.setWindowTitle(unbornStageRemoving_?tr("未出生实际选行取消暂存结果"):tr("未出生实际选行暂存结果"));d.resize(820,340);auto *l=column(&d);
     auto *state=label(done?(unbornStageRemoving_?tr("实际索引已独立读回，精确选区已取消暂存；原工作文件完整保留，HEAD 仍未出生。\n已验证对象：%1"):tr("实际索引已独立读回，精确选区已暂存；原工作文件完整保留，HEAD 仍未出生。\n已验证对象：%1")).arg(qs(v.verified_candidate_oid())):
         tr("结果未完成或未知：保留持久备份及回执，不自动重试。%1").arg(v.new_blob_may_exist()?tr("源对象可能已创建。"):QString{}));state->setObjectName("unbornStageResult");l->addWidget(state);
-    auto *close=button(done?tr("关闭并检查暂存内容"):tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);const auto gen=generation_;d.exec();
+    auto *close=button(done?tr("关闭并检查暂存内容"):tr("关闭"));close->setObjectName("unbornStageResultClose");l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);const auto gen=generation_;d.exec();
     unbornStageReview_.reset();unbornStageConfirmed_=false;
     if(done&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==tree&&repo_.head_oid().empty()){pages_->setCurrentWidget(workspacePage_);loadStaged();}
 }
@@ -118,7 +120,7 @@ void MainWindow::openUnbornSharedRule(){
     if(!unbornSharedRuleOpen_||!unbornSharedRuleOpen_->isEnabled()||active_)return;
     const auto gen=generation_;gitdock::v1::RawWorktreePrepareQuery selection;selection.set_tree_id(repo_.tree_id());selection.set_staged_snapshot_id(stagedList_.snapshot_id());selection.set_path_key(".gitignore");
     if(!unbornStageSelectionMatches(selection))return;
-    QDialog d(this);d.setWindowTitle(tr("实际共享 .gitignore · 整份候选"));d.resize(720,380);auto *l=column(&d);
+    QDialog d(this);d.setObjectName("unbornSharedRuleDialog");d.setWindowTitle(tr("实际共享 .gitignore · 整份候选"));d.resize(720,380);auto *l=column(&d);
     l->addWidget(label(tr("仅支持已存在、尚未暂存的 GD218 单一根目录字面规则。请输入规则指向的文件名；不选择任意点文件，不修改工作文件。")));
     auto *literal=new QLineEdit;literal->setObjectName("unbornSharedRuleLiteral");literal->setPlaceholderText(tr("例如 local.properties"));l->addWidget(literal);
     auto *rule=label({});rule->setObjectName("unbornSharedRuleExact");rule->setTextFormat(Qt::PlainText);l->addWidget(rule);

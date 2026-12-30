@@ -172,3 +172,5 @@ pub(in crate::git) mod same_tip_switch;
 pub(in crate::git) mod ignore_create;
 
 pub(in crate::git) mod notes;
+
+pub(in crate::git) mod annotated_tag;

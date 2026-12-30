@@ -159,3 +159,53 @@ fn ordinary_first_default_note_actual_native_gda_and_no_replay_dual_format(){
         let other=private_dir();assert!(matches!(c.call(Action::OrdinaryNotePrepare(request(other.path()))),Reply::Failure(_)));assert_unchanged(&published,p);assert_eq!(std::fs::read(&path).unwrap(),gda);
     }
 }
+
+#[test]
+fn ordinary_first_unsigned_annotated_tag_actual_gda_bound_native_dual_format(){
+    use gitdock_core::pb::{OrdinaryAnnotatedTagPrepare,OrdinaryAnnotatedTagConfirm};
+    let exe=pin_exe();let pinned=option_env!("GITDOCK_OWNED_GIT_SHA256")==Some(format!("{:x}",Sha256::digest(std::fs::read(&exe).unwrap())).as_str());
+    if !pinned{assert!(std::env::var_os("GITDOCK_REQUIRE_PINNED_OWNED_TEST").is_none());}
+    for fmt in ["sha1","sha256"]{
+        let root=private_dir();let p=root.path().canonicalize().unwrap();let p=&p;
+        fixture_git(&exe,p,&["init","-q","--template=","-b","main",&format!("--object-format={fmt}")]);
+        std::fs::write(p.join("file.txt"),b"base\n").unwrap();fixture_git(&exe,p,&["add","file.txt"]);fixture_git(&exe,p,&["-c","core.logAllRefUpdates=false","-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","base"]);
+        std::fs::write(p.join("file.txt"),b"staged\n").unwrap();fixture_git(&exe,p,&["add","file.txt"]);std::fs::write(p.join("file.txt"),b"working\n").unwrap();
+        let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(_)));let Reply::Repository(repo)=c.open(p,true)else{panic!("ordinary open")};
+        let before=snapshot(p);let backup=private_dir();let path=backup.path().canonicalize().unwrap().join("proof.gda");
+        let Reply::ResetRehearsal(r)=c.call(Action::ResetRehearsal(ResetRehearsalQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),..Default::default()}))else{panic!("backup review")};
+        let Reply::DurableBackupExport(b)=c.call(Action::DurableBackupExport(DurableBackupExportQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),expected_lease:r.lease,destination_path:path.to_str().unwrap().into(),explicitly_selected:true}))else{panic!("backup export")};
+        assert!(b.raw_index_verified&&b.logical_restore_verified&&b.source_match_at_readback);
+        let gda=std::fs::read(&path).unwrap();let message=if fmt=="sha1"{"  支持异步导出\n保留空格  ".as_bytes().to_vec()}else{"  支持异步导出\n保留空格  \n\n".as_bytes().to_vec()};
+        let request=|v:&Path|OrdinaryAnnotatedTagPrepare{tree_id:repo.tree_id.clone(),target_oid:repo.head_oid.clone(),name:"v2.5.0".into(),message:message.clone(),tagger_name:"Fixture Tagger".into(),tagger_email:"tag@example.invalid".into(),backup_path:path.to_str().unwrap().into(),manifest_digest:b.manifest_digest.clone(),archive_sha256:b.archive_sha256.clone(),vault_path:v.canonicalize().unwrap().to_str().unwrap().into(),explicitly_first_unsigned_annotated_tag:true,explicit_backup_and_vault:true};
+        let confirm=|v:&gitdock_core::pb::OrdinaryAnnotatedTagPlan|OrdinaryAnnotatedTagConfirm{tree_id:v.tree_id.clone(),target_oid:v.target_oid.clone(),name:v.name.clone(),candidate_tag_oid:v.candidate_tag_oid.clone(),plan_id:v.plan_id.clone(),receipt_digest:v.receipt_digest.clone(),challenge:v.challenge.clone(),explicitly_confirmed:true};
+        let v=private_dir();let q=request(v.path());
+        assert!(matches!(c.call(Action::OrdinaryAnnotatedTagPrepare(OrdinaryAnnotatedTagPrepare{explicitly_first_unsigned_annotated_tag:false,..q.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::OrdinaryAnnotatedTagPrepare(OrdinaryAnnotatedTagPrepare{message:b"-----BEGIN PGP SIGNATURE-----".to_vec(),..q.clone()})),Reply::Failure(_)));
+        let reply=c.call(Action::OrdinaryAnnotatedTagPrepare(q));
+        if !pinned{assert!(matches!(reply,Reply::Failure(_)));assert_unchanged(&before,p);continue;}
+        let Reply::OrdinaryAnnotatedTagPrepare(plan)=reply else{panic!("native annotated tag plan: {reply:?}")};
+        assert!(plan.independently_restored&&plan.source_unchanged);assert_eq!(plan.message_sha256,Sha256::digest(&message).to_vec());
+        assert_unchanged(&before,p);let declined=confirm(&plan);assert!(matches!(c.call(Action::OrdinaryAnnotatedTagConfirm(OrdinaryAnnotatedTagConfirm{explicitly_confirmed:false,..declined.clone()})),Reply::Failure(_)));assert!(matches!(c.call(Action::OrdinaryAnnotatedTagConfirm(declined)),Reply::Failure(_)));
+        let v=private_dir();let Reply::OrdinaryAnnotatedTagPrepare(plan)=c.call(Action::OrdinaryAnnotatedTagPrepare(request(v.path())))else{panic!("fresh candidate")};
+        let foreign=String::from_utf8(fixture_git(&exe,p,&["rev-parse","HEAD:file.txt"])).unwrap().trim().to_owned();
+        fixture_git(&exe,p,&["update-ref","refs/tags/v2.5.0",&foreign]);let winner=snapshot(p);
+        assert!(matches!(c.call(Action::OrdinaryAnnotatedTagConfirm(confirm(&plan))),Reply::Failure(_)));assert_unchanged(&winner,p);
+        fixture_git(&exe,p,&["update-ref","-d","refs/tags/v2.5.0",&foreign]);assert_unchanged(&before,p);
+        let v=private_dir();let Reply::OrdinaryAnnotatedTagPrepare(plan)=c.call(Action::OrdinaryAnnotatedTagPrepare(request(v.path())))else{panic!("fresh after foreign winner")};
+        let yes=confirm(&plan);let reply=c.call(Action::OrdinaryAnnotatedTagConfirm(yes.clone()));let Reply::OrdinaryAnnotatedTagConfirm(done)=reply else{panic!("actual annotated tag result {reply:?}")};
+        assert_eq!(done.state,"completed");assert!(done.source_unchanged_except_tag_and_object&&done.independently_readback_verified);
+        assert_eq!(done.verified_tag_oid,plan.candidate_tag_oid);assert_eq!(done.verified_target_oid,repo.head_oid);
+        let mut after=snapshot(p);assert_eq!(after.remove(Path::new(".git/refs/tags/v2.5.0")),Some(Some(format!("{}\n",plan.candidate_tag_oid).into_bytes())));
+        let dir=PathBuf::from(format!(".git/objects/{}",&plan.candidate_tag_oid[..2]));assert!(after.remove(&dir.join(&plan.candidate_tag_oid[2..])).unwrap().is_some());
+        if !before.contains_key(&dir){assert_eq!(after.remove(&dir),Some(None));}assert_eq!(after,before);
+        assert_eq!(fixture_git(&exe,p,&["cat-file","-t","refs/tags/v2.5.0"]),b"tag\n");
+        assert_eq!(fixture_git(&exe,p,&["rev-parse","refs/tags/v2.5.0^{commit}"]),format!("{}\n",repo.head_oid).as_bytes());
+        let raw=fixture_git(&exe,p,&["cat-file","tag","refs/tags/v2.5.0"]);let split=raw.windows(2).position(|w|w==b"\n\n").unwrap();
+        let headers=std::str::from_utf8(&raw[..split]).unwrap();assert!(headers.starts_with(&format!("object {}\ntype commit\ntag v2.5.0\ntagger Fixture Tagger <tag@example.invalid> ",repo.head_oid)));assert_eq!(&raw[split+2..],&message);
+        assert!(matches!(c.call(Action::OrdinaryAnnotatedTagConfirm(yes.clone())),Reply::Failure(_)));c.close_cleanly();
+        let db=rusqlite::Connection::open_with_flags(v.path().join("tasks.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();let count:i64=db.query_row("SELECT COUNT(*) FROM task WHERE state='completed'",[],|r|r.get(0)).unwrap();assert_eq!(count,1);drop(db);
+        let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(_)));let Reply::Repository(_)=c.open(p,true)else{panic!("reopen")};
+        let published=snapshot(p);assert!(matches!(c.call(Action::OrdinaryAnnotatedTagConfirm(yes)),Reply::Failure(_)));
+        let second=private_dir();assert!(matches!(c.call(Action::OrdinaryAnnotatedTagPrepare(request(second.path()))),Reply::Failure(_)));assert_unchanged(&published,p);assert_eq!(std::fs::read(&path).unwrap(),gda);
+    }
+}

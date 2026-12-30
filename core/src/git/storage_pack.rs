@@ -3,7 +3,7 @@
 //! or bounded user-selected pack bytes, never an arbitrary path or argument.
 use super::*;
 use super::maintenance::{snapshot,read_file,names,hex};
-use crate::pb::{StoragePackQuery,StoragePackInput,StoragePackResult,StorageIndexResult,StorageUnpackResult};
+use crate::pb::{StoragePackQuery,StoragePackInput,StoragePackResult,StorageIndexResult,StorageUnpackResult,StoragePackPublishQuery,StoragePackPublishResult,StoragePackMemberReceipt};
 use cap_std::{ambient_authority,fs::Dir};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeSet;
@@ -19,6 +19,19 @@ fn pack_header(raw:&[u8],oid_len:usize)->Result<u32>{
     if !matches!(version,2|3)||count==0||count>OBJECT_CAP{return Err(unsupported());}
     Ok(count)
 }
+pub(super) struct PackExportPlan{generation:u64,token:Vec<u8>,pack_id:String,pack:Option<Vec<u8>>,index:Vec<u8>,input_sha:String,object_digest:Option<[u8;32]>,roots:super::maintenance_integrity::Roots,identity:[(u64,u64);3]}
+impl Context{pub fn discard_storage_pack_export(&mut self){self.storage_pack_export=None;}}
+fn pack_export_source(ctx:&Context,p:&PackExportPlan,c:&Cancel)->Result<()> {
+    if *c.borrow(){return Err(canceled());}if ctx.opened_identity!=Some(p.identity)||preview_context_identity(ctx)?!=p.identity||super::maintenance_integrity::capture_roots(ctx,&ctx.repo.tree_id,true,c)?!=p.roots{return Err(failure(ErrorCode::StaleContext,"对象包输出的源仓库或引用快照已变化；重新核验"));}
+    if let Some(digest)=p.object_digest{if super::storage_diagnostics::files_digest(&snapshot(ctx,&ctx.repo.tree_id,c,None)?)!=digest{return Err(failure(ErrorCode::StaleContext,"对象库已变化；重新生成包"));}}
+    Ok(())
+}
+#[cfg(target_os="linux")]
+fn pack_export_plan(ctx:&Context,generation:u64,id:String,pack:Option<Vec<u8>>,index:Vec<u8>,input_sha:String,object_digest:Option<[u8;32]>,c:&Cancel)->Result<PackExportPlan>{
+    use std::io::Read;let identity=ctx.opened_identity.ok_or_else(unsupported)?;let mut token=vec![0;32];std::fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut token)).map_err(|_|failed())?;
+    let p=PackExportPlan{generation,token,pack_id:id,pack,index,input_sha,object_digest,roots:super::maintenance_integrity::capture_roots(ctx,&ctx.repo.tree_id,true,c)?,identity};pack_export_source(ctx,&p,c)?;Ok(p)
+}
+fn member_receipt(name:String,p:crate::backup_destination::Published)->StoragePackMemberReceipt{StoragePackMemberReceipt{file_name:name,sha256:p.sha256,bytes:p.bytes,created:true,verified:p.verified}}
 struct CheckedPack{pack_id:String,index:Vec<u8>,count:u32,oids:Vec<String>}
 impl Git{
     pub(super) async fn storage_scratch(&self,ctx:&Context,cancel:&Cancel)->Result<cache_lease::Cache>{
@@ -59,7 +72,8 @@ impl Git{
         if oids.iter().collect::<BTreeSet<_>>().len()!=count as usize{return Err(failed());}
         Ok(CheckedPack{pack_id:id.into(),index,count,oids})
     }
-    pub async fn storage_pack(&self,ctx:&Context,q:&StoragePackQuery,cancel:Cancel)->Result<StoragePackResult>{
+    pub async fn storage_pack(&self,ctx:&mut Context,q:&StoragePackQuery,generation:u64,cancel:Cancel)->Result<StoragePackResult>{
+        ctx.storage_pack_export=None;
         if q.commit_oids.is_empty()||q.commit_oids.len()>16{return Err(invalid());}
         let mut seen=BTreeSet::new();
         for oid in &q.commit_oids{if !hex(oid,ctx.oid_len)||!seen.insert(oid){return Err(invalid());}}
@@ -75,15 +89,46 @@ impl Git{
         if code!=Some(0){return Err(failure(ErrorCode::GitFailed,"对象闭包打包失败；未生成可交付包"));}
         let verified=self.storage_check_pack(ctx,&pack,&cancel).await?;
         if snapshot(ctx,&q.tree_id,&cancel,None)?!=files{return Err(failure(ErrorCode::StaleContext,"源对象库已变化，旧对象包未公布"));}
-        Ok(StoragePackResult{tree_id:q.tree_id.clone(),commit_oids:q.commit_oids.clone(),pack_id:verified.pack_id,objects:verified.count,
-            pack_sha256:sha256(&pack),index_sha256:sha256(&verified.index),pack,index:verified.index})
+        let mut result=StoragePackResult{tree_id:q.tree_id.clone(),commit_oids:q.commit_oids.clone(),pack_id:verified.pack_id,objects:verified.count,
+            pack_sha256:sha256(&pack),index_sha256:sha256(&verified.index),pack,index:verified.index,..Default::default()};
+        #[cfg(target_os="linux")]{if let Ok(plan)=pack_export_plan(ctx,generation,result.pack_id.clone(),Some(result.pack.clone()),result.index.clone(),result.pack_sha256.clone(),Some(super::storage_diagnostics::files_digest(&files)),&cancel){result.export_plan_id=plan.token.clone();ctx.storage_pack_export=Some(Arc::new(plan));}}
+        Ok(result)
     }
-    pub async fn storage_index(&self,ctx:&Context,q:&StoragePackInput,cancel:Cancel)->Result<StorageIndexResult>{
-        super::config_overview::direct_context(ctx,&q.tree_id)?;
+    pub async fn storage_index(&self,ctx:&mut Context,q:&StoragePackInput,generation:u64,cancel:Cancel)->Result<StorageIndexResult>{
+        ctx.storage_pack_export=None;super::config_overview::direct_context(ctx,&q.tree_id)?;
         let checked=self.storage_check_pack(ctx,&q.pack,&cancel).await?;
         super::config_overview::direct_context(ctx,&q.tree_id)?;
-        Ok(StorageIndexResult{tree_id:q.tree_id.clone(),pack_id:checked.pack_id,objects:checked.count,
-            pack_sha256:sha256(&q.pack),index_sha256:sha256(&checked.index),index:checked.index})
+        let mut result=StorageIndexResult{tree_id:q.tree_id.clone(),pack_id:checked.pack_id,objects:checked.count,
+            pack_sha256:sha256(&q.pack),index_sha256:sha256(&checked.index),index:checked.index,..Default::default()};
+        #[cfg(target_os="linux")]{if let Ok(plan)=pack_export_plan(ctx,generation,result.pack_id.clone(),None,result.index.clone(),result.pack_sha256.clone(),None,&cancel){result.export_plan_id=plan.token.clone();ctx.storage_pack_export=Some(Arc::new(plan));}}
+        Ok(result)
+    }
+    pub async fn storage_pack_publish(&self,ctx:&mut Context,q:&StoragePackPublishQuery,generation:u64,c:Cancel)->Result<StoragePackPublishResult>{
+        let plan=ctx.storage_pack_export.take().ok_or_else(||failure(ErrorCode::StaleContext,"对象包输出计划不存在或已消费"))?;
+        if !q.explicitly_publish_local||!(q.publish_pack||q.publish_index)||q.publish_pack&&plan.pack.is_none()||q.tree_id!=ctx.repo.tree_id||q.export_plan_id!=plan.token||q.pack_id!=plan.pack_id||plan.generation.checked_add(1)!=Some(generation)||q.expected_pack_sha256!=plan.input_sha||q.expected_index_sha256!=sha256(&plan.index)||q.expected_pack_bytes!=plan.pack.as_ref().map_or(0,|x|x.len()as u64)||q.expected_index_bytes!=plan.index.len()as u64{return Err(failure(ErrorCode::StaleContext,"对象包输出授权或候选摘要不匹配；重新核验"));}
+        if q.file_id.is_empty()||q.file_id.len()>48||!q.file_id.as_bytes()[0].is_ascii_alphanumeric()||!q.file_id.bytes().all(|b|b.is_ascii_alphanumeric()||b"_-".contains(&b)){return Err(invalid());}
+        pack_export_source(ctx,&plan,&c)?;
+        let roots=[PathBuf::from(&ctx.repo.root),PathBuf::from(&ctx.repo.git_dir),PathBuf::from(&ctx.repo.common_dir)];let dir=Path::new(&q.destination_directory);
+        let pack_name=format!("gitdock-pack-{}-{}.pack",q.file_id,plan.pack_id);let index_name=format!("gitdock-pack-{}-{}.idx",q.file_id,plan.pack_id);
+        let pack_destination=if q.publish_pack{Some(crate::backup_destination::Destination::prepare_storage_artifact(dir.join(&pack_name).to_str().ok_or_else(invalid)?,&roots,&c,&plan.pack_id,false)?)}else{None};
+        let index_destination=if q.publish_index{Some(crate::backup_destination::Destination::prepare_storage_artifact(dir.join(&index_name).to_str().ok_or_else(invalid)?,&roots,&c,&plan.pack_id,true)?)}else{None};
+        let scratch=Self::private_git_cache(ctx,None)?;use std::io::Write;
+        let write=|name:&str,data:&[u8]|->Result<PathBuf>{let path=scratch.path().join(name);std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f|{f.write_all(data)?;f.sync_all()}).map_err(|_|failed())?;Ok(path)};
+        let pack_path=if q.publish_pack{Some(write("verified.pack",plan.pack.as_deref().ok_or_else(invalid)?)?)}else{None};let index_path=if q.publish_index{Some(write("verified.idx",&plan.index)?)}else{None};
+        let mut result=StoragePackPublishResult{tree_id:q.tree_id.clone(),export_plan_id:q.export_plan_id.clone(),pack_id:q.pack_id.clone(),..Default::default()};
+        if let Some(dest)=pack_destination.as_ref(){let receipt=dest.publish_storage_artifact(pack_path.as_deref().ok_or_else(invalid)?,plan.pack.as_deref().ok_or_else(invalid)?,&c,||{pack_export_source(ctx,&plan,&c)?;if let Some(other)=index_destination.as_ref(){other.recheck_storage_artifact(&c)?;}Ok(())})?;result.pack=Some(member_receipt(pack_name,receipt));}
+        // If the first member exists but its readback failed, do not publish
+        // a dependent index. After a first successful link, a later failure
+        // is a partial outcome, never a generic clean failure or a replay.
+        if result.pack.as_ref().is_none_or(|p|p.verified){if let Some(dest)=index_destination.as_ref(){
+            let next=dest.publish_storage_artifact(index_path.as_deref().ok_or_else(invalid)?,&plan.index,&c,||pack_export_source(ctx,&plan,&c));
+            match next{Ok(receipt)=>result.index=Some(member_receipt(index_name,receipt)),Err(e)if result.pack.is_none()=>return Err(e),Err(_)=>result.index=Some(StoragePackMemberReceipt{file_name:index_name,..Default::default()})}
+        }}
+        let never=watch::channel(false).1;
+        if let (Some(receipt),Some(dest),Some(bytes))=(result.pack.as_mut(),pack_destination.as_ref(),plan.pack.as_deref()){receipt.verified&=dest.verify_storage_artifact(bytes,&never).is_ok();}
+        if let (Some(receipt),Some(dest))=(result.index.as_mut(),index_destination.as_ref()){if receipt.created{receipt.verified&=dest.verify_storage_artifact(&plan.index,&never).is_ok();}}
+        result.source_snapshot_rechecked=pack_export_source(ctx,&plan,&never).is_ok();
+        result.complete=result.source_snapshot_rechecked&&(!q.publish_pack||result.pack.as_ref().is_some_and(|p|p.verified&&p.created&&p.sha256==q.expected_pack_sha256&&p.bytes==q.expected_pack_bytes))&&(!q.publish_index||result.index.as_ref().is_some_and(|p|p.verified&&p.created&&p.sha256==q.expected_index_sha256&&p.bytes==q.expected_index_bytes));Ok(result)
     }
     pub async fn storage_unpack(&self,ctx:&Context,q:&StoragePackInput,cancel:Cancel)->Result<StorageUnpackResult>{
         super::config_overview::direct_context(ctx,&q.tree_id)?;
