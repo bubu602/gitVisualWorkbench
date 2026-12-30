@@ -7,6 +7,9 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    MaintenanceSpaceQuery maintenance_space = 101;
+    MaintenancePackQuery maintenance_pack = 102;
+    InitPreflightQuery init_preflight = 77;
     LocalConfigQuery local_config = 61;
     LocalConfigQuery alias_config = 71;
     LocalConfigQuery remote_config = 62;
@@ -16,6 +19,8 @@ message Request {
     VersionQuery version_description = 44;
     TrackingDraftQuery tracking_draft = 67;
     CommitAncestorsQuery commit_ancestors = 73;
+    LastModifiedQuery last_modified = 81;
+    HistoricalChangesQuery historical_changes = 83;
     Hello hello = 10;
     Open open = 11;
     History history = 12;
@@ -47,6 +52,8 @@ message Request {
     FileHistoryQuery file_history = 37;
     LargeFilesQuery large_files = 59;
     CommitAttributesQuery commit_attributes = 49;
+    FileHashQuery file_hash = 94;
+    RefNameQuery ref_name_check = 93;
     ReplacementQuery replacements = 69;
     CommitNoteQuery commit_note = 75;
     ObjectMetadataQuery object_metadata = 50;
@@ -132,6 +139,9 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    MaintenanceSpace maintenance_space = 101;
+    MaintenancePack maintenance_pack = 102;
+    InitPreflight init_preflight = 78;
     LocalConfigOverview local_config = 62;
     AliasConfigOverview alias_config = 72;
     RemoteConfigOverview remote_config = 63;
@@ -166,12 +176,16 @@ message Response {
     CommitBlame commit_blame = 34;
     TrackingDraft tracking_draft = 68;
     CommitAncestors commit_ancestors = 74;
+    LastModifiedResult last_modified = 82;
+    HistoricalChanges historical_changes = 84;
     MergePreview merge_preview = 35;
     WorktreeList worktree_list = 36;
     SubmoduleList submodule_list = 37;
     FileHistoryResults file_history = 38;
     LargeFiles large_files = 60;
     CommitAttributes commit_attributes = 50;
+    FileHashResult file_hash = 94;
+    RefNameCheck ref_name_check = 93;
     ReplacementOverview replacements = 70;
     CommitNote commit_note = 76;
     ObjectMetadata object_metadata = 51;
@@ -205,8 +219,9 @@ message BranchComparisonQuery { string tree_id = 1; string left_oid = 2; string 
 message BranchComparison {
   string tree_id = 1; string left_oid = 2; string right_oid = 3;
   uint64 left_only = 4; uint64 right_only = 5; repeated string merge_bases = 6;
-  bool shallow = 7;
+  bool shallow = 7; repeated BranchMembership membership = 8; bool membership_truncated = 9;
 }
+message BranchMembership { string oid = 1; bool left = 2; bool right = 3; }
 // Non-executable branch creation/recovery review; name must be short/local.
 message BranchDraftQuery { string tree_id = 1; string target_oid = 2; string name = 3; }
 enum BranchDraftStatus {
@@ -242,7 +257,7 @@ message CommitBlameBlock {
 }
 message CommitBlame {
   string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4;
-  uint32 start_line = 5; uint32 end_line = 6; repeated CommitBlameBlock blocks = 7;
+  uint32 start_line = 5; uint32 end_line = 6; repeated CommitBlameBlock blocks = 7; repeated CommitSourceLine source_lines = 8;
 }
 // Isolated simulation only; result tree ID is ephemeral, never a write permit.
 message MergePreviewQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; }
@@ -284,6 +299,10 @@ message LargeFiles { string tree_id = 1; string oid = 2; uint32 regular_count = 
 message CommitAttributesQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; }
 message CommitAttribute { string name = 1; string value = 2; bool masked = 3; }
 message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4; string blob_oid = 5; repeated CommitAttribute attributes = 6; }
+message FileHashQuery { string tree_id=1; bytes path_key=2; bool confirm_raw=3; bool use_filters=4; bool write_object=5; bool committed_only=6; }
+message FileHashResult { string tree_id=1; bytes path_key=2; string oid=3; uint64 size=4; string object_format=5; bool committed_only=6; }
+message RefNameQuery { string tree_id=1; string name=2; bool branch=3; }
+message RefNameCheck { string tree_id=1; string name=2; bool branch=3; bool valid=4; string canonical=5; string collision=6; }
 message ReplacementQuery { string tree_id = 1; }
 message ReplacementRow { string original = 1; string replacement = 2; string original_type = 3; string replacement_type = 4; }
 message ReplacementOverview { string tree_id = 1; uint32 total = 2; repeated ReplacementRow rows = 3; }
@@ -690,3 +709,33 @@ message TrackingDraftQuery { string tree_id = 1; string local_oid = 2; string re
 message TrackingDraft { TrackingDraftQuery query = 1; string observed_remote_oid = 2; string merge_base_oid = 3; uint32 ahead = 4; uint32 behind = 5; }
 message CommitAncestorsQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; }
 message CommitAncestors { string tree_id = 1; string left_oid = 2; string right_oid = 3; repeated string merge_bases = 4; }
+
+message LastModifiedQuery { string tree_id = 1; string oid = 2; bytes directory = 3; bool recursive = 4; bool directories = 5; }
+message LastModifiedRow { bytes path_key = 1; string display_path = 2; uint32 mode = 3; Revision revision = 4; }
+message LastModifiedResult { LastModifiedQuery query = 1; repeated LastModifiedRow rows = 2; bool path_missing = 3; }
+
+message HistoricalChangesQuery { string tree_id = 1; string oid = 2; bytes path = 3; uint32 limit = 4; bool deletions_only = 5; }
+message HistoricalChange { string commit_oid = 1; string parent_oid = 2; bytes path_key = 3; string display_path = 4; string status = 5; }
+message HistoricalChanges { HistoricalChangesQuery query = 1; repeated HistoricalChange rows = 2; }
+// Read-only bounded copies of local, direct object storage; no arbitrary path.
+message MaintenanceSpaceQuery { string tree_id = 1; }
+message MaintenanceSpace {
+  string tree_id = 1;
+  uint64 loose_count = 2; uint64 loose_bytes = 3;
+  uint64 packed_count = 4; uint64 pack_count = 5; uint64 pack_bytes = 6;
+  repeated string pack_ids = 7;
+  uint64 prune_packable = 8;
+}
+message MaintenancePackQuery { string tree_id = 1; string pack_id = 2; }
+message MaintenancePackRow {
+  string oid = 1; string object_type = 2;
+  uint64 bytes = 3; uint64 packed_bytes = 4; uint64 offset = 5;
+}
+message MaintenancePack {
+  string tree_id = 1; string pack_id = 2; bool verified = 3;
+  repeated MaintenancePackRow rows = 4;
+  bool missing_pair = 5;
+}
+// Read-only preflight; there is deliberately no production initialization command.
+message InitPreflightQuery { string directory = 1; string branch = 2; string object_format = 3; bool bare = 4; bool trusted = 5; }
+message InitPreflight { string directory = 1; string branch = 2; string object_format = 3; uint32 files = 4; uint32 directories = 5; uint64 total_bytes = 6; bool read_only = 7; bool production_create_available = 8; }

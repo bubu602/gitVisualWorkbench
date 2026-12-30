@@ -1,3 +1,5 @@
+#[path = "protocol/maintenance.rs"]
+mod maintenance;
 // Real core subprocess, real local disposable Git repositories, no network.
 #[path = "protocol/fixed_graph.rs"]
 mod fixed_graph;
@@ -10,6 +12,10 @@ mod support;
 mod large_files;
 #[path = "protocol/commit_note.rs"]
 mod commit_note;
+#[path = "protocol/ref_check.rs"]
+mod ref_check;
+#[path = "protocol/file_hash.rs"]
+mod file_hash;
 #[path = "protocol/replacements.rs"]
 mod replacements;
 #[path = "protocol/attr_object.rs"]
@@ -345,8 +351,9 @@ fn branch_divergence_and_head_reflog_use_local_exact_objects(){
         let compare=|l:&str,r:&str|Action::BranchComparison(BranchComparisonQuery{tree_id:repo.tree_id.clone(),left_oid:l.into(),right_oid:r.into()});
         let Reply::BranchComparison(result)=c.call(compare(&left,&right)) else{panic!("compare")};
         assert_eq!((result.left_only,result.right_only),(2,1));assert_eq!(result.merge_bases,vec![base.clone()]);assert!(!result.shallow);
+        assert_eq!(result.membership.len(),4);assert!(result.membership.iter().any(|r|r.oid==base&&r.left&&r.right));assert!(result.membership.iter().any(|r|r.oid==left&&r.left&&!r.right));
         let Reply::BranchComparison(reverse)=c.call(compare(&right,&left)) else{panic!("reverse")};
-        assert_eq!((reverse.left_only,reverse.right_only),(1,2));
+        assert_eq!((reverse.left_only,reverse.right_only),(1,2));assert!(reverse.membership.iter().any(|r|r.oid==left&&!r.left&&r.right));
         let Reply::BranchComparison(same)=c.call(compare(&left,&left)) else{panic!("same")};
         assert_eq!((same.left_only,same.right_only),(0,0));assert_eq!(same.merge_bases,vec![left.clone()]);
         let Reply::BranchComparison(disjoint)=c.call(compare(&left,&unrelated)) else{panic!("disjoint")};
@@ -489,6 +496,7 @@ fn immutable_blame_attributes_pinned_lines_across_rename_and_never_returns_email
         assert_eq!(blame.blocks.iter().map(|x|(x.first_line,x.line_count,x.original_line,x.origin_oid.clone())).collect::<Vec<_>>(),
             vec![(1,1,1,first.clone()),(2,1,2,target.clone()),(3,2,3,first.clone())]);
         assert_eq!(blame.blocks[0].author,"Fixture");assert_eq!(blame.blocks[1].author,"Second Author");assert!(blame.blocks[1].summary.contains("隐藏"));
+        assert_eq!(blame.source_lines.iter().map(|x|(x.line,x.text.as_str())).collect::<Vec<_>>(),vec![(1,"long original line one"),(2,"replacement line two"),(3,"long original line three"),(4,"long original line four")]);
         let bytes=blame.encode_to_vec();for private in [b"private-fixture@example.invalid".as_slice(),b"fixture-private-summary",b"current live file"]{
             assert!(!bytes.windows(private.len()).any(|x|x==private));
         }
@@ -1810,5 +1818,43 @@ fn direct_alias_metadata_never_executes_or_discloses_values(){
         assert!(!dir.join("forbidden-alias-ran").exists());assert_eq!(snapshot(dir),before);
         std::fs::write(dir.join(".git/config.lock"),b"fixture lock").unwrap();
         let before=snapshot(dir);assert!(matches!(c.call(query()),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn last_modified_directory_uses_fixed_commit_history(){
+    use gitdock_core::pb::LastModifiedQuery;
+    for format in ["sha1","sha256"]{
+        let r=workspace_fixture(format);let p=r.path();
+        std::fs::create_dir_all(p.join("src/nested")).unwrap();
+        std::fs::write(p.join("src/a.txt"),"one").unwrap();std::fs::write(p.join("src/nested/b.txt"),"two").unwrap();
+        git(p,&["add","."]);git(p,&["commit","-qm","one"]);let first=oid(p);
+        std::fs::write(p.join("src/a.txt"),"three").unwrap();git(p,&["commit","-qam","two"]);let second=oid(p);
+        std::fs::write(p.join("src/nested/b.txt"),"live").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
+        let before=snapshot(p);
+        let q=LastModifiedQuery{tree_id:repo.tree_id,oid:second.clone(),directory:b"src".to_vec(),recursive:true,directories:false};
+        let Reply::LastModified(res)=c.call(Action::LastModified(q.clone()))else{panic!("last modified")};
+        assert_eq!(res.rows.len(),2);
+        assert!(res.rows.iter().any(|x|x.path_key==b"src/a.txt"&&x.revision.as_ref().unwrap().oid==second));
+        assert!(res.rows.iter().any(|x|x.path_key==b"src/nested/b.txt"&&x.revision.as_ref().unwrap().oid==first));
+        let Reply::LastModified(res)=c.call(Action::LastModified(LastModifiedQuery{recursive:false,..q.clone()}))else{panic!("direct")};assert_eq!(res.rows.len(),1);
+        let Reply::LastModified(res)=c.call(Action::LastModified(LastModifiedQuery{directory:b"absent".to_vec(),..q}))else{panic!("absent")};assert!(res.path_missing);
+        assert_unchanged(&before,p);
+    }
+}
+
+#[test]
+fn historical_changes_filters_deletions_and_preserves_parent(){
+    use gitdock_core::pb::HistoricalChangesQuery;
+    for format in ["sha1","sha256"]{
+        let r=workspace_fixture(format);let p=r.path();std::fs::write(p.join("deleted"),"before").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","one"]);let parent=oid(p);
+        git(p,&["rm","deleted"]);std::fs::write(p.join("added"),"after").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","two"]);let tip=oid(p);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let q=HistoricalChangesQuery{tree_id:repo.tree_id,oid:tip.clone(),path:vec![],limit:2,deletions_only:true};
+        let Reply::HistoricalChanges(r)=c.call(Action::HistoricalChanges(q.clone()))else{panic!("deleted history")};
+        assert_eq!(r.rows.len(),1);assert_eq!(r.rows[0].parent_oid,parent);assert_eq!(r.rows[0].commit_oid,tip);assert_eq!(r.rows[0].path_key,b"deleted");
+        let Reply::HistoricalChanges(r)=c.call(Action::HistoricalChanges(HistoricalChangesQuery{deletions_only:false,..q}))else{panic!("full history")};assert_eq!(r.rows.len(),3);
+        assert_unchanged(&before,p);
     }
 }

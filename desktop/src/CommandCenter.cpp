@@ -1,0 +1,121 @@
+#include "MainWindow.h"
+#include <QApplication>
+#include <QCheckBox>
+#include <QClipboard>
+#include <QComboBox>
+#include <QDialog>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPointer>
+#include <QPushButton>
+#include <QStackedWidget>
+#include <QSignalBlocker>
+#include <QTableWidget>
+#include <QTimer>
+#include <QVBoxLayout>
+
+void MainWindow::showCommandCenter(bool helpMode) {
+    struct Entry { QString topic,title,keywords,summary; QPushButton *target; bool guide=false; };
+    const QVector<Entry> entries={
+        {"log",tr("提交历史"),"GD-001 GD-060 history 历史 查看提交",tr("查看本地对象和提交历史，不切换分支。"),historyNav_},
+        {"log",tr("搜索提交说明"),"search message 搜索 查找",tr("按提交说明检索现有历史范围。"),messageSearch_},
+        {"status",tr("工作区"),"GD-002 GD-021 status index 暂存 状态",tr("打开暂存与工作区，实时文件读取仍需单独请求。"),workspaceNav_},
+        {"diff",tr("刷新文件状态"),"GD-025 GD-219 diff 文件 差异",tr("在文件清单中重新核对索引；不会暂存内容。"),inventoryRefresh_},
+        {"ls-tree",tr("提交文件树"),"GD-009 GD-095 tree 对象 文件",tr("从已选提交读取固定树对象；不读取当前工作树。"),commitTree_},
+        {"bisect",tr("二分定位（只读）"),"GD-008 GD-064 bisect 排查 查错",tr("选择已知正常与异常提交，计算候选；不启动 Git 写入序列。"),bisectDraft_},
+        {"branch",tr("比较本地分支"),"GD-035 branch 分支 分歧",tr("比较本地分支与共同历史，不更新引用。"),branchCompare_},
+        {"merge",tr("合并预览"),"GD-004 merge 合并",tr("生成只读预览，不合并到工作树。"),topMerge_},
+        {"tag",tr("本地标签"),"GD-039 tag 标签",tr("查询已经存在的本地标签。"),tagList_},
+        {"reflog",tr("引用日志"),"GD-007 reflog 引用 日志",tr("查看本地 HEAD 引用日志。"),reflog_},
+        {"stash",tr("贮藏记录"),"GD-030 stash 贮藏",tr("只查看现有贮藏，不应用或删除。"),stashList_},
+        {"worktree",tr("关联工作树"),"worktree 工作树",tr("查看本地关联工作树记录。"),worktreeList_},
+        {"submodule",tr("子模块记录"),"submodule 子模块",tr("查看固定 HEAD 的子模块记录，不下载。"),submoduleList_},
+        {"config",tr("仓库配置与身份"),"GD-014 GD-015 config 配置 身份",tr("仅查询直接配置的脱敏元数据，不展开 include。"),localConfig_},
+        {"config",tr("本地别名"),"GD-016 alias 别名",tr("仅统计别名元数据，不执行或展开命令。"),aliasConfig_},
+        {"remote",tr("本地远端"),"GD-047 remote 远端",tr("查看直接配置的脱敏元数据，不访问网络。"),remoteConfig_},
+        {"version",tr("版本与环境"),"GD-018 version 环境 版本",tr("只展示成功握手和当前已验证清单的实际能力。"),environment_},
+        {"restore",tr("恢复文件"),"GD-026 restore 恢复 撤销",tr("恢复可能覆盖索引或工作树。尚未开放写入执行。"),nullptr},
+        {"reset",tr("重置风险预览"),"GD-043 reset restore 重置",tr("仅检查重置风险；不会移动 HEAD 或覆盖文件。"),resetRisk_},
+        {"switch",tr("切换风险预览"),"GD-037 switch restore checkout 切换",tr("仅检查切换风险；不会切换工作树。"),switchRisk_},
+        {"commit",tr("提交前复核"),"GD-023 commit 提交",tr("只读检查已暂存内容；不创建提交。"),commitReview_},
+        {"push",tr("推送"),"GD-003 push 推送 发布",tr("需要联网和写入授权；命令中心不执行此操作。"),nullptr},
+        {"fetch",tr("抓取"),"GD-048 fetch 抓取",tr("需要联网；命令中心不执行此操作。"),nullptr},
+        {"init",tr("初始化仓库预检"),"GD-012 init 初始化",tr("经确认扫描所选目录；不创建仓库。"),findChild<QPushButton*>("initRepository")},
+        {"whatchanged",tr("历史文件变化"),"GD-070 history 删除",tr("按固定提交和路径查询非合并历史。"),historicalChanges_},
+        {"log",tr("目录最后变更"),"GD-071 目录 最后变更",tr("查询固定目录中每个路径的最后变更。"),lastModified_},
+        {"check-ref-format",tr("引用名称检查"),"GD-082 分支 标签 引用",tr("检查命名与已知冲突，不创建引用。"),findChild<QPushButton*>("refNameCheckButton")},
+        {"hash-object",tr("固定文件对象标识"),"GD-096 hash 对象 标识",tr("计算固定普通 blob 的标识，不读取实时工作树。"),findChild<QPushButton*>("fileHashButton")},
+        {"count-objects",tr("对象空间诊断"),"GD-125 GD-132 verify-pack 维护 校验 包",tr("读取有界对象空间和私有副本中的包校验结果。"),maintenanceSpace_},
+        {"gitrevisions",tr("修订范围指南"),"revision restore 版本 范围",tr("Git 修订名可能歧义；图形入口使用已验证的完整对象 ID。"),nullptr,true},
+    };
+    const QPointer<QWidget> source=pages_->currentWidget(), focus=QApplication::focusWidget();
+    const auto generation=generation_; const auto tree=repo_.tree_id(); const auto oid=detailOid_;
+    const auto snapshot=stagedList_.snapshot_id();
+    auto sameSource=[&]{return source && source==pages_->currentWidget() && generation==generation_ && tree==repo_.tree_id() && oid==detailOid_ && snapshot==stagedList_.snapshot_id();};
+    auto availability=[&](const Entry &e)->QString{
+        if(!e.target)return tr("未开放执行");
+        if(!sameSource())return tr("来源已变化，请重新打开");
+        if(e.target!=environment_ && active_)return tr("查询进行中");
+        if(!e.target->isVisible())return tr("请先进入对应业务页面");
+        if(!e.target->isEnabled())return tr("需要有效的仓库、选择或能力");
+        return {};
+    };
+    QDialog dialog(this);dialog.setWindowTitle(helpMode?tr("Git 帮助"):tr("命令中心"));dialog.resize(1000,580);
+    auto *layout=new QVBoxLayout(&dialog);
+    auto *title=new QLabel(helpMode?tr("Git 帮助 · git help"):tr("命令中心 · 安全业务入口"));layout->addWidget(title);
+    auto *context=new QLabel(tr("来源：%1 · %2").arg(source==historyPage_?tr("提交历史"):source==workspacePage_?tr("工作区"):source==worktreePage_?tr("文件清单"):source==previewPage_?tr("差异预览"):tr("最近仓库"),hasRepo_?repoName_->text():tr("未打开仓库")));
+    context->setTextFormat(Qt::PlainText);layout->addWidget(context);
+    auto *columns=new QHBoxLayout;layout->addLayout(columns,1);
+    auto *filters=new QVBoxLayout;columns->addLayout(filters,2);
+    filters->addWidget(new QLabel(tr("关键词 / 中文意图 / GD 编号")));
+    auto *search=new QLineEdit;search->setObjectName("commandSearch");search->setClearButtonEnabled(true);filters->addWidget(search);
+    auto *scope=new QComboBox;scope->addItem(tr("内置简要帮助（非版本专属）"));scope->setAccessibleName(tr("文档范围"));filters->addWidget(scope);
+    auto *guides=new QCheckBox(tr("包含指南"));guides->setChecked(true);filters->addWidget(guides);
+    auto *installed=new QCheckBox(tr("仅显示已安装手册"));installed->setObjectName("installedHelpOnly");filters->addWidget(installed);
+    auto *sourceInfo=new QLabel(handshaken_?tr("Git 已握手：%1。手册安装状态未知，未调用本机查看器。").arg(gitVersion_->text()):tr("尚未检测 Git；提供内置简要帮助。"));
+    sourceInfo->setTextFormat(Qt::PlainText);sourceInfo->setWordWrap(true);filters->addWidget(sourceInfo);filters->addStretch();
+    auto *results=new QVBoxLayout;columns->addLayout(results,3);
+    auto *table=new QTableWidget(0,3);table->setObjectName("commandResults");table->setHorizontalHeaderLabels({tr("主题"),tr("操作"),tr("能力")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);results->addWidget(table,1);
+    auto *detail=new QLabel;detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);results->addWidget(detail);
+    auto *preview=new QLabel;preview->setTextFormat(Qt::PlainText);preview->setWordWrap(true);layout->addWidget(preview);
+    auto *buttons=new QHBoxLayout;layout->addLayout(buttons);
+    auto *help=new QPushButton(tr("打开帮助"));auto *params=new QPushButton(tr("结构化入口 / 参数"));auto *go=new QPushButton(tr("打开业务入口"));auto *close=new QPushButton(tr("返回来源"));
+    for(auto *b:{help,params,go,close}){b->setAutoDefault(false);buttons->addWidget(b);}
+    QVector<int> shown;
+    auto selected=[&]()->int{const auto row=table->currentRow();return row>=0&&row<shown.size()?shown[row]:-1;};
+    auto refresh=[&]{
+        const auto i=selected();help->setEnabled(i>=0);params->setEnabled(i>=0);
+        go->setEnabled(i>=0&&availability(entries[i]).isEmpty());
+        if(i<0){detail->setText(installed->isChecked()?tr("未验证本机手册安装状态；清除此筛选可阅读内置资料。"):tr("无匹配项。未知命令或自由参数不享受只读保证；不会执行或转终端。"));preview->clear();return;}
+        const auto &e=entries[i];detail->setText(e.summary);preview->setText(tr("帮助主题：%1 · 内置资料；原命令名：%2").arg(e.topic,e.guide?e.topic:"git "+e.topic));
+        for(int r=0;r<shown.size();++r){const auto reason=availability(entries[shown[r]]);const auto value=reason.isEmpty()?tr("可打开"):reason;if(table->item(r,2)->text()!=value)table->item(r,2)->setText(value);}
+    };
+    auto rebuild=[&]{
+        const QSignalBlocker block(table);shown.clear();table->setRowCount(0);
+        auto query=search->text().trimmed().toLower();if(query.startsWith("git "))query=query.mid(4).trimmed();
+        for(int i=0;i<entries.size();++i){const auto &e=entries[i];if(installed->isChecked()||(!guides->isChecked()&&e.guide)||!QString(e.topic+" "+e.title+" "+e.keywords).contains(query,Qt::CaseInsensitive))continue;
+            int row=table->rowCount();table->insertRow(row);shown.append(i);table->setItem(row,0,new QTableWidgetItem(e.guide?e.topic:"git "+e.topic));table->setItem(row,1,new QTableWidgetItem(e.title));table->setItem(row,2,new QTableWidgetItem);
+        }
+        if(!shown.isEmpty())table->selectRow(0);refresh();
+    };
+    connect(search,&QLineEdit::textChanged,&dialog,rebuild);connect(guides,&QCheckBox::toggled,&dialog,rebuild);connect(installed,&QCheckBox::toggled,&dialog,rebuild);connect(table,&QTableWidget::itemSelectionChanged,&dialog,refresh);
+    connect(help,&QPushButton::clicked,&dialog,[&]{const int i=selected();if(i<0)return;const auto &e=entries[i];
+        QDialog doc(&dialog);doc.setWindowTitle(tr("内置简要帮助"));auto *v=new QVBoxLayout(&doc);auto *text=new QLabel((e.guide?e.topic:"git "+e.topic)+"\n"+e.summary+"\n"+tr("来源：GitDock 内置简要帮助（未核实本机手册）。"));text->setTextFormat(Qt::PlainText);text->setWordWrap(true);v->addWidget(text);
+        const auto url="https://git-scm.com/docs/"+(e.guide?e.topic:"git-"+e.topic);auto *copy=new QPushButton(tr("复制官方文档链接"));v->addWidget(copy);connect(copy,&QPushButton::clicked,&doc,[url]{QApplication::clipboard()->setText(url);});auto *back=new QPushButton(tr("返回检索"));v->addWidget(back);connect(back,&QPushButton::clicked,&doc,&QDialog::accept);doc.resize(510,260);doc.exec();
+    });
+    int chosen=-1;
+    connect(go,&QPushButton::clicked,&dialog,[&]{int i=selected();if(i>=0&&availability(entries[i]).isEmpty()){chosen=i;dialog.accept();}});
+    connect(params,&QPushButton::clicked,&dialog,[&]{int i=selected();if(i<0)return;const auto &e=entries[i];QDialog structured(&dialog);structured.setWindowTitle(tr("高级参数 · 结构化业务入口"));auto *v=new QVBoxLayout(&structured);
+        auto *info=new QLabel(tr("GD-234 · %1\n%2\n参数由对应业务表单校验；此处不解析命令行或执行未知参数。").arg(e.title,e.summary));info->setTextFormat(Qt::PlainText);info->setWordWrap(true);v->addWidget(info);
+        auto *fields=new QTableWidget(2,2);fields->setHorizontalHeaderLabels({tr("上下文"),tr("已绑定值")});fields->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);fields->setEditTriggers(QAbstractItemView::NoEditTriggers);fields->setItem(0,0,new QTableWidgetItem(tr("命令主题")));fields->setItem(0,1,new QTableWidgetItem(e.topic));fields->setItem(1,0,new QTableWidgetItem(tr("当前提交")));fields->setItem(1,1,new QTableWidgetItem(oid.isEmpty()?tr("未选"):oid));v->addWidget(fields);
+        auto *open=new QPushButton(tr("打开已识别业务入口"));open->setEnabled(availability(e).isEmpty());v->addWidget(open);auto *back=new QPushButton(tr("返回检索"));v->addWidget(back);connect(back,&QPushButton::clicked,&structured,&QDialog::reject);connect(open,&QPushButton::clicked,&structured,[&]{if(availability(e).isEmpty()){chosen=i;structured.accept();}});structured.resize(640,350);if(structured.exec()==QDialog::Accepted)dialog.accept();
+    });
+    connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    QTimer timer;connect(&timer,&QTimer::timeout,&dialog,refresh);timer.start(250);
+    rebuild();search->setFocus();
+    const bool accepted=dialog.exec()==QDialog::Accepted;
+    if(accepted&&chosen>=0&&availability(entries[chosen]).isEmpty())entries[chosen].target->click();
+    else if(sameSource()&&focus&&focus->isVisible()&&focus->isEnabled())focus->setFocus();
+}

@@ -219,7 +219,9 @@ impl Git{
     pub async fn commit_blame(&self,ctx:&Context,q:&CommitBlameQuery,cancel:Cancel)->Result<CommitBlame>{
         if q.start_line==0||q.end_line<q.start_line||q.end_line>MAX_SOURCE_LINES as u32||
             q.end_line-q.start_line+1>BLAME_LINE_MAX||!valid_path(&q.path_key){return Err(invalid());}
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if ctx.repo.tree_id!=q.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
+        super::fixed_graph::graph_layout(ctx)?;let cfg=self.draft_config(ctx,&cancel).await?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;self.graph_shallow_guard(ctx,&cancel).await?;
         if ctx.repo.shallow{return Err(failure(ErrorCode::Unsupported,"浅克隆历史不完整，暂不提供行归属")); }
         self.revision(ctx,&q.oid,&cancel).await?;
         let scratch=self.private_object_view(ctx,&cancel).await?;
@@ -235,9 +237,12 @@ impl Git{
         let (code,raw)=self.run_child(command,None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
         if code!=Some(0){return Err(failed());}
         let blocks=parse_blame(&raw,ctx.oid_len,q.start_line,q.end_line)?;
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let suspect=commit_review::content_hint(&bytes)==ContentHint::Suspect;
+        let source_lines=body.split(|b|*b==b'\n').enumerate().filter(|(i,_)|*i+1>=q.start_line as usize&&*i+1<=q.end_line as usize)
+          .map(|(i,b)|{let (text,masked)=if suspect{("[敏感内容已隐藏]".into(),true)}else{snippet(b)};CommitSourceLine{line:(i+1) as u32,text,masked}}).collect();
+        self.graph_shallow_guard(ctx,&cancel).await?;self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
         Ok(CommitBlame{tree_id:q.tree_id.clone(),oid:q.oid.clone(),path_key:q.path_key.clone(),display_path:path_display(&q.path_key),
-            start_line:q.start_line,end_line:q.end_line,blocks})
+            start_line:q.start_line,end_line:q.end_line,blocks,source_lines})
     }
     pub async fn commit_file_context(&self,ctx:&Context,q:&CommitFileContextQuery,cancel:Cancel)->Result<CommitFileContext>{
         if q.center_line==0||q.radius==0||q.radius>50||!valid_path(&q.path_key){return Err(invalid());}

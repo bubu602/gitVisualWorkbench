@@ -26,6 +26,7 @@ add_library(gitdock_ui STATIC
     desktop/src/WorktreePreviewPane.cpp desktop/src/WorktreePreviewPane.h
     desktop/src/WorkspaceInventory.cpp desktop/src/WorkspaceInventory.h
     desktop/src/Workspace.cpp
+    desktop/src/CommandCenter.cpp
     desktop/src/MainWindow.cpp desktop/src/MainWindow.h)
 target_compile_definitions(gitdock_ui PRIVATE GITDOCK_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(gitdock_ui PUBLIC Qt6::Widgets gitdock_protocol)

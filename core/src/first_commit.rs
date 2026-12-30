@@ -79,7 +79,7 @@ impl Review{
         born.version=1;born.head_oid=candidate.oid.clone();born.target_oid=candidate.oid.clone();
         born.refs=vec![RefState{name:born.head_ref.clone(),oid:candidate.oid.clone()}];
         let expected=Image{repository:source.repository,tree:source.tree,safeguards:source.safeguards,index_image:source.index_image,
-            catalog:born,commit:Some(candidate.clone())}.state()?;
+            catalog:born,commit:Some(candidate.clone())}.fingerprint()?;
         let plan=key(b"plan",&[&before.0,&expected.0,&candidate.binding().0]);
         Ok(Self{repository:source.repository,tree:source.tree,plan,before,expected,initial:source.catalog.clone(),candidate})
     }
@@ -104,7 +104,10 @@ impl Review{
 /// source paths, commit message, Git args, secrets or execution capability.
 #[derive(Clone)]
 pub struct Receipt{repository:Key,tree:Key,plan:Key,before:Key,expected:Key,backup:Key}
-const MAGIC:&[u8]=b"GDFC\x01";
+// v2 binds the physical index in the expected postcondition. A v1
+// receipt lacked that evidence; refuse it for automatic reconciliation.
+// The old ledger entry remains unresolved, never eligible for replay.
+const MAGIC:&[u8]=b"GDFC\x02";
 impl Receipt{
     pub fn plan_key(&self)->Key{self.plan}
     pub fn encode(&self)->Vec<u8>{
@@ -140,7 +143,7 @@ impl Receipt{
     fn compare(&self,image:&Image,published:bool)->Result<Outcome>{
         if image.repository!=self.repository||image.tree!=self.tree{return Err(Error::Stale);}
         let observed=image.fingerprint()?;
-        if image.state()?==self.expected{return Ok(Outcome::Completed(self.evidence(b"verified",observed)));}
+        if observed==self.expected{return Ok(Outcome::Completed(self.evidence(b"verified",observed)));}
         if published||observed!=self.before{return Ok(Outcome::Partial(self.evidence(b"diverged",observed)));}
         Ok(Outcome::Unknown)
     }
@@ -229,6 +232,21 @@ impl Active{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn recovery_requires_exact_physical_index_and_refuses_legacy_receipt(){
+        let repository=Key([1;32]);let tree=Key([2;32]);let oid=vec![b'a';40];
+        let catalog=Manifest{version:1,object_format:ObjectFormat::Sha1 as i32,
+            platform:crate::backup_manifest::Platform::Unix as i32,head_oid:oid.clone(),target_oid:oid.clone(),
+            head_ref:b"refs/heads/main".to_vec(),refs:vec![RefState{name:b"refs/heads/main".to_vec(),oid:oid.clone()}],..Default::default()};
+        let mut image=Image{repository,tree,safeguards:Key([3;32]),index_image:Key([4;32]),catalog,
+            commit:Some(CommitStamp{oid,tree_oid:vec![b'b';40],payload_digest:Key([5;32]),message_digest:Key([6;32]),parents:0})};
+        let receipt=Receipt{repository,tree,plan:Key([7;32]),before:Key([8;32]),expected:image.fingerprint().unwrap(),backup:Key([9;32])};
+        assert!(matches!(receipt.compare(&image,false).unwrap(),Outcome::Completed(_)));
+        image.index_image=Key([10;32]);
+        assert!(matches!(receipt.compare(&image,false).unwrap(),Outcome::Partial(_)));
+        let mut legacy=receipt.encode();legacy[4]=1;
+        assert!(matches!(Receipt::decode(&legacy),Err(Error::Invalid)));
+    }
     #[test]
     fn commit_and_selected_index_claim_the_same_common_store_and_index(){
         let mut builder=tempfile::Builder::new();builder.prefix("gitdock-first-resource-");

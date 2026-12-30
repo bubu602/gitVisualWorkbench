@@ -5,6 +5,7 @@ mod staged_index;
 mod worktree_capture;
 mod worktree_policy;
 mod worktree_member;
+mod repository_init;
 mod commit_review;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
@@ -24,3 +25,6 @@ pub mod index_transaction;
 pub mod unborn_restore;
 pub mod first_commit;
 pub mod branch_create;
+
+#[cfg(all(test, unix))]
+mod first_commit_cli;

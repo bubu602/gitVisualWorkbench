@@ -60,6 +60,17 @@ fn mount_id(file:&fs::File)->Result<u64>{
 #[cfg(not(target_os="linux"))]
 fn mount_id(_file:&fs::File)->Result<u64>{Ok(0)}
 fn dir_mount(dir:&Dir)->Result<u64>{mount_id(&dir.try_clone().map_err(|_|failed())?.into_std_file())}
+/// Check already no-follow-opened ref namespace children before enumeration.
+pub(crate) fn same_volume_directory(parent:&Dir,child:&Dir)->Result<()>{
+    let a=parent.dir_metadata().map_err(|_|failed())?;
+    let b=child.dir_metadata().map_err(|_|failed())?;
+    let std=child.try_clone().map_err(|_|failed())?.into_std_file();
+    if !b.is_dir()||id(&a).0!=id(&b).0||dir_mount(parent)?!=dir_mount(child)?||!plain(&std.metadata().map_err(|_|failed())?){
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
 
 fn components(key:&[u8])->Result<Vec<OsString>>{
     let platform=if cfg!(windows){Platform::Windows}else{Platform::Unix};

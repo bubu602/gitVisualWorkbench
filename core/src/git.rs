@@ -10,9 +10,13 @@ mod content_search;
 mod large_files;
 mod attr_object;
 mod commit_note;
+mod ref_check;
+mod file_hash;
+mod maintenance;
 mod replacements;
 mod bisect;
 mod fixed_graph;
+mod last_modified;
 mod merge_preview;
 mod local_inventory;
 mod commit_inventory;
@@ -556,6 +560,14 @@ impl Git {
         Ok((ok == Some(0)).then_some(out))
     }
 
+    pub async fn init_preflight(&self,q:&crate::pb::InitPreflightQuery,cancel:Cancel)->Result<crate::pb::InitPreflight>{
+        crate::repository_init::validate(q)?;
+        // Explicit full ref; never expand @{-1}, run hooks, or invoke init.
+        self.run(None,&["check-ref-format".into(),format!("refs/heads/{}",q.branch)],cancel.clone()).await?;
+        let result=crate::repository_init::inspect(q,&cancel)?;
+        Ok(result)
+    }
+
     pub async fn open(&self, directory: &str, trusted: bool, cancel: Cancel) -> Result<Context> {
         if !trusted { return Err(failure(ErrorCode::TrustRequired, "打开前须确认仓库来源可信")); }
         if directory.len() > 8192 || !Path::new(directory).is_absolute() { return Err(invalid()); }
@@ -796,6 +808,8 @@ impl Git {
         ->Result<crate::pb::BranchComparison>{
         let known=|oid:&str| is_oid(oid,ctx.oid_len)&&(ctx.repo.head_oid==oid||ctx.repo.branches.iter().any(|b|b.oid==oid));
         if !known(&q.left_oid)||!known(&q.right_oid){return Err(invalid());}
+        if ctx.repo.tree_id!=q.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
+        fixed_graph::graph_layout(ctx)?;let cfg=self.draft_config(ctx,&cancel).await?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         let verify_shallow=|value:Vec<u8>|->Result<()>{
             if boolean(&value)?!=ctx.repo.shallow{return Err(failure(ErrorCode::StaleContext,"仓库浅克隆边界已变化，请刷新"));}Ok(())
@@ -809,17 +823,44 @@ impl Git {
         if values.len()!=2{return Err(failed());}
         let args=["merge-base","--all",&q.left_oid,&q.right_oid].iter().map(|s|s.to_string()).collect::<Vec<_>>();
         let (code,raw)=self.run_child(self.command(Some(&ctx.cwd),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
-        let mut bases=Vec::new();let mut seen=HashSet::new();
+        let mut bases:Vec<String>=Vec::new();let mut seen=HashSet::new();
         if code==Some(0){
             for oid in std::str::from_utf8(&raw).map_err(|_|failed())?.lines(){
                 if !is_oid(oid,ctx.oid_len)||!seen.insert(oid)||bases.len()>=32{return Err(limited());}bases.push(oid.into());
             }
             if bases.is_empty(){return Err(failed());}
         }else if code!=Some(1)||!raw.is_empty(){return Err(failed());}
+        let mut membership=vec![];let mut membership_truncated=false;
+        if !ctx.repo.shallow{
+            fixed_graph::graph_layout(ctx)?;
+            let scratch=self.private_object_view(ctx,&cancel).await?;let dir=scratch.path();let mut seen=HashSet::new();
+            // Unique membership is determined by reachability, not commit dates.
+            let args=["rev-list","--left-right","--topo-order","--max-count=101",&range,"--"].map(str::to_owned);
+            let (code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(8),true,None,8192).await?;
+            if code!=Some(0){return Err(failed());}
+            for v in std::str::from_utf8(&raw).map_err(|_|failed())?.lines(){
+                let (left,oid)=match v.as_bytes().first(){Some(b'<')=>(true,&v[1..]),Some(b'>')=>(false,&v[1..]),_=>return Err(failed())};
+                if !is_oid(oid,ctx.oid_len)||!seen.insert(oid.to_owned()){return Err(failed());}
+                if membership.len()==100{membership_truncated=true;break;}
+                membership.push(crate::pb::BranchMembership{oid:oid.into(),left,right:!left});
+            }
+            if !bases.is_empty(){
+                let mut args=vec!["rev-list".to_owned(),"--topo-order".into(),"--max-count=101".into()];args.extend(bases.iter().cloned());args.push("--".into());
+                let (code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(8),true,None,8192).await?;
+                if code!=Some(0){return Err(failed());}
+                for (i,oid) in std::str::from_utf8(&raw).map_err(|_|failed())?.lines().enumerate(){
+                    if !is_oid(oid,ctx.oid_len)||!seen.insert(oid.to_owned()){return Err(failed());}
+                    if i==100{membership_truncated=true;break;}
+                    membership.push(crate::pb::BranchMembership{oid:oid.into(),left:true,right:true});
+                }
+            }
+            cfg.recheck(&cancel).await?;fixed_graph::graph_layout(ctx)?;
+        }
         verify_shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        cfg.recheck(&cancel).await?;fixed_graph::graph_layout(ctx)?;
         Ok(crate::pb::BranchComparison{tree_id:q.tree_id.clone(),left_oid:q.left_oid.clone(),right_oid:q.right_oid.clone(),
-            left_only:values[0],right_only:values[1],merge_bases:bases,shallow:ctx.repo.shallow})
+            left_only:values[0],right_only:values[1],merge_bases:bases,shallow:ctx.repo.shallow,membership,membership_truncated})
     }
 
     pub async fn prepare_history_index(&self, ctx: &mut Context, q: &crate::pb::PrepareHistoryIndex,

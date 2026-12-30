@@ -4,7 +4,7 @@ use super::*;
 use crate::pb::{CommitAncestors,CommitAncestorsQuery,TrackingDraft,TrackingDraftQuery};
 
 fn stale()->crate::pb::Failure{failure(ErrorCode::StaleContext,"仓库或跟踪引用已变化，请刷新")}
-fn graph_layout(ctx:&Context)->Result<()>{
+pub(super) fn graph_layout(ctx:&Context)->Result<()>{
     // A private object view must not recursively follow external alternates
     // or assert ordinary ancestry for a repository with grafted history.
     let common=Path::new(&ctx.repo.common_dir);
@@ -29,7 +29,7 @@ fn remote_ok(s:&str)->bool{
         p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.')))
 }
 impl Git{
-    async fn graph_shallow_guard(&self,ctx:&Context,c:&Cancel)->Result<()>{
+    pub(super) async fn graph_shallow_guard(&self,ctx:&Context,c:&Cancel)->Result<()>{
         if ctx.repo.shallow||boolean(&self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],c).await?)?{
             return Err(failure(ErrorCode::Unsupported,"浅克隆不能证明完整的祖先关系"));
         }Ok(())

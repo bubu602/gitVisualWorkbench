@@ -1,0 +1,427 @@
+//! Internal files-backend publication gate. Not wired to IPC or a user repo.
+//! Assumes a trusted Git executable, trusted enrolled repository, isolated
+//! process environment and independently verified candidate already imported.
+//! No capability to create a confirmation, import objects or replay receipts.
+//! A caller must retain its own index/resource lease across this operation.
+use crate::{first_commit::CommitStamp, index_transaction::{Error, Publication, Result}, process_isolation::{self, Isolation}};
+use sha2::{Digest,Sha256};
+use std::{fs,io::Read,os::unix::fs::MetadataExt,path::{Path,PathBuf},process::Stdio,time::Duration};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt},process::{Child,Command},time::timeout};
+
+const LIMIT:u64=16*1024*1024;
+const WAIT:Duration=Duration::from_secs(10);
+type Identity=(u64,u64);
+fn directory(p:&Path)->Result<Identity>{
+    let m=fs::symlink_metadata(p).map_err(|_|Error::Unverified)?;
+    if !m.is_dir(){return Err(Error::Unsupported);}
+    Ok((m.dev(),m.ino()))
+}
+fn regular(p:&Path)->Result<(Identity,Vec<u8>)>{
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(p).map_err(|_|Error::Unverified)?;
+    let m=f.metadata().map_err(|_|Error::Unverified)?;
+    if !m.is_file()||m.nlink()!=1||m.len()>LIMIT{return Err(Error::Unsupported);}
+    let mut bytes=Vec::new();(&mut f).take(LIMIT+1).read_to_end(&mut bytes).map_err(|_|Error::Unverified)?;
+    let n=fs::symlink_metadata(p).map_err(|_|Error::Unverified)?;
+    if bytes.len() as u64>LIMIT||!n.is_file()||(m.dev(),m.ino())!=(n.dev(),n.ino())||m.len()!=n.len()||
+        m.mtime()!=n.mtime()||m.mtime_nsec()!=n.mtime_nsec()||m.ctime()!=n.ctime()||m.ctime_nsec()!=n.ctime_nsec(){return Err(Error::Stale);}
+    Ok(((m.dev(),m.ino()),bytes))
+}
+
+#[derive(Clone,PartialEq,Eq)]
+struct Snapshot{
+    root:Identity, common:Identity, heads:Identity, objects:Identity,
+    config:[u8;32], index:Identity,index_digest:[u8;32], head:Vec<u8>,
+}
+impl Snapshot{
+    fn read(root:&Path)->Result<Self>{
+        let g=root.join(".git");
+        let (index,raw)=regular(&g.join("index"))?;
+        let (_,config)=regular(&g.join("config"))?;
+        // This initial gate supports ordinary local files-backend repositories.
+        // It does not yet establish complete eligibility (hooks/filters/etc).
+        if g.join("reftable").exists()||g.join("commondir").exists()||g.join("worktrees").exists()||g.join("objects/info/alternates").exists(){
+            return Err(Error::Unsupported);
+        }
+        let (_,head)=regular(&g.join("HEAD"))?;
+        Ok(Self{root:directory(root)?,common:directory(&g)?,heads:directory(&g.join("refs/heads"))?,
+            objects:directory(&g.join("objects"))?,config:Sha256::digest(config).into(),
+            index,index_digest:Sha256::digest(raw).into(),head})
+    }
+}
+
+fn absent(p:&Path)->Result<()>{
+    match fs::symlink_metadata(p){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Ok(_)=>Err(Error::Busy),Err(_)=>Err(Error::Unverified)}
+}
+fn leaf(name:&str)->Result<()>{
+    if name.is_empty()||name.len()>80||name.starts_with('-')||name.starts_with('.')||name.ends_with('.')||
+        name.contains("..")||name.to_ascii_lowercase().ends_with(".lock")||
+        !name.bytes().all(|c|c.is_ascii_alphanumeric()||b"-_.".contains(&c)){return Err(Error::Unsupported);}
+    Ok(())
+}
+
+/// Index exclusion for the trusted, enrolled files backend. Never acquires
+/// an existing lock. Held open through ref publication; Drop only removes the
+/// same empty lock under the same repository identity. Hostile same-user
+/// pathname replacement is outside this intermediate gate's trust boundary.
+pub(crate) struct IndexLease{
+    root:PathBuf, common:Identity, identity:Identity, _handle:fs::File,
+}
+impl IndexLease{
+    pub(crate) fn acquire(root:&Path)->Result<Self>{
+        let g=root.join(".git");let common=directory(&g)?;
+        let lock=g.join("index.lock");
+        let handle=fs::OpenOptions::new().create_new(true).write(true).open(&lock)
+            .map_err(|e|if e.kind()==std::io::ErrorKind::AlreadyExists{Error::Busy}else{Error::Unverified})?;
+        let m=handle.metadata().map_err(|_|Error::Unverified)?;
+        Ok(Self{root:root.into(),common,identity:(m.dev(),m.ino()),_handle:handle})
+    }
+    fn verify(&self)->Result<()>{
+        if directory(&self.root.join(".git"))?!=self.common{return Err(Error::Stale);}
+        let (id,bytes)=regular(&self.root.join(".git/index.lock"))?;
+        if id!=self.identity||!bytes.is_empty(){return Err(Error::Stale);}Ok(())
+    }
+}
+impl Drop for IndexLease{
+    fn drop(&mut self){
+        if self.verify().is_ok(){let _=fs::remove_file(self.root.join(".git/index.lock"));}
+    }
+}
+/// Trusted prepublication state. The caller must separately verify the full
+/// manifest, index tree, restored candidate and persisted receipt; this gate
+/// additionally pins physical identities and exact HEAD/index bytes.
+pub(crate) struct AbsentCreate<'a>{
+    root:PathBuf, executable:PathBuf, branch:String, oid:String, before:Snapshot,
+    lease:&'a IndexLease,
+}
+impl<'a> AbsentCreate<'a>{
+    pub(crate) fn pin(root:&Path,executable:&Path,branch:&str,candidate:&CommitStamp,lease:&'a IndexLease)->Result<Self>{
+        leaf(branch)?;
+        if !root.is_absolute()||!executable.is_absolute()||fs::canonicalize(root).map_err(|_|Error::Unverified)?!=root{return Err(Error::Unsupported);}
+        let format=match candidate.oid.len(){40=>crate::backup_manifest::ObjectFormat::Sha1,64=>crate::backup_manifest::ObjectFormat::Sha256,_=>return Err(Error::Invalid)};
+        candidate.validate(format)?;if candidate.parents!=0{return Err(Error::Unsupported);}
+        let before=Snapshot::read(root)?;
+        if before.head!=format!("ref: refs/heads/{branch}\n").as_bytes(){return Err(Error::Stale);}
+        let g=root.join(".git");if lease.root!=root{return Err(Error::Stale);}lease.verify()?;
+        // Require an index lease supplied by the outer typed coordinator;
+        // identity is checked again after ref prepare. This primitive never
+        // creates or deletes source lock files.
+        absent(&g.join("HEAD.lock"))?;
+        absent(&g.join("refs/heads").join(format!("{branch}.lock")))?;
+        absent(&g.join("refs/heads").join(branch))?;
+        Ok(Self{root:root.into(),executable:executable.into(),branch:branch.into(),oid:String::from_utf8(candidate.oid.clone()).map_err(|_|Error::Invalid)?,before,lease})
+    }
+    fn recheck(&self)->Result<()>{
+        self.lease.verify()?;if Snapshot::read(&self.root)?!=self.before{return Err(Error::Stale);}
+        Ok(())
+    }
+    pub(crate) async fn prepare(self)->Result<PreparedCreate<'a>>{
+        self.recheck()?;
+        let mut cmd=Command::new(&self.executable);
+        cmd.env_clear().env("HOME",&self.root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1")
+            .env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","")
+            .current_dir(&self.root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","update-ref","--stdin"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
+        let mut tx=PreparedCreate{pinned:self,child,isolation,locks:None};
+        let command=format!("start\noption no-deref\ncreate refs/heads/{} {}\nprepare\n",tx.pinned.branch,tx.pinned.oid);
+        let prepared=tx.exchange(&command,b"start: ok\nprepare: ok\n").await;
+        if prepared.is_err(){tx.abort().await;return Err(Error::Unverified);}
+        let checks=(||{
+            tx.pinned.recheck()?;
+            // Git's files backend locks HEAD as part of updating its referent.
+            // Never assume that behaviour: prove both locks actually exist,
+            // and only then read pinned symbolic HEAD, index and identity.
+            let g=tx.pinned.root.join(".git");
+            let head=regular(&g.join("HEAD.lock"))?.0;
+            let branch=regular(&g.join("refs/heads").join(format!("{}.lock",tx.pinned.branch)))?.0;
+            tx.pinned.recheck()?;
+            Ok((head,branch))
+        })();
+        match checks{Ok(locks)=>{tx.locks=Some(locks);Ok(tx)},Err(e)=>{tx.abort().await;Err(e)}}
+    }
+}
+pub(crate) struct PreparedCreate<'a>{pinned:AbsentCreate<'a>,isolation:Isolation,child:Child,locks:Option<(Identity,Identity)>}
+impl PreparedCreate<'_>{
+    async fn exchange(&mut self,command:&str,expected:&[u8])->Result<()>{
+        timeout(WAIT,async{
+            self.child.stdin.as_mut().ok_or(Error::Unverified)?.write_all(command.as_bytes()).await.map_err(|_|Error::Unverified)?;
+            let mut out=vec![0;expected.len()];
+            self.child.stdout.as_mut().ok_or(Error::Unverified)?.read_exact(&mut out).await.map_err(|_|Error::Unverified)?;
+            if out!=expected{return Err(Error::Unverified);}Ok(())
+        }).await.map_err(|_|Error::Unverified)?
+    }
+    async fn stop(&mut self)->bool{
+        self.child.stdin.take();
+        match timeout(WAIT,self.isolation.wait(&mut self.child)).await{Ok(Ok(s))=>s.success(),_=>{let _=self.isolation.stop();false}}
+    }
+    pub(crate) async fn abort(mut self){
+        let _=self.exchange("abort\n",b"abort: ok\n").await;self.stop().await;
+    }
+    pub(crate) fn verify_locks(&self)->Result<()>{
+        self.pinned.recheck()?;
+        let g=self.pinned.root.join(".git");
+        let seen=(regular(&g.join("HEAD.lock"))?.0,regular(&g.join("refs/heads").join(format!("{}.lock",self.pinned.branch)))?.0);
+        if Some(seen)!=self.locks{return Err(Error::Stale);}Ok(())
+    }
+    /// The outer coordinator must recheck backup, ledger cancellation and all
+    /// observed logical layers here BEFORE calling commit. Any lost response
+    /// after sending commit is Unknown; never retry or delete locks.
+    pub(crate) async fn commit(mut self)->Publication{
+        if self.verify_locks().is_err(){self.abort().await;return Publication::Unknown;}
+        let response=self.exchange("commit\n",b"commit: ok\n").await;
+        let stopped=self.stop().await;
+        if response.is_ok()&&stopped{Publication::Published}else{Publication::Unknown}
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::task_ledger::Key;
+    use std::{io::Write,process::{Command as SyncCommand,Output}};
+    struct Fixture{lease:IndexLease,temp:tempfile::TempDir,git:PathBuf,stamp:CommitStamp,pack:Vec<u8>}
+    fn exe()->PathBuf{
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p|p.join("git"))
+            .find(|p|p.is_absolute()&&p.is_file()).unwrap()
+    }
+    fn run(git:&Path,root:&Path,args:&[&str],input:&[u8])->Output{
+        let mut cmd=SyncCommand::new(git);
+        cmd.current_dir(root).env_clear().env("HOME",root).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
+            .env("GIT_ALLOW_PROTOCOL","").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut p=cmd.spawn().unwrap();
+        if !input.is_empty(){p.stdin.as_mut().unwrap().write_all(input).unwrap();}
+        p.wait_with_output().unwrap()
+    }
+    fn ok(git:&Path,r:&Path,a:&[&str],i:&[u8])->Vec<u8>{
+        let o=run(git,r,a,i);assert!(o.status.success(),"{:?}: {}",a,String::from_utf8_lossy(&o.stderr));o.stdout
+    }
+    impl Fixture{
+        fn new(format:&str)->Self{Self::create(format,true)}
+        fn create(format:&str,import:bool)->Self{
+            let git=exe();let temp=tempfile::tempdir().unwrap();let root=temp.path();
+            ok(&git,root,&["init","-q","--template=","-b","main",&format!("--object-format={format}")],b"");
+            fs::write(root.join("tracked"),b"staged\n").unwrap();
+            ok(&git,root,&["add","--","tracked"],b"");
+            fs::write(root.join("tracked"),b"dirty\n").unwrap();
+            let original=fs::read(root.join(".git/index")).unwrap();
+            // Copy complete staged tree into a distinct independently initialized
+            // repository, build its first commit there, and import exact objects
+            // with native Git plumbing. This candidate initialization is fixture
+            // setup, NOT yet a production object-publication coordinator.
+            let scratch=tempfile::tempdir().unwrap();let d=scratch.path();
+            ok(&git,d,&["init","-q","--template=","-b","main",&format!("--object-format={format}")],b"");
+            let entries=ok(&git,root,&["ls-files","--stage","-z"],b"");
+            let mut blobs=entries.split(|b|*b==0).filter(|s|!s.is_empty());
+            let entry=String::from_utf8(blobs.next().unwrap().to_vec()).unwrap();
+            assert!(blobs.next().is_none());
+            let old=entry.split_whitespace().nth(1).unwrap();
+            let bytes=ok(&git,root,&["cat-file","blob",old],b"");
+            let new=ok(&git,d,&["hash-object","-w","--stdin"],&bytes);
+            assert_eq!(new.strip_suffix(b"\n").unwrap(),old.as_bytes());
+            ok(&git,d,&["update-index","--add","--cacheinfo",&format!("100644,{old},tracked")],b"");
+            let tree=String::from_utf8(ok(&git,d,&["write-tree"],b"")).unwrap().trim_end().to_owned();
+            let payload=format!("tree {tree}\nauthor Fixture <f@example.invalid> 1600000000 +0000\ncommitter Fixture <f@example.invalid> 1600000000 +0000\n\nfirst\n");
+            let oid=String::from_utf8(ok(&git,d,&["hash-object","-w","-t","commit","--stdin"],payload.as_bytes())).unwrap().trim_end().to_owned();
+            let pack=ok(&git,d,&["pack-objects","--stdout","--revs"],format!("{oid}\n").as_bytes());
+            if import{ok(&git,root,&["unpack-objects"],&pack);}
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(),original);
+            if import{assert_eq!(ok(&git,root,&["cat-file","commit",&oid],b""),payload.as_bytes());}
+            // Index lease in this fixture only. Production adapter must own
+            // capability-pinned lock creation, exclusive resource coordination,
+            // and safe removal of its own index lock.
+            let lease=IndexLease::acquire(&fs::canonicalize(root).unwrap()).unwrap();
+            let stamp=CommitStamp{oid:oid.into_bytes(),tree_oid:tree.into_bytes(),
+                payload_digest:Key(Sha256::digest(payload.as_bytes()).into()),message_digest:Key(Sha256::digest(b"first\n").into()),parents:0};
+            Fixture{lease,temp,git,stamp,pack}
+        }
+        fn root(&self)->&Path{self.temp.path()}
+        fn pin(&self)->Result<AbsentCreate<'_>>{AbsentCreate::pin(&fs::canonicalize(self.root()).unwrap(),&self.git,"main",&self.stamp,&self.lease)}
+        fn head(&self)->Output{run(&self.git,self.root(),&["rev-parse","--verify","HEAD"],b"")}
+    }
+    #[tokio::test]
+    async fn prepared_git_transaction_locks_symbolic_head_and_ref_then_commits(){
+        for format in ["sha1","sha256"]{
+            let f=Fixture::new(format);let original=fs::read(f.root().join(".git/index")).unwrap();
+            let p=f.pin().unwrap().prepare().await.unwrap();
+            assert!(p.verify_locks().is_ok());
+            assert!(matches!(IndexLease::acquire(&fs::canonicalize(f.root()).unwrap()),Err(Error::Busy)));
+            assert!(!run(&f.git,f.root(),&["symbolic-ref","HEAD","refs/heads/other"],b"").status.success());
+            let oid=std::str::from_utf8(&f.stamp.oid).unwrap();
+            assert!(!run(&f.git,f.root(),&["update-ref","refs/heads/main",oid,""],b"").status.success());
+            assert!(matches!(p.commit().await,Publication::Published));
+            assert_eq!(f.head().stdout.strip_suffix(b"\n").unwrap(),f.stamp.oid);
+            assert_eq!(fs::read(f.root().join(".git/index")).unwrap(),original);
+            assert_eq!(fs::read(f.root().join("tracked")).unwrap(),b"dirty\n");
+            assert!(f.pin().is_err());
+        }
+    }
+    #[tokio::test]
+    async fn stale_or_competing_head_aborts_without_overwriting(){
+        for format in ["sha1","sha256"]{for fault in ["winner","head","symbolic-target","stale-index","abort","foreign-lock"]{
+            let f=Fixture::new(format);let pin=f.pin().unwrap();
+            if fault=="winner"{
+                ok(&f.git,f.root(),&["update-ref","refs/heads/main",std::str::from_utf8(&f.stamp.oid).unwrap(),""],b"");
+                assert!(pin.prepare().await.is_err());assert!(f.head().status.success());continue;
+            }
+            if fault=="head"{
+                ok(&f.git,f.root(),&["symbolic-ref","HEAD","refs/heads/other"],b"");
+                assert!(pin.prepare().await.is_err());assert!(!f.head().status.success());continue;
+            }
+            if fault=="symbolic-target"{
+                ok(&f.git,f.root(),&["symbolic-ref","refs/heads/main","refs/heads/else"],b"");
+                assert!(pin.prepare().await.is_err());assert!(!f.head().status.success());
+                assert_eq!(ok(&f.git,f.root(),&["symbolic-ref","refs/heads/main"],b""),b"refs/heads/else\n");
+                continue;
+            }
+            if fault=="foreign-lock"{
+                let lock=f.root().join(".git/HEAD.lock");fs::write(&lock,b"foreign").unwrap();
+                assert!(pin.prepare().await.is_err());assert_eq!(fs::read(lock).unwrap(),b"foreign");continue;
+            }
+            let p=pin.prepare().await.unwrap();
+            if fault=="stale-index"{
+                // Deliberate abnormal external modification inside fixture.
+                fs::write(f.root().join(".git/index"),b"changed").unwrap();
+                assert!(matches!(p.commit().await,Publication::Unknown));
+            }else{p.abort().await;}
+            assert!(!f.head().status.success());
+            assert!(!f.root().join(".git/HEAD.lock").exists());
+        }}
+    }
+
+    // Adapter rehearsal through the existing first_commit state machine,
+    // durable store, independently rebuilt archive and real Git ref gate.
+    use crate::{backup_archive::{Archive,write_archive},backup_manifest as bm,first_commit as fc,
+        task_ledger::{Ledger,State,Task},task_store::{Store,RecordSpec,Kind},
+        unborn_restore::{UnbornImage,UnbornRestoreTarget,restore_unborn}};
+    use std::{io::Cursor,collections::BTreeMap,os::unix::fs::PermissionsExt};
+    fn identity(root:&Path)->(Key,Key){
+        fn key(id:Identity)->Key{let mut d=Sha256::new();d.update(id.0.to_be_bytes());d.update(id.1.to_be_bytes());Key(d.finalize().into())}
+        (key(directory(&root.join(".git")).unwrap()),key(directory(root).unwrap()))
+    }
+    fn key(bytes:&[u8])->Key{Key(Sha256::digest(bytes).into())}
+    fn content(bytes:&[u8])->bm::ContentRef{bm::ContentRef{length:bytes.len() as u64,digest:key(bytes).0.to_vec()}}
+    fn capture(git:&Path,root:&Path)->(fc::Image,BTreeMap<Vec<u8>,Vec<u8>>){
+        let (repository,tree)=identity(root);
+        let format=ok(git,root,&["rev-parse","--show-object-format"],b"");
+        let object_format=if format==b"sha1\n"{bm::ObjectFormat::Sha1}else{assert_eq!(format,b"sha256\n");bm::ObjectFormat::Sha256};
+        let head_ref=ok(git,root,&["symbolic-ref","HEAD"],b"");assert_eq!(head_ref,b"refs/heads/main\n");
+        let h=run(git,root,&["rev-parse","--verify","HEAD"],b"");
+        let head_oid=if h.status.success(){h.stdout.strip_suffix(b"\n").unwrap().to_vec()}else{vec![]};
+        let refs=ok(git,root,&["for-each-ref","--format=%(refname) %(objectname)"],b"");
+        let refs=if head_oid.is_empty(){assert!(refs.is_empty());vec![]}else{
+            assert_eq!(refs,[b"refs/heads/main ".as_slice(),&head_oid,b"\n"].concat());
+            vec![bm::RefState{name:b"refs/heads/main".to_vec(),oid:head_oid.clone()}]
+        };
+        let rows=ok(git,root,&["ls-files","--stage","-z"],b"");let row=std::str::from_utf8(rows.strip_suffix(b"\0").unwrap()).unwrap();
+        let parts:Vec<_>=row.split_whitespace().collect();assert_eq!(parts.len(),4);assert_eq!((parts[0],parts[2],parts[3]),("100644","0","tracked"));
+        let blob=ok(git,root,&["cat-file","blob",parts[1]],b"");
+        let live=fs::read(root.join("tracked")).unwrap();
+        let mode=fs::metadata(root.join("tracked")).unwrap().permissions().mode()&0o777;
+        let manifest=bm::Manifest{version:if head_oid.is_empty(){bm::UNBORN_VERSION}else{1},object_format:object_format as i32,
+            platform:bm::Platform::Unix as i32,head_oid:head_oid.clone(),target_oid:head_oid.clone(),head_ref:b"refs/heads/main".to_vec(),refs,
+            index:vec![bm::IndexEntry{path_key:b"tracked".to_vec(),mode:0o100644,oid:parts[1].as_bytes().to_vec(),blob:Some(content(&blob))}],
+            worktree:vec![bm::WorktreeEntry{path_key:b"tracked".to_vec(),kind:bm::EntryKind::Regular as i32,mode,content:Some(content(&live))}],..Default::default()};
+        let commit=if head_oid.is_empty(){None}else{let raw=ok(git,root,&["cat-file","commit",std::str::from_utf8(&head_oid).unwrap()],b"");
+            let split=raw.windows(2).position(|b|b==b"\n\n").unwrap();
+            let tree_oid=raw.split(|b|*b==b'\n').next().unwrap().strip_prefix(b"tree ").unwrap().to_vec();
+            let parents=raw[..split].split(|b|*b==b'\n').filter(|l|l.starts_with(b"parent ")).count() as u32;
+            Some(CommitStamp{oid:head_oid,tree_oid,payload_digest:key(&raw),message_digest:key(&raw[split+2..]),parents})};
+        let objects=BTreeMap::from([(key(&blob).0.to_vec(),blob),(key(&live).0.to_vec(),live)]);
+        (fc::Image{repository,tree,safeguards:key(&fs::read(root.join(".git/config")).unwrap()),index_image:key(&fs::read(root.join(".git/index")).unwrap()),catalog:manifest,commit},objects)
+    }
+    struct Restore{git:PathBuf,temp:tempfile::TempDir}
+    impl UnbornRestoreTarget for Restore{
+        fn identity(&self)->Result<(Key,Key)>{Ok(identity(self.temp.path()))}
+        fn add_index(&mut self,e:&bm::IndexEntry,data:&[u8])->Result<()>{
+            let id=ok(&self.git,self.temp.path(),&["hash-object","-w","--stdin"],data);assert_eq!(id.strip_suffix(b"\n").unwrap(),e.oid);
+            let id=std::str::from_utf8(&e.oid).unwrap();
+            ok(&self.git,self.temp.path(),&["update-index","--add","--cacheinfo",&format!("100644,{id},tracked")],b"");Ok(())
+        }
+        fn create_worktree(&mut self,e:&bm::WorktreeEntry,data:Option<&[u8]>)->Result<()>{
+            assert_eq!(e.path_key,b"tracked");let p=self.temp.path().join("tracked");fs::write(&p,data.unwrap()).unwrap();
+            fs::set_permissions(p,fs::Permissions::from_mode(e.mode)).unwrap();Ok(())
+        }
+        fn read_back(self)->Result<UnbornImage>{let (i,_)=capture(&self.git,self.temp.path());Ok(UnbornImage{repository:i.repository,tree:i.tree,catalog:i.catalog})}
+    }
+    fn spec(kind:Kind,id:Key,bytes:&[u8])->RecordSpec{RecordSpec{kind,id,len:bytes.len() as u64,digest:key(bytes)}}
+    struct Guard<'a>{f:&'a Fixture,store:&'a Store,archive:RecordSpec}
+    impl fc::RecoveryGuard for Guard<'_>{
+        fn verify_backup(&self,r:&fc::Receipt)->Result<fc::CheckedBackup>{r.recheck_backup(self.store.read(self.archive,||false).map_err(|_|Error::Unverified)?,||false)}
+        fn observe_after_stop(&self,_:Task)->Result<fc::Image>{Ok(capture(&self.f.git,self.f.root()).0)}
+    }
+    struct Publisher<'a>{guard:Guard<'a>,expected:Key,loss:bool}
+    impl fc::LockedFirstCommit for Publisher<'_>{
+        fn observe(&self)->Result<fc::Image>{Ok(capture(&self.guard.f.git,self.guard.f.root()).0)}
+        fn verify_backup(&self,r:&fc::Receipt)->Result<fc::CheckedBackup>{fc::RecoveryGuard::verify_backup(&self.guard,r)}
+        fn prepare(&mut self,c:&CommitStamp)->Result<()>{
+            // Active has already claimed the permit and verified archive and
+            // before-image. Import objects from the reviewed independent pack
+            // at publication time, not merely for preview.
+            assert!(c==&self.guard.f.stamp);
+            if self.observe()?.fingerprint()?!=self.expected{return Err(Error::Stale);}
+            Ok(())
+        }
+        fn publish(self)->Publication{
+            let f=self.guard.f;
+            let output=run(&f.git,f.root(),&["unpack-objects"],&f.pack);
+            if !output.status.success(){return Publication::Unknown;}
+            let oid=std::str::from_utf8(&f.stamp.oid).unwrap();
+            let raw=ok(&f.git,f.root(),&["cat-file","commit",oid],b"");
+            assert_eq!(key(&raw),f.stamp.payload_digest);
+            let head=ok(&f.git,f.root(),&["ls-tree","-r","-z",std::str::from_utf8(&f.stamp.tree_oid).unwrap()],b"");
+            let index=ok(&f.git,f.root(),&["ls-files","--stage","-z"],b"");
+            let line=std::str::from_utf8(&head).unwrap();
+            let parts:Vec<_>=line.trim_end_matches('\0').split_whitespace().collect();
+            assert_eq!(format!("{} {} 0\t{}\0",parts[0],parts[2],parts[3]).as_bytes(),index);
+            let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async{
+                let Ok(pin)=f.pin() else{return Publication::Unknown;};
+                let Ok(p)=pin.prepare().await else{return Publication::Unknown;};
+                if self.observe().and_then(|i|i.fingerprint())!=Ok(self.expected){p.abort().await;return Publication::Unknown;}
+                let outcome=p.commit().await;
+                if self.loss{Publication::Unknown}else{outcome}
+            })
+        }
+    }
+    #[test]
+    fn actual_gate_claims_durable_receipt_and_reconciles_lost_completion(){
+        for format in ["sha1","sha256"]{
+            let f=Fixture::create(format,false);
+            let (source,objects)=capture(&f.git,f.root());let expected=source.fingerprint().unwrap();
+            let rv=fc::Review::prepare(&source,"first\n",f.stamp.clone()).unwrap();
+            let manifest=rv.manifest(&source).unwrap();let mut archive=Cursor::new(Vec::new());
+            let report=write_archive(&mut archive,&manifest,|r|Ok(Cursor::new(objects.get(&r.digest).unwrap().clone())),||false).unwrap();
+            let vault=tempfile::tempdir().unwrap();let root=fs::canonicalize(vault.path()).unwrap();
+            fs::set_permissions(&root,fs::Permissions::from_mode(0o700)).unwrap();
+            let store=Store::create(&root,&[f.root()]).unwrap();
+            let plan=Key(manifest.plan_key.as_slice().try_into().unwrap());
+            let bytes=archive.into_inner();let backup=spec(Kind::Backup,plan,&bytes);
+            store.publish(backup,Cursor::new(bytes),||false).unwrap();
+            let mut archive=Archive::open(store.read(backup,||false).unwrap(),||false).unwrap();
+            let restored=restore_unborn(&mut archive,report.manifest_digest,|fmt,_,_|{
+                let temp=tempfile::tempdir().unwrap();let name=if fmt==bm::ObjectFormat::Sha1{"sha1"}else{"sha256"};
+                ok(&f.git,temp.path(),&["init","-q","--template=","-b","main",&format!("--object-format={name}")],b"");
+                Ok(Restore{git:f.git.clone(),temp})
+            },||false).unwrap();
+            let prepared=rv.verify(&source,&restored,&mut archive,||false).unwrap();
+            let receipt=prepared.receipt().clone();let bytes=receipt.encode();let stored=spec(Kind::Receipt,plan,&bytes);
+            store.publish(stored,Cursor::new(&bytes),||false).unwrap();
+            let mut exact=Vec::new();store.read(stored,||false).unwrap().read_to_end(&mut exact).unwrap();
+            let db=root.join("ledger.sqlite");let mut ledger=Ledger::create_private(&db).unwrap();
+            let (_,pending)=prepared.confirm(&mut ledger,&exact).unwrap();let active=pending.unwrap().claim(&mut ledger).unwrap();
+            let task=active.execute(&mut ledger,||Ok(Publisher{guard:Guard{f:&f,store:&store,archive:backup},expected,loss:true}),||panic!("lost receipt")).unwrap();
+            assert_eq!(task.state,State::Unknown);drop(ledger);
+            let registration=store.registration();drop(store);let store=Store::open(&root,&[f.root()],registration).unwrap();
+            let mut ledger=Ledger::open_private(&db).unwrap();let unresolved=ledger.unresolved(source.repository,0,10).unwrap();
+            let mut exact=Vec::new();store.read(stored,||false).unwrap().read_to_end(&mut exact).unwrap();
+            let receipt=fc::Receipt::load_unresolved(&ledger,&unresolved[0],&exact).unwrap();
+            let done=receipt.reconcile(&mut ledger,task.id,&Guard{f:&f,store:&store,archive:backup}).unwrap();
+            assert_eq!(done.state,State::Completed);
+            let now=capture(&f.git,f.root()).0;
+            assert_eq!(now.index_image,source.index_image);
+            assert_eq!(now.catalog.worktree,source.catalog.worktree);
+            assert_eq!(now.catalog.head_oid,f.stamp.oid);
+        }
+    }
+}
