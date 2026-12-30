@@ -12,7 +12,41 @@ use gitdock_core::owned_remote::Session as OwnedRemoteSession;
 const MAJOR: u32 = 1;
 enum Update { None, Git(Git), Repository(Context), Workspace(Option<WorkspaceRead>), Owned(Option<OwnedSession>), Stage(Option<StageSession>), OwnedRemote(Option<OwnedRemoteSession>), OwnedBranch(Option<BranchSession>), Nav(Option<NavSession>), Revert(Option<Box<RevertSession>>), Replay(Option<Box<ReplaySession>>) }
 struct Completion { response: Response, update: Update }
-struct Active { id: u64, cancel: watch::Sender<bool>, worker: JoinHandle<Completion> }
+struct Active { id: u64, mutation: bool, retire_untrack_on_cancel:bool, cancel: watch::Sender<bool>, worker: JoinHandle<Completion> }
+
+// Cancellation acknowledges a request to stop, not a rollback. A bounded
+// explicit mutation may already have published or allocated durable output.
+// Return its actual terminal outcome without restoring a consumed capability.
+// All ordinary query/preview cancellations keep the original suppression.
+fn mutation_outcome_required(action:Option<&Action>)->bool{
+    match action {
+        Some(Action::OrdinaryUntrackBackup(q))=>q.explicitly_create_backup,
+        Some(Action::OrdinaryUntrackConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::DurableBackupExport(q))=>q.explicitly_selected,
+        Some(Action::DurableRestoreTarget(q))=>q.execute&&q.explicitly_selected,
+        Some(Action::LiveFetchPublishPrepare(q))=>q.explicitly_review,
+        Some(Action::OrdinaryTrackingPrepare(q))=>q.explicitly_review&&q.explicitly_approve_vault,
+        Some(Action::OrdinaryTrackingConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::LiveFetchPublishConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::OwnedFirstConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::OwnedChangeConfirm(q))=>q.explicitly_confirmed&&!q.recover_only,
+        Some(Action::OwnedBranchConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::OwnedTagConfirm(q)|Action::OwnedSwitchConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::OwnedRevertConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::OwnedReplayConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::OwnedRemoteConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::OwnedUpstreamConfirm(q))=>q.explicitly_confirmed,
+        _=>false,
+    }
+}
+fn canceled_completion_response(mut response:Response,mutation:bool)->Response{
+    if !mutation{
+        response.result=Some(Reply::Failure(git::failure(ErrorCode::Canceled,"查询已取消")));
+    }
+    // For mutations retain even a failure's specific message; generic
+    // Canceled must never erase a returned published/unknown/partial receipt.
+    response
+}
 
 fn reply(r: &Request, result: Reply) -> Response {
     Response { request_id: r.request_id, generation: r.generation, result: Some(result) }
@@ -210,6 +244,11 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::LiveFetchPreview(q)) if git.is_some()&&ctx.is_some()=>{
             let mut c=ctx.unwrap();Box::pin(git.unwrap().live_fetch_preview(&mut c,&q,cancel)).await.map(|p|{c.discard_live_fetch();update=Update::Repository(c);Reply::LiveFetchObservation(p)})
         }
+        Some(Action::OrdinaryTrackingPrepare(q)) if git.is_some()&&ctx.is_some()=>{
+            let mut c=ctx.unwrap();Box::pin(git.unwrap().ordinary_tracking_prepare(&mut c,&q,cancel)).await.map(|p|{c.discard_ordinary_offer();update=Update::Repository(c);Reply::OrdinaryTrackingPublication(p)})
+        }
+        Some(Action::OrdinaryTrackingConfirm(q)) if git.is_some()&&ctx.is_some()=>Box::pin(git.unwrap().ordinary_tracking_confirm(&ctx.unwrap(),q,cancel)).await.map(Reply::OrdinaryTrackingPublication),
+        Some(Action::OrdinaryTrackingRecheck(q)) if git.is_some()&&ctx.is_some()=>Box::pin(git.unwrap().ordinary_tracking_recheck(&ctx.unwrap(),q,cancel)).await.map(Reply::OrdinaryTrackingPublication),
         Some(Action::LiveFetchPublishPrepare(q)) if git.is_some()&&ctx.is_some()=>{
             let mut c=ctx.unwrap();Box::pin(git.unwrap().live_fetch_publish_prepare(&mut c,&q,cancel)).await.map(|p|{c.discard_publication_offer();update=Update::Repository(c);Reply::LiveFetchPublication(p)})
         }
@@ -717,7 +756,7 @@ async fn main() -> std::io::Result<()> {
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None;owned=None;stage=None;owned_remote=None;branch=None;nav=None;revert=None;replay=None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::LiveFetchPublishPrepare(_)|Action::LiveFetchPublishConfirm(_)|Action::LiveFetchPublishRecheck(_)|Action::DurableRestoreTarget(_)|Action::OrdinaryStagePreview(_)|Action::OrdinaryStageBuild(_)|Action::LiveFetchPreview(_)|Action::LiveRemotePrepare(_)|Action::LiveRemoteRead(_)|Action::RawWorktreePrepare(_)|Action::RawWorktreeRead(_)|Action::DurableBackupExport(_)|Action::DurableBackupRestore(_)|Action::OrdinaryFileKeys(_)|Action::OrdinaryFilePlan(_)|Action::OrdinaryFileRecheck(_)|Action::OrdinaryStashChoices(_)|Action::PrivateAuth(_)|Action::PrivateClone(_)|Action::AdvancedLog(_)|Action::IgnoreEditorOpen(_)|Action::IgnoreEditorPreview(_)|Action::IgnoreEditorSave(_)|Action::IgnoreEditorAdvance(_)|Action::UndoPreflight(_)|Action::UndoBackup(_)|Action::TransportSecurity(_)|Action::ResetRehearsal(_)|Action::BranchProtection(_)|Action::FileOperationPlan(_)|Action::FileOperationRead(_)|Action::FileOperationBackup(_)|Action::FileOperationExecute(_)|Action::FileOperationCleanRecheck(_)|Action::CommitIgnore(_)|Action::CollaborationLocal(_)|Action::SnapshotExport(_)|Action::WorktreeAddReview(_)|Action::WorktreeOpen(_)|Action::RecoveryLive(_)|Action::RecoveryLabStart(_)|Action::RecoveryLabQuery(_)|Action::RecoveryLabResolve(_)|Action::RecoveryLabBackup(_)|Action::RecoveryLabAction(_)|Action::RecoveryLabOutcome(_)|Action::ComponentDiagnostic(_)|Action::MergeStrategy(_)|Action::ConnectionSecurity(_)|Action::MigrationBridge(_)|Action::MigrationQuilt(_)|Action::MigrationCvs(_)|Action::MigrationTool(_)|Action::MigrationWeb(_)|Action::IndexConflict(_)|Action::Mailmap(_)|Action::StorageStream(_)|Action::StorageStreamImport(_)|Action::StorageStaticInfo(_)|Action::StorageCapability(_)|Action::StoragePack(_)|Action::StorageIndex(_)|Action::StorageUnpack(_)|Action::IndexObject(_)|Action::PrivateExport(_)|Action::TreeConstruct(_)|Action::CommitConstruct(_)|Action::TreeIndexDiff(_)|Action::ObjectPairDiff(_)|Action::PatchExport(_)|Action::PatchInput(_)|Action::RevisionFormat(_)|Action::IdentityVariable(_)|Action::TextPresentation(_)|Action::ArchiveOrigin(_)|Action::ThreeWayFile(_)|Action::MergeMessage(_)|Action::RefUpdateReview(_)|Action::SymbolicQuery(_)|Action::RevisionRange(_)|Action::RevisionResolve(_)|Action::RefStorage(_)|Action::RefLookup(_)|Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::MaintenanceRepackPreview(_)|Action::MaintenancePackRefsPreview(_)|Action::MaintenanceExpiry(_)|Action::MaintenanceTask(_)|Action::EnrollmentPreflight(_)|Action::MaintenanceDiagnosticArchive(_)|Action::MaintenanceIssueDraft(_)|Action::MaintenanceGcPlan(_)|Action::MaintenanceRedundant(_)|Action::MaintenanceGraph(_)|Action::MaintenanceMidx(_)|Action::MaintenanceIntegrity(_)|Action::RepositoryStructure(_)|Action::BackupInspect(_)|Action::BackupRestorePrecheck(_)|Action::WriteOccupancy(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::RemoteEndpointDraft(_)|Action::RemoteReview(_)|Action::ConfigDraft(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                    matches!(&r.action,Some(Action::OrdinaryTrackingPrepare(_)|Action::OrdinaryTrackingConfirm(_)|Action::OrdinaryTrackingRecheck(_)|Action::LiveFetchPublishPrepare(_)|Action::LiveFetchPublishConfirm(_)|Action::LiveFetchPublishRecheck(_)|Action::DurableRestoreTarget(_)|Action::OrdinaryStagePreview(_)|Action::OrdinaryStageBuild(_)|Action::LiveFetchPreview(_)|Action::LiveRemotePrepare(_)|Action::LiveRemoteRead(_)|Action::RawWorktreePrepare(_)|Action::RawWorktreeRead(_)|Action::DurableBackupExport(_)|Action::DurableBackupRestore(_)|Action::OrdinaryFileKeys(_)|Action::OrdinaryFilePlan(_)|Action::OrdinaryFileRecheck(_)|Action::OrdinaryStashChoices(_)|Action::PrivateAuth(_)|Action::PrivateClone(_)|Action::AdvancedLog(_)|Action::IgnoreEditorOpen(_)|Action::IgnoreEditorPreview(_)|Action::IgnoreEditorSave(_)|Action::IgnoreEditorAdvance(_)|Action::UndoPreflight(_)|Action::UndoBackup(_)|Action::TransportSecurity(_)|Action::ResetRehearsal(_)|Action::BranchProtection(_)|Action::FileOperationPlan(_)|Action::FileOperationRead(_)|Action::FileOperationBackup(_)|Action::FileOperationExecute(_)|Action::FileOperationCleanRecheck(_)|Action::CommitIgnore(_)|Action::CollaborationLocal(_)|Action::SnapshotExport(_)|Action::WorktreeAddReview(_)|Action::WorktreeOpen(_)|Action::RecoveryLive(_)|Action::RecoveryLabStart(_)|Action::RecoveryLabQuery(_)|Action::RecoveryLabResolve(_)|Action::RecoveryLabBackup(_)|Action::RecoveryLabAction(_)|Action::RecoveryLabOutcome(_)|Action::ComponentDiagnostic(_)|Action::MergeStrategy(_)|Action::ConnectionSecurity(_)|Action::MigrationBridge(_)|Action::MigrationQuilt(_)|Action::MigrationCvs(_)|Action::MigrationTool(_)|Action::MigrationWeb(_)|Action::IndexConflict(_)|Action::Mailmap(_)|Action::StorageStream(_)|Action::StorageStreamImport(_)|Action::StorageStaticInfo(_)|Action::StorageCapability(_)|Action::StoragePack(_)|Action::StorageIndex(_)|Action::StorageUnpack(_)|Action::IndexObject(_)|Action::PrivateExport(_)|Action::TreeConstruct(_)|Action::CommitConstruct(_)|Action::TreeIndexDiff(_)|Action::ObjectPairDiff(_)|Action::PatchExport(_)|Action::PatchInput(_)|Action::RevisionFormat(_)|Action::IdentityVariable(_)|Action::TextPresentation(_)|Action::ArchiveOrigin(_)|Action::ThreeWayFile(_)|Action::MergeMessage(_)|Action::RefUpdateReview(_)|Action::SymbolicQuery(_)|Action::RevisionRange(_)|Action::RevisionResolve(_)|Action::RefStorage(_)|Action::RefLookup(_)|Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::MaintenanceRepackPreview(_)|Action::MaintenancePackRefsPreview(_)|Action::MaintenanceExpiry(_)|Action::MaintenanceTask(_)|Action::EnrollmentPreflight(_)|Action::MaintenanceDiagnosticArchive(_)|Action::MaintenanceIssueDraft(_)|Action::MaintenanceGcPlan(_)|Action::MaintenanceRedundant(_)|Action::MaintenanceGraph(_)|Action::MaintenanceMidx(_)|Action::MaintenanceIntegrity(_)|Action::RepositoryStructure(_)|Action::BackupInspect(_)|Action::BackupRestorePrecheck(_)|Action::WriteOccupancy(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::RemoteEndpointDraft(_)|Action::RemoteReview(_)|Action::ConfigDraft(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
                         Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
                         Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}
@@ -741,12 +780,19 @@ async fn main() -> std::io::Result<()> {
                 if !matches!(&r.action,Some(Action::OrdinaryStageBuild(_))){
                     if let Some(c)=ctx.as_mut(){c.discard_ordinary_stage_plan();}
                 }
+                // A fresh review is a new authorization boundary. Failure or
+                // cancellation must not leave an earlier backed-up plan live.
+                if matches!(&r.action,Some(Action::OrdinaryUntrackReview(_))){
+                    if let Some(c)=ctx.as_mut(){c.discard_ordinary_untrack();}
+                }
                 let mut worker_ctx = ctx.clone();
                 // Single use: consume the prior plan before spawning a worker,
                 // even if a read is refused, canceled or the task panics.
                 if let Some(c) = ctx.as_mut() { c.discard_unstage();c.discard_ordinary_raw_plan();c.discard_ordinary_stage_plan(); }
                 // One-shot read consent; any navigation/query invalidates prepare.
-                if let Some(c)=ctx.as_mut(){c.discard_live_remote();c.discard_live_fetch();c.discard_publication_offer();c.discard_publication_plan();}
+                if let Some(c)=ctx.as_mut(){c.discard_live_remote();c.discard_live_fetch();c.discard_publication_offer();c.discard_publication_plan();c.discard_ordinary_offer();c.discard_ordinary_plan();}
+                if !matches!(&r.action,Some(Action::OrdinaryTrackingPrepare(_))){if let Some(c)=worker_ctx.as_mut(){c.discard_ordinary_offer();}}
+                if !matches!(&r.action,Some(Action::OrdinaryTrackingConfirm(_))){if let Some(c)=worker_ctx.as_mut(){c.discard_ordinary_plan();}}
                 if !matches!(&r.action,Some(Action::LiveFetchPublishPrepare(_))){if let Some(c)=worker_ctx.as_mut(){c.discard_publication_offer();}}
                 if !matches!(&r.action,Some(Action::LiveFetchPublishConfirm(_))){if let Some(c)=worker_ctx.as_mut(){c.discard_publication_plan();}}
                 if !matches!(&r.action,Some(Action::LiveFetchPreview(_))){if let Some(c)=worker_ctx.as_mut(){c.discard_live_fetch();}}
@@ -786,8 +832,10 @@ async fn main() -> std::io::Result<()> {
                 let worker_revert=if matches!(&r.action,Some(Action::OwnedRevertPlan(_)|Action::OwnedRevertConfirm(_)|Action::OwnedRevertRecover(_)|Action::OwnedReplayPlan(_)|Action::OwnedReplayConfirm(_)|Action::OwnedReplayRecover(_))){revert.take()}else{None};
                 let worker_replay=if matches!(&r.action,Some(Action::OwnedReplayPlan(_)|Action::OwnedReplayConfirm(_)|Action::OwnedReplayRecover(_))){replay.take()}else{None};
                 let worker_remote=if remote_request{owned_remote.take()}else{None};
+                let mutation=mutation_outcome_required(r.action.as_ref());
+                let retire_untrack_on_cancel=matches!(&r.action,Some(Action::OrdinaryUntrackBackup(_)));
                 let worker = tokio::spawn(Box::pin(execute(r, git.clone(), worker_ctx, worker_workspace,worker_owned,worker_stage,worker_remote,worker_branch,worker_nav,worker_revert,worker_replay, receiver)));
-                active = Some(Active { id, cancel, worker });
+                active = Some(Active { id, mutation, retire_untrack_on_cancel, cancel, worker });
             },
             Event::Complete(result) => {
                 let a = active.take().expect("active worker");
@@ -801,9 +849,10 @@ async fn main() -> std::io::Result<()> {
                 };
                 let was_canceled = *a.cancel.borrow();
                 if was_canceled {
-                    let mut response = completion.response;
-                    response.result = Some(Reply::Failure(git::failure(ErrorCode::Canceled, "查询已取消")));
-                    send(&mut out, response).await?;
+                    if a.retire_untrack_on_cancel{if let Some(c)=ctx.as_mut(){c.discard_ordinary_untrack();}}
+                    // Never reinstall a canceled session/plan. Durable recovery
+                    // and status requests remain explicit, not replay permits.
+                    send(&mut out, canceled_completion_response(completion.response,a.mutation)).await?;
                     continue;
                 }
                 match completion.update {
@@ -829,6 +878,33 @@ async fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+    #[test]
+    fn canceled_mutation_preserves_outcome_without_classifying_read_as_mutation(){
+        use gitdock_core::pb::*;
+        assert!(mutation_outcome_required(Some(&Action::DurableRestoreTarget(DurableRestoreTargetQuery{execute:true,explicitly_selected:true,..Default::default()}))));
+        assert!(!mutation_outcome_required(Some(&Action::DurableRestoreTarget(DurableRestoreTargetQuery{execute:false,explicitly_selected:true,..Default::default()}))));
+        assert!(mutation_outcome_required(Some(&Action::DurableBackupExport(DurableBackupExportQuery{explicitly_selected:true,..Default::default()}))));
+        assert!(mutation_outcome_required(Some(&Action::OrdinaryUntrackConfirm(OrdinaryUntrackConfirmQuery{explicitly_confirmed:true,..Default::default()}))));
+        assert!(!mutation_outcome_required(Some(&Action::OrdinaryUntrackConfirm(OrdinaryUntrackConfirmQuery::default()))));
+        assert!(!mutation_outcome_required(Some(&Action::OrdinaryUntrackStatus(OrdinaryUntrackStatusQuery::default()))));
+        assert!(mutation_outcome_required(Some(&Action::OrdinaryTrackingPrepare(OrdinaryTrackingPrepare{explicitly_review:true,explicitly_approve_vault:true,..Default::default()}))));
+        assert!(!mutation_outcome_required(Some(&Action::OrdinaryTrackingPrepare(OrdinaryTrackingPrepare{explicitly_review:true,..Default::default()}))));
+        assert!(mutation_outcome_required(Some(&Action::OrdinaryTrackingConfirm(OrdinaryTrackingConfirm{explicitly_confirmed:true,..Default::default()}))));
+        assert!(!mutation_outcome_required(Some(&Action::OrdinaryTrackingRecheck(OrdinaryTrackingRecheck::default()))));
+
+        assert!(mutation_outcome_required(Some(&Action::OwnedReplayConfirm(OwnedReplayConfirmRequest{explicitly_confirmed:true,..Default::default()}))));
+        assert!(!mutation_outcome_required(Some(&Action::OwnedReplayRecover(OwnedReplayRecoverRequest::default()))));
+        assert!(!mutation_outcome_required(Some(&Action::OwnedChangeConfirm(OwnedChangeConfirmRequest{explicitly_confirmed:true,recover_only:true,..Default::default()}))));
+        let response=Response{request_id:42,generation:5,result:Some(Reply::DurableRestoreTarget(DurableRestoreTargetResult{
+            status:"partial_staging_retained".into(),staging_path:"/fixture/staged".into(),..Default::default()}))};
+        assert_eq!(canceled_completion_response(response.clone(),true),response);
+        let canceled=canceled_completion_response(response,false);
+        assert_eq!((canceled.request_id,canceled.generation),(42,5));
+        assert!(matches!(canceled.result,Some(Reply::Failure(f))if f.code==ErrorCode::Canceled as i32));
+        let status=Response{request_id:43,generation:6,result:Some(Reply::OrdinaryUntrackConfirm(OrdinaryUntrackStatus{
+            phase:OrdinaryUntrackPhase::Unknown as i32,..Default::default()}))};
+        assert_eq!(canceled_completion_response(status.clone(),true),status);
+    }
     #[test]
     fn request_dispatch_future_stays_small_enough_for_worker_stack() {
         let (_sender, receiver) = watch::channel(false);

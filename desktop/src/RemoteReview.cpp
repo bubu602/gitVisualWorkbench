@@ -89,12 +89,15 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     auto *actions=new QHBoxLayout;v->addLayout(actions);auto *edit=new QPushButton(tr("编辑选中远端（草稿）"));actions->addWidget(edit);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *live=new QPushButton(tr("实时读取资格复核"));live->setObjectName("liveRemotePrepare");live->setEnabled(p.fetch_urls()==1&&p.include_count()==0&&!p.rewrite_rules_present());actions->addWidget(live);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
     auto *publicationRecover=new QPushButton(tr("跟踪发布只读核验"));publicationRecover->setObjectName("liveFetchPublicationRecover");
     publicationRecover->setEnabled(p.remote_name()=="owned"&&repo_.root().rfind("/tmp/gitdock-owned-remote-",0)==0);actions->addWidget(publicationRecover);
+    auto *ordinaryRecover=new QPushButton(tr("普通跟踪核验"));ordinaryRecover->setObjectName("ordinaryTrackingRecover");actions->addWidget(ordinaryRecover);bool ordinaryReadback=false;
+    connect(ordinaryRecover,&QPushButton::clicked,&dialog,[&]{ordinaryReadback=true;dialog.accept();});
     bool publicationReadback=false;connect(publicationRecover,&QPushButton::clicked,&dialog,[&]{publicationReadback=true;dialog.accept();});
     bool retry=false,editing=false,liveRead=false;connect(live,&QPushButton::clicked,&dialog,[&]{liveRead=true;dialog.accept();});connect(edit,&QPushButton::clicked,&dialog,[&]{editing=true;dialog.accept();});connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     tabs->setCurrentIndex(qBound(0,remoteReviewTab_,tabs->count()-1));
     dialog.resize(1050,620);dialog.exec();
     remoteReviewTab_=tabs->currentIndex();
     if(editing&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openRemoteEndpointDraft(p.remote_name(),p.tree_id());
+    if(ordinaryReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openOrdinaryTrackingRecheck(p.remote_name());
     if(publicationReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openLiveFetchPublicationRecheck();
     if(liveRead&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request r;auto *next=r.mutable_live_remote_prepare();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());
@@ -200,7 +203,7 @@ void MainWindow::showLiveRemoteObservation(const gitdock::v1::LiveRemoteObservat
 void MainWindow::showLiveFetchObservation(const gitdock::v1::LiveFetchObservation &p,const gitdock::v1::LiveFetchPreview &q){
     const auto len=repo_.object_format()=="sha256"?64u:40u;
     auto oid=[&](const std::string &s){return s.size()==len&&s.find_first_not_of("0123456789abcdef")==std::string::npos&&s.find_first_not_of('0')!=std::string::npos;};
-    const bool valid=(p.publication_challenge().empty()||p.publication_challenge().size()==32&&p.local_oid()==p.remote_oid()&&p.remote_name()=="owned")&&p.object_format()==repo_.object_format()&&p.local_oid()==q.reviewed_local_oid()&&p.remote_oid()==q.reviewed_remote_oid()&&p.local_oid()==repo_.head_oid()&&oid(p.local_oid())&&oid(p.remote_oid())&&oid(p.local_tree_oid())&&oid(p.remote_tree_oid())&&
+    const bool valid=(p.ordinary_publication_challenge().empty()||p.ordinary_publication_challenge().size()==32&&p.local_oid()==p.remote_oid()&&p.publication_challenge().empty())&&(p.publication_challenge().empty()||p.publication_challenge().size()==32&&p.local_oid()==p.remote_oid()&&p.remote_name()=="owned")&&p.object_format()==repo_.object_format()&&p.local_oid()==q.reviewed_local_oid()&&p.remote_oid()==q.reviewed_remote_oid()&&p.local_oid()==repo_.head_oid()&&oid(p.local_oid())&&oid(p.remote_oid())&&oid(p.local_tree_oid())&&oid(p.remote_tree_oid())&&
       !p.local_author().empty()&&!p.remote_author().empty()&&p.local_author().size()<=256&&p.remote_author().size()<=256&&p.pack_bytes()>0&&p.pack_bytes()<=4*1024*1024&&
       p.private_receiver_verified()&&p.source_config_unchanged()&&p.source_head_unchanged()&&!p.network_used()&&p.added()+p.modified()+p.unchanged()<=2000&&p.removed()+p.modified()+p.unchanged()<=2000&&
       (p.local_tree_oid()!=p.remote_tree_oid()||(p.added()==0&&p.removed()==0&&p.modified()==0));
@@ -211,8 +214,16 @@ void MainWindow::showLiveFetchObservation(const gitdock::v1::LiveFetchObservatio
     status->setObjectName("liveFetchStatus");status->setTextInteractionFlags(Qt::TextSelectableByMouse);v->addWidget(status);
     v->addWidget(plain(tr("未联网，私有接收器已释放。远端重新变化须重新读取；此结果不代表实际仓库已更新。")));
     auto *review=new QPushButton(tr("复核固定本地跟踪发布及持久备份"));review->setObjectName("liveFetchPublishPrepare");review->setEnabled(p.publication_challenge().size()==32);v->addWidget(review);
+    auto *vaultConsent=new QCheckBox(tr("同意将旧跟踪引用的精确值或不存在备份和任务收据保存到源仓库之外的应用自有私有 vault：%1；不复制源文件内容。").arg(text(p.workspace_id())));
+    vaultConsent->setObjectName("ordinaryVaultConsent");vaultConsent->setEnabled(p.ordinary_publication_challenge().size()==32);v->addWidget(vaultConsent);
+    auto *ordinaryReview=new QPushButton(tr("复核普通仓库跟踪引用及批准的 vault"));ordinaryReview->setObjectName("ordinaryTrackingPrepare");ordinaryReview->setEnabled(false);v->addWidget(ordinaryReview);
+    connect(vaultConsent,&QCheckBox::toggled,&dialog,[&](bool yes){ordinaryReview->setEnabled(yes&&p.ordinary_publication_challenge().size()==32);});bool ordinaryProceed=false;
+    connect(ordinaryReview,&QPushButton::clicked,&dialog,[&]{ordinaryProceed=true;dialog.accept();});
     auto *close=new QPushButton(tr("关闭"));close->setDefault(true);v->addWidget(close);bool proceed=false;const auto gen=generation_;
-    connect(review,&QPushButton::clicked,&dialog,[&]{proceed=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(780,430);dialog.exec();
+    connect(review,&QPushButton::clicked,&dialog,[&]{proceed=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(780,500);dialog.exec();
+    if(ordinaryProceed&&vaultConsent->isChecked()&&p.ordinary_publication_challenge().size()==32&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request r;auto *next=r.mutable_ordinary_tracking_prepare();next->set_tree_id(p.tree_id());next->set_workspace_id(p.workspace_id());next->set_remote_name(p.remote_name());next->set_challenge(p.ordinary_publication_challenge());next->set_explicitly_review(true);next->set_explicitly_approve_vault(true);queue({Kind::OrdinaryTrackingPrepare,std::move(r)});
+    }
     if(proceed&&p.publication_challenge().size()==32&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request r;auto *next=r.mutable_live_fetch_publish_prepare();next->set_tree_id(p.tree_id());next->set_workspace_id(p.workspace_id());next->set_challenge(p.publication_challenge());next->set_explicitly_review(true);queue({Kind::LiveFetchPublishPrepare,std::move(r)});
     }
@@ -254,4 +265,37 @@ void MainWindow::openLiveFetchPublicationRecheck(){
     connect(plan,&QLineEdit::textChanged,&dialog,[&]{const auto s=plan->text().toStdString();go->setEnabled(s.size()==64&&s.find_first_not_of("0123456789abcdef")==std::string::npos);});connect(go,&QPushButton::clicked,&dialog,&QDialog::accept);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()!=QDialog::Accepted||!go->isEnabled()||!hasRepo_||active_||generation_!=gen||repo_.root()!=root||pages_->currentWidget()!=historyPage_)return;
     gitdock::v1::Request r;auto *n=r.mutable_live_fetch_publish_recheck();n->set_tree_id(repo_.tree_id());n->set_workspace_id(id);n->set_plan_id(QByteArray::fromHex(plan->text().toLatin1()).toStdString());queue({Kind::LiveFetchPublishRecheck,std::move(r)});
+}
+
+
+void MainWindow::showOrdinaryTrackingPublication(const gitdock::v1::OrdinaryTrackingPublication &p,const gitdock::v1::Request &q){
+    const bool plan=q.has_ordinary_tracking_prepare();const auto &id=p.workspace_id();const auto len=repo_.object_format()=="sha256"?64u:40u;
+    const auto expectedWorkspace=plan?q.ordinary_tracking_prepare().workspace_id():q.has_ordinary_tracking_confirm()?q.ordinary_tracking_confirm().workspace_id():q.ordinary_tracking_recheck().workspace_id();
+    const auto expectedRemote=plan?q.ordinary_tracking_prepare().remote_name():q.has_ordinary_tracking_confirm()?q.ordinary_tracking_confirm().remote_name():q.ordinary_tracking_recheck().remote_name();
+    const auto expectedPlan=plan?p.plan_id():q.has_ordinary_tracking_confirm()?q.ordinary_tracking_confirm().plan_id():q.ordinary_tracking_recheck().plan_id();
+    const auto &old=p.expected_old_oid();
+    const bool backupValid=p.exact_old_ref_backed_up()&&(p.absence_backed_up()?old.empty()&&!p.fast_forward_verified():old.size()==len&&old.find_first_not_of("0123456789abcdef")==std::string::npos&&old!=p.candidate_oid()&&p.fast_forward_verified());
+    if(id!=expectedWorkspace||p.remote_name()!=expectedRemote||p.plan_id()!=expectedPlan||p.plan_id().size()!=32||p.receipt_digest().size()!=32||p.tracking_ref()!="refs/remotes/"+p.remote_name()+"/main"||p.candidate_oid().size()!=len||p.candidate_oid().find_first_not_of("0123456789abcdef")!=std::string::npos||!backupValid||
+      (plan?(!p.plan_ready()||p.challenge().size()!=32||p.task_id()!=0||p.completed()||p.unknown()||p.candidate_oid()!=repo_.head_oid()): (p.plan_ready()||!p.challenge().empty()||p.task_id()<=0||p.sequence()<=0||p.completed()==p.unknown()||p.completed()&&(!p.source_config_head_verified()||!p.receiver_unchanged()||!p.only_tracking_written_by_core()||p.observed_tracking_oid()!=p.candidate_oid())))){offline(tr("普通仓库跟踪发布证据不一致。"));return;}
+    const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(plan?tr("普通仓库固定跟踪 · 独立确认"):tr("普通仓库固定跟踪核验"));auto *layout=new QVBoxLayout(&dialog);
+    const auto planId=QString::fromLatin1(QByteArray(p.plan_id().data(),qsizetype(p.plan_id().size())).toHex());
+    auto *status=plain(plan?tr("所选源：%1\n批准的源外私有 vault：%2\n已持久保存精确旧值备份：%3。%4\n固定 Git 兼容 lock 与预期旧值 CAS：%5 → %6；不写对象、HEAD、索引、配置或工作区，不联网，无强制覆盖或删除。\n核验计划：%7").arg(text(repo_.root()),text(id),old.empty()?tr("不存在"):text(old),old.empty()?tr("仅建立不存在的引用。"):tr("独立验证旧尖端是候选明确快进祖先。"),text(p.tracking_ref()),text(p.candidate_oid()),planId):
+      tr("任务 %1 · 序号 %2\n%3\n跟踪尖端：%4\n核验计划：%5").arg(p.task_id()).arg(p.sequence()).arg(p.completed()?tr("已实际核验固定 tracking；源配置、HEAD 及接收库核验通过。"):tr("结果未知或已变化；不会重放。"),p.observed_tracking_oid().empty()?tr("未核实"):text(p.observed_tracking_oid()),planId));
+    status->setObjectName("ordinaryTrackingStatus");status->setTextInteractionFlags(Qt::TextSelectableByMouse);layout->addWidget(status);
+    auto *copy=new QPushButton(tr("复制核验标识及 vault ID"));layout->addWidget(copy);connect(copy,&QPushButton::clicked,&dialog,[&]{QApplication::clipboard()->setText(text(id)+"\n"+planId);});
+    auto *consent=new QCheckBox(tr("明确确认仅按上述预期旧值建立或快进固定本地引用"));consent->setObjectName("ordinaryTrackingConsent");consent->setVisible(plan);layout->addWidget(consent);
+    auto *go=new QPushButton(plan?tr("确认普通仓库固定跟踪"):tr("只读重新核验"));go->setObjectName(plan?"ordinaryTrackingConfirm":"ordinaryTrackingRecheck");go->setEnabled(!plan);layout->addWidget(go);
+    connect(consent,&QCheckBox::toggled,go,&QPushButton::setEnabled);bool proceed=false;connect(go,&QPushButton::clicked,&dialog,[&]{proceed=true;dialog.accept();});
+    auto *close=new QPushButton(tr("关闭"));close->setDefault(true);layout->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(800,440);dialog.exec();
+    if(!proceed||!hasRepo_||active_||gen!=generation_||repo_.tree_id()!=p.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request r;if(plan&&consent->isChecked()){auto *n=r.mutable_ordinary_tracking_confirm();n->set_tree_id(p.tree_id());n->set_workspace_id(id);n->set_remote_name(p.remote_name());n->set_plan_id(p.plan_id());n->set_receipt_digest(p.receipt_digest());n->set_challenge(p.challenge());n->set_explicitly_confirmed(true);queue({Kind::OrdinaryTrackingConfirm,std::move(r)});}
+    else if(!plan){auto *n=r.mutable_ordinary_tracking_recheck();n->set_tree_id(p.tree_id());n->set_workspace_id(id);n->set_remote_name(p.remote_name());n->set_plan_id(p.plan_id());queue({Kind::OrdinaryTrackingRecheck,std::move(r)});}
+}
+void MainWindow::openOrdinaryTrackingRecheck(const std::string &remote){
+    const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(tr("普通仓库跟踪只读核验"));auto *layout=new QVBoxLayout(&dialog);auto *vault=new QLineEdit;vault->setMaxLength(16);vault->setPlaceholderText(tr("此前批准的 vault ID"));layout->addWidget(vault);auto *plan=new QLineEdit;plan->setMaxLength(64);plan->setPlaceholderText(tr("此前持久计划标识"));layout->addWidget(plan);
+    auto *go=new QPushButton(tr("只读核验"));go->setEnabled(false);layout->addWidget(go);auto *close=new QPushButton(tr("取消"));layout->addWidget(close);
+    auto refresh=[&]{auto id=vault->text().toStdString(),p=plan->text().toStdString();go->setEnabled(id.size()==16&&id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")==std::string::npos&&p.size()==64&&p.find_first_not_of("0123456789abcdef")==std::string::npos);};
+    connect(vault,&QLineEdit::textChanged,&dialog,refresh);connect(plan,&QLineEdit::textChanged,&dialog,refresh);connect(go,&QPushButton::clicked,&dialog,&QDialog::accept);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(620,220);
+    if(dialog.exec()!=QDialog::Accepted||!go->isEnabled()||!hasRepo_||active_||generation_!=gen||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request r;auto *n=r.mutable_ordinary_tracking_recheck();n->set_tree_id(repo_.tree_id());n->set_workspace_id(vault->text().toStdString());n->set_remote_name(remote);n->set_plan_id(QByteArray::fromHex(plan->text().toLatin1()).toStdString());queue({Kind::OrdinaryTrackingRecheck,std::move(r)});
 }

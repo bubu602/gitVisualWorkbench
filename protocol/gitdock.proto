@@ -17,6 +17,9 @@ message Request {
     OrdinaryUntrackConfirmQuery ordinary_untrack_confirm = 308;
     OrdinaryUntrackStatusQuery ordinary_untrack_status = 309;
     ConnectionSecurityQuery connection_security = 179;
+    OrdinaryTrackingPrepare ordinary_tracking_prepare = 335;
+    OrdinaryTrackingConfirm ordinary_tracking_confirm = 336;
+    OrdinaryTrackingRecheck ordinary_tracking_recheck = 337;
     OwnedFetchProfile owned_fetch_profile = 330;
     LiveFetchPublishPrepare live_fetch_publish_prepare = 331;
     LiveFetchPublishConfirm live_fetch_publish_confirm = 332;
@@ -340,6 +343,7 @@ message Response {
     OrdinaryUntrackStatus ordinary_untrack_confirm = 308;
     OrdinaryUntrackStatus ordinary_untrack_status = 309;
     ConnectionSecurity connection_security = 180;
+    OrdinaryTrackingPublication ordinary_tracking_publication = 338;
     LiveFetchPublication live_fetch_publication = 334;
     LiveFetchObservation live_fetch_observation = 322;
     LiveRemotePlan live_remote_plan = 303;
@@ -1813,7 +1817,7 @@ message LiveRemoteObservation { string tree_id = 1; string remote_name = 2; stri
 
 // One-shot separate consent to transfer into disposable private quarantine only.
 message LiveFetchPreview { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes challenge = 4; bool explicitly_consented = 5; string reviewed_remote_oid = 6; string reviewed_local_oid = 7; }
-message LiveFetchObservation { string tree_id = 1; string remote_name = 2; string workspace_id = 3; string object_format = 4; string remote_oid = 5; string local_oid = 6; string remote_tree_oid = 7; string local_tree_oid = 8; string remote_author = 9; string local_author = 10; bool author_same = 11; uint32 added = 12; uint32 removed = 13; uint32 modified = 14; uint32 unchanged = 15; uint64 pack_bytes = 16; bool private_receiver_verified = 17; bool source_config_unchanged = 18; bool source_head_unchanged = 19; bool network_used = 20; bytes publication_challenge = 21; }
+message LiveFetchObservation { string tree_id = 1; string remote_name = 2; string workspace_id = 3; string object_format = 4; string remote_oid = 5; string local_oid = 6; string remote_tree_oid = 7; string local_tree_oid = 8; string remote_author = 9; string local_author = 10; bool author_same = 11; uint32 added = 12; uint32 removed = 13; uint32 modified = 14; uint32 unchanged = 15; uint64 pack_bytes = 16; bool private_receiver_verified = 17; bool source_config_unchanged = 18; bool source_head_unchanged = 19; bool network_used = 20; bytes publication_challenge = 21; bytes ordinary_publication_challenge = 22; }
 
 // Only a generated, ordinary-openable enrolled source with exact profile config.
 message OwnedFetchProfile { string object_format = 1; bool explicitly_create_owned = 2; }
@@ -1877,3 +1881,9 @@ message OrdinaryUntrackConfirmQuery { string tree_id = 1; bytes plan_id = 2; byt
 message OrdinaryUntrackStatusQuery { string tree_id = 1; bytes plan_id = 2; }
 enum OrdinaryUntrackPhase { ORDINARY_UNTRACK_PHASE_REVIEWED = 0; ORDINARY_UNTRACK_PHASE_BACKED_UP = 1; ORDINARY_UNTRACK_PHASE_COMPLETED = 2; ORDINARY_UNTRACK_PHASE_REFUSED = 3; ORDINARY_UNTRACK_PHASE_UNKNOWN = 4; }
 message OrdinaryUntrackStatus { string tree_id = 1; bytes plan_id = 2; OrdinaryUntrackPhase phase = 3; bool durable_backup_verified = 4; bool readback_verified = 5; bool working_file_retained = 6; bool index_only = 7; string message = 8; }
+
+// Narrow selected ordinary source; user separately approves enrolled local vault.
+message OrdinaryTrackingPrepare { string tree_id = 1; string workspace_id = 2; string remote_name = 3; bytes challenge = 4; bool explicitly_review = 5; bool explicitly_approve_vault = 6; }
+message OrdinaryTrackingConfirm { string tree_id = 1; string workspace_id = 2; string remote_name = 3; bytes plan_id = 4; bytes receipt_digest = 5; bytes challenge = 6; bool explicitly_confirmed = 7; }
+message OrdinaryTrackingRecheck { string tree_id = 1; string workspace_id = 2; string remote_name = 3; bytes plan_id = 4; }
+message OrdinaryTrackingPublication { string tree_id = 1; string workspace_id = 2; string remote_name = 3; bytes plan_id = 4; bytes receipt_digest = 5; bytes challenge = 6; string candidate_oid = 7; string tracking_ref = 8; bool absence_backed_up = 9; bool plan_ready = 10; int64 task_id = 11; int64 sequence = 12; string observed_tracking_oid = 13; bool completed = 14; bool unknown = 15; bool source_config_head_verified = 16; bool receiver_unchanged = 17; bool only_tracking_written_by_core = 18; string expected_old_oid = 19; bool exact_old_ref_backed_up = 20; bool fast_forward_verified = 21; }

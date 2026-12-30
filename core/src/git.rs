@@ -130,6 +130,8 @@ pub struct Context {
     live_fetch: Option<Arc<config_overview::LiveFetchPrepared>>,
     live_publication_offer: Option<Arc<config_overview::LivePublicationOffer>>,
     live_publication_plan: Option<Arc<config_overview::LivePublicationPlan>>,
+    ordinary_offer:Option<Arc<config_overview::LivePublicationOffer>>,
+    ordinary_plan:Option<Arc<config_overview::OrdinaryPublicationPlan>>,
     merge_preview: Option<Arc<crate::pb::MergePreview>>,
     private_exports: Arc<std::sync::Mutex<Vec<cache_lease::Cache>>>,
 }
@@ -439,6 +441,7 @@ impl Context {
     pub fn discard_index(&mut self) { self.index = None; }
     pub fn discard_preview(&mut self){self.preview=None;}
     pub fn discard_unstage(&mut self) { self.unstage = None; }
+    pub fn discard_ordinary_untrack(&mut self){self.ordinary_untrack=None;}
     /// A bounded observation of the actual conflict list, not an execution
     /// plan. Superseded by any unrelated query or a new preview.
     pub fn discard_merge_preview(&mut self){self.merge_preview=None;}
@@ -709,7 +712,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,ordinary_preflight:None,ordinary_untrack:None,ordinary_raw_plan:None,ordinary_stage_plan:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,ordinary_preflight:None,ordinary_untrack:None,ordinary_raw_plan:None,ordinary_stage_plan:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

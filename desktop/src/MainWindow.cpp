@@ -1262,7 +1262,7 @@ void MainWindow::beginHello() {
     queue({Kind::Hello,std::move(request)});
 }
 void MainWindow::openTrusted(const QString &path) {
-    ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;
+    ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;ordinaryStageIntent_.reset();
     ordinaryFileInput_.Clear();ordinaryStashOid_.clear();ordinaryApplySelected_=false;
     ignoreEditorState_.Clear();ignoreEditorDraft_.Clear();fileOperationState_.Clear();fileOperationOriginal_.Clear();recoveryLabSnapshot_.Clear();recoveryAutoPending_=false;recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;
     replaySelection_.reset();rememberedSearch_.reset();if(path!=authorizedPath_){commitMessageDraft_.clear();mergeMessageDraft_.clear();mergeMessageTree_.clear();mergeMessageLeft_.clear();mergeMessageRight_.clear();}
@@ -1301,9 +1301,114 @@ void MainWindow::result(const gitdock::v1::Response &r) {
     }
     if(!active_ || r.request_id()!=active_->request.request_id()) return;
     const auto finished=std::move(*active_);
+    const bool cancellationRequested=cancelSent_;
     const auto kind=finished.kind;active_.reset();cancelSent_=false;
-    const bool current=r.generation()==generation_||(kind==Kind::OpenRelatedWorktree&&r.has_repository());
+    const auto &completedRequest=finished.request;
+    const bool explicitMutation=
+        (kind==Kind::DurableRestoreTarget&&completedRequest.durable_restore_target().execute()&&completedRequest.durable_restore_target().explicitly_selected())||
+        (kind==Kind::DurableBackupExport&&completedRequest.durable_backup_export().explicitly_selected())||
+        (kind==Kind::OrdinaryUntrackBackup&&completedRequest.ordinary_untrack_backup().explicitly_create_backup())||
+        (kind==Kind::OrdinaryUntrackConfirm&&completedRequest.ordinary_untrack_confirm().explicitly_confirmed())||
+        (kind==Kind::LiveFetchPublishPrepare&&completedRequest.live_fetch_publish_prepare().explicitly_review())||
+        (kind==Kind::OrdinaryTrackingPrepare&&completedRequest.ordinary_tracking_prepare().explicitly_review()&&completedRequest.ordinary_tracking_prepare().explicitly_approve_vault())||
+        (kind==Kind::OrdinaryTrackingConfirm&&completedRequest.ordinary_tracking_confirm().explicitly_confirmed())||
+        (kind==Kind::LiveFetchPublishConfirm&&completedRequest.live_fetch_publish_confirm().explicitly_confirmed());
+    const bool requestBound=r.generation()==completedRequest.generation();
+    // A cancel can be requested without changing generation, for example
+    // the explicit Stop action. Its durable receipt is observable but must
+    // never flow through the normal challenge/next-action UI.
+    const bool current=requestBound&&!(cancellationRequested&&explicitMutation)&&
+        (r.generation()==generation_||(kind==Kind::OpenRelatedWorktree&&r.has_repository()));
     if(kind==Kind::AdvancedLog)recordAdvancedLog(finished,r);
+
+    // A request to cancel/navigate is not a rollback. The core preserves
+    // terminal results for explicit mutations, even after cancellation.
+    // Never feed those old responses into current view state or reuse a
+    // prior plan; display a detached, non-actionable receipt instead.
+    QString staleMutationNotice;
+    if(!current){
+        const auto &q=finished.request;
+        const bool boundGeneration=requestBound;
+        const auto uncertain=tr("原操作已结束，但实际写入状态未完整核验。请检查原目标和持久收据，不要自动重试。");
+        if(kind==Kind::DurableRestoreTarget&&q.durable_restore_target().execute()&&q.durable_restore_target().explicitly_selected()){
+            const auto &input=q.durable_restore_target();const auto target=QDir(qs(input.target_parent())).filePath(qs(input.target_leaf()));
+            staleMutationNotice=uncertain+tr("\n原恢复目标：%1").arg(visiblePath(target));
+            if(boundGeneration&&r.has_durable_restore_target()){
+                const auto &v=r.durable_restore_target();
+                if(v.has_query()&&v.query().SerializeAsString()==input.SerializeAsString()&&v.lease()==input.expected_lease()&&qs(v.target_path())==target){
+                    if(v.status()=="published_verified"&&v.destination_created()&&v.destination_verified()&&v.archive_unchanged()&&v.logical_verified()&&v.raw_index_verified())
+                        staleMutationNotice=tr("原恢复任务已经实际创建全新目录，并完成独立回读。\n目标：%1").arg(visiblePath(target));
+                    else if(v.status()=="partial_staging_retained"&&!v.destination_created()&&!v.destination_verified()&&!v.staging_path().empty())
+                        staleMutationNotice=tr("原恢复未发布至最终目标；保留部分暂存目录，不要自动清理或重试。\n目标：%1\n暂存目录：%2").arg(visiblePath(target),visiblePath(qs(v.staging_path())));
+                    else if(v.status()=="published_unverified"&&v.destination_created())
+                        staleMutationNotice=tr("原恢复目录可能已经创建，但未确认完整回读；不要覆盖或重试。\n目标：%1").arg(visiblePath(target));
+                }
+            }
+        }else if(kind==Kind::DurableBackupExport&&q.durable_backup_export().explicitly_selected()){
+            const auto &input=q.durable_backup_export();
+            staleMutationNotice=uncertain+tr("\n原备份文件：%1").arg(visiblePath(qs(input.destination_path())));
+            if(boundGeneration&&r.has_durable_backup_export()){
+                const auto &v=r.durable_backup_export();
+                if(v.has_query()&&v.query().SerializeAsString()==input.SerializeAsString()&&v.status()=="published_verified"&&v.raw_index_verified()&&v.logical_restore_verified())
+                    staleMutationNotice=tr("原备份已实际发布并回读；%1。\n文件：%2").arg(v.source_match_at_readback()?tr("原源状态也已复核"):tr("原源状态最终未确认"),visiblePath(qs(input.destination_path())));
+            }
+        }else if(kind==Kind::OrdinaryUntrackConfirm&&q.ordinary_untrack_confirm().explicitly_confirmed()){
+            const auto &input=q.ordinary_untrack_confirm();
+            staleMutationNotice=uncertain+tr("\n原计划：%1").arg(QString::fromLatin1(QByteArray::fromStdString(input.plan_id()).toHex()));
+            if(boundGeneration&&r.has_ordinary_untrack_confirm()){
+                const auto &v=r.ordinary_untrack_confirm();
+                if(v.tree_id()==input.tree_id()&&v.plan_id()==input.plan_id()&&v.phase()==gitdock::v1::ORDINARY_UNTRACK_PHASE_COMPLETED&&v.durable_backup_verified()&&v.readback_verified()&&v.index_only()&&v.working_file_retained())
+                    staleMutationNotice=tr("原停止跟踪事务已读回确认：索引更新，工作文件保留。不会重放原计划。");
+            }
+        }else if(kind==Kind::OrdinaryUntrackBackup&&q.ordinary_untrack_backup().explicitly_create_backup()){
+            const auto &input=q.ordinary_untrack_backup();
+            if(ordinaryUntrackReview_.tree_id()==input.tree_id()&&ordinaryUntrackReview_.plan_id()==input.plan_id()){
+                ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;
+            }
+            staleMutationNotice=uncertain+tr("\n原备份目录：%1").arg(visiblePath(qs(input.vault_directory())));
+            if(boundGeneration&&r.has_ordinary_untrack_backup()){
+                const auto &v=r.ordinary_untrack_backup();
+                if(v.tree_id()==input.tree_id()&&v.plan_id()==input.plan_id()&&v.vault_directory()==input.vault_directory()&&v.independently_verified())
+                    staleMutationNotice=tr("原持久备份已经创建并独立核验；没有重新授权写入索引。\n目录：%1").arg(visiblePath(qs(input.vault_directory())));
+            }
+        }else if(kind==Kind::OrdinaryTrackingPrepare&&q.ordinary_tracking_prepare().explicitly_review()&&q.ordinary_tracking_prepare().explicitly_approve_vault()){
+            const auto &input=q.ordinary_tracking_prepare();
+            staleMutationNotice=uncertain+tr("\n原远端：%1").arg(qs(input.remote_name()));
+            if(boundGeneration&&r.has_ordinary_tracking_publication()){
+                const auto &v=r.ordinary_tracking_publication();
+                if(v.tree_id()==input.tree_id()&&v.workspace_id()==input.workspace_id()&&v.remote_name()==input.remote_name()&&
+                   (v.expected_old_oid().empty()?v.absence_backed_up():(v.exact_old_ref_backed_up()&&v.fast_forward_verified()))&&
+                   v.plan_ready()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)
+                    staleMutationNotice=tr("原跟踪引用备份和持久收据已创建；旧授权已取消，不会重新启用确认。\n原计划：%1").arg(QString::fromLatin1(QByteArray::fromStdString(v.plan_id()).toHex()));
+            }
+        }else if(kind==Kind::OrdinaryTrackingConfirm&&q.ordinary_tracking_confirm().explicitly_confirmed()){
+            const auto &input=q.ordinary_tracking_confirm();
+            staleMutationNotice=uncertain+tr("\n原计划：%1").arg(QString::fromLatin1(QByteArray::fromStdString(input.plan_id()).toHex()));
+            if(boundGeneration&&r.has_ordinary_tracking_publication()){
+                const auto &v=r.ordinary_tracking_publication();
+                if(v.tree_id()==input.tree_id()&&v.workspace_id()==input.workspace_id()&&v.remote_name()==input.remote_name()&&v.plan_id()==input.plan_id()&&
+                   v.completed()&&!v.unknown()&&v.source_config_head_verified()&&v.receiver_unchanged()&&v.only_tracking_written_by_core()&&v.observed_tracking_oid()==v.candidate_oid()&&
+                   (v.expected_old_oid().empty()?v.absence_backed_up():(v.exact_old_ref_backed_up()&&v.fast_forward_verified())))
+                    staleMutationNotice=tr("原普通仓库跟踪引用已发布并独立核验；不会重放。");
+            }
+        }else if(kind==Kind::LiveFetchPublishPrepare&&q.live_fetch_publish_prepare().explicitly_review()){
+            const auto &input=q.live_fetch_publish_prepare();
+            staleMutationNotice=uncertain;
+            if(boundGeneration&&r.has_live_fetch_publication()){
+                const auto &v=r.live_fetch_publication();
+                if(v.tree_id()==input.tree_id()&&v.workspace_id()==input.workspace_id()&&v.absence_backed_up()&&v.plan_ready()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)
+                    staleMutationNotice=tr("原受控跟踪引用备份和持久收据已创建；旧授权已取消，不会重新启用确认。\n原计划：%1").arg(QString::fromLatin1(QByteArray::fromStdString(v.plan_id()).toHex()));
+            }
+        }else if(kind==Kind::LiveFetchPublishConfirm&&q.live_fetch_publish_confirm().explicitly_confirmed()){
+            const auto &input=q.live_fetch_publish_confirm();
+            staleMutationNotice=uncertain+tr("\n原计划：%1").arg(QString::fromLatin1(QByteArray::fromStdString(input.plan_id()).toHex()));
+            if(boundGeneration&&r.has_live_fetch_publication()){
+                const auto &v=r.live_fetch_publication();
+                if(v.tree_id()==input.tree_id()&&v.workspace_id()==input.workspace_id()&&v.plan_id()==input.plan_id()&&v.completed()&&!v.unknown()&&v.other_source_bytes_unchanged()&&v.receiver_unchanged())
+                    staleMutationNotice=tr("原本地跟踪引用发布已实际完成并核验；不会重放。");
+            }
+        }
+    }
 
     if(current) {
         if(r.has_failure()) {
@@ -1530,6 +1635,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         } else if(kind==Kind::AliasConfig && r.has_alias_config()&&
                   r.alias_config().tree_id()==repo_.tree_id()&&r.alias_config().tree_id()==finished.request.alias_config().tree_id()) {
             if(pages_->currentWidget()==historyPage_)showAliasConfig(r.alias_config());
+        } else if((kind==Kind::OrdinaryTrackingPrepare||kind==Kind::OrdinaryTrackingConfirm||kind==Kind::OrdinaryTrackingRecheck)&&r.has_ordinary_tracking_publication()&&r.ordinary_tracking_publication().tree_id()==repo_.tree_id()){
+            if(pages_->currentWidget()==historyPage_)showOrdinaryTrackingPublication(r.ordinary_tracking_publication(),finished.request);
         } else if((kind==Kind::LiveFetchPublishPrepare||kind==Kind::LiveFetchPublishConfirm||kind==Kind::LiveFetchPublishRecheck)&&r.has_live_fetch_publication()&&r.live_fetch_publication().tree_id()==repo_.tree_id()){
             if(pages_->currentWidget()==historyPage_)showLiveFetchPublication(r.live_fetch_publication(),finished.request);
         } else if(kind==Kind::LiveFetchPreview&&r.has_live_fetch_observation()&&r.live_fetch_observation().tree_id()==repo_.tree_id()&&r.live_fetch_observation().tree_id()==finished.request.live_fetch_preview().tree_id()&&r.live_fetch_observation().remote_name()==finished.request.live_fetch_preview().remote_name()&&r.live_fetch_observation().workspace_id()==finished.request.live_fetch_preview().workspace_id()){
@@ -1621,6 +1728,11 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(pages_->currentWidget()==historyPage_)showWorktreeAddReview(r.worktree_add_review());
         } else if(kind==Kind::OpenRelatedWorktree&&r.has_repository()){
             if(r.repository().common_dir()!=repo_.common_dir()){offline(tr("工作树公共库响应不一致"));return;}
+            // Related-worktree open constructs a new core Context too.
+            // Do not carry a previous ordinary authorization/selection back
+            // if the user switches away and later returns to the same tree.
+            ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;ordinaryStageIntent_.reset();
+            ordinaryFileInput_.Clear();ordinaryStashOid_.clear();ordinaryApplySelected_=false;
             authorizedPath_=qs(r.repository().root());commitMessageDraft_.clear();listedDetailOid_.clear();more_=false;indexId_=0;indexScope_.clear();model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();showRepository(r.repository());
         } else if(kind==Kind::ComponentDiagnostic&&r.has_component_diagnostic()&&r.component_diagnostic().screen()==finished.request.component_diagnostic().screen()&&r.component_diagnostic().tree_id()==finished.request.component_diagnostic().tree_id()){
             if(componentSourcePage_==pages_->currentWidget()&&r.component_diagnostic().tree_id()==(hasRepo_?repo_.tree_id():std::string()))showInternalComponent(r.component_diagnostic());
@@ -2118,12 +2230,18 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         if((kind==Kind::Preview||kind==Kind::StagedPreview||kind==Kind::UnstageDraft||kind==Kind::UnstageRecheck)&&pages_->currentWidget()==previewPage_)
             previewStatus_->setText(tr("查询已取消，旧结果未应用。"));
     }
+    if(!staleMutationNotice.isEmpty()){
+        // Detached receipt must survive newer navigation and must never
+        // dispatch a follow-up action or resurrect an obsolete plan.
+        QMessageBox notice(QMessageBox::Information,tr("原写入任务结果"),staleMutationNotice,QMessageBox::Close,this);
+        notice.setTextFormat(Qt::PlainText);notice.exec();
+    }
     if(!active_ && pending_) {auto job=std::move(*pending_);pending_.reset();dispatch(std::move(job));}
     if(!active_&&recoveryAutoPending_){recoveryAutoPending_=false;if(hasRepo_&&pages_->currentWidget()==historyPage_)queryRecoveryLive();}
     updateControls();
 }
 void MainWindow::offline(const QString &message) {
-    ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;
+    ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;ordinaryStageIntent_.reset();
     ordinaryFileInput_.Clear();ordinaryStashOid_.clear();ordinaryApplySelected_=false;
     for(auto &session:querySessions_)if(!session.finished){session.finished=true;session.error=tr("核心离线，未收到进程退出结果。");}
     ignoreEditorState_.Clear();ignoreEditorDraft_.Clear();fileOperationState_.Clear();fileOperationOriginal_.Clear();recoveryLabSnapshot_.Clear();recoveryAutoPending_=false;recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;

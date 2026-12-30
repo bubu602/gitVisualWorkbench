@@ -156,15 +156,34 @@ mod native{
             for (root,id,mount) in &self.roots{let d=crate::worktree_capture::open_root(root)?;if dir_id(&d)?!=*id||crate::worktree_capture::dir_mount(&d)?!=*mount{return Err(changed());}}
             if absent{check_absent(&self.dir,&self.leaf,c)?;}Ok(())
         }
+        fn current_stamp(&self)->Result<[i64;4]>{
+            let m=self.dir.try_clone().map_err(|_|changed())?.into_std_file().metadata().map_err(|_|changed())?;
+            if dir_id(&self.dir)?!=self.id{return Err(changed());}
+            Ok([m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()])
+        }
+        fn require_stamp(&self,expected:[i64;4])->Result<()>{
+            if self.current_stamp()?!=expected{return Err(changed());}Ok(())
+        }
         pub(crate) fn publish(&self,private:&Path,expected:&Catalog,c:&Cancel,before_publish:impl FnOnce()->Result<()>)->Result<Publication>{
             self.recheck(c,true)?;
+            // No own entries have been created yet: exact preview-time
+            // parent stamp must still hold after the private reconstruction.
+            self.require_stamp(self.stamp)?;
             let mut nonce=[0u8;16];std::fs::File::open("/dev/urandom").map_err(|_|failed())?.read_exact(&mut nonce).map_err(|_|failed())?;
             let stage=format!(".gitdock-restore-{}",hex(&nonce));
+            // Recheck just before allocating the unique sibling. The
+            // directory's own creation necessarily changes the parent stamp.
+            self.require_stamp(self.stamp)?;check_cancel(c)?;
             self.dir.create_dir_with(&stage,DirBuilder::new().mode(0o700)).map_err(|_|failed())?;
             let stage_path=self.parent.join(&stage).to_string_lossy().into_owned();
             // From this point, all failures preserve the allocated staging
             // directory. Report it explicitly; never recursively delete it.
             let prepared=(||{
+                // Copying nested entries changes the staging tree, not its
+                // parent. Reject any later unrelated parent changes as well
+                // as a late target occupation. Kernel no-replace remains
+                // the final guard against a concurrent target creator.
+                let stage_parent_stamp=self.current_stamp()?;
                 let md=self.dir.symlink_metadata(&stage).map_err(|_|changed())?;if !md.is_dir(){return Err(changed());}
                 let stage_id=cap_id(&md);let dst=safe_dir(&self.dir,&stage,stage_id,self.mount)?;owner_safe(&dst)?;
                 let src=crate::worktree_capture::open_root(private)?;let src_mount=crate::worktree_capture::dir_mount(&src)?;
@@ -175,6 +194,7 @@ mod native{
                 if &observed!=expected{return Err(changed());}
                 before_publish()?;self.recheck(c,true)?;
                 check_final_name(&self.dir,&stage,stage_id)?;
+                self.require_stamp(stage_parent_stamp)?;
                 check_cancel(c)?;
                 let old=CString::new(stage.as_bytes()).map_err(|_|invalid())?;let new=CString::new(self.leaf.as_bytes()).map_err(|_|invalid())?;
                 let rc=unsafe{libc::syscall(libc::SYS_renameat2,self.dir.as_raw_fd(),old.as_ptr(),self.dir.as_raw_fd(),new.as_ptr(),libc::RENAME_NOREPLACE)};
@@ -229,4 +249,44 @@ mod tests{
         assert!(!p.created&&!p.verified);assert_eq!(std::fs::read(final_path.join("sentinel")).unwrap(),b"external");
         assert_eq!(std::fs::read(Path::new(&p.staging_path).join("data")).unwrap(),b"verified content");
     }
+    #[test]
+    fn changed_parent_before_staging_refuses_without_allocating(){
+        let source=tempfile::tempdir().unwrap();let private=tempfile::tempdir().unwrap();let out=tempfile::tempdir().unwrap();
+        let arc=source.path().join("backup.gda");std::fs::write(&arc,b"fixture").unwrap();std::fs::write(private.path().join("data"),b"verified content").unwrap();
+        let parent=out.path().canonicalize().unwrap();let (_tx,c)=tokio::sync::watch::channel(false);
+        let dest=DirectoryDestination::prepare(parent.to_str().unwrap(),"restored",&[source.path().to_path_buf()],arc.to_str().unwrap(),&c).unwrap();
+        let cat=catalog(private.path(),&c).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(parent.join("unrelated"),b"external").unwrap();
+        assert!(dest.publish(private.path(),&cat,&c,||Ok(())).is_err());
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(),1);
+        assert_eq!(std::fs::read(parent.join("unrelated")).unwrap(),b"external");
+    }
+    #[test]
+    fn late_unrelated_parent_change_preserves_only_verified_staging(){
+        let source=tempfile::tempdir().unwrap();let private=tempfile::tempdir().unwrap();let out=tempfile::tempdir().unwrap();
+        let arc=source.path().join("backup.gda");std::fs::write(&arc,b"fixture").unwrap();std::fs::write(private.path().join("data"),b"verified content").unwrap();
+        let parent=out.path().canonicalize().unwrap();let (_tx,c)=tokio::sync::watch::channel(false);
+        let dest=DirectoryDestination::prepare(parent.to_str().unwrap(),"restored",&[source.path().to_path_buf()],arc.to_str().unwrap(),&c).unwrap();
+        let cat=catalog(private.path(),&c).unwrap();
+        let p=dest.publish(private.path(),&cat,&c,||{
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::fs::write(parent.join("unrelated"),b"external").unwrap();Ok(())
+        }).unwrap();
+        assert!(!p.created&&!p.verified&&!parent.join("restored").exists());
+        assert_eq!(std::fs::read(parent.join("unrelated")).unwrap(),b"external");
+        assert_eq!(std::fs::read(Path::new(&p.staging_path).join("data")).unwrap(),b"verified content");
+    }
+    #[test]
+    fn cancel_after_staging_reports_preserved_path_without_publication(){
+        let source=tempfile::tempdir().unwrap();let private=tempfile::tempdir().unwrap();let out=tempfile::tempdir().unwrap();
+        let arc=source.path().join("backup.gda");std::fs::write(&arc,b"fixture").unwrap();std::fs::write(private.path().join("data"),b"verified content").unwrap();
+        let parent=out.path().canonicalize().unwrap();let (tx,c)=tokio::sync::watch::channel(false);
+        let dest=DirectoryDestination::prepare(parent.to_str().unwrap(),"restored",&[source.path().to_path_buf()],arc.to_str().unwrap(),&c).unwrap();
+        let cat=catalog(private.path(),&c).unwrap();
+        let p=dest.publish(private.path(),&cat,&c,||{tx.send(true).unwrap();Ok(())}).unwrap();
+        assert!(!p.created&&!p.verified&&!parent.join("restored").exists());
+        assert_eq!(std::fs::read(Path::new(&p.staging_path).join("data")).unwrap(),b"verified content");
+    }
+
 }

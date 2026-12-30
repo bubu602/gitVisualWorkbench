@@ -15,6 +15,9 @@ void MainWindow::queryOrdinaryUntrack(bool fresh){
     connect(consent,&QCheckBox::toggled,&dialog,[&](bool){update();});connect(path,&QLineEdit::textChanged,&dialog,[&](const QString &){update();});connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *close=button(tr("取消"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||!consent->isChecked())return;
+    // A fresh review retires any earlier authorization even if the new
+    // request fails, is canceled, or returns stale.
+    ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;
     leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_ordinary_untrack_review();v->set_tree_id(tree);auto b=path->text().toUtf8();v->set_path_key(b.constData(),size_t(b.size()));v->set_explicitly_read_selected(true);queue({Kind::OrdinaryUntrackReview,std::move(q)});
 }
 void MainWindow::showOrdinaryUntrackReview(const gitdock::v1::OrdinaryUntrackReview &review){

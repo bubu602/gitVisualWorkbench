@@ -1,0 +1,10 @@
+{
+  "schema": "gitdock-native-candidate-build-v1",
+  "candidate": "@GITDOCK_CANDIDATE_COMMIT@",
+  "project_version": "@PROJECT_VERSION@",
+  "native_system": "@CMAKE_SYSTEM_NAME@",
+  "native_processor": "@CMAKE_SYSTEM_PROCESSOR@",
+  "compiled_git_sha256": "@_candidate_pin@",
+  "formal_release_approved_at_packaging": false,
+  "requires_independent_native_signature_and_v3_acceptance": true
+}

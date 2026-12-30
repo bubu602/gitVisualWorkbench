@@ -100,3 +100,29 @@ fn ordinary_untrack_pinned_divergence_lock_backup_and_stale_refuse(){
     std::fs::write(path.join(b.backup_relative_path),b"fixture damaged backup").unwrap();
     let before=snapshot(dir);assert!(matches!(c.call(confirm),Reply::Failure(_)));assert_unchanged(&before,dir);
 }
+
+#[cfg(target_os="linux")]
+#[test]
+fn ordinary_untrack_failed_new_review_retires_prior_backed_up_confirmation(){
+    if option_env!("GITDOCK_OWNED_GIT_SHA256").unwrap_or("").is_empty(){return;}
+    for fmt in ["sha1","sha256"]{
+        let d=fixture(fmt);let dir=d.path();let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let Reply::OrdinaryUntrackReview(v)=c.call(Action::OrdinaryUntrackReview(OrdinaryUntrackReviewQuery{
+            tree_id:repo.tree_id.clone(),path_key:b"selected.txt".to_vec(),explicitly_read_selected:true}))else{panic!("review")};
+        let vault=private_vault();let path=vault.path().canonicalize().unwrap();
+        let Reply::OrdinaryUntrackBackup(b)=c.call(Action::OrdinaryUntrackBackup(OrdinaryUntrackBackupQuery{
+            tree_id:repo.tree_id.clone(),plan_id:v.plan_id.clone(),vault_directory:path.to_str().unwrap().into(),
+            explicitly_create_backup:true,explicitly_recheck_selected:true}))else{panic!("backup")};
+        let before=snapshot(dir);
+        // A new review fails, but must still retire the old authority.
+        assert!(matches!(c.call(Action::OrdinaryUntrackReview(OrdinaryUntrackReviewQuery{
+            tree_id:repo.tree_id.clone(),path_key:b"not-in-index".to_vec(),explicitly_read_selected:true})),Reply::Failure(_)));
+        let response=c.call(Action::OrdinaryUntrackConfirm(OrdinaryUntrackConfirmQuery{
+            tree_id:repo.tree_id.clone(),plan_id:v.plan_id.clone(),receipt_digest:b.receipt_digest,
+            challenge:b.challenge,explicitly_confirmed:true,explicitly_recheck_selected:true}));
+        assert!(matches!(response,Reply::Failure(f)if f.code==ErrorCode::StaleContext as i32));
+        assert_unchanged(&before,dir);
+        assert!(path.join(b.backup_relative_path).is_file());
+    }
+}

@@ -1,0 +1,28 @@
+# Invoked at configure, before the build and before generating the installed
+# package. No source mutation, no implied signature or release authority.
+if(NOT DEFINED SOURCE_DIR OR NOT DEFINED GIT_EXE OR NOT DEFINED EXACT_COMMIT)
+    message(FATAL_ERROR "Candidate source guard arguments missing")
+endif()
+string(LENGTH "${EXACT_COMMIT}" _commit_len)
+if(NOT ( _commit_len EQUAL 40 OR _commit_len EQUAL 64) OR NOT EXACT_COMMIT MATCHES "^[0-9a-f]+$")
+    message(FATAL_ERROR "Candidate requires a complete lowercase Git commit ID")
+endif()
+execute_process(COMMAND "${GIT_EXE}" -C "${SOURCE_DIR}" rev-parse HEAD
+    RESULT_VARIABLE _head_status OUTPUT_VARIABLE _head OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT _head_status EQUAL 0 OR NOT _head STREQUAL EXACT_COMMIT)
+    message(FATAL_ERROR "Candidate checkout differs from the exact selected commit")
+endif()
+execute_process(COMMAND "${GIT_EXE}" --no-optional-locks -C "${SOURCE_DIR}" status --porcelain=v1 --untracked-files=normal
+    RESULT_VARIABLE _status_code OUTPUT_VARIABLE _status OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT _status_code EQUAL 0 OR NOT _status STREQUAL "")
+    message(FATAL_ERROR "Candidate source must remain clean; tracked or non-ignored untracked changes found")
+endif()
+if(DEFINED TRUSTED_GIT AND NOT TRUSTED_GIT STREQUAL "")
+    if(NOT IS_ABSOLUTE "${TRUSTED_GIT}" OR NOT EXISTS "${TRUSTED_GIT}" OR IS_DIRECTORY "${TRUSTED_GIT}" OR IS_SYMLINK "${TRUSTED_GIT}")
+        message(FATAL_ERROR "Candidate's approved Git executable changed or is not one regular direct file")
+    endif()
+    file(SHA256 "${TRUSTED_GIT}" _sha)
+    if(NOT _sha STREQUAL TRUSTED_GIT_SHA)
+        message(FATAL_ERROR "Candidate's approved native Git executable hash differs")
+    endif()
+endif()

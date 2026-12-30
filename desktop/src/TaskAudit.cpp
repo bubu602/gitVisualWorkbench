@@ -143,7 +143,75 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
     if(q.has_failure()){
         const auto code=static_cast<int>(q.failure().code());r->error=code>=0&&code<=12?code:0;
         r->state=q.failure().code()==gitdock::v1::CANCELED?Canceled:Failed;
-    }else r->state=q.result_case()==gitdock::v1::Response::RESULT_NOT_SET?Unknown:Completed;
+    }else {
+        // A delivered protobuf response is not necessarily a verified Git
+        // outcome. Retain only a typed terminal state and the approved hashed
+        // scope; never persist paths, challenges, payloads or native output.
+        using R=gitdock::v1::Request;
+        const auto sameTree=[&](const std::string &tree){return !tree.empty()&&scope(tree)==r->tree;};
+        r->state=Unknown;
+        switch(r->action){
+        case R::kDurableBackupExport:
+            if(q.has_durable_backup_export()){
+                const auto &v=q.durable_backup_export();
+                if(v.has_query()&&sameTree(v.query().tree_id())&&v.status()=="published_verified"&&v.raw_index_verified()&&v.logical_restore_verified())r->state=Completed;
+            }break;
+        case R::kDurableRestoreTarget:
+            if(q.has_durable_restore_target()){
+                const auto &v=q.durable_restore_target();
+                if(v.has_query()&&v.query().has_backup()&&sameTree(v.query().backup().tree_id())){
+                    if(!v.query().execute()&&v.status()=="ready"&&!v.destination_created()&&v.logical_verified()&&v.raw_index_verified())r->state=Completed;
+                    else if(v.query().execute()&&v.status()=="published_verified"&&v.destination_created()&&v.destination_verified()&&v.logical_verified()&&v.raw_index_verified()&&v.archive_unchanged())r->state=Completed;
+                }
+            }break;
+        case R::kOrdinaryUntrackBackup:
+            if(q.has_ordinary_untrack_backup()){
+                const auto &v=q.ordinary_untrack_backup();
+                if(sameTree(v.tree_id())&&v.independently_verified()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)r->state=Completed;
+            }break;
+        case R::kOrdinaryUntrackConfirm:
+        case R::kOrdinaryUntrackStatus:
+            if((r->action==R::kOrdinaryUntrackConfirm&&q.has_ordinary_untrack_confirm())||
+               (r->action==R::kOrdinaryUntrackStatus&&q.has_ordinary_untrack_status())){
+                const auto &v=r->action==R::kOrdinaryUntrackConfirm?q.ordinary_untrack_confirm():q.ordinary_untrack_status();
+                if(sameTree(v.tree_id())&&v.plan_id().size()==32){
+                    if(v.phase()==gitdock::v1::ORDINARY_UNTRACK_PHASE_COMPLETED&&v.durable_backup_verified()&&v.readback_verified()&&v.working_file_retained()&&v.index_only())r->state=Completed;
+                    else if(v.phase()==gitdock::v1::ORDINARY_UNTRACK_PHASE_REFUSED)r->state=Failed;
+                }
+            }break;
+        case R::kLiveFetchPublishPrepare:
+        case R::kLiveFetchPublishConfirm:
+        case R::kLiveFetchPublishRecheck:
+            if(q.has_live_fetch_publication()){
+                const auto &v=q.live_fetch_publication();
+                if(sameTree(v.tree_id())&&v.plan_id().size()==32&&!v.unknown()){
+                    if(r->action==R::kLiveFetchPublishPrepare&&v.plan_ready()&&v.absence_backed_up()&&v.receipt_digest().size()==32)r->state=Completed;
+                    else if(r->action!=R::kLiveFetchPublishPrepare&&v.completed()&&v.other_source_bytes_unchanged()&&v.receiver_unchanged()&&v.observed_tracking_oid()==v.candidate_oid()&&!v.candidate_oid().empty())r->state=Completed;
+                }
+            }break;
+        case R::kOrdinaryTrackingPrepare:
+        case R::kOrdinaryTrackingConfirm:
+        case R::kOrdinaryTrackingRecheck:
+            if(q.has_ordinary_tracking_publication()){
+                const auto &v=q.ordinary_tracking_publication();
+                const bool backedUp=v.expected_old_oid().empty()?v.absence_backed_up():
+                    (v.exact_old_ref_backed_up()&&v.fast_forward_verified()&&v.expected_old_oid().size()==v.candidate_oid().size());
+                if(sameTree(v.tree_id())&&v.plan_id().size()==32&&!v.unknown()&&backedUp){
+                    if(r->action==R::kOrdinaryTrackingPrepare&&v.plan_ready()&&v.receipt_digest().size()==32)r->state=Completed;
+                    else if(r->action!=R::kOrdinaryTrackingPrepare&&v.completed()&&v.source_config_head_verified()&&v.receiver_unchanged()&&v.only_tracking_written_by_core()&&v.observed_tracking_oid()==v.candidate_oid()&&!v.candidate_oid().empty())r->state=Completed;
+                }
+            }break;
+        case R::kAdvancedLog:
+            if(q.has_advanced_log()){
+                const auto &v=q.advanced_log();
+                if(sameTree(v.tree_id())&&v.has_exit_code()){
+                    if(v.exit_code()==0&&v.status()=="exited_ok")r->state=Completed;
+                    else if(v.exit_code()!=0&&v.status()=="exited_nonzero")r->state=Failed;
+                }
+            }break;
+        default:r->state=q.result_case()==gitdock::v1::Response::RESULT_NOT_SET?Unknown:Completed;break;
+        }
+    }
     pending_.remove(q.request_id());persist(*r);
 }
 QVector<TaskAudit::Record> TaskAudit::records() const{
@@ -163,10 +231,17 @@ QString TaskAudit::actionName(int n){
     switch(n){case R::kOpen:return tr("打开可信仓库");case R::kHistory:return tr("查询提交历史");case R::kDetail:return tr("查询提交详情");
         case R::kStaged:return tr("读取暂存区");case R::kCommitReview:return tr("提交复核（只读）");case R::kUnstageRecheck:return tr("索引重新检查");
         case R::kBackupInspect:return tr("本地备份内容核验");case R::kBackupRestorePrecheck:return tr("恢复目录预检查");
-        case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");default:return fixedAction(n);}
+        case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");
+        case R::kAdvancedLog:return tr("高级只读日志查询");
+        case R::kDurableBackupExport:return tr("持久备份发布");case R::kDurableRestoreTarget:return tr("新目录恢复核验");
+        case R::kOrdinaryUntrackBackup:return tr("停止跟踪持久备份");case R::kOrdinaryUntrackConfirm:return tr("停止跟踪确认");case R::kOrdinaryUntrackStatus:return tr("停止跟踪结果复核");
+        case R::kLiveFetchPublishPrepare:case R::kOrdinaryTrackingPrepare:return tr("跟踪引用备份复核");
+        case R::kLiveFetchPublishConfirm:case R::kOrdinaryTrackingConfirm:return tr("跟踪引用发布确认");
+        case R::kLiveFetchPublishRecheck:case R::kOrdinaryTrackingRecheck:return tr("跟踪引用结果复核");
+        default:return fixedAction(n);}
 }
 QString TaskAudit::stateName(int n){
-    switch(n){case Submitted:return tr("已提交");case CancelRequested:return tr("已请求取消");case Completed:return tr("查询完成");case Failed:return tr("查询失败");
+    switch(n){case Submitted:return tr("已提交");case CancelRequested:return tr("已请求取消");case Completed:return tr("请求完成");case Failed:return tr("请求失败");
         case Canceled:return tr("查询已取消");case Unknown:return tr("结果未核实");default:return tr("未核实");}
 }
 QString TaskAudit::redacted(const Record &r){
@@ -175,7 +250,7 @@ QString TaskAudit::redacted(const Record &r){
 }
 void TaskAudit::showDialog(QWidget *parent,const std::function<void()> &recheck,const std::function<void(const QString &,const QString &)> &ownedRecheck){
     QDialog dialog(parent);dialog.setWindowTitle(tr("任务与操作日志"));dialog.resize(960,600);
-    auto *l=new QVBoxLayout(&dialog);auto *note=new QLabel(tr("真实核心查询记录。仅保留操作类型、范围标识、时间及状态；不会记录路径、参数或 Git 输出。"),&dialog);
+    auto *l=new QVBoxLayout(&dialog);auto *note=new QLabel(tr("真实核心请求记录。仅保留操作类型、范围标识、时间及已观察状态；不会记录路径、参数或 Git 输出。"),&dialog);
     note->setWordWrap(true);l->addWidget(note);
     auto *filters=new QHBoxLayout;auto *scopeFilter=new QComboBox(&dialog);auto *stateFilter=new QComboBox(&dialog);
     scopeFilter->addItem(tr("所有已观察范围"),"");for(const auto &r:records())if(scopeFilter->findData(r.repository)<0)scopeFilter->addItem(shortScope(r.repository),r.repository);
@@ -209,7 +284,7 @@ void TaskAudit::showDialog(QWidget *parent,const std::function<void()> &recheck,
     QObject::connect(stateFilter,qOverload<int>(&QComboBox::currentIndexChanged),&dialog,[&](int){refresh();});
     QObject::connect(table,&QTableWidget::itemSelectionChanged,&dialog,refreshDetail);
     QObject::connect(copy,&QPushButton::clicked,&dialog,[&]{if(auto r=selection())QApplication::clipboard()->setText(redacted(*r));});
-    QObject::connect(undo,&QPushButton::clicked,&dialog,[&]{QMessageBox::information(&dialog,tr("撤销策略"),tr("这是一条实际只读查询记录，不存在可撤销的 Git 写入。没有备份与已验证写入证据时，不提供一键恢复或重放。"));});
+    QObject::connect(undo,&QPushButton::clicked,&dialog,[&]{QMessageBox::information(&dialog,tr("撤销策略"),tr("这条脱敏记录不提供执行授权。只读查询无需撤销；若涉及持久备份或受限写入，请使用对应任务的独立核验与备份恢复入口。不会自动恢复或重放。"));});
     bool check=false;QObject::connect(lock,&QPushButton::clicked,&dialog,[&]{auto r=selection();if(!tree_.isEmpty()&&(!r||r->tree==tree_)){check=true;dialog.accept();}});
     QObject::connect(retention,&QPushButton::clicked,&dialog,[&]{const bool enabled=retentionEnabled();
         if(QMessageBox::question(&dialog,tr("本地日志保存"),enabled?tr("停止持久化并清除此前保存的脱敏历史？当前会话记录仍在内存中。"):

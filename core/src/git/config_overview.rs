@@ -79,7 +79,10 @@ pub(super) struct LiveFetchPrepared{
 }
 pub(super) struct LivePublicationOffer{fetch:Arc<LiveFetchPrepared>,challenge:[u8;32]}
 pub(super) struct LivePublicationPlan{offer:Arc<LivePublicationOffer>,plan:crate::pb::LiveFetchPublication}
+pub(super) struct OrdinaryPublicationPlan{offer:Arc<LivePublicationOffer>,plan:crate::pb::OrdinaryTrackingPublication}
 impl Context{
+    pub fn discard_ordinary_offer(&mut self){self.ordinary_offer=None;}
+    pub fn discard_ordinary_plan(&mut self){self.ordinary_plan=None;}
     pub fn discard_publication_offer(&mut self){self.live_publication_offer=None;}
     pub fn discard_publication_plan(&mut self){self.live_publication_plan=None;}
     pub fn discard_live_remote(&mut self){self.live_remote=None;}
@@ -110,6 +113,38 @@ fn live_endpoint(raw:&[u8],name:&str)->Result<String>{
         }
     }
     url.ok_or_else(refused)
+}
+// This is an allowlist, not a general effective config parser. Ordinary
+// publication avoids reflogs by requiring explicitly disabled reflogs; it
+// never edits the source config to make a repository eligible.
+fn ordinary_profile(raw:&[u8],name:&str,workspace:&str,format:&str)->Result<()>{
+    let refused=||failure(ErrorCode::Unsupported,"普通仓库跟踪发布仅支持唯一直接受控远端、文件引用布局和明确关闭 reflog 的安全配置");
+    if !review_remote_name(name)||workspace.len()!=16||!workspace.bytes().all(|b|b.is_ascii_alphanumeric()){return Err(refused());}
+    let url=format!("file:///tmp/gitdock-owned-remote-{workspace}/receiver.git");
+    let mapping=format!("+refs/heads/*:refs/remotes/{name}/*");
+    let prefix=format!("remote.{name}.");
+    let mut seen=std::collections::HashSet::new();
+    for (k,v) in records(raw)?{
+        if !seen.insert(k){return Err(refused());}
+        let allowed=match k{
+            b"core.repositoryformatversion"=>v==if format=="sha256"{b"1"}else{b"0"},
+            b"core.filemode"=>matches!(v,b"true"|b"false"),
+            b"core.bare"=>v==b"false",
+            b"core.logallrefupdates"=>v==b"false",
+            b"extensions.objectformat"=>format=="sha256"&&v==b"sha256",
+            b"user.name"|b"user.email"=>!v.is_empty()&&v.len()<=512&&!v.iter().any(|b|b.is_ascii_control()),
+            b"branch.main.remote"=>v==name.as_bytes(),
+            b"branch.main.merge"=>v==b"refs/heads/main",
+            _=>match k.strip_prefix(prefix.as_bytes()){Some(b"url")=>v==url.as_bytes(),Some(b"fetch")=>v==mapping.as_bytes(),_=>false},
+        };
+        if !allowed{return Err(refused());}
+    }
+    let url_key=format!("{prefix}url");let fetch_key=format!("{prefix}fetch");
+    for key in [b"core.repositoryformatversion".as_slice(),b"core.bare",b"core.logallrefupdates",url_key.as_bytes(),fetch_key.as_bytes()]{
+        if !seen.contains(key){return Err(refused());}
+    }
+    if format=="sha256"&&!seen.contains(b"extensions.objectformat".as_slice())||seen.contains(b"branch.main.remote".as_slice())!=seen.contains(b"branch.main.merge".as_slice()){return Err(refused());}
+    Ok(())
 }
 impl Git{
     pub(super) async fn direct_config_records(&self,ctx:&Context,q:&LocalConfigQuery,cancel:&Cancel)->Result<Vec<u8>>{
@@ -214,15 +249,21 @@ impl Git{
         for path in local.entries.keys(){if !remote.entries.contains_key(path){removed+=1;}}
         // This offer is not write authority. Only the exact normal source
         // under the same durable enrollment can receive a publication plan.
-        ctx.discard_publication_offer();
-        let mut publication_challenge=vec![];
+        ctx.discard_publication_offer();ctx.discard_ordinary_offer();
+        let mut publication_challenge=vec![];let mut ordinary_publication_challenge=vec![];
         if q.remote_name=="owned"&&p.local==p.remote&&ctx.repo.root==format!("/tmp/gitdock-owned-remote-{}/source",q.workspace_id){
             let challenge=live_challenge()?;publication_challenge=challenge.to_vec();
             ctx.live_publication_offer=Some(Arc::new(LivePublicationOffer{fetch:p.clone(),challenge}));
+        }else if p.local==p.remote&&!ctx.repo.bare&&!ctx.repo.shallow&&ctx.head_ref_raw=="refs/heads/main"{
+            let raw=Box::pin(self.direct_config_records(ctx,&LocalConfigQuery{tree_id:q.tree_id.clone()},&cancel)).await?;
+            if ordinary_profile(&raw,&q.remote_name,&q.workspace_id,&ctx.repo.object_format).is_ok(){
+                let challenge=live_challenge()?;ordinary_publication_challenge=challenge.to_vec();
+                ctx.ordinary_offer=Some(Arc::new(LivePublicationOffer{fetch:p.clone(),challenge}));
+            }
         }
         Ok(crate::pb::LiveFetchObservation{tree_id:q.tree_id.clone(),remote_name:q.remote_name.clone(),workspace_id:q.workspace_id.clone(),object_format:ctx.repo.object_format.clone(),
             remote_oid:p.remote.clone(),local_oid:p.local.clone(),remote_tree_oid:remote.tree,local_tree_oid:local.tree,remote_author:remote.author,local_author:local.author,
-            author_same:remote.author_identity==local.author_identity,added,removed,modified,unchanged,pack_bytes:fetched.pack_bytes,private_receiver_verified:true,source_config_unchanged:true,source_head_unchanged:true,network_used:false,publication_challenge})
+            author_same:remote.author_identity==local.author_identity,added,removed,modified,unchanged,pack_bytes:fetched.pack_bytes,private_receiver_verified:true,source_config_unchanged:true,source_head_unchanged:true,network_used:false,publication_challenge,ordinary_publication_challenge})
     }
     pub async fn live_fetch_publish_prepare(&self,ctx:&mut Context,q:&crate::pb::LiveFetchPublishPrepare,cancel:Cancel)->Result<crate::pb::LiveFetchPublication>{
         if !q.explicitly_review||q.challenge.len()!=32{return Err(invalid());}
@@ -250,6 +291,51 @@ impl Git{
         if q.plan_id.len()!=32{return Err(invalid());}direct_context(ctx,&q.tree_id)?;
         if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(failure(ErrorCode::StaleContext,"源仓库身份已变化"));}
         crate::owned_remote::publication_recheck(self.exe.clone(),ctx.repo.root.clone(),q,cancel).await
+    }
+    async fn ordinary_pack(&self,ctx:&Context,oid:&str,c:&Cancel)->Result<Vec<u8>>{
+        crate::owned_remote::LiveTarget::check_install(self.exe.clone()).await?;
+        Box::pin(self.verify_staged_head(ctx,c)).await?;
+        let view=self.private_object_view(ctx,c).await?;let args=["pack-objects".into(),"--stdout".into(),"--revs".into()];
+        let (code,pack)=self.run_child(self.command(Some(view.path()),&args),Some(format!("{oid}\n").into_bytes()),c.clone(),Duration::from_secs(20),true,None,4*1024*1024).await?;
+        if code!=Some(0)||!pack.starts_with(b"PACK"){return Err(unsupported());}
+        crate::owned_remote::LiveTarget::check_install(self.exe.clone()).await?;
+        Box::pin(self.verify_staged_head(ctx,c)).await?;Ok(pack)
+    }
+    async fn ordinary_source_profile(&self,ctx:&Context,tree:&str,remote:&str,workspace:&str,c:&Cancel)->Result<()>{
+        crate::owned_remote::LiveTarget::check_install(self.exe.clone()).await?;
+        direct_context(ctx,tree)?;
+        if ctx.repo.bare||ctx.repo.shallow||ctx.head_ref_raw!="refs/heads/main"||ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(unsupported());}
+        let raw=Box::pin(self.direct_config_records(ctx,&LocalConfigQuery{tree_id:tree.into()},c)).await?;
+        ordinary_profile(&raw,remote,workspace,&ctx.repo.object_format)
+    }
+    pub async fn ordinary_tracking_prepare(&self,ctx:&mut Context,q:&crate::pb::OrdinaryTrackingPrepare,cancel:Cancel)->Result<crate::pb::OrdinaryTrackingPublication>{
+        if !q.explicitly_review||!q.explicitly_approve_vault||q.challenge.len()!=32{return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"普通跟踪发布预核验已失效，请重新读取");
+        let offer=ctx.ordinary_offer.as_ref().filter(|p|p.challenge==q.challenge.as_slice()&&p.fetch.live.tree==q.tree_id&&p.fetch.live.name==q.remote_name&&p.fetch.live.target.workspace_id()==q.workspace_id).ok_or_else(stale)?.clone();
+        self.ordinary_source_profile(ctx,&q.tree_id,&q.remote_name,&q.workspace_id,&cancel).await?;
+        let digest=Sha256::digest(offer.fetch.live.config.bytes()?).into();
+        let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        let pack=Box::pin(self.ordinary_pack(ctx,&offer.fetch.local,&cancel)).await?;
+        let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        let mut plan=crate::owned_remote::ordinary_tracking_prepare(self.exe.clone(),ctx.repo.root.clone(),q.workspace_id.clone(),q.remote_name.clone(),offer.fetch.remote.clone(),digest,pack,cancel.clone()).await?;
+        plan.tree_id=q.tree_id.clone();
+        let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        ctx.ordinary_plan=Some(Arc::new(OrdinaryPublicationPlan{offer,plan:plan.clone()}));Ok(plan)
+    }
+    pub async fn ordinary_tracking_confirm(&self,ctx:&Context,q:crate::pb::OrdinaryTrackingConfirm,cancel:Cancel)->Result<crate::pb::OrdinaryTrackingPublication>{
+        if !q.explicitly_confirmed||q.challenge.len()!=32||q.plan_id.len()!=32||q.receipt_digest.len()!=32{return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"普通跟踪发布确认已失效；不会重放");
+        let p=ctx.ordinary_plan.as_ref().filter(|p|p.plan.tree_id==q.tree_id&&p.plan.workspace_id==q.workspace_id&&p.plan.remote_name==q.remote_name&&p.plan.plan_id==q.plan_id&&p.plan.receipt_digest==q.receipt_digest&&p.plan.challenge==q.challenge).ok_or_else(stale)?.clone();
+        self.ordinary_source_profile(ctx,&q.tree_id,&q.remote_name,&q.workspace_id,&cancel).await?;
+        let worker=cancel.clone();let prior=p.clone();tokio::task::spawn_blocking(move||prior.offer.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        let pack=Box::pin(self.ordinary_pack(ctx,&p.offer.fetch.local,&cancel)).await?;
+        let worker=cancel.clone();let prior=p.clone();tokio::task::spawn_blocking(move||prior.offer.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        crate::owned_remote::ordinary_tracking_confirm(self.exe.clone(),ctx.repo.root.clone(),q,pack,cancel).await
+    }
+    pub async fn ordinary_tracking_recheck(&self,ctx:&Context,q:crate::pb::OrdinaryTrackingRecheck,cancel:Cancel)->Result<crate::pb::OrdinaryTrackingPublication>{
+        if q.plan_id.len()!=32{return Err(invalid());}
+        self.ordinary_source_profile(ctx,&q.tree_id,&q.remote_name,&q.workspace_id,&cancel).await?;
+        crate::owned_remote::ordinary_tracking_recheck(self.exe.clone(),ctx.repo.root.clone(),q,cancel).await
     }
     async fn remote_review_refs(&self,ctx:&Context,prefix:&str,cancel:&Cancel)->Result<Vec<u8>>{
         let args=["for-each-ref","--sort=refname","--count=101","--format=%(refname)%00%(objectname)%00%(symref)",prefix].map(str::to_owned);

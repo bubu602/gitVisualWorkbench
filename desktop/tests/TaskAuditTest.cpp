@@ -44,6 +44,56 @@ private slots:
         // Clearing persisted history doesn't erase currently visible session rows.
         QCOMPARE(audit.records().size(),4);
     }
+    void actualOutcomeMetadataDoesNotTurnTypedUnknownIntoSuccess(){
+        QTemporaryDir temp;QVERIFY(temp.isValid());
+        QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        using namespace gitdock::v1;TaskAudit audit;
+        const std::string tree="fixture/private/tree";
+        Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);
+        Response opened;opened.set_request_id(1);opened.set_generation(1);opened.mutable_repository()->set_repo_id("fixture/private");opened.mutable_repository()->set_tree_id(tree);audit.responded(opened);
+        auto send=[&](Request req,Response reply,quint64 id){
+            req.set_request_id(id);req.set_generation(id);reply.set_request_id(id);reply.set_generation(id);
+            audit.submitted(req);audit.responded(reply);
+            for(const auto &r:audit.records())if(r.request==id)return r.state;
+            return int(-1);
+        };
+        Request restore;restore.mutable_durable_restore_target()->mutable_backup()->set_tree_id(tree);
+        restore.mutable_durable_restore_target()->set_execute(true);
+        Response partial;auto *rv=partial.mutable_durable_restore_target();*rv->mutable_query()=restore.durable_restore_target();
+        rv->set_status("partial_staging_retained");rv->set_staging_path("fixture/private/SECRET_PATH");
+        QCOMPARE(send(restore,partial,2),int(TaskAudit::Unknown));
+        rv->set_status("published_verified");rv->set_destination_created(true);
+        rv->set_raw_index_verified(true);rv->set_logical_verified(true);rv->set_archive_unchanged(true);
+        QCOMPARE(send(restore,partial,3),int(TaskAudit::Unknown));
+        rv->set_destination_verified(true);QCOMPARE(send(restore,partial,4),int(TaskAudit::Completed));
+        Request untrack;untrack.mutable_ordinary_untrack_confirm()->set_tree_id(tree);
+        Response ur;auto *uv=ur.mutable_ordinary_untrack_confirm();uv->set_tree_id(tree);uv->set_plan_id(std::string(32,'p'));
+        uv->set_phase(ORDINARY_UNTRACK_PHASE_UNKNOWN);uv->set_message("SECRET receipt");
+        QCOMPARE(send(untrack,ur,5),int(TaskAudit::Unknown));
+        uv->set_phase(ORDINARY_UNTRACK_PHASE_COMPLETED);QCOMPARE(send(untrack,ur,6),int(TaskAudit::Unknown));
+        uv->set_readback_verified(true);uv->set_durable_backup_verified(true);uv->set_index_only(true);uv->set_working_file_retained(true);
+        QCOMPARE(send(untrack,ur,7),int(TaskAudit::Completed));
+        Request tracking;tracking.mutable_ordinary_tracking_confirm()->set_tree_id(tree);
+        Response tr;auto *tv=tr.mutable_ordinary_tracking_publication();tv->set_tree_id(tree);tv->set_plan_id(std::string(32,'p'));
+        tv->set_completed(true);tv->set_candidate_oid(std::string(40,'a'));tv->set_observed_tracking_oid(std::string(40,'a'));
+        tv->set_source_config_head_verified(true);tv->set_receiver_unchanged(true);tv->set_absence_backed_up(true);
+        QCOMPARE(send(tracking,tr,8),int(TaskAudit::Unknown));
+        tv->set_only_tracking_written_by_core(true);QCOMPARE(send(tracking,tr,9),int(TaskAudit::Completed));
+        tv->set_tree_id("different-tree");QCOMPARE(send(tracking,tr,10),int(TaskAudit::Unknown));
+        tv->set_tree_id(tree);tv->set_absence_backed_up(false);tv->set_expected_old_oid(std::string(40,'b'));
+        tv->set_exact_old_ref_backed_up(true);
+        QCOMPARE(send(tracking,tr,14),int(TaskAudit::Unknown));
+        tv->set_fast_forward_verified(true);QCOMPARE(send(tracking,tr,15),int(TaskAudit::Completed));
+        Request log;log.mutable_advanced_log()->set_tree_id(tree);
+        Response lr;auto *lv=lr.mutable_advanced_log();lv->set_tree_id(tree);lv->set_stdout_display("token=SECRET");
+        lv->set_status("terminated_without_code");QCOMPARE(send(log,lr,11),int(TaskAudit::Unknown));
+        lv->set_has_exit_code(true);lv->set_exit_code(42);lv->set_status("exited_nonzero");QCOMPARE(send(log,lr,12),int(TaskAudit::Failed));
+        lv->set_exit_code(0);lv->set_status("exited_ok");QCOMPARE(send(log,lr,13),int(TaskAudit::Completed));
+        QVERIFY(audit.setRetention(true));
+        for(const auto &r:audit.records())QVERIFY(!TaskAudit::redacted(r).contains("SECRET"));
+        QSettings read;for(const auto &k:read.allKeys())for(const auto &v:read.value(k).toMap())
+            QVERIFY(!v.toString().contains("SECRET")&&!v.toString().contains("fixture/private"));
+    }
     void ownedRemoteStatusUnknownUntilReadbackAndOptInSeparate(){
         QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
         using namespace gitdock::v1;

@@ -69,6 +69,12 @@ pub(crate) async fn publication_confirm(_:std::path::PathBuf,_:String,_:pb::Live
 #[cfg(not(target_os="linux"))]
 pub(crate) async fn publication_recheck(_:std::path::PathBuf,_:String,_:pb::LiveFetchPublishRecheck,_:Cancel)->Result<pb::LiveFetchPublication>{Err(denied())}
 #[cfg(not(target_os="linux"))]
+pub(crate) async fn ordinary_tracking_prepare(_:std::path::PathBuf,_:String,_:String,_:String,_:String,_:[u8;32],_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryTrackingPublication>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn ordinary_tracking_confirm(_:std::path::PathBuf,_:String,_:pb::OrdinaryTrackingConfirm,_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryTrackingPublication>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn ordinary_tracking_recheck(_:std::path::PathBuf,_:String,_:pb::OrdinaryTrackingRecheck,_:Cancel)->Result<pb::OrdinaryTrackingPublication>{Err(denied())}
+#[cfg(not(target_os="linux"))]
 pub struct Session;
 #[cfg(not(target_os="linux"))]
 impl Session {
@@ -723,6 +729,9 @@ pub(crate) async fn publication_recheck(exe:PathBuf,source:String,q:pb::LiveFetc
         Ok(publication_status(&s,&r,q.tree_id,task,observed))
     }).await.map_err(|_|stale())?
 }
+// Separate ordinary selected ref capability: no generic Native::run write
+// authority to the ordinary repository; only anchored native lock + no-replace.
+include!("ordinary_tracking.inc.rs");
 struct ConfigurationLock{path:PathBuf,id:(u64,u64),published:bool}
 impl Drop for ConfigurationLock{
     fn drop(&mut self){
@@ -902,6 +911,9 @@ impl Session{
         let mut session=Self::open_recovery(exe,&q,c)?;session.recheck_sync(q,c)
     }
     fn open_recovery(exe:&Path,q:&pb::OwnedRemoteRecheck,c:&Cancel)->Result<Self>{
+        Self::open_recovery_with_excluded(exe,q,c,None)
+    }
+    fn open_recovery_with_excluded(exe:&Path,q:&pb::OwnedRemoteRecheck,c:&Cancel,ordinary:Option<&Path>)->Result<Self>{
         let pin=build_pin()?;if digest_executable(exe)?!=pin{return Err(denied());}
         if !valid_id(&q.workspace_id)||q.plan_id.len()!=32{return Err(invalid());}
         let root=root_parent()?.join(format!("{PREFIX}{}",q.workspace_id));
@@ -913,7 +925,8 @@ impl Session{
         for p in [&source,&receiver,&independent]{private(p)?;}
         // Exclusive durable Store open plus Linux parent-death isolation and
         // absent Git lock files fence old executors; no task/ticket creation.
-        let store=Store::open(&root,&[&source,&receiver,&independent],enrollment.registration).map_err(store_err)?;
+        let mut excluded=vec![source.as_path(),receiver.as_path(),independent.as_path()];if let Some(p)=ordinary{excluded.push(p);}
+        let store=Store::open(&root,&excluded,enrollment.registration).map_err(store_err)?;
         let mut bytes=Vec::new();store.read(enrollment.record,||*c.borrow()).map_err(store_err)?.read_to_end(&mut bytes).map_err(|_|stale())?;
         let receipt=Receipt::decode(&bytes)?;let spec=receipt.record();
         if spec.id!=enrollment.record.id||spec.len!=enrollment.record.len||spec.digest!=enrollment.record.digest{return Err(stale());}
@@ -1188,4 +1201,4 @@ mod tests{
 #[cfg(target_os="linux")]
 pub use linux::{Session,policy_probe};
 #[cfg(target_os="linux")]
-pub(crate) use linux::{LiveTarget,publication_prepare,publication_confirm,publication_recheck};
+pub(crate) use linux::{LiveTarget,publication_prepare,publication_confirm,publication_recheck,ordinary_tracking_prepare,ordinary_tracking_confirm,ordinary_tracking_recheck};
