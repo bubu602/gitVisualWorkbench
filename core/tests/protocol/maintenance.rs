@@ -702,6 +702,15 @@ fn gd141_selected_real_stream_and_empty_target_identity_both_formats(){
         let r=c.call(request(&q));let Reply::SelectedStreamTarget(ready)=r else{panic!("actual selected target {r:?}")};
         assert_eq!(ready.selection.as_ref(),Some(&q));assert_eq!(ready.target_state,P::Empty as i32);assert!(ready.independently_verified&&ready.selected_target_rechecked&&!ready.execution_allowed);assert_eq!(ready.observation_id.len(),64);assert_eq!(ready.private_tip,head);assert_eq!(ready.stream_sha256,v.sha256);assert_eq!(ready.stream_bytes,v.stream.len()as u64);assert_eq!(ready.synthetic_ref,v.synthetic_ref);assert_eq!(ready.commits,v.commits);assert!(std::fs::read_dir(&dst).unwrap().next().is_none());
         let again=SelectedStreamTargetQuery{expected_observation_id:ready.observation_id.clone(),..q.clone()};let Reply::SelectedStreamTarget(rechecked)=c.call(request(&again))else{panic!("same actual input and target recheck")};assert_eq!(rechecked.observation_id,ready.observation_id);
+        // A missing or now unsafe input cannot quietly degrade the old
+        // observation to a generic fresh-input error or retain authority.
+        let moved=base.join("removed actual.stream");std::fs::rename(&src,&moved).unwrap();
+        assert!(matches!(c.call(request(&again)),Reply::Failure(f)if f.code==ErrorCode::StaleContext as i32));assert!(!src.exists());
+        symlink(&moved,&src).unwrap();assert!(matches!(c.call(request(&again)),Reply::Failure(f)if f.code==ErrorCode::StaleContext as i32));assert!(std::fs::symlink_metadata(&src).unwrap().file_type().is_symlink());assert_eq!(std::fs::read(&moved).unwrap(),v.stream);
+        std::fs::remove_file(&src).unwrap();std::fs::rename(&moved,&src).unwrap();
+        let Reply::SelectedStreamTarget(ready)=c.call(request(&q))else{panic!("fresh selected input after external replacement")};
+        let again=SelectedStreamTargetQuery{expected_observation_id:ready.observation_id.clone(),..q.clone()};
+        assert!(std::fs::read_dir(&dst).unwrap().next().is_none());assert_unchanged(&before,source);
         let marker=dst.join("keep existing");std::fs::write(&marker,b"must remain").unwrap();assert!(matches!(c.call(request(&again)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         let Reply::SelectedStreamTarget(blocked)=c.call(request(&q))else{panic!("actual nonempty target")};assert_eq!(blocked.target_state,P::Nonempty as i32);assert!(!blocked.independently_verified&&!blocked.execution_allowed&&blocked.observation_id.is_empty());assert_eq!(std::fs::read(&marker).unwrap(),b"must remain");std::fs::remove_file(&marker).unwrap();
         let Reply::SelectedStreamTarget(overlap)=c.call(request(&SelectedStreamTargetQuery{target_directory:source.to_str().unwrap().into(),..q.clone()}))else{panic!("actual source overlap")};assert_eq!(overlap.target_state,P::Overlap as i32);assert!(!overlap.independently_verified);

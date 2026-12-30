@@ -536,6 +536,74 @@ impl Git{
         if Box::pin(self.direct_config_records(ctx,&local_q,&cancel)).await?!=raw{return Err(stale());}
         Ok(out)
     }
+    // No source or private on-disk config write: only native --file - reads
+    // against a private cwd, with complete exact record comparison. This is
+    // a direct-record candidate, not an effective config or native save.
+    async fn remote_candidate_roundtrip(&self,ctx:&Context,q:&crate::pb::RemoteEndpointDraftQuery,raw:&[u8],out:&mut crate::pb::RemoteEndpointDraft,c:&Cancel)->Result<()> {
+        if out.include_count!=0||out.rewrite_rules_present{return Err(unsupported());}
+        let prefix=format!("remote.{}.",q.remote_name);
+        let selected_key=format!("{prefix}{}",if q.operation==1{"url"}else{"pushurl"});
+        let mut entries=Vec::new();
+        let mut fetch=BTreeMap::<Vec<u8>,Vec<Option<&[u8]>>>::new();
+        let mut push=BTreeMap::<Vec<u8>,Vec<Option<&[u8]>>>::new();
+        let mut push_default=Vec::new();let mut inserted=false;let mut selected=0u32;
+        let body=raw.strip_suffix(&[0]).ok_or_else(failed)?;
+        for entry in body.split(|b|*b==0){
+            let mut pair=entry.splitn(2,|b|*b==b'\n');let key=pair.next().ok_or_else(failed)?;let val=pair.next();
+            if matches!(key,b"core.worktree"|b"extensions.worktreeconfig"){return Err(unsupported());}
+            // A dotted subsection such as origin.backup must never be
+            // mistaken for a field belonging to selected origin.
+            let exact=key.strip_prefix(prefix.as_bytes()).is_some_and(|field|!field.contains(&b'.'));
+            if exact{selected+=1;}
+            if let Some(n)=key.strip_prefix(b"branch.").and_then(|v|v.strip_suffix(b".remote")){fetch.entry(n.to_vec()).or_default().push(val);}
+            if let Some(n)=key.strip_prefix(b"branch.").and_then(|v|v.strip_suffix(b".pushremote")){push.entry(n.to_vec()).or_default().push(val);}
+            if key==b"remote.pushdefault"{push_default.push(val);}
+            if q.operation==4&&exact{continue;}
+            if key==selected_key.as_bytes()&&q.operation!=4{
+                if q.operation<=2&&!inserted{entries.push((key,Some(q.candidate.as_bytes())));inserted=true;}
+                continue;
+            }
+            entries.push((key,val));
+        }
+        // Old read-only summary may overcount a dotted subsection. Refuse
+        // rather than presenting a contradictory exact selected candidate.
+        if selected==0||selected!=out.direct_remote_keys{return Err(unsupported());}
+        if q.operation<=2&&!inserted{entries.push((selected_key.as_bytes(),Some(q.candidate.as_bytes())));}
+        let dependencies=|map:BTreeMap<Vec<u8>,Vec<Option<&[u8]>>>,incomplete:&mut bool|->Vec<String>{
+            map.into_iter().filter_map(|(name,values)|{
+                if !values.contains(&Some(q.remote_name.as_bytes())){return None;}
+                *incomplete|=values.len()!=1;
+                match std::str::from_utf8(&name).ok().filter(|n|review_branch_tail(n)){
+                    Some(n)=>{let full=format!("refs/heads/{n}");*incomplete|=!ctx.repo.branches.iter().any(|b|b.name==full);Some(full)},None=>{*incomplete=true;None}
+                }
+            }).collect()
+        };
+        out.direct_fetch_dependency_refs=dependencies(fetch,&mut out.private_candidate_dependencies_incomplete);
+        out.direct_push_dependency_refs=dependencies(push,&mut out.private_candidate_dependencies_incomplete);
+        out.direct_push_default_dependency=push_default.contains(&Some(q.remote_name.as_bytes()));
+        out.private_candidate_dependencies_incomplete|=push_default.len()>1||out.dependencies_incomplete;
+        // Canonical serialization preserves ordered direct records, including
+        // implicit booleans (no separator) versus explicit empty values.
+        let mut candidate=Vec::new();let mut expected=Vec::new();
+        for (key,value) in entries{
+            let key=std::str::from_utf8(key).map_err(|_|unsupported())?;
+            let (section,rest)=key.split_once('.').ok_or_else(unsupported)?;
+            let (sub,name)=match rest.rsplit_once('.') {Some((sub,name))=>(Some(sub),name),None=>(None,rest)};
+            let ascii_name=|s:&str|!s.is_empty()&&s.as_bytes()[0].is_ascii_alphabetic()&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-');
+            if !ascii_name(section)||!ascii_name(name){return Err(unsupported());}
+            candidate.extend_from_slice(format!("[{section}").as_bytes());
+            if let Some(sub)=sub{if sub.is_empty()||sub.bytes().any(|b|b<32||b==127){return Err(unsupported());}candidate.extend_from_slice(b" ");config_quote(sub.as_bytes(),&mut candidate)?;}
+            candidate.extend_from_slice(format!("]\n\t{name}").as_bytes());expected.extend_from_slice(key.as_bytes());
+            if let Some(v)=value{candidate.extend_from_slice(b" = ");config_quote(v,&mut candidate)?;expected.push(b'\n');expected.extend_from_slice(v);}
+            candidate.push(b'\n');expected.push(0);
+            if candidate.len()>crate::worktree_policy::MAX_CONFIG_BYTES{return Err(limited());}
+        }
+        let scratch=Self::private_git_cache(ctx,None)?;let args=["config","--file","-","--no-includes","--null","--list"].map(str::to_owned);
+        let mut command=self.command(Some(scratch.path()),&args);command.env("GIT_DIR",scratch.path());
+        let (code,actual)=self.run_child(command,Some(candidate),c.clone(),Duration::from_secs(15),true,None,crate::worktree_policy::MAX_CONFIG_BYTES).await?;
+        if code!=Some(0)||actual!=expected{return Err(unsupported());}
+        out.native_direct_candidate_verified=true;Ok(())
+    }
     pub async fn remote_endpoint_draft(&self,ctx:&Context,q:&crate::pb::RemoteEndpointDraftQuery,cancel:Cancel)->Result<crate::pb::RemoteEndpointDraft>{
         use crate::pb::RemoteEndpointDraft;
         if !review_remote_name(&q.remote_name){return Err(invalid());}
@@ -544,7 +612,9 @@ impl Git{
             3|4 if q.candidate.is_empty()=>String::new(),
             _=>return Err(invalid())
         };
-        let raw=self.direct_config_records(ctx,&LocalConfigQuery{tree_id:q.tree_id.clone()},&cancel).await?;
+        let local=LocalConfigQuery{tree_id:q.tree_id.clone()};
+        let (raw,seal)=Box::pin(self.direct_config_records_observed(ctx,&local,&cancel)).await?;
+        if q.verify_private_candidate&&ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(failure(ErrorCode::StaleContext,"仓库身份已变化"));}
         let prefix=format!("remote.{}.",q.remote_name);
         let mut dependencies=BTreeMap::<Vec<u8>,Vec<&[u8]>>::new();
         let mut out=RemoteEndpointDraft{tree_id:q.tree_id.clone(),remote_name:q.remote_name.clone(),operation:q.operation,candidate_transport,..Default::default()};
@@ -570,6 +640,11 @@ impl Git{
         out.dependencies_incomplete|=ctx.repo.branches_truncated||out.include_count!=0;
         out.planned_fetch_count=match q.operation{1=>1,4=>0,_=>out.direct_fetch_count};
         out.planned_push_count=match q.operation{2=>1,3|4=>0,_=>out.direct_push_count};
+        if q.verify_private_candidate{
+            Box::pin(self.remote_candidate_roundtrip(ctx,q,&raw,&mut out,&cancel)).await?;
+            let(now,new_seal)=Box::pin(self.direct_config_records_observed(ctx,&local,&cancel)).await?;
+            if now!=raw||new_seal!=seal||ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(failure(ErrorCode::StaleContext,"直接配置或仓库身份已变化；旧草稿作废"));}
+        }
         Ok(out)
     }
     pub async fn config_draft(&self,ctx:&mut Context,q:&crate::pb::ConfigDraftQuery,id:u64,cancel:Cancel)->Result<crate::pb::ConfigDraftPreview>{
@@ -772,6 +847,10 @@ impl Git{
         result.remotes=remotes.into_values().collect();
         Ok(result)
     }
+}
+// Git config value quoting, used only for stdin native round-trip evidence.
+fn config_quote(value:&[u8],out:&mut Vec<u8>)->Result<()> {
+    out.push(b'"');for &b in value{match b{b'"'|b'\\'=>{out.push(b'\\');out.push(b);},b'\n'=>out.extend_from_slice(b"\\n"),b'\t'=>out.extend_from_slice(b"\\t"),8=>out.extend_from_slice(b"\\b"),0..=31|127=>return Err(unsupported()),_=>out.push(b)}}out.push(b'"');Ok(())
 }
 pub(super) fn records(raw:&[u8])->Result<Vec<(&[u8],&[u8])>>{
     if raw.is_empty(){return Ok(vec![]);}

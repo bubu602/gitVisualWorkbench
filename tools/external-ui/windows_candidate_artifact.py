@@ -6,6 +6,7 @@ this exact archive/staging identity check and explicit disposable desktop gate.
 """
 import argparse
 import ctypes as C
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -96,7 +97,36 @@ def prepare(args):
     require(payload(stage)==files and pilot.hash_file(package)==digest,"build_payload_changed")
 
 
-def archive_listing(text):
+def unknown_member_observation(name,fields,files):
+    # Only shape diagnostics, no arbitrary archive names or values. Exact
+    # known metadata names can be reported literally, while other names are
+    # represented by a hash and their role relative to the independent manifest.
+    canonical_name=name.removeprefix("$INSTDIR/")
+    known={"[NSIS].nsi","$INSTDIR","$PLUGINSDIR","Uninstall.exe","$INSTDIR/Uninstall.exe"}
+    role=("known_metadata" if name in known else
+          "manifest_payload" if canonical_name in files else
+          "plugin_member" if name.startswith("$PLUGINSDIR/") else "unrecognized")
+    keys=("Path","Size","Packed Size","Folder","Attributes","Method","Offset",
+          "Solid","CRC","Block","Modified","Created","Accessed","Comment")
+    return {"path_sha256":hashlib.sha256(name.encode("utf-8")).hexdigest(),
+            "role":role,
+            **({"known_metadata_name":name} if name in known else {}),
+            "known_fields":[key for key in keys if key in fields],
+            "unknown_field_count":sum(key not in keys for key in fields),
+            "size_kind":("absent" if "Size" not in fields else "empty" if fields["Size"]=="" else
+                         "decimal" if fields["Size"].isascii() and fields["Size"].isdigit() else "other"),
+            "packed_size_kind":("absent" if "Packed Size" not in fields else
+                                "empty" if fields["Packed Size"]=="" else
+                                "decimal" if fields["Packed Size"].isascii() and fields["Packed Size"].isdigit()
+                                else "other"),
+            "folder_kind":("absent" if "Folder" not in fields else "directory" if fields["Folder"]=="+"
+                           else "file" if fields["Folder"]=="-" else "other"),
+            "attributes_kind":("absent" if "Attributes" not in fields else
+                               "empty" if fields["Attributes"]=="" else
+                               "directory_prefix" if fields["Attributes"].startswith("D") else "other")}
+
+
+def archive_listing(text,report=None,files=()):
     # 7z technical listing's archive header and member blocks. Refuse an
     # unfamiliar layout, nested archives, ambiguous or alternate components.
     marker="----------"
@@ -122,7 +152,13 @@ def archive_listing(text):
               or name=="$INSTDIR" or name=="$PLUGINSDIR")
         require(safe,"unsafe_nsis_member_name")
         directory=fields.get("Folder")=="+" or fields.get("Attributes","").startswith("D")
-        require(directory or fields.get("Size","").isdigit(),"unknown_nsis_member_kind")
+        if not (directory or fields.get("Size","").isdigit()):
+            if report is not None:
+                report["nsis_listing_observation"]={
+                    "listing_sha256":hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "prior_member_count":len(entries),
+                    "first_unknown_member":unknown_member_observation(name,fields,files)}
+            raise pilot.Refusal("unknown_nsis_member_kind")
         entries[name]={"raw":raw,"directory":directory}
         require(len(entries)<=pilot.MAX_FILES+128,"nsis_archive_member_bound")
     require(bool(entries),"empty_nsis_archive")
@@ -190,7 +226,7 @@ def inspect(args,report):
     temp=Path(tempfile.mkdtemp(prefix="gitdock-nsis-review-"))
     extracted=temp/"payload";extracted.mkdir()
     text=bounded_command([seven,"l","-slt","-sccUTF-8","--",package],temp)
-    prefix,members=select_archive_payload(archive_listing(text),data["files"])
+    prefix,members=select_archive_payload(archive_listing(text,report,data["files"]),data["files"])
     # Extract ONLY exact reviewed payload members. No installer invocation,
     # no arbitrary archive paths, wildcard expansion, or metadata extraction.
     selection=temp/"members.txt"

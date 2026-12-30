@@ -410,6 +410,8 @@ enum ConfigDraftTarget { CONFIG_DRAFT_TARGET_UNSPECIFIED = 0; CONFIG_DRAFT_PULL_
 enum RemoteEndpointOperation { REMOTE_ENDPOINT_OPERATION_UNSPECIFIED = 0; REMOTE_ENDPOINT_REPLACE_FETCH = 1; REMOTE_ENDPOINT_REPLACE_PUSH = 2; REMOTE_ENDPOINT_REMOVE_PUSH_OVERRIDE = 3; REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG = 4; }
 message RemoteEndpointDraftQuery {
  string tree_id = 1; string remote_name = 2; RemoteEndpointOperation operation = 3; string candidate = 4;
+ // Explicit memory-only native direct-record candidate verification. Never a write grant.
+ bool verify_private_candidate = 5;
 }
 message RemoteEndpointDraft {
  string tree_id = 1; string remote_name = 2; RemoteEndpointOperation operation = 3;
@@ -417,6 +419,11 @@ message RemoteEndpointDraft {
  uint32 direct_fetch_rules = 8; uint32 direct_push_rules = 9; uint32 direct_remote_keys = 10;
  uint32 configured_branch_dependencies = 11; bool dependencies_incomplete = 12;
  uint32 include_count = 13; bool rewrite_rules_present = 14; string candidate_transport = 15;
+ bool native_direct_candidate_verified = 16;
+ repeated string direct_fetch_dependency_refs = 17;
+ repeated string direct_push_dependency_refs = 18;
+ bool direct_push_default_dependency = 19;
+ bool private_candidate_dependencies_incomplete = 20;
 }
 message RemoteReviewQuery {
  string tree_id = 1; string remote_name = 2; string previously_observed_oid = 3;
@@ -980,7 +987,7 @@ enum IndexPreflightBlockerReason { INDEX_PREFLIGHT_UNSPECIFIED=0; INDEX_PREFLIGH
 message IndexPreflightBlocker { IndexInspectRow row=1; IndexPreflightBlockerReason reason=2; }
 message IndexObjectResult { IndexObjectQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string tree_oid=5; uint32 old_mode=6; uint32 new_mode=7; string content_oid=8; repeated IndexInspectRow rows=9; string live_oid=10; uint64 live_bytes=11; bool live_raw_verified=12; bool private_mode_candidate_verified=13; string index_identity=14; repeated IndexPreflightBlocker blockers=15; }
 message PrivateExportQuery { string tree_id=1; string mode=2; repeated bytes paths=3; bool all=4; string blob_oid=5; bool confirm_private=6; bool external_destination=7; bool auto_open=8; string expected_snapshot=9; string expected_index_identity=10; }
-message PrivateExportResult { PrivateExportQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string output_path=5; repeated PrivateExportRow rows=6; repeated string conflicts=7; string index_identity=8; repeated IndexPreflightBlocker blockers=9; bool private_output_verified=10; }
+message PrivateExportResult { PrivateExportQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string output_path=5; repeated PrivateExportRow rows=6; repeated string conflicts=7; string index_identity=8; repeated IndexPreflightBlocker blockers=9; bool private_output_verified=10; string observed_object_type=11; }
 message PrivateExportRow { string display_path=1; string oid=2; uint64 size=3; uint32 mode=4; string sha256=5; bool readback_verified=6; bytes path_key=7; }
 message TreeConstructQuery { string tree_id=1; repeated TreeMember members=2; bool production_write=3; bool allow_missing=4; }
 message TreeMember { string name=1; uint32 mode=2; string oid=3; }

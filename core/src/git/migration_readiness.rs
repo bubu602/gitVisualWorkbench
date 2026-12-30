@@ -10,8 +10,9 @@ use sha2::{Digest,Sha256};
 impl Git {
     pub async fn selected_stream_target(&self,ctx:&Context,q:&SelectedStreamTargetQuery,c:Cancel)->Result<SelectedStreamTargetReview>{
         if !q.explicitly_read_selected||(!q.expected_observation_id.is_empty()&&!is_oid(&q.expected_observation_id,64)){return Err(invalid());}
-        super::config_overview::direct_context(ctx,&q.tree_id)?;
-        if ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(stale_selection());}
+        let old_error=|e:Failure|if !q.expected_observation_id.is_empty()&&e.code!=ErrorCode::Canceled as i32{failure(ErrorCode::StaleContext,"所选历史流或目标无法再次核验；旧预检已失效，请重新选择")}else{e};
+        super::config_overview::direct_context(ctx,&q.tree_id).map_err(&old_error)?;
+        if ctx.opened_identity!=Some(preview_context_identity(ctx).map_err(&old_error)?){return Err(stale_selection());}
         #[cfg(target_os="linux")]
         {Box::pin(self.selected_stream_target_linux(ctx,q,c)).await}
         #[cfg(not(target_os="linux"))]
@@ -289,22 +290,30 @@ pub(in crate::git) fn selected_pack_file(ctx:&Context,raw:&str,c:&Cancel)->Resul
 }
 impl Git{
     pub(super) async fn selected_stream_target_linux(&self,ctx:&Context,q:&SelectedStreamTargetQuery,c:Cancel)->Result<SelectedStreamTargetReview>{
-        let src=path(&q.stream_path)?;if src.extension().and_then(|x|x.to_str())!=Some("stream"){return Err(invalid());}let dst=path(&q.target_directory)?;let table=mounts()?;let protected=stream_roots(ctx,&table,&c)?;
-        let target=selected_target(ctx,&dst,&table,&protected,&c)?;
+        // An old observation is not valid if the selected file or directory
+        // can no longer be reopened/verified (removed, unreadable, replaced
+        // by a link, or unsafe mount). Do not imply a particular change cause.
+        let stale=||failure(ErrorCode::StaleContext,"所选历史流或目标无法再次核验；旧预检已失效，请重新选择");
+        let old_error=|e:Failure|if !q.expected_observation_id.is_empty()&&e.code!=ErrorCode::Canceled as i32{stale()}else{e};
+        let after_error=|e:Failure|if e.code!=ErrorCode::Canceled as i32{stale()}else{e};
+        let src=path(&q.stream_path).map_err(&old_error)?;
+        if src.extension().and_then(|x|x.to_str())!=Some("stream"){return Err(old_error(invalid()));}
+        let dst=path(&q.target_directory).map_err(&old_error)?;let table=mounts().map_err(&old_error)?;let protected=stream_roots(ctx,&table,&c).map_err(&old_error)?;
+        let target=selected_target(ctx,&dst,&table,&protected,&c).map_err(&old_error)?;
         if target.state!=P::Empty||src.starts_with(&dst){
-            if !q.expected_observation_id.is_empty(){return Err(stale_selection());}
+            if !q.expected_observation_id.is_empty(){return Err(stale());}
             return Ok(SelectedStreamTargetReview{selection:Some(q.clone()),target_state:if src.starts_with(&dst){P::Overlap as i32}else{target.state as i32},..Default::default()});
         }
-        let temp=std::env::temp_dir().canonicalize().map_err(|_|unsupported())?;let temp_walk=walk(&temp,&table,&c)?;
-        if temp_walk.dir.is_none()||temp.starts_with(&dst)||target.leaf.is_some_and(|leaf|temp_walk.seal.chain.iter().any(|v|same_physical(*v,leaf.identity))){return Err(unsupported());}
+        let temp=std::env::temp_dir().canonicalize().map_err(|_|old_error(unsupported()))?;let temp_walk=walk(&temp,&table,&c).map_err(&old_error)?;
+        if temp_walk.dir.is_none()||temp.starts_with(&dst)||target.leaf.is_some_and(|leaf|temp_walk.seal.chain.iter().any(|v|same_physical(*v,leaf.identity))){return Err(old_error(unsupported()));}
         drop(temp_walk);
-        let (seal,bytes)=stream_capture(ctx,&src,&table,&protected,&c)?;
+        let (seal,bytes)=stream_capture(ctx,&src,&table,&protected,&c).map_err(&old_error)?;
         let mut selection=q.clone();selection.expected_observation_id.clear();let mut hash=Sha256::new();hash.update(b"gitdock/selected-stream-target/v1");hash.update(selection.encode_to_vec());hash.update(format!("{:?}{:?}{:?}",target,seal,protected.iter().map(|v|v.leaf.map(|s|s.identity)).collect::<Vec<_>>()).as_bytes());
-        let id=format!("{:x}",hash.finalize());if !q.expected_observation_id.is_empty()&&q.expected_observation_id!=id{return Err(stale_selection());}
+        let id=format!("{:x}",hash.finalize());if !q.expected_observation_id.is_empty()&&q.expected_observation_id!=id{return Err(stale());}
         let verified=Box::pin(self.storage_stream_import(ctx,&crate::pb::StorageStreamInput{tree_id:q.tree_id.clone(),stream:bytes.clone()},c.clone())).await?;
-        let after_table=mounts()?;let after_roots=stream_roots(ctx,&after_table,&c)?;
-        let after_target=selected_target(ctx,&dst,&after_table,&after_roots,&c)?;let (after_seal,after_bytes)=stream_capture(ctx,&src,&after_table,&after_roots,&c)?;
-        if target!=after_target||seal!=after_seal||bytes!=after_bytes||verified.sha256!=seal.digest||!verified.verified||ctx.opened_identity!=Some(preview_context_identity(ctx)?)||protected.iter().map(|v|v.leaf.map(|s|s.identity)).collect::<Vec<_>>()!=after_roots.iter().map(|v|v.leaf.map(|s|s.identity)).collect::<Vec<_>>(){return Err(stale_selection());}
+        let after_table=mounts().map_err(&after_error)?;let after_roots=stream_roots(ctx,&after_table,&c).map_err(&after_error)?;
+        let after_target=selected_target(ctx,&dst,&after_table,&after_roots,&c).map_err(&after_error)?;let (after_seal,after_bytes)=stream_capture(ctx,&src,&after_table,&after_roots,&c).map_err(&after_error)?;
+        if target!=after_target||seal!=after_seal||bytes!=after_bytes||verified.sha256!=seal.digest||!verified.verified||ctx.opened_identity!=Some(preview_context_identity(ctx).map_err(&after_error)?)||protected.iter().map(|v|v.leaf.map(|s|s.identity)).collect::<Vec<_>>()!=after_roots.iter().map(|v|v.leaf.map(|s|s.identity)).collect::<Vec<_>>(){return Err(stale());}
         super::super::config_overview::direct_context(ctx,&q.tree_id)?;cancel(&c)?;
         Ok(SelectedStreamTargetReview{selection:Some(q.clone()),target_state:P::Empty as i32,observation_id:id,stream_sha256:seal.digest,stream_bytes:seal.bytes,synthetic_ref:verified.synthetic_ref,private_tip:verified.private_tip,commits:verified.commits,blobs:verified.blobs,independently_verified:true,selected_target_rechecked:true,execution_allowed:false})
     }

@@ -184,7 +184,7 @@ impl<'a> AbsentCreate<'a>{
         let mut cmd=Command::new(&self.executable);
         cmd.env_clear().env("HOME",&self.root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1")
             .env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","")
-            .current_dir(&self.root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","update-ref","--stdin"])
+            .current_dir(&self.root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.hooksPath=/dev/null","update-ref","--stdin"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         if let Some((name,email))=&self.identity{cmd.env("GIT_COMMITTER_NAME",name).env("GIT_COMMITTER_EMAIL",email).env("GIT_AUTHOR_NAME",name).env("GIT_AUTHOR_EMAIL",email);}
         let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
@@ -587,7 +587,7 @@ impl<'a> BornUpdate<'a>{
         let mut cmd=Command::new(&self.executable);
         cmd.env_clear().env("HOME",&self.root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1")
             .env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","")
-            .current_dir(&self.root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","update-ref","--stdin"])
+            .current_dir(&self.root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.hooksPath=/dev/null","update-ref","--stdin"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         if let Some((name,email))=&self.identity{cmd.env("GIT_COMMITTER_NAME",name).env("GIT_COMMITTER_EMAIL",email).env("GIT_AUTHOR_NAME",name).env("GIT_AUTHOR_EMAIL",email);}
         let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
@@ -724,7 +724,7 @@ impl<'a> PreparedStage<'a>{
         let mut cmd=Command::new(executable);
         cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
             .env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root)
-            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","update-ref","--stdin"])
+            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.hooksPath=/dev/null","update-ref","--stdin"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let(child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
         let mut t=Self{root:root.into(),branch:branch.into(),old_ref,other:None,before,lease,child,isolation,locks:None};
@@ -749,7 +749,7 @@ impl<'a> PreparedStage<'a>{
         let mut cmd=Command::new(executable);
         cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1")
             .env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","")
-            .current_dir(root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","update-ref","--stdin"])
+            .current_dir(root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.hooksPath=/dev/null","update-ref","--stdin"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
         let mut t=Self{root:root.into(),branch:branch.into(),old_ref,other:other_ref,before,lease,child,isolation,locks:None};
@@ -838,7 +838,7 @@ impl<'a> PreparedBranchRefs<'a>{
         let mut cmd=Command::new(executable);
         cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
             .env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root)
-            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","update-ref","--stdin"])
+            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","-c","core.hooksPath=/dev/null","update-ref","--stdin"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let (child,isolation)=match process_isolation::spawn(cmd).await{Ok(v)=>v,Err(_)=>{let _=main_guard.finish().await;return Err(Error::Unverified);}};
         let mut t=Self{root:root.into(),main_ref,old_ref,new:new.into(),before,lease,main_guard,logs,child,isolation,locks:Vec::new()};
@@ -889,7 +889,7 @@ impl<'a> PreparedBranchDelete<'a>{
         let before=Snapshot::read(root)?;if before.head!=b"ref: refs/heads/main\n"{return Err(Error::Stale);}lease.verify()?;let g=root.join(".git");
         let main_ref=regular(&g.join("refs/heads/main"))?;let old_ref=regular(&g.join("refs/heads").join(old))?;if main_ref.1!=format!("{main}\n").as_bytes()||old_ref.1!=format!("{expected}\n").as_bytes(){return Err(Error::Stale);}
         for p in [g.join("HEAD.lock"),g.join("packed-refs"),g.join("packed-refs.lock"),g.join("refs/heads/main.lock"),g.join("refs/heads").join(format!("{old}.lock")),g.join("logs/HEAD"),g.join("logs/refs/heads/main"),g.join("logs/refs/heads").join(old)]{absent(&p)?;}
-        let mut cmd=Command::new(exe);cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","update-ref","--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut cmd=Command::new(exe);cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","-c","core.hooksPath=/dev/null","update-ref","--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;let mut t=Self{root:root.into(),main_ref,old:old.into(),old_ref,before,lease,child,isolation,locks:Vec::new()};
         let q=format!("start\noption no-deref\nverify refs/heads/main {main}\noption no-deref\ndelete refs/heads/{old} {expected}\nprepare\n");if t.exchange(&q,b"start: ok\nprepare: ok\n").await.is_err(){t.abort().await;return Err(Error::Unverified);}
         let check=(||{for p in [g.join("HEAD.lock"),g.join("packed-refs.lock"),g.join("refs/heads/main.lock"),g.join("refs/heads").join(format!("{old}.lock"))]{let id=regular(&p)?.0;t.locks.push((p,id));}t.verify()})();if let Err(e)=check{t.abort().await;Err(e)}else{Ok(t)}
@@ -909,7 +909,7 @@ impl<'a> PreparedDetachedAttach<'a>{
         leaf(new)?;if new.eq_ignore_ascii_case("main")||new.eq_ignore_ascii_case("HEAD")||!matches!(oid.len(),40|64)||!oid.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||main.is_some_and(|m|m==oid||m.len()!=oid.len()||!m.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))||!root.is_absolute()||!exe.is_absolute()||lease.root!=root||fs::canonicalize(root).map_err(|_|Error::Unverified)?!=root{return Err(Error::Unsupported);}
         let before=Snapshot::read(root)?;if before.head!=format!("{oid}\n").as_bytes(){return Err(Error::Stale);}lease.verify()?;let g=root.join(".git");let main_ref=if let Some(main)=main{let r=regular(&g.join("refs/heads/main"))?;if r.1!=format!("{main}\n").as_bytes(){return Err(Error::Stale);}Some(r)}else{absent(&g.join("refs/heads/main"))?;None};
         for p in [g.join("HEAD.lock"),g.join("packed-refs"),g.join("packed-refs.lock"),g.join("refs/heads/main.lock"),g.join("refs/heads").join(new),g.join("refs/heads").join(format!("{new}.lock")),g.join("logs/HEAD"),g.join("logs/refs/heads/main"),g.join("logs/refs/heads").join(new)]{absent(&p)?;}
-        let mut cmd=Command::new(exe);cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","update-ref","--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut cmd=Command::new(exe);cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","-c","core.hooksPath=/dev/null","update-ref","--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;let mut t=Self{root:root.into(),new:new.into(),main:main_ref,before,lease,child,isolation,locks:Vec::new()};let mut q="start\n".to_owned();if let Some(main)=main{q.push_str(&format!("option no-deref\nverify refs/heads/main {main}\n"));}q.push_str(&format!("option no-deref\ncreate refs/heads/{new} {oid}\nsymref-update HEAD refs/heads/{new} oid {oid}\nprepare\n"));if t.exchange(&q,b"start: ok\nprepare: ok\n").await.is_err(){t.abort().await;return Err(Error::Unverified);}
         let checked=(||{let mut paths=vec![g.join("HEAD.lock"),g.join("refs/heads").join(format!("{new}.lock"))];if main.is_some(){paths.push(g.join("refs/heads/main.lock"));}for p in paths{let id=regular(&p)?.0;t.locks.push((p,id));}t.verify()})();if let Err(e)=checked{t.abort().await;Err(e)}else{Ok(t)}
     }
@@ -1104,6 +1104,11 @@ mod navigation_log_gate_tests{
             // Independent native control proves the fixture hook is executable.
             git(&["-c","core.logAllRefUpdates=false","update-ref","refs/tags/probe",&oid]);assert!(fs::read(&marker).unwrap().split(|b|*b==b'\n').any(|line|line==b"prepared"));git(&["-c","core.logAllRefUpdates=false","update-ref","-d","refs/tags/probe",&oid]);fs::remove_file(&marker).unwrap();
             let raw=fs::read(root.join(".git/index")).unwrap();let lease=IndexLease::acquire(&root).unwrap();
+            let mut guard=PreparedStage::pin(&root,&exe,"main",&oid,&lease).await.unwrap();assert!(!marker.exists());assert!(guard.finish().await);assert!(!marker.exists());
+            let p=PreparedBranchRefs::pin(&root,&exe,&oid,None,"other",&oid,&lease).await.unwrap();assert!(!marker.exists());assert!(matches!(p.commit().await,Publication::Published));assert!(!marker.exists());
+            let p=PreparedBranchRefs::pin(&root,&exe,&oid,Some("other"),"renamed",&oid,&lease).await.unwrap();assert!(matches!(p.commit().await,Publication::Published));assert!(!marker.exists());
+            let p=PreparedBranchDelete::pin(&root,&exe,&oid,"renamed",&oid,&lease).await.unwrap();assert!(matches!(p.commit().await,Publication::Published));assert!(!marker.exists());
+            let p=PreparedNavigation::tag_current(&root,&exe,&oid,"another-tag",&lease).await.unwrap();assert!(matches!(p.commit().await,Publication::Published));assert!(!marker.exists());
             let p=PreparedNavigation::detach_current_tag(&root,&exe,&oid,"release",&lease).await.unwrap();assert!(!marker.exists());p.abort().await;assert!(!marker.exists());
             let p=PreparedNavigation::detach_current_tag(&root,&exe,&oid,"release",&lease).await.unwrap();assert!(!marker.exists());assert!(matches!(p.commit().await,Publication::Published));assert!(!marker.exists());drop(lease);
             assert_eq!(fs::read(root.join(".git/index")).unwrap(),raw);assert_eq!(fs::read(root.join(".git/HEAD")).unwrap(),format!("{oid}\n").as_bytes());assert_eq!(fs::read(root.join(".git/refs/heads/main")).unwrap(),format!("{oid}\n").as_bytes());assert_eq!(fs::read(root.join(".git/refs/tags/release")).unwrap(),format!("{oid}\n").as_bytes());
@@ -1163,7 +1168,7 @@ impl<'a> PreparedStash<'a>{
         cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
             .env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root)
             .env("GIT_COMMITTER_NAME",name).env("GIT_COMMITTER_EMAIL",email).env("GIT_AUTHOR_NAME",name).env("GIT_AUTHOR_EMAIL",email)
-            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","update-ref","--stdin","--create-reflog","-m",message])
+            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","-c","core.hooksPath=/dev/null","update-ref","--stdin","--create-reflog","-m",message])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let (child,isolation)=match process_isolation::spawn(cmd).await{Ok(v)=>v,Err(_)=>{let _=guard.finish().await;return Err(Error::Unverified);}};
         let mut tx=Self{root:root.into(),before,lease,guard,logs,parents,object:object.into(),actor:format!("{name} <{email}>"),message:message.into(),child,isolation,lock:None};

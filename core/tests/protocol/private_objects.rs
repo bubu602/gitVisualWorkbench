@@ -31,7 +31,7 @@ fn private_index_read_write_mode_and_exports_real_protocol_both_formats(){
         let Reply::PrivateExport(v)=c.call(Action::PrivateExport(PrivateExportQuery{blob_oid:base_blob,..export("blob")}))else{panic!("extract")};
         let file=PathBuf::from(v.output_path);assert_eq!(std::fs::read(&file).unwrap(),b"head\n");
         assert!(matches!(c.call(Action::PrivateExport(PrivateExportQuery{external_destination:true,..export("index")})),Reply::Failure(_)));
-        assert!(matches!(c.call(Action::PrivateExport(PrivateExportQuery{blob_oid:base_tree.clone(),..export("blob")})),Reply::Failure(_)));
+        let Reply::PrivateExport(v)=c.call(Action::PrivateExport(PrivateExportQuery{blob_oid:base_tree.clone(),..export("blob")}))else{panic!("actual type blocker")};assert_eq!(v.status,"object_type_not_blob");assert_eq!(v.observed_object_type,"tree");assert!(v.output_path.is_empty()&&!v.private_output_verified&&v.rows.is_empty());
         assert!(matches!(c.call(Action::IndexObject(IndexObjectQuery{tree_oid:base_tree,sync_worktree:true,..req("read_tree")})),Reply::Failure(_)));
         assert!(matches!(c.call(Action::IndexObject(IndexObjectQuery{production_write:true,..req("write_tree")})),Reply::Failure(_)));
         assert_eq!(before,snapshot(dir));
@@ -52,6 +52,33 @@ fn private_index_read_write_mode_and_exports_real_protocol_both_formats(){
         c.close_cleanly();assert!(!root.exists()&&!file.exists());
     }
 }
+#[test]
+fn private_extract_gd105_actual_type_handoff_independent_same_name_both_formats(){
+    use gitdock_core::pb::{PrivateExportQuery,ObjectInspectQuery};
+    use sha2::Digest;
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();let data=b"\0native binary\xff";
+        std::fs::write(dir.join("blob.bin"),data).unwrap();git(dir,&["add","blob.bin"]);git(dir,&["commit","-qm","binary"]);
+        let blob=git_id(dir,&["rev-parse","HEAD:blob.bin"]);let tree=git_id(dir,&["rev-parse","HEAD^{tree}"]);
+        std::fs::write(dir.join("blob.bin"),b"live untouched").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};let before=snapshot(dir);
+        let q=|oid:&str|PrivateExportQuery{tree_id:repo.tree_id.clone(),mode:"blob".into(),blob_oid:oid.into(),confirm_private:true,..Default::default()};
+        let Reply::PrivateExport(v)=c.call(Action::PrivateExport(q(&tree)))else{panic!("tree blocker")};
+        assert_eq!(v.status,"object_type_not_blob");assert_eq!(v.observed_object_type,"tree");assert_eq!(v.selection.as_ref(),Some(&q(&tree)));assert!(!v.private_output_verified&&v.output_path.is_empty()&&v.rows.is_empty());
+        let Reply::ObjectInspect(i)=c.call(Action::ObjectInspect(ObjectInspectQuery{tree_id:repo.tree_id.clone(),oid:tree.clone(),..Default::default()}))else{panic!("exact blocked object inspector")};assert_eq!(i.kind,"tree");assert_eq!(i.selection.unwrap().oid,tree);assert!(i.fields.iter().any(|f|f.name=="blob.bin"&&f.target_oid==blob));
+        let mut outputs=Vec::new();
+        for _ in 0..2{
+            let Reply::PrivateExport(v)=c.call(Action::PrivateExport(q(&blob)))else{panic!("actual blob extract")};assert_eq!(v.status,"private_exported");assert_eq!(v.observed_object_type,"blob");assert!(v.private_output_verified);assert_eq!(v.rows.len(),1);assert_eq!(v.rows[0].oid,blob);assert_eq!(v.rows[0].size,data.len()as u64);assert_eq!(v.rows[0].sha256,format!("{:x}",sha2::Sha256::digest(data)));
+            let path=PathBuf::from(v.output_path);assert_eq!(path.file_name().unwrap(),"blob.bin");assert_eq!(std::fs::read(&path).unwrap(),data);outputs.push(path);
+        }
+        assert_ne!(outputs[0],outputs[1]);assert_eq!(std::fs::read(&outputs[0]).unwrap(),data);
+        for invalid in [PrivateExportQuery{confirm_private:false,..q(&blob)},PrivateExportQuery{external_destination:true,..q(&blob)},PrivateExportQuery{auto_open:true,..q(&blob)},PrivateExportQuery{expected_index_identity:"0".repeat(64),..q(&blob)}]{
+            assert!(matches!(c.call(Action::PrivateExport(invalid)),Reply::Failure(_)));
+        }
+        assert_eq!(before,snapshot(dir));c.close_cleanly();assert!(outputs.iter().all(|p|!p.exists()));
+    }
+}
+
 #[test]
 fn native_private_tree_commit_and_tag_construction_no_source_publication_both_formats(){
     use sha2::Digest;

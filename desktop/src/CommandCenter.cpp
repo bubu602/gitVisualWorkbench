@@ -59,7 +59,7 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
         {"hash-object",tr("固定文件对象标识"),"GD-096 hash 对象 标识",tr("计算固定普通 blob 的标识，不读取实时工作树。"),findChild<QPushButton*>("fileHashButton")},
         {"count-objects",tr("对象空间诊断"),"GD-125 GD-132 verify-pack 维护 校验 包",tr("读取有界对象空间和私有副本中的包校验结果。"),maintenanceSpace_},
         {"rev-parse",tr("仓库结构"),"GD-013 仓库 结构 路径",tr("查询当前已验证仓库的真实目录和引用存储。"),repoOverview_},
-        {"cat-file",tr("对象检查器"),"GD-095 对象 检查",tr("读取私有对象视图中的完整对象标识、类型和大小。"),findChild<QPushButton*>("objectInspectButton")},
+        {"cat-file",tr("对象检查器"),"GD-095 对象 检查",tr("读取私有对象视图中的完整对象标识、类型和大小。"),findChild<QPushButton*>("objectQueryPageNav")},
         {"ls-files",tr("索引文件"),"GD-097 index 索引",tr("检查隔离的索引快照及冲突阶段，不修改索引。"),findChild<QPushButton*>("indexInspectButton")},
         {"refs",tr("引用存储检查"),"GD-110 refs 引用 校验",tr("在私有快照上运行有界引用存储检查。"),findChild<QPushButton*>("refStorageButton")},
         {"for-each-ref",tr("遍历引用"),"GD-111 引用 遍历",tr("读取经验证的本地引用清单。"),findChild<QPushButton*>("refEnumerateButton")},
@@ -86,7 +86,7 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
     QDialog dialog(this);dialog.setWindowTitle(helpMode?tr("Git 帮助"):tr("命令中心"));dialog.resize(1220,650);
     auto *layout=new QVBoxLayout(&dialog);
     auto *title=new QLabel(helpMode?tr("Git 帮助 · git help"):tr("命令中心 · 安全业务入口"));layout->addWidget(title);
-    auto *context=new QLabel(tr("来源：%1 · %2").arg(source==historyPage_?tr("提交历史"):source==workspacePage_?tr("工作区"):source==worktreePage_?tr("文件清单"):source==previewPage_?tr("差异预览"):tr("最近仓库"),hasRepo_?repoName_->text():tr("未打开仓库")));
+    auto *context=new QLabel(tr("来源：%1 · %2").arg(source==historyPage_?tr("提交历史"):source==workspacePage_?tr("工作区"):source==worktreePage_?tr("文件清单"):source==previewPage_?tr("差异预览"):source==objectQueryPage_?tr("对象检查器"):tr("最近仓库"),hasRepo_?repoName_->text():tr("未打开仓库")));
     context->setTextFormat(Qt::PlainText);layout->addWidget(context);
     auto *columns=new QHBoxLayout;layout->addLayout(columns,1);
     auto *filters=new QVBoxLayout;columns->addLayout(filters,2);

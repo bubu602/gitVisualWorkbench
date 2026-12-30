@@ -52,6 +52,27 @@ class CandidateInspectionSource(unittest.TestCase):
                 candidate.archive_listing(listing(names))
         with self.assertRaises(pilot.Refusal):candidate.archive_listing("Type = 7z\n----------\nPath = foo\nSize = 1")
 
+    def test_unknown_kind_diagnostic_never_relaxes_refusal_or_exposes_values(self):
+        for name,role in (("[NSIS].nsi","known_metadata"),
+                          ("$INSTDIR/bin/GitDock.exe","manifest_payload"),
+                          ("$PLUGINSDIR/secret-canary.dll","plugin_member"),
+                          ("secret-canary.dll","unrecognized")):
+            source=("Type = Nsis\n----------\nPath = "+name+
+                    "\nSize = \nPacked Size = 123\nFolder = -\nComment = secret-value\nPrivate = secret-field")
+            report={}
+            with self.subTest(role=role),self.assertRaisesRegex(pilot.Refusal,"unknown_nsis_member_kind"):
+                candidate.archive_listing(source,report,{"bin/GitDock.exe":"a"*64})
+            observation=report["nsis_listing_observation"]
+            self.assertEqual(observation["listing_sha256"],hashlib.sha256(source.encode()).hexdigest())
+            item=observation["first_unknown_member"]
+            self.assertEqual(item["role"],role)
+            self.assertEqual(item["size_kind"],"empty")
+            self.assertEqual(item["packed_size_kind"],"decimal")
+            self.assertEqual(item["folder_kind"],"file")
+            self.assertEqual(item["unknown_field_count"],1)
+            self.assertNotIn("secret",json.dumps(report))
+            self.assertEqual("known_metadata_name" in item,role=="known_metadata")
+
     def test_reject_partial_or_additional_runtime(self):
         files={"bin/GitDock.exe":"a"*64,"bin/gitdock-core.exe":"b"*64}
         for names in (["bin/GitDock.exe"],["bin/GitDock.exe","bin/gitdock-core.exe","bin/unknown.dll"],

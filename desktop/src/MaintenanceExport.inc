@@ -102,33 +102,36 @@ bool verifyMaintenanceManifest(const gitdock::v1::MaintenanceDiagnosticArchive &
 }
 }
 void MainWindow::showMaintenanceDiagnosticArchive(const gitdock::v1::MaintenanceDiagnosticArchive &archive){
-    QDialog dialog(this);dialog.setWindowTitle(tr("导出诊断包（统计模式）"));dialog.resize(960,540);
+    QDialog dialog(this);dialog.setWindowTitle(tr("导出诊断包（统计模式）"));dialog.resize(1020,720);
     auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-135"),"section"));
-    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    auto *body=new QHBoxLayout;outer->addLayout(body,1);auto *left=new QWidget;left->setMinimumWidth(320);auto *l=column(left,10);l->setSpacing(8);
+    auto *settings=new QScrollArea;settings->setObjectName("maintenanceDiagnosticSettingsScroll");settings->setWidgetResizable(true);settings->setFrameShape(QFrame::NoFrame);settings->setMinimumWidth(350);settings->setMaximumWidth(430);settings->setWidget(left);body->addWidget(settings,2);
     l->addWidget(label(tr("输出目录（必须是现有独立本机目录）")));
     auto *dir=new QLineEdit;dir->setObjectName("maintenanceDiagnosticDirectory");l->addWidget(dir);
     auto *browse=button(tr("选择目录…"));l->addWidget(browse);connect(browse,&QPushButton::clicked,&dialog,[&]{auto s=QFileDialog::getExistingDirectory(&dialog,tr("选择诊断包输出目录"));if(!s.isEmpty())dir->setText(s);});
     l->addWidget(label(tr("报告标识")));auto *id=new QLineEdit("diagnostic");id->setObjectName("maintenanceDiagnosticId");l->addWidget(id);
     l->addWidget(label(tr("采集范围：GitDock 统计模式")));
     auto *full=new QCheckBox(tr("包含完整元数据（不可用）"));full->setEnabled(false);l->addWidget(full);
-    l->addWidget(label(tr("不采集原始 git diagnose、路径、对象标识、配置、日志或身份。")));
+    auto fitWarning=[l](QLabel *warning){warning->setWordWrap(true);warning->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Minimum);warning->setMinimumHeight(std::max(warning->fontMetrics().lineSpacing()*2+6,warning->heightForWidth(300)+8));warning->setToolTip(warning->text());l->addWidget(warning);};
+    fitWarning(label(tr("不采集原始 git diagnose、路径、对象标识、配置、日志或身份。")));
     auto *risk=label(tr("隐私风险：无法保证匿名化或彻底清除敏感信息。平台、架构、对象格式和数字版本可能识别环境。"));
-    risk->setObjectName("maintenanceDiagnosticPrivacyRisk");risk->setTextFormat(Qt::PlainText);risk->setWordWrap(true);l->addWidget(risk);
-    auto *observed=label(tr("本次统计：%1；卷可用空间：%2。").arg(archive.stats_available()?tr("包含对象数量及大小"):tr("不可用（未填零）"),archive.volume_free_observed()?tr("已包含"):tr("未包含")));observed->setObjectName("maintenanceDiagnosticObservedMetadata");observed->setWordWrap(true);l->addWidget(observed);
+    risk->setObjectName("maintenanceDiagnosticPrivacyRisk");risk->setTextFormat(Qt::PlainText);fitWarning(risk);
+    auto *observed=label(tr("本次统计：%1；卷可用空间：%2。").arg(archive.stats_available()?tr("包含对象数量及大小"):tr("不可用（未填零）"),archive.volume_free_observed()?tr("已包含"):tr("未包含")));observed->setObjectName("maintenanceDiagnosticObservedMetadata");fitWarning(observed);
     auto *share=button(tr("直接分享 / 上传（已禁用）"));share->setObjectName("maintenanceDiagnosticShare");share->setEnabled(false);share->setToolTip(tr("没有匿名化保证或分享授权；仅允许保存到本机。"));l->addWidget(share);l->addStretch();
-    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    auto *right=new QWidget;right->setMinimumWidth(440);body->addWidget(right,3);auto *r=column(right,10);r->setSpacing(8);
     r->addWidget(label(tr("诊断包清单"),"section"));
     auto *table=new QTableWidget(archive.entries_size(),3);table->setObjectName("maintenanceDiagnosticManifest");r->addWidget(table);
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("内容"),tr("字节"),tr("SHA-256")});table->horizontalHeader()->setStretchLastSection(true);
-    for(int i=0;i<archive.entries_size();++i){const auto &e=archive.entries(i);table->setItem(i,0,new QTableWidgetItem(qs(e.name())));table->setItem(i,1,new QTableWidgetItem(QString::number(e.bytes())));table->setItem(i,2,new QTableWidgetItem(qs(e.sha256())));}
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("内容"),tr("字节"),tr("SHA-256")});reviewPathTable(table);table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);
+    for(int i=0;i<archive.entries_size();++i){const auto &e=archive.entries(i);table->setItem(i,0,new QTableWidgetItem(qs(e.name())));table->setItem(i,1,new QTableWidgetItem(QString::number(e.bytes())));auto *digest=new QTableWidgetItem(qs(e.sha256()));digest->setToolTip(digest->text());table->setItem(i,2,digest);}
     const QByteArray data(archive.data().data(),qsizetype(archive.data().size()));const bool valid=verifyMaintenanceManifest(archive,data);
     auto *status=label(valid?(archive.stats_available()?tr("已预览并验证统计包，尚未输出文件。"):tr("已预览统计不可用报告（不填零），尚未输出文件。")):tr("包或清单校验失败，禁止输出。"));
-    status->setTextFormat(Qt::PlainText);status->setWordWrap(true);status->setTextInteractionFlags(Qt::TextSelectableByMouse);status->setObjectName("maintenanceDiagnosticStatus");r->addWidget(status);
+    status->setTextFormat(Qt::PlainText);status->setWordWrap(true);status->setTextInteractionFlags(Qt::TextSelectableByMouse);status->setObjectName("maintenanceDiagnosticStatus");auto *statusScroll=new QScrollArea;statusScroll->setObjectName("maintenanceDiagnosticStatusScroll");statusScroll->setWidgetResizable(true);statusScroll->setWidget(status);statusScroll->setFrameShape(QFrame::NoFrame);statusScroll->setMinimumHeight(status->fontMetrics().lineSpacing()*4+statusScroll->horizontalScrollBar()->sizeHint().height()+14);statusScroll->setMaximumHeight(statusScroll->minimumHeight()+30);r->addWidget(statusScroll);
+    auto *copyStatus=button(tr("复制完整本地输出状态"));copyStatus->setObjectName("maintenanceDiagnosticCopyStatus");r->addWidget(copyStatus);connect(copyStatus,&QPushButton::clicked,&dialog,[status]{QApplication::clipboard()->setText(status->text());});
     auto *write=button(tr("生成诊断包（新文件）"));write->setObjectName("maintenanceDiagnosticWrite");write->setEnabled(valid);r->addWidget(write);
     connect(write,&QPushButton::clicked,&dialog,[&]{
         if(!valid||!hasRepo_||repo_.tree_id()!=archive.tree_id())return;
         auto result=publishMaintenanceFile(dir->text(),id->text(),"gitdock-diagnostic-",".zip",data,{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())});
-        status->setText(result.message);
+        status->setText(result.message);status->setToolTip(result.message);
     });
     auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
 }

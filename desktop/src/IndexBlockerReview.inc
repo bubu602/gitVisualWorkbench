@@ -15,6 +15,8 @@ bool exactIndexBlockerRows(const IndexBlockers &rows,const std::string &snapshot
 }
 bool exactPrivateExportOutput(const gitdock::v1::PrivateExportResult &v,size_t len){
     const auto &q=v.selection();if(!v.private_only()||!q.confirm_private()||q.external_destination()||q.auto_open()||!v.blockers().empty()||!v.conflicts().empty())return false;
+    if(q.mode()=="blob"&&v.observed_object_type()!="blob")return false;
+    if(q.mode()=="index"&&!v.observed_object_type().empty())return false;
     if(v.status()!="private_exported")return (v.status()=="index_absent"||v.status()=="empty")&&!v.private_output_verified()&&v.output_path().empty()&&v.rows().empty();
     if(!v.private_output_verified()||v.output_path().empty()||v.rows_size()<1||v.rows_size()>128)return false;
     QSet<QByteArray> seen,requested;

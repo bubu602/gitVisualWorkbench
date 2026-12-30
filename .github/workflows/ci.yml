@@ -382,6 +382,10 @@ jobs:
                       maintenance::storage_pack_index_unpack_real_protocol_both_formats \
                       maintenance::gd138_checksum_valid_malformed_pack_native_index_refusal_both_formats \
                       maintenance::gd139_selected_pack_damage_ranges_and_stale_recheck_both_formats \
+                      private_objects::private_extract_gd105_actual_type_handoff_independent_same_name_both_formats \
+                      remote_endpoint_drafts_validate_direction_and_never_echo_or_change_addresses \
+                      environment::environment_isolated_diagnostics_bind_hello_without_repository \
+                      maintenance::gd141_selected_real_stream_and_empty_target_identity_both_formats \
                       ordinary_file::actual_move_target_compare_retires_old_plan_without_overwrite_both_formats; do
             run_native "$case" --test protocol "$case"
           done
@@ -609,6 +613,21 @@ jobs:
         with:
           name: GitDock-pinned-qt-flow13-source-${{ matrix.os }}-${{ github.run_attempt }}
           path: acceptance/pinned-qt-flow13/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Isolated build-pinned native Qt FLOW14 source fixture
+        id: pinned_qt_flow14
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+        run: bash tools/pinned_qt_flow14.sh
+      - name: Upload pinned Qt FLOW14 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_flow14.outcome != 'skipped' && steps.pinned_qt_flow14.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-flow14-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/pinned-qt-flow14/
           if-no-files-found: error
           retention-days: 30
       - name: Prepare optional source-build visual evidence directory

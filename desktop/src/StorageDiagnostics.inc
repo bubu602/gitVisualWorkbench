@@ -1,35 +1,40 @@
 // GD-147 actual private info/refs and objects/info/packs generation/readback.
 void MainWindow::showStorageStaticInfo(const gitdock::v1::StorageStaticInfo &info,quint64 requestId){
-    QDialog dialog(this);dialog.setWindowTitle(tr("静态服务元数据（独立副本模拟）"));dialog.resize(940,610);
+    QDialog dialog(this);dialog.setWindowTitle(tr("静态服务元数据（独立副本模拟）"));dialog.resize(1020,760);
     auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("存储与传输 / GD-147"),"section"));
-    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    auto *body=new QHBoxLayout;outer->addLayout(body,1);auto *left=new QWidget;left->setMaximumWidth(430);left->setMinimumWidth(330);body->addWidget(left,2);auto *l=column(left,10);l->setSpacing(6);
     l->addWidget(label(tr("目标：当前仓库的独立对象副本，安全替代引用名称")));
-    auto *source=label(tr("当前源：%1").arg(visiblePath(qs(repo_.root()))));source->setTextFormat(Qt::PlainText);source->setToolTip(visiblePath(qs(repo_.root())));l->addWidget(source);
+    auto *source=new QPlainTextEdit(tr("当前源：%1").arg(visiblePath(qs(repo_.root()))));source->setReadOnly(true);source->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);source->setToolTip(source->toPlainText());source->setFixedHeight(source->fontMetrics().lineSpacing()*3+12);l->addWidget(source);
     l->addWidget(label(tr("更新范围：静态传输辅助文件（模拟）")));
     auto *force=new QCheckBox(tr("强制重写源服务文件（不可用）"));force->setEnabled(false);l->addWidget(force);
     l->addWidget(label(tr("命令：git update-server-info（仅私有副本）")));
     l->addWidget(label(tr("不假设当前仓库已配置静态服务，不部署服务或修改源文件。")));
-    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    auto *right=new QWidget;right->setMinimumWidth(480);body->addWidget(right,3);auto *r=column(right,10);r->setSpacing(8);
     const bool verified=info.verified()&&info.independent_ref_catalog_verified()&&info.source_snapshot_rechecked();
     auto *status=label(verified?tr("私有元数据已生成并按映射验证；独立原生引用目录与对象包清单一致；源仓库未更新。"):tr("模拟未通过，禁止依赖结果。"));
     status->setObjectName("storageStaticStatus");r->addWidget(status);
     auto *table=new QTableWidget(2,3);table->setObjectName("storageStaticRows");r->addWidget(table);
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("文件"),tr("模拟条目"),tr("已读回 SHA-256")});table->horizontalHeader()->setStretchLastSection(true);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("文件"),tr("模拟条目"),tr("已读回 SHA-256")});reviewPathTable(table);table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setItem(0,0,new QTableWidgetItem("info/refs"));table->setItem(0,1,new QTableWidgetItem(QString::number(info.direct_refs())));table->setItem(0,2,new QTableWidgetItem(qs(info.info_refs_sha256())));
     table->setItem(1,0,new QTableWidgetItem("objects/info/packs"));table->setItem(1,1,new QTableWidgetItem(QString::number(info.packs())));table->setItem(1,2,new QTableWidgetItem(qs(info.info_packs_sha256())));
     auto *exact=label(verified?tr("实际私有文件读回：直接引用 %1，剥离标签引用 %2；info/refs %3 字节，objects/info/packs %4 字节。私有副本已释放，不是源或已发布服务器元数据。")
         .arg(info.direct_refs()).arg(info.peeled_refs()).arg(info.info_refs_bytes()).arg(info.info_packs_bytes()):tr("缺少完整验证证据，不能依赖摘要。"));
     exact->setObjectName("storageStaticExactReadback");r->addWidget(exact);
     for(int row=0;row<2;++row)if(auto *item=table->item(row,2))item->setToolTip(verified?item->text():tr("未核实"));
+    auto *copyHash=button(tr("复制所选完整 SHA-256"));copyHash->setObjectName("storageStaticCopyHash");r->addWidget(copyHash);copyHash->setEnabled(false);
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&,copyHash]{copyHash->setEnabled(verified&&table->currentRow()>=0);});
+    connect(copyHash,&QPushButton::clicked,&dialog,[&,copyHash]{if(copyHash->isEnabled())if(auto *item=table->item(table->currentRow(),2))QApplication::clipboard()->setText(item->text());});
     if(!verified)table->setEnabled(false);
     const bool exportReady=verified&&info.export_plan_id().size()==32&&QRegularExpression("^[0-9a-f]{64}$").match(qs(info.export_zip_sha256())).hasMatch()&&info.export_zip_bytes()>0&&info.export_zip_bytes()<=64*1024;
     auto *destination=new QLineEdit;destination->setObjectName("storageStaticExportDirectory");destination->setReadOnly(true);
     auto *choose=button(tr("选择独立输出目录…"));choose->setObjectName("storageStaticExportChoose");choose->setEnabled(exportReady);
     auto *name=new QLineEdit("metadata");name->setObjectName("storageStaticExportName");name->setEnabled(exportReady);
-    auto *consent=new QCheckBox(tr("明确同意仅本机新建 ZIP（含实际对象标识和替代引用；不会部署或联网）"));
+    auto *consent=new QCheckBox(tr("明确同意仅本机新建 ZIP"));
     consent->setObjectName("storageStaticExportConsent");consent->setEnabled(exportReady);
     auto *publish=button(tr("输出已核验私有元数据（新文件）"));publish->setObjectName("storageStaticExportConfirm");publish->setEnabled(false);
-    l->addWidget(label(exportReady?tr("可选输出：仅两份实际私有文件；ZIP SHA-256 %1，%2 字节。选定安全独立目录，永不覆盖。替代引用不是实际服务器配置。").arg(qs(info.export_zip_sha256())).arg(info.export_zip_bytes()):tr("当前平台或预算未提供安全新文件发布；仍可查看私有结果。")));
+    l->addWidget(label(exportReady?tr("可选输出：仅两份实际私有文件（%1 字节）。选定安全独立目录，永不覆盖。").arg(info.export_zip_bytes()):tr("当前平台或预算未提供安全新文件发布；仍可查看私有结果。")));
+    if(exportReady){auto *digest=new QPlainTextEdit(qs(info.export_zip_sha256()));digest->setObjectName("storageStaticExportExactHash");digest->setReadOnly(true);digest->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);digest->setAccessibleName(tr("ZIP SHA-256（完整可复制）"));digest->setToolTip(digest->toPlainText());digest->setFixedHeight(digest->fontMetrics().lineSpacing()*3+12);l->addWidget(digest);}
+    l->addWidget(label(tr("ZIP 含实际对象标识和替代引用；替代引用不是实际服务器配置。不会部署或联网。")));
     l->addWidget(destination);l->addWidget(choose);l->addWidget(label(tr("输出标识（gitdock-static-标识.zip）")));l->addWidget(name);l->addWidget(consent);l->addWidget(publish);l->addStretch();
     auto update=[&]{publish->setEnabled(exportReady&&consent->isChecked()&&!destination->text().isEmpty()&&QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$").match(name->text()).hasMatch());};
     connect(choose,&QPushButton::clicked,&dialog,[&]{const auto dir=QFileDialog::getExistingDirectory(&dialog,tr("选择安全独立输出目录"));if(!dir.isEmpty()){destination->setText(canonicalMaintenanceDirectory(dir));consent->setChecked(false);update();}});

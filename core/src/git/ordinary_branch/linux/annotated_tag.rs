@@ -117,7 +117,7 @@ pub(in crate::git) async fn confirm(g:&Git,ctx:&Context,p:&AnnotatedTagPlan,q:Or
             put_object(ctx,&mut expected,&p.material,&locks,&c)?;
             if *c.borrow()||guard.verify().is_err()||stable_image(ctx,&locks,&c)?!=expected||attest(&native).is_err(){return Err(stale());}
             let full=format!("refs/tags/{}",q.name);let zero="0".repeat(ctx.oid_len);
-            let args=["-c","core.logAllRefUpdates=false","update-ref","--no-deref",&full,&q.candidate_tag_oid,&zero].map(str::to_owned);
+            let args=["-c","core.logAllRefUpdates=false","-c","core.hooksPath=/dev/null","update-ref","--no-deref",&full,&q.candidate_tag_oid,&zero].map(str::to_owned);
             let (code,out)=native.run_child(native.command(Some(&ctx.cwd),&args),None,c.clone(),Duration::from_secs(15),true,None,256).await?;
             if code!=Some(0)||!out.is_empty()||guard.verify().is_err()||logs.same(&ctx.cwd).is_err(){return Err(stale());}
             let actual=stable_image(ctx,&locks,&c)?;let path=format!(".git/{full}");

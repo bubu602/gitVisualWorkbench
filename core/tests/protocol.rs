@@ -2229,18 +2229,18 @@ fn remote_endpoint_drafts_validate_direction_and_never_echo_or_change_addresses(
         git(dir,&["config","--add","remote.origin.url",&format!("https://{ENDPOINT_MARKER}-second.example.invalid/repo")]);
         git(dir,&["config","branch.main.remote","origin"]);git(dir,&["config","branch.main.merge","refs/heads/main"]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
-        let q=|remote:&str,operation,candidate:&str|Action::RemoteEndpointDraft(RemoteEndpointDraftQuery{tree_id:repo.tree_id.clone(),remote_name:remote.into(),operation,candidate:candidate.into()});
+        let q=|remote:&str,operation,candidate:&str|Action::RemoteEndpointDraft(RemoteEndpointDraftQuery{tree_id:repo.tree_id.clone(),remote_name:remote.into(),operation,candidate:candidate.into(),verify_private_candidate:true});
         let before=snapshot(dir);
         let Reply::RemoteEndpointDraft(push)=c.call(q("origin",2,&format!("https://{ENDPOINT_MARKER}-proposed.example.invalid/repo")))else{panic!("push draft")};
         assert_eq!((push.direct_fetch_count,push.direct_push_count,push.planned_fetch_count,push.planned_push_count),(2,0,2,1));
-        assert_eq!(push.candidate_transport,"https");assert_eq!(push.configured_branch_dependencies,1);
+        assert_eq!(push.candidate_transport,"https");assert_eq!(push.configured_branch_dependencies,1);assert!(push.native_direct_candidate_verified);assert_eq!(push.direct_fetch_dependency_refs,["refs/heads/main"]);
         assert_redacted(&push);
         let proposed=dir.join(format!("{ENDPOINT_MARKER} path with spaces"));
         let Reply::RemoteEndpointDraft(fetch)=c.call(q("origin",1,proposed.to_str().unwrap()))else{panic!("fetch draft")};
         assert_redacted(&fetch);assert_eq!((fetch.planned_fetch_count,fetch.planned_push_count),(1,0));assert_eq!(fetch.candidate_transport,"local");
         let Reply::RemoteEndpointDraft(remove)=c.call(q("origin",4,""))else{panic!("remote removal draft")};
         assert_redacted(&remove);assert_eq!((remove.planned_fetch_count,remove.planned_push_count,remove.configured_branch_dependencies),(0,0,1));
-        assert_eq!(remove.direct_remote_keys,3);
+        assert_eq!(remove.direct_remote_keys,3);assert!(remove.native_direct_candidate_verified);assert_eq!(remove.direct_fetch_dependency_refs,["refs/heads/main"]);
         for candidate in ["https://user:secret@example.invalid/repo","https://example.invalid/repo?secret=private","ext::echo forbidden","file://remotehost/repo","https://-invalid.example/repo","https://example.invalid:0/repo","https://example.invalid/repo\nmore","../relative-repo"]{
             assert!(matches!(c.call(q("origin",2,candidate)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
         }
@@ -2250,6 +2250,10 @@ fn remote_endpoint_drafts_validate_direction_and_never_echo_or_change_addresses(
         git(dir,&["config","--add","remote.origin.pushurl",&format!("https://{ENDPOINT_MARKER}-push.example.invalid/repo")]);
         let before=snapshot(dir);let Reply::RemoteEndpointDraft(remove_push)=c.call(q("origin",3,""))else{panic!("push override removal")};
         assert_redacted(&remove_push);assert_eq!((remove_push.direct_push_count,remove_push.planned_fetch_count,remove_push.planned_push_count),(1,2,0));assert_eq!(snapshot(dir),before);
+        git(dir,&["config","branch.other.pushRemote","origin"]);git(dir,&["config","remote.pushDefault","origin"]);
+        let before=snapshot(dir);let Reply::RemoteEndpointDraft(impact)=c.call(q("origin",4,""))else{panic!("native dependency candidate")};assert_eq!(impact.direct_push_dependency_refs,["refs/heads/other"]);assert!(impact.direct_push_default_dependency&&impact.native_direct_candidate_verified);assert_eq!(snapshot(dir),before);
+        git(dir,&["config","remote.origin.other.url","https://unrelated.example.invalid/r"]);let before=snapshot(dir);assert!(matches!(c.call(q("origin",4,"")),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));assert_eq!(snapshot(dir),before);git(dir,&["config","--remove-section","remote.origin.other"]);
+        git(dir,&["config","include.path","never-read"]);let before=snapshot(dir);assert!(matches!(c.call(q("origin",4,"")),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));assert_eq!(snapshot(dir),before);git(dir,&["config","--unset-all","include.path"]);
         std::fs::write(dir.join(".git/config.lock"),b"fixture").unwrap();let before=snapshot(dir);
         assert!(matches!(c.call(q("origin",4,"")),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));assert_eq!(snapshot(dir),before);c.close_cleanly();
     }

@@ -149,7 +149,7 @@ void MainWindow::openRemoteEndpointDraft(const std::string &name,const std::stri
     if(!hasRepo_||active_||repo_.tree_id()!=tree)return;
     const auto gen=generation_;
     QDialog dialog(this);dialog.setWindowTitle(tr("远端地址编辑草稿"));auto *v=new QVBoxLayout(&dialog);
-    v->addWidget(plain(tr("远端：%1 · 当前仓库直接配置。当前地址不会显示；编辑方案只预览，不连接或保存。").arg(text(name))));
+    v->addWidget(plain(tr("远端：%1 · 当前仓库直接配置。当前地址不会显示；核对将使用私有内存中的实际 Git 直接配置解析，不连接或保存。").arg(text(name))));
     auto *operation=new QComboBox;operation->setObjectName("remoteEndpointOperation");
     operation->addItem(tr("拟议替换抓取地址（单值）"),gitdock::v1::REMOTE_ENDPOINT_REPLACE_FETCH);
     operation->addItem(tr("拟议替换独立推送地址（单值）"),gitdock::v1::REMOTE_ENDPOINT_REPLACE_PUSH);
@@ -168,7 +168,7 @@ void MainWindow::openRemoteEndpointDraft(const std::string &name,const std::stri
     connect(preview,&QPushButton::clicked,&dialog,&QDialog::accept);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);update();dialog.resize(700,340);
     if(dialog.exec()!=QDialog::Accepted||active_||!hasRepo_||repo_.tree_id()!=tree||generation_!=gen||pages_->currentWidget()!=historyPage_)return;
     gitdock::v1::Request r;auto *q=r.mutable_remote_endpoint_draft();q->set_tree_id(tree);q->set_remote_name(name);q->set_operation(static_cast<gitdock::v1::RemoteEndpointOperation>(operation->currentData().toInt()));
-    if(candidate->isEnabled())q->set_candidate(candidate->text().toStdString());
+    q->set_verify_private_candidate(true);if(candidate->isEnabled())q->set_candidate(candidate->text().toStdString());
     queue({Kind::RemoteEndpointDraft,std::move(r)});
 }
 
@@ -180,17 +180,26 @@ void MainWindow::showRemoteEndpointDraft(const gitdock::v1::RemoteEndpointDraft 
         p.configured_branch_dependencies()<=1024&&
         p.planned_fetch_count()==(op==gitdock::v1::REMOTE_ENDPOINT_REPLACE_FETCH?1u:op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG?0u:p.direct_fetch_count())&&
         p.planned_push_count()==(op==gitdock::v1::REMOTE_ENDPOINT_REPLACE_PUSH?1u:op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_PUSH_OVERRIDE||op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG?0u:p.direct_push_count())&&
-        (replacing?transports.contains(text(p.candidate_transport())):p.candidate_transport().empty());
+        (replacing?transports.contains(text(p.candidate_transport())):p.candidate_transport().empty())&&
+        p.native_direct_candidate_verified()==q.verify_private_candidate()&&p.direct_fetch_dependency_refs_size()<=1024&&p.direct_push_dependency_refs_size()<=1024;
     if(!valid){offline(tr("远端地址草稿与当前请求不一致，请重新打开仓库。"));return;}
     QDialog dialog(this);dialog.setWindowTitle(tr("远端地址草稿复核"));auto *v=new QVBoxLayout(&dialog);
     v->addWidget(plain(tr("远端：%1 · 当前仓库直接配置。候选地址及当前地址均未显示。").arg(text(p.remote_name()))));
     v->addWidget(plain(tr("抓取地址记录：%1 → %2\n独立推送地址记录：%3 → %4\n直接抓取映射 %5 条，推送规则 %6 条。")
         .arg(p.direct_fetch_count()).arg(p.planned_fetch_count()).arg(p.direct_push_count()).arg(p.planned_push_count()).arg(p.direct_fetch_rules()).arg(p.direct_push_rules())));
     if(replacing)v->addWidget(plain(tr("候选类型：%1（仅语法分类，未验证目标身份、路径、认证或可达性）。").arg(text(p.candidate_transport()))));
+    if(p.native_direct_candidate_verified()){auto *proof=plain(tr("实际 Git 私有内存候选直接记录已逐项回读；原配置物理标识及字节重新核对未变化。未保存。"));proof->setObjectName("remoteEndpointNativeProof");v->addWidget(proof);}
     if(op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG)v->addWidget(plain(tr("拟议移除本地远端配置记录 %1 条；关联分支配置 %2 个，%3 不改变服务器或引用。").arg(p.direct_remote_keys()).arg(p.configured_branch_dependencies()).arg(p.dependencies_incomplete()?tr("依赖存在未确认项。"):tr("仅直接配置。"))));
+    if(op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG&&p.native_direct_candidate_verified()){
+        auto *deps=new QTableWidget(p.direct_fetch_dependency_refs_size()+p.direct_push_dependency_refs_size(),2);deps->setObjectName("remoteEndpointDependencies");deps->setHorizontalHeaderLabels({tr("直接配置分支键"),tr("关联方向")});deps->setEditTriggers(QAbstractItemView::NoEditTriggers);deps->horizontalHeader()->setStretchLastSection(true);int row=0;
+        for(const auto &ref:p.direct_fetch_dependency_refs()){deps->setItem(row,0,new QTableWidgetItem(text(ref)));deps->setItem(row++,1,new QTableWidgetItem(tr("branch.remote")));}
+        for(const auto &ref:p.direct_push_dependency_refs()){deps->setItem(row,0,new QTableWidgetItem(text(ref)));deps->setItem(row++,1,new QTableWidgetItem(tr("branch.pushRemote")));}v->addWidget(deps);
+        v->addWidget(plain(tr("直接 remote.pushDefault 关联：%1。%2 以上只是配置键，不确认当前分支存在或有效跟踪关系，不删除服务器仓库或本地引用。")
+            .arg(p.direct_push_default_dependency()?tr("存在"):tr("未发现"),p.private_candidate_dependencies_incomplete()?tr("存在未确认依赖。"):tr("仅直接配置。"))));
+    }
     v->addWidget(plain(tr("未展开 include %1 条；URL 重写规则：%2。不能推断继承或重写后目标。多值替换需逐项复核；此结果不是保存、连通或写入授权。")
         .arg(p.include_count()).arg(p.rewrite_rules_present()?tr("存在"):tr("直接配置未发现"))));
-    auto *close=new QPushButton(tr("关闭（不保存）"));v->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.resize(690,360);dialog.exec();
+    auto *close=new QPushButton(tr("关闭（不保存）"));v->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.resize(760,op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG?550:400);dialog.exec();
 }
 
 

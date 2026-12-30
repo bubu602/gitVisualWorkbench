@@ -21,9 +21,19 @@ inline void applyGitDockTheme(QApplication &app) {
         QPushButton { border: 1px solid #B6C3D8; border-radius: 7px; padding: 8px 12px; min-height: 23px; background: #FFF; }
         QWidget#toolbar QPushButton { padding: 6px 8px; min-height: 23px; }
         QPushButton:hover { background: #E5EEFF; border-color: #164FEB; }
-        QWidget#sidebar QPushButton { padding: 5px 8px; min-height: 23px; text-align: left; }
+        QWidget#sidebar QPushButton { padding: 4px 6px; min-height: 23px; text-align: left; border: 1px solid transparent; background: transparent; }
+        QWidget#sidebar QPushButton:hover { background: #E5EEFF; border-color: #A8BFEF; }
+        QWidget#sidebar QPushButton[shellNavActive="true"] { background: #DFE9FD; color: #164FEB; border-color: #C7D8FB; font-weight: 700; }
+        QWidget#sidebar QPushButton:disabled { color: #697996; background: transparent; border-color: transparent; }
+        QWidget#sidebar QPushButton[shellNavActive="true"]:disabled { background: #E7EFFB; color: #53698F; border-color: #C7D8FB; font-weight: 700; }
+        QWidget#sidebar QPushButton:focus { border: 2px solid #164FEB; }
+        QLabel[shellCompactInfo="true"] { background:#F4F8FF; color:#273348; border:1px solid #D9E1EE; border-radius:5px; padding:3px 6px; }
+        QLabel#shellPageContext { color:#164FEB; font-weight:600; }
+        QWidget#recentDetailsPane QPushButton { padding:4px 6px; min-height:23px; }
         QWidget#sidebarNavigation { background: #F4F8FF; }
         QComboBox#sidebarCategoryJump { background: #FFFFFF; margin: 4px 6px; }
+        QLabel[queryReadOnly="true"] { color: #087850; background: #E2F6EC; border-radius: 4px; padding: 4px 8px; }
+        QLabel[queryCapability="true"] { color: #164FEB; background: #E5EEFF; border-radius: 4px; padding: 4px 8px; }
         QPushButton[primary="true"] { background: #164FEB; border-color: #164FEB; color: white; font-weight: 700; }
         QPushButton[primary="true"]:hover { background: #1642CB; }
         QPushButton:disabled { background: #F6F8FC; color: #697996; border-color: #D9E1EE; }

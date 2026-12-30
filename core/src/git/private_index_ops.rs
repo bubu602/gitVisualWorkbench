@@ -269,7 +269,17 @@ impl Git{
             }
         }else{
             strict_oid(q.blob_oid.as_bytes(),ctx.oid_len).map_err(|_|invalid())?;
-            if q.all||!q.paths.is_empty()||!q.expected_snapshot.is_empty(){return Err(invalid());}
+            if q.all||!q.paths.is_empty()||!q.expected_snapshot.is_empty()||!q.expected_index_identity.is_empty(){return Err(invalid());}
+            let kind=self.immutable_object_type(view.path(),&q.blob_oid,ctx.oid_len,&cancel).await?;
+            result.observed_object_type=kind.clone();
+            if kind!="blob"{
+                // A native observed non-blob is not an extraction failure
+                // masquerading as empty bytes. No output cache is allocated.
+                if self.immutable_object_type(view.path(),&q.blob_oid,ctx.oid_len,&cancel).await?!=kind{return Err(failed());}
+                result.status="object_type_not_blob".into();
+                self.private_export_recheck(ctx,q,&config,copy,&physical,identity,&cancel).await?;
+                return Ok(result);
+            }
             members.push((b"blob.bin".to_vec(),q.blob_oid.clone(),0o100644));
         }
         if members.is_empty(){result.status="empty".into();self.private_export_recheck(ctx,q,&config,copy,&physical,identity,&cancel).await?;return Ok(result);}

@@ -124,3 +124,15 @@ void MainWindow::showSelectedStreamTarget(const gitdock::v1::SelectedStreamTarge
     if(answer==2&&ready){Request request;*request.mutable_selected_stream_target()=q;request.mutable_selected_stream_target()->set_expected_observation_id(review.observation_id());queue({Kind::SelectedStreamTarget,std::move(request)});}
     if(answer==3)prepareStorageStreamImport();
 }
+
+void MainWindow::showSelectedStreamTargetStale(const gitdock::v1::SelectedStreamTargetQuery &q){
+    const auto gen=generation_;
+    QDialog d(this);d.setWindowTitle(tr("GD-141 · 原迁移预检已失效"));d.resize(880,500);auto *l=column(&d);
+    auto *status=label(tr("旧预检已失效：所选输入或目标无法再次核验，可能已变化或不可读取。禁止沿用原预检；没有导入对象、更新引用或自动重试。"));
+    status->setObjectName("storageSelectedTargetStaleStatus");status->setTextFormat(Qt::PlainText);status->setWordWrap(true);l->addWidget(status);
+    for(const auto &line:{tr("原输入：%1").arg(visiblePath(qs(q.stream_path()))),tr("原目标：%1").arg(visiblePath(qs(q.target_directory())))}){auto *path=label(line);path->setTextFormat(Qt::PlainText);path->setWordWrap(true);path->setToolTip(line);l->addWidget(path);}
+    auto *old=button(tr("继续使用旧预检（禁止）"));old->setObjectName("storageSelectedTargetStaleBlocked");old->setEnabled(false);l->addWidget(old);l->addStretch();
+    auto *choose=button(tr("重新选择输入和目标…"));choose->setObjectName("storageSelectedTargetStaleChoose");l->addWidget(choose);connect(choose,&QPushButton::clicked,&d,&QDialog::accept);
+    auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    if(d.exec()==QDialog::Accepted&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==q.tree_id()&&pages_->currentWidget()==historyPage_)prepareStorageStreamImport();
+}

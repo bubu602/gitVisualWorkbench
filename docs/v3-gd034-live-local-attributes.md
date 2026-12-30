@@ -66,3 +66,36 @@ source-built GD-034 capture, including observed staged-vs-live difference
 and actual rule-file evidence. Schema descriptor/diff checks passed.
 New exact native product and Qt execution remain pending; no formal installed
 acceptance claim.
+
+## Wave34 selected-context visual refinement (source only)
+
+The existing actual result dialog now places the fixed observed path, local
+index/worktree scope, tracked/target status, read-only display filter and
+selected attribute values in a persistent left column. The right column
+contains the native layer comparison, visible row count and explicit
+no-applicable-attributes state. Unspecified and unchecked states remain
+distinct; the optional specified-only filter never runs Git and retains a
+still-visible selected row. Values retain the actual bounded/redacted display text in accessible fields and tooltips; neutral styling uses typed native state and masked pairs never receive a disagreement accent.
+the long path has an exact-copy action. A compact localized footer separates
+the primary rule-source review and auxiliary raw output/reselection.
+
+Rule source selection uses only the already received typed bounded sources.
+The actual per-layer SHA-256, optional staged blob and redacted lines are
+displayed separately, with full selectable fields, tooltip/accessibility
+and exact-copy actions. An absent source or missing blob cannot enable
+copy. Each selected rule requires a consistent typed presence/layer, exact lowercase SHA-256 and, only for a present index source, object-format-length blob identifier. Invalid proof does not export an identifier; copy acts on the valid selected typed receipt and rechecks its shape. Switching sources or opening raw output never re-runs the native query.
+Reselection retains the previous observed path and mode but requires fresh
+local-only consent, preserving all original backend scope safeguards.
+
+Both-format actual Qt fixture source now exercises a long real selected
+path, exact staged/live attribute states, retained selected row and
+visible-count filter, full staged rule digest/blob and clipboard derived
+independently from actual fixture bytes, live source switch and raw output
+without additional requests, layout geometry at requested 1100×650, and
+reselection into an actual staged-only no-match path. It separately captures
+genuine observed layer comparison, exact selected rule, and empty state only
+after assertions, and verifies repository HEAD/ref/index/config/rules/live
+files unchanged. No protocol/native policy change. The original atlas
+primary main-page integration and full C late-selection workflow are still
+open; this is current real result-surface source improvement, not formal
+1600×900 installed parity or runtime verification.

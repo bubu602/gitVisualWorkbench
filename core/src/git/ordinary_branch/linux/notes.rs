@@ -202,7 +202,7 @@ pub(in crate::git) async fn confirm(g:&Git,ctx:&Context,p:&NotePlan,q:OrdinaryNo
             if *c.borrow()||guard.verify().is_err()||stable_image(ctx,&locks,&c)?!=expected||attest(&native).is_err(){return Err(stale());}
             // Native CAS, fixed exact receipt-bound ref only. Concurrent
             // note winner rejects; already linked objects are never removed.
-            let zero="0".repeat(ctx.oid_len);let args=["-c","core.logAllRefUpdates=false","update-ref","--no-deref","refs/notes/commits",&q.candidate_notes_oid,&zero].map(str::to_owned);
+            let zero="0".repeat(ctx.oid_len);let args=["-c","core.logAllRefUpdates=false","-c","core.hooksPath=/dev/null","update-ref","--no-deref","refs/notes/commits",&q.candidate_notes_oid,&zero].map(str::to_owned);
             let (code,out)=native.run_child(native.command(Some(&ctx.cwd),&args),None,c.clone(),Duration::from_secs(15),true,None,256).await?;
             if code!=Some(0)||!out.is_empty()||guard.verify().is_err()||log.same(&ctx.cwd).is_err(){return Err(stale());}
             let actual=stable_image(ctx,&locks,&c)?;let path=".git/refs/notes/commits";
