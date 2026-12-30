@@ -3,7 +3,7 @@
 //! discovery. Returned OIDs are verified simulation results, not publication.
 use super::*;
 use super::{commit_note::{paths,strict_oid},private_index_ops::safe_path,content_search::tree_entry};
-use crate::pb::{TreeConstructQuery,TreeConstructResult,TreeMember,CommitConstructQuery,CommitConstructResult};
+use crate::pb::{TreeConstructQuery,TreeConstructResult,TreeMember,TreeConstructIssue,CommitConstructQuery,CommitConstructResult};
 use std::collections::{BTreeMap,BTreeSet};
 
 fn member_type(mode:u32)->Result<&'static str>{
@@ -14,18 +14,23 @@ impl Git{
         if q.production_write||q.allow_missing||q.members.len()>128{return Err(unsupported());}
         let(_,objects)=paths(ctx,&q.tree_id)?;let config=Box::pin(self.draft_config(ctx,&cancel)).await?;
         let view=self.fixed_object_view(ctx,&objects,&cancel).await?;let dir=view.path();
-        let mut expected=BTreeMap::new();let mut folded=BTreeSet::new();let mut input=Vec::new();let started=Instant::now();
-        for row in &q.members{
+        let mut expected=BTreeMap::new();let mut folded=BTreeSet::new();let mut input=Vec::new();let started=Instant::now();let mut issues=Vec::new();
+        let identity=repository_identity(&ctx.repo)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库身份已变化"));}
+        for (i,row) in q.members.iter().enumerate(){
             if started.elapsed()>Duration::from_secs(30){return Err(limited());}
             if *cancel.borrow(){return Err(canceled());}
-            if row.name.is_empty()||row.name.len()>255||row.name.contains('/')||row.name.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return Err(invalid());}
-            safe_path(row.name.as_bytes())?;
-            let kind=member_type(row.mode)?;
-            strict_oid(row.oid.as_bytes(),ctx.oid_len).map_err(|_|invalid())?;
-            if self.immutable_object_type(dir,&row.oid,ctx.oid_len,&cancel).await?!=kind{return Err(unsupported());}
-            if expected.insert(row.name.as_bytes().to_vec(),(row.mode,row.oid.clone())).is_some()||!folded.insert(row.name.to_lowercase()){return Err(invalid());}
+            let issue=|reason:&str,expected_type:&str,actual_type:&str|TreeConstructIssue{row:(i+1) as u32,reason:reason.into(),expected_type:expected_type.into(),actual_type:actual_type.into()};
+            if row.name.is_empty()||row.name.len()>255||row.name.contains('/')||row.name.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))||safe_path(row.name.as_bytes()).is_err(){issues.push(issue("invalid_name","",""));continue;}
+            let Ok(kind)=member_type(row.mode)else{issues.push(issue("invalid_mode","",""));continue;};
+            if strict_oid(row.oid.as_bytes(),ctx.oid_len).is_err(){issues.push(issue("invalid_oid",kind,""));continue;}
+            let actual=self.immutable_object_type(dir,&row.oid,ctx.oid_len,&cancel).await?;
+            if actual!=kind{issues.push(issue("type_mismatch",kind,&actual));continue;}
+            if expected.contains_key(row.name.as_bytes())||!folded.insert(row.name.to_lowercase()){issues.push(issue("duplicate_name","",""));continue;}
+            expected.insert(row.name.as_bytes().to_vec(),(row.mode,row.oid.clone()));
             input.extend(format!("{:06o} {kind} {}\t{}",row.mode,row.oid,row.name).into_bytes());input.push(0);
         }
+        if !issues.is_empty(){paths(ctx,&q.tree_id)?;config.recheck(&cancel).await?;if repository_identity(&ctx.repo)?!=identity{return Err(failure(ErrorCode::StaleContext,"仓库身份已变化"));}return Ok(TreeConstructResult{tree_id:q.tree_id.clone(),private_only:true,issues,..Default::default()});}
         let args=["mktree","-z"].map(str::to_owned);
         let(code,raw)=self.run_child(self.command(Some(dir),&args),Some(input),cancel.clone(),Duration::from_secs(15),true,None,128).await?;
         if code!=Some(0){return Err(unsupported());}
@@ -43,8 +48,16 @@ impl Git{
                 members.push(TreeMember{name:std::str::from_utf8(name).map_err(|_|failed())?.into(),mode,oid:id});
             }
         }
-        if actual!=expected{return Err(failed());}paths(ctx,&q.tree_id)?;config.recheck(&cancel).await?;
-        Ok(TreeConstructResult{tree_id:q.tree_id.clone(),tree_oid:oid,members,private_only:true})
+        if actual!=expected{return Err(failed());}
+        let args=["cat-file","tree",&oid].map(str::to_owned);
+        let(code,bytes)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(12),true,None,OUTPUT_LIMIT).await?;
+        if code!=Some(0){return Err(failed());}
+        let args=["hash-object","-t","tree","--stdin"].map(str::to_owned);
+        let(code,raw)=self.run_child(self.command(Some(dir),&args),Some(bytes),cancel.clone(),Duration::from_secs(12),true,None,128).await?;
+        if code!=Some(0)||strict_oid(raw.strip_suffix(b"\n").ok_or_else(failed)?,ctx.oid_len)?!=oid{return Err(failed());}
+        paths(ctx,&q.tree_id)?;config.recheck(&cancel).await?;
+        if repository_identity(&ctx.repo)?!=identity{return Err(failure(ErrorCode::StaleContext,"仓库身份已变化"));}
+        Ok(TreeConstructResult{tree_id:q.tree_id.clone(),tree_oid:oid,members,private_only:true,object_readback_verified:true,..Default::default()})
     }
     pub async fn commit_construct(&self,ctx:&Context,q:&CommitConstructQuery,cancel:Cancel)->Result<CommitConstructResult>{
         if q.production_write||q.sign||!matches!(q.mode.as_str(),"commit"|"tag"){return Err(unsupported());}

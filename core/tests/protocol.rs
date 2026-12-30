@@ -42,6 +42,8 @@ mod private_objects;
 mod flow13;
 #[path = "protocol/replacements.rs"]
 mod replacements;
+#[path = "protocol/branch_selection.rs"]
+mod branch_selection;
 #[path = "protocol/attr_object.rs"]
 mod attr_object;
 #[path = "protocol/bisect.rs"]
@@ -2867,3 +2869,40 @@ fn actual_selected_alias_risk_chain_and_unique_literal_are_display_only_both_for
 }
 #[path = "protocol/index_export_tree_boundaries.rs"]
 mod index_export_tree_boundaries;
+
+#[test]
+fn explicit_selected_direct_identity_pair_and_separate_native_author_committer_both_formats(){
+    use gitdock_core::pb::{IdentityLocalDraftReadQuery,DirectIdentityField,DirectIdentitySigning,IdentityVariableQuery};
+    for format in ["sha1","sha256"] {
+        let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);
+        git(dir,&["config","--local","user.name","Fixture Original"]);
+        git(dir,&["config","--local","user.email","fixture-original@example.invalid"]);
+        git(dir,&["config","--local","commit.gpgsign","false"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=||Action::IdentityLocalDraftRead(IdentityLocalDraftReadQuery{tree_id:repo.tree_id.clone(),explicitly_read_direct_identity:true});
+        let before=snapshot(dir);
+        assert!(matches!(c.call(Action::IdentityLocalDraftRead(IdentityLocalDraftReadQuery{tree_id:repo.tree_id.clone(),explicitly_read_direct_identity:false})),Reply::Failure(f) if f.code==ErrorCode::TrustRequired as i32));
+        let Reply::IdentityVariable(redacted)=c.call(Action::IdentityVariable(IdentityVariableQuery{tree_id:repo.tree_id.clone()}))else{panic!("legacy redacted identity")};
+        assert!(!redacted.encode_to_vec().windows(b"fixture-original@example.invalid".len()).any(|v|v==b"fixture-original@example.invalid"));
+        let Reply::IdentityLocalDraftRead(v)=c.call(q())else{panic!("explicit actual local pair")};
+        assert_eq!(v.tree_id,repo.tree_id);assert!(v.direct_scope_observed&&!v.effective_available);
+        assert_eq!(v.name_state,DirectIdentityField::DirectIdentityValid as i32);assert_eq!(v.email_state,DirectIdentityField::DirectIdentityValid as i32);
+        assert_eq!((v.name_count,v.email_count),(1,1));assert_eq!(v.local_name,"Fixture Original");assert_eq!(v.local_email,"fixture-original@example.invalid");
+        assert_eq!(v.signing_state,DirectIdentitySigning::False as i32);assert!(v.native_check_attempted&&v.native_author_verified&&v.native_committer_verified);
+        assert_unchanged(&before,dir);
+        let Reply::IdentityLocalDraftRead(again)=c.call(q())else{panic!("fresh actual direct pair")};assert_eq!(again,v);assert_unchanged(&before,dir);
+        git(dir,&["config","--local","--add","user.email","private-duplicate@example.invalid"]);
+        let duplicate=snapshot(dir);let Reply::IdentityLocalDraftRead(ambiguous)=c.call(q())else{panic!("ambiguous actual direct email")};
+        assert_eq!(ambiguous.email_state,DirectIdentityField::DirectIdentityAmbiguous as i32);assert_eq!(ambiguous.email_count,2);assert!(ambiguous.local_email.is_empty()&&!ambiguous.native_check_attempted&&!ambiguous.native_author_verified&&!ambiguous.native_committer_verified);
+        assert!(!ambiguous.encode_to_vec().windows(b"private-duplicate@example.invalid".len()).any(|v|v==b"private-duplicate@example.invalid"));assert_unchanged(&duplicate,dir);
+        git(dir,&["config","--local","--unset-all","user.email"]);
+        let missing_before=snapshot(dir);let Reply::IdentityLocalDraftRead(missing)=c.call(q())else{panic!("actual missing email")};
+        assert_eq!(missing.email_state,DirectIdentityField::DirectIdentityMissing as i32);assert!(missing.local_email.is_empty()&&!missing.native_check_attempted&&!missing.effective_available);assert_unchanged(&missing_before,dir);
+        git(dir,&["config","--local","user.email","fixture-original@example.invalid"]);
+        git(dir,&["config","--local","user.name","bad\nprivate-invalid"]);
+        let invalid_before=snapshot(dir);let Reply::IdentityLocalDraftRead(invalid)=c.call(q())else{panic!("actual invalid literal name")};
+        assert_eq!(invalid.name_state,DirectIdentityField::DirectIdentityInvalid as i32);assert!(invalid.local_name.is_empty()&&!invalid.native_check_attempted);assert_unchanged(&invalid_before,dir);
+        assert!(!invalid.encode_to_vec().windows(b"private-invalid".len()).any(|v|v==b"private-invalid"));
+        c.close_cleanly();
+    }
+}

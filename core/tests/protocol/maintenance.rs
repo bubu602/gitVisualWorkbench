@@ -341,7 +341,7 @@ fn maintenance_private_task_simulation_both_formats(){
 }
 #[test]
 fn storage_pack_index_unpack_real_protocol_both_formats(){
-    use gitdock_core::pb::{StoragePackQuery,StoragePackInput};
+    use gitdock_core::pb::{StoragePackQuery,StoragePackInput,StoragePackInputState as I};
     use sha2::{Digest,Sha256};
     for fmt in ["sha1","sha256"]{
         let d=workspace_fixture(fmt);let dir=d.path();
@@ -349,7 +349,7 @@ fn storage_pack_index_unpack_real_protocol_both_formats(){
         let head=oid(dir);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
         let before=snapshot(dir);
         let Reply::StoragePack(p)=c.call(Action::StoragePack(StoragePackQuery{tree_id:repo.tree_id.clone(),commit_oids:vec![head.clone()]}))else{panic!("pack")};
-        assert!(p.pack.starts_with(b"PACK")&&!p.index.is_empty()&&p.objects>=3&&p.commit_oids==vec![head.clone()]);
+        assert!(p.pack.starts_with(b"PACK")&&!p.index.is_empty()&&p.objects>=3&&p.commit_oids==vec![head.clone()]);assert!(p.source_snapshot_rechecked&&p.packing_attempted&&!p.inputs_rejected&&p.input_rows.len()==1);assert_eq!(p.input_rows[0].state,I::PackInputCommit as i32);
         assert_eq!(p.pack_sha256,format!("{:x}",Sha256::digest(&p.pack)));assert_eq!(p.index_sha256,format!("{:x}",Sha256::digest(&p.index)));
         let input=|pack:Vec<u8>|StoragePackInput{tree_id:repo.tree_id.clone(),pack};
         let Reply::StorageIndex(idx)=c.call(Action::StorageIndex(input(p.pack.clone())))else{panic!("index")};
@@ -359,7 +359,15 @@ fn storage_pack_index_unpack_real_protocol_both_formats(){
         let mut broken=p.pack.clone();*broken.last_mut().unwrap()^=1;
         assert!(matches!(c.call(Action::StorageIndex(input(broken.clone()))),Reply::Failure(_)));
         assert!(matches!(c.call(Action::StorageUnpack(input(broken))),Reply::Failure(_)));
-        assert!(matches!(c.call(Action::StoragePack(StoragePackQuery{tree_id:repo.tree_id.clone(),commit_oids:vec!["f".repeat(head.len())]})),Reply::Failure(_)));
+        let unknown="f".repeat(head.len());
+        let tree=String::from_utf8(git(dir,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
+        let selection=vec![head.clone(),unknown.clone(),tree.clone()];
+        let q=StoragePackQuery{tree_id:repo.tree_id.clone(),commit_oids:selection.clone()};
+        let Reply::StoragePack(refused)=c.call(Action::StoragePack(q))else{panic!("actual mixed input refusal")};
+        assert!(refused.inputs_rejected&&refused.source_snapshot_rechecked&&!refused.packing_attempted);
+        assert!(refused.pack.is_empty()&&refused.index.is_empty()&&refused.pack_sha256.is_empty()&&refused.index_sha256.is_empty()&&refused.pack_id.is_empty()&&refused.export_plan_id.is_empty()&&refused.objects==0);
+        assert_eq!(refused.commit_oids,selection);assert_eq!(refused.input_rows.iter().map(|r|(r.oid.as_str(),r.state,r.object_type.as_str())).collect::<Vec<_>>(),vec![(head.as_str(),I::PackInputCommit as i32,"commit"),(unknown.as_str(),I::PackInputMissing as i32,""),(tree.as_str(),I::PackInputNotCommit as i32,"tree")]);
+        for invalid_ids in [vec![head.clone(),head.clone()],vec!["0".repeat(head.len())],vec!["../outside".into()]]{assert!(matches!(c.call(Action::StoragePack(StoragePackQuery{tree_id:repo.tree_id.clone(),commit_oids:invalid_ids})),Reply::Failure(_)));}
         assert_eq!(before,snapshot(dir));
         let empty=workspace_fixture(fmt);let untouched=snapshot(empty.path());
         let Reply::Repository(other)=c.open(empty.path(),true)else{panic!("empty target")};
@@ -1010,7 +1018,7 @@ fn flow15_shared_repository_maintenance_and_redacted_diagnostics_both_formats(){
         // Linked checkout is a distinct context sharing the same object
         // store. Existing bounded direct-maintenance gate must still refuse
         // it, not pretend all linked roots were captured or protected.
-        let Reply::Repository(other)=c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:repo.tree_id.clone(),path_key:linked_key,trusted:true}))else{panic!("linked open")};
+        let Reply::Repository(other)=c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:repo.tree_id.clone(),path_key:linked_key,trusted:true,..Default::default()}))else{panic!("linked open")};
         assert_eq!(other.repo_id,repo.repo_id);assert_ne!(other.tree_id,repo.tree_id);
         assert!(matches!(c.call(task()),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         assert!(matches!(c.call(Action::MaintenanceGcPlan(MaintenanceSpaceQuery{tree_id:other.tree_id})),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));

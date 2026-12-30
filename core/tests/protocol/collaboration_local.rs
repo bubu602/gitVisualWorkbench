@@ -110,7 +110,7 @@ fn exact_registered_worktree_switch_preserves_independent_indexes_both_formats()
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open")};
         let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:repo.tree_id.clone()}))else{panic!("list")};
         let linked=list.entries.iter().find(|e|!e.current_path).unwrap();
-        let mut q=WorktreeOpenQuery{tree_id:repo.tree_id.clone(),path_key:linked.path_key.clone(),trusted:false};
+        let mut q=WorktreeOpenQuery{tree_id:repo.tree_id.clone(),path_key:linked.path_key.clone(),trusted:false,..Default::default()};
         assert!(matches!(c.call(Action::WorktreeOpen(q.clone())),Reply::Failure(_)));q.trusted=true;
         git(root,&["worktree","lock",path.to_str().unwrap()]);
         assert!(matches!(c.call(Action::WorktreeOpen(q.clone())),Reply::Failure(_)));

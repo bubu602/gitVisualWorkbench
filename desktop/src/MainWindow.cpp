@@ -625,7 +625,7 @@ void MainWindow::buildUi() {
     connect(treeBuild,&QPushButton::clicked,this,[this]{
         if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
         const auto tree=repo_.tree_id();QDialog dlg(this);dlg.setWindowTitle(tr("构建目录树"));auto *l=column(&dlg);
-        auto *input=new QTextEdit;input->setObjectName("treeConstructInput");input->setPlaceholderText(tr("每行：八进制模式 完整OID<TAB>单级名称"));l->addWidget(input);
+        auto *input=new QTextEdit;input->setObjectName("treeConstructInput");input->setPlaceholderText(tr("每个非空清单行：八进制模式 完整OID<TAB>单级名称"));l->addWidget(input);
         l->addWidget(label(tr("校验对象存在与实际类型；只在私有对象库生成树，不创建提交或更新引用。")));auto *run=button(tr("构建私有树"));l->addWidget(run);connect(run,&QPushButton::clicked,&dlg,&QDialog::accept);
         if(dlg.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
         gitdock::v1::Request r;auto *q=r.mutable_tree_construct();q->set_tree_id(tree);
@@ -817,15 +817,15 @@ void MainWindow::buildUi() {
     auto *branchHeading=label(tr("本地分支"),"section");side->addWidget(branchHeading);
     branches_ = new QListWidget; branches_->setSelectionMode(QAbstractItemView::SingleSelection);
     branches_->setAccessibleName(tr("本地分支"));branches_->setMinimumHeight(100);side->addWidget(branches_,1);
-    connect(branches_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
-        const auto i = scope_->findData(item->data(Qt::UserRole));
-        if (i >= 0 && hasRepo_) {
-            leavePreview();pages_->setCurrentWidget(historyPage_);
-            if (scope_->currentIndex() != i) scope_->setCurrentIndex(i);
-        }
-    });
+    branchSelectionStatus_=label(tr("选择分支以查看本地详情；选择不会切换分支。"),"info");branchSelectionStatus_->setObjectName("branchSelectionStatus");branchSelectionStatus_->setTextFormat(Qt::PlainText);branchSelectionStatus_->setWordWrap(true);side->addWidget(branchSelectionStatus_);
+    auto *reload=button(tr("复核所选分支详情"));reload->setObjectName("branchSelectionRefresh");side->addWidget(reload);connect(reload,&QPushButton::clicked,this,&MainWindow::queryBranchSelection);
+    branchSelectionOpen_=button(tr("打开占用此分支的工作树"));branchSelectionOpen_->setObjectName("branchSelectionOpenWorktree");branchSelectionOpen_->setEnabled(false);side->addWidget(branchSelectionOpen_);connect(branchSelectionOpen_,&QPushButton::clicked,this,&MainWindow::openSelectedBranchWorktree);
+    branchSelectionCompare_=button(tr("与当前分支比较"));branchSelectionCompare_->setObjectName("branchSelectionCompare");branchSelectionCompare_->setEnabled(false);side->addWidget(branchSelectionCompare_);
+    connect(branchSelectionCompare_,&QPushButton::clicked,this,[this]{if(!branchSelectionCompare_->isEnabled()||!branchSelection_.has_selection()||active_)return;const auto &s=branchSelection_.selection();gitdock::v1::Request r;auto *q=r.mutable_branch_comparison();q->set_tree_id(s.tree_id());q->set_left_oid(s.expected_head_oid());q->set_right_oid(s.expected_tip_oid());leavePreview();pages_->setCurrentWidget(historyPage_);queue({Kind::BranchComparison,std::move(r)});});
+    connect(branches_,&QListWidget::itemSelectionChanged,this,&MainWindow::queryBranchSelection);
+    connect(branches_,&QListWidget::itemClicked,this,[this](QListWidgetItem *){if(!branchSelection_.has_selection()&&!active_)queryBranchSelection();});
 #ifdef Q_OS_LINUX
-    auto *ordinaryRename=button(tr("重命名所选本地分支 · 仅引用"));ordinaryRename->setObjectName("ordinaryRenameSelected");ordinaryRename->setEnabled(false);side->addWidget(ordinaryRename);connect(ordinaryRename,&QPushButton::clicked,this,&MainWindow::openOrdinaryRenameSelected);connect(branches_,&QListWidget::itemSelectionChanged,this,[this]{updateControls();});
+    auto *ordinaryRename=button(tr("重命名所选本地分支 · 仅引用"));ordinaryRename->setObjectName("ordinaryRenameSelected");ordinaryRename->setEnabled(false);side->addWidget(ordinaryRename);connect(ordinaryRename,&QPushButton::clicked,this,&MainWindow::openOrdinaryRenameSelected);
     auto *ordinaryDelete=button(tr("删除已合并所选本地分支"));ordinaryDelete->setObjectName("ordinaryDeleteSelected");ordinaryDelete->setEnabled(false);side->addWidget(ordinaryDelete);connect(ordinaryDelete,&QPushButton::clicked,this,&MainWindow::openOrdinaryDeleteSelected);
     auto *ordinarySwitch=button(tr("切换所选同尖端分支"));ordinarySwitch->setObjectName("ordinarySameTipSwitchSelected");ordinarySwitch->setEnabled(false);side->addWidget(ordinarySwitch);connect(ordinarySwitch,&QPushButton::clicked,this,&MainWindow::openOrdinarySameTipSwitch);
     auto *ordinaryDetached=button(tr("保留分离提交 · 创建并附接"));ordinaryDetached->setObjectName("ordinaryDetachedPreserve");ordinaryDetached->setVisible(false);side->addWidget(ordinaryDetached);connect(ordinaryDetached,&QPushButton::clicked,this,&MainWindow::openOrdinaryDetachedPreserve);
@@ -3006,12 +3006,46 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             }
         }
         if(!responseMatched&&(kind==Kind::TreeConstruct&&r.has_tree_construct()&&r.tree_construct().tree_id()==repo_.tree_id()&&r.tree_construct().tree_id()==finished.request.tree_construct().tree_id())){responseMatched=true;
+            const auto &v=r.tree_construct();const auto &q=finished.request.tree_construct();
+            const bool blocked=v.issues_size()>0;
+            const auto kindForMode=[](uint32_t mode)->std::string {switch(mode){case 0100644:case 0100755:case 0120000:return "blob";case 0040000:return "tree";case 0160000:return "commit";default:return {};}};
+            bool exact=v.private_only()&&!q.production_write()&&!q.allow_missing();
+            if(blocked){
+                exact=exact&&v.tree_oid().empty()&&v.members_size()==0&&!v.object_readback_verified();
+                uint32_t last=0;for(const auto &issue:v.issues()){
+                    if(issue.row()<=last||issue.row()>uint32_t(q.members_size())){exact=false;break;}last=issue.row();const auto kind=kindForMode(q.members(int(last-1)).mode());
+                    const std::string reason=issue.reason();
+                    if(reason=="type_mismatch")exact=exact&&!kind.empty()&&issue.expected_type()==kind&&issue.actual_type()!=kind&&(issue.actual_type()=="blob"||issue.actual_type()=="tree"||issue.actual_type()=="commit"||issue.actual_type()=="tag");
+                    else if(reason=="invalid_oid")exact=exact&&!kind.empty()&&issue.expected_type()==kind&&issue.actual_type().empty();
+                    else exact=exact&&(reason=="invalid_name"||reason=="invalid_mode"||reason=="duplicate_name")&&issue.expected_type().empty()&&issue.actual_type().empty();
+                }
+            }else{
+                exact=exact&&v.object_readback_verified()&&v.members_size()==q.members_size()&&v.tree_oid().size()==repo_.head_oid().size()&&(v.tree_oid().size()==40||v.tree_oid().size()==64)&&v.tree_oid().find_first_not_of("0123456789abcdef")==std::string::npos;
+                // An unborn repository has no HEAD OID; its requested member widths
+                // (if any) still have to match the generated full tree OID.
+                if(repo_.head_oid().empty())exact=v.private_only()&&!q.production_write()&&!q.allow_missing()&&v.object_readback_verified()&&v.members_size()==q.members_size()&&(v.tree_oid().size()==40||v.tree_oid().size()==64)&&v.tree_oid().find_first_not_of("0123456789abcdef")==std::string::npos;
+                QSet<QString> seen;for(const auto &row:v.members()){
+                    int matches=0;for(const auto &input:q.members())if(input.name()==row.name()&&input.mode()==row.mode()&&input.oid()==row.oid())matches++;
+                    exact=exact&&matches==1&&row.oid().size()==v.tree_oid().size()&&!seen.contains(qs(row.name()));seen.insert(qs(row.name()));
+                }
+            }
+            if(!exact){offline(tr("私有树响应与请求不一致，请重新打开仓库。"));return;}
             if(pages_->currentWidget()==historyPage_){
-                const auto &v=r.tree_construct();QDialog dlg(this);dlg.setWindowTitle(tr("构建目录树结果"));auto *l=column(&dlg);
+                QDialog dlg(this);dlg.setWindowTitle(tr("构建目录树结果"));auto *l=column(&dlg);
                 auto *id=new QLineEdit(qs(v.tree_oid()));id->setObjectName("treeConstructOid");id->setReadOnly(true);l->addWidget(id);
-                auto *list=new QListWidget;for(const auto &row:v.members())list->addItem(qs(row.name())+" "+QString::number(row.mode(),8)+" "+qs(row.oid()));l->addWidget(list);l->addWidget(label(tr("已在私有对象库构建并核对；未发布到实际仓库。")));
-                auto *copy=button(tr("复制完整树标识"));l->addWidget(copy);connect(copy,&QPushButton::clicked,&dlg,&QDialog::accept);auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
-                if(dlg.exec()==QDialog::Accepted&&hasRepo_&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_)QApplication::clipboard()->setText(qs(v.tree_oid()));
+                auto *list=new QListWidget;list->setObjectName("treeConstructRows");
+                if(blocked){for(const auto &issue:v.issues()){
+                    const auto reason=issue.reason();QString why;
+                    if(reason=="type_mismatch")why=tr("类型不符：需要 %1，实际 %2").arg(qs(issue.expected_type()),qs(issue.actual_type()));
+                    else if(reason=="invalid_name")why=tr("名称无效");
+                    else if(reason=="invalid_mode")why=tr("模式无效");
+                    else if(reason=="invalid_oid")why=tr("完整对象标识无效");
+                    else why=tr("重复或大小写冲突的名称");
+                    list->addItem(tr("非空清单第 %1 行：%2").arg(issue.row()).arg(why));
+                }}else for(const auto &row:v.members())list->addItem(qs(row.name())+" "+QString::number(row.mode(),8)+" "+qs(row.oid()));
+                l->addWidget(list);l->addWidget(label(blocked?tr("严格校验未通过；未生成树。请修正所列清单行后重新核对。"):tr("已在私有对象库构建并独立核对标识及成员；未发布到实际仓库。")));
+                auto *copy=button(tr("复制完整树标识"));copy->setObjectName("treeConstructCopy");copy->setEnabled(!blocked);l->addWidget(copy);connect(copy,&QPushButton::clicked,&dlg,&QDialog::accept);auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
+                if(dlg.exec()==QDialog::Accepted&&!blocked&&hasRepo_&&!active_&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_)QApplication::clipboard()->setText(qs(v.tree_oid()));
             }
         }
         if(!responseMatched&&(kind==Kind::CommitConstruct&&r.has_commit_construct()&&r.commit_construct().tree_id()==repo_.tree_id()&&r.commit_construct().tree_id()==finished.request.commit_construct().tree_id()&&r.commit_construct().mode()==finished.request.commit_construct().mode())){responseMatched=true;
@@ -3122,6 +3156,11 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                 table->horizontalHeader()->setStretchLastSection(true);l->addWidget(table);auto *copy=button(tr("复制格式化文本"));copy->setEnabled(v.status()=="ok");l->addWidget(copy);connect(copy,&QPushButton::clicked,&dlg,[output]{QApplication::clipboard()->setText(output.join(QStringLiteral("\n")));});
                 auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::accept);dlg.exec();
             }
+        }
+        if(!responseMatched&&(kind==Kind::IdentityLocalDraftRead&&r.has_identity_local_draft_read()&&
+            r.identity_local_draft_read().tree_id()==repo_.tree_id()&&r.identity_local_draft_read().tree_id()==finished.request.identity_local_draft_read().tree_id()&&
+            finished.request.identity_local_draft_read().explicitly_read_direct_identity())){responseMatched=true;
+            if(!cancellationRequested&&pages_->currentWidget()==historyPage_)showLocalIdentityDraft(r.identity_local_draft_read());
         }
         if(!responseMatched&&(kind==Kind::IdentityVariable&&r.has_identity_variable()&&r.identity_variable().tree_id()==repo_.tree_id()&&r.identity_variable().tree_id()==finished.request.identity_variable().tree_id())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_){
@@ -3601,6 +3640,10 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                   r.ref_list().tree_id()==repo_.tree_id() && r.ref_list().kind()==finished.request.ref_list().kind())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showRefs(r.ref_list());
         }
+        if(!responseMatched&&kind==Kind::BranchSelection&&r.has_branch_selection()){
+            const auto &v=r.branch_selection();const auto &q=finished.request.branch_selection();responseMatched=true;
+            if(v.has_selection()&&v.selection().SerializeAsString()==q.SerializeAsString()&&v.source_unchanged()&&v.local_only()&&!v.last_fetch_known())showBranchSelection(v);
+        }
         if(!responseMatched&&(kind==Kind::BranchComparison && r.has_branch_comparison() &&
                   r.branch_comparison().tree_id()==repo_.tree_id()&&
                   r.branch_comparison().head_reflog_row()==finished.request.branch_comparison().head_reflog_row()&&
@@ -3931,12 +3974,13 @@ void MainWindow::showRepository(const gitdock::v1::Repository &repo) {
     if(repo.head_oid().empty())branch+=tr("（未提交）");
     setHeaderIdentity(branchName_,visiblePath(branch),ref.isEmpty()?qs(repo.head_oid()):ref);
     saveRecent(qs(repo.root()));
-    {QSignalBlocker block(scope_);scope_->clear();scope_->addItem(tr("当前 HEAD"),QString());
+    branchSelection_.Clear();if(branchSelectionStatus_)branchSelectionStatus_->setText(tr("选择分支以查看本地详情；选择不会切换分支。"));
+    {QSignalBlocker block(scope_),branchBlock(branches_);scope_->clear();scope_->addItem(tr("当前 HEAD"),QString());
         if(!repo.branches_truncated()) scope_->addItem(tr("全部本地分支"),"*");
         for(const auto &b:repo.branches()) {
             auto name=qs(b.name());if(name.startsWith("refs/heads/")) name=name.mid(11);
             scope_->addItem(name,qs(b.oid()));
-            auto *item=new QListWidgetItem(name);item->setData(Qt::UserRole,qs(b.oid()));item->setData(Qt::UserRole+1,qs(b.name()));branches_->addItem(item);
+            auto *item=new QListWidgetItem(name);item->setData(Qt::UserRole,qs(b.oid()));item->setData(Qt::UserRole+1,qs(b.name()));if(b.name()==repo.head_ref()){auto f=item->font();f.setBold(true);item->setFont(f);item->setToolTip(tr("当前分支"));}branches_->addItem(item);
         }
     }
     if(repo.branches_truncated()) branches_->setToolTip(tr("仅加载前 100 个分支；P0 预算限制"));
@@ -5210,6 +5254,38 @@ void MainWindow::compareBranches(){
     q->set_left_oid(utf8(left->currentData().toString()));q->set_right_oid(utf8(right->currentData().toString()));
     queue({Kind::BranchComparison,std::move(r)});
 }
+void MainWindow::queryBranchSelection(){
+    branchSelection_.Clear();if(branchSelectionStatus_)branchSelectionStatus_->setText(tr("选择分支以查看本地详情；选择不会切换分支。"));updateControls();
+    if(!hasRepo_||!branches_||!branches_->currentItem()||repo_.head_oid().empty()||repo_.bare()||!repo_.sequence().empty())return;
+    const auto *item=branches_->currentItem();const auto ref=utf8(item->data(Qt::UserRole+1).toString()),oid=utf8(item->data(Qt::UserRole).toString());
+    if(ref.empty()||oid.empty())return;
+    if(active_&&active_->kind!=Kind::BranchSelection){branchSelectionStatus_->setText(tr("其他任务处理中；完成后复核所选分支。"));return;}
+    gitdock::v1::Request r;auto *q=r.mutable_branch_selection();q->set_tree_id(repo_.tree_id());q->set_selected_ref(ref);q->set_expected_tip_oid(oid);q->set_expected_head_oid(repo_.head_oid());
+    if(active_&&!pending_&&!cancelSent_&&active_->request.branch_selection().SerializeAsString()==q->SerializeAsString())return;
+    branchSelectionStatus_->setText(tr("正在复核 %1 的本地详情与工作树占用…").arg(qs(ref)));queue({Kind::BranchSelection,std::move(r)});
+}
+void MainWindow::showBranchSelection(const gitdock::v1::BranchSelectionResult &v){
+    const auto *item=branches_->currentItem();const auto &q=v.selection();
+    if(!hasRepo_||!item||q.tree_id()!=repo_.tree_id()||q.expected_head_oid()!=repo_.head_oid()||v.current_oid()!=repo_.head_oid()||v.current_ref()!=repo_.head_ref()||qs(q.selected_ref())!=item->data(Qt::UserRole+1).toString()||qs(q.expected_tip_oid())!=item->data(Qt::UserRole).toString()||
+       v.selected_is_current()!=(q.selected_ref()==v.current_ref())||v.occupied_elsewhere()!=(v.occupied_worktrees_size()>0)||v.occupied_worktrees_size()>200)return;
+    for(const auto &w:v.occupied_worktrees())if(w.current_path()||w.branch()!=q.selected_ref()||w.head_oid()!=q.expected_tip_oid()||w.path_key().empty())return;
+    QString upstream=v.upstream_state()=="none"?tr("无配置"):v.upstream_state()=="missing"?tr("跟踪引用缺失：%1").arg(qs(v.upstream_ref())):v.upstream_state()=="unsupported"?tr("不支持的配置/符号映射"):v.upstream_state()=="local_tracking"&&v.upstream_counts_known()?tr("%1 · 领先 %2 / 落后 %3").arg(qs(v.upstream_ref())).arg(v.ahead()).arg(v.behind()):QString();
+    if(upstream.isEmpty()||(v.upstream_state()!="local_tracking"&&v.upstream_counts_known())||(v.upstream_counts_known()&&v.upstream_oid().size()!=q.expected_tip_oid().size()))return;
+    branchSelection_=v;QStringList occupied;for(const auto &w:v.occupied_worktrees())occupied<<qs(w.display_path())+(w.locked()||w.prunable()?tr("（锁定/失效）"):QString());
+    branchSelectionStatus_->setText(tr("当前：%1\n所选：%2%3\n最新：%4 · %5\n%6\n相对当前：领先 %7 / 落后 %8\n上游：%9\n最后抓取：未知（仅本地引用）\n工作树：%10")
+      .arg(v.current_ref().empty()?tr("分离 HEAD"):qs(v.current_ref()),qs(q.selected_ref()),v.selected_is_current()?tr("（当前）"):QString(),qs(q.expected_tip_oid()).left(12),QDateTime::fromSecsSinceEpoch(v.latest_commit_unix()).toString(Qt::ISODate),qs(v.latest_subject())).arg(v.selected_ahead_current()).arg(v.selected_behind_current()).arg(upstream,occupied.isEmpty()?tr("未发现其他占用"):occupied.join(", ")));
+    updateControls();
+}
+void MainWindow::openSelectedBranchWorktree(){
+    if(!branchSelectionOpen_->isEnabled()||!branchSelection_.has_selection()||active_)return;
+    const auto view=branchSelection_;QStringList choices;std::vector<int> indices;
+    for(int i=0;i<view.occupied_worktrees_size();++i){const auto &w=view.occupied_worktrees(i);if(w.current_path()||w.locked()||w.prunable()||w.bare())continue;const auto path=qs(w.path_key());if(utf8(path)!=w.path_key()||!QDir::isAbsolutePath(path))continue;indices.push_back(i);choices<<tr("%1 · %2").arg(choices.size()+1).arg(visiblePath(path));}
+    if(choices.isEmpty())return;int selected=0;
+    if(choices.size()>1){bool ok=false;const auto s=QInputDialog::getItem(this,tr("选择已登记工作树"),tr("明确选择要打开的工作树"),choices,0,false,&ok);if(!ok)return;selected=choices.indexOf(s);if(selected<0)return;}
+    const auto &w=view.occupied_worktrees(indices.at(size_t(selected)));QMessageBox trust(QMessageBox::Warning,tr("确认可信关联工作树"),tr("仅打开已选分支对应的登记路径：%1。不会修改索引、分支或工作文件。").arg(visiblePath(qs(w.path_key()))),QMessageBox::Yes|QMessageBox::Cancel,this);trust.setTextFormat(Qt::PlainText);trust.setDefaultButton(QMessageBox::Cancel);trust.setObjectName("branchSelectionWorktreeTrust");
+    if(trust.exec()!=QMessageBox::Yes||active_||!hasRepo_||view.selection().tree_id()!=repo_.tree_id()||branchSelection_.SerializeAsString()!=view.SerializeAsString())return;
+    gitdock::v1::Request r;auto *q=r.mutable_worktree_open();q->set_tree_id(view.selection().tree_id());q->set_path_key(w.path_key());q->set_trusted(true);q->set_expected_branch(view.selection().selected_ref());q->set_expected_head_oid(view.selection().expected_tip_oid());queue({Kind::OpenRelatedWorktree,std::move(r)});
+}
 void MainWindow::showBranchComparison(const gitdock::v1::BranchComparison &comparison){
     const auto len=repo_.object_format()=="sha256"?64u:40u;
     const auto valid=[len](const std::string &s){return s.size()==len&&s.find_first_not_of("0123456789abcdef")==std::string::npos;};
@@ -6174,10 +6250,14 @@ void MainWindow::showCommitBlame(const gitdock::v1::CommitBlame &blame){
 }
 void MainWindow::setStatus(const QString &text) {status_->setText(text);}
 void MainWindow::updateControls() {
+    const auto *selectedItem=branches_?branches_->currentItem():nullptr;
+    const bool selectedVerified=hasRepo_&&selectedItem&&branchSelection_.has_selection()&&branchSelection_.source_unchanged()&&branchSelection_.selection().tree_id()==repo_.tree_id()&&branchSelection_.selection().expected_head_oid()==repo_.head_oid()&&qs(branchSelection_.selection().selected_ref())==selectedItem->data(Qt::UserRole+1).toString()&&qs(branchSelection_.selection().expected_tip_oid())==selectedItem->data(Qt::UserRole).toString();
+    if(branchSelectionOpen_){bool can=false;if(selectedVerified&&!active_)for(const auto &w:branchSelection_.occupied_worktrees())can|=!w.current_path()&&!w.bare()&&!w.locked()&&!w.prunable();branchSelectionOpen_->setEnabled(can);}
+    if(branchSelectionCompare_)branchSelectionCompare_->setEnabled(selectedVerified&&!active_&&!branchSelection_.selected_is_current());
 #ifdef Q_OS_LINUX
     if(auto *b=findChild<QPushButton*>("ordinaryDetachedPreserve")){const bool detached=hasRepo_&&repo_.head_ref().empty()&&!repo_.head_oid().empty();b->setVisible(detached);b->setEnabled(detached&&!active_&&!repo_.bare()&&!repo_.shallow()&&repo_.sequence().empty()&&!repo_.branches_truncated()&&(repo_.branches_size()==0||(repo_.branches_size()==1&&repo_.branches(0).name()=="refs/heads/main"&&repo_.branches(0).oid()!=repo_.head_oid())));}
 
-    if(auto *b=findChild<QPushButton*>("ordinaryRenameSelected")){const auto *item=branches_->currentItem();const auto ref=item?item->data(Qt::UserRole+1).toString():QString();const auto oid=item?item->data(Qt::UserRole).toString():QString();const bool eligible=hasRepo_&&!active_&&item&&ref.startsWith("refs/heads/")&&ref!="refs/heads/main"&&!ref.mid(11).contains('/')&&oid==qs(repo_.head_oid())&&repo_.head_ref()=="refs/heads/main"&&repo_.branches_size()==2&&!repo_.branches_truncated()&&!repo_.bare()&&!repo_.shallow()&&repo_.sequence().empty();b->setEnabled(eligible);if(auto *del=findChild<QPushButton*>("ordinaryDeleteSelected"))del->setEnabled(eligible);if(auto *sw=findChild<QPushButton*>("ordinarySameTipSwitchSelected"))sw->setEnabled(eligible);}
+    if(auto *b=findChild<QPushButton*>("ordinaryRenameSelected")){const auto *item=branches_->currentItem();const auto ref=item?item->data(Qt::UserRole+1).toString():QString();const auto oid=item?item->data(Qt::UserRole).toString():QString();const bool eligible=selectedVerified&&!branchSelection_.occupied_elsewhere()&&hasRepo_&&!active_&&item&&ref.startsWith("refs/heads/")&&ref!="refs/heads/main"&&!ref.mid(11).contains('/')&&oid==qs(repo_.head_oid())&&repo_.head_ref()=="refs/heads/main"&&repo_.branches_size()==2&&!repo_.branches_truncated()&&!repo_.bare()&&!repo_.shallow()&&repo_.sequence().empty();b->setEnabled(eligible);if(auto *del=findChild<QPushButton*>("ordinaryDeleteSelected"))del->setEnabled(eligible);if(auto *sw=findChild<QPushButton*>("ordinarySameTipSwitchSelected"))sw->setEnabled(eligible);}
 #endif
 
     if(!openRecent_) return;
@@ -6406,6 +6486,7 @@ void MainWindow::showExactRefs(const gitdock::v1::ExactRefResults &refs){
 }
 
 void MainWindow::showLocalConfig(const gitdock::v1::LocalConfigOverview &config){
+    const auto gen=generation_;const auto tree=repo_.tree_id();
     QDialog dialog(this);dialog.setWindowTitle(tr("仓库配置与提交身份（只读）"));dialog.resize(650,360);auto *layout=column(&dialog);
     layout->addWidget(label(tr("仅直接仓库配置，不读取 include、全局/系统设置或计算实际生效身份。不显示身份值、不修改配置。")));
     auto identity=[&](uint32_t count,bool nonempty){
@@ -6418,7 +6499,61 @@ void MainWindow::showLocalConfig(const gitdock::v1::LocalConfigOverview &config)
         .arg(config.signing_count()).arg(config.signing_key_count()).arg(config.signer_program_count())));
     layout->addWidget(label(tr("自定义 hooksPath：%1 条；include：%2 条；worktreeConfig：%3 条。仅数量，不读取指向的文件，也不执行 hooks。")
         .arg(config.hooks_path_count()).arg(config.include_count()).arg(config.worktree_config_count())));
-    auto *close=button(tr("关闭"));layout->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
+    bool readIdentity=false;auto *identityButton=button(tr("查看本仓库直接提交身份（含个人字段）"));identityButton->setObjectName("localIdentityDraftRead");layout->addWidget(identityButton);
+    connect(identityButton,&QPushButton::clicked,&dialog,[&]{readIdentity=true;dialog.accept();});
+    auto *close=button(tr("关闭"));layout->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    if(dialog.exec()!=QDialog::Accepted||!readIdentity||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
+    QMessageBox trust(QMessageBox::Question,tr("确认读取本仓库直接提交身份"),
+        tr("仅本次读取所选仓库直接配置的 user.name、user.email 和签名开关；只有唯一受支持的字面姓名/邮箱可显示。不会读取全局、系统、包含配置或实际环境身份，不保存配置。\n仓库：%1").arg(visiblePath(qs(repo_.root()))),
+        QMessageBox::Yes|QMessageBox::Cancel,this);
+    trust.setObjectName("localIdentityReadConsent");trust.setTextFormat(Qt::PlainText);trust.setDefaultButton(QMessageBox::Cancel);
+    if(trust.exec()!=QMessageBox::Yes||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request r;auto *q=r.mutable_identity_local_draft_read();q->set_tree_id(tree);q->set_explicitly_read_direct_identity(true);queue({Kind::IdentityLocalDraftRead,std::move(r)});
+}
+void MainWindow::showLocalIdentityDraft(const gitdock::v1::IdentityLocalDraftReadResult &v){
+    using namespace gitdock::v1;
+    auto validField=[](int state,uint32_t count,const std::string &value){
+        if(state<DIRECT_IDENTITY_MISSING||state>DIRECT_IDENTITY_INVALID)return false;
+        if(state==DIRECT_IDENTITY_VALID)return count==1&&!value.empty()&&value.size()<=256&&value.find_first_of("\r\n\t<>")==std::string::npos&&value.find('\0')==std::string::npos;
+        if(!value.empty())return false;
+        return state==DIRECT_IDENTITY_MISSING?count<=1:state==DIRECT_IDENTITY_AMBIGUOUS?count>1:count==1;
+    };
+    const bool pair=v.name_state()==DIRECT_IDENTITY_VALID&&v.email_state()==DIRECT_IDENTITY_VALID;
+    if(!v.direct_scope_observed()||v.effective_available()||!validField(v.name_state(),v.name_count(),v.local_name())||!validField(v.email_state(),v.email_count(),v.local_email())||
+        v.signing_state()<DIRECT_IDENTITY_SIGNING_MISSING||v.signing_state()>DIRECT_IDENTITY_SIGNING_OTHER_HIDDEN||
+        (v.native_check_attempted()&&!pair)||(!v.native_check_attempted()&&(v.native_author_verified()||v.native_committer_verified()))){
+        offline(tr("直接身份观察响应不一致，请重新打开仓库。"));return;
+    }
+    QDialog d(this);d.setObjectName("localIdentityDraftDialog");d.setWindowTitle(tr("提交身份 · 本仓库直接观察与草稿"));d.resize(1080,610);auto *l=column(&d,16);
+    l->addWidget(label(tr("已明确选择本仓库直接身份字段。实际作者/提交者仍可能由全局、包含、环境等决定，本次未读取；不保存、不提交。"),"info"));
+    auto *split=new QSplitter(Qt::Horizontal,&d);split->setObjectName("localIdentityDraftSplit");split->setChildrenCollapsible(false);
+    auto *inputs=new QWidget(split);auto *left=column(inputs,12);left->addWidget(label(tr("身份表单（仅内存草稿）"),"section"));
+    auto *scope=new QCheckBox(tr("仅本仓库 · 直接本地"));scope->setObjectName("identityDraftLocalOnly");scope->setChecked(true);scope->setEnabled(false);left->addWidget(scope);
+    auto *source=label(tr("来源：所选仓库直接配置 config"),"info");source->setObjectName("identityDraftSource");const auto path=QDir(qs(repo_.git_dir())).filePath("config");source->setAccessibleDescription(path);source->setToolTip(visiblePath(path).toHtmlEscaped());left->addWidget(source);
+    auto fieldState=[&](int s){switch(s){case DIRECT_IDENTITY_VALID:return tr("唯一受支持直接值");case DIRECT_IDENTITY_MISSING:return tr("缺少或为空");case DIRECT_IDENTITY_AMBIGUOUS:return tr("重复，未披露单值");default:return tr("格式不支持，未披露");}};
+    auto *name=new QLineEdit(qs(v.local_name()));name->setObjectName("identityDraftName");name->setMaxLength(256);left->addWidget(label(tr("姓名 · %1").arg(fieldState(v.name_state()))));left->addWidget(name);
+    auto *email=new QLineEdit(qs(v.local_email()));email->setObjectName("identityDraftEmail");email->setMaxLength(256);left->addWidget(label(tr("电子邮箱 · %1").arg(fieldState(v.email_state()))));left->addWidget(email);
+    auto *hint=label(tr("未保存；直接观察值保持不变。"),"info");hint->setObjectName("identityDraftStatus");left->addWidget(hint);left->addStretch();split->addWidget(inputs);
+    auto *preview=new QWidget(split);auto *right=column(preview,12);right->addWidget(label(tr("实际直接观察及隔离原生校验"),"section"));
+    auto *table=new QTableWidget(4,3,preview);table->setObjectName("identityDraftObservedRows");table->setHorizontalHeaderLabels({tr("身份项目"),tr("直接观察值"),tr("范围 / 校验")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);table->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);table->setWordWrap(true);
+    const auto pairText=pair?QStringLiteral("%1 <%2>").arg(qs(v.local_name()),qs(v.local_email())):tr("直接身份对不完整；不推断");
+    auto checked=[&](bool ok){return !v.native_check_attempted()?tr("未运行原生身份校验"):ok?tr("隔离原生校验通过（非实际生效）"):tr("隔离原生校验未通过");};
+    const auto signing=v.signing_state()==DIRECT_IDENTITY_SIGNING_TRUE?QStringLiteral("true"):v.signing_state()==DIRECT_IDENTITY_SIGNING_FALSE?QStringLiteral("false"):v.signing_state()==DIRECT_IDENTITY_SIGNING_MISSING?tr("未设置"):v.signing_state()==DIRECT_IDENTITY_SIGNING_AMBIGUOUS?tr("重复，不推断"):tr("其他值已隐藏");
+    const QStringList names={tr("作者"),tr("提交者"),tr("直接签名开关"),tr("实际生效身份")};
+    const QStringList values={pairText,pairText,signing,tr("未知（未读取）")};
+    const QStringList checks={checked(v.native_author_verified()),checked(v.native_committer_verified()),tr("直接 commit.gpgsign，不推断有效签名"),tr("不读取全局、系统、包含或环境")};
+    for(int i=0;i<4;++i){const QStringList row={names[i],values[i],checks[i]};for(int j=0;j<3;++j){auto *item=new QTableWidgetItem(row[j]);item->setToolTip(row[j].toHtmlEscaped());table->setItem(i,j,item);}}
+    right->addWidget(table,1);right->addWidget(label(tr("直接姓名 %1 条，邮箱 %2 条，外部配置引用 %3 条未展开。原生校验只使用明确的同一直接本地身份对和独立私有仓库。").arg(v.name_count()).arg(v.email_count()).arg(v.include_count()),"info"));
+    split->addWidget(preview);split->setSizes({390,650});split->setStretchFactor(0,2);split->setStretchFactor(1,3);l->addWidget(split,1);
+    auto *actions=new QHBoxLayout;l->addLayout(actions);actions->addStretch();auto *cancel=button(tr("取消草稿并返回"));cancel->setObjectName("identityDraftCancel");actions->addWidget(cancel);auto *save=blocked(tr("保存身份（未开放）"));save->setObjectName("identityDraftSaveBlocked");actions->addWidget(save);
+    const auto update=[&]{
+        const auto currentName=name->text(),currentEmail=email->text();
+        const bool changed=currentName!=qs(v.local_name())||currentEmail!=qs(v.local_email());
+        const bool nameShape=!currentName.trimmed().isEmpty()&&currentName.trimmed()==currentName&&!currentName.contains(QRegularExpression(QStringLiteral("[\\x00-\\x1f<>]")));
+        const bool emailShape=QRegularExpression(QRegularExpression::anchoredPattern(QStringLiteral("[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+"))).match(currentEmail).hasMatch();
+        hint->setText(!changed?tr("未保存；直接观察值保持不变。"):nameShape&&emailShape?tr("仅修改本次内存草稿；取消即丢弃。原生校验仍对应原观察。"):tr("草稿身份缺少值或格式无效；不会保存或运行。"));
+    };
+    connect(name,&QLineEdit::textChanged,&d,update);connect(email,&QLineEdit::textChanged,&d,update);connect(cancel,&QPushButton::clicked,&d,&QDialog::reject);update();d.exec();
 }
 void MainWindow::showEnvironment(){
     QDialog dialog(this);dialog.setWindowTitle(tr("版本与环境"));dialog.resize(960,590);

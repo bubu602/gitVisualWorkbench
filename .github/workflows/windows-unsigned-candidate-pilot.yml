@@ -53,6 +53,7 @@ jobs:
           GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
         with:
           ref: ${{ github.ref }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify native host and exact clean checkout
         shell: pwsh
@@ -60,6 +61,40 @@ jobs:
           EXPECTED_FORMAT: ${{ steps.object_format.outputs.format }}
         run: |
           if ($env:RUNNER_ARCH -ne 'X64') { throw 'Native x64 Windows runner required' }
+          # checkout v4 may interpret a 64-digit SHA as a branch name. Fetch
+          # the event ref's full history instead, then bind the immutable event
+          # commit before any checked-out code or artifact reviewer executes.
+          $originalFormat = git --no-replace-objects rev-parse --show-object-format
+          if ($LASTEXITCODE -ne 0 -or $originalFormat.Trim() -cne $env:EXPECTED_FORMAT) { throw 'Wrong fetched source object format' }
+          $shallow = git --no-replace-objects rev-parse --is-shallow-repository
+          if ($LASTEXITCODE -ne 0 -or $shallow.Trim() -cne 'false') { throw 'Fetched source history is incomplete' }
+          $originalChanges = @(git -c core.fsmonitor=false status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $originalChanges.Count -ne 0) { throw 'Fetched source checkout not clean' }
+          $originalIgnored = @(git ls-files --others --ignored --exclude-standard)
+          if ($LASTEXITCODE -ne 0 -or $originalIgnored.Count -ne 0) { throw 'Unexpected ignored fetched source files' }
+          $fetched = git --no-replace-objects rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $fetched.Trim() -cnotmatch '^[0-9a-f]{40}$|^[0-9a-f]{64}$') { throw 'Invalid fetched source tip' }
+          $kind = git --no-replace-objects cat-file -t "$env:EXPECTED_COMMIT"
+          if ($LASTEXITCODE -ne 0 -or $kind.Trim() -cne 'commit') { throw 'Exact event candidate unavailable' }
+          $resolved = git --no-replace-objects rev-parse --verify "$env:EXPECTED_COMMIT"
+          if ($LASTEXITCODE -ne 0 -or $resolved.Trim() -cne $env:EXPECTED_COMMIT) { throw 'Event commit object identity mismatch' }
+          if ($fetched.Trim() -cne $env:EXPECTED_COMMIT) {
+            if (-not $env:GITHUB_REF.StartsWith('refs/heads/', [System.StringComparison]::Ordinal)) { throw 'Nonbranch event ref moved' }
+            $branch = git symbolic-ref -q HEAD
+            if ($LASTEXITCODE -ne 0 -or $branch.Trim() -cne $env:GITHUB_REF) { throw 'Fetched branch mismatch' }
+            $remoteRef = 'refs/remotes/origin/' + $env:GITHUB_REF.Substring('refs/heads/'.Length)
+            $remoteTip = git --no-replace-objects rev-parse --verify "$remoteRef"
+            if ($LASTEXITCODE -ne 0 -or $remoteTip.Trim() -cne $fetched.Trim()) { throw 'Fetched branch tracking tip mismatch' }
+            git --no-replace-objects merge-base --is-ancestor "$env:EXPECTED_COMMIT" "$fetched"
+            if ($LASTEXITCODE -ne 0) { throw 'Event commit is not an ancestor of the fetched branch' }
+          }
+          $emptyHooks = Join-Path $env:RUNNER_TEMP 'gitdock-exact-event-checkout-empty-hooks'
+          if (Test-Path -LiteralPath $emptyHooks) { throw 'Exact checkout empty hooks path already exists' }
+          New-Item -ItemType Directory -Path $emptyHooks | Out-Null
+          git --no-replace-objects -c "core.hooksPath=$emptyHooks" -c core.fsmonitor=false -c submodule.recurse=false -c maintenance.auto=false -c gc.auto=0 switch --detach "$env:EXPECTED_COMMIT"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot detach exact event commit' }
+          $detached = git symbolic-ref -q HEAD
+          if ($LASTEXITCODE -ne 1 -or $detached) { throw 'Exact event source must be detached' }
           $commit = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $commit.Trim() -cne $env:EXPECTED_COMMIT) { throw 'Wrong source candidate' }
           $format = git rev-parse --show-object-format
@@ -338,6 +373,7 @@ jobs:
           GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
         with:
           ref: ${{ github.ref }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify exact independent reviewer checkout
         shell: pwsh
@@ -345,12 +381,48 @@ jobs:
           EXPECTED_FORMAT: ${{ steps.object_format.outputs.format }}
         run: |
           if ($env:RUNNER_ARCH -ne 'X64') { throw 'Native x64 Windows independent runner required' }
+          # checkout v4 may interpret a 64-digit SHA as a branch name. Fetch
+          # the event ref's full history instead, then bind the immutable event
+          # commit before any checked-out code or artifact reviewer executes.
+          $originalFormat = git --no-replace-objects rev-parse --show-object-format
+          if ($LASTEXITCODE -ne 0 -or $originalFormat.Trim() -cne $env:EXPECTED_FORMAT) { throw 'Wrong fetched source object format' }
+          $shallow = git --no-replace-objects rev-parse --is-shallow-repository
+          if ($LASTEXITCODE -ne 0 -or $shallow.Trim() -cne 'false') { throw 'Fetched source history is incomplete' }
+          $originalChanges = @(git -c core.fsmonitor=false status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $originalChanges.Count -ne 0) { throw 'Fetched source checkout not clean' }
+          $originalIgnored = @(git ls-files --others --ignored --exclude-standard)
+          if ($LASTEXITCODE -ne 0 -or $originalIgnored.Count -ne 0) { throw 'Unexpected ignored fetched source files' }
+          $fetched = git --no-replace-objects rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $fetched.Trim() -cnotmatch '^[0-9a-f]{40}$|^[0-9a-f]{64}$') { throw 'Invalid fetched source tip' }
+          $kind = git --no-replace-objects cat-file -t "$env:EXPECTED_COMMIT"
+          if ($LASTEXITCODE -ne 0 -or $kind.Trim() -cne 'commit') { throw 'Exact event candidate unavailable' }
+          $resolved = git --no-replace-objects rev-parse --verify "$env:EXPECTED_COMMIT"
+          if ($LASTEXITCODE -ne 0 -or $resolved.Trim() -cne $env:EXPECTED_COMMIT) { throw 'Event commit object identity mismatch' }
+          if ($fetched.Trim() -cne $env:EXPECTED_COMMIT) {
+            if (-not $env:GITHUB_REF.StartsWith('refs/heads/', [System.StringComparison]::Ordinal)) { throw 'Nonbranch event ref moved' }
+            $branch = git symbolic-ref -q HEAD
+            if ($LASTEXITCODE -ne 0 -or $branch.Trim() -cne $env:GITHUB_REF) { throw 'Fetched branch mismatch' }
+            $remoteRef = 'refs/remotes/origin/' + $env:GITHUB_REF.Substring('refs/heads/'.Length)
+            $remoteTip = git --no-replace-objects rev-parse --verify "$remoteRef"
+            if ($LASTEXITCODE -ne 0 -or $remoteTip.Trim() -cne $fetched.Trim()) { throw 'Fetched branch tracking tip mismatch' }
+            git --no-replace-objects merge-base --is-ancestor "$env:EXPECTED_COMMIT" "$fetched"
+            if ($LASTEXITCODE -ne 0) { throw 'Event commit is not an ancestor of the fetched branch' }
+          }
+          $emptyHooks = Join-Path $env:RUNNER_TEMP 'gitdock-exact-event-checkout-empty-hooks'
+          if (Test-Path -LiteralPath $emptyHooks) { throw 'Exact checkout empty hooks path already exists' }
+          New-Item -ItemType Directory -Path $emptyHooks | Out-Null
+          git --no-replace-objects -c "core.hooksPath=$emptyHooks" -c core.fsmonitor=false -c submodule.recurse=false -c maintenance.auto=false -c gc.auto=0 switch --detach "$env:EXPECTED_COMMIT"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot detach exact event commit' }
+          $detached = git symbolic-ref -q HEAD
+          if ($LASTEXITCODE -ne 1 -or $detached) { throw 'Exact event source must be detached' }
           $actual = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $actual.Trim() -cne $env:EXPECTED_COMMIT) { throw 'Wrong independent source candidate' }
           $format = git rev-parse --show-object-format
           if ($LASTEXITCODE -ne 0 -or $format.Trim() -cne $env:EXPECTED_FORMAT) { throw 'Wrong independent source object format' }
           $changes = @(git status --porcelain --untracked-files=all)
           if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Independent source checkout not clean' }
+          $ignored = @(git ls-files --others --ignored --exclude-standard)
+          if ($LASTEXITCODE -ne 0 -or $ignored.Count -ne 0) { throw 'Unexpected ignored independent source files' }
           $out = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-independent-observations'
           if (Test-Path $out) { throw 'Diagnostic output location must be new' }
           New-Item -ItemType Directory -Path $out | Out-Null

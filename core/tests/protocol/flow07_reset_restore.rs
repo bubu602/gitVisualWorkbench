@@ -393,7 +393,7 @@ fn flow07_external_reset_after_archive_and_independent_restore_both_formats() {
         assert!(source_list.entries[0].current_path);
         assert_eq!(source_list.entries[0].head_oid,target);
         assert_eq!(source_list.entries[0].branch,"refs/heads/main");
-        assert!(matches!(c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:current.tree_id.clone(),path_key:restored.to_str().unwrap().as_bytes().to_vec(),trusted:true})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:current.tree_id.clone(),path_key:restored.to_str().unwrap().as_bytes().to_vec(),trusted:true,..Default::default()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         let Reply::Repository(reopened)=c.open(&restored,true)else{panic!("explicit independent restored open")};
         assert_ne!(reopened.tree_id,current.tree_id);
         assert_ne!(reopened.repo_id,current.repo_id);
@@ -405,7 +405,7 @@ fn flow07_external_reset_after_archive_and_independent_restore_both_formats() {
         assert!(restored_list.entries[0].current_path);
         assert_eq!(restored_list.entries[0].head_oid,head);
         assert_eq!(restored_list.entries[0].branch,"refs/heads/recovered");
-        assert!(matches!(c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:reopened.tree_id.clone(),path_key:restored_list.entries[0].path_key.clone(),trusted:false})),Reply::Failure(f) if f.code==ErrorCode::TrustRequired as i32));
+        assert!(matches!(c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:reopened.tree_id.clone(),path_key:restored_list.entries[0].path_key.clone(),trusted:false,..Default::default()})),Reply::Failure(f) if f.code==ErrorCode::TrustRequired as i32));
         assert_eq!(physical(p),after_reset);
         assert_eq!(physical(&restored),restored_after);
         assert_eq!(physical(&occupied),occupied_before);

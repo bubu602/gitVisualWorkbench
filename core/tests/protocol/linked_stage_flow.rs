@@ -27,7 +27,7 @@ fn linked_stage_flow09_actual_two_worktrees_lock_switch_stale_both_formats(){
             let entry=matches.next().expect("selected exact registered branch");assert!(matches.next().is_none());
             let actual=Path::new(std::str::from_utf8(&entry.path_key).unwrap()).canonicalize().unwrap();
             assert_eq!(actual,path.canonicalize().unwrap());assert!(!entry.bare&&!entry.prunable&&!entry.locked);
-            c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:tree.into(),path_key:entry.path_key.clone(),trusted:true}))
+            c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:tree.into(),path_key:entry.path_key.clone(),trusted:true,..Default::default()}))
         };
         let response=switch(&mut c,&main.tree_id,&a,"refs/heads/flow-a");let Reply::Repository(ra)=response else{panic!("A open {response:?}")};
         assert_eq!(ra.repo_id,main.repo_id);assert_ne!(ra.tree_id,main.tree_id);

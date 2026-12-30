@@ -7,6 +7,7 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    IdentityLocalDraftReadQuery identity_local_draft_read = 882;
     NativeHelpQuery native_help = 842;
     InitExistingOpenQuery init_existing_open = 814;
     RebaseAbortDraftBackupQuery rebase_abort_draft_backup = 540;
@@ -297,6 +298,7 @@ message Request {
     CommitReviewQuery commit_review = 26;
     RefListQuery ref_list = 27;
     BranchComparisonQuery branch_comparison = 28;
+    BranchSelectionQuery branch_selection = 878;
     BranchDraftQuery branch_draft = 29;
     CommitContentSearchQuery commit_content_search = 30;
     CommitFileContextQuery commit_file_context = 31;
@@ -501,6 +503,7 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    IdentityLocalDraftReadResult identity_local_draft_read = 883;
     NativeHelpResult native_help = 843;
     RebaseAbortDraftBackup rebase_abort_draft_backup = 541;
     OrdinaryManualConflictReview ordinary_manual_conflict_review = 560;
@@ -773,6 +776,7 @@ message Response {
     CommitReview commit_review = 27;
     RefList ref_list = 28;
     BranchComparison branch_comparison = 29;
+    BranchSelectionResult branch_selection = 879;
     BranchDraft branch_draft = 30;
     CommitContentSearch commit_content_search = 31;
     CommitFileContext commit_file_context = 32;
@@ -974,7 +978,8 @@ message PrivateExportResult { PrivateExportQuery selection=1; string status=2; b
 message PrivateExportRow { string display_path=1; string oid=2; uint64 size=3; uint32 mode=4; string sha256=5; bool readback_verified=6; bytes path_key=7; }
 message TreeConstructQuery { string tree_id=1; repeated TreeMember members=2; bool production_write=3; bool allow_missing=4; }
 message TreeMember { string name=1; uint32 mode=2; string oid=3; }
-message TreeConstructResult { string tree_id=1; string tree_oid=2; repeated TreeMember members=3; bool private_only=4; }
+message TreeConstructResult { string tree_id=1; string tree_oid=2; repeated TreeMember members=3; bool private_only=4; repeated TreeConstructIssue issues=5; bool object_readback_verified=6; }
+message TreeConstructIssue { uint32 row=1; string reason=2; string expected_type=3; string actual_type=4; }
 message CommitConstructQuery { string tree_id=1; string mode=2; string tree_oid=3; repeated string parents=4; bool allow_root=5; string target_oid=6; string tag_name=7; string message=8; bool sign=9; bool production_write=10; bool from_private_index=11; string expected_index_snapshot=12; }
 message CommitConstructResult { string tree_id=1; string mode=2; string oid=3; bool private_only=4; string identity=5; string tree_oid=6; repeated string parents=7; string target_oid=8; string target_type=9; string tag_name=10; }
 message TreeIndexDiffQuery { string tree_id=1; string mode=2; string left_tree=3; string right_tree=4; bool ignore_space=5; bytes path_key=6; string expected_snapshot=7; }
@@ -987,6 +992,17 @@ message ObjectPairRow { ObjectPair pair=1; uint32 line=2; FileStat stat=3; strin
 message RevisionFormatQuery { string tree_id=1; repeated string revisions=2; string input_blob_oid=3; bool nul_input=4; bool full_oid=5; }
 message RevisionFormatResult { string tree_id=1; string status=2; uint32 total=3; uint32 failed_line=4; uint32 unprocessed=5; bool full_oid=6; repeated RevisionFormatRow rows=7; }
 message RevisionFormatRow { uint32 line=1; string oid=2; string display_oid=3; string subject=4; }
+// Explicitly disclose only the selected direct local identity pair for a
+// read-only draft. Never effective/global/ambient identities or write tokens.
+message IdentityLocalDraftReadQuery { string tree_id=1; bool explicitly_read_direct_identity=2; }
+enum DirectIdentityField { DIRECT_IDENTITY_UNSPECIFIED=0; DIRECT_IDENTITY_MISSING=1; DIRECT_IDENTITY_VALID=2; DIRECT_IDENTITY_AMBIGUOUS=3; DIRECT_IDENTITY_INVALID=4; }
+enum DirectIdentitySigning { DIRECT_IDENTITY_SIGNING_UNSPECIFIED=0; DIRECT_IDENTITY_SIGNING_MISSING=1; DIRECT_IDENTITY_SIGNING_TRUE=2; DIRECT_IDENTITY_SIGNING_FALSE=3; DIRECT_IDENTITY_SIGNING_AMBIGUOUS=4; DIRECT_IDENTITY_SIGNING_OTHER_HIDDEN=5; }
+message IdentityLocalDraftReadResult {
+ string tree_id=1; bool direct_scope_observed=2; DirectIdentityField name_state=3; DirectIdentityField email_state=4;
+ string local_name=5; string local_email=6; uint32 name_count=7; uint32 email_count=8;
+ DirectIdentitySigning signing_state=9; uint32 include_count=10; bool native_check_attempted=11;
+ bool native_author_verified=12; bool native_committer_verified=13; bool effective_available=14;
+}
 message IdentityVariableQuery { string tree_id=1; }
 message IdentityVariableResult { string tree_id=1; string status=2; uint32 name_count=3; uint32 email_count=4; bool include_present=5; bool effective_available=6; string display_name=7; bool email_configured=8; bool native_local_check=9; }
 message TextPresentationQuery { string tree_id=1; string mode=2; string text=3; uint32 width=4; bool column_major=5; bool compact=6; string input_blob_oid=7; }
@@ -1826,10 +1842,19 @@ message PatchSplitPublication { string destination_directory = 1; repeated Patch
 message PatchInputResult { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; string input_digest = 4; string status = 5; bool applicable = 6; repeated PatchMailFile files = 7; repeated PatchApplyRow rows = 8; string preview_text = 9; string ephemeral_tree_oid = 10; MailParseDiagnostic mail_parse = 11; PatchSplitPublication split_publication = 12; PatchApplyCheckEvidence apply_check = 13; }
 message StoragePackQuery { string tree_id = 1; repeated string commit_oids = 2; }
 message StoragePackInput { string tree_id = 1; bytes pack = 2; }
+enum StoragePackInputState {
+  STORAGE_PACK_INPUT_STATE_UNSPECIFIED = 0;
+  PACK_INPUT_COMMIT = 1;
+  PACK_INPUT_MISSING = 2;
+  PACK_INPUT_NOT_COMMIT = 3;
+}
+message StoragePackInputRow { string oid = 1; StoragePackInputState state = 2; string object_type = 3; }
 message StoragePackResult {
   string tree_id = 1; repeated string commit_oids = 2; string pack_id = 3;
   bytes pack = 4; bytes index = 5; string pack_sha256 = 6; string index_sha256 = 7; uint32 objects = 8;
   bytes export_plan_id = 9;
+  repeated StoragePackInputRow input_rows = 10; bool inputs_rejected = 11;
+  bool source_snapshot_rechecked = 12; bool packing_attempted = 13;
 }
 message StorageIndexResult {
   string tree_id = 1; string pack_id = 2; bytes index = 3; string pack_sha256 = 4; string index_sha256 = 5; uint32 objects = 6;
@@ -2254,7 +2279,7 @@ message WorktreeAddReviewResult {
 }
 
 // GD052: requires exact fresh registered path + explicit trust. Returns Repository.
-message WorktreeOpenQuery { string tree_id = 1; bytes path_key = 2; bool trusted = 3; }
+message WorktreeOpenQuery { string tree_id = 1; bytes path_key = 2; bool trusted = 3; string expected_branch=4; string expected_head_oid=5; }
 // File-operation practice uses generated disposable data only. Ignore query
 // uses an immutable selected commit and its committed ignore rules only.
 enum FileOperationKind { FILE_OPERATION_KIND_UNSPECIFIED = 0; FILE_OPERATION_KIND_RESTORE = 1; FILE_OPERATION_KIND_MOVE = 2; FILE_OPERATION_KIND_UNTRACK = 3; FILE_OPERATION_KIND_CLEAN = 4; FILE_OPERATION_KIND_STASH_CREATE = 5; FILE_OPERATION_KIND_STASH_APPLY = 6; }
@@ -2894,3 +2919,8 @@ message LiveAttributesQuery { string tree_id=1; string path=2; bool explicitly_l
 message LiveAttributeValue { string name=1; string value=2; string native_state=3; bool masked=4; }
 message LiveAttributeRule { string path=1; string layer=2; bool present=3; string raw_sha256=4; string staged_blob_oid=5; repeated string redacted_lines=6; bool lines_truncated=7; }
 message LiveAttributesResult { LiveAttributesQuery selection=1; string head_oid=2; bool unborn=3; bool index_present=4; string raw_index_sha256=5; bool tracked=6; bool target_present=7; repeated LiveAttributeValue staged=8; repeated LiveAttributeValue working=9; uint32 staged_specified=10; uint32 working_specified=11; repeated LiveAttributeRule rule_sources=12; bool external_rules_excluded=13; bool source_unchanged=14; bool worktree_checked=15; }
+
+
+// GD035 selected branch detail, local graph and registered occupancy only.
+message BranchSelectionQuery { string tree_id=1; string selected_ref=2; string expected_tip_oid=3; string expected_head_oid=4; }
+message BranchSelectionResult { BranchSelectionQuery selection=1; string current_ref=2; string current_oid=3; bool selected_is_current=4; string latest_subject=5; bool latest_subject_masked=6; int64 latest_commit_unix=7; uint64 selected_ahead_current=8; uint64 selected_behind_current=9; string upstream_state=10; string upstream_ref=11; string upstream_oid=12; bool upstream_counts_known=13; uint64 ahead=14; uint64 behind=15; bool occupied_elsewhere=16; repeated WorktreeInfo occupied_worktrees=17; bool local_only=18; bool last_fetch_known=19; bool source_unchanged=20; }

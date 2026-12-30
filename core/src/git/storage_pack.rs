@@ -3,7 +3,7 @@
 //! or bounded user-selected pack bytes, never an arbitrary path or argument.
 use super::*;
 use super::maintenance::{snapshot,read_file,names,hex};
-use crate::pb::{StoragePackQuery,StoragePackInput,StoragePackResult,StorageIndexResult,StorageUnpackResult,StoragePackPublishQuery,StoragePackPublishResult,StoragePackMemberReceipt,SelectedPackUnpackQuery,SelectedPackUnpackReview,SelectedPackUnpackState as SelectedState};
+use crate::pb::{StoragePackQuery,StoragePackInput,StoragePackResult,StoragePackInputRow,StoragePackInputState as InputState,StorageIndexResult,StorageUnpackResult,StoragePackPublishQuery,StoragePackPublishResult,StoragePackMemberReceipt,SelectedPackUnpackQuery,SelectedPackUnpackReview,SelectedPackUnpackState as SelectedState};
 use cap_std::{ambient_authority,fs::Dir};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeSet;
@@ -80,21 +80,41 @@ impl Git{
         ctx.storage_pack_export=None;
         if q.commit_oids.is_empty()||q.commit_oids.len()>16{return Err(invalid());}
         let mut seen=BTreeSet::new();
-        for oid in &q.commit_oids{if !hex(oid,ctx.oid_len)||!seen.insert(oid){return Err(invalid());}}
+        for oid in &q.commit_oids{if !hex(oid,ctx.oid_len)||oid.bytes().all(|b|b==b'0')||!seen.insert(oid){return Err(invalid());}}
         let files=snapshot(ctx,&q.tree_id,&cancel,None)?;
         let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
         self.storage_bound_objects(ctx,scratch.path(),&cancel).await?;
+        // Read native type/missing observations for the exact full selected
+        // OIDs from the bounded private snapshot. No raw error text or
+        // fabricated missing object state; malformed/native failure is an error.
+        let input=format!("{}\n",q.commit_oids.join("\n")).into_bytes();
+        let check=vec!["cat-file".into(),"--batch-check=%(objectname) %(objecttype)".into()];
+        let (code,raw)=self.run_child(self.command(Some(scratch.path()),&check),Some(input.clone()),cancel.clone(),Duration::from_secs(15),true,None,2048).await?;
+        if code!=Some(0){return Err(failure(ErrorCode::GitFailed,"选定对象类型查询未完成；未生成对象包"));}
+        let text=std::str::from_utf8(&raw).map_err(|_|failed())?;let mut lines=text.lines();let mut input_rows=Vec::new();let mut inputs_rejected=false;
+        for oid in &q.commit_oids{
+            let record=lines.next().ok_or_else(failed)?;let (observed,kind)=record.split_once(' ').ok_or_else(failed)?;
+            if observed!=oid.as_str(){return Err(failed());}
+            let (state,object_type)=match kind{"commit"=>(InputState::PackInputCommit,"commit"),"missing"=>(InputState::PackInputMissing,""),"tree"|"blob"|"tag"=>(InputState::PackInputNotCommit,kind),_=>return Err(failed())};
+            inputs_rejected|=state!=InputState::PackInputCommit;
+            input_rows.push(StoragePackInputRow{oid:oid.clone(),state:state as i32,object_type:object_type.into()});
+        }
+        if lines.next().is_some(){return Err(failed());}
+        if inputs_rejected{
+            if snapshot(ctx,&q.tree_id,&cancel,None)?!=files{return Err(failure(ErrorCode::StaleContext,"源对象库已变化，旧输入核对无效"));}
+            return Ok(StoragePackResult{tree_id:q.tree_id.clone(),commit_oids:q.commit_oids.clone(),input_rows,inputs_rejected:true,source_snapshot_rechecked:true,..Default::default()});
+        }
+        // Preserve existing per-object immutable native check before packing.
         for oid in &q.commit_oids{
             if self.immutable_object_type(scratch.path(),oid,ctx.oid_len,&cancel).await?!="commit"{return Err(invalid());}
         }
         let args=vec!["pack-objects".into(),"--stdout".into(),"--revs".into(),"--no-progress".into()];
-        let input=format!("{}\n",q.commit_oids.join("\n")).into_bytes();
         let (code,pack)=self.run_child(self.command(Some(scratch.path()),&args),Some(input),cancel.clone(),Duration::from_secs(20),true,None,PACK_CAP).await?;
         if code!=Some(0){return Err(failure(ErrorCode::GitFailed,"对象闭包打包失败；未生成可交付包"));}
         let verified=self.storage_check_pack(ctx,&pack,&cancel).await?;
         if snapshot(ctx,&q.tree_id,&cancel,None)?!=files{return Err(failure(ErrorCode::StaleContext,"源对象库已变化，旧对象包未公布"));}
         let mut result=StoragePackResult{tree_id:q.tree_id.clone(),commit_oids:q.commit_oids.clone(),pack_id:verified.pack_id,objects:verified.count,
-            pack_sha256:sha256(&pack),index_sha256:sha256(&verified.index),pack,index:verified.index,..Default::default()};
+            pack_sha256:sha256(&pack),index_sha256:sha256(&verified.index),pack,index:verified.index,input_rows,source_snapshot_rechecked:true,packing_attempted:true,..Default::default()};
         #[cfg(target_os="linux")]{if let Ok(plan)=pack_export_plan(ctx,generation,result.pack_id.clone(),Some(result.pack.clone()),result.index.clone(),result.pack_sha256.clone(),Some(super::storage_diagnostics::files_digest(&files)),&cancel){result.export_plan_id=plan.token.clone();ctx.storage_pack_export=Some(Arc::new(plan));}}
         Ok(result)
     }

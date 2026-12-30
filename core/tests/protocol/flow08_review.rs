@@ -40,7 +40,7 @@ fn flow08_actual_detached_containment_and_registered_occupied_route_both_formats
         assert_eq!(collision.preserve_status,"name_collision");assert_unchanged(&before,dir);
         // Exact occupied raw key opens the registered linked worktree by
         // ordinary trusted read-only endpoint, not just display-name guessing.
-        let response=c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:repo.tree_id.clone(),path_key:w.path_key.clone(),trusted:true}));
+        let response=c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:repo.tree_id.clone(),path_key:w.path_key.clone(),trusted:true,..Default::default()}));
         let Reply::Repository(linked)=response else{panic!("occupied route {response:?}")};
         assert_eq!(linked.repo_id,repo.repo_id);assert_ne!(linked.tree_id,repo.tree_id);assert_eq!(linked.head_ref,"refs/heads/occupied");
         assert_unchanged(&before,dir);assert_unchanged(&other_before,&occupied);

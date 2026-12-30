@@ -191,7 +191,7 @@ impl Git{
     pub(super) async fn direct_config_records(&self,ctx:&Context,q:&LocalConfigQuery,cancel:&Cancel)->Result<Vec<u8>>{
         Box::pin(self.direct_config_records_observed(ctx,q,cancel)).await.map(|(records,_)|records)
     }
-    async fn direct_config_records_observed(&self,ctx:&Context,q:&LocalConfigQuery,cancel:&Cancel)->Result<(Vec<u8>,(u64,ObservationSeal))>{
+    pub(super) async fn direct_config_records_observed(&self,ctx:&Context,q:&LocalConfigQuery,cancel:&Cancel)->Result<(Vec<u8>,(u64,ObservationSeal))>{
         direct_context(ctx,&q.tree_id)?;
         let git_dir=PathBuf::from(&ctx.repo.git_dir);let common=PathBuf::from(&ctx.repo.common_dir);
         let worker=cancel.clone();

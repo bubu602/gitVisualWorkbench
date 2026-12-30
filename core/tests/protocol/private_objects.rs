@@ -61,14 +61,27 @@ fn native_private_tree_commit_and_tag_construction_no_source_publication_both_fo
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
         let q=TreeConstructQuery{tree_id:repo.tree_id.clone(),members:vec![TreeMember{name:"private-name".into(),mode:0o100644,oid:blob.clone()}],..Default::default()};
         let before=snapshot(dir);
-        let Reply::TreeConstruct(v)=c.call(Action::TreeConstruct(q.clone()))else{panic!("mktree")};assert!(v.private_only);assert_eq!(v.members,q.members);
+        let Reply::TreeConstruct(v)=c.call(Action::TreeConstruct(q.clone()))else{panic!("mktree")};assert!(v.private_only&&v.object_readback_verified);assert!(v.issues.is_empty());assert_eq!(v.members,q.members);
         let constructed=v.tree_oid;
         let build=|mode:&str|CommitConstructQuery{tree_id:repo.tree_id.clone(),mode:mode.into(),message:"private fixture".into(),..Default::default()};
         let Reply::CommitConstruct(v)=c.call(Action::CommitConstruct(CommitConstructQuery{tree_oid:tree.clone(),parents:vec![head.clone()],..build("commit")}))else{panic!("commit-tree")};
         assert!(v.private_only);assert_eq!(v.parents,[head.clone()]);assert_eq!(v.tree_oid,tree);assert!(v.identity.contains("synthetic"));
         let Reply::CommitConstruct(v)=c.call(Action::CommitConstruct(CommitConstructQuery{target_oid:head.clone(),tag_name:"private-tag".into(),..build("tag")}))else{panic!("mktag")};assert_eq!(v.target_type,"commit");assert!(v.private_only);
-        let mut invalid=q.clone();invalid.members[0].mode=0o40000;assert!(matches!(c.call(Action::TreeConstruct(invalid)),Reply::Failure(_)));
-        let mut invalid=q.clone();invalid.members[0].name="../bad".into();assert!(matches!(c.call(Action::TreeConstruct(invalid)),Reply::Failure(_)));
+        let mut invalid=q.clone();
+        invalid.members.extend([
+            TreeMember{name:"wrong-type".into(),mode:0o40000,oid:blob.clone()},
+            TreeMember{name:"../bad".into(),mode:0o100644,oid:blob.clone()},
+            TreeMember{name:"PRIVATE-NAME".into(),mode:0o100644,oid:blob.clone()},
+            TreeMember{name:"bad-mode".into(),mode:0o100600,oid:blob.clone()},
+        ]);
+        let Reply::TreeConstruct(blocked)=c.call(Action::TreeConstruct(invalid))else{panic!("typed row blockers")};
+        assert!(blocked.private_only);assert!(!blocked.object_readback_verified);assert!(blocked.tree_oid.is_empty()&&blocked.members.is_empty());
+        assert_eq!(blocked.issues.iter().map(|r|(r.row,r.reason.as_str())).collect::<Vec<_>>(),[(2,"type_mismatch"),(3,"invalid_name"),(4,"duplicate_name"),(5,"invalid_mode")]);
+        assert_eq!(blocked.issues[0].expected_type,"tree");assert_eq!(blocked.issues[0].actual_type,"blob");
+        assert!(matches!(c.call(Action::TreeConstruct(TreeConstructQuery{allow_missing:true,..q.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::TreeConstruct(TreeConstructQuery{production_write:true,..q.clone()})),Reply::Failure(_)));
+        let Reply::TreeConstruct(fresh)=c.call(Action::TreeConstruct(q.clone()))else{panic!("fresh construction")};
+        assert!(fresh.object_readback_verified&&fresh.issues.is_empty());assert_eq!(fresh.tree_oid,constructed);
         assert!(matches!(c.call(Action::CommitConstruct(CommitConstructQuery{target_oid:head,tag_name:"bad..name".into(),..build("tag")})),Reply::Failure(_)));
         assert!(matches!(c.call(Action::CommitConstruct(CommitConstructQuery{tree_oid:tree,parents:vec![blob.clone()],..build("commit")})),Reply::Failure(_)));
         assert!(matches!(c.call(Action::CommitConstruct(CommitConstructQuery{sign:true,..build("commit")})),Reply::Failure(_)));

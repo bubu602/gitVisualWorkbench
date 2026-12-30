@@ -67,6 +67,7 @@ impl Git{
         if !q.trusted{return Err(failure(ErrorCode::TrustRequired,"打开关联工作树前须确认可信来源"));}
         let list=self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone()},cancel.clone()).await?;
         let entry=list.entries.iter().find(|e|e.path_key==q.path_key).ok_or_else(||failure(ErrorCode::StaleContext,"工作树登记已变化，请刷新"))?;
+        if q.expected_branch.is_empty()!=q.expected_head_oid.is_empty()||(!q.expected_branch.is_empty()&&(entry.branch!=q.expected_branch||entry.head_oid!=q.expected_head_oid)){return Err(failure(ErrorCode::StaleContext,"所选分支的工作树绑定已变化，请重新复核"));}
         if entry.prunable||entry.locked||entry.bare{return Err(failure(ErrorCode::Unsupported,"工作树可能失效、已锁定或为裸库，不能直接切换"));}
         let path=std::str::from_utf8(&entry.path_key).map_err(|_|unsupported())?;
         // Before Git discovery, verify a normal linked worktree's .git

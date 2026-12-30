@@ -55,6 +55,26 @@ void MainWindow::prepareStorageInput(bool unpack){
     queue({unpack?Kind::StorageUnpack:Kind::StorageIndex,std::move(q)});
 }
 void MainWindow::showStoragePack(const gitdock::v1::StoragePackResult &pack,quint64 requestId){
+    using namespace gitdock::v1;
+    const int width=repo_.object_format()=="sha256"?64:40;bool rejected=false;
+    bool inputsValid=pack.source_snapshot_rechecked()&&pack.commit_oids_size()>0&&pack.commit_oids_size()<=16&&pack.input_rows_size()==pack.commit_oids_size();
+    for(int i=0;inputsValid&&i<pack.input_rows_size();++i){
+        const auto &row=pack.input_rows(i);
+        inputsValid=fullStorageOid(qs(row.oid()),width)&&row.oid()==pack.commit_oids(i)&&
+            ((row.state()==PACK_INPUT_COMMIT&&row.object_type()=="commit")||(row.state()==PACK_INPUT_MISSING&&row.object_type().empty())||(row.state()==PACK_INPUT_NOT_COMMIT&&(row.object_type()=="tree"||row.object_type()=="blob"||row.object_type()=="tag")));
+        rejected|=row.state()!=PACK_INPUT_COMMIT;
+    }
+    if(!inputsValid||rejected!=pack.inputs_rejected()||pack.packing_attempted()==rejected||
+       (rejected&&(!pack.pack().empty()||!pack.index().empty()||!pack.pack_id().empty()||!pack.pack_sha256().empty()||!pack.index_sha256().empty()||pack.objects()!=0||!pack.export_plan_id().empty()))){
+        if(pack.export_plan_id().size()==32)retireScopedReadReceipt(requestId);offline(tr("对象包输入核对响应不一致；禁止输出。"));return;
+    }
+    if(rejected){
+        QDialog d(this);d.setWindowTitle(tr("GD-137 · 对象包输入未通过"));d.resize(960,560);auto *l=column(&d);
+        auto *status=label(tr("选择的完整对象标识含缺失对象或非提交对象；整批停止，未执行打包，未生成包、索引或输出授权。"));status->setWordWrap(true);status->setTextFormat(Qt::PlainText);status->setObjectName("storagePackRejectedStatus");l->addWidget(status);
+        auto *rows=new QTableWidget(pack.input_rows_size(),3);rows->setObjectName("storagePackInputRows");rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("所选完整对象标识"),tr("实际类型"),tr("结果")});rows->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);rows->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);rows->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);l->addWidget(rows,1);
+        for(int i=0;i<pack.input_rows_size();++i){const auto &row=pack.input_rows(i);auto *oid=new QTableWidgetItem(qs(row.oid()));oid->setToolTip(qs(row.oid()));oid->setData(Qt::AccessibleTextRole,qs(row.oid()));rows->setItem(i,0,oid);rows->setItem(i,1,new QTableWidgetItem(row.object_type().empty()?tr("未找到"):qs(row.object_type())));rows->setItem(i,2,new QTableWidgetItem(row.state()==PACK_INPUT_COMMIT?tr("已核对；整批停止"):row.state()==PACK_INPUT_MISSING?tr("未知对象"):tr("不是提交")));}
+        auto *packOut=button(tr("保存 .pack（禁止）"));packOut->setObjectName("storagePackWrite");packOut->setEnabled(false);auto *indexOut=button(tr("保存 .idx（禁止）"));indexOut->setObjectName("storagePackIndexWrite");indexOut->setEnabled(false);auto *close=button(tr("关闭"));l->addWidget(packOut);l->addWidget(indexOut);l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);d.exec();return;
+    }
     const QByteArray data(pack.pack().data(),qsizetype(pack.pack().size())),index(pack.index().data(),qsizetype(pack.index().size()));
     const bool valid=!data.isEmpty()&&data.size()<=storagePackLimit&&!index.isEmpty()&&index.size()<=storageIndexLimit&&
         maintenanceDigest(data)==qs(pack.pack_sha256())&&maintenanceDigest(index)==qs(pack.index_sha256())&&fullStorageOid(qs(pack.pack_id()),repo_.object_format()=="sha256"?64:40);
