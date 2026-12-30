@@ -591,7 +591,7 @@ fn commit_ignore_actual_rules_tracked_and_negation_both_formats(){
         let query=|path:&str|Action::CommitIgnore(CommitIgnoreQuery{tree_id:repo.tree_id.clone(),oid:head.clone(),path:path.into()});
         for (path,tracked,ignored,matched,rule,line) in [("tracked.tmp",true,false,false,"",0),("ignored.tmp",false,true,true,".gitignore",1),
             ("keep.tmp",false,false,true,".gitignore",2),("nested/item.cache",false,true,true,"nested/.gitignore",1),("plain.txt",false,false,false,"",0)]{
-            let Reply::CommitIgnore(v)=c.call(query(path))else{panic!("ignore {path}")};
+            let response=c.call(query(path));let Reply::CommitIgnore(v)=response else{panic!("ignore {path}: {response:?}")};
             assert_eq!((v.tracked,v.ignored,v.matched_rule,v.rule_file.as_str(),v.rule_line),(tracked,ignored,matched,rule,line));
         }
         assert!(matches!(c.call(query("../unsafe")),Reply::Failure(_)));assert!(matches!(c.call(query(".git/config")),Reply::Failure(_)));

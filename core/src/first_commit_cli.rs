@@ -567,7 +567,11 @@ mod born_gate_tests{
     async fn exact_old_ref_and_candidate_parent_preserve_external_winner_and_staged_tree(){
         let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p|p.join("git")).find(|p|p.is_absolute()&&p.is_file()).unwrap().canonicalize().unwrap();
         for fmt in ["sha1","sha256"]{
-            let t=tempfile::tempdir().unwrap();let r=t.path();let scratch=tempfile::tempdir().unwrap();let p=scratch.path();
+            let t=tempfile::tempdir().unwrap();let canonical=t.path().canonicalize().unwrap();let r=canonical.as_path();
+            let scratch=tempfile::tempdir().unwrap();let scratch_root=scratch.path().canonicalize().unwrap();let p=scratch_root.as_path();
+            // macOS TMPDIR may be under the /var -> /private/var alias.
+            // The native production gate intentionally requires a canonical
+            // physical path; normalize the generated fixture, not the gate.
             let init=format!("--object-format={fmt}");
             for path in [r,p]{git(&exe,path,&["init","-q","--template=","-b","main",&init],b"");}
             fs::write(r.join("draft"),b"first\n").unwrap();git(&exe,r,&["add","draft"],b"");
@@ -593,6 +597,9 @@ mod born_gate_tests{
             assert_eq!(git(&exe,r,&["cat-file","commit",&next],b""),raw.as_bytes());
             let lease=IndexLease::acquire(r).unwrap();
             let mut forged=raw.clone();forged.push('x');assert!(BornUpdate::pin(r,&exe,"main",&old_stamp,&candidate,forged.as_bytes(),&lease).is_err());
+            let alias_parent=tempfile::tempdir().unwrap();let alias=alias_parent.path().canonicalize().unwrap().join("repo-alias");
+            std::os::unix::fs::symlink(r,&alias).unwrap();
+            assert!(matches!(BornUpdate::pin(&alias,&exe,"main",&old_stamp,&candidate,raw.as_bytes(),&lease),Err(Error::Unsupported)));
             let gate=BornUpdate::pin(r,&exe,"main",&old_stamp,&candidate,raw.as_bytes(),&lease).unwrap();
             // Native concurrent winner between pin and prepare is preserved.
             let winner=string(git(&exe,r,&["hash-object","-w","-t","commit","--stdin"],format!("{raw}winner\n").as_bytes()));
@@ -745,13 +752,18 @@ mod branch_gate_tests{
     async fn noncurrent_ref_create_and_rename_native_dual_format_lock_gate(){
         let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p|p.join("git")).find(|p|p.is_absolute()&&p.is_file()).unwrap().canonicalize().unwrap();
         for fmt in ["sha1","sha256"]{
-            let temp=tempfile::tempdir().unwrap();let root=temp.path();
+            let temp=tempfile::tempdir().unwrap();let canonical=temp.path().canonicalize().unwrap();let root=canonical.as_path();
+            // Use exactly the canonical generated root for both the index
+            // lease and native ref transaction, including on macOS.
             let git=|a:&[&str]|{let o=std::process::Command::new(&exe).current_dir(root).env_clear().env("HOME",root).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(a).output().unwrap();assert!(o.status.success(),"{a:?}: {}",String::from_utf8_lossy(&o.stderr));o.stdout};
             git(&["init","-q","--template=","-b","main",&format!("--object-format={fmt}")]);fs::write(root.join("draft"),b"content\n").unwrap();git(&["add","draft"]);
             git(&["-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","first"]);
             let oid=String::from_utf8(git(&["rev-parse","HEAD"])).unwrap().trim_end().to_owned();let raw=fs::read(root.join(".git/index")).unwrap();
             let lease=IndexLease::acquire(root).unwrap();
             assert!(PreparedBranchRefs::pin(root,&exe,&oid,None,"main",&oid,&lease).await.is_err());
+            let alias_parent=tempfile::tempdir().unwrap();let alias=alias_parent.path().canonicalize().unwrap().join("repo-alias");
+            std::os::unix::fs::symlink(root,&alias).unwrap();
+            assert!(matches!(PreparedBranchRefs::pin(&alias,&exe,&oid,None,"topic",&oid,&lease).await,Err(Error::Unsupported)));
             let p=PreparedBranchRefs::pin(root,&exe,&oid,None,"topic",&oid,&lease).await.unwrap();
             for f in ["HEAD.lock","refs/heads/main.lock","refs/heads/topic.lock"]{assert!(root.join(".git").join(f).is_file());}
             assert!(matches!(p.commit().await,Publication::Published));

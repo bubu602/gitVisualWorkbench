@@ -58,9 +58,15 @@ impl Git{
             let full=work.join(&q.path);std::fs::create_dir_all(full.parent().ok_or_else(failed)?).map_err(|_|failed())?;
             // One path via stdin, independent verbose and quiet exit status.
             let mut input=q.path.as_bytes().to_vec();input.push(0);
-            let work_arg=format!("--work-tree={}",work.to_str().ok_or_else(unsupported)?);
-            let git_arg=format!("--git-dir={}",dir.to_str().ok_or_else(unsupported)?);
-            let args=[git_arg.as_str(),work_arg.as_str(),"-c",if cfg!(windows){"core.excludesFile=NUL"}else{"core.excludesFile=/dev/null"},
+            // The private cache uses Rust canonical paths, including the
+            // Windows extended-prefix form. Git for Windows expects native
+            // C:/ or UNC syntax in these explicit option values; use the
+            // same normalizer as the other private object/index commands.
+            let work_arg=format!("--work-tree={}",crate::history_index::git_path(&work)?);
+            let git_arg=format!("--git-dir={}",crate::history_index::git_path(dir)?);
+            // The object copy was initialized bare. Explicitly switch only
+            // this isolated invocation to worktree semantics.
+            let args=[git_arg.as_str(),work_arg.as_str(),"-c","core.bare=false","-c",if cfg!(windows){"core.excludesFile=NUL"}else{"core.excludesFile=/dev/null"},
                 "check-ignore","--no-index","-v","-z","--non-matching","--stdin"].map(str::to_owned);
             let (code,raw)=self.run_child(self.command(Some(&work),&args),Some(input.clone()),cancel.clone(),Duration::from_secs(15),true,Some(dir),64*1024).await?;
             if !matches!(code,Some(0)|Some(1)){return Err(failed());}
@@ -73,7 +79,7 @@ impl Git{
                 if r.rule_line==0{return Err(failed());}
                 r.matched_rule=true;r.rule_file=source.into();let (pattern,masked)=snippet(rows[2]);r.pattern=pattern;r.masked=masked;
             }else if !rows[1].is_empty()||!rows[2].is_empty(){return Err(failed());}
-            let args=[git_arg.as_str(),work_arg.as_str(),"-c",if cfg!(windows){"core.excludesFile=NUL"}else{"core.excludesFile=/dev/null"},
+            let args=[git_arg.as_str(),work_arg.as_str(),"-c","core.bare=false","-c",if cfg!(windows){"core.excludesFile=NUL"}else{"core.excludesFile=/dev/null"},
                 "check-ignore","--no-index","-q","-z","--stdin"].map(str::to_owned);
             let (code,_)=self.run_child(self.command(Some(&work),&args),Some(input),cancel.clone(),Duration::from_secs(15),true,Some(dir),1024).await?;
             r.ignored=match code{Some(0)=>true,Some(1)=>false,_=>return Err(failed())};

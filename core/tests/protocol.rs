@@ -2195,7 +2195,7 @@ fn local_patch_series_bytes_mail_parse_split_and_private_application_both_format
         git(p,&["update-ref","refs/remotes/origin/topic",&first]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
         let before=snapshot(p);let q=PatchExportQuery{tree_id:repo.tree_id.clone(),base_oid:base.clone(),tip_oid:tip.clone(),cover_letter:true,..Default::default()};
-        let Reply::PatchExport(export)=c.call(Action::PatchExport(q.clone()))else{panic!("format patch")};
+        let export=match c.call(Action::PatchExport(q.clone())){Reply::PatchExport(v)=>v,Reply::Failure(f)=>panic!("format patch code={} {}",f.code,f.message),_=>panic!("format patch unexpected reply")};
         assert_eq!(export.files.len(),3);assert!(export.files[0].cover);assert_eq!(export.files[1].name,"0001.patch");
         assert!(String::from_utf8_lossy(&export.files[1].data).contains("diff --git a/file b/file"));
         let bytes=export.files.iter().flat_map(|f|f.data.iter().copied()).collect::<Vec<_>>();

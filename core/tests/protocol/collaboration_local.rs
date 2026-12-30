@@ -14,15 +14,22 @@ fn private_bundle_zip_and_worktree_registration_actual_both_formats(){
         git(root,&["tag","v1"]);git(root,&["branch","other"]);std::fs::write(root.join("a"),b"live unrelated").unwrap();
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open")};
         let before=snapshot(root);
-        let target=TempDir::new().unwrap();let absent=target.path().join("new-worktree");
+        let target=TempDir::new().unwrap();let target_root=target.path().canonicalize().unwrap();
+        // The product deliberately refuses an alias of the target parent.
+        // Normalize the generated temp fixture, including Windows 8.3 paths.
+        let absent=target_root.join("new-worktree");
         let request=|path:&Path|Action::WorktreeAddReview(WorktreeAddReviewQuery{tree_id:repo.tree_id.clone(),revision:"HEAD".into(),branch:"candidate/preflight".into(),new_branch:true,confirm_private:true,target_directory:path.to_str().unwrap().into(),inspect_target:true,..Default::default()});
-        let Reply::WorktreeAddReview(v)=c.call(request(&absent))else{panic!("target absent")};assert_eq!(v.target_state,"absent");assert_eq!(v.status,"private_registered_no_checkout");assert!(!absent.exists());
-        let empty=target.path().join("empty");std::fs::create_dir(&empty).unwrap();
+        let v=match c.call(request(&absent)){Reply::WorktreeAddReview(v)=>v,Reply::Failure(f)=>panic!("target absent code={} {}",f.code,f.message),_=>panic!("target absent unexpected reply")};assert_eq!(v.target_state,"absent");assert_eq!(v.status,"private_registered_no_checkout");assert!(!absent.exists());
+        let empty=target_root.join("empty");std::fs::create_dir(&empty).unwrap();
         let Reply::WorktreeAddReview(v)=c.call(request(&empty))else{panic!("target empty")};assert_eq!(v.target_state,"empty");assert_eq!(v.status,"private_registered_no_checkout");assert!(std::fs::read_dir(&empty).unwrap().next().is_none());
         std::fs::write(empty.join("do-not-touch"),b"keep").unwrap();let Reply::WorktreeAddReview(v)=c.call(request(&empty))else{panic!("target occupied")};assert_eq!(v.target_state,"blocked_nonempty");assert_eq!(v.status,"target_blocked");assert_eq!(std::fs::read(empty.join("do-not-touch")).unwrap(),b"keep");
-        let file=target.path().join("file");std::fs::write(&file,b"unchanged").unwrap();let Reply::WorktreeAddReview(v)=c.call(request(&file))else{panic!("target file")};assert_eq!(v.target_state,"blocked_not_plain_directory");assert_eq!(std::fs::read(&file).unwrap(),b"unchanged");
+        let file=target_root.join("file");std::fs::write(&file,b"unchanged").unwrap();let Reply::WorktreeAddReview(v)=c.call(request(&file))else{panic!("target file")};assert_eq!(v.target_state,"blocked_not_plain_directory");assert_eq!(std::fs::read(&file).unwrap(),b"unchanged");
         assert!(matches!(c.call(request(&root.join("overlap"))),Reply::Failure(_)));
-        #[cfg(unix)] {let link=target.path().join("alias");std::os::unix::fs::symlink(&empty,&link).unwrap();let Reply::WorktreeAddReview(v)=c.call(request(&link))else{panic!("target symlink")};assert_eq!(v.status,"target_blocked");}
+        #[cfg(unix)] {
+            let link=target_root.join("alias");std::os::unix::fs::symlink(&empty,&link).unwrap();let Reply::WorktreeAddReview(v)=c.call(request(&link))else{panic!("target symlink")};assert_eq!(v.status,"target_blocked");
+            let parent_alias=target_root.join("parent-alias");std::os::unix::fs::symlink(&target_root,&parent_alias).unwrap();
+            assert!(matches!(c.call(request(&parent_alias.join("refused"))),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        }
         let wt=|branch:&str,new_branch|Action::WorktreeAddReview(WorktreeAddReviewQuery{tree_id:repo.tree_id.clone(),revision:if new_branch{"HEAD".into()}else{String::new()},branch:branch.into(),new_branch,lock_after:true,confirm_private:true,..Default::default()});
         let Reply::WorktreeAddReview(v)=c.call(wt("candidate/new",true))else{panic!("private worktree")};
         assert_eq!(v.status,"private_registered_no_checkout");assert_eq!(v.oid,head);assert!(v.locked&&v.private_only);

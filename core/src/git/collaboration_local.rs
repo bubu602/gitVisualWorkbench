@@ -66,7 +66,7 @@ fn target_preflight(ctx:&Context,raw:&str)->Result<TargetSeal>{
     let canon=parent.canonicalize().map_err(|_|failure(ErrorCode::StaleContext,"目标父目录无法定位，请重新选择"))?;
     // No parent symlink or alias; platform path normalization is limited to
     // the existing Git path adapter, not case folding or guessed spelling.
-    if history_index::git_path(parent)?!=history_index::git_path(&canon)?{return Err(unsupported());}
+    if history_index::git_path(parent)?!=history_index::git_path(&canon)?{return Err(failure(ErrorCode::Unsupported,"目标父目录不是已规范化的物理路径，请重新选择"));}
     let target=canon.join(leaf);
     for source in [&ctx.repo.root,&ctx.repo.git_dir,&ctx.repo.common_dir]{
         let p=Path::new(source);if target.starts_with(p)||p.starts_with(&target){return Err(failure(ErrorCode::Unsupported,"目标目录与源仓库或元数据目录重叠"));}
@@ -95,6 +95,54 @@ fn target_preflight(ctx:&Context,raw:&str)->Result<TargetSeal>{
 fn target_recheck(ctx:&Context,raw:&str,before:&TargetSeal)->Result<()>{
     if &target_preflight(ctx,raw)?!=before{return Err(failure(ErrorCode::StaleContext,"目标路径或内容已变化，请重新预检"));}
     Ok(())
+}
+// Git for Windows may report an ordinary drive path spelling while Rust
+// holds an extended canonical private path. A textual mismatch is accepted
+// only for the exact generated private leaf after parent and leaf identity
+// verification; this is never applied to a caller-selected target path.
+fn private_worktree_match(record:&[u8],expected:&Path)->Result<bool>{
+    let Some(raw)=record.strip_prefix(b"worktree ")else{return Ok(false)};
+    let text=std::str::from_utf8(raw).map_err(|_|failed())?;
+    let same_text=text==history_index::git_path(expected)?;
+    let p=expected.parent().ok_or_else(failed)?.canonicalize().map_err(|_|failed())?;
+    if !same_text {
+        #[cfg(not(windows))]
+        return Ok(false);
+        #[cfg(windows)]
+        {
+            let got=Path::new(text);
+            if !got.is_absolute()||got.file_name()!=expected.file_name(){return Ok(false);}
+            let Some(other)=got.parent()else{return Ok(false)};
+            if other.canonicalize().ok().as_ref()!=Some(&p){return Ok(false);}
+            let actual=expected.canonicalize().map_err(|_|failed())?;
+            if got.canonicalize().ok().as_ref()!=Some(&actual){return Ok(false);}
+        }
+    }
+    let parent=Dir::open_ambient_dir(&p,ambient_authority()).map_err(|_|failed())?;
+    let leaf=expected.file_name().ok_or_else(failed)?;
+    let child=parent.open_dir_nofollow(leaf).map_err(|_|failed())?;
+    crate::worktree_capture::same_volume_directory(&parent,&child)?;
+    let md=child.dir_metadata().map_err(|_|failed())?;
+    let named=parent.symlink_metadata(leaf).map_err(|_|failed())?;
+    if !md.is_dir()||!named.is_dir()||target_identity(&md)!=target_identity(&named){return Err(failed());}
+    Ok(true)
+}
+#[cfg(test)]
+#[test]
+fn private_worktree_reporting_keeps_generated_physical_leaf(){
+    let temp=tempfile::tempdir().unwrap();let base=temp.path().canonicalize().unwrap();let expected=base.join("candidate-worktree");
+    std::fs::create_dir(&expected).unwrap();
+    let exact=format!("worktree {}",history_index::git_path(&expected).unwrap());
+    assert!(private_worktree_match(exact.as_bytes(),&expected).unwrap());
+    #[cfg(windows)]
+    {
+        let extended=format!("worktree {}",expected.to_str().unwrap());
+        assert!(private_worktree_match(extended.as_bytes(),&expected).unwrap());
+    }
+    // A separately existing same-named directory is not equivalent.
+    let foreign=tempfile::tempdir().unwrap();let other=foreign.path().canonicalize().unwrap().join("candidate-worktree");std::fs::create_dir(&other).unwrap();
+    let reported=format!("worktree {}",history_index::git_path(&other).unwrap());
+    assert!(!private_worktree_match(reported.as_bytes(),&expected).unwrap());
 }
 impl Git{
     async fn local_resolve(&self,ctx:&Context,dir:&Path,snapshot:&Snapshot,all:&BTreeMap<String,Ref>,expr:&str,expected:&str,cancel:&Cancel)->Result<String>{
@@ -308,12 +356,15 @@ impl Git{
             if q.lock_after{args.push("--lock".into());}
             if q.new_branch{args.extend(["-b".into(),q.branch.clone()]);}
             args.push(history_index::git_path(&wt)?);args.push(if q.new_branch{id.clone()}else{q.branch.clone()});
-            let(code,_)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(20),false,None,OUTPUT_LIMIT).await?;
-            if code!=Some(0){return Err(failed());}
-            let args=["worktree".to_owned(),"list".into(),"--porcelain".into(),"-z".into()];let raw=self.run(Some(dir),&args,cancel.clone()).await?;
+            let(code,_)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(20),false,None,OUTPUT_LIMIT).await
+                .map_err(|mut f|{f.message="私有 worktree add 子进程未通过核验".into();f})?;
+            if code!=Some(0){return Err(failure(ErrorCode::GitFailed,"私有 worktree add 未成功")); }
+            let args=["worktree".to_owned(),"list".into(),"--porcelain".into(),"-z".into()];let raw=self.run(Some(dir),&args,cancel.clone()).await
+                .map_err(|mut f|{f.message="私有 worktree list 子进程未通过核验".into();f})?;
             let branch=format!("branch {name}");let head=format!("HEAD {id}");
-            let records=raw.split(|b|*b==0).collect::<Vec<_>>();let target=format!("worktree {}",history_index::git_path(&wt)?);
-            let entry=records.iter().position(|r|*r==target.as_bytes()).ok_or_else(failed)?;
+            let records=raw.split(|b|*b==0).collect::<Vec<_>>();
+            let mut entry=None;for (i,r) in records.iter().enumerate(){if private_worktree_match(r,&wt)?&&entry.replace(i).is_some(){return Err(failed());}}
+            let entry=entry.ok_or_else(||failure(ErrorCode::GitFailed,"私有 worktree 注册路径未通过核验"))?;
             let end=records[entry..].iter().position(|r|r.is_empty()).ok_or_else(failed)?+entry;
             let record=&records[entry..end];if !record.iter().any(|r|*r==branch.as_bytes())||!record.iter().any(|r|*r==head.as_bytes()){return Err(failed());}
             v.locked=record.iter().any(|r|*r==b"locked"||r.starts_with(b"locked "));

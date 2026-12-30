@@ -55,8 +55,12 @@ impl Git{
         if raw.is_empty()||raw.len()>BYTES{return Err(invalid());}
         if raw.split(|b|*b==b'\n').filter(|row|row.starts_with(b"From ")).count()>FILES{return Err(limited());}
         let folder=dir.join("mail-parts");std::fs::create_dir(&folder).map_err(|_|failed())?;
-        let outarg=format!("-o{}",folder.to_str().ok_or_else(unsupported)?);
-        let (code,out)=self.mail_call(dir,&["mailsplit","--mboxrd",&outarg],Some(raw),c,128).await?;
+        // The subprocess cwd is this verified private cache. A fixed relative
+        // output directory avoids passing Rust's Windows extended canonical
+        // path (\\?\...) to Git, which constructs output files with '/NNNN'.
+        // No caller-controlled pathname or arbitrary destination is accepted.
+        let (code,out)=self.mail_call(dir,&["mailsplit","--mboxrd","-omail-parts"],Some(raw),c,128).await
+            .map_err(|mut f|{f.message="私有 mailsplit 子进程未通过核验".into();f})?;
         if code!=Some(0){return Err(failure(ErrorCode::InvalidRequest,"邮箱文件格式无法拆分；源文件未修改"));}
         let n=line(&out)?.parse::<usize>().map_err(|_|failed())?;
         if n==0||n>FILES{return Err(limited());}
@@ -106,8 +110,9 @@ impl Git{
             if n>0{
                 let size_arg=format!("--attr-source={}",q.tip_oid);
                 let args=["-c","user.name=GitDock Local Draft","-c","user.email=draft@example.invalid",&size_arg,"format-patch","--stdout","--numbered","--no-signature","--no-notes","--no-ext-diff","--no-textconv","--no-thread","--full-index","--binary",if q.cover_letter{"--cover-letter"}else{"--no-cover-letter"},&range];
-                let (code,raw)=self.mail_call(dir,&args,None,&c,BYTES).await?;
-                if code!=Some(0){return Err(failed());}
+                let (code,raw)=self.mail_call(dir,&args,None,&c,BYTES).await
+                    .map_err(|mut f|{f.message="私有 format-patch 子进程未通过核验".into();f})?;
+                if code!=Some(0){return Err(failure(ErrorCode::GitFailed,"私有 format-patch 未成功"));}
                 let mut files=Box::pin(self.split_mail(dir,raw,&c)).await?;
                 if files.len()!=n+usize::from(q.cover_letter){return Err(failed());}
                 for (i,file) in files.iter_mut().enumerate(){file.cover=q.cover_letter&&i==0;file.name=if file.cover{"0000-cover-letter.patch".into()}else{format!("{:04}.patch",i+usize::from(!q.cover_letter))};}

@@ -260,6 +260,19 @@ impl Native{
         self.attest()?;check(cancel)?;let cwd=self.path(repo);let id=private(&cwd)?;
         let policy_receive=args.get(4)==Some(&"receive-pack");
         let policy_bin=self.root.join("policy-bin");
+        // Modern Git strict fsck invokes the native "refs verify" builtin via
+        // a child Git process, even with commit-graph/MIDX disabled. Supply
+        // just a temporary, independently attested copy of this exact Git.
+        // Never loosen the executable pin or disable reference verification.
+        let fsck_child=if args==["fsck","--full","--strict"]{
+            let temp=tempfile::Builder::new().prefix("gitdock-pinned-fsck-").permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root_parent()?).map_err(|_|stale())?;
+            private(temp.path())?;
+            let bytes=regular(&self.exe,MAX_EXE)?;if key(&bytes)!=self.pin{return Err(denied());}
+            let mut out=fs::OpenOptions::new().create_new(true).write(true).mode(0o500).custom_flags(libc::O_NOFOLLOW).open(temp.path().join("git")).map_err(|_|stale())?;
+            out.write_all(&bytes).and_then(|_|out.sync_all()).map_err(|_|stale())?;drop(out);
+            Some(temp)
+        }else{None};
+        let fsck_bin=fsck_child.as_ref().map(|d|d.path());
         let fetch_bin=if args==["upload-pack","--stateless-rpc","."]{Some(self.fetch_bin.as_ref().ok_or_else(denied)?)}else{None};
         let attest_policy=||->Result<()>{
             if policy_receive{
@@ -267,7 +280,7 @@ impl Native{
                 if fs::symlink_metadata(&git).map_err(|_|stale())?.mode()&0o777!=0o500||key(&regular(&git,MAX_EXE)?)!=self.pin{return Err(denied());}
                 if fs::read_dir(&policy_bin).map_err(|_|stale())?.count()!=1{return Err(stale());}
             }
-            if let Some(bin)=fetch_bin{
+            if let Some(bin)=fetch_bin.map(|p|p.as_path()).or(fsck_bin){
                 private(bin)?;let git=bin.join("git");
                 if fs::symlink_metadata(&git).map_err(|_|stale())?.mode()&0o777!=0o500||key(&regular(&git,MAX_EXE)?)!=self.pin{return Err(denied());}
                 if fs::read_dir(bin).map_err(|_|stale())?.count()!=1{return Err(stale());}
@@ -291,10 +304,10 @@ impl Native{
             // receive-pack can spawn Git unpack/index subprocesses; resolve
             // those only through the independent pinned generated executable.
             if policy_receive{cmd.env("GIT_EXEC_PATH",&policy_bin).env("PATH",&policy_bin);}
-            // Live ref advertisement requires no Git child/helper at all. Empty
-            // verified private home is the entire helper/child search path.
+            // Live advertisement has no helper; strict fsck and native pack
+            // negotiation may resolve only their exact pinned Git companion.
             if self.no_external{cmd.env("GIT_EXEC_PATH",&self.home).env("PATH",&self.home);}
-            if let Some(bin)=fetch_bin{cmd.env("GIT_EXEC_PATH",bin).env("PATH",bin);}
+            if let Some(bin)=fetch_bin.map(|p|p.as_path()).or(fsck_bin){cmd.env("GIT_EXEC_PATH",bin).env("PATH",bin);}
             let (mut child,mut isolation)=process_isolation::spawn(cmd).await.map_err(|_|stale())?;
             let mut stdout=child.stdout.take().ok_or_else(stale)?;let mut stdin=child.stdin.take();let mut watch=cancel.clone();
             let work=async{
@@ -385,7 +398,11 @@ pub async fn policy_probe(exe:PathBuf,q:pb::OwnedPolicyProbe,c:Cancel)->Result<p
         // Candidate is a descendant of current main, but expected old remains the
         // previously reviewed tip. The native receiver must reject stale CAS.
         let stale_result=receive(&n,format,&initial,&descendant,&descendant_pack,&c)?;
-        if stale_result!=vec!["unpack ok\n".to_owned(),format!("ng {REF} failed to update ref\n")]{return Err(stale());}check_tip(&advanced)?;
+        // Git 2.56 reports the specific expected-old mismatch, while prior
+        // native receivers report the same rejected update more generically.
+        // In either case independently read the unchanged advanced tip.
+        if stale_result!=vec!["unpack ok\n".to_owned(),format!("ng {REF} failed to update ref\n")]&&
+           stale_result!=vec!["unpack ok\n".to_owned(),format!("ng {REF} incorrect old value provided\n")]{return Err(stale());}check_tip(&advanced)?;
         let preview="refs/heads/gitdock-review".to_owned();
         if !matches!(fs::symlink_metadata(receiver.join(&preview)),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(stale());}
         // No new branch is created and no force request is exposed.
