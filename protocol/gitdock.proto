@@ -7,6 +7,7 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    NativeHelpQuery native_help = 842;
     InitExistingOpenQuery init_existing_open = 814;
     RebaseAbortDraftBackupQuery rebase_abort_draft_backup = 540;
     OrdinaryManualConflictReviewQuery ordinary_manual_conflict_review = 560;
@@ -340,6 +341,7 @@ message Request {
     ReplacementQuery replacements = 69;
     ReplacementPrivateQuery replacement_private = 802;
     CommitNoteQuery commit_note = 75;
+    ExistingNoteCompareQuery existing_note_compare = 838;
     ObjectMetadataQuery object_metadata = 50;
     BisectDraftQuery bisect_draft = 41;
     PatchExportQuery patch_export = 147;
@@ -494,6 +496,7 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    NativeHelpResult native_help = 843;
     RebaseAbortDraftBackup rebase_abort_draft_backup = 541;
     OrdinaryManualConflictReview ordinary_manual_conflict_review = 560;
     OrdinaryConflictIndexBackup ordinary_manual_conflict_backup = 561;
@@ -812,6 +815,7 @@ message Response {
     ReplacementOverview replacements = 70;
     ReplacementPrivateResult replacement_private = 803;
     CommitNote commit_note = 76;
+    ExistingNoteCompareResult existing_note_compare = 839;
     ObjectMetadata object_metadata = 51;
     BisectDraft bisect_draft = 42;
     PatchExportResult patch_export = 148;
@@ -955,8 +959,8 @@ message LargeFiles { string tree_id = 1; string oid = 2; uint32 regular_count = 
 message CommitAttributesQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; }
 message CommitAttribute { string name = 1; string value = 2; bool masked = 3; }
 message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4; string blob_oid = 5; repeated CommitAttribute attributes = 6; }
-message IndexObjectQuery { string tree_id=1; string mode=2; string tree_oid=3; bytes path_key=4; bool executable=5; bool production_write=6; bool sync_worktree=7; string expected_snapshot=8; }
-message IndexObjectResult { IndexObjectQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string tree_oid=5; uint32 old_mode=6; uint32 new_mode=7; string content_oid=8; repeated IndexInspectRow rows=9; }
+message IndexObjectQuery { string tree_id=1; string mode=2; string tree_oid=3; bytes path_key=4; bool executable=5; bool production_write=6; bool sync_worktree=7; string expected_snapshot=8; bool explicitly_verify_live=9; string expected_index_identity=10; }
+message IndexObjectResult { IndexObjectQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string tree_oid=5; uint32 old_mode=6; uint32 new_mode=7; string content_oid=8; repeated IndexInspectRow rows=9; string live_oid=10; uint64 live_bytes=11; bool live_raw_verified=12; bool private_mode_candidate_verified=13; }
 message PrivateExportQuery { string tree_id=1; string mode=2; repeated bytes paths=3; bool all=4; string blob_oid=5; bool confirm_private=6; bool external_destination=7; bool auto_open=8; string expected_snapshot=9; }
 message PrivateExportResult { PrivateExportQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string output_path=5; repeated PrivateExportRow rows=6; repeated string conflicts=7; }
 message PrivateExportRow { string display_path=1; string oid=2; uint64 size=3; uint32 mode=4; }
@@ -1001,7 +1005,7 @@ message ObjectInspectQuery { string tree_id=1; string oid=2; bool size_only=3; r
 message ObjectInspectResult { ObjectInspectQuery selection=1; string kind=2; uint64 size=3; repeated ObjectInspectField fields=4; }
 message ObjectInspectField { string name=1; string value=2; string kind=3; string target_oid=4; }
 message IndexInspectQuery { string tree_id=1; bytes path_prefix=2; bool conflicts_only=3; }
-message IndexInspectResult { string tree_id=1; bytes path_prefix=2; bool conflicts_only=3; bool index_present=4; string snapshot_id=5; repeated IndexInspectRow rows=6; }
+message IndexInspectResult { string tree_id=1; bytes path_prefix=2; bool conflicts_only=3; bool index_present=4; string snapshot_id=5; repeated IndexInspectRow rows=6; string index_identity=7; }
 message IndexInspectRow { bytes path_key=1; string display_path=2; repeated IndexStage stages=3; }
 // Separate exact selected tracked live byte digest; default FileHash remains committed-only.
 message SelectedLiveHashPrepare { string tree_id = 1; bytes path_key = 2; }
@@ -1514,6 +1518,10 @@ message FirstCommitTask {
 }
 
 // Fixed executable-only diagnostics; no repository, external program or free argv.
+// A no-repository, explicit installed builtin concise-usage observation.
+message NativeHelpQuery { string topic=1; bool explicitly_read_builtin_usage=2; }
+enum NativeHelpState { NATIVE_HELP_UNSPECIFIED=0; NATIVE_HELP_BUILTIN_USAGE_OBSERVED=1; NATIVE_HELP_NOT_LISTED=2; NATIVE_HELP_USAGE_UNAVAILABLE=3; }
+message NativeHelpResult { string topic=1; string git_version=2; NativeHelpState state=3; string usage=4; bool builtin_listed=5; bool viewer_invoked=6; bool full_manual_verified=7; }
 message EnvironmentQuery { bool build_options = 1; }
 message EnvironmentCapability { string command = 1; string state = 2; string entry = 3; }
 message EnvironmentResult { string git_version = 1; repeated EnvironmentCapability capabilities = 2; string redacted_build_output = 3; bool build_options_observed = 4; }
@@ -1522,9 +1530,23 @@ message MaintenanceIndexRow {
   string oid = 1; uint64 offset = 2; string crc32 = 3;
   string object_type = 4; uint64 bytes = 5;
 }
+enum MaintenancePackIndexState {
+  MAINTENANCE_PACK_INDEX_STATE_UNSPECIFIED = 0;
+  PACK_INDEX_VERIFIED = 1;
+  PACK_INDEX_PAIR_MISSING = 2;
+  PACK_INDEX_HEADER_SHORT = 3;
+  PACK_INDEX_V2_LENGTH_MISMATCH = 4;
+  PACK_INDEX_V2_CHECKSUM_MISMATCH = 5;
+  PACK_INDEX_NATIVE_PAIR_REJECTED = 6;
+  PACK_INDEX_NATIVE_DECODE_REJECTED = 7;
+}
 message MaintenanceIndex {
   string tree_id = 1; string pack_id = 2; bool verified = 3;
   bool missing_pair = 4; repeated MaintenanceIndexRow rows = 5;
+  MaintenancePackIndexState state = 6;
+  uint64 observed_index_bytes = 7; uint64 required_minimum_bytes = 8;
+  bool v2_checksum_checked = 9; bool v2_checksum_matches = 10;
+  bool index_present = 11; bool pack_present = 12;
 }
 
 message CherryReviewQuery { string tree_id = 1; string upstream_oid = 2; string target_oid = 3; }
@@ -1989,7 +2011,7 @@ message StorageStreamImportResult {
 message MailmapQuery { string tree_id = 1; string oid = 2; string identity = 3; }
 message MailmapResult { MailmapQuery query = 1; string normalized = 2; string mailmap_blob = 3; bool mapped = 4; }
 
-message IndexConflictQuery { string tree_id = 1; string snapshot_id = 2; bytes path_key = 3; bool check_draft = 4; bytes draft = 5; }
+message IndexConflictQuery { string tree_id = 1; string snapshot_id = 2; bytes path_key = 3; bool check_draft = 4; bytes draft = 5; string expected_index_identity=6; }
 message IndexConflictSide { uint32 stage = 1; uint32 mode = 2; string oid = 3; string status = 4; uint64 byte_length = 5; uint32 total_lines = 6; repeated CommitSourceLine lines = 7; }
 message IndexConflictResult { IndexConflictQuery query = 1; string sequence = 2; repeated IndexConflictSide sides = 3; bool can_edit = 4; string candidate_oid = 5; }
 
@@ -2836,3 +2858,8 @@ message OrdinaryMoveBackupQuery { string tree_id=1; bytes plan_id=2; string vaul
 message OrdinaryMoveBackup { string tree_id=1; bytes plan_id=2; bytes receipt_digest=3; bytes backup_digest=4; bool independently_verified=5; bool execution_allowed=6; }
 message OrdinaryMoveRecheckQuery { string tree_id=1; bytes plan_id=2; bytes receipt_digest=3; bool explicitly_recheck=4; }
 message OrdinaryMoveRecheck { string tree_id=1; bytes plan_id=2; bool source_match=3; bool backup_verified=4; bool execution_allowed=5; }
+
+
+// Existing default note conflict: actual comparison, never a write plan.
+message ExistingNoteCompareQuery { string tree_id=1; string target_oid=2; string expected_notes_tip=3; string expected_blob_oid=4; bytes draft=5; bool explicitly_compare_only=6; }
+message ExistingNoteCompareResult { string tree_id=1; string target_oid=2; string notes_tip=3; string blob_oid=4; bytes draft_sha256=5; string original_text=6; bool original_masked=7; bool comparison_available=8; bool identical=9; bool native_original_verified=10; bool source_unchanged=11; bool overwrite_allowed=12; }

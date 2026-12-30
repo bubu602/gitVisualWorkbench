@@ -1,7 +1,7 @@
 //! Maintenance diagnostics run on an independent bounded object-store copy.
 //! Only exact object filenames from the opened ordinary repository are read.
 use super::*;
-use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenanceIndex,MaintenanceIndexRow,MaintenancePrunePacked,MaintenancePrunePackedRow,MaintenanceGraphQuery,MaintenanceIndexDiagnostic,MaintenanceIndexLayer,MaintenanceIndexCheck};
+use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenanceIndex,MaintenanceIndexRow,MaintenancePackIndexState as IndexState,MaintenancePrunePacked,MaintenancePrunePackedRow,MaintenanceGraphQuery,MaintenanceIndexDiagnostic,MaintenanceIndexLayer,MaintenanceIndexCheck};
 use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt};
 use cap_std::fs::{Dir,OpenOptions};
 use std::{collections::BTreeMap,io::{Read,Write}};
@@ -213,19 +213,63 @@ impl Git{
         if snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?!=files{return Err(failure(ErrorCode::StaleContext,"包文件已变化，请刷新"));}
         Ok(out)
     }
+    // Independent bounded v2 layout/checksum observation. No offset is
+    // published from a rejected captured file; never infer which byte was
+    // changed or claim the pack healthy from a matching index checksum.
+    fn index_v2_diagnostic(ctx:&Context,idx:&[u8],out:&mut MaintenanceIndex)->Result<()>{
+        use sha2::{Digest,Sha256};
+        let width=ctx.oid_len/2;
+        if !matches!(width,20|32){return Err(unsupported());}
+        out.observed_index_bytes=idx.len()as u64;
+        if idx.len()<4{out.state=IndexState::PackIndexHeaderShort as i32;out.required_minimum_bytes=4;return Ok(());}
+        if !idx.starts_with(b"\xfftOc"){return Ok(());} // legacy v1: native only
+        if idx.len()<8{out.state=IndexState::PackIndexHeaderShort as i32;out.required_minimum_bytes=8;return Ok(());}
+        if u32::from_be_bytes(idx[4..8].try_into().map_err(|_|failed())?)!=2{return Ok(());}
+        const FANOUT:usize=8+256*4;
+        let minimum=FANOUT+2*width;
+        if idx.len()<minimum{out.state=IndexState::PackIndexV2LengthMismatch as i32;out.required_minimum_bytes=minimum as u64;return Ok(());}
+        let count=u32::from_be_bytes(idx[FANOUT-4..FANOUT].try_into().map_err(|_|failed())?)as u64;
+        let minimum=FANOUT as u64+count*(width as u64+8)+2*width as u64;
+        out.required_minimum_bytes=minimum;
+        if (idx.len()as u64)<minimum{out.state=IndexState::PackIndexV2LengthMismatch as i32;return Ok(());}
+        // Account for actual high-bit markers in the fixed 32-bit offset
+        // table, without dereferencing or exposing any suspect offset.
+        let offsets=FANOUT+count as usize*(width+4);
+        let mut large=0u64;
+        for word in idx[offsets..offsets+count as usize*4].chunks_exact(4){if word[0]&0x80!=0{large+=1;}}
+        out.required_minimum_bytes=minimum+large*8;
+        if (idx.len()as u64)<out.required_minimum_bytes{out.state=IndexState::PackIndexV2LengthMismatch as i32;return Ok(());}
+        let end=idx.len()-width;out.v2_checksum_checked=true;
+        out.v2_checksum_matches=match width{20=>crate::staged_index::index_sha1(&idx[..end]).as_slice()==&idx[end..],32=>Sha256::digest(&idx[..end]).as_slice()==&idx[end..],_=>false};
+        if !out.v2_checksum_matches{out.state=IndexState::PackIndexV2ChecksumMismatch as i32;}
+        Ok(())
+    }
     pub async fn maintenance_index(&self,ctx:&Context,q:&MaintenancePackQuery,cancel:Cancel)->Result<MaintenanceIndex>{
         if !hex(&q.pack_id,ctx.oid_len){return Err(invalid());}
         let files=snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?;
         let mut out=MaintenanceIndex{tree_id:q.tree_id.clone(),pack_id:q.pack_id.clone(),..Default::default()};
-        let Some(idx)=files.get(&format!("pack/pack-{}.idx",q.pack_id))else{out.missing_pair=true;return Ok(out)};
-        if !files.contains_key(&format!("pack/pack-{}.pack",q.pack_id)){out.missing_pair=true;return Ok(out);}
+        let idx=files.get(&format!("pack/pack-{}.idx",q.pack_id));out.index_present=idx.is_some();
+        out.pack_present=files.contains_key(&format!("pack/pack-{}.pack",q.pack_id));
+        if !out.index_present||!out.pack_present{
+            out.missing_pair=true;out.state=IndexState::PackIndexPairMissing as i32;out.observed_index_bytes=idx.map_or(0,|v|v.len()as u64);
+            if snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?!=files{return Err(failure(ErrorCode::StaleContext,"包索引已变化，请刷新"));}
+            return Ok(out);
+        }
+        let idx=idx.ok_or_else(failed)?;
+        Self::index_v2_diagnostic(ctx,idx,&mut out)?;
+        if out.state!=0{
+            if snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?!=files{return Err(failure(ErrorCode::StaleContext,"包索引已变化，请刷新"));}
+            return Ok(out);
+        }
         let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
         let verified=self.verify_capture(ctx,&q.pack_id,scratch.path(),&cancel).await?;
+        out.state=IndexState::PackIndexNativePairRejected as i32;
         if let Some(rows)=verified{
             let mut expected:BTreeMap<_,_>=rows.iter().map(|row|(row.oid.as_str(),row)).collect();
             if expected.len()!=rows.len(){return Err(failed());}
             // Decode only the exact captured index. Verify-pack already read
             // the associated complete pack in the same immutable copy.
+            out.state=IndexState::PackIndexNativeDecodeRejected as i32;
             let args=vec!["show-index".into(),format!("--object-format={}",ctx.repo.object_format)];
             let (code,raw)=self.run_child(self.command(Some(scratch.path()),&args),Some(idx.clone()),cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
             if code==Some(0){
@@ -244,7 +288,7 @@ impl Git{
                     out.rows.push(MaintenanceIndexRow{oid:row.oid.clone(),offset,crc32:crc.into(),object_type:row.object_type.clone(),bytes:row.bytes});
                 }
                 if !expected.is_empty(){return Err(failed());}
-                out.verified=true;
+                out.verified=true;out.state=IndexState::PackIndexVerified as i32;
             }
         }
         if snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?!=files{return Err(failure(ErrorCode::StaleContext,"包索引已变化，请刷新"));}

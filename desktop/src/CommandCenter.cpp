@@ -9,6 +9,8 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPointer>
+#include <QPlainTextEdit>
+#include <QFileInfo>
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QSignalBlocker>
@@ -99,20 +101,29 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
     auto *table=new QTableWidget(0,3);table->setObjectName("commandResults");table->setHorizontalHeaderLabels({tr("主题"),tr("操作"),tr("能力")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);results->addWidget(table,1);
     auto *selectedPane=new QVBoxLayout;columns->addLayout(selectedPane,3);auto *selectedTitle=new QLabel(tr("选择业务入口"));selectedTitle->setObjectName("commandSelectedTitle");selectedTitle->setTextFormat(Qt::PlainText);selectedTitle->setWordWrap(true);selectedPane->addWidget(selectedTitle);
     auto *detail=new QLabel;detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);selectedPane->addWidget(detail);
-    auto *preview=new QLabel;preview->setTextFormat(Qt::PlainText);preview->setWordWrap(true);selectedPane->addWidget(preview);selectedPane->addStretch();
+    auto *preview=new QLabel;preview->setTextFormat(Qt::PlainText);preview->setWordWrap(true);selectedPane->addWidget(preview);
+    auto *nativeStatus=new QLabel(tr("本机简明用法尚未核对；完整手册与查看器仍未知。"));nativeStatus->setObjectName("nativeHelpStatus");nativeStatus->setTextFormat(Qt::PlainText);nativeStatus->setWordWrap(true);selectedPane->addWidget(nativeStatus);
+    auto *nativeUsage=new QPlainTextEdit;nativeUsage->setObjectName("nativeHelpUsage");nativeUsage->setReadOnly(true);nativeUsage->setMinimumHeight(180);nativeUsage->hide();selectedPane->addWidget(nativeUsage,1);selectedPane->addStretch();
     auto *buttons=new QHBoxLayout;layout->addLayout(buttons);
-    auto *help=new QPushButton(tr("打开帮助"));auto *params=new QPushButton(tr("结构化入口 / 参数"));auto *go=new QPushButton(tr("打开业务入口"));auto *close=new QPushButton(tr("返回来源"));
-    for(auto *b:{help,params,go,close}){b->setAutoDefault(false);buttons->addWidget(b);}
+    auto *help=new QPushButton(tr("打开帮助"));auto *nativeHelp=new QPushButton(tr("读取本机简明用法"));nativeHelp->setObjectName("nativeHelpRead");nativeHelp->setToolTip(tr("只读取固定已安装 Git 内建主题的 -h 用法，不使用手册查看器、别名或外部命令。"));auto *params=new QPushButton(tr("结构化入口 / 参数"));auto *go=new QPushButton(tr("打开业务入口"));auto *close=new QPushButton(tr("返回来源"));
+    for(auto *b:{help,nativeHelp,params,go,close}){b->setAutoDefault(false);buttons->addWidget(b);}
+    const QStringList nativeTopics={"restore","status","log","diff","switch"};
+    CoreClient *probe=nullptr;quint64 epoch=0;QTimer nativeDeadline;nativeDeadline.setSingleShot(true);
+    auto retireNative=[&]{nativeDeadline.stop();if(probe){auto *old=probe;probe=nullptr;old->disconnect(&dialog);old->closeSession();old->deleteLater();}};
+    auto invalidateNative=[&]{++epoch;retireNative();nativeUsage->clear();nativeUsage->hide();nativeStatus->setAccessibleDescription({});nativeStatus->setText(tr("当前选择尚未核对本机简明用法；完整手册与查看器仍未知。"));};
     QVector<int> shown;
     auto selected=[&]()->int{const auto row=table->currentRow();return row>=0&&row<shown.size()?shown[row]:-1;};
     auto refresh=[&]{
         const auto i=selected();help->setEnabled(i>=0);params->setEnabled(i>=0);
+        if(probe&&!sameSource())invalidateNative();
+        nativeHelp->setEnabled(i>=0&&sameSource()&&handshaken_&&!observedGitPath_.isEmpty()&&nativeTopics.contains(entries[i].topic)&&!probe);
         go->setEnabled(i>=0&&availability(entries[i]).isEmpty());
         if(i<0){selectedTitle->setText(tr("未选中业务入口"));detail->setText(installed->isChecked()?tr("未验证本机手册安装状态；清除此筛选可阅读内置资料。"):tr("无匹配项。未知命令或自由参数不享受只读保证；不会执行或转终端。"));preview->clear();return;}
         const auto &e=entries[i];selectedTitle->setText(e.title);detail->setText(e.summary);preview->setText(tr("帮助主题：%1 · 内置资料；原命令名：%2").arg(e.topic,e.guide?e.topic:"git "+e.topic));
         for(int r=0;r<shown.size();++r){const auto reason=availability(entries[shown[r]]);const auto value=reason.isEmpty()?tr("可打开"):reason;if(table->item(r,2)->text()!=value)table->item(r,2)->setText(value);}
     };
     auto rebuild=[&]{
+        invalidateNative();
         const QSignalBlocker block(table);shown.clear();table->setRowCount(0);
         auto query=search->text().trimmed().toLower();if(query.startsWith("git "))query=query.mid(4).trimmed();
         for(int i=0;i<entries.size();++i){const auto &e=entries[i];if(installed->isChecked()||(!guides->isChecked()&&e.guide)||!QString(e.topic+" "+e.title+" "+e.keywords).contains(query,Qt::CaseInsensitive))continue;
@@ -120,7 +131,50 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
         }
         if(!shown.isEmpty())table->selectRow(0);refresh();
     };
-    connect(search,&QLineEdit::textChanged,&dialog,rebuild);connect(guides,&QCheckBox::toggled,&dialog,rebuild);connect(installed,&QCheckBox::toggled,&dialog,rebuild);connect(table,&QTableWidget::itemSelectionChanged,&dialog,refresh);
+    connect(search,&QLineEdit::textChanged,&dialog,rebuild);connect(guides,&QCheckBox::toggled,&dialog,rebuild);connect(installed,&QCheckBox::toggled,&dialog,rebuild);connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{invalidateNative();refresh();});
+    connect(&nativeDeadline,&QTimer::timeout,&dialog,[&]{++epoch;retireNative();nativeUsage->hide();nativeStatus->setText(tr("本机简明用法核对超时。可阅读内置简要帮助并复制官方链接；未启动查看器。"));refresh();});
+    connect(nativeHelp,&QPushButton::clicked,&dialog,[&]{
+        const auto i=selected();if(!nativeHelp->isEnabled()||i<0||!nativeTopics.contains(entries[i].topic)||!sameSource())return;
+        const auto topic=entries[i].topic,keyword=search->text(),exe=observedGitPath_,version=gitVersion_->text();
+        if(!QFileInfo(exe).isFile()||QFileInfo(exe).canonicalFilePath()!=exe){invalidateNative();nativeStatus->setText(tr("已可信 Git 路径已变化；请先重新检测版本。"));refresh();return;}
+        invalidateNative();const auto requestEpoch=epoch;probe=new CoreClient(&dialog);auto *session=probe;session->setObjectName("nativeHelpProbe");
+        nativeStatus->setText(tr("正在核对所选 %1 的实际内建简明用法…").arg(topic));nativeStatus->setAccessibleDescription(topic);refresh();
+        const auto current=[&,session,requestEpoch,i,keyword,topic,exe,version]{return probe==session&&epoch==requestEpoch&&sameSource()&&selected()==i&&search->text()==keyword&&entries[i].topic==topic&&handshaken_&&observedGitPath_==exe&&gitVersion_->text()==version;};
+        const auto fail=[&,current](const QString &why){if(!current())return;retireNative();nativeUsage->hide();nativeStatus->setText(why);refresh();};
+        connect(session,&CoreClient::offline,&dialog,[fail](const QString&){fail(QObject::tr("独立本机用法读取失败；可返回内置简要帮助。未启动查看器。"));});
+        connect(session,&CoreClient::online,&dialog,[&,session,current,fail,requestEpoch,exe]{
+            if(!current())return;gitdock::v1::Request q;q.set_request_id(1);q.set_generation(requestEpoch);q.mutable_hello()->set_major(1);q.mutable_hello()->set_git_executable(exe.toStdString());
+            if(!session->send(q))fail(tr("无法提交独立本机 Git 核对；未启动查看器。"));
+        });
+        connect(session,&CoreClient::response,&dialog,[&,session,current,fail,requestEpoch,topic,version](const gitdock::v1::Response&r){
+            if(!current()||r.generation()!=requestEpoch)return;
+            if(r.has_failure()){fail(tr("本机用法未核对；可阅读内置简要帮助与官方链接。未启动查看器。"));return;}
+            if(r.request_id()==1&&r.has_hello()&&r.hello().major()==1&&r.hello().read_only()&&QString::fromStdString(r.hello().git_version())==version){
+                gitdock::v1::Request q;q.set_request_id(2);q.set_generation(requestEpoch);q.mutable_native_help()->set_topic(topic.toStdString());q.mutable_native_help()->set_explicitly_read_builtin_usage(true);
+                if(!session->send(q))fail(tr("无法提交本机用法核对；未启动查看器。"));return;
+            }
+            if(r.request_id()!=2||!r.has_native_help()){fail(tr("已可信 Git 或响应范围变化；请重新检测。"));return;}
+            // Apply a real returned observation on the next event turn.
+            // A newer selection/search invalidates even an already received
+            // payload before it can overwrite the new selected help pane.
+            const auto receipt=r.native_help();
+            QTimer::singleShot(0,&dialog,[&,current,fail,receipt,topic,version]{
+                if(!current())return;
+                using namespace gitdock::v1;const auto usage=QString::fromStdString(receipt.usage());
+                const bool valid=QString::fromStdString(receipt.topic())==topic&&QString::fromStdString(receipt.git_version())==version&&!receipt.viewer_invoked()&&!receipt.full_manual_verified();
+                if(!valid){fail(tr("本机用法响应范围不一致；未应用。"));return;}
+                if(receipt.state()==NATIVE_HELP_BUILTIN_USAGE_OBSERVED&&receipt.builtin_listed()&&!usage.isEmpty()&&usage.size()<=32*1024&&usage.startsWith(QStringLiteral("usage: git ")+topic+QStringLiteral(" "))){
+                    nativeStatus->setText(tr("实际本机 Git %1 · 内建 %2 -h 简明用法。完整手册未核对；未启动查看器。").arg(version,topic));nativeStatus->setAccessibleDescription(topic);
+                    nativeUsage->setPlainText(usage);nativeUsage->show();retireNative();refresh();return;
+                }
+                if((receipt.state()==NATIVE_HELP_NOT_LISTED&&!receipt.builtin_listed()||receipt.state()==NATIVE_HELP_USAGE_UNAVAILABLE&&receipt.builtin_listed())&&usage.isEmpty()){
+                    fail(tr("本机所选内建用法不可用；请阅读内置简要帮助或复制官方链接。未启动查看器。"));return;
+                }
+                fail(tr("本机用法证据不一致；未应用。"));
+            });
+        });
+        nativeDeadline.start(25000);session->start();
+    });
     connect(help,&QPushButton::clicked,&dialog,[&]{const int i=selected();if(i<0)return;const auto &e=entries[i];
         QDialog doc(&dialog);doc.setWindowTitle(tr("内置简要帮助"));auto *v=new QVBoxLayout(&doc);auto *text=new QLabel((e.guide?e.topic:"git "+e.topic)+"\n"+e.summary+"\n"+tr("来源：GitDock 内置简要帮助（未核实本机手册）。"));text->setTextFormat(Qt::PlainText);text->setWordWrap(true);v->addWidget(text);
         const auto url="https://git-scm.com/docs/"+(e.guide?e.topic:"git-"+e.topic);auto *copy=new QPushButton(tr("复制官方文档链接"));v->addWidget(copy);connect(copy,&QPushButton::clicked,&doc,[url]{QApplication::clipboard()->setText(url);});auto *back=new QPushButton(tr("返回检索"));v->addWidget(back);connect(back,&QPushButton::clicked,&doc,&QDialog::accept);doc.resize(510,260);doc.exec();
@@ -135,7 +189,7 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
     connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     QTimer timer;connect(&timer,&QTimer::timeout,&dialog,refresh);timer.start(250);
     search->setText(initialTopic);rebuild();search->setFocus();
-    const bool accepted=dialog.exec()==QDialog::Accepted;
+    const bool accepted=dialog.exec()==QDialog::Accepted;++epoch;retireNative();
     if(accepted&&chosen>=0&&availability(entries[chosen]).isEmpty())entries[chosen].target->click();
     else if(sameSource()&&focus&&focus->isVisible()&&focus->isEnabled())focus->setFocus();
 }

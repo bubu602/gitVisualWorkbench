@@ -93,8 +93,28 @@ impl Git{
         if self.immutable_object_type(dir,&tree,len,cancel).await?!="tree"||before!=self.index_rows(dir,len,cancel).await?{return Err(failed());}
         Ok(("private_tree".into(),before,tree))
     }
+    // Reuse the existing narrow selected live-hash capability; no generic
+    // worktree reader in the private-index operation and no live bytes escape.
+    // The one-shot receipt lives only in a cloned read context, so it cannot
+    // arm or replay a user-facing live-hash request.
+    async fn checked_mode_live_hash(&self,ctx:&Context,q:&IndexObjectQuery,expected_oid:&str,physical:&staged_index::PhysicalSnapshot,c:&Cancel)->Result<crate::pb::SelectedLiveHashObservation>{
+        let stale=||failure(ErrorCode::StaleContext,"选中的索引或工作区文件已变化，请刷新差异后重新选择");
+        if self.physical_index_preview(ctx,c).await?.as_ref()!=Some(physical){return Err(stale());}
+        let mut scoped=ctx.clone();
+        let input=crate::pb::SelectedLiveHashPrepare{tree_id:q.tree_id.clone(),path_key:q.path_key.clone()};
+        let plan=Box::pin(self.selected_live_hash_prepare(&mut scoped,&input,c.clone())).await?;
+        if plan.index_oid!=expected_oid||plan.tree_id!=q.tree_id||plan.path_key!=q.path_key||self.physical_index_preview(ctx,c).await?.as_ref()!=Some(physical){return Err(stale());}
+        let input=crate::pb::SelectedLiveHashRead{tree_id:q.tree_id.clone(),path_key:q.path_key.clone(),receipt_id:plan.receipt_id.clone(),explicitly_read_raw:q.explicitly_verify_live};
+        let observation=Box::pin(self.selected_live_hash_read(&mut scoped,&input,c.clone())).await?;
+        if observation.index_oid!=expected_oid||observation.index_snapshot!=plan.index_snapshot||!observation.no_filters||!observation.source_rechecked||
+            observation.source_write_performed||!observation.receipt_consumed||self.physical_index_preview(ctx,c).await?.as_ref()!=Some(physical){return Err(stale());}
+        Ok(observation)
+    }
     pub async fn index_object(&self,ctx:&Context,q:&IndexObjectQuery,cancel:Cancel)->Result<IndexObjectResult>{
         if !matches!(q.mode.as_str(),"read_tree"|"write_tree"|"chmod")||q.production_write||q.sync_worktree{return Err(unsupported());}
+        if q.explicitly_verify_live{
+            if !cfg!(target_os="linux")||q.mode!="chmod"||q.expected_snapshot.len()!=64||!is_oid(&q.expected_snapshot,64)||!is_oid(&q.expected_index_identity,64)||!q.tree_oid.is_empty(){return Err(unsupported());}
+        }
         let physical=if q.mode=="write_tree"{
             *ctx.private_tree_preview.lock().map_err(|_|failed())?=None;
             paths(ctx,&q.tree_id)?;
@@ -105,7 +125,8 @@ impl Git{
         let digest=copied_physical.as_ref().map(|p|p.digest);
         if q.mode=="write_tree"&&physical!=copied_physical{return Err(failure(ErrorCode::StaleContext,"原索引物理快照已变化"));}
         let mut result=IndexObjectResult{selection:Some(q.clone()),private_only:true,snapshot_id:digest_label(digest),..Default::default()};
-        let dir=view.path();
+        let dir=view.path();let mut guarded_live=None;
+        if !q.expected_index_identity.is_empty()&&(!copy||copied_physical.as_ref().map(|p|p.identity_token()).as_ref()!=Some(&q.expected_index_identity)){return Err(failure(ErrorCode::StaleContext,"原索引文件身份已变化，请重新读取"));}
         if copy&&!q.expected_snapshot.is_empty()&&q.expected_snapshot!=result.snapshot_id{return Err(failure(ErrorCode::StaleContext,"索引快照不一致"));}
         if q.mode=="read_tree"{
             strict_oid(q.tree_oid.as_bytes(),ctx.oid_len).map_err(|_|invalid())?;
@@ -114,7 +135,7 @@ impl Git{
             let args=["read-tree".to_owned(),q.tree_oid.clone()];let(code,_)=self.private_index_cmd(dir,&args,None,128,&cancel).await?;
             if code!=Some(0){return Err(unsupported());}
             result.rows=self.index_rows(dir,ctx.oid_len,&cancel).await?;result.tree_oid=q.tree_oid.clone();result.status="loaded_private".into();
-        }else if digest.is_none(){result.status="index_absent".into();}
+        }else if digest.is_none(){if q.explicitly_verify_live{return Err(failure(ErrorCode::StaleContext,"实际索引已不存在，请重新读取"));}result.status="index_absent".into();}
         else{
             if q.mode=="write_tree"{
                 let (status,rows,tree)=self.write_private_index_tree(dir,ctx.oid_len,&cancel).await?;
@@ -130,16 +151,34 @@ impl Git{
                 let new_mode=if q.executable{0o100755}else{0o100644};
                 result.new_mode=new_mode;result.content_oid=stage.oid.clone();
                 if self.immutable_object_type(dir,&stage.oid,ctx.oid_len,&cancel).await?!="blob"{return Err(unsupported());}
-                let mut data=format!("{new_mode:06o} {}\t",stage.oid).into_bytes();data.extend_from_slice(&q.path_key);data.push(0);
-                let args=["update-index","-z","--index-info"].map(str::to_owned);let(code,_)=self.private_index_cmd(dir,&args,Some(data),128,&cancel).await?;
-                if code!=Some(0){return Err(unsupported());}
-                let after=self.index_rows(dir,ctx.oid_len,&cancel).await?;
-                let mut expected=before.clone();expected.iter_mut().find(|r|r.path_key==q.path_key).ok_or_else(failed)?.stages[0].mode=new_mode;
-                if expected!=after{return Err(failed());}
-                result.rows=after;result.status="mode_simulated_live_unverified".into();
+                if q.explicitly_verify_live{
+                    let observed=Box::pin(self.checked_mode_live_hash(ctx,q,&stage.oid,copied_physical.as_ref().ok_or_else(failed)?,&cancel)).await?;
+                    result.live_oid=observed.oid.clone();result.live_bytes=observed.size;result.live_raw_verified=true;
+                    guarded_live=Some(observed);
+                }
+                if result.live_raw_verified&&result.live_oid!=stage.oid{
+                    // The selected live file differs. Never silently fold
+                    // those bytes into a private or real index mode action.
+                    result.rows=before;result.status="mode_blocked_live_differs".into();
+                }else{
+                    let mut data=format!("{new_mode:06o} {}\t",stage.oid).into_bytes();data.extend_from_slice(&q.path_key);data.push(0);
+                    let args=["update-index","-z","--index-info"].map(str::to_owned);let(code,_)=self.private_index_cmd(dir,&args,Some(data),128,&cancel).await?;
+                    if code!=Some(0){return Err(unsupported());}
+                    let after=self.index_rows(dir,ctx.oid_len,&cancel).await?;
+                    let mut expected=before.clone();expected.iter_mut().find(|r|r.path_key==q.path_key).ok_or_else(failed)?.stages[0].mode=new_mode;
+                    if expected!=after{return Err(failed());}
+                    result.rows=after;result.status=if result.live_raw_verified{"mode_simulated_live_verified"}else{"mode_simulated_live_unverified"}.into();result.private_mode_candidate_verified=result.live_raw_verified;
+                }
             }
         }
         self.private_index_recheck(ctx,&q.tree_id,&config,copy,digest,&cancel).await?;
+        if let Some(first)=guarded_live{
+            let again=Box::pin(self.checked_mode_live_hash(ctx,q,&result.content_oid,copied_physical.as_ref().ok_or_else(failed)?,&cancel)).await?;
+            if first.oid!=again.oid||first.size!=again.size||first.head_oid!=again.head_oid||first.index_oid!=again.index_oid||first.index_snapshot!=again.index_snapshot{
+                return Err(failure(ErrorCode::StaleContext,"选中的活文件或索引在模式复核期间变化，请刷新差异"));
+            }
+            config.recheck(&cancel).await?;
+        }
         if q.mode=="write_tree"{
             let again=self.physical_index_preview(ctx,&cancel).await?;
             if physical!=again||physical.as_ref().map(|p|p.digest)!=digest{return Err(failure(ErrorCode::StaleContext,"原索引物理快照已变化"));}

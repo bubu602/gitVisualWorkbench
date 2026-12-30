@@ -2805,3 +2805,30 @@ fn config_explicit_boolean_observation_detects_same_count_and_comment_changes_bo
 }
 #[path = "protocol/patch_apply_boundaries.rs"]
 mod patch_apply_boundaries;
+
+#[test]
+fn selected_native_builtin_help_no_repository_or_alias_execution_both_formats(){
+    use gitdock_core::pb::{NativeHelpQuery,NativeHelpState};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","base"]);git(dir,&["config","alias.hiddenhelp","!echo forbidden > native-help-ran"]);
+        let before=snapshot(dir);
+        let q=|topic:&str,explicit|Action::NativeHelp(NativeHelpQuery{topic:topic.into(),explicitly_read_builtin_usage:explicit});
+        let mut context=Client::new();context.hello();let Reply::Repository(_)=context.open(dir,true)else{panic!("actual source open")};
+        assert!(matches!(context.call(q("restore",true)),Reply::Failure(_)));context.close_cleanly();
+        let mut c=Client::new();c.hello();
+        for topic in ["restore","status"]{
+            let Reply::NativeHelp(v)=c.call(q(topic,true))else{panic!("actual native concise usage for {topic}")};
+            assert_eq!(v.topic,topic);assert!(v.builtin_listed&&!v.viewer_invoked&&!v.full_manual_verified&&!v.git_version.is_empty());
+            assert_eq!(v.state,NativeHelpState::NativeHelpBuiltinUsageObserved as i32);
+            assert!(v.usage.starts_with(&format!("usage: git {topic} ")));assert!(v.usage.contains("--"));
+            assert!(!v.usage.contains("native-help-ran")&&!v.usage.contains("forbidden"));
+        }
+        for (topic,explicit) in [("hiddenhelp",true),("restore -h",true),("help",true),("restore",false),("restore;echo",true)]{
+            assert!(matches!(c.call(q(topic,explicit)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        }
+        assert_unchanged(&before,dir);assert!(!dir.join("native-help-ran").exists());c.close_cleanly();
+    }
+}
+#[path = "protocol/index_mode_boundaries.rs"]
+mod index_mode_boundaries;

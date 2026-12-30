@@ -23,11 +23,13 @@ impl Git{
     pub async fn index_conflict(&self,ctx:&Context,q:&IndexConflictQuery,c:Cancel)->Result<IndexConflictResult>{
         if !super::content_search::valid_path(&q.path_key)||q.snapshot_id.len()!=64||!q.snapshot_id.bytes().all(|b|b.is_ascii_hexdigit())||q.draft.len()>64*1024||(!q.check_draft&&!q.draft.is_empty()){return Err(invalid());}
         let stale=||failure(ErrorCode::StaleContext,"冲突索引已变化或该路径已处理，请重新读取索引");
+        let identity=preview_context_identity(ctx)?;if ctx.opened_identity!=Some(identity){return Err(stale());}
+        let physical=Box::pin(self.physical_index_preview(ctx,&c)).await?.ok_or_else(stale)?;
         let seq=sequence(ctx)?;
         super::fixed_graph::graph_layout(ctx)?;
         let iq=IndexInspectQuery{tree_id:q.tree_id.clone(),path_prefix:q.path_key.clone(),conflicts_only:true};
         let snapshot=Box::pin(self.index_inspect(ctx,&iq,c.clone())).await?;
-        if snapshot.snapshot_id!=q.snapshot_id{return Err(stale());}
+        if snapshot.snapshot_id!=q.snapshot_id||super::private_index_ops::digest_label(Some(physical.digest))!=q.snapshot_id||snapshot.index_identity!=physical.identity_token()||(!q.expected_index_identity.is_empty()&&q.expected_index_identity!=snapshot.index_identity){return Err(stale());}
         let row=snapshot.rows.iter().find(|r|r.path_key==q.path_key).ok_or_else(stale)?;
         let scratch=Box::pin(self.private_object_view(ctx,&c)).await?;let dir=scratch.path();
         let mut sides=vec![];let mut can_edit=true;let mut present=false;
@@ -65,7 +67,8 @@ impl Git{
             if code!=Some(0){return Err(failed());}candidate_oid=line(&raw)?.into();if !is_oid(&candidate_oid,ctx.oid_len){return Err(failed());}
         }
         let again=Box::pin(self.index_inspect(ctx,&iq,c.clone())).await?;
-        if again.snapshot_id!=q.snapshot_id||again.rows.iter().find(|r|r.path_key==q.path_key)!=Some(row)||sequence(ctx)?!=seq{return Err(stale());}
+        if again.snapshot_id!=q.snapshot_id||again.rows.iter().find(|r|r.path_key==q.path_key)!=Some(row)||sequence(ctx)?!=seq||
+            Box::pin(self.physical_index_preview(ctx,&c)).await?.as_ref()!=Some(&physical)||preview_context_identity(ctx)?!=identity{return Err(stale());}
         super::fixed_graph::graph_layout(ctx)?;
         Ok(IndexConflictResult{query:Some(q.clone()),sequence:seq,sides,can_edit,candidate_oid})
     }

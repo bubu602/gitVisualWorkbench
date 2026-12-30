@@ -2,6 +2,7 @@ use super::*;
 use gitdock_core::pb::{MaintenanceSpaceQuery,MaintenancePackQuery};
 #[test]
 fn maintenance_real_protocol_both_formats(){
+    use gitdock_core::pb::MaintenancePackIndexState as I;
     for fmt in ["sha1","sha256"]{
         let d=workspace_fixture(fmt);let dir=d.path();
         git(dir,&["commit","--allow-empty","-qm","maintenance fixture"]);
@@ -22,7 +23,7 @@ fn maintenance_real_protocol_both_formats(){
         assert!(v.verified&&!v.rows.is_empty()&&v.rows.iter().all(|r|r.offset>0));
         let index=|id:&str|Action::MaintenanceIndex(MaintenancePackQuery{tree_id:repo.tree_id.clone(),pack_id:id.into()});
         let Reply::MaintenanceIndex(ix)=c.call(index(id))else{panic!("index")};
-        assert!(ix.verified&&!ix.rows.is_empty()&&ix.rows.len()==v.rows.len());
+        assert!(ix.verified&&!ix.rows.is_empty()&&ix.rows.len()==v.rows.len());assert_eq!(ix.state,I::PackIndexVerified as i32);assert!(ix.v2_checksum_checked&&ix.v2_checksum_matches&&ix.index_present&&ix.pack_present);
         for row in &ix.rows{assert!(row.crc32.len()==8&&v.rows.iter().any(|r|r.oid==row.oid&&r.offset==row.offset&&r.object_type==row.object_type));}
         assert_eq!(before,snapshot(dir));
         assert!(matches!(c.call(index("../outside")),Reply::Failure(_)));
@@ -35,8 +36,13 @@ fn maintenance_real_protocol_both_formats(){
         #[cfg(windows)] perms.set_readonly(false);
         std::fs::set_permissions(&idx,perms).unwrap();
         std::fs::write(&idx,&index_bytes[..index_bytes.len()/2]).unwrap();
+        let before=snapshot(dir);
         let Reply::MaintenanceIndex(ix)=c.call(index(id))else{panic!("truncated index")};
-        assert!(!ix.verified&&ix.rows.is_empty());
+        assert!(!ix.verified&&ix.rows.is_empty()&&ix.index_present&&ix.pack_present&&!ix.v2_checksum_checked);
+        assert_eq!(ix.state,I::PackIndexV2LengthMismatch as i32);assert_eq!(ix.observed_index_bytes,(index_bytes.len()/2)as u64);assert!(ix.required_minimum_bytes>ix.observed_index_bytes);assert_eq!(before,snapshot(dir));
+        let mut corrupt=index_bytes.clone();*corrupt.last_mut().unwrap()^=1;std::fs::write(&idx,&corrupt).unwrap();
+        let before=snapshot(dir);let Reply::MaintenanceIndex(ix)=c.call(index(id))else{panic!("index checksum mismatch")};
+        assert_eq!(ix.state,I::PackIndexV2ChecksumMismatch as i32);assert!(!ix.verified&&ix.rows.is_empty()&&ix.v2_checksum_checked&&!ix.v2_checksum_matches&&ix.observed_index_bytes==index_bytes.len()as u64);assert_eq!(before,snapshot(dir));
         std::fs::write(&idx,&index_bytes).unwrap();
         let file=dir.join(".git/objects/pack").join(format!("pack-{id}.pack"));
         let bytes=std::fs::read(&file).unwrap();
@@ -53,7 +59,7 @@ fn maintenance_real_protocol_both_formats(){
         let Reply::MaintenancePack(v)=c.call(pack(id))else{panic!("missing")};
         assert!(!v.verified&&v.missing_pair);
         let Reply::MaintenanceIndex(ix)=c.call(index(id))else{panic!("missing pack index")};
-        assert!(!ix.verified&&ix.missing_pair&&ix.rows.is_empty());
+        assert!(!ix.verified&&ix.missing_pair&&ix.rows.is_empty()&&ix.index_present&&!ix.pack_present);assert_eq!(ix.state,I::PackIndexPairMissing as i32);
         std::fs::rename(dir.join(".git/objects"),dir.join(".git/objects-away")).unwrap();
         assert!(matches!(c.call(space()),Reply::Failure(f) if f.code==ErrorCode::GitFailed as i32));
         std::fs::rename(dir.join(".git/objects-away"),dir.join(".git/objects")).unwrap();

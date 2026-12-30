@@ -136,6 +136,8 @@ void MainWindow::showMaintenancePack(const gitdock::v1::MaintenancePack &pack){
 // GD-133: offsets and CRC fields only after paired-pack validation. The
 // dedicated details dialog preserves the selected index row and scroll state.
 void MainWindow::showMaintenanceIndex(const gitdock::v1::MaintenanceIndex &index){
+    using namespace gitdock::v1;
+    const bool verified=index.verified()&&index.state()==PACK_INDEX_VERIFIED&&index.index_present()&&index.pack_present()&&(!index.v2_checksum_checked()||index.v2_checksum_matches());
     QDialog dialog(this);dialog.setWindowTitle(tr("读取包索引（只读）"));dialog.resize(960,550);
     auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-133"),"section"));
     auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
@@ -146,13 +148,25 @@ void MainWindow::showMaintenanceIndex(const gitdock::v1::MaintenanceIndex &index
     auto *checksums=new QCheckBox(tr("显示校验字段"));checksums->setChecked(true);l->addWidget(checksums);
     l->addWidget(label(tr("索引与关联包共同通过校验后才发布记录；不执行修复、不改变源仓库。")));l->addStretch();
     auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
-    auto *status=label(index.verified()?tr("索引记录：%1 项，关联包已校验").arg(index.rows_size()):index.missing_pair()?tr("索引读取未完成：索引或关联包缺失"):tr("索引读取未完成：索引或关联包未通过校验"));
+    QString reason=tr("索引读取未完成：未核实结果");
+    if(verified)reason=tr("索引记录：%1 项，关联包已校验").arg(index.rows_size());
+    else switch(index.state()){
+    case PACK_INDEX_PAIR_MISSING:reason=tr("索引读取未完成：%1缺失").arg(!index.index_present()&&!index.pack_present()?tr("索引及关联包"):!index.index_present()?tr("索引"):tr("关联包"));break;
+    case PACK_INDEX_HEADER_SHORT:case PACK_INDEX_V2_LENGTH_MISMATCH:reason=tr("索引读取未完成：实际字节少于已声明结构所需下限（可能截断或结构字段损坏）。");break;
+    case PACK_INDEX_V2_CHECKSUM_MISMATCH:reason=tr("索引读取未完成：索引尾部校验值不匹配，无法确认损坏位置。");break;
+    case PACK_INDEX_NATIVE_PAIR_REJECTED:reason=tr("索引读取未完成：关联包与索引的原生校验未通过。");break;
+    case PACK_INDEX_NATIVE_DECODE_REJECTED:reason=tr("索引读取未完成：原生索引解码未通过。");break;
+    default:break;}
+    auto *status=label(reason);status->setTextFormat(Qt::PlainText);status->setWordWrap(true);
     status->setObjectName("maintenanceIndexStatus");r->addWidget(status);
-    auto *rows=new QTableWidget(index.rows_size(),3);rows->setObjectName("maintenanceIndexRows");r->addWidget(rows);
+    const auto byteText=index.required_minimum_bytes()?tr("实际索引：%1 字节；结构下限：%2 字节").arg(index.observed_index_bytes()).arg(index.required_minimum_bytes()):tr("实际索引：%1 字节").arg(index.observed_index_bytes());
+    auto *bounds=label(byteText+(!verified?tr("；不提供有效文件偏移。"):QString()));bounds->setObjectName("maintenanceIndexByteEvidence");bounds->setTextFormat(Qt::PlainText);bounds->setWordWrap(true);r->addWidget(bounds);
+    order->setEnabled(verified);offsets->setEnabled(verified);checksums->setEnabled(verified);
+    auto *rows=new QTableWidget(verified?index.rows_size():0,3);rows->setObjectName("maintenanceIndexRows");r->addWidget(rows);
     rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setSelectionBehavior(QAbstractItemView::SelectRows);
     rows->setHorizontalHeaderLabels({tr("对象"),tr("字节偏移"),tr("校验字段")});rows->horizontalHeader()->setStretchLastSection(true);
     auto render=[&]{
-        QVector<int> sequence;for(int i=0;i<index.rows_size();++i)sequence.append(i);
+        QVector<int> sequence;for(int i=0;verified&&i<index.rows_size();++i)sequence.append(i);
         if(order->currentIndex()==1)std::sort(sequence.begin(),sequence.end(),[&](int a,int b){return index.rows(a).offset()<index.rows(b).offset();});
         for(int i=0;i<sequence.size();++i){const auto &o=index.rows(sequence[i]);auto *oid=new QTableWidgetItem(qs(o.oid()));oid->setData(Qt::UserRole,sequence[i]);rows->setItem(i,0,oid);
             rows->setItem(i,1,new QTableWidgetItem(QString::number(o.offset())));
@@ -162,9 +176,9 @@ void MainWindow::showMaintenanceIndex(const gitdock::v1::MaintenanceIndex &index
     connect(offsets,&QCheckBox::toggled,&dialog,[&](bool v){rows->setColumnHidden(1,!v);});
     connect(checksums,&QCheckBox::toggled,&dialog,[&](bool v){rows->setColumnHidden(2,!v);});
     auto *detail=button(tr("查看对象详情"));detail->setObjectName("maintenanceIndexDetail");r->addWidget(detail);detail->setEnabled(false);
-    connect(rows,&QTableWidget::itemSelectionChanged,&dialog,[&]{detail->setEnabled(index.verified()&&rows->currentRow()>=0);});
+    connect(rows,&QTableWidget::itemSelectionChanged,&dialog,[&]{detail->setEnabled(verified&&rows->currentRow()>=0);});
     connect(detail,&QPushButton::clicked,&dialog,[&]{
-        auto *item=rows->item(rows->currentRow(),0);if(!index.verified()||!item)return;
+        auto *item=rows->item(rows->currentRow(),0);if(!verified||!item)return;
         int i=item->data(Qt::UserRole).toInt();if(i<0||i>=index.rows_size())return;const auto &o=index.rows(i);
         QDialog object(&dialog);object.setWindowTitle(tr("包内对象详情"));auto *d=column(&object);
         auto *oid=label(qs(o.oid()));oid->setObjectName("maintenanceIndexObjectId");oid->setTextInteractionFlags(Qt::TextSelectableByMouse);d->addWidget(oid);
@@ -175,8 +189,8 @@ void MainWindow::showMaintenanceIndex(const gitdock::v1::MaintenanceIndex &index
     });
     auto *raw=button(tr("原始输出（脱敏）"));r->addWidget(raw);auto *output=new QTextEdit;output->setReadOnly(true);output->hide();r->addWidget(output);
     connect(raw,&QPushButton::clicked,&dialog,[&]{
-        QStringList lines;for(const auto &o:index.rows())lines<<QString("%1 %2 %3").arg(o.offset()).arg(qs(o.oid()),o.crc32().empty()?QString():QString("(%1)").arg(qs(o.crc32())));
-        output->setPlainText(index.verified()?lines.join("\n"):tr("校验未通过；未发布索引位置。"));output->setVisible(!output->isVisible());
+        QStringList lines;if(verified)for(const auto &o:index.rows())lines<<QString("%1 %2 %3").arg(o.offset()).arg(qs(o.oid()),o.crc32().empty()?QString():QString("(%1)").arg(qs(o.crc32())));
+        output->setPlainText(verified?lines.join("\n"):tr("校验未通过；未发布索引位置。"));output->setVisible(!output->isVisible());
     });
     auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
 }

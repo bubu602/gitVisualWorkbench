@@ -145,3 +145,59 @@ impl Git{
         Ok(result)
     }
 }
+
+
+// Existing-note comparison is deliberately separate from first-only
+// publication. No overwrite authorization, source writer or executable plan.
+impl Git{
+    async fn note_raw_rehash(&self,dir:&Path,oid:&str,kind:&str,cap:usize,c:&Cancel)->Result<Vec<u8>>{
+        if self.immutable_object_type(dir,oid,oid.len(),c).await?!=kind{return Err(unsupported());}
+        let size=line(&self.bounded_note_query(dir,&["cat-file","-s",oid],128,c).await?)?.parse::<usize>().map_err(|_|failed())?;
+        if size>cap{return Err(limited());}
+        let raw=self.bounded_note_query(dir,&["cat-file",kind,oid],cap,c).await?;
+        if raw.len()!=size{return Err(failed());}
+        let(code,hash)=self.run_input(Some(dir),&["hash-object".into(),"-t".into(),kind.into(),"--stdin".into()],Some(raw.clone()),c.clone()).await?;
+        if code!=Some(0)||line(&hash)?!=oid{return Err(unsupported());}Ok(raw)
+    }
+    pub async fn existing_note_compare(&self,ctx:&Context,q:&crate::pb::ExistingNoteCompareQuery,c:Cancel)->Result<crate::pb::ExistingNoteCompareResult>{
+        let stale=||failure(ErrorCode::StaleContext,"原注释、引用或索引已经变化；原草稿保留，不覆盖");
+        let text=std::str::from_utf8(&q.draft).map_err(|_|invalid())?;
+        if !q.explicitly_compare_only||q.draft.len()>4096||text.trim().is_empty()||text.chars().any(|v|v.is_control()&&!matches!(v,'\n'|'\t')||matches!(v,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))||sensitive_note(text){return Err(invalid());}
+        for oid in [&q.target_oid,&q.expected_notes_tip,&q.expected_blob_oid]{strict_oid(oid.as_bytes(),ctx.oid_len).map_err(|_|invalid())?;}
+        if q.target_oid==q.expected_notes_tip||ctx.repo.bare||!ctx.repo.sequence.is_empty(){return Err(unsupported());}
+        let identity=ctx.opened_identity.ok_or_else(stale)?;if identity!=preview_context_identity(ctx)?{return Err(stale());}
+        let(root,objects)=paths(ctx,&q.tree_id)?;
+        let cfg=Box::pin(self.draft_config(ctx,&c)).await?;if !cfg.files_backend{return Err(unsupported());}
+        Self::staged_lock_free(ctx)?;
+        let refs=super::ref_diagnostics::capture(&root,&c)?;
+        if tip(&root,ctx.oid_len)?.as_deref()!=Some(q.expected_notes_tip.as_str()){return Err(stale());}
+        let index=crate::staged_index::capture_physical(Path::new(&ctx.repo.git_dir),None,&c)?;
+        let files=super::maintenance::snapshot(ctx,&q.tree_id,&c,None)?;
+        // Separate bounded complete copied native object repository. No
+        // source alternate or source config/refs/index are interpreted.
+        let cache=Box::pin(self.maintenance_copy(ctx,&q.tree_id,&files,&c)).await?;
+        let dir=cache.path();self.storage_bound_objects(ctx,dir,&c).await?;
+        self.note_raw_rehash(dir,&q.target_oid,"commit",512*1024,&c).await?;
+        self.note_raw_rehash(dir,&q.expected_notes_tip,"commit",512*1024,&c).await?;
+        let tree=self.bounded_note_query(dir,&["ls-tree","-r","-z","--full-tree",&q.expected_notes_tip],OUTPUT_LIMIT,&c).await?;
+        if find_blob(&tree,&q.target_oid,ctx.oid_len)?.as_deref()!=Some(q.expected_blob_oid.as_str()){return Err(stale());}
+        let raw=self.note_raw_rehash(dir,&q.expected_blob_oid,"blob",65536,&c).await?;
+        let old=std::str::from_utf8(&raw).map_err(|_|unsupported())?;
+        if old.chars().any(|v|v.is_control()&&!matches!(v,'\t'|'\n'|'\r')||matches!(v,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return Err(unsupported());}
+        // Install only the already observed existing note tip in the
+        // disposable namespace. No note edit is even rehearsed.
+        self.query(dir,&["-c","core.hooksPath=/dev/null","update-ref","refs/notes/commits",&q.expected_notes_tip,""],&c).await?;
+        let listed=self.bounded_note_query(dir,&["notes","--ref=commits","list",&q.target_oid],128,&c).await?;
+        if line(&listed)?!=q.expected_blob_oid||self.bounded_note_query(dir,&["notes","--ref=commits","show",&q.target_oid],65536,&c).await?!=raw{return Err(stale());}
+        let (again,again_objects)=paths(ctx,&q.tree_id)?;
+        Self::staged_lock_free(ctx)?;
+        if objects!=again_objects||preview_context_identity(ctx)?!=identity||super::ref_diagnostics::capture(&again,&c)?!=refs||
+            tip(&again,ctx.oid_len)?.as_deref()!=Some(q.expected_notes_tip.as_str())||crate::staged_index::capture_physical(Path::new(&ctx.repo.git_dir),None,&c)?!=index||
+            super::maintenance::snapshot(ctx,&q.tree_id,&c,None)?!=files{return Err(stale());}
+        cfg.recheck(&c).await?;Self::staged_lock_free(ctx)?;
+        let masked=sensitive_note(old);
+        Ok(crate::pb::ExistingNoteCompareResult{tree_id:q.tree_id.clone(),target_oid:q.target_oid.clone(),notes_tip:q.expected_notes_tip.clone(),blob_oid:q.expected_blob_oid.clone(),
+            draft_sha256:Sha256::digest(&q.draft).to_vec(),original_text:if masked{String::new()}else{old.into()},original_masked:masked,comparison_available:!masked,identical:!masked&&raw==q.draft,
+            native_original_verified:true,source_unchanged:true,overwrite_allowed:false})
+    }
+}

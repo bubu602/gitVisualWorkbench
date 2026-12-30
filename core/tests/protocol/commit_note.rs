@@ -59,3 +59,51 @@ fn fixed_default_commit_note_real_protocol_both_formats(){
         let before=snapshot(dir);assert!(matches!(c.call(req(&head)),Reply::Failure(_)));assert_eq!(before,snapshot(dir));
     }
 }
+
+#[test]
+fn existing_default_note_exact_original_draft_comparison_never_overwrites_both_formats(){
+    use gitdock_core::pb::{CommitNoteQuery,ExistingNoteCompareQuery};
+    use sha2::{Digest,Sha256};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();let cache=TempDir::new().unwrap();
+        std::fs::write(dir.join("file"),b"old\n").unwrap();git(dir,&["add","file"]);git(dir,&["commit","-qm","base"]);let head=oid(dir);
+        std::fs::write(dir.join("file"),b"staged\n").unwrap();git(dir,&["add","file"]);std::fs::write(dir.join("file"),b"live\n").unwrap();
+        git(dir,&["notes","--ref=commits","add","--no-stripspace","-m","first original\n  keep spaces",&head]);
+        git(dir,&["notes","--ref=other","add","-m","other note",&head]);
+        let mut c=Client::in_temp(cache.path());c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let get=||Action::CommitNote(CommitNoteQuery{tree_id:repo.tree_id.clone(),oid:head.clone()});
+        let Reply::CommitNote(n)=c.call(get())else{panic!("old note")};
+        let original=git(dir,&["notes","--ref=commits","show",&head]);
+        let q=ExistingNoteCompareQuery{tree_id:repo.tree_id.clone(),target_oid:head.clone(),expected_notes_tip:n.notes_tip.clone(),expected_blob_oid:n.blob_oid.clone(),draft:b"new draft\n  spaces".to_vec(),explicitly_compare_only:true};
+        let before=snapshot(dir);
+        let reply=c.call(Action::ExistingNoteCompare(q.clone()));let Reply::ExistingNoteCompare(v)=reply else{panic!("existing compare {reply:?}")};
+        assert!(v.native_original_verified&&v.source_unchanged&&v.comparison_available&&!v.identical&&!v.original_masked&&!v.overwrite_allowed);
+        assert_eq!((v.target_oid.as_str(),v.notes_tip.as_str(),v.blob_oid.as_str()),(head.as_str(),n.notes_tip.as_str(),n.blob_oid.as_str()));
+        assert_eq!(v.original_text.as_bytes(),original);assert_eq!(v.draft_sha256,Sha256::digest(&q.draft).to_vec());assert_eq!(before,snapshot(dir));
+        let Reply::ExistingNoteCompare(repeat)=c.call(Action::ExistingNoteCompare(q.clone()))else{panic!("repeat read")};assert_eq!(repeat,v);assert_eq!(before,snapshot(dir));
+        let mut same=q.clone();same.draft=original.clone();
+        let Reply::ExistingNoteCompare(same)=c.call(Action::ExistingNoteCompare(same))else{panic!("identical draft")};assert!(same.identical&&same.comparison_available&&!same.overwrite_allowed);assert_eq!(before,snapshot(dir));
+        for wrong in [
+            ExistingNoteCompareQuery{explicitly_compare_only:false,..q.clone()},
+            ExistingNoteCompareQuery{expected_blob_oid:head.clone(),..q.clone()},
+            ExistingNoteCompareQuery{expected_notes_tip:head.clone(),..q.clone()},
+            ExistingNoteCompareQuery{tree_id:"wrong".into(),..q.clone()},
+            ExistingNoteCompareQuery{draft:b"token=do-not-disclose".to_vec(),..q.clone()}]{
+            assert!(matches!(c.call(Action::ExistingNoteCompare(wrong)),Reply::Failure(_)));assert_eq!(before,snapshot(dir));
+        }
+        git(dir,&["pack-refs","--all"]);let packed=snapshot(dir);
+        let Reply::ExistingNoteCompare(p)=c.call(Action::ExistingNoteCompare(q.clone()))else{panic!("packed current note")};assert!(p.native_original_verified&&p.source_unchanged&&!p.overwrite_allowed);assert_eq!(p.original_text.as_bytes(),original);assert_eq!(packed,snapshot(dir));
+        // External disposable repo writer creates a new note revision after
+        // the old expected tip/blob were observed. No retry or overwrite.
+        git(dir,&["notes","--ref=commits","add","-f","-m","external winner",&head]);let winner=snapshot(dir);
+        for _ in 0..2{assert!(matches!(c.call(Action::ExistingNoteCompare(q.clone())),Reply::Failure(f)if f.code==ErrorCode::StaleContext as i32));assert_eq!(winner,snapshot(dir));}
+        let Reply::CommitNote(n)=c.call(get())else{panic!("winner note")};
+        let q2=ExistingNoteCompareQuery{expected_notes_tip:n.notes_tip,expected_blob_oid:n.blob_oid,..q.clone()};
+        let Reply::ExistingNoteCompare(v)=c.call(Action::ExistingNoteCompare(q2.clone()))else{panic!("fresh query")};assert_eq!(v.original_text,"external winner\n");assert_eq!(v.draft_sha256,Sha256::digest(&q.draft).to_vec());assert_eq!(winner,snapshot(dir));
+        std::fs::write(dir.join(".git/refs/notes/commits.lock"),b"someone else").unwrap();let locked=snapshot(dir);assert!(matches!(c.call(Action::ExistingNoteCompare(q2)),Reply::Failure(_)));assert_eq!(locked,snapshot(dir));std::fs::remove_file(dir.join(".git/refs/notes/commits.lock")).unwrap();
+        git(dir,&["notes","--ref=commits","add","-f","-m","token=fixture-value",&head]);let masked=snapshot(dir);
+        let Reply::CommitNote(n)=c.call(get())else{panic!("masked old")};assert!(n.masked);
+        let q3=ExistingNoteCompareQuery{expected_notes_tip:n.notes_tip,expected_blob_oid:n.blob_oid,..q};
+        let Reply::ExistingNoteCompare(v)=c.call(Action::ExistingNoteCompare(q3))else{panic!("masked comparison")};assert!(v.native_original_verified&&v.source_unchanged&&v.original_masked&&!v.comparison_available&&!v.identical&&!v.overwrite_allowed&&v.original_text.is_empty());assert_eq!(masked,snapshot(dir));
+    }
+}

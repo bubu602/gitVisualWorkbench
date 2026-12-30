@@ -48,6 +48,15 @@ pub(crate) fn capture(git_dir: &Path, destination: Option<&Path>, cancel: &Cance
 pub(crate) struct PhysicalSnapshot {
     pub digest:[u8;32], dev:u64, ino:u64, len:u64,
 }
+impl PhysicalSnapshot{
+    /// Public opaque identity check for an observed index selection, not
+    /// a write receipt. Equal raw bytes in another inode do not preserve it.
+    pub(crate) fn identity_token(&self)->String{
+        let mut h=Sha256::new();h.update(b"gitdock/index-physical-selection/v1");
+        for v in [self.dev,self.ino,self.len]{h.update(v.to_be_bytes());}h.update(self.digest);
+        format!("{:x}",h.finalize())
+    }
+}
 pub(crate) fn capture_physical(git_dir:&Path,destination:Option<&Path>,cancel:&Cancel)
     -> Result<Option<PhysicalSnapshot>> {
     check_cancel(cancel)?;

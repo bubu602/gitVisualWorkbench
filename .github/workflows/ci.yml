@@ -370,12 +370,16 @@ jobs:
                       config_explicit_boolean_observation_detects_same_count_and_comment_changes_both_formats \
                       maintenance::live_ignore_actual_local_rules_and_raw_index_unborn_and_born_both_formats \
                       maintenance::maintenance_gc_and_legacy_component_readonly_both_formats \
-                      patch_apply_boundaries::; do
+                      patch_apply_boundaries:: \
+                      commit_note::existing_default_note_exact_original_draft_comparison_never_overwrites_both_formats \
+                      maintenance::maintenance_real_protocol_both_formats index_mode_boundaries:: \
+                      selected_native_builtin_help_no_repository_or_alias_execution_both_formats; do
             run_native "$case" --test protocol "$case"
           done
           run_native stream-output-cancellation --lib stream_canceled_after_staged_readback_never_publishes_migration_name
           run_native numbered-mail-late-collision --lib numbered_mail_existing_capability_retains_first_after_late_second_collision
           run_native patch-native-diagnostic-boundaries --lib actual_apply_diagnostic_requires_exact_paired_unique_path_and_no_untrusted_lines
+          run_native native-concise-help-boundaries --lib concise_usage_requires_exact_topic_and_rejects_diagnostics
           if (( failures != 0 )); then
             echo "::error::Pinned native groups failed: $failures"
             exit 1
@@ -534,6 +538,21 @@ jobs:
         with:
           name: GitDock-pinned-qt-flow09-source-${{ matrix.os }}-${{ github.run_attempt }}
           path: acceptance/pinned-qt-flow09/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Isolated build-pinned native Qt FLOW10 source fixture
+        id: pinned_qt_flow10
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+        run: bash tools/pinned_qt_flow10.sh
+      - name: Upload pinned Qt FLOW10 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_flow10.outcome != 'skipped' && steps.pinned_qt_flow10.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-flow10-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/pinned-qt-flow10/
           if-no-files-found: error
           retention-days: 30
       - name: Prepare optional source-build visual evidence directory

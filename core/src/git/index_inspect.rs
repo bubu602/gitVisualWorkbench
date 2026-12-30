@@ -38,21 +38,23 @@ impl Git{
     pub async fn index_inspect(&self,ctx:&Context,q:&IndexInspectQuery,cancel:Cancel)->Result<IndexInspectResult>{
         let prefix=q.path_prefix.strip_suffix(b"/").unwrap_or(&q.path_prefix);
         if ctx.repo.bare||q.path_prefix==b"/"||!prefix.is_empty()&&!valid_path(prefix){return Err(invalid());}
+        let identity=preview_context_identity(ctx)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"索引所属仓库已变化，请重新打开"));}
         let(_,objects)=paths(ctx,&q.tree_id)?;
         let config=Box::pin(self.draft_config(ctx,&cancel)).await?;
         Self::staged_lock_free(ctx)?;
         let view=self.fixed_object_view(ctx,&objects,&cancel).await?;
         let git_dir=PathBuf::from(&ctx.repo.git_dir);let private=view.path().join("index");let worker=cancel.clone();
-        let captured=tokio::task::spawn_blocking(move||staged_index::capture(&git_dir,Some(&private),&worker)).await.map_err(|_|failed())??;
+        let captured=tokio::task::spawn_blocking(move||staged_index::capture_physical(&git_dir,Some(&private),&worker)).await.map_err(|_|failed())??;
         let args=["ls-files","--stage","--sparse","-z"].map(str::to_owned);
         let(code,raw)=self.run_child(self.command(Some(view.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
         if code!=Some(0){return Err(unsupported());}
         let rows=parse_rows(&raw,ctx.oid_len,prefix,q.conflicts_only)?;
         let git_dir=PathBuf::from(&ctx.repo.git_dir);let worker=cancel.clone();
-        let again=tokio::task::spawn_blocking(move||staged_index::capture(&git_dir,None,&worker)).await.map_err(|_|failed())??;
+        let again=tokio::task::spawn_blocking(move||staged_index::capture_physical(&git_dir,None,&worker)).await.map_err(|_|failed())??;
         if again!=captured{return Err(failure(ErrorCode::StaleContext,"索引已变化，请重试"));}
         Self::staged_lock_free(ctx)?;paths(ctx,&q.tree_id)?;config.recheck(&cancel).await?;
-        let snapshot_id=captured.map(|s|s.iter().map(|b|format!("{b:02x}")).collect::<String>()).unwrap_or_default();
-        Ok(IndexInspectResult{tree_id:q.tree_id.clone(),path_prefix:q.path_prefix.clone(),conflicts_only:q.conflicts_only,index_present:captured.is_some(),snapshot_id,rows})
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"索引所属仓库已变化，请重新打开"));}
+        let snapshot_id=captured.as_ref().map(|s|s.digest.iter().map(|b|format!("{b:02x}")).collect::<String>()).unwrap_or_default();
+        Ok(IndexInspectResult{tree_id:q.tree_id.clone(),path_prefix:q.path_prefix.clone(),conflicts_only:q.conflicts_only,index_present:captured.is_some(),snapshot_id,rows,index_identity:captured.as_ref().map(|s|s.identity_token()).unwrap_or_default()})
     }
 }

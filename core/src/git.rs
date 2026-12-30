@@ -1,6 +1,7 @@
 //! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
 mod unstage;
 mod environment;
+mod native_help;
 mod connection_security;
 mod transport_security;
 mod private_auth;
