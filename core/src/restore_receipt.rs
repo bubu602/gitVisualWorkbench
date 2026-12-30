@@ -12,7 +12,7 @@ fn key(domain:&[u8],fields:&[&[u8]])->Key{
     for f in fields{d.update((f.len() as u64).to_be_bytes());d.update(f);}Key(d.finalize().into())
 }
 fn catalog(m:&Manifest)->Result<Manifest>{
-    let mut copy=m.clone();copy.repository_key.clear();copy.plan_key.clear();copy.fingerprint.clear();copy.bundle=None;
+    let mut copy=m.clone();copy.repository_key.clear();copy.plan_key.clear();copy.fingerprint.clear();copy.bundle=None;copy.raw_index=None;
     copy.encode_layers()?;Ok(copy)
 }
 pub struct Observation{

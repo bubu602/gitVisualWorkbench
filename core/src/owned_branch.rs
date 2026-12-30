@@ -75,7 +75,7 @@ impl RestoreTarget for BranchDestination<'_>{
             head_blob:Blob::Regular{mode:0o100644,bytes:head},index_blob:Blob::Regular{mode:0o100644,bytes:index},live_blob:Blob::Regular{mode:0o100644,bytes:live}})
     }
 }
-fn born_anchor(root:&Path,e:&Enrollment,c:&Cancel)->Result<(Store,bc::Receipt)>{
+pub(super) fn born_anchor(root:&Path,e:&Enrollment,c:&Cancel)->Result<(Store,bc::Receipt)>{
     let rec=StageRecords::open(root,e,"born-enrollment")?;let v=root.join("born-vault");
     let store=Store::open(&v,&[&e.source.root],rec.registration).map_err(|_|unverified())?;
     let ledger=Ledger::open_private(&v.join("tasks.sqlite")).map_err(|_|unverified())?;
@@ -89,8 +89,9 @@ fn read_receipt(store:&Store,r:&br::Receipt,records:Records,raw:RecordSpec,c:&Ca
     let mut b=Vec::new();store.read(records.receipt,||*c.borrow()).map_err(|_|Error::Unverified)?.read_to_end(&mut b).map_err(|_|Error::Unverified)?;
     r.check_stored(&b)?;r.verify_backup(store.read(records.backup,||*c.borrow()).map_err(|_|Error::Unverified)?,&read_raw(store,raw,c)?,||*c.borrow())
 }
-fn branch_anchor(root:&Path,e:&Enrollment,c:&Cancel)->Result<(Store,br::Receipt)>{
-    let (v,_,name)=names(false);let rec=StageRecords::open(root,e,name)?;let v=root.join(v);
+fn branch_anchor(root:&Path,e:&Enrollment,c:&Cancel)->Result<(Store,br::Receipt)>{branch_anchor_for(root,e,false,c)}
+pub(super) fn branch_anchor_for(root:&Path,e:&Enrollment,rename:bool,c:&Cancel)->Result<(Store,br::Receipt)>{
+    let (v,_,name)=names(rename);let rec=StageRecords::open(root,e,name)?;let v=root.join(v);
     let store=Store::open(&v,&[&e.source.root],rec.registration).map_err(|_|unverified())?;
     let ledger=Ledger::open_private(&v.join("tasks.sqlite")).map_err(|_|unverified())?;
     let mut b=Vec::new();store.read(rec.records.receipt,||*c.borrow()).map_err(|_|unverified())?.read_to_end(&mut b).map_err(|_|unverified())?;

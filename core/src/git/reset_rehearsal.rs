@@ -2,7 +2,7 @@
 //! stream is independently reopened and reconstructed; all writes target fresh
 //! private leases. Not durable production backup or write authorization.
 use super::*;
-use crate::{backup_archive::{Archive,write_archive},backup_manifest::{Manifest,ContentRef,EntryKind,IndexEntry,WorktreeEntry,RefState,ObjectFormat,Platform},worktree_capture::{Reader,Body,Observation},pb::{ResetRehearsalQuery,ResetRehearsalResult,ResetRehearsalPath}};
+use crate::{backup_archive::{Archive,write_archive},backup_manifest::{Manifest,ContentRef,EntryKind,IndexEntry,WorktreeEntry,RefState,ObjectFormat,Platform},worktree_capture::{Reader,Body,Observation},backup_destination::{Destination,Selected},pb::{ResetRehearsalQuery,ResetRehearsalResult,ResetRehearsalPath,DurableBackupExportQuery,DurableBackupExportResult,DurableBackupRestoreQuery,DurableBackupRestoreResult}};
 use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,BTreeSet},io::Cursor};
 const PATHS:usize=64;
@@ -65,20 +65,40 @@ impl Git{
             if !path_ok(p)||out.len()>=PATHS||!out.insert(p.to_vec()){return Err(unsupported());}
         }}Ok(out)
     }
-    async fn restore_rehearsal(&self,ctx:&Context,dir:&Path,archive:&mut Archive<std::fs::File>,c:&Cancel)->Result<()>{
-        let m=archive.manifest().clone();std::fs::create_dir(dir).map_err(|_|failed())?;
-        self.query(dir,&["init","--template=","--initial-branch=private-rehearsal",&format!("--object-format={}",ctx.repo.object_format),"."],c).await?;
+    async fn restore_rehearsal(&self,dir:&Path,archive:&mut Archive<std::fs::File>,c:&Cancel)->Result<bool>{
+        let m=archive.manifest().clone();
+        let (format,len)=match m.object_format(){ObjectFormat::Sha1=>("sha1",40),ObjectFormat::Sha256=>("sha256",64),_=>return Err(unsupported())};
+        let head=std::str::from_utf8(&m.head_oid).map_err(|_|failed())?;
+        let target=std::str::from_utf8(&m.target_oid).map_err(|_|failed())?;
+        let head_ref=std::str::from_utf8(&m.head_ref).map_err(|_|failed())?;
+        let expected_refs=if head_ref.is_empty(){vec![]}else{vec![RefState{name:m.head_ref.clone(),oid:m.head_oid.clone()}]};
+        let paths=m.index.iter().map(|e|e.path_key.clone()).chain(m.worktree.iter().map(|e|e.path_key.clone())).collect::<BTreeSet<_>>();
+        if m.version!=1||m.platform()!=Platform::Unix||m.refs!=expected_refs||!is_oid(head,len)||!is_oid(target,len)||
+            paths.len()>PATHS||paths.iter().any(|p|!path_ok(p))||paths.iter().map(|p|p.to_ascii_lowercase()).collect::<BTreeSet<_>>().len()!=paths.len()||
+            m.index.iter().any(|e|!matches!(e.mode,0o100644|0o100755))||m.worktree.iter().any(|e|e.kind()!=EntryKind::Regular)||
+            archive.initial_report().total_bytes>32*1024*1024||m.bundle.as_ref().is_none_or(|b|b.length>16*1024*1024){return Err(unsupported());}
+        std::fs::create_dir(dir).map_err(|_|failed())?;
+        self.query(dir,&["init","--template=","--initial-branch=private-rehearsal",&format!("--object-format={format}"),"."],c).await?;
         let bundle=dir.parent().ok_or_else(failed)?.join(format!("{}.bundle",dir.file_name().and_then(|x|x.to_str()).ok_or_else(failed)?));
         let mut f=std::fs::OpenOptions::new().create_new(true).write(true).open(&bundle).map_err(|_|failed())?;
         archive.copy_to(m.bundle.as_ref().ok_or_else(failed)?,&mut f,||*c.borrow()).map_err(|_|failed())?;f.sync_all().map_err(|_|failed())?;drop(f);
         let bundle=bundle.to_str().ok_or_else(unsupported)?;
-        self.query(dir,&["bundle","verify",bundle],c).await?;self.query(dir,&["bundle","unbundle",bundle],c).await?;
-        let head=std::str::from_utf8(&m.head_oid).map_err(|_|failed())?;
-        let head_ref=std::str::from_utf8(&m.head_ref).map_err(|_|failed())?;
+        let refs=self.query(dir,&["bundle","list-heads",bundle],c).await?;
+        let found=std::str::from_utf8(&refs).map_err(|_|failed())?.lines().collect::<BTreeSet<_>>();
+        let head_line=format!("{head} refs/heads/gd-backup-head");let target_line=format!("{target} refs/heads/gd-backup-target");
+        if found!=BTreeSet::from([head_line.as_str(),target_line.as_str()]){return Err(unsupported());}
+        self.query(dir,&["bundle","verify",bundle],c).await?;
+        let args=["bundle","unbundle",bundle].map(str::to_owned);
+        let (code,_)=Box::pin(self.run_child(self.command(Some(dir),&args),None,c.clone(),Duration::from_secs(30),true,Some(&dir.join(".git")),OUTPUT_LIMIT)).await?;
+        if code!=Some(0){return Err(failed());}
+        let stats=self.query(dir,&["count-objects","-v"],c).await?;
+        let stats=std::str::from_utf8(&stats).map_err(|_|failed())?;
+        let get=|key:&str|stats.lines().find_map(|l|l.strip_prefix(key)).and_then(|n|n.parse::<u64>().ok()).ok_or_else(failed);
+        if get("count: ")?.saturating_add(get("in-pack: ")? )>5000||get("size: ")?.saturating_add(get("size-pack: ")? )>64*1024{return Err(limited());}
         if head_ref.is_empty(){self.query(dir,&["update-ref","--no-deref","HEAD",head],c).await?;}
         else{
             if !head_ref.starts_with("refs/heads/"){return Err(unsupported());}
-            self.query(dir,&["update-ref",head_ref,head,&"0".repeat(ctx.oid_len)],c).await?;
+            self.query(dir,&["update-ref",head_ref,head,&"0".repeat(len)],c).await?;
             self.query(dir,&["symbolic-ref","HEAD",head_ref],c).await?;
         }
         let mut index_input=Vec::new();let mut index=Index::new();
@@ -100,11 +120,30 @@ impl Git{
             expected.insert(e.path_key.clone(),(e.mode,r.digest.clone()));
         }
         self.verify_private_rehearsal_head(dir,head,head_ref,c).await?;
-        if self.rehearsal_index(dir,ctx.oid_len,c).await?!=index||private_files(dir)?!=expected{return Err(failed());}
+        if self.rehearsal_index(dir,len,c).await?!=index||private_files(dir)?!=expected{return Err(failed());}
         // Explicit independence: no alternate object mapping; both original
         // history and staged blobs exist in this freshly generated repo.
         if dir.join(".git/objects/info/alternates").exists(){return Err(failed());}
-        archive.verify(||*c.borrow()).map_err(|_|failed())?;Ok(())
+        let raw_verified=if let Some(raw)=&m.raw_index{
+            let raw_path=dir.join(".git/raw-index-archive");
+            let mut f=std::fs::OpenOptions::new().create_new(true).write(true).open(&raw_path).map_err(|_|failed())?;
+            archive.copy_to(raw,&mut f,||*c.borrow()).map_err(|_|failed())?;f.sync_all().map_err(|_|failed())?;drop(f);
+            let before=std::fs::read(&raw_path).map_err(|_|failed())?;
+            if reference(&before)!=*raw{return Err(failed());}
+            // Read the archived physical index in a separate fixed private
+            // index file; never replace the independent logical index.
+            let args=["ls-files","--stage","-z"].map(str::to_owned);
+            let mut command=self.command(Some(dir),&args);command.env("GIT_INDEX_FILE",&raw_path);
+            let (code,bytes)=Box::pin(self.run_child(command,None,c.clone(),Duration::from_secs(10),true,None,OUTPUT_LIMIT)).await?;
+            if code!=Some(0)||index_parse(&bytes,len)?!=index{return Err(failed());}
+            let args=["ls-files","--debug"].map(str::to_owned);let mut command=self.command(Some(dir),&args);command.env("GIT_INDEX_FILE",&raw_path);
+            let (code,debug)=Box::pin(self.run_child(command,None,c.clone(),Duration::from_secs(10),true,None,OUTPUT_LIMIT)).await?;
+            let debug=std::str::from_utf8(&debug).map_err(|_|failed())?;
+            let flags=debug.lines().filter_map(|row|row.rsplit_once("flags: ").map(|(_,v)|v)).collect::<Vec<_>>();
+            if code!=Some(0)||flags.len()!=index.len()||flags.iter().any(|v|*v!="0")||std::fs::read(&raw_path).map_err(|_|failed())?!=before{return Err(failed());}
+            true
+        }else{false};
+        archive.verify(||*c.borrow()).map_err(|_|failed())?;Ok(raw_verified)
     }
     async fn verify_private_rehearsal_head(&self,dir:&Path,expected:&str,head_ref:&str,c:&Cancel)->Result<()>{
         let (code,raw)=self.run_status(Some(dir),&["symbolic-ref".into(),"--quiet".into(),"HEAD".into()],c.clone()).await?;
@@ -113,6 +152,30 @@ impl Git{
         if line(&self.query(dir,&["rev-parse","--verify","HEAD^{commit}"],c).await?)?!=expected{return Err(failed());}Ok(())
     }
     pub async fn reset_rehearsal(&self,ctx:&Context,q:&ResetRehearsalQuery,c:Cancel)->Result<ResetRehearsalResult>{
+        Box::pin(self.backup_rehearsal_inner(ctx,q,None,c)).await.map(|v|v.0)
+    }
+    pub async fn durable_backup_export(&self,ctx:&Context,q:&DurableBackupExportQuery,c:Cancel)->Result<DurableBackupExportResult>{
+        if !q.explicitly_selected||q.expected_lease.len()!=64||q.tree_id!=ctx.repo.tree_id||q.head_oid!=ctx.repo.head_oid||!is_oid(&q.target_oid,ctx.oid_len)||ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(invalid());}
+        let roots=vec![ctx.cwd.clone(),PathBuf::from(&ctx.repo.git_dir),PathBuf::from(&ctx.repo.common_dir),PathBuf::from(&ctx.repo.common_dir).join("objects")];
+        let dest=Destination::prepare(&q.destination_path,&roots,&c)?;
+        let capture=ResetRehearsalQuery{tree_id:q.tree_id.clone(),head_oid:q.head_oid.clone(),target_oid:q.target_oid.clone(),..Default::default()};
+        Box::pin(self.backup_rehearsal_inner(ctx,&capture,Some((q,dest)),c)).await?.1.ok_or_else(failed)
+    }
+    pub async fn durable_backup_restore(&self,ctx:&Context,q:&DurableBackupRestoreQuery,c:Cancel)->Result<DurableBackupRestoreResult>{
+        let input=q.backup.as_ref().ok_or_else(invalid)?;
+        if !cfg!(unix)||!input.explicitly_selected||input.tree_id!=ctx.repo.tree_id||q.expected_manifest_digest.len()!=32||ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(invalid());}
+        self.check_context(ctx,&input.tree_id,&c).await?;
+        let mut selected=Selected::open(&input.archive_path,&c)?;
+        let report=selected.recheck(&c)?;
+        if report.manifest_digest.as_slice()!=q.expected_manifest_digest{return Err(failure(ErrorCode::StaleContext,"备份清单已改变，请重新检查"));}
+        let m=selected.archive.manifest().clone();let raw=m.raw_index.as_ref().ok_or_else(unsupported)?;
+        let scratch=Self::private_git_cache(ctx,None)?;let root=scratch.path().join("durable-restore-test");
+        if !Box::pin(self.restore_rehearsal(&root,&mut selected.archive,&c)).await?{return Err(failed());}
+        if selected.recheck(&c)?!=report||ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"备份或已打开仓库身份已改变"));}
+        self.check_context(ctx,&input.tree_id,&c).await?;
+        Ok(DurableBackupRestoreResult{query:Some(q.clone()),manifest_digest:hex(&report.manifest_digest),raw_index_digest:hex(&raw.digest),raw_index_verified:true,logical_restore_verified:true,head_oid:std::str::from_utf8(&m.head_oid).map_err(|_|failed())?.into(),index_entries:m.index.len() as u32,worktree_entries:m.worktree.len() as u32})
+    }
+    async fn backup_rehearsal_inner(&self,ctx:&Context,q:&ResetRehearsalQuery,export:Option<(&DurableBackupExportQuery,Destination)>,c:Cancel)->Result<(ResetRehearsalResult,Option<DurableBackupExportResult>)>{
         if !cfg!(unix)||ctx.repo.git_dir!=ctx.repo.common_dir||!is_oid(&q.target_oid,ctx.oid_len)||q.head_oid!=ctx.repo.head_oid||q.rehearse&&q.expected_lease.len()!=64||!q.rehearse&&!q.expected_lease.is_empty(){return Err(unsupported());}
         self.reset_guard(ctx,&c).await?;self.check_context(ctx,&q.tree_id,&c).await?;super::fixed_graph::graph_layout(ctx)?;
         let cfg=Box::pin(self.draft_config(ctx,&c)).await?;
@@ -153,7 +216,15 @@ impl Git{
         let mut fingerprint=Sha256::new();for v in [q.tree_id.as_bytes(),q.head_oid.as_bytes(),q.target_oid.as_bytes(),cap.list.snapshot_id.as_bytes()]{fingerprint.update((v.len() as u64).to_be_bytes());fingerprint.update(v);}
         for (key,obs) in &observations{fingerprint.update((key.len() as u64).to_be_bytes());fingerprint.update(key);match &obs.body{Body::Missing=>fingerprint.update([0]),Body::Regular{digest,mode,identity,..}=>{fingerprint.update([1]);fingerprint.update(digest);fingerprint.update(mode.unwrap_or_default().to_be_bytes());fingerprint.update(identity.0.to_be_bytes());fingerprint.update(identity.1.to_be_bytes());}}}
         let fingerprint:[u8;32]=fingerprint.finalize().into();let lease=hex(&fingerprint);
-        if q.rehearse&&q.expected_lease!=lease{return Err(failure(ErrorCode::StaleContext,"源文件或索引快照已变化，请重新核验"));}
+        if (q.rehearse&&q.expected_lease!=lease)||export.as_ref().is_some_and(|(e,_)|e.expected_lease!=lease){return Err(failure(ErrorCode::StaleContext,"源文件或索引快照已变化，请重新核验"));}
+        let raw_index=if export.is_some(){
+            let expected=cap.digest.ok_or_else(unsupported)?;
+            let raw_path=private.join("index");let md=std::fs::symlink_metadata(&raw_path).map_err(|_|failed())?;
+            if !md.is_file()||md.len()>crate::backup_manifest::RAW_INDEX_MAX{return Err(unsupported());}
+            let bytes=std::fs::read(&raw_path).map_err(|_|failed())?;
+            if Sha256::digest(&bytes).as_slice()!=expected{return Err(failure(ErrorCode::StaleContext,"私有索引字节与观察不符"));}
+            Some(put(&mut objects,bytes)?)
+        }else{None};
 
         // Create a bounded history bundle only from synthetic PRIVATE refs
         // pointing at the exact source head and chosen target, no source refs.
@@ -181,14 +252,14 @@ impl Git{
         let refs=if ctx.head_ref_raw.is_empty(){vec![]}else{vec![RefState{name:ctx.head_ref_raw.as_bytes().to_vec(),oid:q.head_oid.as_bytes().to_vec()}]};
         let manifest=Manifest{version:1,object_format:if ctx.oid_len==40{ObjectFormat::Sha1 as i32}else{ObjectFormat::Sha256 as i32},platform:Platform::Unix as i32,
             repository_key:Sha256::digest(q.tree_id.as_bytes()).to_vec(),plan_key:Sha256::digest(q.target_oid.as_bytes()).to_vec(),fingerprint:fingerprint.to_vec(),
-            head_oid:q.head_oid.as_bytes().to_vec(),head_ref:ctx.head_ref_raw.as_bytes().to_vec(),target_oid:q.target_oid.as_bytes().to_vec(),refs,index:manifest_index,worktree,bundle:Some(history)};
+            head_oid:q.head_oid.as_bytes().to_vec(),head_ref:ctx.head_ref_raw.as_bytes().to_vec(),target_oid:q.target_oid.as_bytes().to_vec(),refs,index:manifest_index,worktree,bundle:Some(history),raw_index};
         let archive_path=private.join("rehearsal.gda");let mut f=std::fs::OpenOptions::new().create_new(true).write(true).open(&archive_path).map_err(|_|failed())?;
         let report=write_archive(&mut f,&manifest,|r|objects.remove(&r.digest).map(Cursor::new).ok_or_else(||std::io::Error::other("missing content")),||*c.borrow()).map_err(|_|failed())?;
         f.sync_all().map_err(|_|failed())?;drop(f);drop(objects);
         let mut archive=Archive::open(std::fs::File::open(&archive_path).map_err(|_|failed())?,||*c.borrow()).map_err(|_|failed())?;
         if archive.initial_report()!=report{return Err(failed());}
         let restore=Self::private_git_cache(ctx,None)?;let root=restore.path().join("before");
-        Box::pin(self.restore_rehearsal(ctx,&root,&mut archive,&c)).await?;
+        let raw_verified=Box::pin(self.restore_rehearsal(&root,&mut archive,&c)).await?;
         let mut result=ResetRehearsalResult{query:Some(q.clone()),lease,manifest_digest:hex(&report.manifest_digest),archive_verified:true,independent_restore_verified:true,index_entries:index.len() as u32,worktree_entries:manifest.worktree.len() as u32,..Default::default()};
         let mut after=BTreeMap::new();
         if q.rehearse{
@@ -204,19 +275,30 @@ impl Git{
                 if actual.1!=reference(&bytes).digest||(*mode==0o100755)!=(actual.0&0o111!=0){return Err(failed());}
             }
             result.private_reset_verified=true;
-            let second=restore.path().join("recovered");Box::pin(self.restore_rehearsal(ctx,&second,&mut archive,&c)).await?;result.second_restore_verified=true;
+            let second=restore.path().join("recovered");Box::pin(self.restore_rehearsal(&second,&mut archive,&c)).await?;result.second_restore_verified=true;
         }
         for key in paths{
             let before=match &observations[&key].body{Body::Missing=>String::new(),Body::Regular{digest,..}=>hex(digest)};
             result.paths.push(ResetRehearsalPath{path_key:key.clone(),before_index_oid:index.get(&key).map(|x|x.1.clone()).unwrap_or_default(),before_worktree_digest:before,
                 target_index_oid:target.get(&key).map(|x|x.1.clone()).unwrap_or_default(),after_worktree_digest:after.get(&key).map(|x|hex(&x.1)).unwrap_or_default()});
         }
-        // Re-observe source after every private operation. The archive is
-        // deliberately ephemeral, not a durable write ticket.
-        for (key,obs) in &observations{reader.recheck(key,obs,&c)?;}
-        if self.rehearsal_others(ctx,&c).await?!=other{return Err(failure(ErrorCode::StaleContext,"未跟踪文件清单变化，请重新核验"));}
-        self.verify_staged_capture(ctx,&cap,&c).await?;self.reset_guard(ctx,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;
-        archive.verify(||*c.borrow()).map_err(|_|failed())?;
-        Ok(result)
+        // Independent restoration and exact fresh source observation must
+        // finish before any explicitly named external backup is published.
+        let check_source=||async{
+            for (key,obs) in &observations{reader.recheck(key,obs,&c)?;}
+            if self.rehearsal_others(ctx,&c).await?!=other{return Err(failure(ErrorCode::StaleContext,"未跟踪文件清单变化，请重新核验"));}
+            self.verify_staged_capture(ctx,&cap,&c).await?;self.reset_guard(ctx,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;Ok(())
+        };
+        check_source().await?;archive.verify(||*c.borrow()).map_err(|_|failed())?;
+        let published=if let Some((request,dest))=export{
+            if !raw_verified{return Err(failed());}
+            let raw=manifest.raw_index.as_ref().ok_or_else(failed)?;
+            let p=dest.publish(&archive_path,report,&c)?;
+            // Once publication is reached the file is retained even if the
+            // source changes during readback. Never claim fresh source match.
+            let source_match=check_source().await.is_ok();
+            Some(DurableBackupExportResult{query:Some(request.clone()),status:if p.verified{"published_verified"}else{"published_unverified"}.into(),manifest_digest:hex(&report.manifest_digest),archive_sha256:p.sha256,archive_bytes:p.bytes,raw_index_digest:hex(&raw.digest),raw_index_verified:raw_verified&&p.verified,logical_restore_verified:p.verified,source_match_at_readback:p.verified&&source_match})
+        }else{None};
+        Ok((result,published))
     }
 }

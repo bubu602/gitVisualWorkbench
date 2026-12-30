@@ -28,6 +28,8 @@ mod ref_diagnostics;
 mod revision_review;
 #[path = "protocol/presentation_review.rs"]
 mod presentation_review;
+#[path = "protocol/advanced_log.rs"]
+mod advanced_log;
 #[path = "protocol/collaboration_local.rs"]
 mod collaboration_local;
 #[path = "protocol/internal_components.rs"]
@@ -53,8 +55,13 @@ mod rebase_draft;
 
 #[path = "protocol/unstage.rs"]
 mod unstage;
+#[path = "protocol/ordinary_raw.rs"]
+mod ordinary_raw;
 #[path = "protocol/workspace.rs"]
 mod workspace;
+
+#[path = "protocol/ordinary_file.rs"]
+mod ordinary_file;
 
 fn workspace_fixture(format: &str) -> TempDir {
     let dir = TempDir::new().unwrap();
@@ -2369,5 +2376,62 @@ fn private_reset_backup_restores_staged_live_and_untracked_collision_and_rejects
         assert!(matches!(c.call(Action::ResetRehearsal(q.clone())),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));assert_unchanged(&before,p);git(p,&["reset","--","ita"]);
         std::fs::create_dir(p.join("nested")).unwrap();std::fs::write(p.join("nested/x"),"nested unsupported profile").unwrap();let before=snapshot(p);
         assert!(matches!(c.call(Action::ResetRehearsal(q)),Reply::Failure(_)));assert_unchanged(&before,p);
+    }
+}
+#[path="protocol/private_clone.rs"]
+mod private_clone;
+
+#[path="protocol/private_auth.rs"]
+mod private_auth;
+
+#[cfg(unix)]
+#[test]
+fn durable_backup_new_only_raw_index_publication_and_independent_reopen(){
+    use gitdock_core::{pb::{ResetRehearsalQuery,DurableBackupExportQuery,DurableBackupRestoreQuery,BackupInspectQuery},backup_archive::Archive};
+    use sha2::{Digest,Sha256};
+    use std::os::unix::fs::{PermissionsExt,MetadataExt};
+    for format in ["sha1","sha256"]{
+        let r=workspace_fixture(format);let p=r.path();
+        std::fs::write(p.join("focus.txt"),"target\n").unwrap();git(p,&["add","focus.txt"]);git(p,&["commit","-qm","target"]);let target=oid(p);
+        std::fs::write(p.join("focus.txt"),"head\n").unwrap();git(p,&["commit","-qam","head"]);let head=oid(p);
+        std::fs::write(p.join("focus.txt"),"staged\n").unwrap();git(p,&["add","focus.txt"]);std::fs::write(p.join("focus.txt"),"live\n").unwrap();std::fs::write(p.join("loose"),"untracked\n").unwrap();
+        let destination=tempfile::tempdir().unwrap();let parent=destination.path().canonicalize().unwrap();let path=parent.join("backup.gda");let occupied=parent.join("occupied.gda");std::fs::write(&occupied,b"never overwrite").unwrap();
+        let raw=std::fs::read(p.join(".git/index")).unwrap();let before=snapshot(p);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
+        let capture=ResetRehearsalQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),target_oid:target.clone(),..Default::default()};
+        let Reply::ResetRehearsal(v)=c.call(Action::ResetRehearsal(capture.clone()))else{panic!("preview")};
+        let q=DurableBackupExportQuery{tree_id:repo.tree_id,head_oid:head.clone(),target_oid:target,expected_lease:v.lease,destination_path:path.to_str().unwrap().into(),explicitly_selected:true};
+        assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{explicitly_selected:false,..q.clone()})),Reply::Failure(_)));
+        let overlap=p.join("forbidden.gda");assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{destination_path:overlap.to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));assert!(!overlap.exists());
+        assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{destination_path:occupied.to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));assert_eq!(std::fs::read(&occupied).unwrap(),b"never overwrite");
+        std::fs::write(parent.join("Copy.GDA"),b"case sentinel").unwrap();
+        assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{destination_path:parent.join("copy.gda").to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));
+        assert!(!parent.join("copy.gda").exists());
+        std::os::unix::fs::symlink(&occupied,parent.join("linked.gda")).unwrap();
+        assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{destination_path:parent.join("linked.gda").to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));
+        let Reply::DurableBackupExport(result)=c.call(Action::DurableBackupExport(q.clone()))else{panic!("publish")};
+        assert_eq!(result.status,"published_verified");assert!(result.raw_index_verified&&result.logical_restore_verified&&result.source_match_at_readback);
+        let md=std::fs::metadata(&path).unwrap();assert_eq!(md.permissions().mode()&0o777,0o600);assert_eq!(md.nlink(),1);
+        let bytes=std::fs::read(&path).unwrap();assert_eq!(result.archive_bytes,bytes.len() as u64);assert_eq!(result.archive_sha256,format!("{:x}",Sha256::digest(&bytes)));
+        assert!(!std::fs::read_dir(&parent).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".gitdock-pending-")));
+        let mut a=Archive::open(std::fs::File::open(&path).unwrap(),||false).unwrap();
+        let r=a.manifest().raw_index.clone().unwrap();let mut stored=vec![];a.copy_to(&r,&mut stored,||false).unwrap();assert_eq!(stored,raw);assert_eq!(result.raw_index_digest,format!("{:x}",Sha256::digest(&raw)));
+        assert!(matches!(c.call(Action::DurableBackupExport(q.clone())),Reply::Failure(_)));assert_eq!(std::fs::read(&path).unwrap(),bytes);assert_unchanged(&before,p);
+        c.close_cleanly();
+        // Reopen in a fresh process: proof comes from durable archive bytes,
+        // not an in-memory capture/lease or the source repository objects.
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("reopen")};
+        let inspect=BackupInspectQuery{tree_id:repo.tree_id,archive_path:path.to_str().unwrap().into(),explicitly_selected:true};
+        let Reply::BackupInspect(v)=c.call(Action::BackupInspect(inspect.clone()))else{panic!("inspect")};assert!(v.raw_index_present);assert!(!v.independent_restore_proven);
+        let restore=DurableBackupRestoreQuery{backup:Some(inspect.clone()),expected_manifest_digest:v.manifest_digest};
+        let Reply::DurableBackupRestore(restored)=c.call(Action::DurableBackupRestore(restore.clone()))else{panic!("independent durable reopen")};
+        assert!(restored.raw_index_verified&&restored.logical_restore_verified);assert_eq!(restored.head_oid,head);assert_eq!(restored.raw_index_digest,result.raw_index_digest);assert_eq!(restored.manifest_digest,result.manifest_digest);
+        assert!(matches!(c.call(Action::DurableBackupRestore(DurableBackupRestoreQuery{expected_manifest_digest:vec![0;32],..restore.clone()})),Reply::Failure(_)));
+        let corrupt=parent.join("corrupt.gda");let mut bad=bytes.clone();let pos=bad.len()/2;bad[pos]^=1;std::fs::write(&corrupt,bad).unwrap();
+        assert!(matches!(c.call(Action::DurableBackupRestore(DurableBackupRestoreQuery{backup:Some(BackupInspectQuery{archive_path:corrupt.to_str().unwrap().into(),..inspect}),..restore})),Reply::Failure(_)));
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);assert_unchanged(&before,p);
+        std::fs::write(p.join("loose"),"external edit\n").unwrap();let before=snapshot(p);let stale=parent.join("stale.gda");
+        assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{destination_path:stale.to_str().unwrap().into(),..q})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(!stale.exists());assert_unchanged(&before,p);assert_eq!(std::fs::read(&path).unwrap(),bytes);
     }
 }

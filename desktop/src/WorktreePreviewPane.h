@@ -38,6 +38,8 @@ public:
     using Cancel = std::function<void(quint64)>;
     using BatchRequest = std::function<void(const QVector<QByteArray> &, quint64)>;
     using OpenStaged = std::function<void(const QByteArray &)>;
+    using RawReadRequest = std::function<void(const Selection &)>;
+    void setRawReadRequest(RawReadRequest);
     using StageRequest = std::function<void(const Selection &,quint64,int,const QVector<WorktreePreviewModel::Edit>&)>;
     void setStageRequest(StageRequest);
     bool stageGenerationMatches(const Selection&,quint64) const;
@@ -99,7 +101,7 @@ private:
     int excluded_ = 0;
     int untrackedCount_ = -1;
     QTableView *diff_;
-    QPushButton *openTracked_;
+    QPushButton *openTracked_, *rawRead_;
     QLabel *file_;
     QLabel *status_;
     QPushButton *next_;
@@ -115,6 +117,7 @@ private:
     QVector<QByteArray> selectedKeys_, batchKeys_;
     int batchLimit_ = 0, restrictedCount_ = 0;
     bool selectedStaged_ = false;
+    RawReadRequest rawReadRequest_;
     StageRequest stageRequest_;
     bool stagePending_=false,stageConsumed_=false;
     Request request_;

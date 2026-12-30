@@ -38,8 +38,12 @@ fn no_locks(s:&Source)->Result<()>{
         if !matches!(fs::symlink_metadata(s.root.join(p)),Err(e)if e.kind()==std::io::ErrorKind::NotFound){return Err(unverified());}
     }Ok(())
 }
-fn first_anchor(root:&Path,c:&Cancel)->Result<(Enrollment,Native,Store,Ledger,fc::Receipt)>{
-    let e=Enrollment::open(root)?;let n=Native{exe:root.join("pinned-git"),home:root.join("home")};n.attest()?;no_locks(&e.source)?;
+fn first_anchor(root:&Path,c:&Cancel)->Result<(Enrollment,Native,Store,Ledger,fc::Receipt)>{first_anchor_at(root,b"ref: refs/heads/main\n",c)}
+fn first_anchor_at(root:&Path,head:&[u8],c:&Cancel)->Result<(Enrollment,Native,Store,Ledger,fc::Receipt)>{
+    let e=Enrollment::open_at(root,head)?;first_anchor_enrolled(root,e,c)
+}
+fn first_anchor_enrolled(root:&Path,e:Enrollment,c:&Cancel)->Result<(Enrollment,Native,Store,Ledger,fc::Receipt)>{
+    let n=Native{exe:root.join("pinned-git"),home:root.join("home")};n.attest()?;no_locks(&e.source)?;
     let v=root.join("vault");let store=Store::open(&v,&[&e.source.root],e.registration).map_err(|_|unverified())?;
     let ledger=Ledger::open_private(&v.join("tasks.sqlite")).map_err(|_|unverified())?;
     let mut b=Vec::new();store.read(e.records.receipt,||*c.borrow()).map_err(|_|unverified())?.read_to_end(&mut b).map_err(|_|unverified())?;
@@ -75,7 +79,7 @@ impl StageRecords{
         Ok(Self{registration,records:Records{backup:record(Kind::Backup,plan)?,receipt:record(Kind::Receipt,plan)?},raw:record(Kind::Backup,raw_id(plan))?})
     }
 }
-pub struct StageSession{id:String,native:Native,source:Source,_anchor:Store,store:Store,ledger:Option<Ledger>,records:Records,
+pub struct StageSession{id:String,native:Native,source:Source,_anchor:Vec<Store>,store:Store,ledger:Option<Ledger>,records:Records,
     raw_record:RecordSpec,receipt:bs::Receipt,prepared:Option<bs::Prepared>,candidate:bs::Candidate,index:Vec<u8>,bytes:Vec<u8>,challenge:[u8;32],generation:u64,task:Option<i64>}
 struct Publisher<'a>{s:&'a StageSession,lease:IndexLease,cancel:Cancel,before:Key}
 impl bs::LockedStage for Publisher<'_>{
@@ -171,7 +175,7 @@ impl StageSession{
         response.plan_id=plan.0.to_vec();response.receipt_digest=receipt.digest.0.to_vec();response.challenge=challenge.to_vec();
         response.candidate_oid=String::from_utf8(candidate.oid.clone()).map_err(|_|unverified())?;response.selected_edits=selected.len() as u32;
         response.independently_restored=true;
-        Ok((response,Some(Self{id:q.workspace_id,native:n,source:e.source,_anchor:anchor,store,ledger:Some(ledger),records,raw_record,receipt:r,prepared:Some(prepared),candidate,index,bytes,challenge,generation,task:None})))
+        Ok((response,Some(Self{id:q.workspace_id,native:n,source:e.source,_anchor:vec![anchor],store,ledger:Some(ledger),records,raw_record,receipt:r,prepared:Some(prepared),candidate,index,bytes,challenge,generation,task:None})))
     }
     pub async fn confirm(self,q:pb::OwnedChangeConfirmRequest,generation:u64,c:Cancel)->(Result<pb::OwnedChangeStatus>,Self){
         tokio::task::spawn_blocking(move||{let mut s=self;let result=s.confirm_sync(q,generation,c);(result,s)}).await.expect("owned stage stopped; no replay")
@@ -219,7 +223,7 @@ fn stage_anchor(root:&Path,e:&Enrollment,c:&Cancel)->Result<(Store,bs::Receipt)>
     Ok((store,r))
 }
 struct CommitSession{
-    id:String,native:Native,source:Source,_first_anchor:Store,_stage_anchor:Store,store:Store,ledger:Option<Ledger>,
+    id:String,native:Native,source:Source,_first_anchor:Store,_stage_anchor:Store,_additional_anchors:Vec<Store>,store:Store,ledger:Option<Ledger>,
     records:Records,raw_record:RecordSpec,receipt:bc::Receipt,prepared:Option<bc::Prepared>,old:CommitStamp,candidate:CommitStamp,raw:Vec<u8>,pack:Vec<u8>,
     challenge:[u8;32],generation:u64,task:Option<i64>,
 }
@@ -314,7 +318,7 @@ impl CommitSession{
         let response=pb::OwnedChangePlan{workspace_id:q.workspace_id.clone(),worktree_unchanged:true,plan_id:plan.0.to_vec(),
             receipt_digest:receipt.digest.0.to_vec(),challenge:challenge.to_vec(),candidate_oid:next,independently_restored:true,
             expected_old_oid:old_oid,tree_oid:tree,commit:true,..Default::default()};
-        Ok((response,Self{id:q.workspace_id,native:n,source:e.source,_first_anchor:first,_stage_anchor:stage,store,ledger:Some(ledger),records,raw_record,
+        Ok((response,Self{id:q.workspace_id,native:n,source:e.source,_first_anchor:first,_stage_anchor:stage,_additional_anchors:Vec::new(),store,ledger:Some(ledger),records,raw_record,
             receipt:r,prepared:Some(prepared),old,candidate,raw,pack,challenge,generation,task:None}))
     }
     fn confirm_sync(&mut self,q:pb::OwnedChangeConfirmRequest,generation:u64,c:Cancel)->Result<pb::OwnedChangeStatus>{
@@ -362,3 +366,6 @@ impl ChangeSession{
 }
 
 pub mod branch { include!("owned_branch.rs"); }
+pub mod nav { include!("owned_nav.rs"); }
+
+pub mod revert { include!("owned_revert.rs"); }

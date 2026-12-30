@@ -10,6 +10,7 @@ pub const MANIFEST_MAX: usize = 4 * 1024 * 1024;
 pub const ENTRIES_MAX: usize = 10_000;
 pub const BLOB_MAX: u64 = 4 * 1024 * 1024;
 pub const BUNDLE_MAX: u64 = 128 * 1024 * 1024;
+pub const RAW_INDEX_MAX: u64 = 32 * 1024 * 1024;
 pub const TOTAL_MAX: u64 = 256 * 1024 * 1024;
 /// Separate, strict profile for a truly unborn repository with no refs/history.
 pub const UNBORN_VERSION: u32 = 2;
@@ -99,6 +100,9 @@ pub struct Manifest {
     pub worktree: Vec<WorktreeEntry>,
     #[prost(message,optional,tag="13")]
     pub bundle: Option<ContentRef>,
+    /// Optional exact physical index bytes; only the durable bounded v1 collector uses this.
+    #[prost(message,optional,tag="14")]
+    pub raw_index: Option<ContentRef>,
 }
 
 /// A manifest digest and byte verification report only. This is deliberately
@@ -197,13 +201,14 @@ impl Manifest {
         let bundle=self.bundle.as_ref().ok_or(Error::Invalid)?;
         if bundle.length==0 { return Err(Error::Invalid); }
         register(&mut objects,&mut total,bundle,BUNDLE_MAX)?;
+        if let Some(raw)=&self.raw_index{if raw.length<12{return Err(Error::Invalid);}register(&mut objects,&mut total,raw,RAW_INDEX_MAX)?;}
         Ok((objects,total))
     }
     /// Canonical logical catalog for comparing independently rebuilt layers.
     /// A catalog has no transaction binding or bundle and is not a backup.
     pub(crate) fn encode_layers(&self)->Result<Vec<u8>,Error> {
         if !self.repository_key.is_empty() || !self.plan_key.is_empty() ||
-            !self.fingerprint.is_empty() || self.bundle.is_some() { return Err(Error::Invalid); }
+            !self.fingerprint.is_empty() || self.bundle.is_some() || self.raw_index.is_some() { return Err(Error::Invalid); }
         self.layer_objects()?;
         Ok(self.encode_to_vec())
     }
@@ -219,7 +224,7 @@ impl Manifest {
             // No synthetic zero OID, detached unborn HEAD, other refs or
             // optional history bundle. Those are separate unsupported profiles.
             if !self.head_oid.is_empty()||!self.target_oid.is_empty()||!reference(&self.head_ref)||
-                !self.refs.is_empty()||self.bundle.is_some(){return Err(Error::Invalid);}
+                !self.refs.is_empty()||self.bundle.is_some()||self.raw_index.is_some(){return Err(Error::Invalid);}
             if self.index.iter().any(|e|!matches!(e.mode,0o100644|0o100755))||
                 self.worktree.iter().any(|e|!matches!(e.kind(),EntryKind::Regular|EntryKind::Directory)){
                 return Err(Error::Unsupported);
@@ -361,7 +366,7 @@ mod tests {
             worktree:vec![WorktreeEntry{path_key:b"dir".to_vec(),kind:EntryKind::Directory as i32,mode:0o755,content:None},
                 WorktreeEntry{path_key:b"dir/link".to_vec(),kind:EntryKind::Symlink as i32,mode:0o777,content:Some(content(b"../file"))},
                 WorktreeEntry{path_key:b"file".to_vec(),kind:EntryKind::Regular as i32,mode:0o644,content:Some(content(b"worktree"))}],
-            bundle:Some(content(b"fixture bundle bytes -- not a real Git bundle"))}
+            bundle:Some(content(b"fixture bundle bytes -- not a real Git bundle")),raw_index:None}
     }
     #[test]
     fn canonical_manifest_and_bounded_digest_streams() {

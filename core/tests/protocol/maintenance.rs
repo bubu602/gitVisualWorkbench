@@ -598,3 +598,71 @@ fn commit_ignore_actual_rules_tracked_and_negation_both_formats(){
         assert_eq!(before,snapshot(dir));
     }
 }
+#[test]
+fn ignore_editor_actual_private_unborn_save_stage_and_stale_both_formats(){
+    use gitdock_core::pb::{IgnoreEditorOpenQuery,IgnoreEditorPreviewQuery,IgnoreEditorSaveQuery,IgnoreEditorAdvanceQuery,IgnoreEditorTarget as T};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();let before=snapshot(dir);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let open=||Action::IgnoreEditorOpen(IgnoreEditorOpenQuery{tree_id:repo.tree_id.clone()});
+        let Reply::IgnoreEditorOpen(initial)=c.call(open())else{panic!("editor")};
+        assert!(initial.unborn&&initial.tracked_paths==["local.properties"]);
+        let shared=b"/local.properties\n/target/\n!README.md\n# keep spaces  \n".to_vec();
+        let make=|s:&gitdock_core::pb::IgnoreEditorState,target:T,rules:Vec<u8>,stage_shared,stage_readme|IgnoreEditorPreviewQuery{
+            tree_id:repo.tree_id.clone(),session_id:s.session_id.clone(),snapshot:s.snapshot.clone(),target:target as i32,rules,stage_shared,stage_readme};
+        let q=make(&initial,T::Shared,shared.clone(),true,true);
+        let Reply::IgnoreEditorPreview(preview)=c.call(Action::IgnoreEditorPreview(q.clone()))else{panic!("preview")};
+        assert!(preview.hits.iter().any(|h|h.path=="local.properties"&&h.tracked&&h.ignored_by_rule&&h.line==1&&h.source==".gitignore"));
+        assert!(preview.hits.iter().any(|h|h.path=="target/build.tmp"&&!h.tracked&&h.ignored_by_rule&&h.line==2));
+        let Reply::IgnoreEditorAdvance(changed)=c.call(Action::IgnoreEditorAdvance(IgnoreEditorAdvanceQuery{tree_id:repo.tree_id.clone(),session_id:initial.session_id.clone(),snapshot:initial.snapshot.clone()}))else{panic!("external fixture advance")};
+        assert!(changed.tracked_paths.contains(&"notes.txt".to_owned())&&changed.snapshot!=initial.snapshot);
+        assert!(matches!(c.call(Action::IgnoreEditorSave(IgnoreEditorSaveQuery{input:Some(q),plan_digest:preview.plan_digest})),Reply::Failure(_)));
+        let q=make(&changed,T::Shared,shared.clone(),true,true);
+        let Reply::IgnoreEditorPreview(preview)=c.call(Action::IgnoreEditorPreview(q.clone()))else{panic!("fresh preview")};
+        let Reply::IgnoreEditorSave(saved)=c.call(Action::IgnoreEditorSave(IgnoreEditorSaveQuery{input:Some(q),plan_digest:preview.plan_digest}))else{panic!("save")};
+        assert!(saved.saved&&saved.rule_staged&&saved.readme_staged);let state=saved.state.unwrap();
+        assert_eq!(state.shared_rules,shared);assert_eq!(state.tracked_paths,[".gitignore","README.md","local.properties","notes.txt"]);
+        let local=b"/notes.txt\n".to_vec();
+        assert!(matches!(c.call(Action::IgnoreEditorPreview(make(&state,T::Local,local.clone(),true,false))),Reply::Failure(_)));
+        let q=make(&state,T::Local,local.clone(),false,false);
+        let Reply::IgnoreEditorPreview(preview)=c.call(Action::IgnoreEditorPreview(q.clone()))else{panic!("local preview")};
+        assert!(preview.hits.iter().any(|h|h.path=="notes.txt"&&h.tracked&&h.ignored_by_rule&&h.source==".git/info/exclude"));
+        let Reply::IgnoreEditorSave(saved)=c.call(Action::IgnoreEditorSave(IgnoreEditorSaveQuery{input:Some(q),plan_digest:preview.plan_digest}))else{panic!("local save")};
+        assert!(saved.saved&&!saved.rule_staged&&!saved.readme_staged);let after=saved.state.unwrap();
+        assert_eq!(after.local_rules,local);assert_eq!(after.shared_rules,shared);assert_eq!(after.index_digest,state.index_digest);
+        assert_eq!(before,snapshot(dir));
+        // Actual partial save: an ignored untracked README is not force-staged.
+        let mut c=Client::new();c.hello();let Reply::Repository(_)=c.open(dir,true)else{panic!("open second")};
+        let Reply::IgnoreEditorOpen(s)=c.call(open())else{panic!("fresh editor")};let q=make(&s,T::Shared,b"/README.md\n".to_vec(),true,true);
+        let Reply::IgnoreEditorPreview(p)=c.call(Action::IgnoreEditorPreview(q.clone()))else{panic!("partial preview")};
+        let Reply::IgnoreEditorSave(v)=c.call(Action::IgnoreEditorSave(IgnoreEditorSaveQuery{input:Some(q),plan_digest:p.plan_digest}))else{panic!("partial save")};
+        assert!(v.saved&&v.rule_staged&&!v.readme_staged&&!v.state.unwrap().tracked_paths.contains(&"README.md".into()));assert_eq!(before,snapshot(dir));
+    }
+}
+#[test]
+fn undo_actual_revert_preview_remote_tracking_and_backup_evidence_both_formats(){
+    use gitdock_core::pb::{UndoPreflightQuery,UndoSourceKind as K,UndoBackupQuery,FileOperationPlanQuery,FileOperationKind as F,FileOperationBackupQuery};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::write(dir.join("focus.txt"),b"base\n").unwrap();git(dir,&["add","focus.txt"]);git(dir,&["commit","-qm","base"]);let base=oid(dir);
+        std::fs::write(dir.join("focus.txt"),b"changed\n").unwrap();git(dir,&["commit","-qam","selected"]);let head=oid(dir);
+        git(dir,&["update-ref","refs/remotes/origin/main",&head]);let before=snapshot(dir);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let query=|expected_digest:String|Action::UndoPreflight(UndoPreflightQuery{tree_id:repo.tree_id.clone(),kind:K::Commit as i32,head_oid:head.clone(),commit_oid:head.clone(),expected_digest});
+        let Reply::UndoPreflight(v)=c.call(query(String::new()))else{panic!("undo")};
+        assert_eq!(v.local_remote_containing_count,1);assert!(!v.publication_verified&&v.preview_available&&v.digest.len()==64);
+        let preview=v.preview.unwrap();assert_eq!(preview.commit_oid,head);assert_eq!(preview.parent_oid,base);assert_eq!(preview.total,1);
+        assert_eq!(before,snapshot(dir));
+        let Reply::UndoPreflight(repeat)=c.call(query(v.digest.clone()))else{panic!("repeat")};assert_eq!(repeat.digest,v.digest);
+        git(dir,&["update-ref","refs/remotes/origin/main",&base]);let after=snapshot(dir);
+        assert!(matches!(c.call(query(v.digest)),Reply::Failure(_)));
+        let Reply::UndoPreflight(fresh)=c.call(query(String::new()))else{panic!("fresh")};assert_eq!(fresh.local_remote_containing_count,0);
+        let missing=||Action::UndoPreflight(UndoPreflightQuery{tree_id:repo.tree_id.clone(),kind:K::NoVersion as i32,..Default::default()});
+        let Reply::UndoPreflight(no)=c.call(missing())else{panic!("no version")};assert!(!no.preview_available&&no.preview.is_none()&&no.verified_generated_backups==0);
+        let Reply::FileOperationPlan(p)=c.call(Action::FileOperationPlan(FileOperationPlanQuery{tree_id:repo.tree_id.clone(),kind:F::Restore as i32,..Default::default()}))else{panic!("file plan")};
+        let Reply::FileOperationBackup(b)=c.call(Action::FileOperationBackup(FileOperationBackupQuery{tree_id:repo.tree_id.clone(),session_id:p.session_id,snapshot:p.snapshot}))else{panic!("generated backup")};
+        let Reply::UndoBackup(inv)=c.call(Action::UndoBackup(UndoBackupQuery{tree_id:repo.tree_id.clone()}))else{panic!("inventory")};
+        assert!(!inv.ordinary_backup_known&&inv.rows.len()==1&&inv.rows[0].verified&&inv.rows[0].id==b.backup_id&&inv.rows[0].sha256==b.sha256);
+        let Reply::UndoPreflight(no)=c.call(missing())else{panic!("no version with practice backup")};assert!(!no.preview_available&&no.verified_generated_backups==1);
+        assert_eq!(after,snapshot(dir));
+    }
+}

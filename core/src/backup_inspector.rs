@@ -54,7 +54,7 @@ fn inspect(input:&pb::BackupInspectQuery,cancel:&Cancel)->Result<Checked>{
         manifest_version:m.version,object_format:object_format.into(),ref_count:m.refs.len() as u32,index_count:m.index.len() as u32,
         worktree_count:m.worktree.len() as u32,worktree_file_count:m.worktree.iter().filter(|e|e.kind()==crate::backup_manifest::EntryKind::Regular).count() as u32,
         unique_content_count:verified.unique_objects as u32,verified_content_bytes:verified.total_bytes,
-        history_bundle_present:m.bundle.is_some(),independent_restore_proven:false,source_match_proven:false},
+        history_bundle_present:m.bundle.is_some(),independent_restore_proven:false,source_match_proven:false,raw_index_present:m.raw_index.is_some()},
         refs:m.refs.iter().map(|r|r.name.clone()).collect()})
 }
 pub(crate) fn verify(q:&pb::BackupInspectQuery,cancel:&Cancel)->Result<pb::BackupInspection>{Ok(inspect(q,cancel)?.report)}

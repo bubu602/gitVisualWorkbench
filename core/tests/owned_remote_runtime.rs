@@ -29,6 +29,32 @@ mod linux {
         fn lose(mut self){let _=self.0.kill();let _=self.0.wait();}
     }
     impl Drop for Client{fn drop(&mut self){self.0.stdin.take();let _=self.0.kill();let _=self.0.wait();}}
+    #[test]
+    fn generated_receive_pack_policy_and_stale_tip_are_observed_in_both_formats(){
+        let executable=exe();let pin=option_env!("GITDOCK_OWNED_GIT_SHA256").unwrap_or("");
+        let mut c=Client::new(&executable);
+        let request=|format:&str,explicitly_create_fixture|Action::OwnedPolicyProbe(pb::OwnedPolicyProbe{object_format:format.into(),explicitly_create_fixture});
+        assert!(matches!(c.call(2,request("sha1",false)),Reply::Failure(_)));
+        assert!(matches!(c.call(2,request("sha512",true)),Reply::Failure(_)));
+        if pin.is_empty()||pin!=hash(&executable){
+            assert!(matches!(c.call(3,request("sha1",true)),Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32));
+            assert!(std::env::var_os("GITDOCK_REQUIRE_PINNED_OWNED_TEST").is_none());return;
+        }
+        for format in ["sha1","sha256"]{
+            let result=c.call(4,request(format,true));
+            let Reply::OwnedPolicyObservation(o)=result else{panic!("generated policy probe: {result:?}")};
+            assert_eq!(o.object_format,format);
+            assert!(o.initial_transfer_verified&&o.fast_forward_verified&&o.non_fast_forward_rejected&&o.stale_expected_tip_rejected&&o.source_unchanged_during_attempts&&o.new_branch_absent_verified);
+            assert!(!o.external_auth_verified);assert_eq!(o.observed_tip,o.advanced_tip);assert_ne!(o.reviewed_tip,o.advanced_tip);assert_ne!(o.divergent_candidate,o.advanced_tip);
+            assert_eq!(o.new_branch_preview,"refs/heads/gitdock-review");
+        }
+        let ordinary=tempfile::tempdir().unwrap();
+        git(&executable,ordinary.path(),&["init","-q","-b","main"]);
+        let ordinary_config=fs::read(ordinary.path().join(".git/config")).unwrap();
+        assert!(matches!(c.call(5,Action::Open(pb::Open{directory:ordinary.path().to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+        assert!(matches!(c.call(6,request("sha1",true)),Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32));
+        assert_eq!(fs::read(ordinary.path().join(".git/config")).unwrap(),ordinary_config);c.finish();
+    }
     struct Fixture(PathBuf);
     impl Fixture{
         fn new(p:&pb::OwnedRemotePlan)->Self{

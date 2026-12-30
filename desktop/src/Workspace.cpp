@@ -3,6 +3,10 @@
 #include "WorkspaceInventory.h"
 
 #include <QListWidget>
+#include <QDialog>
+#include <QMessageBox>
+#include <QVBoxLayout>
+#include <QHeaderView>
 #include <QSignalBlocker>
 #include <QLabel>
 #include <QPushButton>
@@ -204,6 +208,15 @@ void MainWindow::showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 
         std::move(request), std::move(cancel), inventory->omitted, focusKey, includeUntracked,
         int(list.status_limit()), std::move(batch),
         [this](const QByteArray &key) { openInventoryStaged(key); })) return invalid();
+    if(list.raw_selected_available()&&!list.preview_available()){
+        worktreePane_->setRawReadRequest([this](const Pane::Selection &selection){
+            if(active_||!hasRepo_||pages_->currentWidget()!=worktreePage_)return;
+            gitdock::v1::Request r;auto *q=r.mutable_raw_worktree_prepare();
+            q->set_tree_id(selection.treeId.toStdString());q->set_staged_snapshot_id(selection.stagedSnapshotId.toStdString());q->set_path_key(selection.pathKey.toStdString());
+            if(!rawSelectionMatches(*q)){setStatus(tr("所选索引路径已变化，未读取。"));return;}
+            queue({Kind::RawWorktreePrepare,std::move(r)});
+        });
+    }
     if(list.preview_available()){
         worktreePane_->setStageRequest([this,inventoryId](const Pane::Selection &selection,quint64 generation,int total,const QVector<Model::Edit>&edits){
             if(active_||pages_->currentWidget()!=worktreePage_||!hasRepo_||
@@ -218,8 +231,8 @@ void MainWindow::showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 
         });
     }
     const auto yesNo=[this](bool value){return value?tr("可用"):tr("不可用");};
-    observedCapabilities_=tr("工作树预览：%1；未跟踪清单：%2；批量状态上限：%3。")
-        .arg(yesNo(list.preview_available()),yesNo(list.untracked_available())).arg(list.status_limit());
+    observedCapabilities_=tr("标准工作树预览：%1；未跟踪清单：%2；批量状态上限：%3；独立原始字节比较入口：%4。")
+        .arg(yesNo(list.preview_available()),yesNo(list.untracked_available())).arg(list.status_limit()).arg(yesNo(list.raw_selected_available()));
     auto view = std::exchange(workspaceView_, std::nullopt);
     if (view && view->treeId.toStdString() == list.tree_id()) {
         using Target = Pane::ViewState::Target;
@@ -359,4 +372,73 @@ void MainWindow::worktreeFailure(const Job &job, const gitdock::v1::Failure &fai
         const auto &q = job.request.worktree_preview();
         worktreePane_->fail(q.selection_id(), int(q.offset()), error);
     }
+}
+
+bool MainWindow::rawSelectionMatches(const gitdock::v1::RawWorktreePrepareQuery &q) const{
+    if(!hasRepo_||pages_->currentWidget()!=worktreePage_||q.tree_id()!=repo_.tree_id()||
+       q.staged_snapshot_id()!=stagedList_.snapshot_id()||!worktreePane_->hasInventory(QByteArray::fromStdString(q.tree_id()),QByteArray::fromStdString(q.staged_snapshot_id())))return false;
+    const auto selected=worktreePane_->viewState().selected;
+    const auto path=QByteArray::fromStdString(q.path_key());
+    if(selected.size()!=1||selected.first()!=path||path.isEmpty())return false;
+    // The user must be able to inspect the exact selected path before
+    // consent. Never authorize a lossy display-path approximation.
+    const QString shown=QString::fromUtf8(path);
+    if(shown.toUtf8()!=path)return false;
+    for(const auto ch:shown)if(ch.category()==QChar::Other_Control||ch.category()==QChar::Other_Format)return false;
+    return true;
+}
+void MainWindow::showRawWorktreePlan(const gitdock::v1::RawWorktreePlan &plan,const gitdock::v1::RawWorktreePrepareQuery &q,quint64 id){
+    if(!plan.has_selection()||plan.selection().SerializeAsString()!=q.SerializeAsString()||
+       plan.plan_id()!=id||!plan.raw_only()||plan.max_rows()!=200||plan.index_oid().size()!=(repo_.object_format()=="sha256"?64u:40u)||plan.index_oid().find_first_not_of("0123456789abcdef")!=std::string::npos){offline(tr("原始字节比较预检响应与所选路径不一致。"));return;}
+    auto reply=[&](bool confirm){
+        if(active_)return;
+        gitdock::v1::Request request;auto *read=request.mutable_raw_worktree_read();
+        *read->mutable_selection()=q;read->set_plan_id(plan.plan_id());read->set_confirm_raw_read(confirm);
+        queue({Kind::RawWorktreeRead,std::move(request)});
+    };
+    if(!rawSelectionMatches(q)){reply(false);return;}
+    const auto path=QString::fromUtf8(QByteArray::fromStdString(q.path_key()));
+    QMessageBox prompt(QMessageBox::Question,tr("授权读取单个已跟踪文件"),
+        tr("仓库：%1\n确切路径：%2\n索引对象：%3\n\n只读取此文件并与已核对的索引 blob 比较原始字节。未证明全局/系统转换规则等价，不代表 Git 工作树状态，也不提供暂存或写入权限。仅展示最多 200 个脱敏差异行。")
+            .arg(QString::fromStdString(repo_.root()),path,QString::fromStdString(plan.index_oid())),
+        QMessageBox::Yes|QMessageBox::Cancel,this);
+    prompt.setObjectName("rawWorktreeConsent");prompt.setTextFormat(Qt::PlainText);prompt.setDefaultButton(QMessageBox::Cancel);
+    auto *accept=prompt.button(QMessageBox::Yes);if(accept)accept->setText(tr("授权仅此文件的原始字节读取"));
+    const auto decision=prompt.exec();reply(decision==QMessageBox::Yes&&rawSelectionMatches(q));
+}
+void MainWindow::showRawWorktreeRead(const gitdock::v1::RawWorktreeRead &result,const gitdock::v1::RawWorktreeReadQuery &q){
+    using namespace gitdock::v1;
+    if(!q.confirm_raw_read()||!q.has_selection()||!result.has_selection()||result.selection().SerializeAsString()!=q.selection().SerializeAsString()||
+       result.plan_id()!=q.plan_id()||!result.raw_only()||result.lines_size()>200||result.total_rows()>20000||result.total_rows()<uint32_t(result.lines_size())||
+       result.truncated()!=(result.total_rows()>uint32_t(result.lines_size()))||(result.disposition()==WORKTREE_TEXT)!=(result.total_rows()>0)){
+        offline(tr("原始字节比较响应格式不一致。"));return;}
+    if(!rawSelectionMatches(q.selection())){setStatus(tr("原始字节结果属于旧选择，未展示。"));return;}
+    QString state;
+    switch(result.disposition()){
+    case WORKTREE_TEXT:state=tr("原始字节行差异：%1 行").arg(result.total_rows());break;
+    case WORKTREE_EQUAL_BYTES:state=tr("两份原始字节一致；不代表 Git 干净。");break;
+    case WORKTREE_MISSING_OR_UNRESOLVED:state=tr("文件缺失或无法解析；不代表 Git 删除。");break;
+    case WORKTREE_MODE_UNVERIFIED:state=tr("文件模式未能核对；不显示内容。");break;
+    case WORKTREE_BINARY:state=tr("二进制或非文本；不显示内容。");break;
+    case WORKTREE_LINE_LIMIT:state=tr("行超过比较预算；不显示内容。");break;
+    default:offline(tr("未知原始字节比较状态"));return;
+    }
+    QDialog d(this);d.setWindowTitle(tr("所选文件原始字节比较（非 Git 状态）"));d.resize(1000,620);auto *l=new QVBoxLayout(&d);
+    auto *summary=new QLabel(tr("仓库：%1\n路径：%2\n%3%4\n未核对全局/系统转换；不代表 Git 状态，不形成写入选区。")
+        .arg(QString::fromStdString(repo_.root()),QString::fromUtf8(QByteArray::fromStdString(q.selection().path_key())),state,result.truncated()?tr("（仅前 200 行；其余未展示）"):QString()));
+    summary->setObjectName("rawWorktreeResult");summary->setWordWrap(true);summary->setTextFormat(Qt::PlainText);l->addWidget(summary);
+    auto *table=new QTableWidget(result.lines_size(),4);table->setObjectName("rawWorktreeRows");table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setHorizontalHeaderLabels({tr("侧"),tr("原行号"),tr("行尾"),tr("脱敏原始字节行")});table->horizontalHeader()->setSectionResizeMode(3,QHeaderView::Stretch);l->addWidget(table,1);
+    for(int i=0;i<result.lines_size();i++){
+        const auto &row=result.lines(i);
+        if(!row.source_line()||row.source_line()>100000||row.display_text().size()>1024||
+           (row.kind()!=PREVIEW_TEXT&&row.kind()!=PREVIEW_MASKED&&row.kind()!=PREVIEW_NON_UTF8)||
+           (row.kind()!=PREVIEW_TEXT&&!row.display_text().empty())){offline(tr("原始字节行格式不一致。"));return;}
+        table->setItem(i,0,new QTableWidgetItem(row.added()?"+":"−"));table->setItem(i,1,new QTableWidgetItem(QString::number(row.source_line())));
+        QString value=row.kind()==PREVIEW_MASKED?tr("[敏感内容已隐藏]"):row.kind()==PREVIEW_NON_UTF8?tr("[非 UTF-8 内容未展示]"):QString::fromStdString(row.display_text());
+        const auto ending=row.ending()==PREVIEW_LF?QStringLiteral("LF"):row.ending()==PREVIEW_CRLF?QStringLiteral("CRLF"):row.ending()==PREVIEW_NO_FINAL_NEWLINE?tr("无末尾换行"):QString();
+        if(ending.isEmpty()){offline(tr("原始字节行尾格式不一致。"));return;}
+        table->setItem(i,2,new QTableWidgetItem(ending));if(row.truncated())value+=tr("（截断）");if(row.escaped_controls())value+=tr("（控制字符已转义）");table->setItem(i,3,new QTableWidgetItem(value));
+    }
+    auto *close=new QPushButton(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);d.exec();
 }

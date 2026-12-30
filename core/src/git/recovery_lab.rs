@@ -257,3 +257,22 @@ impl Git{
         Ok(v)
     }
 }
+
+impl Lab{
+    /// Readability/digest observation only: earlier practice backups may have
+    /// been created against different snapshots, and this session does not
+    /// persist the original snapshot alongside every backup.
+    pub(super) fn undo_evidence(&self)->Result<Vec<crate::pb::UndoBackupEvidence>>{
+        let mut rows=Vec::new();
+        for item in std::fs::read_dir(self.cache.path()).map_err(|_|failed())?{
+            let entry=item.map_err(|_|failed())?;let name=entry.file_name();let Some(name)=name.to_str()else{return Err(failed())};
+            if let Some(id)=name.strip_prefix("backup-"){
+                if !is_oid(id,64)||rows.len()>=MAX_BACKUPS{return Err(unsupported());}
+                let raw=read(&entry.path(),MAX_FIXTURE)?.ok_or_else(failed)?;
+                rows.push(crate::pb::UndoBackupEvidence{scope:"generated-rebase-lab-readable".into(),id:id.into(),sha256:sha(&raw),bytes:raw.len() as u32,
+                    verified:false});
+            }
+        }
+        rows.sort_by(|a,b|a.id.cmp(&b.id));Ok(rows)
+    }
+}

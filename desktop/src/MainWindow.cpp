@@ -7,6 +7,7 @@
 #include "MainWindow.h"
 #include "OwnedFirstDialog.h"
 #include "OwnedRemoteDialog.h"
+#include "OwnedPolicyDialog.h"
 #include "OwnedUpstreamDialog.h"
 #include "WorktreePreviewPane.h"
 #include <QApplication>
@@ -200,6 +201,7 @@ void MainWindow::buildUi() {
     connect(connectionSecurity_,&QPushButton::clicked,this,&MainWindow::openConnectionSecurity);
     transportSecurity_=button(tr("传输组件安全诊断"));transportSecurity_->setObjectName("transportSecurityButton");side->addWidget(transportSecurity_);
     connect(transportSecurity_,&QPushButton::clicked,this,&MainWindow::openTransportSecurity);
+    privateAuth_=button(tr("远程认证失败（本机诊断）"));privateAuth_->setObjectName("privateAuthButton");side->addWidget(privateAuth_);connect(privateAuth_,&QPushButton::clicked,this,&MainWindow::openPrivateAuth);
     environment_=button(tr("环境与版本诊断"));side->addWidget(environment_);connect(environment_,&QPushButton::clicked,this,&MainWindow::showEnvironment);
     auto *audit=button(tr("任务与操作日志"));audit->setObjectName("taskAuditButton");side->addWidget(audit);
     connect(audit,&QPushButton::clicked,this,[this]{core_.taskAudit().showDialog(this,[this]{
@@ -217,11 +219,16 @@ void MainWindow::buildUi() {
     connect(ownedFirst,&QPushButton::clicked,this,[this]{showOwnedFirstDialog(this,gitPath_);});
     auto *ownedRemote=button(tr("应用自有本地远端演练"));ownedRemote->setObjectName("ownedRemoteEntry");side->addWidget(ownedRemote);
     connect(ownedRemote,&QPushButton::clicked,this,[this]{showOwnedRemoteDialog(this,gitPath_,&core_.taskAudit(),QString(),QString(),false);});
+    auto *ownedPolicy=button(tr("本地接收策略与版本变化"));ownedPolicy->setObjectName("ownedPolicyEntry");side->addWidget(ownedPolicy);
+    connect(ownedPolicy,&QPushButton::clicked,this,[this]{showOwnedPolicyDialog(this,gitPath_);});
     auto *ownedUpstream=button(tr("自有本地跟踪核验"));ownedUpstream->setObjectName("ownedUpstreamEntry");side->addWidget(ownedUpstream);
     connect(ownedUpstream,&QPushButton::clicked,this,[this]{showOwnedUpstreamDialog(this,gitPath_,{},{});});
     repoOverview_=button(tr("仓库结构"));repoOverview_->setObjectName("repositoryStructure");side->addWidget(repoOverview_);connect(repoOverview_,&QPushButton::clicked,this,&MainWindow::showRepositoryOverview);
     patchMailTools_=button(tr("本地补丁与邮件"));side->addWidget(patchMailTools_);connect(patchMailTools_,&QPushButton::clicked,this,&MainWindow::openPatchMailTools);
+    auto *advanced=button(tr("高级参数编辑"));advanced->setObjectName("advancedLogButton");side->addWidget(advanced);connect(advanced,&QPushButton::clicked,this,[this]{prepareAdvancedLog();});
+    auto *terminal=button(tr("仓库终端与输出（只读）"));terminal->setObjectName("terminalOutputButton");side->addWidget(terminal);connect(terminal,&QPushButton::clicked,this,[this]{showTerminalSessions();});
     auto *internal=button(tr("兼容与内部组件"));internal->setObjectName("internalComponentsButton");side->addWidget(internal);connect(internal,&QPushButton::clicked,this,&MainWindow::chooseInternalComponent);
+    privateClone_=button(tr("克隆仓库（私有本地）"));privateClone_->setObjectName("privateCloneButton");side->addWidget(privateClone_);connect(privateClone_,&QPushButton::clicked,this,&MainWindow::openPrivateClone);
     auto *addTree=button(tr("添加工作树（私有预检）"));addTree->setObjectName("worktreeAddReviewButton");side->addWidget(addTree);connect(addTree,&QPushButton::clicked,this,&MainWindow::prepareWorktreeAddReview);
     const QStringList localCollabNames={tr("子模块更新范围"),tr("稀疏检出范围"),tr("补全缺失内容（估算）"),tr("LFS 对象详情")};
     for(int i=0;i<localCollabNames.size();++i){auto *b=button(localCollabNames[i]);b->setObjectName(QStringLiteral("localCollaboration%1").arg(54+i));side->addWidget(b);connect(b,&QPushButton::clicked,this,[this,i]{prepareLocalCollaboration(54+i);});}
@@ -231,10 +238,14 @@ void MainWindow::buildUi() {
     connect(trackingGraph_,&QPushButton::clicked,this,[this]{queryFixedGraph(true);});
     connect(ancestorGraph_,&QPushButton::clicked,this,[this]{queryFixedGraph(false);});
     side->addWidget(label(tr("迁移与集成"),"section"));
+    ignoreEditor_=button(tr("编辑忽略规则 · 私有练习"));ignoreEditor_->setObjectName("ignoreEditorButton");side->addWidget(ignoreEditor_);connect(ignoreEditor_,&QPushButton::clicked,this,&MainWindow::queryIgnoreEditor);
+    undoPreflight_=button(tr("撤销操作 · 证据预检"));undoPreflight_->setObjectName("undoPreflightButton");side->addWidget(undoPreflight_);connect(undoPreflight_,&QPushButton::clicked,this,&MainWindow::queryUndoPreflight);
     fileOperation_=button(tr("文件与贮藏 · 私有练习"));fileOperation_->setObjectName("fileOperationButton");side->addWidget(fileOperation_);connect(fileOperation_,&QPushButton::clicked,this,[this]{queryFileOperation();});
     commitIgnore_=button(tr("提交忽略规则检查"));commitIgnore_->setObjectName("commitIgnoreButton");side->addWidget(commitIgnore_);connect(commitIgnore_,&QPushButton::clicked,this,&MainWindow::queryCommitIgnore);
     recoveryLive_=button(tr("未完成变基 · 现场核对"));recoveryLive_->setObjectName("recoveryLiveButton");side->addWidget(recoveryLive_);connect(recoveryLive_,&QPushButton::clicked,this,&MainWindow::queryRecoveryLive);
     recoveryLab_=button(tr("变基恢复 · 私有练习"));recoveryLab_->setObjectName("recoveryLabButton");side->addWidget(recoveryLab_);connect(recoveryLab_,&QPushButton::clicked,this,[this]{queryRecoveryLab();});
+    ordinaryFile_=button(tr("普通文件操作 · 只读预检"));ordinaryFile_->setObjectName("ordinaryFileButton");side->addWidget(ordinaryFile_);connect(ordinaryFile_,&QPushButton::clicked,this,[this]{queryOrdinaryFileKeys();});
+    ordinaryStash_=button(tr("普通贮藏 · 选择与预检"));ordinaryStash_->setObjectName("ordinaryStashButton");side->addWidget(ordinaryStash_);connect(ordinaryStash_,&QPushButton::clicked,this,&MainWindow::queryOrdinaryStashChoices);
     migrationBridge_=button(tr("迁移桥接预检"));migrationBridge_->setObjectName("migrationBridgeButton");side->addWidget(migrationBridge_);connect(migrationBridge_,&QPushButton::clicked,this,&MainWindow::prepareMigrationBridge);
     migrationQuilt_=button(tr("Quilt 补丁队列预检"));migrationQuilt_->setObjectName("migrationQuiltButton");side->addWidget(migrationQuilt_);connect(migrationQuilt_,&QPushButton::clicked,this,&MainWindow::prepareMigrationQuilt);
     migrationCvs_=button(tr("CVS 导出目标复核"));migrationCvs_->setObjectName("migrationCvsButton");side->addWidget(migrationCvs_);connect(migrationCvs_,&QPushButton::clicked,this,&MainWindow::prepareMigrationCvs);
@@ -550,6 +561,7 @@ void MainWindow::buildUi() {
     auto *protection=button(tr("分支保护预演"));protection->setObjectName("branchProtectionButton");side->addWidget(protection);connect(protection,&QPushButton::clicked,this,&MainWindow::openBranchProtection);
     branchCompare_=button(tr("比较本地分支"));side->addWidget(branchCompare_);
     connect(branchCompare_,&QPushButton::clicked,this,&MainWindow::compareBranches);
+    replayPlan_=button(tr("重放提交计划（只读）"));replayPlan_->setObjectName("replayPlanButton");side->addWidget(replayPlan_);connect(replayPlan_,&QPushButton::clicked,this,&MainWindow::startReplayPreview);
     remoteRefs_=button(tr("远程跟踪引用（本地）"));side->addWidget(remoteRefs_);
     tagList_=button(tr("标签"));side->addWidget(tagList_);
     connect(remoteRefs_,&QPushButton::clicked,this,[this]{browseRefs(gitdock::v1::REF_LIST_REMOTE_TRACKING);});
@@ -829,6 +841,7 @@ void MainWindow::buildUi() {
     detailTitle_=label(tr("请选择提交"),"title"); dr->addWidget(detailTitle_);
     detailMeta_=label(); dr->addWidget(detailMeta_);
     copyOid_=button(tr("复制完整对象标识")); dr->addWidget(copyOid_);
+    historyEditPreview_=button(tr("编辑提交历史 · 拆分预览"));historyEditPreview_->setObjectName("historyEditPreviewButton");dr->addWidget(historyEditPreview_);connect(historyEditPreview_,&QPushButton::clicked,this,&MainWindow::requestHistoryEditPreview);
     connect(copyOid_,&QPushButton::clicked,this,[this]{if(!detailOid_.isEmpty()) QApplication::clipboard()->setText(detailOid_);});
     replacements_=button(tr("对象替换映射（只读）"));replacements_->setObjectName("replacementOverviewButton");dr->addWidget(replacements_);
     connect(replacements_,&QPushButton::clicked,this,[this]{
@@ -1248,8 +1261,9 @@ void MainWindow::beginHello() {
     queue({Kind::Hello,std::move(request)});
 }
 void MainWindow::openTrusted(const QString &path) {
-    fileOperationState_.Clear();fileOperationOriginal_.Clear();recoveryLabSnapshot_.Clear();recoveryAutoPending_=false;recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;
-    rememberedSearch_.reset();if(path!=authorizedPath_){commitMessageDraft_.clear();mergeMessageDraft_.clear();mergeMessageTree_.clear();mergeMessageLeft_.clear();mergeMessageRight_.clear();}
+    ordinaryFileInput_.Clear();ordinaryStashOid_.clear();ordinaryApplySelected_=false;
+    ignoreEditorState_.Clear();ignoreEditorDraft_.Clear();fileOperationState_.Clear();fileOperationOriginal_.Clear();recoveryLabSnapshot_.Clear();recoveryAutoPending_=false;recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;
+    replaySelection_.reset();rememberedSearch_.reset();if(path!=authorizedPath_){commitMessageDraft_.clear();mergeMessageDraft_.clear();mergeMessageTree_.clear();mergeMessageLeft_.clear();mergeMessageRight_.clear();}
     hasRepo_=false;listedDetailOid_.clear();more_=false;offset_=0;indexId_=0;indexScope_.clear();repo_.Clear();model_.setBranchLabels({});model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
     repoName_->setText(tr("正在打开…"));branchName_->setText("—");
     pages_->setCurrentWidget(recentPage_);
@@ -1287,9 +1301,13 @@ void MainWindow::result(const gitdock::v1::Response &r) {
     const auto finished=std::move(*active_);
     const auto kind=finished.kind;active_.reset();cancelSent_=false;
     const bool current=r.generation()==generation_||(kind==Kind::OpenRelatedWorktree&&r.has_repository());
+    if(kind==Kind::AdvancedLog)recordAdvancedLog(finished,r);
+
     if(current) {
         if(r.has_failure()) {
             setStatus(qs(r.failure().message()));
+            if(kind==Kind::AdvancedLog&&hasRepo_&&finished.request.advanced_log().tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_&&!terminalDialogOpen_)
+                showTerminalSessions(finished.request.advanced_log().session_id());
             if(kind==Kind::RepositoryStructure&&pages_->currentWidget()==structurePage_)structureStatus_->setText(qs(r.failure().message()));
             if(kind==Kind::Hello) {handshaken_=false;pendingOpen_.clear();pendingInit_.reset();relocateFrom_.clear();}
             if(kind==Kind::Open) {relocateFrom_.clear();hasRepo_=false;repoName_->setText(tr("未打开仓库"));}
@@ -1299,6 +1317,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             }
             if(kind==Kind::Index) historyBanner_->setText(qs(r.failure().message()));
             if(kind==Kind::Detail) detailDirection_->setText(qs(r.failure().message()));
+            if(kind==Kind::HistoryEditPreview&&pages_->currentWidget()==historyPage_)QMessageBox::information(this,tr("拆分预览不可用"),qs(r.failure().message())+tr("。当前未更改任何引用；可使用分支比较中的交互式变基草稿。"));
+            if((kind==Kind::ReplayBasePreview||kind==Kind::ReplayRangePreview)&&pages_->currentWidget()==historyPage_)showReplayFailure(qs(r.failure().message()));
             if(kind==Kind::Staged) stagedBanner_->setText(qs(r.failure().message()));
             if(kind==Kind::CommitReview && pages_->currentWidget()==workspacePage_) {
                 stagedBanner_->setText(qs(r.failure().message())+tr("。草稿保留在本次会话内，请刷新暂存区后重试。"));
@@ -1326,6 +1346,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             }
         } else if(kind==Kind::EnrollmentPreflight&&r.has_enrollment_preflight()&&hasRepo_&&r.enrollment_preflight().tree_id()==repo_.tree_id()){
             showEnrollmentPreflight(r.enrollment_preflight());
+        } else if(kind==Kind::PrivateAuth&&r.has_private_auth()&&hasRepo_&&r.private_auth().tree_id()==repo_.tree_id()&&r.private_auth().tree_id()==finished.request.private_auth().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showPrivateAuth(r.private_auth());
         } else if(kind==Kind::TransportSecurity&&r.has_transport_security()&&hasRepo_&&
                   r.transport_security().tree_id()==repo_.tree_id()&&
                   r.transport_security().tree_id()==finished.request.transport_security().tree_id()&&
@@ -1337,6 +1359,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.connection_security().tree_id()==finished.request.connection_security().tree_id()&&
                   r.connection_security().kind()==finished.request.connection_security().kind()){
             if(pages_->currentWidget()==historyPage_)showConnectionSecurity(r.connection_security());
+        } else if(kind==Kind::RawWorktreePrepare&&r.has_raw_worktree_plan()){
+            showRawWorktreePlan(r.raw_worktree_plan(),finished.request.raw_worktree_prepare(),r.request_id());
+        } else if(kind==Kind::RawWorktreeRead&&r.has_raw_worktree_read()){
+            showRawWorktreeRead(r.raw_worktree_read(),finished.request.raw_worktree_read());
         } else if(kind==Kind::StageCandidate&&r.has_stage_candidate()&&pages_->currentWidget()==worktreePage_&&hasRepo_){
             showStageCandidate(r.stage_candidate(),finished.request.stage_candidate());
         } else if(kind==Kind::BackupInspect&&r.has_backup_inspect()&&hasRepo_&&
@@ -1364,6 +1390,21 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             showFixedGraph(finished.request,r);
         } else if(kind==Kind::MaintenanceSpace&&r.has_maintenance_space()&&r.maintenance_space().tree_id()==repo_.tree_id()&&r.maintenance_space().tree_id()==finished.request.maintenance_space().tree_id()){
             if(pages_->currentWidget()==historyPage_)showMaintenanceSpace(r.maintenance_space());
+        } else if((kind==Kind::IgnoreEditorOpen&&r.has_ignore_editor_open())||(kind==Kind::IgnoreEditorAdvance&&r.has_ignore_editor_advance())){
+            const auto &v=kind==Kind::IgnoreEditorOpen?r.ignore_editor_open():r.ignore_editor_advance();
+            const bool same=v.tree_id()==repo_.tree_id()&&!v.session_id().empty()&&!v.snapshot().empty()&&
+                (kind==Kind::IgnoreEditorOpen?v.tree_id()==finished.request.ignore_editor_open().tree_id():v.session_id()==finished.request.ignore_editor_advance().session_id());
+            if(same){if(ignoreEditorDraft_.session_id()!=v.session_id())ignoreEditorDraft_.Clear();ignoreEditorState_=v;if(pages_->currentWidget()==historyPage_)showIgnoreEditor(v);}
+        } else if(kind==Kind::IgnoreEditorPreview&&r.has_ignore_editor_preview()&&r.ignore_editor_preview().tree_id()==repo_.tree_id()&&r.ignore_editor_preview().session_id()==finished.request.ignore_editor_preview().session_id()&&r.ignore_editor_preview().snapshot()==finished.request.ignore_editor_preview().snapshot()&&r.ignore_editor_preview().target()==finished.request.ignore_editor_preview().target()){
+            ignoreEditorDraft_=finished.request.ignore_editor_preview();if(pages_->currentWidget()==historyPage_)showIgnoreEditorPreview(r.ignore_editor_preview());
+        } else if(kind==Kind::IgnoreEditorSave&&r.has_ignore_editor_save()&&r.ignore_editor_save().tree_id()==repo_.tree_id()&&r.ignore_editor_save().session_id()==finished.request.ignore_editor_save().input().session_id()&&r.ignore_editor_save().plan_digest()==finished.request.ignore_editor_save().plan_digest()&&r.ignore_editor_save().has_state()){
+            ignoreEditorState_=r.ignore_editor_save().state();ignoreEditorDraft_.Clear();if(pages_->currentWidget()==historyPage_)showIgnoreEditorSave(r.ignore_editor_save());
+        } else if(kind==Kind::UndoPreflight&&r.has_undo_preflight()&&r.undo_preflight().tree_id()==repo_.tree_id()&&r.undo_preflight().kind()==finished.request.undo_preflight().kind()&&r.undo_preflight().commit_oid()==finished.request.undo_preflight().commit_oid()&&r.undo_preflight().head_oid()==finished.request.undo_preflight().head_oid()){
+            const auto &v=r.undo_preflight();const auto &q=finished.request.undo_preflight();
+            if(pages_->currentWidget()==historyPage_){if(q.expected_digest().empty())showUndoPreflight(v);
+                else if(v.digest()==q.expected_digest()&&v.preview_available()&&v.has_preview()&&v.preview().head_oid()==repo_.head_oid())showCommitReplayPreview(v.preview(),true);}
+        } else if(kind==Kind::UndoBackup&&r.has_undo_backup()&&r.undo_backup().tree_id()==repo_.tree_id()&&r.undo_backup().tree_id()==finished.request.undo_backup().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showUndoBackup(r.undo_backup());
         } else if((kind==Kind::FileOperationPlan&&r.has_file_operation_plan())||(kind==Kind::FileOperationRead&&r.has_file_operation_read())||(kind==Kind::FileOperationExecute&&r.has_file_operation_execute())){
             const auto &v=kind==Kind::FileOperationPlan?r.file_operation_plan():kind==Kind::FileOperationRead?r.file_operation_read():r.file_operation_execute();
             bool same=v.tree_id()==repo_.tree_id()&&!v.session_id().empty()&&!v.snapshot().empty();
@@ -1392,6 +1433,18 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(pages_->currentWidget()==historyPage_)showRecoveryLabBackup(r.recovery_lab_backup());
         } else if(kind==Kind::RecoveryLabOutcome&&r.has_recovery_lab_outcome()&&r.recovery_lab_outcome().tree_id()==repo_.tree_id()&&r.recovery_lab_outcome().session_id()==finished.request.recovery_lab_outcome().session_id()&&r.recovery_lab_outcome().snapshot()==finished.request.recovery_lab_outcome().snapshot()){
             if(pages_->currentWidget()==historyPage_)showRecoveryLabOutcome(r.recovery_lab_outcome());
+        } else if(kind==Kind::OrdinaryFileKeys&&r.has_ordinary_file_keys()&&r.ordinary_file_keys().tree_id()==repo_.tree_id()&&r.ordinary_file_keys().tree_id()==finished.request.ordinary_file_keys().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showOrdinaryFileKeys(r.ordinary_file_keys());
+        } else if((kind==Kind::OrdinaryFilePlan&&r.has_ordinary_file_plan())||(kind==Kind::OrdinaryFileRecheck&&r.has_ordinary_file_recheck())){
+            const auto &v=kind==Kind::OrdinaryFilePlan?r.ordinary_file_plan():r.ordinary_file_recheck();
+            const auto &q=kind==Kind::OrdinaryFilePlan?finished.request.ordinary_file_plan():finished.request.ordinary_file_recheck().input();
+            if(v.execution_allowed()||v.semantic_status_known()){offline(tr("普通文件预检响应不符合只读范围，请重新打开。"));return;}
+            if(v.tree_id()==repo_.tree_id()&&v.tree_id()==q.tree_id()&&v.kind()==q.kind()&&v.plan_id().size()==64&&
+                (kind==Kind::OrdinaryFilePlan||v.plan_id()==finished.request.ordinary_file_recheck().plan_id())){
+                ordinaryFileInput_=q;if(pages_->currentWidget()==historyPage_)showOrdinaryFilePlan(v);
+            }
+        } else if(kind==Kind::OrdinaryStashChoices&&r.has_ordinary_stash_choices()&&r.ordinary_stash_choices().tree_id()==repo_.tree_id()&&r.ordinary_stash_choices().tree_id()==finished.request.ordinary_stash_choices().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showOrdinaryStashChoices(r.ordinary_stash_choices());
         } else if(kind==Kind::MigrationBridge&&r.has_migration_bridge()&&r.migration_bridge().tree_id()==repo_.tree_id()&&r.migration_bridge().tree_id()==finished.request.migration_bridge().tree_id()&&r.migration_bridge().kind()==finished.request.migration_bridge().kind()&&r.migration_bridge().mode()==finished.request.migration_bridge().mode()&&r.migration_bridge().source()==finished.request.migration_bridge().source()){
             if(pages_->currentWidget()==historyPage_)showMigrationBridge(r.migration_bridge());
         } else if(kind==Kind::MigrationQuilt&&r.has_migration_quilt()&&r.migration_quilt().tree_id()==repo_.tree_id()&&r.migration_quilt().tree_id()==finished.request.migration_quilt().tree_id()&&r.migration_quilt().base_oid()==finished.request.migration_quilt().base_oid()&&r.migration_quilt().skip_empty()==finished.request.migration_quilt().skip_empty()){
@@ -1528,6 +1581,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                     queue({Kind::TreeIndexDiff,std::move(req)});
                 }
             }
+        } else if(kind==Kind::AdvancedLog&&r.has_advanced_log()&&r.advanced_log().session_id()==finished.request.advanced_log().session_id()&&r.advanced_log().tree_id()==finished.request.advanced_log().tree_id()){
+            if(hasRepo_&&r.advanced_log().tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_&&!terminalDialogOpen_)showTerminalSessions(r.advanced_log().session_id());
+        } else if(kind==Kind::PrivateClone&&r.has_private_clone()&&hasRepo_&&r.private_clone().tree_id()==repo_.tree_id()&&r.private_clone().tree_id()==finished.request.private_clone().tree_id()&&r.private_clone().branch()==finished.request.private_clone().branch()){
+            if(pages_->currentWidget()==historyPage_)showPrivateClone(r.private_clone());
         } else if(kind==Kind::CollaborationLocal&&r.has_collaboration_local()&&r.collaboration_local().tree_id()==repo_.tree_id()&&r.collaboration_local().screen()==finished.request.collaboration_local().screen()){
             if(pages_->currentWidget()==historyPage_)showLocalCollaboration(r.collaboration_local());
         } else if(kind==Kind::SnapshotExport&&r.has_snapshot_export()&&r.snapshot_export().tree_id()==repo_.tree_id()){
@@ -1616,6 +1673,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                 auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
                 if(dlg.exec()==QDialog::Accepted&&hasRepo_&&repo_.tree_id()==v.selection().tree_id()&&pages_->currentWidget()==historyPage_&&!v.oid().empty())openListedDetail(qs(v.oid()));
             }
+        } else if(kind==Kind::ReplayBasePreview&&r.has_revision_resolve()&&r.revision_resolve().has_selection()&&r.revision_resolve().selection().SerializeAsString()==finished.request.revision_resolve().SerializeAsString()){
+            if(pages_->currentWidget()==historyPage_)showReplayBase(r.revision_resolve());
+        } else if(kind==Kind::ReplayRangePreview&&r.has_revision_range()&&r.revision_range().has_selection()&&r.revision_range().selection().SerializeAsString()==finished.request.revision_range().SerializeAsString()){
+            if(pages_->currentWidget()==historyPage_)showReplayRange(r.revision_range());
         } else if(kind==Kind::RevisionResolve&&r.has_revision_resolve()&&r.revision_resolve().has_selection()&&r.revision_resolve().selection().tree_id()==repo_.tree_id()&&r.revision_resolve().selection().SerializeAsString()==finished.request.revision_resolve().SerializeAsString()){
             if(pages_->currentWidget()==historyPage_){
                 const auto &v=r.revision_resolve();QDialog dlg(this);dlg.setWindowTitle(tr("解析修订表达式结果"));auto *l=column(&dlg);
@@ -1770,7 +1831,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             }
         } else if(kind==Kind::Replacements&&r.has_replacements()&&r.replacements().tree_id()==repo_.tree_id()&&r.replacements().tree_id()==finished.request.replacements().tree_id()){
             if(pages_->currentWidget()==historyPage_){
-                const auto &v=r.replacements();QDialog dialog(this);dialog.setWindowTitle(tr("对象替换映射（只读）"));dialog.resize(880,420);auto *l=column(&dialog);
+                const auto &v=r.replacements();QDialog dialog(this);dialog.setWindowTitle(tr("对象替换映射（只读）"));dialog.resize(1160,650);auto *l=column(&dialog);l->addWidget(label(tr("对象替换 · 实际映射核对（只读）"),"title"));
                 l->addWidget(label(tr("当前直接观察：共 %1 个映射，显示 %2 个；未应用替换。").arg(v.total()).arg(v.rows_size())));
                 auto *table=new QTableWidget(v.rows_size(),5,&dialog);table->setObjectName("replacementRows");table->setEditTriggers(QAbstractItemView::NoEditTriggers);
                 table->setHorizontalHeaderLabels({tr("原始对象"),tr("原始类型"),tr("替换对象"),tr("替换类型"),tr("诊断")});
@@ -1780,7 +1841,11 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                       missing?tr("对象缺失"):row.original_type()!=row.replacement_type()?tr("类型不匹配"):tr("类型一致")};
                     for(int j=0;j<cols.size();++j){auto *item=new QTableWidgetItem(cols[j]);table->setItem(i,j,item);}
                 }
-                table->horizontalHeader()->setStretchLastSection(true);l->addWidget(table);auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
+                table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->horizontalHeader()->setStretchLastSection(true);auto *split=new QSplitter(Qt::Horizontal);split->setObjectName("replacementMappingSplit");split->addWidget(table);
+                auto *checks=new QWidget;auto *cl=column(checks,14);cl->addWidget(label(tr("所选现有映射"),"section"));auto *original=label(tr("尚未选择映射"),"info");original->setObjectName("replacementSelectedOriginal");original->setMinimumHeight(78);cl->addWidget(original);auto *replacement=label(tr("尚未选择映射"),"info");replacement->setObjectName("replacementSelectedTarget");replacement->setMinimumHeight(78);cl->addWidget(replacement);auto *status=label(tr("选择实际观察行后检查类型。"),"info");status->setObjectName("replacementSelectedStatus");status->setMinimumHeight(76);cl->addWidget(status);
+                auto *make=blocked(tr("创建或覆盖替换引用（未开放）"));make->setObjectName("replacementWriteBlocked");cl->addWidget(make);cl->addStretch();split->addWidget(checks);split->setSizes({760,370});split->setStretchFactor(0,1);l->addWidget(split,1);
+                connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{const int i=table->currentRow();if(i<0||i>=v.rows_size()||table->selectedItems().isEmpty()){original->setText(tr("尚未选择映射"));replacement->setText(tr("尚未选择映射"));status->setText(tr("选择实际观察行后检查类型。"));return;}const auto &row=v.rows(i);original->setText(tr("原始对象：%1\n类型：%2").arg(qs(row.original()),qs(row.original_type())));replacement->setText(tr("替代对象：%1\n类型：%2").arg(qs(row.replacement()),qs(row.replacement_type())));status->setText(row.original_type().empty()||row.replacement_type().empty()?tr("对象缺失；不可写入。"):row.original_type()!=row.replacement_type()?tr("类型不匹配；不能默认应用。此处未验证循环风险。") :tr("已观察类型一致；已有映射，未验证覆盖、循环与引用影响。"));});
+                auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
             }
         } else if(kind==Kind::CommitNote&&r.has_commit_note()&&r.commit_note().tree_id()==repo_.tree_id()&&
                   r.commit_note().tree_id()==finished.request.commit_note().tree_id()&&r.commit_note().oid()==finished.request.commit_note().oid()){
@@ -1877,6 +1942,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.tag_draft().target_oid()==finished.request.tag_draft().target_oid()&&
                   r.tag_draft().name()==finished.request.tag_draft().name()&&r.tag_draft().annotated()==finished.request.tag_draft().annotated()){
             if(pages_->currentWidget()==historyPage_&&qs(r.tag_draft().target_oid())==detailOid_)showTagDraft(r.tag_draft());
+        } else if(kind==Kind::DurableBackupExport&&r.has_durable_backup_export()){showDurableBackupExport(finished.request.durable_backup_export(),r.durable_backup_export());
+        } else if(kind==Kind::DurableBackupRestore&&r.has_durable_backup_restore()){showDurableBackupRestore(finished.request.durable_backup_restore(),r.durable_backup_restore());
         } else if(kind==Kind::ResetRehearsal&&r.has_reset_rehearsal()){showResetRehearsal(finished.request.reset_rehearsal(),r.reset_rehearsal());
         } else if(kind==Kind::ResetRisk && r.has_reset_risk()&&r.reset_risk().tree_id()==repo_.tree_id()&&
                   r.reset_risk().head_oid()==repo_.head_oid()&&r.reset_risk().target_oid()==finished.request.reset_risk().target_oid()){
@@ -1972,6 +2039,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.patch_equivalence().left().oid()==finished.request.patch_equivalence().left_oid()&&r.patch_equivalence().right().oid()==finished.request.patch_equivalence().right_oid()&&
                   r.patch_equivalence().equivalent()==(r.patch_equivalence().left().stable_id()==r.patch_equivalence().right().stable_id())){
             presentPatch(r.patch_equivalence().left(),&r.patch_equivalence().right());
+        } else if(kind==Kind::HistoryEditPreview&&r.has_detail()&&r.detail().has_revision()&&r.detail().tree_id()==finished.request.detail().tree_id()&&r.detail().tree_id()==repo_.tree_id()&&r.detail().revision().oid()==finished.request.detail().oid()&&finished.request.detail().base_oid().empty()){
+            if(pages_->currentWidget()==historyPage_&&qs(r.detail().revision().oid())==detailOid_)showHistoryEditPreview(r.detail());
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
             showDetail(r.detail());setStatus(tr("已读取提交差异统计"));
         } else if(kind==Kind::Preview && r.has_file_preview() && !previewStaged_) {
@@ -2021,8 +2090,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
     updateControls();
 }
 void MainWindow::offline(const QString &message) {
-    fileOperationState_.Clear();fileOperationOriginal_.Clear();recoveryLabSnapshot_.Clear();recoveryAutoPending_=false;recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;
-    rememberedSearch_.reset();core_.closeSession();
+    ordinaryFileInput_.Clear();ordinaryStashOid_.clear();ordinaryApplySelected_=false;
+    for(auto &session:querySessions_)if(!session.finished){session.finished=true;session.error=tr("核心离线，未收到进程退出结果。");}
+    ignoreEditorState_.Clear();ignoreEditorDraft_.Clear();fileOperationState_.Clear();fileOperationOriginal_.Clear();recoveryLabSnapshot_.Clear();recoveryAutoPending_=false;recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;
+    replaySelection_.reset();rememberedSearch_.reset();core_.closeSession();
     ++generation_;active_.reset();pending_.reset();pendingOpen_.clear();pendingInit_.reset();relocateFrom_.clear();handshaken_=false;hasRepo_=false;
     cancelSent_=false;listedDetailOid_.clear();commitMessageDraft_.clear();more_=false;indexId_=0;indexScope_.clear();repo_.Clear();model_.setBranchLabels({});model_.clear();clearDetail();clearStaged();stagedFilter_->clear();branches_->clear();
     repoName_->setText(tr("核心离线"));branchName_->setText("—");gitVersion_->setText(tr("Git 尚未检测"));
@@ -3164,7 +3235,7 @@ void MainWindow::showRebasePlan(const gitdock::v1::RebasePlan &p){
     auto *split=new QSplitter(Qt::Horizontal);split->setObjectName("rebasePlanSplit");auto *planPane=new QWidget;auto *planLayout=column(planPane,10);planLayout->addWidget(label(tr("提交顺序 · 从旧到新"),"section"));
     auto *list=new QListWidget(&d);list->setObjectName("rebaseSteps");list->setAccessibleName(tr("变基步骤"));planLayout->addWidget(list,1);split->addWidget(planPane);
     auto *resultPane=new QWidget;auto *result=column(resultPane,14);result->addWidget(label(tr("结果预览（分组草稿）"),"section"));auto *summary=label({},"info");summary->setObjectName("rebasePreviewCount");result->addWidget(summary);
-    auto *groups=new QListWidget;groups->setObjectName("rebasePreviewGroups");groups->setSelectionMode(QAbstractItemView::NoSelection);result->addWidget(groups,1);
+    auto *groups=new QTableWidget(0,1);groups->setObjectName("rebasePreviewGroups");groups->setSelectionMode(QAbstractItemView::NoSelection);groups->setEditTriggers(QAbstractItemView::NoEditTriggers);groups->horizontalHeader()->hide();groups->verticalHeader()->hide();groups->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);groups->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);groups->setWordWrap(true);result->addWidget(groups,1);
     result->addWidget(label(tr("只显示拟议分组和原始对象；未产生新提交、未预测冲突或验证已发布范围。"),"info"));auto *start=blocked(tr("开始变基（尚未开放写入）"));start->setObjectName("rebaseExecuteBlocked");result->addWidget(start);split->addWidget(resultPane);split->setSizes({710,420});split->setStretchFactor(0,1);v->addWidget(split,1);
     const QStringList names={"","pick","drop","reword","squash","fixup"};
     auto render=[&](QListWidgetItem *item){
@@ -3188,13 +3259,13 @@ void MainWindow::showRebasePlan(const gitdock::v1::RebasePlan &p){
         item->setData(Qt::UserRole+1,action);item->setData(Qt::UserRole+2,message);render(item);if(refresh)refresh();
     });
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *review=buttons->addButton(tr("复核草稿"),QDialogButtonBox::ActionRole);review->setObjectName("rebaseReviewPlan");v->addWidget(buttons);
-    refresh=[&]{groups->clear();bool valid=true;int dropped=0;bool prior=false;
+    refresh=[&]{groups->setRowCount(0);bool valid=true;int dropped=0;bool prior=false;
         for(int i=0;i<list->count();++i){auto *item=list->item(i);const auto &r=p.commits(item->data(Qt::UserRole).toInt());const auto a=item->data(Qt::UserRole+1).toInt();
             if(i<list->currentRow()&&(a==1||a==3))prior=true;if(a==2){++dropped;continue;}
-            if(a==1||a==3){auto text=a==3?item->data(Qt::UserRole+2).toString():qs(r.subject());auto *g=new QListWidgetItem(text+"  ["+qs(r.oid()).left(12)+"]",groups);g->setToolTip(qs(r.oid()));}
-            else if(groups->count()==0)valid=false;else{auto *g=groups->item(groups->count()-1);g->setText(g->text()+"\n  "+names.at(a)+" "+qs(r.oid()).left(12)+"  "+qs(r.subject()));g->setToolTip(g->toolTip()+"\n"+qs(r.oid()));}}
-        review->setEnabled(valid&&groups->count()>0);const int action=actions->currentIndex()+1;apply->setEnabled(list->currentItem()&&((action!=4&&action!=5)||prior));
-        summary->setText(valid?tr("%1 → %2 个拟议分组；丢弃 %3 项").arg(p.commits_size()).arg(groups->count()).arg(dropped):tr("首个保留项之前不能 squash / fixup；请调整顺序。"));
+            if(a==1||a==3){auto text=a==3?item->data(Qt::UserRole+2).toString():qs(r.subject());auto *g=new QTableWidgetItem(text+"  ["+qs(r.oid()).left(12)+"]");const int row=groups->rowCount();groups->insertRow(row);groups->setItem(row,0,g);g->setToolTip(qs(r.oid()));}
+            else if(groups->rowCount()==0)valid=false;else{auto *g=groups->item(groups->rowCount()-1,0);g->setText(g->text()+"\n  "+names.at(a)+" "+qs(r.oid()).left(12)+"  "+qs(r.subject()));g->setToolTip(g->toolTip()+"\n"+qs(r.oid()));}}
+        review->setEnabled(valid&&groups->rowCount()>0);const int action=actions->currentIndex()+1;apply->setEnabled(list->currentItem()&&((action!=4&&action!=5)||prior));
+        summary->setText(valid?tr("%1 → %2 个拟议分组；丢弃 %3 项").arg(p.commits_size()).arg(groups->rowCount()).arg(dropped):tr("首个保留项之前不能 squash / fixup；请调整顺序。"));
     };
     connect(actions,&QComboBox::currentIndexChanged,&d,[&]{refresh();});
     connect(reset,&QPushButton::clicked,&d,[&]{const QSignalBlocker block(list);list->clear();for(int i=0;i<p.commits_size();++i){auto *item=new QListWidgetItem(list);item->setData(Qt::UserRole,i);item->setData(Qt::UserRole+1,1);render(item);}list->setCurrentRow(0);actions->setCurrentIndex(0);refresh();});refresh();
@@ -3226,17 +3297,25 @@ void MainWindow::showCommitReplayPreview(const gitdock::v1::CommitReplayPreview 
            (conflict?e.kind()!=MERGE_CHANGE_CONFLICT:e.kind()<MERGE_CHANGE_ADDED||e.kind()>MERGE_CHANGE_TYPE_CHANGED)){bad();return;}
         seen.insert(key);
     }
-    QDialog d(this);d.setWindowTitle(revert?tr("还原提交模拟（只读）"):tr("拣选提交模拟（只读）"));d.resize(880,520);auto *v=column(&d,16);
+    QDialog d(this);d.setWindowTitle(revert?tr("还原提交模拟（只读）"):tr("拣选提交模拟（只读）"));d.resize(1160,660);auto *v=column(&d,16);
+    v->addWidget(label(revert?tr("还原一次提交 · 反向隔离模拟"):tr("拣选提交 · 单项隔离模拟"),"title"));
     v->addWidget(label(tr("固定 HEAD：%1\n提交：%2\n父提交：%3\n%4：%5 项").arg(qs(p.head_oid()),qs(p.commit_oid()),qs(p.parent_oid()),
         conflict?tr("冲突路径"):tr("模拟后的变更路径")).arg(p.total())));
     v->addWidget(label(tr("只使用隔离 Git 默认策略，不读取工作树/索引，不执行拣选或还原；实际执行结果仍需验证。%1").arg(p.truncated()?tr("仅显示前 200 项。"):QString())));
-    auto *t=new QTableWidget(p.entries_size(),2,&d);t->setAccessibleName(tr("单提交模拟路径"));t->setHorizontalHeaderLabels({tr("路径"),tr("模拟状态")});
+    auto *t=new QTableWidget(p.entries_size(),2,&d);t->setObjectName("singleReplayPreviewPaths");t->setAccessibleName(tr("单提交模拟路径"));t->setHorizontalHeaderLabels({tr("路径"),tr("模拟状态")});
     t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
     for(int i=0;i<p.entries_size();++i){const auto &e=p.entries(i);QString state;
         switch(e.kind()){case MERGE_CHANGE_ADDED:state=tr("新增");break;case MERGE_CHANGE_MODIFIED:state=tr("修改");break;case MERGE_CHANGE_DELETED:state=tr("删除");break;
             case MERGE_CHANGE_TYPE_CHANGED:state=tr("类型变化");break;case MERGE_CHANGE_CONFLICT:state=tr("冲突");break;default:break;}
         t->setItem(i,0,new QTableWidgetItem(qs(e.display_path())));t->setItem(i,1,new QTableWidgetItem(state));}
-    v->addWidget(t,1);auto *close=new QDialogButtonBox(QDialogButtonBox::Close,&d);v->addWidget(close);connect(close,&QDialogButtonBox::rejected,&d,&QDialog::reject);d.exec();
+    auto *split=new QSplitter(Qt::Horizontal);split->setObjectName("singleReplayPreviewSplit");auto *params=new QWidget;auto *l=column(params,14);l->addWidget(label(revert?tr("还原设置"):tr("拣选设置"),"section"));
+    l->addWidget(label(tr("当前打开分支：%1").arg(repo_.head_ref().empty()?tr("分离 HEAD"):qs(repo_.head_ref())),"info"));
+    l->addWidget(label(tr("已验证单项提交与父级。多项排序、合并提交主线及工作区状态未核对。"),"info"));
+    if(revert){auto *editChoice=new QCheckBox(tr("手工编辑拟议还原说明（仅本弹窗）"));editChoice->setObjectName("revertDraftChoice");l->addWidget(editChoice);auto *edit=new QTextEdit;edit->setObjectName("revertTemporaryMessage");edit->setPlaceholderText(tr("输入拟议说明；取消即丢弃，不产生提交。"));edit->setEnabled(false);edit->setMinimumHeight(100);l->addWidget(edit);connect(editChoice,&QCheckBox::toggled,edit,&QTextEdit::setEnabled);}
+    else{auto *commitMode=new QRadioButton(tr("分别创建提交（未开放）"));auto *stageMode=new QRadioButton(tr("仅应用到暂存区（未开放）"));commitMode->setChecked(true);commitMode->setEnabled(false);stageMode->setEnabled(false);l->addWidget(commitMode);l->addWidget(stageMode);auto *record=new QCheckBox(tr("记录来源说明（未开放）"));record->setEnabled(false);l->addWidget(record);}
+    auto *blockedWrite=blocked(revert?tr("创建还原提交（未开放）"):tr("拣选提交（未开放）"));blockedWrite->setObjectName("singleReplayWriteBlocked");l->addWidget(blockedWrite);l->addStretch();auto *ps=new QScrollArea;ps->setWidget(params);ps->setWidgetResizable(true);ps->setFrameShape(QFrame::NoFrame);ps->setFocusPolicy(Qt::NoFocus);sizeToolScroll(ps,260,410);split->addWidget(ps);
+    auto *result=new QWidget;auto *rl=column(result,12);rl->addWidget(label(conflict?tr("实际隔离模拟：发现冲突"):tr("实际隔离模拟：未发现冲突"),"section"));rl->addWidget(t,1);rl->addWidget(label(tr("原历史和当前指针仍保持原样；新提交标识尚未生成。没有实际继续或中止序列。"),"info"));split->addWidget(result);split->setSizes({420,710});split->setStretchFactor(1,1);v->addWidget(split,1);
+    auto *close=new QDialogButtonBox(QDialogButtonBox::Close,&d);v->addWidget(close);connect(close,&QDialogButtonBox::rejected,&d,&QDialog::reject);d.exec();
 }
 void MainWindow::startMergeReview(){
     if(!hasRepo_||active_||repo_.shallow()||repo_.head_oid().empty()||repo_.head_ref().empty()){setStatus(tr("合并预览需要已观察的当前本地分支与完整历史。"));return;}
@@ -3394,11 +3473,16 @@ void MainWindow::showMergeConflict(const gitdock::v1::MergeConflictContext &cont
 }
 void MainWindow::showResetRisk(const gitdock::v1::ResetRisk &r){
     if(r.worktree_inspected()||r.paths_size()>1000||r.overlap_count()>r.staged_count()){offline(tr("重置草稿无效，请重新打开仓库。"));return;}
-    QDialog dialog(this);dialog.setWindowTitle(tr("重置影响草稿 · 只读"));dialog.resize(740,520);auto *l=column(&dialog,16);
+    const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(tr("重置影响草稿 · 只读"));dialog.resize(1050,710);auto *l=column(&dialog,16);l->addWidget(label(tr("重置当前分支 · 影响复核（只读）"),"title"));
     l->addWidget(label(tr("当前 HEAD：%1\n目标提交：%2").arg(qs(r.head_oid()),qs(r.target_oid()))));
     l->addWidget(label(tr("两个提交间有 %1 个路径变化；观察到 %2 个暂存变更，其中 %3 个路径重合。重合数不是数据损失预测。")
         .arg(r.paths_size()).arg(r.staged_count()).arg(r.overlap_count())));
-    auto *files=new QListWidget; l->addWidget(files,1);
+    auto *split=new QSplitter(Qt::Horizontal);split->setObjectName("resetRiskSplit");auto *params=new QWidget;auto *p=column(params,14);p->addWidget(label(tr("重置方式 · 仅影响说明"),"section"));
+    auto *soft=new QRadioButton(tr("软重置 · soft"));soft->setObjectName("resetSoftMode");auto *mixed=new QRadioButton(tr("混合重置 · mixed"));mixed->setObjectName("resetMixedMode");auto *hard=new QRadioButton(tr("硬重置 · hard"));hard->setObjectName("resetHardMode");mixed->setChecked(true);for(auto *mode:{soft,mixed,hard})p->addWidget(mode);
+    auto *effects=label({},"info");effects->setObjectName("resetModeEffects");effects->setMinimumHeight(124);p->addWidget(effects);
+    auto updateMode=[&]{effects->setText(soft->isChecked()?tr("分支/HEAD：拟移动到固定目标。\n索引：保留。\n工作区：保留（未检查实时内容）。"):hard->isChecked()?tr("分支/HEAD：拟移动到固定目标。\n索引：替换为目标树。\n工作区：可能覆盖/删除；实时保护范围未核对，必须先独立核对备份。") :tr("分支/HEAD：拟移动到固定目标。\n索引：拟替换为目标树。\n工作区：保留（未检查实时内容）。"));};
+    for(auto *mode:{soft,mixed,hard})connect(mode,&QRadioButton::toggled,&dialog,updateMode);updateMode();auto *write=blocked(tr("确认重置（尚未开放）"));write->setObjectName("resetRiskWriteBlocked");p->addWidget(write);p->addStretch();auto *ps=new QScrollArea;ps->setWidget(params);ps->setWidgetResizable(true);ps->setFrameShape(QFrame::NoFrame);ps->setFocusPolicy(Qt::NoFocus);sizeToolScroll(ps,250,390);split->addWidget(ps);
+    auto *pathsPane=new QWidget;auto *pathsLayout=column(pathsPane,12);pathsLayout->addWidget(label(tr("实际提交路径与索引重合"),"section"));auto *files=new QListWidget;files->setObjectName("resetRiskPaths");pathsLayout->addWidget(files,1);split->addWidget(pathsPane);split->setSizes({410,595});split->setStretchFactor(1,1);l->addWidget(split,1);
     for(const auto &p:r.paths()){
         QString change;
         switch(p.change()){
@@ -3416,7 +3500,7 @@ void MainWindow::showResetRisk(const gitdock::v1::ResetRisk &r){
     int action=0;connect(inspect,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
     auto *rehearse=button(tr("创建并独立校验私有备份预演"));l->addWidget(rehearse);connect(rehearse,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
-    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);l->addWidget(buttons);const auto gen=generation_;
+    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);l->addWidget(buttons);
     if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==r.tree_id()&&detailOid_==qs(r.target_oid())){
         if(action==1)requestBackupInspection();else if(action==2){gitdock::v1::Request req;auto *q=req.mutable_reset_rehearsal();q->set_tree_id(r.tree_id());q->set_head_oid(r.head_oid());q->set_target_oid(r.target_oid());queue({Kind::ResetRehearsal,std::move(req)});}
     }
@@ -3446,9 +3530,13 @@ void MainWindow::showBackupInspection(const gitdock::v1::BackupInspection &v,con
     l->addWidget(label(tr("引用 %1 项 · 索引 %2 项 · 工作树 %3 项（普通文件 %4）").arg(v.ref_count()).arg(v.index_count()).arg(v.worktree_count()).arg(v.worktree_file_count())));
     l->addWidget(label(tr("已核验唯一内容 %1 项，共 %2 字节。").arg(v.unique_content_count()).arg(v.verified_content_bytes())));
     l->addWidget(label(tr("当前仓库与备份来源未核对；未独立重建仓库；不能确认所有受影响工作区文件均可恢复。核验不授予硬重置或恢复权限。")));
-    auto *next=button(tr("预检查新恢复目录（不创建）"));l->addWidget(next);connect(next,&QPushButton::clicked,&dialog,&QDialog::accept);
+    l->addWidget(label(v.raw_index_present()?tr("包含原始索引字节；可独立恢复检验。"):tr("未包含原始索引字节；此版本不能通过完整物理索引核验。")));
+    int action=0;auto *next=button(tr("预检查新恢复目录（不创建）"));l->addWidget(next);connect(next,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
+    auto *independent=button(tr("独立恢复校验（仅私有临时目录）"));independent->setEnabled(v.raw_index_present());l->addWidget(independent);connect(independent,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);close->setFocus();
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=q.tree_id())return;
+    if(action==2){gitdock::v1::Request req;auto *p=req.mutable_durable_backup_restore();*p->mutable_backup()=q;p->set_expected_manifest_digest(v.manifest_digest());queue({Kind::DurableBackupRestore,std::move(req)});return;}
+    if(action!=1)return;
     const auto selectedParent=QFileDialog::getExistingDirectory(this,tr("选择计划恢复目录的现有父目录"));
     if(selectedParent.isEmpty())return;const auto parent=QFileInfo(selectedParent).canonicalFilePath();if(parent.isEmpty())return;
     bool ok=false;
@@ -3941,11 +4029,13 @@ void MainWindow::updateControls() {
     indexButton_->setEnabled(hasRepo_ && !active_ && !indexId_ && !repo_.shallow() &&
         repo_.git_dir()==repo_.common_dir() && !repo_.head_oid().empty());
     indexButton_->setText(indexId_ ? tr("私有索引已启用") : tr("加速历史（预览）"));
-    patchMailTools_->setEnabled(hasRepo_&&!active_);
-    connectionSecurity_->setEnabled(hasRepo_&&!active_);transportSecurity_->setEnabled(hasRepo_&&!active_);
+    patchMailTools_->setEnabled(hasRepo_&&!active_);privateClone_->setEnabled(hasRepo_&&!active_);
+    connectionSecurity_->setEnabled(hasRepo_&&!active_);transportSecurity_->setEnabled(hasRepo_&&!active_);privateAuth_->setEnabled(hasRepo_&&!active_);
     trackingGraph_->setEnabled(hasRepo_&&!active_);ancestorGraph_->setEnabled(hasRepo_&&!active_);
+    ignoreEditor_->setEnabled(hasRepo_&&!active_);undoPreflight_->setEnabled(hasRepo_&&!active_);
     fileOperation_->setEnabled(hasRepo_&&!active_);commitIgnore_->setEnabled(hasRepo_&&!active_);
     recoveryLive_->setEnabled(hasRepo_&&!active_&&!repo_.bare());recoveryLab_->setEnabled(hasRepo_&&!active_);
+    ordinaryFile_->setEnabled(hasRepo_&&!active_&&!repo_.bare());ordinaryStash_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     migrationBridge_->setEnabled(hasRepo_&&!active_);migrationQuilt_->setEnabled(hasRepo_&&!active_);migrationCvs_->setEnabled(hasRepo_&&!active_);migrationTool_->setEnabled(hasRepo_&&!active_);migrationWeb_->setEnabled(hasRepo_&&!active_);
     storageStream_->setEnabled(hasRepo_&&!active_);storageStreamImport_->setEnabled(hasRepo_&&!active_);
     storageStatic_->setEnabled(hasRepo_&&!active_);storageCapability_->setEnabled(hasRepo_&&!active_);
@@ -3966,7 +4056,7 @@ void MainWindow::updateControls() {
     cherryReviewButton_->setEnabled(hasRepo_&&!active_&&!repo_.head_oid().empty());
     patchRangeButton_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     patchButton_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
-    copyOid_->setEnabled(!detailOid_.isEmpty());branchDraft_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());contentSearch_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());commitTree_->setEnabled(contentSearch_->isEnabled());resetRisk_->setEnabled(branchDraft_->isEnabled()&&!repo_.head_oid().empty());
+    copyOid_->setEnabled(!detailOid_.isEmpty());historyEditPreview_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty()&&repo_.sequence().empty());replayPlan_->setEnabled(hasRepo_&&!active_&&!repo_.head_oid().empty()&&!repo_.shallow()&&repo_.sequence().empty());branchDraft_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());contentSearch_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());commitTree_->setEnabled(contentSearch_->isEnabled());resetRisk_->setEnabled(branchDraft_->isEnabled()&&!repo_.head_oid().empty());
     cherryPickPreview_->setEnabled(contentSearch_->isEnabled()&&!repo_.head_oid().empty()&&!repo_.shallow());revertPreview_->setEnabled(cherryPickPreview_->isEnabled());
     tagDraft_->setEnabled(branchDraft_->isEnabled());
     historicalChanges_->setEnabled(hasRepo_&&!active_&&!repo_.head_oid().empty());
@@ -4615,3 +4705,121 @@ void MainWindow::showWorktreeAddReview(const gitdock::v1::WorktreeAddReviewResul
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);d.exec();
 }
 #include "FileOperations.inc"
+#include "IgnoreUndo.inc"
+
+namespace {
+QString advancedDisplay(const QStringList &args){
+    QStringList shown{QStringLiteral("git")};
+    for(auto token:args){
+        const QRegularExpression simple(QStringLiteral("^[A-Za-z0-9_./:=+\\-]+$"));
+        if(!simple.match(token).hasMatch()){
+#ifdef Q_OS_WIN
+            token.replace("'", "''"); // PowerShell literal display
+#else
+            token.replace("'", "'\\''"); // POSIX literal display
+#endif
+            token=QStringLiteral("'")+token+QStringLiteral("'");
+        }
+        shown.append(token);
+    }
+    return shown.join(' ');
+}
+QStringList advancedRows(const QString &text){
+    auto rows=text.split('\n',Qt::KeepEmptyParts);if(rows.size()>1&&rows.last().isEmpty())rows.removeLast();return rows;
+}
+}
+void MainWindow::prepareAdvancedLog(const QStringList &initial){
+    if(!hasRepo_||active_){setStatus(tr("已有查询正在运行或未打开仓库；可查看现有输出会话。"));return;}
+    leavePreview();pages_->setCurrentWidget(historyPage_);const auto tree=repo_.tree_id();
+    QDialog d(this);d.setWindowTitle(tr("高级参数编辑 · 固定只读日志"));d.resize(1030,630);auto *l=column(&d);
+    l->addWidget(label(tr("只允许 log、--oneline、--max-count（1–100）、一个修订和 -- 后最多四个完整路径。保持参数顺序、重复项和空格；未知项不会启动命令。")));
+    auto *split=new QSplitter(Qt::Horizontal);l->addWidget(split,1);
+    auto *raw=new QTextEdit;raw->setObjectName("advancedArgRows");raw->setPlainText((initial.isEmpty()?QStringList{"log","--oneline","--max-count=3","--","docs/export plan.md"}:initial).join('\n'));split->addWidget(raw);
+    auto *table=new QTableWidget;table->setObjectName("advancedArgTable");table->setColumnCount(3);table->setHorizontalHeaderLabels({tr("顺序"),tr("类型"),tr("完整参数")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->horizontalHeader()->setStretchLastSection(true);split->addWidget(table);
+    auto *preview=label({},"advancedCommandPreview");l->addWidget(preview);
+    auto refresh=[&]{const auto args=advancedRows(raw->toPlainText());table->setRowCount(args.size());bool path=false;
+        for(int i=0;i<args.size();++i){const auto a=args[i];const auto kind=i==0?tr("命令"):a=="--"&&!path?tr("路径分隔符"):path?tr("路径（单个参数）"):a.startsWith('-')?tr("选项"):tr("修订或参数值");
+            table->setItem(i,0,new QTableWidgetItem(QString::number(i+1)));table->setItem(i,1,new QTableWidgetItem(kind));table->setItem(i,2,new QTableWidgetItem(a));if(a=="--")path=true;}
+        preview->setText(tr("显示预览（不是 Shell 文本执行）：%1").arg(advancedDisplay(args)));
+    };connect(raw,&QTextEdit::textChanged,&d,refresh);refresh();
+    auto *controls=new QDialogButtonBox;auto *copy=controls->addButton(tr("复制命令预览"),QDialogButtonBox::ActionRole);connect(copy,&QPushButton::clicked,&d,[&]{QApplication::clipboard()->setText(advancedDisplay(advancedRows(raw->toPlainText())));});
+    auto *copyRaw=controls->addButton(tr("复制原始参数（逐行）"),QDialogButtonBox::ActionRole);connect(copyRaw,&QPushButton::clicked,&d,[&]{QApplication::clipboard()->setText(advancedRows(raw->toPlainText()).join('\n'));});
+    auto *back=controls->addButton(tr("返回历史"),QDialogButtonBox::RejectRole);connect(back,&QPushButton::clicked,&d,&QDialog::reject);
+    auto *run=controls->addButton(tr("执行并查看输出"),QDialogButtonBox::AcceptRole);run->setObjectName("advancedRun");connect(run,&QPushButton::clicked,&d,&QDialog::accept);back->setDefault(true);l->addWidget(controls);
+    if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
+    const auto args=advancedRows(raw->toPlainText());
+    if(args.size()>16||args.size()<3){setStatus(tr("参数数量不在只读预算，未执行。"));return;}
+    for(const auto &arg:args)if(utf8(arg).size()>4096||arg.isEmpty()){setStatus(tr("存在空参数或超出参数预算，未执行。"));return;}
+    if(querySessions_.size()>=12)querySessions_.removeFirst();
+    const auto sid=++nextQuerySession_;QuerySession session;session.id=sid;session.tree=tree;session.root=visiblePath(qs(repo_.root()));session.branch=qs(repo_.head_ref());session.args=args;querySessions_.append(std::move(session));
+    gitdock::v1::Request r;auto *q=r.mutable_advanced_log();q->set_tree_id(tree);q->set_session_id(sid);for(const auto &arg:args)q->add_arguments(utf8(arg));queue({Kind::AdvancedLog,std::move(r)});
+}
+void MainWindow::recordAdvancedLog(const Job &job,const gitdock::v1::Response &r){
+    if(!job.request.has_advanced_log())return;const auto &q=job.request.advanced_log();
+    auto it=std::find_if(querySessions_.begin(),querySessions_.end(),[&](const QuerySession &s){return s.id==q.session_id()&&s.tree==q.tree_id();});
+    if(it==querySessions_.end())return;
+    it->finished=true;
+    if(r.has_failure()){it->error=qs(r.failure().message());return;}
+    if(r.generation()!=job.request.generation()||!r.has_advanced_log()||r.advanced_log().tree_id()!=q.tree_id()||r.advanced_log().session_id()!=q.session_id()||r.advanced_log().argument_count()!=uint32_t(q.arguments_size())){
+        it->error=tr("会话响应与原参数身份不一致，未应用输出。");return;
+    }
+    it->result=r.advanced_log();
+}
+void MainWindow::showTerminalSessions(quint64 preferred){
+    if(terminalDialogOpen_)return;
+    terminalDialogOpen_=true;
+    QDialog d(this);d.setWindowTitle(tr("仓库终端与输出 · 受控本地查询"));d.resize(1180,690);auto *l=column(&d);
+    l->addWidget(label(tr("只展示独立的实际只读 Git 查询会话，不接受交互式 Shell 输入。不保存原始敏感输出；标准错误正文隐藏。")));
+    auto *split=new QSplitter(Qt::Horizontal);l->addWidget(split,1);
+    auto *sessions=new QListWidget;sessions->setObjectName("terminalSessions");split->addWidget(sessions);
+    auto *pane=new QWidget;auto *right=column(pane);split->addWidget(pane);split->setSizes({285,850});
+    auto *info=label({},"terminalSessionInfo");right->addWidget(info);auto *state=label({},"terminalExitStatus");right->addWidget(state);
+    auto *output=new QTextEdit;output->setObjectName("terminalOutputText");output->setReadOnly(true);right->addWidget(output,1);
+    for(const auto &s:querySessions_){
+        auto *row=new QListWidgetItem(tr("会话 %1 · %2").arg(s.id).arg(QFileInfo(s.root).fileName()));row->setData(Qt::UserRole,QVariant::fromValue<qulonglong>(s.id));sessions->addItem(row);
+        if(s.id==preferred)sessions->setCurrentItem(row);
+    }
+    if(!sessions->currentItem()&&sessions->count())sessions->setCurrentRow(sessions->count()-1);
+    auto *buttons=new QDialogButtonBox;auto *copy=buttons->addButton(tr("复制所选"),QDialogButtonBox::ActionRole);
+    auto *clear=buttons->addButton(tr("清空所选会话显示"),QDialogButtonBox::ActionRole);
+    auto *stop=buttons->addButton(tr("停止所选查询"),QDialogButtonBox::ActionRole);
+    auto *edit=buttons->addButton(tr("编辑参数"),QDialogButtonBox::ActionRole);
+    auto *log=buttons->addButton(tr("操作日志（查询记录）"),QDialogButtonBox::ActionRole);auto *audit=findChild<QPushButton*>("taskAuditButton");log->setEnabled(audit!=nullptr);
+    auto *back=buttons->addButton(tr("返回图形界面并刷新"),QDialogButtonBox::AcceptRole);
+    auto *close=buttons->addButton(tr("关闭"),QDialogButtonBox::RejectRole);l->addWidget(buttons);close->setDefault(true);
+    auto selectedId=[&]()->quint64{return sessions->currentItem()?sessions->currentItem()->data(Qt::UserRole).toULongLong():0;};
+    auto selected=[&]()->QuerySession*{const auto id=selectedId();auto it=std::find_if(querySessions_.begin(),querySessions_.end(),[id](const QuerySession &s){return s.id==id;});return it==querySessions_.end()?nullptr:&*it;};
+    auto refresh=[&]{
+        auto *s=selected();
+        edit->setEnabled(!active_&&hasRepo_&&(!s||s->tree==repo_.tree_id()));back->setEnabled(!active_&&hasRepo_&&(!s||s->tree==repo_.tree_id()));
+        stop->setEnabled(s&&!s->finished&&active_&&active_->kind==Kind::AdvancedLog&&active_->request.advanced_log().session_id()==s->id&&!cancelSent_);
+        copy->setEnabled(s&&output->textCursor().hasSelection());clear->setEnabled(s&&s->finished&&!s->cleared);
+        if(!s){info->setText(tr("暂无已发起查询"));state->clear();output->clear();return;}
+        info->setText(tr("会话 %1 · 源工作树目录：%2\n打开时引用：%3 · 实际 Git 在隔离私有对象视图中运行。").arg(s->id).arg(s->root,s->branch));
+        QString text;
+        if(!s->finished)state->setText(cancelSent_&&stop->isEnabled()==false?tr("停止已请求，等待真实退出"):tr("等待校验或进程返回，尚无退出码"));
+        else if(s->result){
+            const auto &v=*s->result;state->setText(v.has_exit_code()?tr("真实退出码：%1%2").arg(v.exit_code()).arg(v.output_redacted()?tr(" · 输出有遮盖"):QString()):tr("进程已终止，没有退出码"));
+            text=advancedDisplay(s->args)+tr("\n固定提交：%1\n\n[标准输出，脱敏展示]\n").arg(qs(v.resolved_oid()))+qs(v.stdout_display())+tr("\n[标准错误，正文隐藏]\n")+qs(v.stderr_display());
+        }else{state->setText(tr("未收到进程退出码"));text=advancedDisplay(s->args)+QStringLiteral("\n")+s->error;}
+        if(s->cleared)text.clear();
+        if(output->toPlainText()!=text)output->setPlainText(text);
+    };
+    connect(sessions,&QListWidget::currentItemChanged,&d,refresh);connect(output,&QTextEdit::selectionChanged,&d,[&]{copy->setEnabled(output->textCursor().hasSelection());});
+    connect(copy,&QPushButton::clicked,output,&QTextEdit::copy);connect(clear,&QPushButton::clicked,&d,[&]{if(auto *s=selected())s->cleared=true;refresh();});
+    connect(stop,&QPushButton::clicked,&d,[&]{if(stop->isEnabled())cancelActive();refresh();});
+    int action=0;QStringList args;
+    connect(edit,&QPushButton::clicked,&d,[&]{if(auto *s=selected())args=s->args;action=1;d.accept();});
+    connect(log,&QPushButton::clicked,&d,[&]{action=2;d.accept();});connect(back,&QPushButton::clicked,&d,[&]{action=3;d.accept();});
+    connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    QTimer timer;timer.setInterval(100);connect(&timer,&QTimer::timeout,&d,refresh);timer.start();refresh();
+    d.exec();timer.stop();terminalDialogOpen_=false;
+    if(action==1&&!active_&&hasRepo_)prepareAdvancedLog(args);
+    else if(action==2&&audit)audit->click();
+    else if(action==3&&!active_&&hasRepo_)openTrusted(authorizedPath_);
+}
+
+#include "PrivateClone.inc"
+#include "HistoryEditReplay.inc"
+#include "PrivateAuth.inc"
+#include "OrdinaryFilePreflight.inc"

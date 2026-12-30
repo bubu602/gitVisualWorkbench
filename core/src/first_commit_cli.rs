@@ -765,3 +765,82 @@ mod branch_gate_tests{
         }
     }
 }
+
+// Scoped app-owned tag / same-commit explicit HEAD change. Native transaction
+// must actually hold HEAD and destination ref locks; an unrelated current
+// branch may be externally changed but is never overwritten. Complete source
+// state is freshly checked by caller under locks and after publication.
+pub(crate) struct PreparedNavigation<'a>{
+    root:PathBuf,before:Snapshot,lease:&'a IndexLease,tag_dir:Identity,refs:Vec<(PathBuf,Identity,Vec<u8>)>,
+    absent:Option<PathBuf>,child:Child,isolation:Isolation,locks:Vec<(PathBuf,Identity)>,
+}
+impl<'a> PreparedNavigation<'a>{
+    pub(crate) async fn tag(root:&Path,exe:&Path,main:&str,other:&str,tag:&str,object:&str,lease:&'a IndexLease)->Result<Self>{
+        leaf(other)?;leaf(tag)?;
+        let valid=|x:&str|matches!(x.len(),40|64)&&x.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
+        if other.eq_ignore_ascii_case("main")||!valid(main)||!valid(object)||main.len()!=object.len(){return Err(Error::Invalid);}
+        let g=root.join(".git");let p=g.join("refs/tags").join(tag);
+        absent(&p)?;absent(&g.join("logs/refs/tags").join(tag))?;
+        let checks=vec![(g.join("refs/heads/main"),main.to_owned()),(g.join("refs/heads").join(other),main.to_owned())];
+        let q=format!("start\noption no-deref\nverify refs/heads/main {main}\noption no-deref\nverify refs/heads/{other} {main}\noption no-deref\ncreate refs/tags/{tag} {object}\nprepare\n");
+        let locks=vec![g.join("HEAD.lock"),g.join("refs/heads/main.lock"),g.join("refs/heads").join(format!("{other}.lock")),g.join("refs/tags").join(format!("{tag}.lock"))];
+        Self::pin(root,exe,b"ref: refs/heads/main\n",checks,Some(p),q,locks,lease).await
+    }
+    pub(crate) async fn switch(root:&Path,exe:&Path,main:&str,other:&str,lease:&'a IndexLease)->Result<Self>{
+        leaf(other)?;if other.eq_ignore_ascii_case("main")||!matches!(main.len(),40|64)||!main.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Invalid);}
+        let g=root.join(".git");let checks=vec![(g.join("refs/heads/main"),main.to_owned()),(g.join("refs/heads").join(other),main.to_owned())];
+        // Git files backend cannot verify the old HEAD referent in the same
+        // transaction as symref-update HEAD (it would double-lock HEAD).
+        // Exact old symbolic target CAS plus target ref lock, physical
+        // old-ref re-observation, index exclusion, and same commit/tree
+        // scope prevent working-layer overwrite. Readback catches divergence.
+        let q=format!("start\noption no-deref\nverify refs/heads/{other} {main}\noption no-deref\nsymref-update HEAD refs/heads/{other} ref refs/heads/main\nprepare\n");
+        let locks=vec![g.join("HEAD.lock"),g.join("refs/heads").join(format!("{other}.lock"))];
+        Self::pin(root,exe,b"ref: refs/heads/main\n",checks,None,q,locks,lease).await
+    }
+    pub(crate) async fn detach(root:&Path,exe:&Path,main:&str,other:&str,tag:&str,tag_object:&str,lease:&'a IndexLease)->Result<Self>{
+        leaf(other)?;leaf(tag)?;let valid=|x:&str|matches!(x.len(),40|64)&&x.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
+        if other.eq_ignore_ascii_case("main")||!valid(main)||!valid(tag_object)||main.len()!=tag_object.len(){return Err(Error::Invalid);}
+        let g=root.join(".git");let checks=vec![(g.join("refs/heads/main"),main.to_owned()),(g.join("refs/heads").join(other),main.to_owned()),(g.join("refs/tags").join(tag),tag_object.to_owned())];
+        let q=format!("start\noption no-deref\nverify refs/heads/main {main}\noption no-deref\nverify refs/tags/{tag} {tag_object}\noption no-deref\nupdate HEAD {main} {main}\nprepare\n");
+        let locks=vec![g.join("HEAD.lock"),g.join("refs/heads/main.lock"),g.join("refs/tags").join(format!("{tag}.lock"))];
+        Self::pin(root,exe,format!("ref: refs/heads/{other}\n").as_bytes(),checks,None,q,locks,lease).await
+    }
+    async fn pin(root:&Path,exe:&Path,expected_head:&[u8],checks:Vec<(PathBuf,String)>,absent_ref:Option<PathBuf>,
+        q:String,paths:Vec<PathBuf>,lease:&'a IndexLease)->Result<Self>{
+        if !root.is_absolute()||!exe.is_absolute()||lease.root!=root||fs::canonicalize(root).map_err(|_|Error::Unverified)?!=root{return Err(Error::Unsupported);}
+        lease.verify()?;let before=Snapshot::read(root)?;if before.head!=expected_head{return Err(Error::Stale);}
+        let tag_dir=directory(&root.join(".git/refs/tags"))?;let mut refs=Vec::new();
+        for (p,oid) in checks{let (id,b)=regular(&p)?;if b!=format!("{oid}\n").as_bytes(){return Err(Error::Stale);}refs.push((p,id,b));}
+        for p in &paths{absent(p)?;}
+        let mut cmd=Command::new(exe);
+        cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
+            .env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root)
+            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","update-ref","--stdin"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
+        let mut t=Self{root:root.into(),before,lease,tag_dir,refs,absent:absent_ref,child,isolation,locks:Vec::new()};
+        if t.exchange(&q,b"start: ok\nprepare: ok\n").await.is_err(){t.abort().await;return Err(Error::Unverified);}
+        let checks=(||{for p in paths{let id=regular(&p)?.0;t.locks.push((p,id));}t.verify()?;Ok(())})();
+        if let Err(e)=checks{t.abort().await;Err(e)}else{Ok(t)}
+    }
+    fn verify(&self)->Result<()>{
+        self.lease.verify()?;if Snapshot::read(&self.root)?!=self.before||directory(&self.root.join(".git/refs/tags"))?!=self.tag_dir{return Err(Error::Stale);}
+        for (p,id,b) in &self.refs{let actual=regular(p)?;if actual.0!=*id||actual.1!=*b{return Err(Error::Stale);}}
+        if let Some(p)=&self.absent{absent(p)?;}
+        if self.locks.is_empty(){return Err(Error::Unverified);}
+        for (p,id) in &self.locks{if regular(p)?.0!=*id{return Err(Error::Stale);}}Ok(())
+    }
+    async fn exchange(&mut self,command:&str,expected:&[u8])->Result<()>{
+        timeout(WAIT,async{self.child.stdin.as_mut().ok_or(Error::Unverified)?.write_all(command.as_bytes()).await.map_err(|_|Error::Unverified)?;
+            let mut out=vec![0;expected.len()];self.child.stdout.as_mut().ok_or(Error::Unverified)?.read_exact(&mut out).await.map_err(|_|Error::Unverified)?;
+            if out!=expected{return Err(Error::Unverified);}Ok(())}).await.map_err(|_|Error::Unverified)?
+    }
+    async fn stop(&mut self)->bool{self.child.stdin.take();match timeout(WAIT,self.isolation.wait(&mut self.child)).await{Ok(Ok(s))=>s.success(),_=>{let _=self.isolation.stop();false}}}
+    pub(crate) async fn abort(mut self){let _=self.exchange("abort\n",b"abort: ok\n").await;self.stop().await;}
+    pub(crate) async fn commit(mut self)->Publication{
+        if self.verify().is_err(){self.abort().await;return Publication::Unknown;}
+        let result=self.exchange("commit\n",b"commit: ok\n").await;let stopped=self.stop().await;
+        if result.is_ok()&&stopped{Publication::Published}else{Publication::Unknown}
+    }
+}

@@ -22,6 +22,7 @@ add_library(gitdock_ui STATIC
     desktop/src/OwnedFirstDialog.cpp desktop/src/OwnedFirstDialog.h
     desktop/src/OwnedRemoteDialog.cpp desktop/src/OwnedRemoteDialog.h
     desktop/src/OwnedUpstreamDialog.cpp desktop/src/OwnedUpstreamDialog.h
+    desktop/src/OwnedPolicyDialog.cpp desktop/src/OwnedPolicyDialog.h
     desktop/src/TaskAudit.cpp desktop/src/TaskAudit.h
     desktop/src/HistoryModel.cpp desktop/src/HistoryModel.h
     desktop/src/FilePreviewModel.cpp desktop/src/FilePreviewModel.h
@@ -35,6 +36,18 @@ add_library(gitdock_ui STATIC
     desktop/src/StartupDiagnostics.cpp
     desktop/src/CommandCenter.cpp
     desktop/src/MainWindow.cpp desktop/src/MainWindow.h)
+# This translation unit is the native application orchestration/UI shell,
+# not the history/diff models or Rust performance-critical core. Its large
+# typed dialog/IPC include graph makes aggressive inlining OOM on modest
+# native build runners. Use a deterministic moderate Release optimization
+# for this one source; don't change model/core optimization or skip tests.
+if(MSVC)
+    set_property(SOURCE desktop/src/MainWindow.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:/O1>")
+    set_property(SOURCE desktop/tests/WorkspaceFlowTest.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:/Od>")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE desktop/src/MainWindow.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-O1>")
+    set_property(SOURCE desktop/tests/WorkspaceFlowTest.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-O0>")
+endif()
 target_compile_definitions(gitdock_ui PRIVATE GITDOCK_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(gitdock_ui PUBLIC Qt6::Widgets gitdock_protocol)
 target_include_directories(gitdock_ui PUBLIC desktop/src)

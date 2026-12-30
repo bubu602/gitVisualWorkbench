@@ -247,3 +247,21 @@ impl Git{
             candidates:now.clean_candidates,added:new.difference(&old).cloned().collect(),removed:old.difference(&new).cloned().collect()})
     }
 }
+
+impl FileLab{
+    /// Only backups in this protected generated session, not ordinary project
+    /// archives. Recompute the original snapshot-bound identifier independently.
+    pub(super) fn undo_evidence(&self)->Result<Vec<crate::pb::UndoBackupEvidence>>{
+        let mut rows=Vec::new();
+        for item in std::fs::read_dir(self.cache.path()).map_err(|_|failed())?{
+            let entry=item.map_err(|_|failed())?;let name=entry.file_name();let Some(name)=name.to_str()else{return Err(failed())};
+            if let Some(id)=name.strip_prefix("backup-"){
+                if !is_oid(id,64)||rows.len()>=8{return Err(unsupported());}
+                let raw=read(&entry.path(),CAP)?.ok_or_else(failed)?;
+                rows.push(crate::pb::UndoBackupEvidence{scope:"generated-file-lab".into(),id:id.into(),sha256:sha(&raw),bytes:raw.len() as u32,
+                    verified:backup_id(&self.initial.snapshot,&raw)==id});
+            }
+        }
+        rows.sort_by(|a,b|a.id.cmp(&b.id));Ok(rows)
+    }
+}

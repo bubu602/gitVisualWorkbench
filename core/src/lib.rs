@@ -32,6 +32,7 @@ mod first_commit_cli;
 mod first_commit_ipc;
 
 mod backup_inspector;
+mod backup_destination;
 
 pub mod restore_receipt;
 pub mod unborn_index;

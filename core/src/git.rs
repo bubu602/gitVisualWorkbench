@@ -3,7 +3,9 @@ mod unstage;
 mod environment;
 mod connection_security;
 mod transport_security;
+mod private_auth;
 mod workspace;
+mod ordinary_raw;
 mod branch_draft;
 mod branch_protection;
 mod reset_draft;
@@ -40,6 +42,8 @@ mod migration_preflight;
 mod migration_quilt;
 mod internal_components;
 mod collaboration_local;
+mod advanced_log;
+mod private_clone;
 mod replacements;
 mod bisect;
 mod fixed_graph;
@@ -49,6 +53,7 @@ mod cherry_review;
 mod merge_preview;
 mod merge_strategy;
 mod local_inventory;
+mod ordinary_file_preflight;
 mod repository_structure;
 mod commit_inventory;
 mod merge_conflict;
@@ -61,6 +66,8 @@ mod recovery_live;
 mod recovery_lab;
 mod file_operations;
 mod commit_ignore;
+mod ignore_editor;
+mod undo_preflight;
 mod patch_identity;
 mod history_stats;
 mod ref_signature;
@@ -106,11 +113,14 @@ pub struct Git {
 #[derive(Clone)]
 pub struct Context {
     opened_identity:Option<[(u64,u64);3]>,
+    ordinary_preflight:Option<Arc<ordinary_file_preflight::PlanSeal>>,
+    ordinary_raw_plan:Option<Arc<ordinary_raw::RawPlan>>,
     pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String,
     index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>>,
     unstage: Option<unstage::Cursor>,
     recovery_lab: Option<Arc<recovery_lab::Lab>>,
     file_operation: Option<Arc<file_operations::FileLab>>,
+    ignore_editor: Option<Arc<ignore_editor::Editor>>,
     rebase_plan: Option<Arc<crate::pb::RebasePlan>>,
     merge_preview: Option<Arc<crate::pb::MergePreview>>,
     private_exports: Arc<std::sync::Mutex<Vec<cache_lease::Cache>>>,
@@ -470,6 +480,7 @@ async fn collect<R: AsyncRead + Unpin>(mut r: R, cap: usize) -> Result<Vec<u8>> 
 }
 
 impl Git {
+    pub async fn owned_policy_probe(&self,q:crate::pb::OwnedPolicyProbe,c:Cancel)->Result<crate::pb::OwnedPolicyObservation>{crate::owned_remote::policy_probe(self.exe.clone(),q,c).await}
     pub async fn owned_upstream_prepare_recover(&self,q:crate::pb::OwnedUpstreamPrepare,generation:u64,cancel:Cancel)->Result<(crate::pb::OwnedUpstreamPlan,crate::owned_remote::Session)>{
         crate::owned_remote::Session::upstream_prepare_recover(self.exe.clone(),q,generation,cancel).await
     }
@@ -682,7 +693,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,ordinary_preflight:None,ordinary_raw_plan:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

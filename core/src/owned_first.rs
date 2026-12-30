@@ -145,7 +145,10 @@ mod unix{
             Ok(Self{repository:dir_key(&g)?,tree:dir_key(&root)?,objects:dir_key(&g.join("objects"))?,heads:dir_key(&g.join("refs/heads"))?,
                 config:key(&regular(&g.join("config"),64*1024)?),root,format})
         }
-        fn check(&self)->Result<()>{
+        fn check(&self)->Result<()>{self.check_at(b"ref: refs/heads/main\n")}
+        fn check_at(&self,expected_head:&[u8])->Result<()>{self.check_structure()?;
+            if regular(&self.root.join(".git/HEAD"),1024)?!=expected_head{return Err(unverified());}Ok(())}
+        fn check_structure(&self)->Result<()>{
             private_dir(&self.root)?;let g=self.root.join(".git");owned_metadata_tree(&g)?;
             if dir_key(&g)?!=self.repository||dir_key(&self.root)?!=self.tree||dir_key(&g.join("objects"))?!=self.objects||
                 dir_key(&g.join("refs/heads"))?!=self.heads||key(&regular(&g.join("config"),64*1024)?)!=self.config{return Err(unverified());}
@@ -156,7 +159,6 @@ mod unix{
                 Ok(m) if m.is_dir()=>{if fs::read_dir(g.join("hooks")).map_err(|_|unverified())?.next().is_some(){return Err(unverified());}},
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(unverified()),
             }
-            if regular(&g.join("HEAD"),1024)?!=b"ref: refs/heads/main\n"{return Err(unverified());}
             let paths=fs::read_dir(&self.root).map_err(|_|unverified())?.map(|e|e.map(|e|e.file_name())).collect::<std::io::Result<Vec<_>>>().map_err(|_|unverified())?;
             if paths.len()!=2||!paths.iter().any(|p|p==FILE)||!paths.iter().any(|p|p==".git"){return Err(unverified());}
             Ok(())
@@ -277,7 +279,10 @@ mod unix{
             file.write_all(&data).and_then(|_|file.sync_all()).map_err(|_|unverified())?;
             fs::File::open(root).and_then(|f|f.sync_all()).map_err(|_|unverified())
         }
-        fn open(root:&Path)->Result<Self>{
+        fn open(root:&Path)->Result<Self>{Self::open_at(root,b"ref: refs/heads/main\n")}
+        fn open_at(root:&Path,expected_head:&[u8])->Result<Self>{Self::open_impl(root,Some(expected_head))}
+        fn open_structure(root:&Path)->Result<Self>{Self::open_impl(root,None)}
+        fn open_impl(root:&Path,expected_head:Option<&[u8]>)->Result<Self>{
             private_dir(root)?;let bytes=regular(&root.join("enrollment"),1024)?;
             let data=bytes.strip_prefix(ENROLL).ok_or_else(unverified)?;
             if data.len()!=1+8*32+2*40{return Err(unverified());}
@@ -290,7 +295,7 @@ mod unix{
             };
             let backup=record(Kind::Backup)?;let receipt=record(Kind::Receipt)?;
             if root_id!=dir_key(root)?{return Err(unverified());}
-            let source=Source{root:root.join("source"),repository,tree,objects,heads,config,format:fmt};source.check()?;
+            let source=Source{root:root.join("source"),repository,tree,objects,heads,config,format:fmt};if let Some(head)=expected_head{source.check_at(head)?;}else{source.check_structure()?;}
             Ok(Self{root:root_id,source,registration,records:Records{backup,receipt}})
         }
     }
@@ -456,4 +461,26 @@ impl BranchSession{
     pub async fn prepare(_:pb::OwnedBranchPlanRequest,_:u64,_:Cancel)->Result<(pb::OwnedBranchPlan,Self)>{Err(denied())}
     pub async fn confirm(self,_:pb::OwnedBranchConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedBranchStatus>,Self){(Err(denied()),self)}
     pub async fn recover(_:pb::OwnedBranchRecoverRequest,_:Cancel)->Result<pb::OwnedBranchStatus>{Err(denied())}
+}
+
+#[cfg(unix)]
+pub use unix::stage::nav::NavSession;
+#[cfg(not(unix))]
+pub struct NavSession;
+#[cfg(not(unix))]
+impl NavSession{
+    pub async fn prepare(_:pb::OwnedNavPlanRequest,_:u64,_:Cancel,_:bool)->Result<(pb::OwnedNavPlan,Self)>{Err(denied())}
+    pub async fn confirm(self,_:pb::OwnedNavConfirmRequest,_:u64,_:Cancel,_:bool)->(Result<pb::OwnedNavStatus>,Self){(Err(denied()),self)}
+    pub async fn recover(_:pb::OwnedNavRecoverRequest,_:Cancel,_:bool)->Result<pb::OwnedNavStatus>{Err(denied())}
+}
+
+#[cfg(unix)]
+pub use unix::stage::revert::RevertSession;
+#[cfg(not(unix))]
+pub struct RevertSession;
+#[cfg(not(unix))]
+impl RevertSession{
+    pub async fn prepare(_:pb::OwnedRevertPlanRequest,_:u64,_:Cancel)->Result<(pb::OwnedRevertPlan,Self)>{Err(denied())}
+    pub async fn confirm(self,_:pb::OwnedRevertConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedChangeStatus>,Self){(Err(denied()),self)}
+    pub async fn recover(_:pb::OwnedRevertRecoverRequest,_:Cancel)->Result<pb::OwnedChangeStatus>{Err(denied())}
 }

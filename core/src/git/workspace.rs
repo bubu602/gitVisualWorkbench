@@ -237,6 +237,13 @@ impl Git {
         });
         #[cfg(not(unix))]
         let state = None;
+        #[cfg(target_os="linux")]
+        {
+            // Only an invitation to a separate, explicit raw plan. No
+            // workspace state or existing attested eligibility is changed.
+            list.raw_selected_available=!list.preview_available&&!ctx.repo.bare&&ctx.repo.git_dir==ctx.repo.common_dir&&
+                ctx.opened_identity==Some(cap.identity)&&!list.files.is_empty();
+        }
         // Never publish a truncated set as the accepted inventory.
         if list.encoded_len() > crate::framing::MAX_FRAME - 64 { return Err(limited()); }
         Ok((list, state))

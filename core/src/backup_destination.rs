@@ -1,0 +1,229 @@
+//! Explicit, local-only GDBA publication. A mode-0600 pending sibling is
+//! fsynced then linked atomically to the new final name; existing names are
+//! never truncated or overwritten. A post-link failure is reported honestly
+//! as unverified publication, never silently removed or retried.
+use crate::{backup_archive::Archive,backup_manifest::VerifiedContent,git::{Cancel,failure},pb::ErrorCode};
+use sha2::{Digest,Sha256};
+use std::{fs::File,path::{Path,PathBuf},io::{Read,Write,Seek,SeekFrom}};
+type Result<T>=std::result::Result<T,crate::pb::Failure>;
+fn invalid()->crate::pb::Failure{failure(ErrorCode::InvalidRequest,"备份目标不满足新文件安全条件")}
+fn changed()->crate::pb::Failure{failure(ErrorCode::StaleContext,"备份目录或文件身份已变化")}
+fn failed()->crate::pb::Failure{failure(ErrorCode::GitFailed,"备份文件持久化或回读失败")}
+#[cfg(not(unix))] fn unsupported()->crate::pb::Failure{failure(ErrorCode::Unsupported,"当前平台未提供安全的不可覆盖备份发布")}
+const MAX:u64=40*1024*1024;
+fn hex(b:&[u8])->String{b.iter().map(|v|format!("{v:02x}")).collect()}
+pub(crate) struct Published {pub(crate) verified:bool,pub(crate) sha256:String,pub(crate) bytes:u64}
+#[cfg(unix)]
+mod native{
+    use super::*;
+    use cap_fs_ext::{FollowSymlinks,MetadataExt as CapExt,OpenOptionsFollowExt};
+    use cap_std::fs::{Dir,OpenOptions,OpenOptionsExt,Metadata};
+    use std::os::unix::fs::{MetadataExt,PermissionsExt};
+    type Id=(u64,u64);
+    fn cap_id(m:&Metadata)->Id{(CapExt::dev(m),CapExt::ino(m))}
+    fn file_id(m:&std::fs::Metadata)->Id{(MetadataExt::dev(m),MetadataExt::ino(m))}
+    fn canonical_parent(path:&Path)->Result<(PathBuf,String,Dir,Id)>{
+        if !path.is_absolute()||path.as_os_str().len()>8192{return Err(invalid());}
+        let leaf=path.file_name().and_then(|x|x.to_str()).ok_or_else(invalid)?;
+        if !leaf.ends_with(".gda")||leaf.len()>120||leaf.len()<5||leaf.starts_with(['.','-'])||
+            leaf.contains("..")||!leaf.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)){return Err(invalid());}
+        let parent=path.parent().ok_or_else(invalid)?;
+        let canonical=parent.canonicalize().map_err(|_|invalid())?;
+        if canonical!=parent||!std::fs::symlink_metadata(parent).map_err(|_|invalid())?.is_dir(){return Err(invalid());}
+        let dir=crate::worktree_capture::open_root(&canonical)?;
+        let identity=cap_id(&dir.dir_metadata().map_err(|_|failed())?);
+        Ok((canonical,leaf.into(),dir,identity))
+    }
+    fn check_parent(parent:&Path,dir:&Dir,id:Id)->Result<()>{
+        if parent.canonicalize().map_err(|_|changed())?!=parent||cap_id(&dir.dir_metadata().map_err(|_|changed())?)!=id{return Err(changed());}
+        let fresh=crate::worktree_capture::open_root(parent)?;
+        if cap_id(&fresh.dir_metadata().map_err(|_|changed())?)!=id{return Err(changed());}Ok(())
+    }
+    fn check_unoccupied(dir:&Dir,leaf:&str,c:&Cancel)->Result<()>{
+        match dir.symlink_metadata(leaf){Ok(_)=>return Err(invalid()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(invalid())}
+        for(i,e) in dir.entries().map_err(|_|invalid())?.enumerate(){
+            if i>=10000||*c.borrow(){return Err(invalid());}
+            if e.map_err(|_|invalid())?.file_name().to_string_lossy().eq_ignore_ascii_case(leaf){return Err(invalid());}
+        }Ok(())
+    }
+    fn safe_parent_mode(dir:&Dir)->Result<()>{
+        let m=dir.try_clone().map_err(|_|changed())?.into_std_file().metadata().map_err(|_|changed())?;
+        if m.uid()!=unsafe{libc::geteuid()}||m.permissions().mode()&0o022!=0{return Err(changed());}Ok(())
+    }
+    fn check_published_name(dir:&Dir,leaf:&str)->Result<()>{
+        for(i,e) in dir.entries().map_err(|_|changed())?.enumerate(){
+            if i>=10000{return Err(changed());}
+            let name=e.map_err(|_|changed())?.file_name();
+            if name.to_string_lossy().eq_ignore_ascii_case(leaf)&&name.as_os_str()!=leaf{return Err(changed());}
+        }Ok(())
+    }
+    fn safe_file_mode(f:&File)->Result<()>{
+        let m=f.metadata().map_err(|_|changed())?;
+        if m.uid()!=unsafe{libc::geteuid()}||m.permissions().mode()&0o777!=0o600{return Err(changed());}Ok(())
+    }
+    fn sync_dir(dir:&Dir,id:Id)->Result<()>{
+        let mut opts=OpenOptions::new();opts.read(true).follow(FollowSymlinks::No).custom_flags(libc::O_DIRECTORY|libc::O_NONBLOCK);
+        let f=dir.open_with(".",&opts).map_err(|_|failed())?.into_std();
+        let md=f.metadata().map_err(|_|failed())?;
+        if !md.is_dir()||file_id(&md)!=id{return Err(changed());}
+        f.sync_all().map_err(|_|failed())
+    }
+    fn check_file(dir:&Dir,name:&str,id:Id,size:u64,links:u64)->Result<()>{
+        let md=dir.symlink_metadata(name).map_err(|_|changed())?;
+        if !md.is_file()||cap_id(&md)!=id||md.len()!=size||CapExt::nlink(&md)!=links{return Err(changed());}Ok(())
+    }
+    fn read_file(dir:&Dir,name:&str)->Result<(File,Id,u64)>{
+        let md=dir.symlink_metadata(name).map_err(|_|invalid())?;
+        if !md.is_file()||CapExt::nlink(&md)!=1||md.len()>MAX||md.len()==0{return Err(invalid());}
+        let mut opt=OpenOptions::new();opt.read(true).follow(FollowSymlinks::No).custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);
+        let f=dir.open_with(name,&opt).map_err(|_|invalid())?.into_std();
+        let opened=f.metadata().map_err(|_|invalid())?;
+        if !opened.is_file()||MetadataExt::nlink(&opened)!=1||file_id(&opened)!=cap_id(&md)||opened.len()!=md.len(){return Err(changed());}
+        Ok((f,file_id(&opened),opened.len()))
+    }
+    fn sha(mut f:impl Read,mut out:impl Write,limit:u64,c:&Cancel,finish:bool)->Result<(String,u64)>{
+        let mut hash=Sha256::new();let mut size=0u64;let mut buf=vec![0;32*1024];
+        loop{
+            if !finish&&*c.borrow(){return Err(failure(ErrorCode::Canceled,"备份发布已取消"));}
+            let n=f.read(&mut buf).map_err(|_|failed())?;if n==0{break;}
+            size=size.checked_add(n as u64).ok_or_else(failed)?;if size>limit{return Err(invalid());}
+            hash.update(&buf[..n]);out.write_all(&buf[..n]).map_err(|_|failed())?;
+        }Ok((hex(&hash.finalize()),size))
+    }
+    pub(crate) struct Destination {parent:PathBuf,leaf:String,dir:Dir,id:Id,excluded:Vec<(PathBuf,Id,u64)>}
+    impl Destination{
+        pub(crate) fn prepare(path:&str,roots:&[PathBuf],c:&Cancel)->Result<Self>{
+            let path=Path::new(path);let (parent,leaf,dir,id)=canonical_parent(path)?;
+            // No shared-writable parent for a sensitive source-code archive.
+            safe_parent_mode(&dir)?;
+            let mount=crate::worktree_capture::dir_mount(&dir)?;let mut excluded=vec![];
+            for root in roots{
+                let root=root.canonicalize().map_err(|_|invalid())?;
+                if path.starts_with(&root)||root.starts_with(path){return Err(invalid());}
+                let d=crate::worktree_capture::open_root(&root)?;
+                let rid=cap_id(&d.dir_metadata().map_err(|_|invalid())?);let rm=crate::worktree_capture::dir_mount(&d)?;
+                // Refuse same-device differing mount identities: one could be
+                // a bind alias into the protected source or metadata.
+                if id==rid||id.0==rid.0&&mount!=rm{return Err(invalid());}
+                excluded.push((root,rid,rm));
+            }
+            check_unoccupied(&dir,&leaf,c)?;check_parent(&parent,&dir,id)?;
+            if fs2::available_space(&parent).map_err(|_|invalid())?<MAX+32*1024*1024{return Err(invalid());}
+            Ok(Self{parent,leaf,dir,id,excluded})
+        }
+        fn recheck(&self,c:&Cancel,unoccupied:bool)->Result<()>{
+            check_parent(&self.parent,&self.dir,self.id)?;safe_parent_mode(&self.dir)?;
+            for (root,id,mount) in &self.excluded{
+                let d=crate::worktree_capture::open_root(root)?;
+                if cap_id(&d.dir_metadata().map_err(|_|changed())?)!=*id||crate::worktree_capture::dir_mount(&d)?!=*mount{return Err(changed());}
+            }
+            if unoccupied{check_unoccupied(&self.dir,&self.leaf,c)?;}Ok(())
+        }
+        pub(crate) fn publish(&self,private:&Path,expected:VerifiedContent,c:&Cancel)->Result<Published>{
+            self.recheck(c,true)?;
+            let input=File::open(private).map_err(|_|failed())?;
+            let size=input.metadata().map_err(|_|failed())?.len();if size==0||size>MAX{return Err(invalid());}
+            let mut nonce=[0;16];File::open("/dev/urandom").map_err(|_|failed())?.read_exact(&mut nonce).map_err(|_|failed())?;
+            let pending=format!(".gitdock-pending-{}.gda",hex(&nonce));
+            let mut opt=OpenOptions::new();opt.read(true).write(true).create_new(true).follow(FollowSymlinks::No).mode(0o600).custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);
+            let mut f=self.dir.open_with(&pending,&opt).map_err(|_|invalid())?.into_std();
+            let md=f.metadata().map_err(|_|failed())?;let identity=file_id(&md);
+            if !md.is_file()||MetadataExt::nlink(&md)!=1||md.permissions().mode()&0o777!=0o600||md.uid()!=unsafe{libc::geteuid()}||identity.0!=self.id.0{return Err(failed());}
+            let outcome=(||{
+                sync_dir(&self.dir,self.id)?;
+                let (digest,n)=sha(input,&mut f,size,c,false)?;
+                if n!=size{return Err(failed());}f.sync_all().map_err(|_|failed())?;
+                check_file(&self.dir,&pending,identity,size,1)?;
+                f.seek(SeekFrom::Start(0)).map_err(|_|failed())?;
+                let mut checked=Archive::open(f.try_clone().map_err(|_|failed())?,||*c.borrow()).map_err(|_|failed())?;
+                if checked.verify(||*c.borrow()).map_err(|_|failed())?!=expected{return Err(failed());}
+                drop(checked);self.recheck(c,true)?;safe_file_mode(&f)?;check_file(&self.dir,&pending,identity,size,1)?;
+                // The only irreversible step. Never replace an existing name.
+                self.dir.hard_link(&pending,&self.dir,&self.leaf).map_err(|_|invalid())?;
+                // Once the final name exists, finish the bounded readback even
+                // if cancellation was requested. Report uncertainty, not a
+                // false clean failure or silent deletion of a published file.
+                let verified=(||{
+                    self.recheck(c,false)?;safe_file_mode(&f)?;check_published_name(&self.dir,&self.leaf)?;
+                    check_file(&self.dir,&pending,identity,size,2)?;
+                    check_file(&self.dir,&self.leaf,identity,size,2)?;
+                    sync_dir(&self.dir,self.id)?;
+                    check_file(&self.dir,&pending,identity,size,2)?;
+                    self.dir.remove_file(&pending).map_err(|_|failed())?;
+                    sync_dir(&self.dir,self.id)?;
+                    check_file(&self.dir,&self.leaf,identity,size,1)?;
+                    let (mut final_file,id,n)=read_file(&self.dir,&self.leaf)?;
+                    if id!=identity||n!=size{return Err(changed());}safe_file_mode(&final_file)?;
+                    let (actual,total)=sha(&mut final_file,std::io::sink(),size,c,true)?;
+                    if actual!=digest||total!=size{return Err(failed());}
+                    final_file.seek(SeekFrom::Start(0)).map_err(|_|failed())?;
+                    let mut archive=Archive::open(final_file,||false).map_err(|_|failed())?;
+                    if archive.verify(||false).map_err(|_|failed())?!=expected{return Err(failed());}
+                    self.recheck(c,false)?;safe_file_mode(&f)?;check_published_name(&self.dir,&self.leaf)?;check_file(&self.dir,&self.leaf,identity,size,1)?;Ok(())
+                })().is_ok();
+                Ok(Published{verified,sha256:digest,bytes:size})
+            })();
+            // Before publication, retire only the still-identical private
+            // pending entry. If another actor changed it, leave it untouched.
+            if outcome.is_err(){if let Ok(m)=self.dir.symlink_metadata(&pending){if cap_id(&m)==identity&&m.is_file()&&CapExt::nlink(&m)==1{let _=self.dir.remove_file(&pending);let _=sync_dir(&self.dir,self.id);}}}
+            outcome
+        }
+    }
+    pub(crate) struct Selected {pub(crate) archive:Archive<File>,parent:PathBuf,leaf:String,dir:Dir,parent_id:Id,file_id:Id,size:u64}
+    impl Selected{
+        pub(crate) fn open(path:&str,c:&Cancel)->Result<Self>{
+            let (parent,leaf,dir,parent_id)=canonical_parent(Path::new(path))?;
+            let (file,file_id,size)=read_file(&dir,&leaf)?;
+            let archive=Archive::open(file,||*c.borrow()).map_err(|_|failed())?;
+            let result=Self{archive,parent,leaf,dir,parent_id,file_id,size};
+            check_parent(&result.parent,&result.dir,result.parent_id)?;
+            check_file(&result.dir,&result.leaf,result.file_id,result.size,1)?;
+            Ok(result)
+        }
+        pub(crate) fn recheck(&mut self,c:&Cancel)->Result<VerifiedContent>{
+            let report=self.archive.verify(||*c.borrow()).map_err(|_|failed())?;
+            check_parent(&self.parent,&self.dir,self.parent_id)?;
+            check_file(&self.dir,&self.leaf,self.file_id,self.size,1)?;
+            let (f,id,size)=read_file(&self.dir,&self.leaf)?;
+            if id!=self.file_id||size!=self.size{return Err(changed());}
+            let other=Archive::open(f,||*c.borrow()).map_err(|_|failed())?;
+            if other.initial_report()!=report||other.manifest()!=self.archive.manifest(){return Err(changed());}
+            check_parent(&self.parent,&self.dir,self.parent_id)?;
+            check_file(&self.dir,&self.leaf,self.file_id,self.size,1)?;
+            Ok(report)
+        }
+    }
+}
+#[cfg(unix)] pub(crate) use native::{Destination,Selected};
+#[cfg(not(unix))]
+pub(crate) struct Destination;
+#[cfg(not(unix))]
+impl Destination{
+    pub(crate) fn prepare(_: &str,_:&[PathBuf],_:&Cancel)->Result<Self>{Err(unsupported())}
+    pub(crate) fn publish(&self,_:&Path,_:VerifiedContent,_:&Cancel)->Result<Published>{Err(unsupported())}
+}
+#[cfg(not(unix))]
+pub(crate) struct Selected{pub(crate) archive:Archive<File>}
+#[cfg(not(unix))]
+impl Selected{
+    pub(crate) fn open(_:&str,_:&Cancel)->Result<Self>{Err(unsupported())}
+    pub(crate) fn recheck(&mut self,_:&Cancel)->Result<VerifiedContent>{Err(unsupported())}
+}
+
+#[cfg(all(test,unix))]
+mod tests{
+    use super::*;
+    #[test]
+    fn destination_late_occupation_never_consumes_or_replaces_existing_file(){
+        let source=tempfile::tempdir().unwrap();let out=tempfile::tempdir().unwrap();
+        let parent=out.path().canonicalize().unwrap();let final_path=parent.join("late.gda");
+        let private=source.path().join("unpublished");std::fs::write(&private,b"unread test input").unwrap();
+        let (_tx,c)=tokio::sync::watch::channel(false);
+        let dest=Destination::prepare(final_path.to_str().unwrap(),&[source.path().to_path_buf()],&c).unwrap();
+        std::fs::write(&final_path,b"late external file").unwrap();
+        let dummy=VerifiedContent{manifest_digest:[0;32],unique_objects:0,total_bytes:0};
+        assert!(dest.publish(&private,dummy,&c).is_err());
+        assert_eq!(std::fs::read(&final_path).unwrap(),b"late external file");
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(),1);
+    }
+}

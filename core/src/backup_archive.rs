@@ -172,7 +172,7 @@ mod tests {
                 WorktreeEntry { path_key: b"empty".to_vec(), mode: 0o644, kind: EntryKind::Regular as i32,
                     content: Some(reference(b"")) },
             ],
-            bundle: Some(reference(HISTORY)),
+            bundle: Some(reference(HISTORY)),raw_index:None,
         }
     }
     fn object(r: &ContentRef) -> io::Result<Cursor<&'static [u8]>> {

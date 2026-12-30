@@ -156,6 +156,17 @@ impl fmt::Debug for Observation {
     }
 }
 
+// Metadata-only observation of an explicitly selected exact relative key.
+// No content bytes are read, and the private equality seal is not a write
+// permission, global inventory or proof of ignore/semantic Git status.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum EntryKind { Missing, Regular, Directory, Unsafe }
+#[derive(PartialEq,Eq)]
+pub(crate) struct EntryMetadata {
+    pub(crate) kind:EntryKind, pub(crate) size:u64,
+    key:Vec<u8>,chain:Vec<Identity>,missing_at:Option<usize>,
+    leaf:Option<(Identity,u64,Option<fs::Permissions>,Option<std::time::SystemTime>)>,
+}
 /// Pin the already resolved worktree and both metadata roots. No filesystem
 /// matching against displayed paths; use only an index-derived relative key.
 /// Ordinary same-device directories are allowed, but metadata directories,
@@ -196,6 +207,57 @@ impl Reader {
     // substitute for invoking root_checked/require_bound_identity again.
     pub(crate) fn observed_mount(&self)->u64{self.mount}
     fn is_protected(&self,identity:Identity)->bool{self.protected.iter().any(|(_,x)|*x==identity)}
+    fn metadata_once(&self,key:&[u8],parts:&[OsString],cancel:&Cancel)->Result<EntryMetadata>{
+        check_cancel(cancel)?;
+        let mut dir=self.root_checked()?;let mut chain=vec![self.root_id];let mut scan=0;
+        for (i,name) in parts.iter().enumerate(){
+            check_cancel(cancel)?;
+            let before=match dir.symlink_metadata(name){
+                Ok(m)=>m,
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(EntryMetadata{kind:EntryKind::Missing,size:0,key:key.to_vec(),chain,missing_at:Some(i),leaf:None}),
+                Err(_)=>return Err(failed()),
+            };
+            let unsafe_entry=|chain:Vec<Identity>|EntryMetadata{kind:EntryKind::Unsafe,size:0,key:key.to_vec(),chain,missing_at:None,
+                leaf:Some((id(&before),before.len(),None,None))};
+            if !exact_name(&dir,name,&mut scan,cancel)?||self.is_protected(id(&before))||id(&before).0!=self.root_id.0{return Ok(unsafe_entry(chain));}
+            if i+1!=parts.len(){
+                if !before.is_dir(){return Ok(unsafe_entry(chain));}
+                let child=dir.open_dir_nofollow(name).map_err(|_|unsupported())?;
+                let actual=child.dir_metadata().map_err(|_|failed())?;
+                if !actual.is_dir()||id(&before)!=id(&actual)||self.is_protected(id(&actual))||dir_mount(&child)?!=self.mount||
+                    !plain(&child.try_clone().map_err(|_|failed())?.into_std_file().metadata().map_err(|_|failed())?){return Err(unsupported());}
+                chain.push(id(&actual));dir=child;continue;
+            }
+            // Open handles only for metadata and identity; never read data.
+            let (kind,opened,standard)=if before.is_dir(){
+                let child=dir.open_dir_nofollow(name).map_err(|_|unsupported())?;
+                let opened=child.dir_metadata().map_err(|_|failed())?;
+                let standard=child.into_std_file();
+                if !opened.is_dir(){return Err(stale());}
+                (EntryKind::Directory,opened,standard)
+            }else if regular(&before,self.root_id){
+                let mut opts=OpenOptions::new();opts.read(true).follow(FollowSymlinks::No);
+                #[cfg(unix)] {use cap_std::fs::OpenOptionsExt;opts.custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);}
+                let f=dir.open_with(name,&opts).map_err(|_|unsupported())?;let opened=f.metadata().map_err(|_|failed())?;
+                if !same(&before,&opened,self.root_id){return Err(stale());}
+                (EntryKind::Regular,opened,f.into_std())
+            }else{return Ok(unsafe_entry(chain));};
+            let md=standard.metadata().map_err(|_|failed())?;
+            if id(&opened)!=id(&before)||opened.len()!=before.len()||
+                opened.modified().ok().zip(before.modified().ok()).is_none_or(|(a,b)|a!=b)||!plain(&md)||mount_id(&standard)?!=self.mount{return Err(stale());}
+            let after=dir.symlink_metadata(name).map_err(|_|stale())?;
+            if id(&after)!=id(&opened)||after.len()!=opened.len()||
+                after.modified().ok().zip(opened.modified().ok()).is_none_or(|(a,b)|a!=b){return Err(stale());}
+            return Ok(EntryMetadata{kind,size:if kind==EntryKind::Regular{opened.len()}else{0},key:key.to_vec(),chain,missing_at:None,
+                leaf:Some((id(&opened),opened.len(),Some(md.permissions()),md.modified().ok()))});
+        }
+        Err(unsupported())
+    }
+    pub(crate) fn observe_entry_metadata(&self,key:&[u8],cancel:&Cancel)->Result<EntryMetadata>{
+        let parts=components(key)?;let before=self.metadata_once(key,&parts,cancel)?;
+        if before!=self.metadata_once(key,&parts,cancel)?{return Err(stale());}
+        self.root_checked()?;check_cancel(cancel)?;Ok(before)
+    }
     fn read_once(&self,key:&[u8],parts:&[OsString],byte_limit:u64,absent_only:bool,
         scan:&mut usize,cancel:&Cancel)->Result<Observation>{
         check_cancel(cancel)?;

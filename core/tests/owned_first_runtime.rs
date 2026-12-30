@@ -190,6 +190,49 @@ mod unix{
             let reply=c.call(15,Action::OwnedBranchRecover(pb::OwnedBranchRecoverRequest{workspace_id:id.clone(),rename:true}));
             let Reply::OwnedBranchRecover(rec)=reply else{panic!("rename recovery {reply:?}")};assert_eq!(rec.task_id,moved.task_id);assert_eq!(rec.verified_branch,"moved");
             assert!(matches!(c.call(15,Action::OwnedBranchRecover(pb::OwnedBranchRecoverRequest{workspace_id:id.clone(),rename:false})),Reply::Failure(_)));
+
+            // Actual normal-binary light and unsigned annotated tags in both
+            // object formats, then same-commit symbolic switch and tag detach.
+            assert!(matches!(c.call(16,Action::OwnedTagPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:1,name:"bad/name".into(),explicit_scoped:true,..Default::default()})),Reply::Failure(_)));
+            let reply=c.call(16,Action::OwnedTagPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:1,name:"owned-light".into(),explicit_scoped:true,..Default::default()}));
+            let Reply::OwnedTagPlan(light)=reply else{panic!("light plan {reply:?}")};
+            assert!(light.independently_restored&&light.unsigned&&light.same_commit_no_worktree_write);assert_eq!(light.target_oid,committed.verified_commit_oid);assert_eq!(light.object_oid,light.target_oid);
+            let confirm=pb::OwnedNavConfirmRequest{workspace_id:id.clone(),operation:1,plan_id:light.plan_id,receipt_digest:light.receipt_digest,challenge:light.challenge,explicitly_confirmed:true};
+            let mut wrong=confirm.clone();wrong.challenge[0]^=1;assert!(matches!(c.call(16,Action::OwnedTagConfirm(wrong)),Reply::Failure(_)));
+            let reply=c.call(16,Action::OwnedTagConfirm(confirm.clone()));let Reply::OwnedTagConfirm(t)=reply else{panic!("light confirm {reply:?}")};assert_eq!(t.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(t.verified_name,"owned-light");
+            assert_eq!(git(&exe,&src,&["rev-parse","refs/tags/owned-light"]),format!("{}\n",committed.verified_commit_oid).as_bytes());assert!(!src.join(".git/logs/refs/tags/owned-light").exists());
+            assert!(matches!(c.call(16,Action::OwnedTagConfirm(confirm)),Reply::OwnedTagConfirm(x) if x.task_id==t.task_id));
+            drop(c);let mut c=Client::new(&exe);
+            let reply=c.call(17,Action::OwnedTagRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:1}));let Reply::OwnedTagRecover(rec)=reply else{panic!("light recovery {reply:?}")};assert_eq!(rec.task_id,t.task_id);
+            assert!(matches!(c.call(18,Action::OwnedTagPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:2,name:"OWNED-LIGHT".into(),message:"collision".into(),explicit_scoped:true})),Reply::Failure(_)));
+            let reply=c.call(18,Action::OwnedTagPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:2,name:"owned-annotated".into(),message:"release fixture".into(),explicit_scoped:true}));
+            let Reply::OwnedTagPlan(annotated)=reply else{panic!("annotated plan {reply:?}")};assert!(annotated.independently_restored&&annotated.unsigned);assert_ne!(annotated.object_oid,annotated.target_oid);
+            let confirm=pb::OwnedNavConfirmRequest{workspace_id:id.clone(),operation:2,plan_id:annotated.plan_id,receipt_digest:annotated.receipt_digest,challenge:annotated.challenge,explicitly_confirmed:true};
+            let reply=c.call(18,Action::OwnedTagConfirm(confirm.clone()));let Reply::OwnedTagConfirm(a)=reply else{panic!("annotation confirm {reply:?}")};assert_eq!(a.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(a.verified_object_oid,annotated.object_oid);assert_eq!(a.verified_target_oid,committed.verified_commit_oid);
+            assert_eq!(git(&exe,&src,&["cat-file","-t","refs/tags/owned-annotated"]),b"tag\n");
+            assert_eq!(git(&exe,&src,&["rev-parse","refs/tags/owned-annotated^{}"]),format!("{}\n",committed.verified_commit_oid).as_bytes());
+            let raw=git(&exe,&src,&["cat-file","tag","refs/tags/owned-annotated"]);assert!(raw.ends_with(b"release fixture\n"));assert!(!raw.windows(b"-----BEGIN PGP SIGNATURE-----".len()).any(|b|b==b"-----BEGIN PGP SIGNATURE-----"));
+            assert_eq!(git(&exe,&src,&["symbolic-ref","HEAD"]),b"refs/heads/main\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),b"one\ntwo\nthree\n");
+            drop(c);let mut c=Client::new(&exe);
+            let reply=c.call(19,Action::OwnedTagRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:2}));let Reply::OwnedTagRecover(rec)=reply else{panic!("annotated recovery {reply:?}")};assert_eq!(rec.task_id,a.task_id);
+            assert!(matches!(c.call(19,Action::OwnedTagRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:1})),Reply::Failure(_)));
+            let reply=c.call(20,Action::OwnedSwitchPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:3,name:"moved".into(),explicit_scoped:true,..Default::default()}));
+            let Reply::OwnedSwitchPlan(sw)=reply else{panic!("switch plan {reply:?}")};assert!(sw.independently_restored&&sw.same_commit_no_worktree_write);assert_eq!(sw.previous_head_ref,"refs/heads/main");
+            let confirm=pb::OwnedNavConfirmRequest{workspace_id:id.clone(),operation:3,plan_id:sw.plan_id,receipt_digest:sw.receipt_digest,challenge:sw.challenge,explicitly_confirmed:true};
+            let reply=c.call(20,Action::OwnedSwitchConfirm(confirm.clone()));let Reply::OwnedSwitchConfirm(s)=reply else{panic!("switch confirm {reply:?}")};
+            assert_eq!(s.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(s.verified_head_ref,"refs/heads/moved");assert!(!s.detached);
+            assert_eq!(git(&exe,&src,&["symbolic-ref","HEAD"]),b"refs/heads/moved\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),b"one\ntwo\nthree\n");
+            drop(c);let mut c=Client::new(&exe);let reply=c.call(21,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:3}));let Reply::OwnedSwitchRecover(rec)=reply else{panic!("switch recovery {reply:?}")};assert_eq!(rec.task_id,s.task_id);
+            let reply=c.call(22,Action::OwnedSwitchPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:4,name:"owned-annotated".into(),explicit_scoped:true,..Default::default()}));
+            let Reply::OwnedSwitchPlan(detach)=reply else{panic!("detach plan {reply:?}")};assert!(detach.independently_restored&&detach.same_commit_no_worktree_write);assert_eq!(detach.previous_head_ref,"refs/heads/moved");assert_eq!(detach.object_oid,a.verified_object_oid);
+            let confirm=pb::OwnedNavConfirmRequest{workspace_id:id.clone(),operation:4,plan_id:detach.plan_id,receipt_digest:detach.receipt_digest,challenge:detach.challenge,explicitly_confirmed:true};
+            let reply=c.call(22,Action::OwnedSwitchConfirm(confirm.clone()));let Reply::OwnedSwitchConfirm(detached)=reply else{panic!("detach confirm {reply:?}")};assert_eq!(detached.state,pb::FirstCommitTaskState::Completed as i32);assert!(detached.detached&&detached.verified_head_ref.is_empty());
+            assert_eq!(fs::read(src.join(".git/HEAD")).unwrap(),format!("{}\n",committed.verified_commit_oid).as_bytes());
+            assert_eq!(git(&exe,&src,&["rev-parse","refs/heads/main"]),format!("{}\n",committed.verified_commit_oid).as_bytes());assert_eq!(git(&exe,&src,&["rev-parse","refs/heads/moved"]),format!("{}\n",committed.verified_commit_oid).as_bytes());
+            assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),b"one\ntwo\nthree\n");
+            assert!(matches!(c.call(22,Action::OwnedSwitchConfirm(confirm)),Reply::OwnedSwitchConfirm(x) if x.task_id==detached.task_id));
+            drop(c);let mut c=Client::new(&exe);let reply=c.call(23,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:4}));let Reply::OwnedSwitchRecover(rec)=reply else{panic!("detach recovery {reply:?}")};assert_eq!(rec.task_id,detached.task_id);assert!(rec.detached);
+            assert!(matches!(c.call(23,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:3})),Reply::Failure(_)));
             // The earlier intermediate stage state must not be called current
             // after a later exact commit. No attempt can replay publication.
             assert!(matches!(c.call(11,Action::OwnedChangeConfirm(pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),recover_only:true,..Default::default()})),Reply::Failure(_)));
@@ -198,8 +241,99 @@ mod unix{
             assert!(matches!(c.call(11,Action::OwnedChangeConfirm(pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),recover_only:true,commit:true,..Default::default()})),Reply::Failure(_)));
             assert_eq!(git(&exe,&src,&["rev-list","--count","HEAD"]),b"2\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);
             assert!(matches!(c.call(12,Action::Open(pb::Open{directory:src.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
-            assert!(matches!(c.call(16,Action::OwnedBranchPlan(pb::OwnedBranchPlanRequest{workspace_id:id.clone(),new_name:"blocked".into(),explicit_ref_only:true,..Default::default()})),Reply::Failure(_)));
+            assert!(matches!(c.call(24,Action::OwnedTagPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:1,name:"blocked".into(),explicit_scoped:true,..Default::default()})),Reply::Failure(_)));
+            assert!(matches!(c.call(24,Action::OwnedSwitchPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:3,name:"moved".into(),explicit_scoped:true,..Default::default()})),Reply::Failure(_)));
+            assert!(matches!(c.call(24,Action::OwnedBranchPlan(pb::OwnedBranchPlanRequest{workspace_id:id.clone(),new_name:"blocked".into(),explicit_ref_only:true,..Default::default()})),Reply::Failure(_)));
             assert!(matches!(c.call(17,Action::OwnedChangePlan(pb::OwnedChangePlanRequest{workspace_id:id,proposed_text:"blocked".into(),preview_only:true,..Default::default()})),Reply::Failure(_)));
+        }
+    }
+
+    #[test]
+    fn real_owned_exact_inverse_commit_and_recovery(){
+        let exe=exe();let actual=hash(&exe);if option_env!("GITDOCK_OWNED_GIT_SHA256")!=Some(actual.as_str()){return;}
+        for format in ["sha1","sha256"]{
+            let mut c=Client::new(&exe);
+            let Reply::OwnedFirstPlan(first)=c.call(7,Action::OwnedFirstPlan(pb::OwnedFirstPlanRequest{draft_text:"one\ntwo\nthree\n".into(),message:"first".into(),object_format:format.into(),explicitly_create_owned:true}))else{panic!("first plan")};
+            let root=Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-owned-first-{}",first.workspace_id));
+            let _cleanup=Cleanup(root.clone());let src=root.join("source");
+            let Reply::OwnedFirstConfirm(done)=c.call(7,Action::OwnedFirstConfirm(pb::OwnedFirstConfirmRequest{workspace_id:first.workspace_id.clone(),plan_id:first.plan_id,receipt_digest:first.receipt_digest,challenge:first.challenge,explicitly_confirmed:true}))else{panic!("first commit")};
+            assert_eq!(done.state,pb::FirstCommitTaskState::Completed as i32);
+            let head=done.verified_commit_oid;let id=first.workspace_id;let first_index=fs::read(src.join(".git/index")).unwrap();
+            let mut q=pb::OwnedChangePlanRequest{workspace_id:id.clone(),proposed_text:"ONE\ntwo\nTHREE\n".into(),preview_only:true,..Default::default()};
+            let Reply::OwnedChangePlan(preview)=c.call(8,Action::OwnedChangePlan(q.clone()))else{panic!("stage preview")};
+            assert_eq!(preview.edits.len(),4);assert!(preview.preview_only&&preview.worktree_unchanged);
+            q.preview_only=false;q.explicitly_stage_selected=true;q.preview_seal=preview.preview_seal;q.selected=preview.edits.into_iter().take(2).collect();
+            let mut invalid_preview=q.clone();invalid_preview.proposed_text.push_str("extra\n");assert!(matches!(c.call(8,Action::OwnedChangePlan(invalid_preview)),Reply::Failure(_)));
+            let reply=c.call(8,Action::OwnedChangePlan(q));let Reply::OwnedChangePlan(plan)=reply else{panic!("stage plan {reply:?}")};
+            assert!(plan.independently_restored&&plan.worktree_unchanged);assert_eq!(plan.selected_edits,2);
+            assert_eq!(git(&exe,&src,&["show",":draft.txt"]),b"one\ntwo\nthree\n");
+            let confirm=pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),plan_id:plan.plan_id,receipt_digest:plan.receipt_digest,challenge:plan.challenge,explicitly_confirmed:true,..Default::default()};
+            let mut wrong=confirm.clone();wrong.challenge[0]^=1;assert!(matches!(c.call(8,Action::OwnedChangeConfirm(wrong)),Reply::Failure(_)));assert!(matches!(c.call(9,Action::OwnedChangeConfirm(confirm.clone())),Reply::Failure(_)));
+            let reply=c.call(8,Action::OwnedChangeConfirm(confirm.clone()));let Reply::OwnedChangeConfirm(staged)=reply else{panic!("stage confirm {reply:?}")};
+            assert_eq!(staged.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(staged.verified_staged_oid,plan.candidate_oid);
+            let exact_raw=fs::read_dir(root.join("stage-vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with("backup-")).map(|e|fs::read(e.path()).unwrap()).any(|b|b==first_index);assert!(exact_raw);
+            assert_eq!(git(&exe,&src,&["show",":draft.txt"]),b"ONE\ntwo\nthree\n");assert_eq!(fs::read(src.join("draft.txt")).unwrap(),b"one\ntwo\nthree\n");
+            assert_eq!(git(&exe,&src,&["rev-parse","HEAD"]),format!("{head}\n").as_bytes());
+            assert!(matches!(c.call(8,Action::OwnedChangeConfirm(confirm)),Reply::OwnedChangeConfirm(s) if s.task_id==staged.task_id));
+            drop(c);let mut c=Client::new(&exe);
+            let reply=c.call(9,Action::OwnedChangeConfirm(pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),recover_only:true,..Default::default()}));
+            let Reply::OwnedChangeConfirm(rec)=reply else{panic!("recovery {reply:?}")};assert_eq!(rec.task_id,staged.task_id);assert_eq!(rec.verified_staged_oid,staged.verified_staged_oid);
+            let index=fs::read(src.join(".git/index")).unwrap();
+            let reply=c.call(10,Action::OwnedChangePlan(pb::OwnedChangePlanRequest{workspace_id:id.clone(),commit_message:"second selected draft".into(),..Default::default()}));
+            let Reply::OwnedChangePlan(born)=reply else{panic!("born plan {reply:?}")};
+            assert!(born.commit&&born.independently_restored&&born.worktree_unchanged);assert_eq!(born.expected_old_oid,head);
+            let confirm=pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),plan_id:born.plan_id,receipt_digest:born.receipt_digest,challenge:born.challenge,explicitly_confirmed:true,commit:true,..Default::default()};
+            let reply=c.call(10,Action::OwnedChangeConfirm(confirm.clone()));let Reply::OwnedChangeConfirm(committed)=reply else{panic!("born confirm {reply:?}")};
+            assert_eq!(committed.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(committed.verified_commit_oid,born.candidate_oid);
+            let exact_raw=fs::read_dir(root.join("born-vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with("backup-")).map(|e|fs::read(e.path()).unwrap()).any(|b|b==index);assert!(exact_raw);
+            assert_eq!(git(&exe,&src,&["rev-parse","HEAD^"]),format!("{head}\n").as_bytes());assert_eq!(git(&exe,&src,&["show","HEAD:draft.txt"]),b"ONE\ntwo\nthree\n");
+            assert_eq!(git(&exe,&src,&["rev-list","--count","HEAD"]),b"2\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),b"one\ntwo\nthree\n");
+            assert!(matches!(c.call(10,Action::OwnedChangeConfirm(confirm)),Reply::OwnedChangeConfirm(s) if s.task_id==committed.task_id));
+            drop(c);let mut c=Client::new(&exe);
+            let reply=c.call(11,Action::OwnedChangeConfirm(pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),recover_only:true,commit:true,..Default::default()}));
+            let Reply::OwnedChangeConfirm(recovered)=reply else{panic!("born recovery {reply:?}")};assert_eq!(recovered.task_id,committed.task_id);assert_eq!(recovered.verified_commit_oid,born.candidate_oid);
+
+
+            let live=fs::read(src.join("draft.txt")).unwrap();
+            let before=git(&exe,&src,&["rev-parse","HEAD"]);assert_eq!(before,format!("{}\n",committed.verified_commit_oid).as_bytes());
+            let parent=git(&exe,&src,&["rev-parse","HEAD^"]);assert_eq!(parent,format!("{head}\n").as_bytes());
+            let parent_tree=git(&exe,&src,&["rev-parse",&format!("{head}^{{tree}}")]);
+            assert!(matches!(c.call(12,Action::OwnedRevertPlan(pb::OwnedRevertPlanRequest{workspace_id:id.clone(),..Default::default()})),Reply::Failure(_)));
+            let reply=c.call(12,Action::OwnedRevertPlan(pb::OwnedRevertPlanRequest{workspace_id:id.clone(),explicitly_inverse:true,..Default::default()}));
+            let Reply::OwnedRevertPlan(rev)=reply else{panic!("revert stage plan {reply:?}")};let p=rev.candidate.unwrap();
+            assert!(p.independently_restored&&p.worktree_unchanged&&!p.commit);assert_eq!(rev.original_commit_oid,committed.verified_commit_oid);
+            assert_eq!(rev.parent_commit_oid,head);assert_eq!(format!("{}\n",rev.inverse_tree_oid).as_bytes(),parent_tree);
+            let confirm=pb::OwnedRevertConfirmRequest{workspace_id:id.clone(),commit:false,plan_id:p.plan_id,receipt_digest:p.receipt_digest,challenge:p.challenge,explicitly_confirmed:true};
+            let mut wrong=confirm.clone();wrong.challenge[0]^=1;assert!(matches!(c.call(12,Action::OwnedRevertConfirm(wrong)),Reply::Failure(_)));
+            let reply=c.call(12,Action::OwnedRevertConfirm(confirm.clone()));let Reply::OwnedRevertConfirm(staged)=reply else{panic!("revert stage {reply:?}")};
+            assert_eq!(staged.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(staged.verified_staged_oid,p.candidate_oid);
+            assert!(fs::read_dir(root.join("revert-stage-vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with("backup-")).any(|e|fs::read(e.path()).unwrap()==index));
+            assert_eq!(git(&exe,&src,&["show",":draft.txt"]),b"one\ntwo\nthree\n");assert_eq!(fs::read(src.join("draft.txt")).unwrap(),live);assert_eq!(git(&exe,&src,&["rev-parse","HEAD"]),before);
+            assert!(matches!(c.call(12,Action::OwnedRevertConfirm(confirm)),Reply::OwnedRevertConfirm(x) if x.task_id==staged.task_id));
+            drop(c);let mut c=Client::new(&exe);let reply=c.call(13,Action::OwnedRevertRecover(pb::OwnedRevertRecoverRequest{workspace_id:id.clone(),commit:false}));
+            let Reply::OwnedRevertRecover(rec)=reply else{panic!("revert stage recovery {reply:?}")};assert_eq!(rec.task_id,staged.task_id);
+            let inverse_index=fs::read(src.join(".git/index")).unwrap();
+            let reply=c.call(14,Action::OwnedRevertPlan(pb::OwnedRevertPlanRequest{workspace_id:id.clone(),commit:true,reason:"fixture inverse".into(),explicitly_inverse:true}));
+            let Reply::OwnedRevertPlan(rev)=reply else{panic!("revert commit plan {reply:?}")};let p=rev.candidate.unwrap();
+            assert!(p.commit&&p.independently_restored&&p.worktree_unchanged);assert_eq!(p.expected_old_oid,committed.verified_commit_oid);assert_eq!(p.tree_oid,rev.inverse_tree_oid);assert_eq!(rev.parent_commit_oid,head);
+            assert!(rev.message.starts_with(&format!("Revert {}",committed.verified_commit_oid)));assert_eq!(rev.fixed_author,"GitDock Owned Workspace <owned@example.invalid>");
+            let confirm=pb::OwnedRevertConfirmRequest{workspace_id:id.clone(),commit:true,plan_id:p.plan_id,receipt_digest:p.receipt_digest,challenge:p.challenge,explicitly_confirmed:true};
+            let reply=c.call(14,Action::OwnedRevertConfirm(confirm.clone()));let Reply::OwnedRevertConfirm(done)=reply else{panic!("revert publish {reply:?}")};
+            assert_eq!(done.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(done.verified_commit_oid,p.candidate_oid);
+            assert!(fs::read_dir(root.join("revert-born-vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with("backup-")).any(|e|fs::read(e.path()).unwrap()==inverse_index));
+            assert_eq!(git(&exe,&src,&["rev-parse","HEAD^"]),before);assert_eq!(git(&exe,&src,&["rev-parse","HEAD^{tree}"]),parent_tree);
+            assert_eq!(git(&exe,&src,&["show","HEAD:draft.txt"]),live);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),live);assert_eq!(fs::read(src.join(".git/index")).unwrap(),inverse_index);
+            assert_eq!(git(&exe,&src,&["rev-list","--count","HEAD"]),b"3\n");
+            assert!(matches!(c.call(14,Action::OwnedRevertConfirm(confirm)),Reply::OwnedRevertConfirm(x) if x.task_id==done.task_id));
+            drop(c);let mut c=Client::new(&exe);let reply=c.call(15,Action::OwnedRevertRecover(pb::OwnedRevertRecoverRequest{workspace_id:id.clone(),commit:true}));
+            let Reply::OwnedRevertRecover(rec)=reply else{panic!("revert recovery {reply:?}")};assert_eq!(rec.task_id,done.task_id);assert_eq!(rec.verified_commit_oid,done.verified_commit_oid);
+            assert!(matches!(c.call(15,Action::OwnedRevertRecover(pb::OwnedRevertRecoverRequest{workspace_id:id.clone(),commit:false})),Reply::Failure(_)));
+            let raw=fs::read_dir(root.join("revert-born-vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).find(|e|e.file_name().to_string_lossy().starts_with("backup-")&&fs::read(e.path()).unwrap()==inverse_index).unwrap().path();
+            use std::os::unix::fs::PermissionsExt;fs::set_permissions(&raw,fs::Permissions::from_mode(0o600)).unwrap();let mut damaged=inverse_index.clone();damaged[4]^=1;fs::write(&raw,damaged).unwrap();
+            assert!(matches!(c.call(15,Action::OwnedRevertRecover(pb::OwnedRevertRecoverRequest{workspace_id:id.clone(),commit:true})),Reply::Failure(_)));
+            assert_eq!(git(&exe,&src,&["rev-list","--count","HEAD"]),b"3\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),inverse_index);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),live);
+            assert!(matches!(c.call(16,Action::Open(pb::Open{directory:src.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+            assert!(matches!(c.call(17,Action::OwnedRevertPlan(pb::OwnedRevertPlanRequest{workspace_id:id,explicitly_inverse:true,..Default::default()})),Reply::Failure(_)));
         }
     }
 

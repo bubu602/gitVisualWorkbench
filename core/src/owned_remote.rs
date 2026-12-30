@@ -7,6 +7,8 @@ use crate::{pb,git::{Cancel,failure}};
 pub type Result<T>=std::result::Result<T,pb::Failure>;
 fn denied()->pb::Failure{failure(pb::ErrorCode::Unsupported,"应用自有远端能力未通过当前安装登记；普通仓库仍只读")}
 #[cfg(not(target_os="linux"))]
+pub async fn policy_probe(_:std::path::PathBuf,_:pb::OwnedPolicyProbe,_:Cancel)->Result<pb::OwnedPolicyObservation>{Err(denied())}
+#[cfg(not(target_os="linux"))]
 pub struct Session;
 #[cfg(not(target_os="linux"))]
 impl Session {
@@ -182,6 +184,16 @@ impl Native{
     }
     fn run(&self,repo:Repo,args:&[&str],input:Option<&[u8]>,cancel:&Cancel)->Result<Vec<u8>>{
         self.attest()?;check(cancel)?;let cwd=self.path(repo);let id=private(&cwd)?;
+        let policy_receive=args.get(4)==Some(&"receive-pack");
+        let policy_bin=self.root.join("policy-bin");
+        let attest_policy=||->Result<()>{
+            if policy_receive{
+                private(&policy_bin)?;let git=policy_bin.join("git");
+                if fs::symlink_metadata(&git).map_err(|_|stale())?.mode()&0o777!=0o500||key(&regular(&git,MAX_EXE)?)!=self.pin{return Err(denied());}
+                if fs::read_dir(&policy_bin).map_err(|_|stale())?.count()!=1{return Err(stale());}
+            }Ok(())
+        };
+        attest_policy()?;
         if args.first()==Some(&"init"){if fs::read_dir(&cwd).map_err(|_|stale())?.next().is_some(){return Err(stale());}}else{self.safe_layout(repo,cancel)?;}
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|stale())?;
         let out=rt.block_on(async{
@@ -192,6 +204,9 @@ impl Native{
                 .args(["--no-pager","--no-replace-objects","-c","core.autocrlf=false","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",
                     "-c","core.logAllRefUpdates=false","-c","core.fsync=all","-c","core.fsyncMethod=fsync","-c","maintenance.auto=false","-c","gc.auto=0","-c","receive.autogc=false","-c","commit.gpgsign=false","-c","user.name=GitDock Owned","-c","user.email=owned@example.invalid"])
                 .args(args).stdin(if input.is_some(){Stdio::piped()}else{Stdio::null()}).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+            // receive-pack can spawn Git unpack/index subprocesses; resolve
+            // those only through the independent pinned generated executable.
+            if policy_receive{cmd.env("GIT_EXEC_PATH",&policy_bin).env("PATH",&policy_bin);}
             let (mut child,mut isolation)=process_isolation::spawn(cmd).await.map_err(|_|stale())?;
             let mut stdout=child.stdout.take().ok_or_else(stale)?;let mut stdin=child.stdin.take();let mut watch=cancel.clone();
             let work=async{
@@ -205,7 +220,7 @@ impl Native{
             if result.is_err(){let _=isolation.stop();let _=child.start_kill();let _=child.wait().await;}
             result
         })?;
-        self.attest()?;if private(&cwd)?!=id{return Err(stale());}self.safe_layout(repo,cancel)?;check(cancel)?;Ok(out)
+        self.attest()?;attest_policy()?;if private(&cwd)?!=id{return Err(stale());}self.safe_layout(repo,cancel)?;check(cancel)?;Ok(out)
     }
     fn init(&self,repo:Repo,format:&str,c:&Cancel)->Result<()>{
         let path=self.path(repo);create_private(&path)?;
@@ -223,6 +238,74 @@ impl Native{
         let value=line(regular(&path,256)?)?;
         if !oid(&value,format)||self.run(repo,&["cat-file","-t",&value],None,c)?!=b"commit\n"{return Err(stale());}Ok(Some(value))
     }
+}
+// A literal local receive-pack invocation has no transport helper or URL.
+// Only fixed generated commits and a fixed ref are accepted by this private function.
+fn receive(n:&Native,format:&str,old:&str,new:&str,pack:&[u8],c:&Cancel)->Result<Vec<String>>{
+    if !(oid(old,format)||(old.len()==new.len()&&old.bytes().all(|b|b==b'0')))||!oid(new,format)||pack.is_empty()||pack.len()>MAX_PACK-512{return Err(invalid());}
+    let request=format!("{old} {new} {REF}\0report-status object-format={format}\n");
+    let mut bytes=format!("{:04x}",request.len()+4).into_bytes();bytes.extend(request.as_bytes());bytes.extend(b"0000");bytes.extend(pack);
+    let response=n.run(Repo::Receiver,&["-c","receive.denyNonFastForwards=true","-c","receive.denyDeletes=true","receive-pack","--stateless-rpc","."],Some(&bytes),c)?;
+    let mut rest=response.as_slice();let mut lines=vec![];
+    loop{
+        if rest.len()<4{return Err(stale());}
+        let l=usize::from_str_radix(std::str::from_utf8(&rest[..4]).map_err(|_|stale())?,16).map_err(|_|stale())?;
+        if l==0 {if rest.len()!=4{return Err(stale());}break;}
+        if l<4||l>rest.len()||lines.len()>=8{return Err(stale());}
+        lines.push(std::str::from_utf8(&rest[4..l]).map_err(|_|stale())?.to_owned());rest=&rest[l..];
+    }
+    if lines.first().map(String::as_str)!=Some("unpack ok\n"){return Err(stale());}Ok(lines)
+}
+pub async fn policy_probe(exe:PathBuf,q:pb::OwnedPolicyProbe,c:Cancel)->Result<pb::OwnedPolicyObservation>{
+    tokio::task::spawn_blocking(move||{
+        let format=q.object_format.as_str();if !q.explicitly_create_fixture||!matches!(format,"sha1"|"sha256"){return Err(invalid());}
+        let pin=build_pin()?;let temp=tempfile::Builder::new().prefix("gitdock-owned-policy-").permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root_parent()?).map_err(|_|stale())?;
+        let n=Native::install(temp.path(),&exe,pin)?;
+        let bin=n.root.join("policy-bin");create_private(&bin)?;
+        let bytes=regular(&n.exe,MAX_EXE)?;if key(&bytes)!=pin{return Err(denied());}
+        let mut child_git=fs::OpenOptions::new().create_new(true).write(true).mode(0o500).custom_flags(libc::O_NOFOLLOW).open(bin.join("git")).map_err(|_|stale())?;
+        child_git.write_all(&bytes).and_then(|_|child_git.sync_all()).map_err(|_|stale())?;drop(child_git);
+        n.init(Repo::Source,format,&c)?;n.init(Repo::Receiver,format,&c)?;
+        let source=n.path(Repo::Source);let receiver=n.path(Repo::Receiver);
+        let tree=line(n.run(Repo::Source,&["mktree"],Some(b""),&c)?)?;
+        if !oid(&tree,format){return Err(stale());}
+        let commit=|parent:Option<&str>,msg:&str|->Result<String>{
+            let mut args=vec!["commit-tree",&tree,"-m",msg];if let Some(p)=parent{args.extend(["-p",p]);}
+            let id=line(n.run(Repo::Source,&args,None,&c)?)?;if !oid(&id,format){return Err(stale());}Ok(id)
+        };
+        let initial=commit(None,"generated reviewed version")?;
+        let advanced=commit(Some(&initial),"generated receiver advancement")?;
+        let divergent=commit(Some(&initial),"generated divergent local version")?;
+        let descendant=commit(Some(&advanced),"generated stale CAS candidate")?;
+        let pack=|id:&str|n.run(Repo::Source,&["pack-objects","--stdout","--revs"],Some(format!("{id}\n").as_bytes()),&c);
+        let initial_pack=pack(&initial)?;let advanced_pack=pack(&advanced)?;let divergent_pack=pack(&divergent)?;let descendant_pack=pack(&descendant)?;
+        let zero="0".repeat(initial.len());
+        n.run(Repo::Source,&["update-ref","--no-deref",REF,&divergent,&zero],None,&c)?;
+        if line(n.run(Repo::Source,&["rev-parse","--verify",REF],None,&c)?)?!=divergent{return Err(stale());}
+        n.run(Repo::Source,&["fsck","--full","--strict"],None,&c)?;
+        let source_seal=snapshot(&source,false,&c)?;
+        let success=|result:Vec<String>|result==vec!["unpack ok\n".to_owned(),format!("ok {REF}\n")];
+        let check_tip=|expected:&str|->Result<()>{
+            if n.read_ref(Repo::Receiver,format,&c)?.as_deref()!=Some(expected){return Err(stale());}
+            n.run(Repo::Receiver,&["fsck","--full","--strict"],None,&c)?;
+            if n.read_ref(Repo::Receiver,format,&c)?.as_deref()!=Some(expected)||snapshot(&source,false,&c)?!=source_seal{return Err(stale());}Ok(())
+        };
+        if !success(receive(&n,format,&zero,&initial,&initial_pack,&c)?){return Err(stale());}check_tip(&initial)?;
+        if !success(receive(&n,format,&initial,&advanced,&advanced_pack,&c)?){return Err(stale());}check_tip(&advanced)?;
+        let rejected=receive(&n,format,&advanced,&divergent,&divergent_pack,&c)?;
+        if rejected!=vec!["unpack ok\n".to_owned(),format!("ng {REF} non-fast-forward\n")]{return Err(stale());}check_tip(&advanced)?;
+        // Candidate is a descendant of current main, but expected old remains the
+        // previously reviewed tip. The native receiver must reject stale CAS.
+        let stale_result=receive(&n,format,&initial,&descendant,&descendant_pack,&c)?;
+        if stale_result!=vec!["unpack ok\n".to_owned(),format!("ng {REF} failed to update ref\n")]{return Err(stale());}check_tip(&advanced)?;
+        let preview="refs/heads/gitdock-review".to_owned();
+        if !matches!(fs::symlink_metadata(receiver.join(&preview)),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(stale());}
+        // No new branch is created and no force request is exposed.
+        snapshot(&receiver,false,&c)?;check(&c)?;
+        Ok(pb::OwnedPolicyObservation{object_format:format.into(),reviewed_tip:initial,advanced_tip:advanced.clone(),divergent_candidate:divergent,observed_tip:advanced,
+            initial_transfer_verified:true,fast_forward_verified:true,non_fast_forward_rejected:true,stale_expected_tip_rejected:true,
+            source_unchanged_during_attempts:true,new_branch_preview:preview,new_branch_absent_verified:true,external_auth_verified:false})
+    }).await.map_err(|_|stale())?
 }
 #[derive(Clone)]struct Receipt{
     source_id:Key,receiver_id:Key,receiver_objects:Key,receiver_heads:Key,
@@ -777,4 +860,4 @@ mod tests{
 
 }
 #[cfg(target_os="linux")]
-pub use linux::Session;
+pub use linux::{Session,policy_probe};

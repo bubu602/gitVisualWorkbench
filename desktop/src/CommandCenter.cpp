@@ -41,6 +41,8 @@ void MainWindow::showCommandCenter(bool helpMode) {
         {"version",tr("版本与环境"),"GD-018 version 环境 版本",tr("独立检测明确选择的 Git 可执行文件，展示实际内建命令与构建信息。"),environment_},
         {"restore",tr("恢复文件"),"GD-026 restore 恢复 撤销",tr("恢复可能覆盖索引或工作树。尚未开放写入执行。"),nullptr},
         {"reset",tr("重置风险预览"),"GD-043 reset restore 重置",tr("仅检查重置风险；不会移动 HEAD 或覆盖文件。"),resetRisk_},
+        {"history",tr("编辑提交历史 · 拆分预览"),"GD-044 history split 拆分",tr("重新读取固定提交的真实路径并划分两组草稿；不运行实验性 history 命令。"),historyEditPreview_},
+        {"replay",tr("重放提交计划（只读）"),"GD-045 replay 重放",tr("核对固定新基点和准确提交范围、阻断非线性结构，不生成对象或更新引用。"),replayPlan_},
         {"switch",tr("切换风险预览"),"GD-037 switch restore checkout 切换",tr("仅检查切换风险；不会切换工作树。"),switchRisk_},
         {"commit",tr("提交前复核"),"GD-023 commit 提交",tr("只读检查已暂存内容；不创建提交。"),commitReview_},
         {"push",tr("推送前只读复核"),"GD-003 GD-050 push 推送 发布",tr("仅核对本地远端快照与分歧；不会推送。"),pushReview_},
