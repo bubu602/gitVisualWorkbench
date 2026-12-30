@@ -58,13 +58,13 @@ QString storageComponentRelation(int kind){
 }
 }
 void MainWindow::queryStorageCapability(){
-    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();const auto gen=generation_;bool ok=false;const auto names=storageComponentNames();
+    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();const auto gen=generation_;const auto origin=pages_->currentWidget();bool ok=false;const auto names=storageComponentNames();
     const auto selected=QInputDialog::getItem(this,tr("选择传输组件诊断"),tr("前四项及 HTTP/受限登录仅展开既有任务；服务状态可观察选定本机 TCP 端口，不识别服务归属。不启动服务、连接远端或推断服务器历史。"),names,0,false,&ok);
     const int i=names.indexOf(selected);
-    if(!ok||i<0||!hasRepo_||active_||repo_.tree_id()!=tree||generation_!=gen)return;
-    if(i<4||i==6||i==7){core_.taskAudit().showTransferDiagnostic(this,i+1,[this](const QString &workspace,const QString &plan){
-        showOwnedRemoteDialog(this,gitPath_,&core_.taskAudit(),workspace,plan,true);
-    },[this,tree,gen]{if(hasRepo_&&!active_&&repo_.tree_id()==tree&&generation_==gen)openConnectionSecurity();},[this,tree,gen]{return hasRepo_&&!active_&&repo_.tree_id()==tree&&generation_==gen;});return;}
+    if(!ok||i<0||!hasRepo_||active_||repo_.tree_id()!=tree||generation_!=gen||pages_->currentWidget()!=origin)return;
+    if(i<4||i==6||i==7){core_.taskAudit().showTransferDiagnostic(this,i+1,[this,tree,gen,origin](const QString &workspace,const QString &plan){
+        if(hasRepo_&&!active_&&repo_.tree_id()==tree&&generation_==gen&&pages_->currentWidget()==origin)showOwnedRemoteDialog(this,gitPath_,&core_.taskAudit(),workspace,plan,true);
+    },[this,tree,gen,origin]{if(hasRepo_&&!active_&&repo_.tree_id()==tree&&generation_==gen&&pages_->currentWidget()==origin)openConnectionSecurity();},[this,tree,gen,origin]{return hasRepo_&&!active_&&repo_.tree_id()==tree&&generation_==gen&&pages_->currentWidget()==origin;});return;}
     uint port=0;if(i==5){
         // A named native widget form exposes the same actual integer control
         // and explicit OK on all platforms; do not rely on QInputDialog's

@@ -75,26 +75,34 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
             lastResult->workspace_id()==workspace->text().toStdString()&&lastResult->plan_id()==QByteArray::fromHex(planId->text().toLatin1()).toStdString());
         nextUpstream->setEnabled(!recoveryOnly&&idle&&verifiedTransfer&&idsValid()&&!profileSelected);copySource->setEnabled(!recoveryOnly&&idle&&verifiedTransfer&&idsValid()&&profileSelected);
     };
+    auto invalidateInspection=[&](Phase p){if(!audit)return;std::string id,token;
+        if(p==RemoteQuery||p==HelloResult){id=resultQuery.workspace_id();token=resultQuery.plan_id();}
+        else if(p==ProtectedReview){id=protectedQuery.workspace_id();token=protectedQuery.plan_id();}
+        else if(p==Recover||p==HelloRecover){id=recovery.workspace_id();token=recovery.plan_id();}
+        else return;
+        audit->invalidateOwnedInspection(QString::fromStdString(id),QString::fromLatin1(toHex(token)));
+    };
     auto send=[&](Request r,Phase p,quint64 gen){
         r.set_request_id(++requestId);r.set_generation(gen);pendingId=requestId;pendingGeneration=gen;phase=p;
-        if(!core.send(r)){phase=Idle;offline=true;status->setText(tr("核心请求未完成。已发送的确认不自动重试；请保留核验标识。"));refresh();return false;}
+        if(!core.send(r)){invalidateInspection(p);phase=Idle;offline=true;status->setText(tr("核心请求未完成。已发送的确认不自动重试；请保留核验标识。"));refresh();return false;}
         refresh();return true;
     };
     auto sendPrepare=[&]{Request r;if(profileSelected){auto *q=r.mutable_owned_fetch_profile();q->set_object_format(input.object_format());q->set_explicitly_create_owned(true);}else *r.mutable_owned_remote_prepare()=input;planGeneration=++generation;send(std::move(r),Prepare,planGeneration);};
     auto sendRecover=[&]{Request r;*r.mutable_owned_remote_recheck()=recovery;send(std::move(r),Recover,++generation);};
-    auto sendResult=[&]{Request r;*r.mutable_owned_remote_result_query()=resultQuery;send(std::move(r),RemoteQuery,++generation);};
+    auto sendResult=[&]{invalidateInspection(RemoteQuery);Request r;*r.mutable_owned_remote_result_query()=resultQuery;send(std::move(r),RemoteQuery,++generation);};
     auto sendHello=[&](Phase p){Request r;auto *h=r.mutable_hello();h->set_major(1);h->set_git_executable(gitPath->text().toStdString());send(std::move(r),p,++generation);};
     auto hello=[&](Phase p){phase=p;refresh();if(!core.ready())core.start();else sendHello(p);};
+    QObject::connect(&dialog,&QDialog::finished,&dialog,[&](int){invalidateInspection(phase);});
     QObject::connect(&core,&CoreClient::online,&dialog,[&]{if(phase==HelloPrepare||phase==HelloRecover||phase==HelloResult)sendHello(phase);});
     QObject::connect(&core,&CoreClient::offline,&dialog,[&](const QString &message){
-        phase=Idle;handshaken=false;offline=true;status->setText(message+tr("。不自动重放。若已确认，请保留标识并重新打开核验。"));refresh();
+        invalidateInspection(phase);phase=Idle;handshaken=false;offline=true;status->setText(message+tr("。不自动重放。若已确认，请保留标识并重新打开核验。"));refresh();
     });
     QObject::connect(&core,&CoreClient::response,&dialog,[&](const Response &r){
         if(phase==Idle||r.request_id()!=pendingId||r.generation()!=pendingGeneration)return;
         const auto finished=phase;phase=Idle;
-        if(r.has_failure()){if(finished==RemoteQuery||finished==HelloResult||finished==ProtectedReview){verifiedTransfer=false;lastResult.reset();}status->setText(QString::fromStdString(r.failure().message())+tr("。未证明转移成功；不会自动重试。"));refresh();return;}
+        if(r.has_failure()){invalidateInspection(finished);if(finished==RemoteQuery||finished==HelloResult||finished==ProtectedReview){verifiedTransfer=false;lastResult.reset();}status->setText(QString::fromStdString(r.failure().message())+tr("。未证明转移成功；不会自动重试。"));refresh();return;}
         if(finished==HelloPrepare||finished==HelloRecover||finished==HelloResult){
-            if(!r.has_hello()||r.hello().major()!=1||!r.hello().read_only()){status->setText(tr("核心握手无效。"));refresh();return;}
+            if(!r.has_hello()||r.hello().major()!=1||!r.hello().read_only()){invalidateInspection(finished);status->setText(tr("核心握手无效。"));refresh();return;}
             handshaken=true;if(finished==HelloPrepare)sendPrepare();else if(finished==HelloResult)sendResult();else sendRecover();return;
         }
         if(finished==Prepare&&r.has_owned_remote_plan()){
@@ -119,7 +127,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
                  (changed&&v.native_read_verified()&&oid(v.observed_oid())&&v.observed_oid()!=v.expected_oid())||
                  (absent&&v.native_read_verified()&&v.observed_oid().empty())||
                  (unknown&&!v.native_read_verified()&&v.observed_oid().empty()));
-            if(!valid){verifiedTransfer=false;status->setText(tr("远程查询证据不一致；保持未知，不重放。"));refresh();return;}
+            if(!valid){invalidateInspection(finished);verifiedTransfer=false;status->setText(tr("远程查询证据不一致；保持未知，不重放。"));refresh();return;}
             if(!match)verifiedTransfer=false;lastResult=v;if(audit)audit->ownedRemoteResultObserved(v);
             const auto decision=match?tr("目标实际指向期望提交。可另行核验已有任务收据，再进入上游核对；不再次发送。"):
                 changed?tr("目标实际已变化。请返回差异复核，不覆盖推送。"):
@@ -136,7 +144,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
                 v.remote_only_commits()>0&&v.remote_only_commits()<=100000&&v.candidate_only_commits()<=100000&&v.actual_non_fast_forward_verified()&&v.generated_policy_rejected()&&
                 v.sanitized_rejection()=="non-fast-forward"&&v.new_branch_preview()=="refs/heads/gitdock-review"&&v.new_branch_absent_verified()&&v.enrolled_source_unchanged()&&
                 v.enrolled_receiver_unchanged()&&v.task_unchanged()&&!v.external_policy_verified()&&!v.remote_write_performed()&&!v.network_used();
-            if(!valid){lastResult.reset();verifiedTransfer=false;status->setText(tr("差异及保护复核证据不一致；未授权任何写入。"));refresh();return;}
+            if(!valid){invalidateInspection(finished);lastResult.reset();verifiedTransfer=false;status->setText(tr("差异及保护复核证据不一致；未授权任何写入。"));refresh();return;}
             if(audit)audit->ownedRemotePolicyObserved(v);
             status->setText(tr("实际登记目标的历史差异：远端独有 %1，本地候选独有 %2。当前直接发布非快进。\n期望：%3\n观测：%4\n实际独立临时接收库的生成禁止非快进规则拒绝：non-fast-forward。\n这不是目标服务器的保护规则证明。原登记源、远端与任务均未变更。\n替代分支预览：refs/heads/gitdock-review（实际登记目标当前不存在）；未创建、未切换、未发送。")
                 .arg(v.remote_only_commits()).arg(v.candidate_only_commits()).arg(QString::fromStdString(v.expected_oid()),QString::fromStdString(v.observed_remote_oid())));
@@ -149,7 +157,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
                 (len==40||len==64)&&hex(v.candidate_oid(),len)&&(!plan||v.candidate_oid()==plan->candidate_oid())&&
                 (v.observed_remote_oid().empty()||hex(v.observed_remote_oid(),len))&&v.completed()!=v.unknown()&&!v.upstream_configured()&&
                 (!v.completed()||(v.remote_read_verified()&&v.verified_source_unchanged()&&v.observed_remote_oid()==v.candidate_oid()));
-            if(!valid){status->setText(tr("回执未核实；请保留工作区和计划标识，不重试。"));refresh();return;}
+            if(!valid){invalidateInspection(finished);status->setText(tr("回执未核实；请保留工作区和计划标识，不重试。"));refresh();return;}
             if(audit)audit->ownedRemoteObserved(v);
             verifiedTransfer=v.completed();
             status->setText(tr("任务 %1 · 记录序号 %2\n%3\n%4\n%5")
@@ -157,7 +165,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
                 .arg(v.completed()?tr("实际生成裸库对象与目标引用已核验，源仓库未变更。"):tr("结果未知或目标已变化；不会重放转移。"))
                 .arg(v.observed_remote_oid().empty()?tr("未核实目标尖端"):tr("观测到的目标：%1").arg(QString::fromStdString(v.observed_remote_oid())))
                 .arg(tr("未设置上游。")));
-        }else status->setText(tr("收到不匹配响应；不会自动重试。"));
+        }else{invalidateInspection(finished);status->setText(tr("收到不匹配响应；不会自动重试。"));}
         refresh();
     });
     QObject::connect(choose,&QPushButton::clicked,&dialog,[&]{const auto p=QFileDialog::getOpenFileName(&dialog,tr("选择可信 Git 可执行文件"),gitPath->text());if(!p.isEmpty())gitPath->setText(QFileInfo(p).canonicalFilePath());refresh();});

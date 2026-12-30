@@ -1238,6 +1238,9 @@ private slots:
                 if(selected<0||unrelated<0){fail("selected existing and unrelated audit rows absent");return;}
                 table->selectRow(unrelated);if(local->isEnabled()||server->isEnabled()){fail("unrelated task exposed fetch detail link");return;}
                 table->selectRow(selected);if(!local->isEnabled()||!server->isEnabled()){fail("selected current real receipt link unavailable");return;}
+                table->selectionModel()->setCurrentIndex(table->model()->index(unrelated,0),QItemSelectionModel::NoUpdate);
+                if(local->isEnabled()||server->isEnabled()){fail("non-selected current row exposed stale transfer links");return;}
+                table->selectRow(selected);if(!local->isEnabled()||!server->isEnabled()){fail("reselect exact receipt link failed");return;}
                 taskPhase=1;taskDriver.post(window,taskPhase,serverLink?server:local,"click");return;
             }
             if(taskPhase==1){
@@ -1264,6 +1267,24 @@ private slots:
             QCOMPARE(actualReceives.size(),2);
         }
         QVERIFY(taskDriver.captures==QSet<QString>({"GD-142-selected-task-existing-receipt","GD-144-selected-task-server-unobservable"}));
+        // Both scoped fetch and owned local diagnostic actions must retire
+        // when the actual workbench page context changes beneath the modal.
+        // No synthetic row or native response, no source/remote operation.
+        for(int kind:{0,1}){
+            MaintenanceCaptureDriver stale;QTimer scopedTimer;scopedTimer.setInterval(25);int scopedPhase=0;
+            const auto origin=window.pages_->currentWidget();auto *nextPage=origin==window.recentPage_?window.historyPage_:window.recentPage_;
+            connect(&scopedTimer,&QTimer::timeout,&window,[&]{
+                if(scopedPhase==2){if(!stale.problem.isEmpty()||stale.deadline.elapsed()>25000){stale.fail(window,scopedPhase,"scope timer watchdog");return;}auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
+                    auto *table=d->findChild<QTableWidget*>(kind==0?"storageTransferTaskTable":"ownedRemoteAuditTable");auto *detail=d->findChild<QLabel*>(kind==0?"storageTransferTaskDetail":"ownedRemoteAuditDetail");auto *action=d->findChild<QPushButton*>(kind==0?"storageTransferCopy":"ownedRemoteAuditRecheck");
+                    if(!table||!detail||!action){stale.fail(window,scopedPhase,"stale transfer controls missing");return;}if(action->isEnabled()||table->isEnabled())return;
+                    if(table->rowCount()!=0||!detail->text().contains("旧选择失效")||detail->text().contains(receiveId)||detail->text().contains(workspace)){stale.fail(window,scopedPhase,"old scoped transfer data remained actionable");return;}
+                    ++scopedPhase;stale.post(window,scopedPhase,d,"reject");return;}
+                auto *d=stale.next(window,scopedPhase);if(!d)return;
+                if(scopedPhase==0){auto *input=qobject_cast<QInputDialog*>(d);auto *combo=input?input->findChild<QComboBox*>():nullptr;if(!combo){stale.fail(window,scopedPhase,"actual transfer selector missing");return;}combo->setCurrentIndex(kind);++scopedPhase;stale.post(window,scopedPhase,input,"accept");return;}
+                if(scopedPhase==1){auto *table=d->findChild<QTableWidget*>(kind==0?"storageTransferTaskTable":"ownedRemoteAuditTable");auto *action=d->findChild<QPushButton*>(kind==0?"storageTransferCopy":"ownedRemoteAuditRecheck");if(!table||table->rowCount()==0||!action||!action->isEnabled()){stale.fail(window,scopedPhase,"actual selected transfer before navigation missing");return;}++scopedPhase;window.pages_->setCurrentWidget(nextPage);return;}
+                stale.fail(window,scopedPhase,"unexpected stale transfer modal");
+            });stale.begin();scopedTimer.start();QVERIFY(postModal(window.storageCapability_,"click"));QTRY_VERIFY2_WITH_TIMEOUT(!stale.problem.isEmpty()||(scopedPhase==3&&!window.active_&&!QApplication::activeModalWidget()),qPrintable(fixtureModalState(window,scopedPhase)),30000);scopedTimer.stop();QVERIFY2(stale.problem.isEmpty(),qPrintable(stale.problem));QCOMPARE(window.id_,reqBefore);QCOMPARE(window.generation_,generationBefore);window.pages_->setCurrentWidget(origin);
+        }
         // GD145's policy refusal has no genuine observation in this fixture;
         // do not duplicate GD143's verified local sender screenshot as GD145.
         QCOMPARE(read(".git/config"),before);QCOMPARE(read(".git/index"),index);QCOMPARE(read(".git/HEAD"),head);QCOMPARE(read("focus.txt"),work);

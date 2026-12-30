@@ -30,6 +30,7 @@ public:
     void ownedRemoteObserved(const gitdock::v1::OwnedRemoteStatus &);
     void ownedRemoteResultObserved(const gitdock::v1::OwnedRemoteResultObservation &);
     void ownedRemotePolicyObserved(const gitdock::v1::OwnedProtectedReviewObservation &);
+    void invalidateOwnedInspection(const QString &workspace,const QString &plan);
     QVector<OwnedRemoteRecord> ownedRemoteRecords() const;
     bool ownedRetentionEnabled() const;
     bool setOwnedRetention(bool);
@@ -59,10 +60,10 @@ private:
     QVector<OwnedRemoteRecord> ownedCurrent_;
     // Session-only independently validated evidence for an existing task.
     // These are never stored in QSettings or treated as transport authority.
-    struct OwnedDiagnosticEvidence {qint64 task=0,sequence=0,queried=0;int state=0;QString observed;bool privateRejected=false;quint32 remoteOnly=0,candidateOnly=0;};
+    struct OwnedDiagnosticEvidence {qint64 task=0,sequence=0,queried=0;int state=0;QString candidate,observed;bool privateRejected=false;quint32 remoteOnly=0,candidateOnly=0;};
     QHash<QString,OwnedDiagnosticEvidence> ownedDiagnostics_;
     void persistOwned(const OwnedRemoteRecord &);
-    void showOwnedDialog(QWidget *,const std::function<void(const QString &,const QString &)> &,int component=0);
+    void showOwnedDialog(QWidget *,const std::function<void(const QString &,const QString &)> &,int component=0,const std::function<bool()> &currentScope={});
     QHash<quint64,QString> pending_;
     // Fetch result bytes are bounded verified observation metadata, current
     // session only. Never retain the request, challenge, remote name or OIDs.
