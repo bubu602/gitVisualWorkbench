@@ -477,7 +477,7 @@ static void showOwnedReplayDialog(QWidget *parent,const QString &gitPath,const Q
             int len=int(v.original_commit_oid().size());
             if(x.workspace_id()!=id.toStdString()||x.commit()!=draft.commit()||!x.independently_restored()||!x.worktree_unchanged()||
                 (!hexOid(v.original_commit_oid(),40)&&!hexOid(v.original_commit_oid(),64))||!hexOid(v.original_parent_oid(),len)||!hexOid(v.result_tree_oid(),len)||!hexOid(x.candidate_oid(),len)||
-                !v.original_author_header().starts_with("author GitDock Owned Workspace <owned@example.invalid> ")||!hexOid(v.current_inverse_oid(),len)||x.plan_id().size()!=32||x.receipt_digest().size()!=32||x.challenge().size()!=32||
+                v.original_author_header().compare(0,sizeof("author GitDock Owned Workspace <owned@example.invalid> ")-1,"author GitDock Owned Workspace <owned@example.invalid> ")!=0||!hexOid(v.current_inverse_oid(),len)||x.plan_id().size()!=32||x.receipt_digest().size()!=32||x.challenge().size()!=32||
                 (x.commit()&&(x.expected_old_oid()!=v.current_inverse_oid()||x.tree_oid()!=v.result_tree_oid()||v.message().empty()))){
                 review->setText(tr("候选复核响应无效"));refresh();return;}
             plan=v;submitted=false;review->setText(tr("独立恢复已核验。\n原提交：%1\n原父提交：%2\n重放结果树：%3\n候选对象：%4\n原始作者：%5\n工作文件保持原样。")
