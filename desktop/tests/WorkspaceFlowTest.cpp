@@ -3319,8 +3319,17 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
         QCOMPARE(window.size(),QSize(1100,650));QVERIFY(window.model_.rowCount()>0);
         const auto labels=window.model_.index(0,1).data(HistoryModel::BranchLabelsRole).toStringList();QVERIFY(labels.contains("main"));
-        QVERIFY(window.history_->viewport()->height()>=220);
-        auto *tools=window.findChild<QScrollArea*>("historyAnalysisScroll");QVERIFY(tools);
+        auto *tools=window.findChild<QScrollArea*>("historyAnalysisScroll");auto *banner=window.findChild<QScrollArea*>("historyGraphBannerScroll");QVERIFY(tools&&banner&&banner->widget()==window.historyBanner_);
+        // Keep the actual native viewport threshold; the async toolbar/style
+        // layout must settle, not be replaced by a synthetic size assertion.
+        auto diagnostic=[&]{QStringList fields;for(auto *c:{static_cast<QWidget*>(&window),window.findChild<QWidget*>("toolbar"),window.findChild<QWidget*>("statusBar"),window.historyPage_,window.historyGraphCenter_,static_cast<QWidget*>(window.history_),window.history_->viewport(),static_cast<QWidget*>(window.history_->horizontalHeader()),static_cast<QWidget*>(window.history_->horizontalScrollBar()),static_cast<QWidget*>(banner),static_cast<QWidget*>(tools),static_cast<QWidget*>(window.detailFilesFocus_)}){
+            if(!c)continue;const auto m=c->minimumSizeHint();const auto visible=c->visibleRegion().boundingRect();fields<<QStringLiteral("%1 actual=%2x%3 min=%4x%5 visible=%6x%7").arg(c->objectName()).arg(c->width()).arg(c->height()).arg(m.width()).arg(m.height()).arg(visible.width()).arg(visible.height());}
+            auto *toolbar=window.findChild<QWidget*>("toolbar");fields<<QStringLiteral("toolbar stacked=%1; history layout spacing=%2; banner scroll=%3/%4; graph viewport required >=220").arg(toolbar&&toolbar->property("stacked").toBool()).arg(window.historyGraphCenter_->layout()->spacing()).arg(banner->verticalScrollBar()->maximum()).arg(banner->horizontalScrollBar()->maximum());return fields.join("; ");
+        };
+        QTRY_VERIFY2_WITH_TIMEOUT(window.history_->viewport()->height()>=220,qPrintable(diagnostic()),5000);
+        QCOMPARE(window.size(),QSize(1100,650));
+        QVERIFY(window.detailFilesFocus_->isVisible()&&window.detailFilesFocus_->visibleRegion().boundingRect().size()==window.detailFilesFocus_->size());
+        QVERIFY(banner->isVisible()&&!banner->viewport()->visibleRegion().isEmpty()&&!window.historyBanner_->text().isEmpty());
         tools->ensureWidgetVisible(window.rangeContributors_,0,0);
         QTRY_VERIFY(tools->viewport()->rect().contains(window.rangeContributors_->mapTo(tools->viewport(),window.rangeContributors_->rect().center())));
         window.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&!window.detailOid_.isEmpty(),30000);

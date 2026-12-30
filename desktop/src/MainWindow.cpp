@@ -1017,7 +1017,11 @@ void MainWindow::buildUi() {
     historyPage_ = new QWidget; auto *histOuter = new QVBoxLayout(historyPage_);
     histOuter->setContentsMargins(0,0,0,0); histOuter->setSpacing(0);
     auto *histSplit = new QSplitter(Qt::Horizontal);
-    auto *histCenter = new QWidget;historyGraphCenter_=histCenter; auto *hc = column(histCenter,18);
+    auto *histCenter = new QWidget;historyGraphCenter_=histCenter;histCenter->setObjectName("historyGraphCenter");
+    // Real graph rows are the main content even when a native toolbar
+    // requires two rows. Keep graph-only margins and inter-row spacing
+    // compact; other document panels retain their existing layout.
+    auto *hc = column(histCenter,12);hc->setSpacing(7);
     auto *header = new QHBoxLayout;
     header->addWidget(label(tr("提交历史"),"title"));
     scope_=new QComboBox; scope_->setAccessibleName(tr("分支范围")); header->addWidget(scope_);
@@ -1035,7 +1039,20 @@ void MainWindow::buildUi() {
     connect(scope_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this](int){if(hasRepo_) resetHistory();});
     connect(find,&QPushButton::clicked,this,&MainWindow::search);
     connect(search_,&QLineEdit::returnPressed,this,&MainWindow::search);
-    historyBanner_=label({}, "info"); hc->addWidget(historyBanner_);auto *detailActions=new QHBoxLayout;detailActions->addStretch();detailActions->addWidget(detailFilesFocus_);hc->addLayout(detailActions);
+    historyBanner_=label({}, "info");historyBanner_->setObjectName("historyGraphBanner");
+    historyBanner_->setTextFormat(Qt::PlainText);historyBanner_->setWordWrap(true);
+    historyBanner_->setTextInteractionFlags(Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard);
+    historyBanner_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Minimum);
+    // A separate full-height detail-action row was taking space from the
+    // graph at 1100x650. Put the *actual* action beside the complete status,
+    // and bound only the status viewport (long messages remain scrollable).
+    auto *historyBannerScroll=new QScrollArea;historyBannerScroll->setObjectName("historyGraphBannerScroll");
+    historyBannerScroll->setAccessibleName(tr("完整历史查询状态"));historyBannerScroll->setFrameShape(QFrame::NoFrame);
+    historyBannerScroll->setWidgetResizable(true);historyBannerScroll->setWidget(historyBanner_);
+    historyBannerScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);historyBannerScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    historyBannerScroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+    historyBannerScroll->setFixedHeight(std::max(48,historyBanner_->fontMetrics().lineSpacing()*2+24));
+    auto *detailActions=new QHBoxLayout;detailActions->setSpacing(7);detailActions->addWidget(historyBannerScroll,1);detailActions->addWidget(detailFilesFocus_);hc->addLayout(detailActions);
     historyUnbornGuide_=button(tr("打开空仓库起步引导"),true);historyUnbornGuide_->setObjectName("historyUnbornGuide");historyUnbornGuide_->hide();hc->addWidget(historyUnbornGuide_);connect(historyUnbornGuide_,&QPushButton::clicked,this,&MainWindow::showUnbornGuide);
     history_=new QTableView; history_->setModel(&model_); configureTable(history_);
     history_->setAccessibleName(tr("提交历史与拓扑")); history_->setSelectionMode(QAbstractItemView::ExtendedSelection);

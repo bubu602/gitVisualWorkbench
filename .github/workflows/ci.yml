@@ -468,6 +468,7 @@ jobs:
         shell: bash
         env:
           PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+          EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: bash tools/pinned_qt_flow03.sh
       - name: Upload pinned Qt FLOW03 source fixture evidence (not installed acceptance)
         if: ${{ always() && steps.pinned_qt_flow03.outputs.diagnostics_bound == 'true' }}

@@ -66,6 +66,48 @@ class PinnedQtUploadGateTest(unittest.TestCase):
             (out/"qt-flow02.log").write_bytes(b"changed")
             with self.assertRaises(g.GateError):self.check(out,False)
 
+    def test_flow03_policy_actual_scopes_require_explicit_bound_sidecars(self):
+        with tempfile.TemporaryDirectory() as root:
+            out=Path(root).resolve()/"acceptance"/"pinned-qt-flow03"
+            directory=out/"visual";directory.mkdir(parents=True)
+            log=out/"qt-flow03.log"
+            lines="".join(f"PASS   : WorkspaceFlowTest::pinnedFlow03ActualGeneratedPolicyPreview({fmt})\n" for fmt in ("sha1","sha256"))
+            log.write_text(lines,encoding="utf-8")
+            for name in u.FLOW03_POLICY_SCOPES:
+                scope,surface,size=v.SCOPED_FIXTURES[name]
+                source_tests.SourceVisualManifestTest.scope_fixture(directory,name,scope,surface,size,size)
+            # Independent GD229 legacy capture remains valid, not scoped.
+            (directory/"GD-229-actual-generated-policy-refusal-preview--pinnedFlow03ActualGeneratedPolicyPreview--sha1.png").write_bytes(png())
+            def bind(success):
+                manifest=directory/"source-visual-manifest.json"
+                if manifest.exists():manifest.unlink()
+                status="success" if success else "failure"
+                actual=v.manifest(directory,g.BASE,"fixture","fixture-run",status)
+                manifest.write_text(json.dumps(actual),encoding="utf-8")
+                data={"schema":"gitdock-source-only-pinned-qt-flow03-v1","candidate":g.BASE,
+                      "source_only":True,"installed_acceptance":False,"production_package":False,
+                      "test_status":"passed" if success else "failed","exit_code":0 if success else 1,
+                      "core_sha256":"a"*64,"workspace_flow_test_sha256":"b"*64,"fixture_git_sha256":"c"*64,
+                      "hook_interpreter_required":False,"log_sha256":g.file_sha(log),
+                      "source_visual_manifest_sha256":g.file_sha(manifest)}
+                (out/"manifest.json").write_text(json.dumps(data),encoding="utf-8")
+                return u.validate(out,"flow03",g.BASE,"fixture","fixture-run",status,True,0 if success else 1)
+            self.assertEqual(len(u.FLOW03_POLICY_SCOPES),4)
+            self.assertEqual(bind(True)["visual_bound"],"true")
+            log.write_text(lines.splitlines()[0]+"\n")
+            with self.assertRaises(g.GateError):bind(True)
+            log.write_text(lines+lines)
+            with self.assertRaises(g.GateError):bind(True)
+            log.write_text(lines+"SKIP   : WorkspaceFlowTest::pinnedFlow03ActualGeneratedPolicyPreview(sha1)\n")
+            with self.assertRaises(g.GateError):bind(True)
+            log.write_text(lines)
+            image=directory/sorted(u.FLOW03_POLICY_SCOPES)[0]
+            image.with_name(image.name+".scope.json").unlink()
+            with self.assertRaises(g.GateError):bind(True)
+            # Correctly recorded failure still retains valid partial images.
+            self.assertEqual(bind(False)["visual_bound"],"true")
+            self.assertTrue(image.is_file())
+
     def workbench_fixture(self,root):
         # Structural fixture only: synthetic images/log lines here do not
         # claim actual Qt/native runtime or visual acceptance.

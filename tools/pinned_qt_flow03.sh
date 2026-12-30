@@ -9,6 +9,8 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir -m 700 "$work/home" "$work/cache" "$work/data" "$work/config"
 # Bind source identity immediately, even when an input is missing.
 commit="$(git rev-parse HEAD)"
+platform="${PINNED_QT_FIXTURE_PLATFORM:-${RUNNER_OS:-Linux}}"
+run_id="${GITHUB_RUN_ID:-local-source}"
 rc=1
 core_sha=missing
 qt_sha=missing
@@ -22,8 +24,8 @@ finish() {
   local status=failure
   if (( rc == 0 )); then status=success; fi
   python3 tools/source_visual_manifest.py --directory "$out/visual" --candidate "$commit" \
-      --platform "${PINNED_QT_FIXTURE_PLATFORM:-${RUNNER_OS:-Linux}}" \
-      --run-id "${GITHUB_RUN_ID:-local-source}" --test-status "$status"
+      --platform "$platform" \
+      --run-id "$run_id" --test-status "$status"
   local visual_rc=$?
   if (( visual_rc != 0 )); then rc=1; fi
   python3 - "$out" "$commit" "$rc" "$core_sha" "$qt_sha" "$git_pin" "$visual_rc" <<'PY'
@@ -45,7 +47,7 @@ PY
     # Upload exactly the validated log/manifest, and include visual files
     # only when the prior binding and independent post-binding recheck pass.
     python3 tools/pinned_qt_upload_gate.py --directory "$out" --lane "flow03" --candidate "$commit" \
-      --platform "${PINNED_QT_FIXTURE_PLATFORM:-${RUNNER_OS:-Linux}}" --run-id "${GITHUB_RUN_ID:-local-source}" \
+      --platform "$platform" --run-id "$run_id" \
       --test-status "$status" --visual-rc "$visual_rc" --exit-code "$rc"
     if (( $? != 0 )); then rc=1; fi
   fi
@@ -54,6 +56,8 @@ PY
 }
 trap finish EXIT
 : > "$out/qt-flow03.log"
+[[ "$commit" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]]
+test "$commit" = "${EXPECTED_COMMIT:-${GITHUB_SHA:-$commit}}"
 mapfile -d '' candidates < <(find build -type f -name workspace_flow_test -print0)
 (( ${#candidates[@]} == 1 ))
 core="$RUNNER_TEMP/gitdock-owned-runtime-target/debug/gitdock-core"
@@ -69,6 +73,7 @@ git_pin="$(sha256sum "$(readlink -f "$(command -v git)")" | cut -d' ' -f1)"
 # rebuilding, GITHUB_ENV, or modifying the release package/core.
 export GITDOCK_REQUIRE_PINNED_OWNED_TEST=1
 export GITDOCK_COMMON_SOURCE_CAPTURE="$out/visual" GITDOCK_SOURCE_CAPTURE_UNIQUE=1
+export GITDOCK_CAPTURE_CANDIDATE="$commit" GITDOCK_CAPTURE_PLATFORM="$platform" GITDOCK_CAPTURE_RUN="$run_id"
 export QT_QPA_PLATFORM=offscreen HOME="$work/home" XDG_CACHE_HOME="$work/cache" XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config"
 set +e
 timeout 1200 "$work/workspace_flow_test" pinnedFlow03AuthAndLocalAlternative pinnedFlow03ActualGeneratedPolicyPreview -o -,txt 2>&1 | tee "$out/qt-flow03.log"
@@ -90,5 +95,23 @@ if (( rc == 0 )); then
     done
     if ! test -s "$out/visual/GD-229-actual-generated-policy-refusal-preview--pinnedFlow03ActualGeneratedPolicyPreview--$format.png"; then rc=1; fi
   done
+  # The generated policy fixture explicitly captures both live push pages
+  # in the SHA1 row. Legacy modal PNGs never substitute for scoped pages.
+  if (( rc == 0 )); then
+    if ! python3 - "$out" "$commit" "$platform" "$run_id" <<'PYTHON'
+import pathlib,sys
+sys.path.insert(0,'tools')
+import pinned_qt_upload_gate as gate
+import source_visual_manifest as visual
+out=pathlib.Path(sys.argv[1])
+try:
+    observed=visual.manifest(out/'visual',sys.argv[2],sys.argv[3],sys.argv[4],'success')
+    gate.validate_flow03_policy_scope(gate.regular_read(out/'qt-flow03.log',32*1024*1024),observed)
+except (OSError,ValueError,KeyError,TypeError):
+    print('Required FLOW03 generated-policy actual capture scopes unavailable.')
+    sys.exit(1)
+PYTHON
+    then rc=1; fi
+  fi
 fi
 exit "$rc"

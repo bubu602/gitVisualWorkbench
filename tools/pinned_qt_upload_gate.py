@@ -37,6 +37,36 @@ WORKBENCH_REQUIRED_SCOPES=frozenset(
 )
 
 
+FLOW03_POLICY_SCOPES=frozenset(
+    f"GD-{gd}-actual-workbench-{size}--pinnedFlow03ActualGeneratedPolicyPreview--sha1.png"
+    for gd in (143,145) for size in ("wide","narrow")
+)
+
+
+def validate_flow03_policy_scope(log, actual):
+    """Require explicit scoped pages from the actual generated-policy PASS rows.
+
+    The legacy modal source images remain separate. Failed actual executions
+    can retain independently validated partial diagnostic evidence.
+    """
+    text=log.decode("utf-8",errors="strict")
+    passes=Counter(re.findall(
+        r"^PASS[^\S\r\n]*:[^\S\r\n]*WorkspaceFlowTest::pinnedFlow03ActualGeneratedPolicyPreview\(([^\r\n]+)\)[^\S\r\n]*$",
+        text,re.MULTILINE))
+    gate.require(passes==Counter({"sha1":1,"sha256":1}) and
+                 not re.search(r"^(?:SKIP|FAIL!|QFATAL)\s*:",text,re.MULTILINE),
+                 "FLOW03 generated-policy exact actual PASS rows differ")
+    scoped={entry["path"]:entry["capture_scope"] for entry in actual["captures"]
+            if entry["capture_scope"]["sidecar_verified"]}
+    gate.require(FLOW03_POLICY_SCOPES <= scoped.keys(),"FLOW03 generated-policy explicit scopes missing")
+    for name in FLOW03_POLICY_SCOPES:
+        kind,surface,logical=visual.SCOPED_FIXTURES[name]
+        observed=scoped[name]
+        gate.require(observed["kind"]==kind and observed["surface"]==surface and
+                     (observed["logical_width"],observed["logical_height"])==logical,
+                     "FLOW03 generated-policy explicit viewport scope mismatch")
+
+
 def validate_workbench_success(log, actual):
     """Independent exact successful rows and explicit actual capture scopes.
 
@@ -113,6 +143,8 @@ def validate(out, lane, candidate, platform, run_id, test_status, visual_bound, 
         previous=json.loads(raw,object_pairs_hook=visual.unique_object)
         actual=visual.manifest(bound_dir,candidate,platform,run_id,test_status,recheck_existing_manifest=True)
         gate.require(previous==actual,"pinned visual subtree changed after binding")
+        if lane=="flow03" and exit_code==0:
+            validate_flow03_policy_scope(log,actual)
         if lane=="workbench-prototypes" and exit_code==0:
             validate_workbench_success(log,actual)
     else:
