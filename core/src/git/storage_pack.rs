@@ -3,7 +3,7 @@
 //! or bounded user-selected pack bytes, never an arbitrary path or argument.
 use super::*;
 use super::maintenance::{snapshot,read_file,names,hex};
-use crate::pb::{StoragePackQuery,StoragePackInput,StoragePackResult,StoragePackInputRow,StoragePackInputState as InputState,StorageIndexResult,StorageUnpackResult,StoragePackPublishQuery,StoragePackPublishResult,StoragePackMemberReceipt,SelectedPackUnpackQuery,SelectedPackUnpackReview,SelectedPackUnpackState as SelectedState};
+use crate::pb::{StoragePackQuery,StoragePackInput,StoragePackResult,StoragePackInputRow,StoragePackInputState as InputState,StorageIndexResult,StorageIndexCheckState as IndexState,StorageUnpackResult,StoragePackPublishQuery,StoragePackPublishResult,StoragePackMemberReceipt,SelectedPackUnpackQuery,SelectedPackUnpackReview,SelectedPackUnpackState as SelectedState};
 use cap_std::{ambient_authority,fs::Dir};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeSet;
@@ -120,11 +120,37 @@ impl Git{
     }
     pub async fn storage_index(&self,ctx:&mut Context,q:&StoragePackInput,generation:u64,cancel:Cancel)->Result<StorageIndexResult>{
         ctx.storage_pack_export=None;super::config_overview::direct_context(ctx,&q.tree_id)?;
-        let checked=self.storage_check_pack(ctx,&q.pack,&cancel).await?;
-        super::config_overview::direct_context(ctx,&q.tree_id)?;
-        let mut result=StorageIndexResult{tree_id:q.tree_id.clone(),pack_id:checked.pack_id,objects:checked.count,
-            pack_sha256:sha256(&q.pack),index_sha256:sha256(&checked.index),index:checked.index,..Default::default()};
-        #[cfg(target_os="linux")]{if let Ok(plan)=pack_export_plan(ctx,generation,result.pack_id.clone(),None,result.index.clone(),result.pack_sha256.clone(),None,&cancel){result.export_plan_id=plan.token.clone();ctx.storage_pack_export=Some(Arc::new(plan));}}
+        let raw=&q.pack;let width=ctx.oid_len/2;
+        if raw.len()>PACK_CAP||!matches!(width,20|32){return Err(limited());}
+        let mut result=StorageIndexResult{tree_id:q.tree_id.clone(),pack_sha256:sha256(raw),input_bytes:raw.len()as u64,..Default::default()};
+        if raw.len()<12+width{result.state=IndexState::IndexInputTruncated as i32;}
+        else if !raw.starts_with(b"PACK"){result.state=IndexState::IndexInputMagicInvalid as i32;}
+        else{
+            let version=u32::from_be_bytes(raw[4..8].try_into().map_err(|_|failed())?);
+            result.declared_objects=u32::from_be_bytes(raw[8..12].try_into().map_err(|_|failed())?);
+            if !matches!(version,2|3){result.state=IndexState::IndexInputVersionUnsupported as i32;}
+            else if result.declared_objects==0||result.declared_objects>OBJECT_CAP{result.state=IndexState::IndexInputCountUnsupported as i32;}
+            else{
+                let end=raw.len()-width;result.checksum_checked=true;
+                result.checksum_matches=match width{20=>crate::staged_index::index_sha1(&raw[..end]).as_slice()==&raw[end..],32=>Sha256::digest(&raw[..end]).as_slice()==&raw[end..],_=>return Err(unsupported())};
+                if !result.checksum_matches{result.state=IndexState::IndexInputChecksumMismatch as i32;}
+                else{
+                    // The native process operates only in storage_scratch;
+                    // a real nonzero strict exit never returns partial bytes.
+                    result.native_strict_attempted=true;
+                    if let Some(checked)=Box::pin(self.storage_check_pack_detailed(ctx,raw,&cancel)).await?{
+                        result.state=IndexState::IndexInputVerified as i32;result.native_strict_verified=true;
+                        result.pack_id=checked.pack_id;result.objects=checked.count;result.index_sha256=sha256(&checked.index);result.index=checked.index;
+                    }else{result.state=IndexState::IndexInputNativeStrictRejected as i32;}
+                }
+            }
+        }
+        if *cancel.borrow(){return Err(canceled());}
+        super::config_overview::direct_context(ctx,&q.tree_id)?;result.source_context_rechecked=true;
+        if result.native_strict_verified{
+            #[cfg(target_os="linux")]
+            if let Ok(plan)=pack_export_plan(ctx,generation,result.pack_id.clone(),None,result.index.clone(),result.pack_sha256.clone(),None,&cancel){result.export_plan_id=plan.token.clone();ctx.storage_pack_export=Some(Arc::new(plan));}
+        }
         Ok(result)
     }
     pub async fn storage_pack_publish(&self,ctx:&mut Context,q:&StoragePackPublishQuery,generation:u64,c:Cancel)->Result<StoragePackPublishResult>{

@@ -112,6 +112,57 @@ def run(report):
                 with n.open(path,GENERIC_READ|READ_CONTROL,SHARE_READ) as fresh:
                     require(identity(n,fresh,volume)==first,"independent reopen changed")
                     read(n,fresh,payload)
+        # Separate experiments, not a substitute for single-name exclusion.
+        # NTFS can distinguish link share-access from data-stream sharing.
+        # Reverse the single-name observation, then hold *both* known names
+        # simultaneously. These two names are exhaustive only for this newly
+        # created fixture: both handles confirm NumberOfLinks==2. This does
+        # not establish an atomic enumeration/freeze for an installed file.
+        pair = report["supplemental_name_lease_observations"]
+        pair["attempted"]=True
+        with n.open(alias,GENERIC_READ|READ_CONTROL,SHARE_READ) as reverse:
+            require(identity(n,reverse,volume)==first,"reverse lease changed identity")
+            read(n,reverse,payload)
+            for label,path in (("reverse_original",original),("reverse_alias",alias)):
+                observe_open(pair,label+"_delete",
+                    lambda:open_and_close(path,DELETE,SHARE_READ|SHARE_WRITE|SHARE_DELETE))
+            require(identity(n,reverse,volume)==first,"reverse lease identity changed")
+        both_exclusions=[]
+        with n.open(original,GENERIC_READ|READ_CONTROL,SHARE_READ) as original_held, \
+             n.open(alias,GENERIC_READ|READ_CONTROL,SHARE_READ) as alias_held:
+            require(identity(n,original_held,volume)==first and identity(n,alias_held,volume)==first
+                    and first[3]==2,"known dual-name lease identity/count differs")
+            read(n,original_held,payload);read(n,alias_held,payload)
+            for label,path in (("dual_original",original),("dual_alias",alias)):
+                for operation,access in (("write",GENERIC_WRITE),("delete",DELETE)):
+                    both_exclusions.append(observe_open(pair,label+"_"+operation,
+                        lambda:open_and_close(path,access,SHARE_READ|SHARE_WRITE|SHARE_DELETE)))
+            require(identity(n,original_held,volume)==first and identity(n,alias_held,volume)==first,
+                    "known dual-name leased identity changed")
+        pair["dual_name_all_sharing_exclusions_verified"]=len(both_exclusions)==4 and all(both_exclusions)
+        # A single-link independent runtime copy is the narrower candidate
+        # for future proof, not a credential to enable production writes.
+        # Observe exact same-handle sharing checks on its sole known name.
+        copy_exclusions=[]
+        with n.open(copied,GENERIC_READ|READ_CONTROL,SHARE_READ) as copy_held:
+            require(identity(n,copy_held,volume)==distinct and distinct[3]==1,
+                    "single-link copy lease identity/count differs")
+            read(n,copy_held,payload)
+            for operation,access in (("write",GENERIC_WRITE),("delete",DELETE)):
+                copy_exclusions.append(observe_open(pair,"single_copy_"+operation,
+                    lambda:open_and_close(copied,access,SHARE_READ|SHARE_WRITE|SHARE_DELETE)))
+            require(identity(n,copy_held,volume)==distinct,"single-link copied identity changed")
+        pair["single_copy_all_sharing_exclusions_verified"]=len(copy_exclusions)==2 and all(copy_exclusions)
+        for path,expected in ((original,first),(alias,first),(copied,distinct)):
+            with n.open(path,GENERIC_READ|READ_CONTROL,SHARE_READ) as fresh:
+                require(identity(n,fresh,volume)==expected,"supplemental fresh identity differs")
+                read(n,fresh,payload)
+        pair["identity_and_bytes_rechecked"]=True
+        # No held alias experiment can convert a previously accepted DELETE
+        # open into a denial or certify exclusion of creation of a new alias.
+        pair["all_installed_links_frozen"]=False
+        pair["production_authority"]=False
+
         # Positive control: same inert file is write-openable after lease close;
         # no write is actually issued. Distinguish sharing violation from ACL.
         open_and_close(alias,GENERIC_WRITE,SHARE_READ|SHARE_WRITE|SHARE_DELETE)
@@ -140,7 +191,12 @@ def main():
             "namespace_and_identity_readback_verified":False,
             "primitive_observations_passed":False,"dependency_trust_closure_verified":False,
             "loader_containment_verified":False,"namespace_crash_durability_verified":False,
-            "production_writes_authorized":False,"installed_package_verified":False}
+            "production_writes_authorized":False,"installed_package_verified":False,
+            "supplemental_name_lease_observations":{"attempted":False,
+                "dual_name_all_sharing_exclusions_verified":False,
+                "single_copy_all_sharing_exclusions_verified":False,
+                "identity_and_bytes_rechecked":False,
+                "all_installed_links_frozen":False,"production_authority":False}}
     with args.report.open("x",encoding="utf-8") as out:
         try:
             run(result)

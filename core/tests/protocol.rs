@@ -2811,6 +2811,29 @@ mod patch_apply_boundaries;
 #[test]
 fn selected_native_builtin_help_no_repository_or_alias_execution_both_formats(){
     use gitdock_core::pb::{NativeHelpQuery,NativeHelpState};
+    // Independent native oracle, with the same fixed no-repository environment
+    // but no production child runner/parser or IPC. This is a test-only native
+    // invocation of the exact executable selected by the Hello fixture.
+    let native_usage=|topic:&str|{
+        let temp=std::env::temp_dir().canonicalize().unwrap();
+        assert!(temp.ancestors().all(|p|!p.join(".git").exists()&&!(p.join("HEAD").exists()&&p.join("objects").exists()&&p.join("refs").exists())));
+        let d=tempfile::Builder::new().prefix("gitdock-native-help-").tempdir_in(&temp).unwrap();
+        let config=d.path().join("empty-global");std::fs::OpenOptions::new().write(true).create_new(true).open(&config).unwrap();
+        let absent=d.path().join("no-repository");
+        let mut cmd=Command::new(executable());
+        for (key,_) in std::env::vars_os(){if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(key);}}
+        let o=cmd.current_dir(d.path()).stdin(Stdio::null())
+            .env("LC_ALL","C").env("LANG","C").env("LANGUAGE","C")
+            .env("GIT_OPTIONAL_LOCKS","0").env("GIT_TERMINAL_PROMPT","0")
+            .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",&config)
+            .env("GIT_ATTR_NOSYSTEM","1").env("GIT_ALLOW_PROTOCOL","").env("GIT_PROTOCOL_FROM_USER","0").env("GIT_NO_LAZY_FETCH","1")
+            .env("GIT_DIR",&absent).env("HOME",d.path()).env("USERPROFILE",d.path()).env("XDG_CONFIG_HOME",d.path())
+            .args(["--no-pager","--no-replace-objects","-c",if cfg!(windows){"core.attributesFile=NUL"}else{"core.attributesFile=/dev/null"}])
+            .args(["-c","core.fsmonitor=false","-c","protocol.allow=never","-c","maintenance.auto=false","-c","gc.auto=0","-c","log.showSignature=false","-c","core.quotePath=true",topic,"-h"])
+            .output().expect("actual independent native short-help oracle");
+        assert!(!absent.exists());assert!(o.stdout.len()<=32*1024&&o.stderr.len()<=32*1024);
+        o
+    };
     for format in ["sha1","sha256"]{
         let d=workspace_fixture(format);let dir=d.path();
         git(dir,&["commit","--allow-empty","-qm","base"]);git(dir,&["config","alias.hiddenhelp","!echo forbidden > native-help-ran"]);
@@ -2822,8 +2845,36 @@ fn selected_native_builtin_help_no_repository_or_alias_execution_both_formats(){
         for topic in ["restore","status"]{
             let Reply::NativeHelp(v)=c.call(q(topic,true))else{panic!("actual native concise usage for {topic}")};
             assert_eq!(v.topic,topic);assert!(v.builtin_listed&&!v.viewer_invoked&&!v.full_manual_verified&&!v.git_version.is_empty());
-            assert_eq!(v.state,NativeHelpState::NativeHelpBuiltinUsageObserved as i32);
-            assert!(v.usage.starts_with(&format!("usage: git {topic} ")));assert!(v.usage.contains("--"));
+            let oracle=native_usage(topic);let code=oracle.status.code();
+            let raw=if oracle.stderr.is_empty(){&oracle.stdout}else{&oracle.stderr};
+            let prefix=format!("usage: git {topic}");
+            let reason=if !matches!(code,Some(0|129)){"unexpected_exit"}
+                else if !oracle.stdout.is_empty()&&!oracle.stderr.is_empty(){"mixed_output_streams"}
+                else if raw.is_empty(){"empty_output"}
+                else if let Ok(text)=std::str::from_utf8(raw){
+                    let lines:Vec<_>=text.lines().collect();
+                    if !lines.first().is_some_and(|line|*line==prefix||line.strip_prefix(&prefix).is_some_and(|rest|rest.starts_with(' '))){"wrong_usage_header"}
+                    else if lines.len()>400||lines.iter().any(|line|line.len()>512){"output_bound"}
+                    else if lines.iter().any(|line|line.bytes().any(|b|b!=b'\t'&&!(32..=126).contains(&b))){"invalid_usage_character"}
+                    else {""}
+                }else{"invalid_utf8"};
+            // Emit only machine summary; native text may contain paths.
+            writeln!(std::io::stderr().lock(),"native help oracle format={format} topic={topic} exit={code:?} stdout_bytes={} stderr_bytes={} expected_reason={reason:?}; IPC exit_observed={} exit={} stdout_bytes={} stderr_bytes={} reason={:?}",oracle.stdout.len(),oracle.stderr.len(),v.exit_status_observed,v.exit_status,v.stdout_bytes,v.stderr_bytes,v.unavailable_reason).unwrap();
+            assert_eq!(v.exit_status_observed,code.is_some());assert_eq!(v.exit_status,code.unwrap_or_default());
+            assert_eq!(v.unavailable_reason,reason,"actual selected native observation must agree with independent oracle");
+            if reason.is_empty(){
+                assert_eq!(v.state,NativeHelpState::NativeHelpBuiltinUsageObserved as i32);
+                let expected=std::str::from_utf8(raw).unwrap().lines().map(|line|{
+                    let l=line.to_ascii_lowercase();
+                    if ["password=","token=","authorization:","private key","secret=","https://"].iter().any(|p|l.contains(p)){"[敏感内容已隐藏]".to_owned()}
+                    else{let expanded=line.replace('\t',"    ");let mut result:String=expanded.chars().take(512).collect();if expanded.chars().count()>512{result.push('…');}result}
+                }).collect::<Vec<_>>().join("\n");
+                assert_eq!(v.usage,expected);assert!(v.usage.starts_with(&format!("usage: git {topic} ")));assert!(v.usage.contains("--"));
+                assert_eq!(v.stdout_bytes as usize,oracle.stdout.len());assert_eq!(v.stderr_bytes as usize,oracle.stderr.len());
+            }else{
+                assert_eq!(v.state,NativeHelpState::NativeHelpUsageUnavailable as i32);
+                assert!(v.usage.is_empty());
+            }
             assert!(!v.usage.contains("native-help-ran")&&!v.usage.contains("forbidden"));
         }
         for (topic,explicit) in [("hiddenhelp",true),("restore -h",true),("help",true),("restore",false),("restore;echo",true)]{

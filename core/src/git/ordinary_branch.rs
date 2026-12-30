@@ -156,3 +156,20 @@ impl Git{
 pub(super) fn private_preview_git(g:&Git,ctx:&Context)->Result<(tempfile::TempDir,Git)>{linux::private_git(g,ctx)}
 #[cfg(target_os="linux")]
 pub(super) fn attest_private_preview_git(g:&Git)->Result<()>{linux::attest(g)}
+
+
+#[cfg(target_os="linux")] pub(super) use linux::tag_detach::TagDetachPlan;
+#[cfg(not(target_os="linux"))] pub(super) struct TagDetachPlan;
+impl Context{pub fn discard_ordinary_tag_detach(&mut self){self.ordinary_tag_detach=None;}}
+impl Git{
+    pub async fn ordinary_tag_detach_prepare(&self,ctx:&mut Context,q:crate::pb::OrdinaryTagDetachPrepare,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryTagDetachPlan>{
+        ctx.discard_ordinary_tag_detach();
+        #[cfg(target_os="linux")]{let p=Box::pin(linux::tag_detach::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_tag_detach=Some(Arc::new(p));Ok(report)}
+        #[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}
+    }
+    pub async fn ordinary_tag_detach_confirm(&self,ctx:&mut Context,q:crate::pb::OrdinaryTagDetachConfirm,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryTagDetachResult>{
+        let p=ctx.ordinary_tag_detach.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性标签检出计划；不要重复执行"))?;
+        #[cfg(target_os="linux")]{Box::pin(linux::tag_detach::confirm(self,ctx,&p,q,generation,c)).await}
+        #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
+    }
+}

@@ -112,7 +112,31 @@ void MainWindow::showStoragePack(const gitdock::v1::StoragePackResult &pack,quin
 }
 void MainWindow::showStorageIndex(const gitdock::v1::StorageIndexResult &index,const gitdock::v1::StoragePackInput &input,quint64 requestId){
     const QByteArray data(index.index().data(),qsizetype(index.index().size())),pack(input.pack().data(),qsizetype(input.pack().size()));
-    const bool valid=!data.isEmpty()&&data.size()<=storageIndexLimit&&maintenanceDigest(data)==qs(index.index_sha256())&&maintenanceDigest(pack)==qs(index.pack_sha256())&&fullStorageOid(qs(index.pack_id()),repo_.object_format()=="sha256"?64:40);
+    using namespace gitdock::v1;
+    const bool bound=index.source_context_rechecked()&&index.input_bytes()==static_cast<unsigned long long>(pack.size())&&pack.size()<=storagePackLimit&&maintenanceDigest(pack)==qs(index.pack_sha256());
+    const bool verified=index.state()==INDEX_INPUT_VERIFIED&&index.checksum_checked()&&index.checksum_matches()&&index.native_strict_attempted()&&index.native_strict_verified()&&index.objects()>0&&index.objects()==index.declared_objects();
+    if(index.state()!=INDEX_INPUT_VERIFIED){
+        QString reason;bool flags=false;
+        switch(index.state()){
+        case INDEX_INPUT_TRUNCATED:reason=tr("输入过短，无法读取完整包头与校验尾部。");break;
+        case INDEX_INPUT_MAGIC_INVALID:reason=tr("输入包标记不匹配。");break;
+        case INDEX_INPUT_VERSION_UNSUPPORTED:reason=tr("输入包版本不受支持。");break;
+        case INDEX_INPUT_COUNT_UNSUPPORTED:reason=tr("输入声明对象数为空或超出安全预算。");break;
+        case INDEX_INPUT_CHECKSUM_MISMATCH:reason=tr("输入包尾部校验值不匹配；无法确定具体损坏字节。");flags=index.checksum_checked()&&!index.checksum_matches()&&!index.native_strict_attempted();break;
+        case INDEX_INPUT_NATIVE_STRICT_REJECTED:reason=tr("输入校验值匹配，但独立私有原生严格索引检查拒绝了包；无法确认具体损坏对象。");flags=index.checksum_checked()&&index.checksum_matches()&&index.native_strict_attempted();break;
+        default:break;}
+        if(index.state()==INDEX_INPUT_TRUNCATED||index.state()==INDEX_INPUT_MAGIC_INVALID||index.state()==INDEX_INPUT_VERSION_UNSUPPORTED||index.state()==INDEX_INPUT_COUNT_UNSUPPORTED)flags=!index.checksum_checked()&&!index.checksum_matches()&&!index.native_strict_attempted();
+        if(!bound||!flags||reason.isEmpty()||index.native_strict_verified()||!index.index().empty()||!index.index_sha256().empty()||!index.pack_id().empty()||index.objects()!=0||!index.export_plan_id().empty()){
+            if(index.export_plan_id().size()==32)retireScopedReadReceipt(requestId);offline(tr("索引失败结果与固定输入不一致；禁止输出。"));return;
+        }
+        QDialog d(this);d.setWindowTitle(tr("GD-138 · 创建包索引失败"));d.resize(880,500);auto *l=column(&d);l->addWidget(label(tr("存储与传输 / 所选输入未通过"),"section"));
+        auto *status=label(tr("索引创建失败：%1").arg(reason));status->setObjectName("storageIndexRejectedStatus");status->setTextFormat(Qt::PlainText);status->setWordWrap(true);l->addWidget(status);
+        auto *evidence=label(tr("输入快照：%1 字节 · SHA-256: %2").arg(index.input_bytes()).arg(qs(index.pack_sha256())));evidence->setObjectName("storageIndexRejectedEvidence");evidence->setTextFormat(Qt::PlainText);evidence->setWordWrap(true);l->addWidget(evidence);
+        l->addWidget(label(index.native_strict_attempted()?tr("原生索引操作只在独立私有目标运行；未公布失败产物、未导入对象库。"):tr("输入检查已停止，未运行原生索引操作、未生成可用索引。")));
+        auto *write=button(tr("保存 .idx（禁止）"));write->setObjectName("storageIndexWrite");write->setEnabled(false);l->addWidget(write);l->addStretch();
+        auto *close=button(tr("关闭并重新选择输入"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);d.exec();return;
+    }
+    const bool valid=bound&&verified&&!data.isEmpty()&&data.size()<=storageIndexLimit&&maintenanceDigest(data)==qs(index.index_sha256())&&maintenanceDigest(pack)==qs(index.pack_sha256())&&fullStorageOid(qs(index.pack_id()),repo_.object_format()=="sha256"?64:40);
     QDialog dialog(this);dialog.setWindowTitle(tr("创建包索引（本地）"));dialog.resize(870,460);auto *l=column(&dialog);
     l->addWidget(label(tr("存储与传输 / GD-138"),"section"));l->addWidget(label(tr("包标识：%1；校验对象：%2").arg(qs(index.pack_id())).arg(index.objects())));
     l->addWidget(label(tr("输入包 SHA-256：%1").arg(qs(index.pack_sha256()))));l->addWidget(label(tr("严格校验并在私有目标建立索引；未导入当前对象库。")));

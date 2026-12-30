@@ -45,12 +45,30 @@ class RuntimeFileLease(unittest.TestCase):
             report=Path(p)/"report.json"; self.assertNotEqual(self.invoke(report).returncode,0)
             observed=json.loads(report.read_text()); self.assertFalse(observed["primitive_observations_passed"])
             self.check_never_authorized(observed)
+            pair=observed["supplemental_name_lease_observations"]
+            self.assertIs(pair["attempted"],False);self.assertIs(pair["all_installed_links_frozen"],False);self.assertIs(pair["production_authority"],False)
     @unittest.skipUnless(os.name=="nt","native Windows evidence only")
     def test_native_synthetic_alias_sharing(self):
         with tempfile.TemporaryDirectory() as p:
             report=Path(os.environ.get("GITDOCK_WINDOWS_RUNTIME_LEASE_REPORT",str(Path(p)/"report.json")))
             r=self.invoke(report); observed=json.loads(report.read_text()); self.check_never_authorized(observed)
             self.assertIs(observed["alias_file_mutation_or_unlink_requested"],False)
+            pair=observed["supplemental_name_lease_observations"]
+            self.assertIs(pair["attempted"],True)
+            self.assertIs(pair["identity_and_bytes_rechecked"],True)
+            self.assertIs(pair["all_installed_links_frozen"],False)
+            self.assertIs(pair["production_authority"],False)
+            def observed_denial(label):
+                accepted=pair[label+"_open_accepted"];denial=pair[label+"_denial"]
+                self.assertIsInstance(accepted,bool)
+                if accepted:self.assertIsNone(denial)
+                return (not accepted) and denial==32
+            # These are independent observations, not forced-positive facts.
+            observed_denial("reverse_original_delete");observed_denial("reverse_alias_delete")
+            dual=[observed_denial("dual_"+name+"_"+operation) for name in ("original","alias") for operation in ("write","delete")]
+            single=[observed_denial("single_copy_"+operation) for operation in ("write","delete")]
+            self.assertEqual(pair["dual_name_all_sharing_exclusions_verified"],all(dual))
+            self.assertEqual(pair["single_copy_all_sharing_exclusions_verified"],all(single))
             # Diagnostic artifact retains unexpected open success; native test
             # MUST still fail until all sharing exclusions are actually proven.
             self.assertEqual(r.returncode,0,(observed,r.stderr))

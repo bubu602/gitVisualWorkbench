@@ -99,3 +99,36 @@ fn ordinary_file_metadata_no_follow_symlink_or_hardlink(){
     assert!(!format!("{v:?}").contains("OUTSIDE-PRIVATE-FIXTURE"));
     assert_eq!(std::fs::read(path).unwrap(),b"OUTSIDE-PRIVATE-FIXTURE");
 }
+
+#[test]
+fn actual_move_target_compare_retires_old_plan_without_overwrite_both_formats(){
+    use gitdock_core::pb::{OrdinaryMoveConflictReadQuery,OrdinaryMoveConflictState};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();git(dir,&["config","core.ignorecase","false"]);
+        std::fs::write(dir.join("focus.txt"),b"tracked source").unwrap();git(dir,&["add","focus.txt"]);git(dir,&["commit","-qm","base"]);
+        std::fs::create_dir(dir.join("folder")).unwrap();std::fs::write(dir.join("folder/collision"),b"existing target").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let query=|target:&[u8]|OrdinaryFilePlanQuery{tree_id:repo.tree_id.clone(),kind:K::Move as i32,selected_keys:vec![b"focus.txt".to_vec()],target_key:target.to_vec(),..Default::default()};
+        let input=query(b"folder/collision");let before=snapshot(dir);
+        let Reply::OrdinaryFilePlan(p)=c.call(Action::OrdinaryFilePlan(input.clone()))else{panic!("actual occupied target")};
+        assert_eq!(p.target.as_ref().unwrap().entry_kind,E::Regular as i32);assert!(!p.target.as_ref().unwrap().selected_in_scope&&!p.execution_allowed);
+        let q=OrdinaryMoveConflictReadQuery{input:Some(input),plan_id:p.plan_id.clone(),explicitly_compare_target:true};
+        assert!(matches!(c.call(Action::OrdinaryMoveConflictRead(OrdinaryMoveConflictReadQuery{plan_id:"not-original".into(),..q.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::OrdinaryMoveConflictRead(OrdinaryMoveConflictReadQuery{explicitly_compare_target:false,..q.clone()})),Reply::Failure(_)));
+        let Reply::OrdinaryMoveConflictRead(same)=c.call(Action::OrdinaryMoveConflictRead(q.clone()))else{panic!("actual unchanged collision")};
+        assert_eq!(same.state,OrdinaryMoveConflictState::OrdinaryMoveConflictUnchanged as i32);assert!(same.original_retired&&!same.execution_allowed&&!same.target_changed&&!same.other_scope_changed);
+        assert_eq!(same.previous_target,same.current_target);assert_eq!(same.source_display,"focus.txt");assert_unchanged(&before,dir);
+        assert!(matches!(c.call(Action::OrdinaryMoveConflictRead(q)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let input=query(b"folder/appeared");let Reply::OrdinaryFilePlan(p)=c.call(Action::OrdinaryFilePlan(input.clone()))else{panic!("actual absent target")};
+        assert_eq!(p.target.as_ref().unwrap().entry_kind,E::Missing as i32);
+        std::fs::write(dir.join("folder/appeared"),b"private-external-actor-target").unwrap();let appeared=snapshot(dir);
+        let q=OrdinaryMoveConflictReadQuery{input:Some(input),plan_id:p.plan_id,explicitly_compare_target:true};
+        let Reply::OrdinaryMoveConflictRead(conflict)=c.call(Action::OrdinaryMoveConflictRead(q.clone()))else{panic!("actual appeared conflict")};
+        assert_eq!(conflict.state,OrdinaryMoveConflictState::OrdinaryMoveConflictChanged as i32);assert!(conflict.target_changed&&conflict.original_retired&&!conflict.execution_allowed);
+        let old=conflict.previous_target.as_ref().unwrap();let current=conflict.current_target.as_ref().unwrap();
+        assert_eq!(old.path_key,b"folder/appeared");assert_eq!(current.path_key,old.path_key);assert_eq!(old.entry_kind,E::Missing as i32);assert_eq!(current.entry_kind,E::Regular as i32);
+        assert_eq!(current.observed_size,b"private-external-actor-target".len() as u64);assert!(!current.selected_in_scope);
+        assert!(!conflict.encode_to_vec().windows(b"private-external-actor-target".len()).any(|b|b==b"private-external-actor-target"));
+        assert_unchanged(&appeared,dir);assert!(matches!(c.call(Action::OrdinaryMoveConflictRead(q)),Reply::Failure(_)));c.close_cleanly();
+    }
+}

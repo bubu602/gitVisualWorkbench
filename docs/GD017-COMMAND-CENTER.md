@@ -8,3 +8,35 @@
 - GD017-C 本地同步检索即时替换结果，不发出 Git 查询；实际 Qt 回归检查未知项和取消保持来源。
 - GD234 部分：结构化主题和既有固定提交上下文及可用业务入口；没有有序可编辑 argv、任意参数执行或 GD235 终端输出。GD234-A/B/C 不能标记全通过；未知输入拒绝执行。
 - GD008/009 引用真实只读二分、固定提交树入口，写入/对象缺失的完整流程仍按各页单独验收。
+
+## CI69 Windows short-help diagnostic
+
+CI69 Windows job 163132101730 ran actual Git for Windows
+2.56.1.windows.2. The selected native builtin protocol test observed
+`USAGE_UNAVAILABLE` instead of `BUILTIN_USAGE_OBSERVED`; its original log
+did not identify the topic, exit code, stream selection or exact parse
+failure. No Windows usage support can be inferred from that log.
+
+The read-only isolated query still requires an actual allowlisted builtin, an
+allowed native exit (0 or 129), exactly one nonempty stream, exact selected
+topic usage header, bounded printable UTF-8/ASCII usage and no source
+repository. Both LANG and LANGUAGE are fixed to C in addition to LC_ALL.
+A successful stderr-only usage is classified by the same strict rules; a
+mixed stream, unexpected exit or malformed content remains unavailable.
+The result adds a fixed machine-readable reason, native exit status (when
+observed) and bounded stream byte counts; arbitrary diagnostic text is never
+returned. The UI checks those fields and shows only observed safe usage or
+an explicit unavailable reason and existing help-copy fallback.
+
+The protocol fixture independently invokes the same installed native Git,
+with the same fixed arguments and isolated no-repository configuration, on
+both actual repository hash-format fixtures. A positive oracle requires
+exact normalized native usage and matching exit/stream sizes. A genuinely
+unavailable oracle requires matching typed reason/state/exit and no usage.
+Both cases check source snapshot and no alias execution. Machine summaries
+are written directly to test stderr even on a passing fixture; unavailable
+is not a native-use success. The real Qt stale-selection test distinguishes
+positive text from explicit unavailability and captures the corresponding
+actual widget under distinct names. It cannot promote an unavailable
+platform to the GD017 native help acceptance claim. Source-only correction;
+a subsequent exact Windows CI run must provide the actual oracle result.

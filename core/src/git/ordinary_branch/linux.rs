@@ -182,3 +182,5 @@ pub(in crate::git) mod notes;
 pub(in crate::git) mod annotated_tag;
 
 pub(in crate::git) mod historical;
+
+pub(in crate::git) mod tag_detach;

@@ -7,6 +7,7 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    OrdinaryMoveConflictReadQuery ordinary_move_conflict_read = 902;
     IdentityLocalDraftReadQuery identity_local_draft_read = 882;
     NativeHelpQuery native_help = 842;
     InitExistingOpenQuery init_existing_open = 814;
@@ -29,6 +30,8 @@ message Request {
     BinaryConflictQuery binary_conflict = 490;
     OrdinarySameTipSwitchBackupQuery ordinary_same_tip_switch_backup = 440;
     OrdinarySameTipSwitchPrepare ordinary_same_tip_switch_prepare = 442;
+    OrdinaryTagDetachPrepare ordinary_tag_detach_prepare = 898;
+    OrdinaryTagDetachConfirm ordinary_tag_detach_confirm = 899;
     OrdinarySameTipSwitchConfirm ordinary_same_tip_switch_confirm = 443;
     OrdinaryBatchStatusQuery ordinary_batch_status = 445;
     MaintenanceRegistrationQuery maintenance_registration = 470;
@@ -503,6 +506,7 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    OrdinaryMoveConflictReadResult ordinary_move_conflict_read = 903;
     IdentityLocalDraftReadResult identity_local_draft_read = 883;
     NativeHelpResult native_help = 843;
     RebaseAbortDraftBackup rebase_abort_draft_backup = 541;
@@ -524,6 +528,8 @@ message Response {
     BinaryConflictPreview binary_conflict = 490;
     OrdinarySameTipSwitchBackupResult ordinary_same_tip_switch_backup = 441;
     OrdinarySameTipSwitchPlan ordinary_same_tip_switch_prepare = 442;
+    OrdinaryTagDetachPlan ordinary_tag_detach_prepare = 900;
+    OrdinaryTagDetachResult ordinary_tag_detach_confirm = 901;
     OrdinarySameTipSwitchResult ordinary_same_tip_switch_confirm = 444;
     OrdinaryBatchStatus ordinary_batch_status = 445;
     MaintenanceRegistrationPreview maintenance_registration = 470;
@@ -980,8 +986,8 @@ message TreeConstructQuery { string tree_id=1; repeated TreeMember members=2; bo
 message TreeMember { string name=1; uint32 mode=2; string oid=3; }
 message TreeConstructResult { string tree_id=1; string tree_oid=2; repeated TreeMember members=3; bool private_only=4; repeated TreeConstructIssue issues=5; bool object_readback_verified=6; }
 message TreeConstructIssue { uint32 row=1; string reason=2; string expected_type=3; string actual_type=4; }
-message CommitConstructQuery { string tree_id=1; string mode=2; string tree_oid=3; repeated string parents=4; bool allow_root=5; string target_oid=6; string tag_name=7; string message=8; bool sign=9; bool production_write=10; bool from_private_index=11; string expected_index_snapshot=12; }
-message CommitConstructResult { string tree_id=1; string mode=2; string oid=3; bool private_only=4; string identity=5; string tree_oid=6; repeated string parents=7; string target_oid=8; string target_type=9; string tag_name=10; }
+message CommitConstructQuery { string tree_id=1; string mode=2; string tree_oid=3; repeated string parents=4; bool allow_root=5; string target_oid=6; string tag_name=7; string message=8; bool sign=9; bool production_write=10; bool from_private_index=11; string expected_index_snapshot=12; string expected_target_type=13; }
+message CommitConstructResult { string tree_id=1; string mode=2; string oid=3; bool private_only=4; string identity=5; string tree_oid=6; repeated string parents=7; string target_oid=8; string target_type=9; string tag_name=10; bool object_readback_verified=11; string raw_sha256=12; }
 message TreeIndexDiffQuery { string tree_id=1; string mode=2; string left_tree=3; string right_tree=4; bool ignore_space=5; bytes path_key=6; string expected_snapshot=7; }
 message TreeIndexDiffResult { TreeIndexDiffQuery selection=1; string status=2; string snapshot_id=3; string left_tree=4; string right_tree=5; repeated ObjectDiffRow rows=6; repeated string conflicts=7; string patch=8; }
 message ObjectDiffRow { StagedFile change=1; FileStat stat=2; }
@@ -1561,7 +1567,7 @@ message FirstCommitTask {
 // A no-repository, explicit installed builtin concise-usage observation.
 message NativeHelpQuery { string topic=1; bool explicitly_read_builtin_usage=2; }
 enum NativeHelpState { NATIVE_HELP_UNSPECIFIED=0; NATIVE_HELP_BUILTIN_USAGE_OBSERVED=1; NATIVE_HELP_NOT_LISTED=2; NATIVE_HELP_USAGE_UNAVAILABLE=3; }
-message NativeHelpResult { string topic=1; string git_version=2; NativeHelpState state=3; string usage=4; bool builtin_listed=5; bool viewer_invoked=6; bool full_manual_verified=7; }
+message NativeHelpResult { string topic=1; string git_version=2; NativeHelpState state=3; string usage=4; bool builtin_listed=5; bool viewer_invoked=6; bool full_manual_verified=7; string unavailable_reason=8; bool exit_status_observed=9; int32 exit_status=10; uint32 stdout_bytes=11; uint32 stderr_bytes=12; }
 message EnvironmentQuery { bool build_options = 1; }
 message EnvironmentCapability { string command = 1; string state = 2; string entry = 3; }
 message EnvironmentResult { string git_version = 1; repeated EnvironmentCapability capabilities = 2; string redacted_build_output = 3; bool build_options_observed = 4; }
@@ -1856,9 +1862,23 @@ message StoragePackResult {
   repeated StoragePackInputRow input_rows = 10; bool inputs_rejected = 11;
   bool source_snapshot_rechecked = 12; bool packing_attempted = 13;
 }
+enum StorageIndexCheckState {
+  STORAGE_INDEX_CHECK_STATE_UNSPECIFIED = 0;
+  INDEX_INPUT_VERIFIED = 1;
+  INDEX_INPUT_TRUNCATED = 2;
+  INDEX_INPUT_MAGIC_INVALID = 3;
+  INDEX_INPUT_VERSION_UNSUPPORTED = 4;
+  INDEX_INPUT_COUNT_UNSUPPORTED = 5;
+  INDEX_INPUT_CHECKSUM_MISMATCH = 6;
+  INDEX_INPUT_NATIVE_STRICT_REJECTED = 7;
+}
 message StorageIndexResult {
   string tree_id = 1; string pack_id = 2; bytes index = 3; string pack_sha256 = 4; string index_sha256 = 5; uint32 objects = 6;
   bytes export_plan_id = 7;
+  StorageIndexCheckState state = 8; uint64 input_bytes = 9; uint32 declared_objects = 10;
+  bool checksum_checked = 11; bool checksum_matches = 12;
+  bool native_strict_attempted = 13; bool native_strict_verified = 14;
+  bool source_context_rechecked = 15;
 }
 // GD137/138: only retained, native-verified exact bytes may be published
 // under explicitly chosen new names. Each member has its own true receipt.
@@ -2423,6 +2443,16 @@ message OrdinaryFileKeysQuery { string tree_id = 1; }
 message OrdinaryFileKeys { string tree_id = 1; string index_snapshot = 2; repeated OrdinaryFileKey keys = 3; bool truncated = 4; uint32 excluded = 5; }
 message OrdinaryFilePlanQuery { string tree_id = 1; OrdinaryFileKind kind = 2; repeated bytes selected_keys = 3; bytes target_key = 4; string source_oid = 5; string stash_oid = 6; bool explicit_raw_consent = 7; bool keep_index = 8; bool include_untracked = 9; }
 message OrdinaryFileRecheckQuery { OrdinaryFilePlanQuery input = 1; string plan_id = 2; }
+// Exact original metadata-only move preflight, one independent observation,
+// then retire its plan. No fresh plan ID, source move or overwrite permit.
+message OrdinaryMoveConflictReadQuery { OrdinaryFilePlanQuery input=1; string plan_id=2; bool explicitly_compare_target=3; }
+enum OrdinaryMoveConflictState { ORDINARY_MOVE_CONFLICT_UNSPECIFIED=0; ORDINARY_MOVE_CONFLICT_UNCHANGED=1; ORDINARY_MOVE_CONFLICT_CHANGED=2; ORDINARY_MOVE_CONFLICT_CURRENT_UNAVAILABLE=3; }
+message OrdinaryMoveConflictReadResult {
+ OrdinaryMoveConflictReadQuery query=1; OrdinaryMoveConflictState state=2;
+ OrdinaryFileObservation previous_target=3; OrdinaryFileObservation current_target=4;
+ bool target_changed=5; bool other_scope_changed=6; bool original_retired=7; bool execution_allowed=8;
+ bool previous_target_overlap=9; bool current_target_overlap=10; string source_display=11;
+}
 message OrdinaryFileObservation {
   bytes path_key = 1; string display_path = 2; bool index_occupied = 3; bool regular_index_member = 4; string index_oid = 5; uint32 index_mode = 6;
   OrdinaryEntryKind entry_kind = 7; uint64 observed_size = 8; bool staged_delta = 9; OrdinaryRawEvidence raw_evidence = 10;
@@ -2924,3 +2954,12 @@ message LiveAttributesResult { LiveAttributesQuery selection=1; string head_oid=
 // GD035 selected branch detail, local graph and registered occupancy only.
 message BranchSelectionQuery { string tree_id=1; string selected_ref=2; string expected_tip_oid=3; string expected_head_oid=4; }
 message BranchSelectionResult { BranchSelectionQuery selection=1; string current_ref=2; string current_oid=3; bool selected_is_current=4; string latest_subject=5; bool latest_subject_masked=6; int64 latest_commit_unix=7; uint64 selected_ahead_current=8; uint64 selected_behind_current=9; string upstream_state=10; string upstream_ref=11; string upstream_oid=12; bool upstream_counts_known=13; uint64 ahead=14; uint64 behind=15; bool occupied_elsewhere=16; repeated WorktreeInfo occupied_worktrees=17; bool local_only=18; bool last_fetch_known=19; bool source_unchanged=20; }
+
+
+// GD038 same-commit direct lightweight tag detach; only HEAD changes.
+message OrdinaryTagDetachPrepare { string tree_id=1; string tag_name=2; string target_oid=3; string backup_path=4; string manifest_digest=5; string archive_sha256=6; string vault_path=7; bool explicitly_same_commit_detach=8; bool explicit_backup_and_vault=9; }
+message OrdinaryTagDetachPlan { OrdinaryTagDetachPrepare query=1; bytes plan_id=2; bytes receipt_digest=3; bytes challenge=4; bytes tag_backup_digest=5; bool independent_main_tag_restore=6; bool source_match_verified=7; bool native_prepare_abort_verified=8; }
+message OrdinaryTagDetachConfirm { string tree_id=1; string tag_name=2; string target_oid=3; bytes plan_id=4; bytes receipt_digest=5; bytes challenge=6; bytes tag_backup_digest=7; bool explicitly_confirmed=8; bool explicitly_same_commit_detach=9; }
+message OrdinaryTagDetachResult { OrdinaryTagDetachConfirm query=1; int64 task_id=2; string state=3; string verified_detached_oid=4; bool confirmed_detached=5; bool main_tag_index_worktree_objects_unchanged=6; bool post_detach_independent_restore=7;
+ // False means terminal outcome persistence was not verified, even if native CAS may have occurred.
+ bool outcome_recorded=8; }

@@ -227,6 +227,30 @@ impl Git{
     pub async fn ordinary_file_plan(&self,ctx:&mut Context,q:&OrdinaryFilePlanQuery,cancel:Cancel)->Result<OrdinaryFilePlan>{
         let seal=Box::pin(self.make_ordinary_plan(ctx,q,cancel)).await?;let result=seal.report.clone();ctx.ordinary_preflight=Some(Arc::new(seal));Ok(result)
     }
+    pub async fn ordinary_move_conflict_read(&self,ctx:&mut Context,q:&crate::pb::OrdinaryMoveConflictReadQuery,cancel:Cancel)->Result<crate::pb::OrdinaryMoveConflictReadResult>{
+        use crate::pb::{OrdinaryMoveConflictReadResult,OrdinaryMoveConflictState};
+        let input=q.input.as_ref().ok_or_else(invalid)?;
+        if !q.explicitly_compare_target||input.kind!=K::Move as i32||input.explicit_raw_consent||input.selected_keys.len()!=1||input.target_key.is_empty(){return Err(invalid());}
+        let old=ctx.ordinary_preflight.as_ref().filter(|s|s.query==*input&&s.report.plan_id==q.plan_id).ok_or_else(||failure(ErrorCode::StaleContext,"原移动目标选择或预检已失效"))?.clone();
+        let previous_target=old.report.target.clone().ok_or_else(invalid)?;
+        let mut result=OrdinaryMoveConflictReadResult{query:Some(q.clone()),state:OrdinaryMoveConflictState::OrdinaryMoveConflictCurrentUnavailable as i32,
+            source_display:old.report.rows.first().ok_or_else(invalid)?.display_path.clone(),previous_target:Some(previous_target),previous_target_overlap:old.report.target_overlap,original_retired:true,execution_allowed:false,..Default::default()};
+        match Box::pin(self.make_ordinary_plan(ctx,input,cancel.clone())).await{
+            Ok(fresh)=>{
+                let target=fresh.report.target.clone().ok_or_else(failed)?;
+                result.target_changed=fresh.metadata.last()!=old.metadata.last()||fresh.report.target!=old.report.target||fresh.report.target_overlap!=old.report.target_overlap;
+                result.other_scope_changed=fresh.report.rows!=old.report.rows||fresh.report.index_snapshot!=old.report.index_snapshot||fresh.report.head_oid!=old.report.head_oid||
+                    fresh.metadata.first()!=old.metadata.first()||fresh.config!=old.config||fresh.raw!=old.raw||fresh.locks!=old.locks||fresh.identity!=old.identity;
+                result.current_target=Some(target);result.current_target_overlap=fresh.report.target_overlap;
+                result.state=if result.target_changed||result.other_scope_changed{OrdinaryMoveConflictState::OrdinaryMoveConflictChanged}else{OrdinaryMoveConflictState::OrdinaryMoveConflictUnchanged} as i32;
+            },
+            Err(e) if e.code==ErrorCode::Canceled as i32=>return Err(e),
+            // Failure to reobserve is never a current target claim.
+            Err(_)=>{},
+        }
+        if *cancel.borrow(){return Err(canceled());}
+        ctx.ordinary_preflight=None;Ok(result)
+    }
     pub async fn ordinary_file_recheck(&self,ctx:&Context,q:&OrdinaryFileRecheckQuery,cancel:Cancel)->Result<OrdinaryFilePlan>{
         let old=ctx.ordinary_preflight.as_deref().ok_or_else(||failure(ErrorCode::StaleContext,"没有当前普通文件预检"))?;
         let input=q.input.as_ref().ok_or_else(invalid)?;

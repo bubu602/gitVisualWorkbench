@@ -1010,6 +1010,20 @@ impl<'a> PreparedNavigation<'a>{
         absent(&g.join("logs/refs/heads").join(other))?;
         Self::pin(root,exe,b"ref: refs/heads/main\n",checks,None,q,locks,lease,Some(main.to_owned())).await
     }
+    /// Ordinary single main and exact same-commit lightweight tag only.
+    /// A cooperating update of current main conflicts with native HEAD.lock;
+    /// exact old symbolic HEAD bytes and both direct refs are reobserved
+    /// under those native locks. No checkout/index/worktree operation.
+    pub(crate) async fn detach_current_tag(root:&Path,exe:&Path,main:&str,tag:&str,lease:&'a IndexLease)->Result<Self>{
+        leaf(tag)?;if tag.eq_ignore_ascii_case("main")||tag.eq_ignore_ascii_case("HEAD")||
+            !matches!(main.len(),40|64)||!main.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||main.bytes().all(|b|b==b'0'){return Err(Error::Invalid);}
+        let g=root.join(".git");let p=g.join("refs/tags").join(tag);
+        for path in [g.join("packed-refs"),g.join("packed-refs.lock"),g.join("logs/HEAD"),g.join("logs/refs/heads/main"),g.join("logs/refs/tags").join(tag)]{absent(&path)?;}
+        let checks=vec![(g.join("refs/heads/main"),main.to_owned()),(p,main.to_owned())];
+        let q=format!("start\noption no-deref\nverify refs/tags/{tag} {main}\noption no-deref\nupdate HEAD {main} {main}\nprepare\n");
+        let locks=vec![g.join("HEAD.lock"),g.join("refs/tags").join(format!("{tag}.lock"))];
+        Self::pin(root,exe,b"ref: refs/heads/main\n",checks,None,q,locks,lease,Some(main.to_owned())).await
+    }
     pub(crate) async fn detach(root:&Path,exe:&Path,main:&str,other:&str,tag:&str,tag_object:&str,lease:&'a IndexLease)->Result<Self>{
         leaf(other)?;leaf(tag)?;let valid=|x:&str|matches!(x.len(),40|64)&&x.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
         if other.eq_ignore_ascii_case("main")||!valid(main)||!valid(tag_object)||main.len()!=tag_object.len(){return Err(Error::Invalid);}
@@ -1030,7 +1044,7 @@ impl<'a> PreparedNavigation<'a>{
         let mut cmd=Command::new(exe);
         cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
             .env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root)
-            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","update-ref","--stdin"])
+            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","-c","core.hooksPath=/dev/null","update-ref","--stdin"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         if head_update.is_some(){
             // Owned same-tip navigation has a fixed application identity and
@@ -1072,6 +1086,29 @@ impl<'a> PreparedNavigation<'a>{
 #[cfg(test)]
 mod navigation_log_gate_tests{
     use super::*;
+    // Primitive-only defense in depth: the production ordinary profile still
+    // refuses any hook. A hook appearing after that profile was observed must
+    // not run at the earlier native prepare/abort boundary either.
+    #[tokio::test]
+    async fn same_tip_navigation_never_invokes_reference_transaction_hook_both_formats(){
+        use std::os::unix::fs::PermissionsExt;
+        let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p|p.join("git")).find(|p|p.is_absolute()&&p.is_file()).unwrap().canonicalize().unwrap();
+        for fmt in ["sha1","sha256"]{
+            let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();
+            let git=|a:&[&str]|{let o=std::process::Command::new(&exe).current_dir(&root).env_clear().env("HOME",&root).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(a).output().unwrap();assert!(o.status.success(),"{a:?}");o.stdout};
+            git(&["init","-q","--template=","-b","main",&format!("--object-format={fmt}")]);fs::write(root.join("draft"),b"content\n").unwrap();git(&["add","draft"]);git(&["-c","core.logAllRefUpdates=false","-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","first"]);
+            let oid=String::from_utf8(git(&["rev-parse","HEAD"])).unwrap().trim_end().to_owned();git(&["-c","core.logAllRefUpdates=false","tag","release",&oid]);
+            let hookdir=root.join(".git/hooks");fs::create_dir_all(&hookdir).unwrap();let hook=hookdir.join("reference-transaction");
+            fs::write(&hook,b"#!/bin/sh\nprintf '%s\\n' \"$1\" >> .git/reference-transaction-fixture-marker\n").unwrap();fs::set_permissions(&hook,fs::Permissions::from_mode(0o700)).unwrap();
+            let marker=root.join(".git/reference-transaction-fixture-marker");
+            // Independent native control proves the fixture hook is executable.
+            git(&["-c","core.logAllRefUpdates=false","update-ref","refs/tags/probe",&oid]);assert!(fs::read(&marker).unwrap().split(|b|*b==b'\n').any(|line|line==b"prepared"));git(&["-c","core.logAllRefUpdates=false","update-ref","-d","refs/tags/probe",&oid]);fs::remove_file(&marker).unwrap();
+            let raw=fs::read(root.join(".git/index")).unwrap();let lease=IndexLease::acquire(&root).unwrap();
+            let p=PreparedNavigation::detach_current_tag(&root,&exe,&oid,"release",&lease).await.unwrap();assert!(!marker.exists());p.abort().await;assert!(!marker.exists());
+            let p=PreparedNavigation::detach_current_tag(&root,&exe,&oid,"release",&lease).await.unwrap();assert!(!marker.exists());assert!(matches!(p.commit().await,Publication::Published));assert!(!marker.exists());drop(lease);
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(),raw);assert_eq!(fs::read(root.join(".git/HEAD")).unwrap(),format!("{oid}\n").as_bytes());assert_eq!(fs::read(root.join(".git/refs/heads/main")).unwrap(),format!("{oid}\n").as_bytes());assert_eq!(fs::read(root.join(".git/refs/tags/release")).unwrap(),format!("{oid}\n").as_bytes());
+        }
+    }
     #[tokio::test]
     async fn tag_split_and_same_tip_navigation_have_exact_log_effects_both_formats(){
         let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p|p.join("git")).find(|p|p.is_absolute()&&p.is_file()).unwrap().canonicalize().unwrap();

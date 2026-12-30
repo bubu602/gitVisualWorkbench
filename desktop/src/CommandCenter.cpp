@@ -163,12 +163,30 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
                 using namespace gitdock::v1;const auto usage=QString::fromStdString(receipt.usage());
                 const bool valid=QString::fromStdString(receipt.topic())==topic&&QString::fromStdString(receipt.git_version())==version&&!receipt.viewer_invoked()&&!receipt.full_manual_verified();
                 if(!valid){fail(tr("本机用法响应范围不一致；未应用。"));return;}
-                if(receipt.state()==NATIVE_HELP_BUILTIN_USAGE_OBSERVED&&receipt.builtin_listed()&&!usage.isEmpty()&&usage.size()<=32*1024&&usage.startsWith(QStringLiteral("usage: git ")+topic+QStringLiteral(" "))){
+                const bool bounded=receipt.stdout_bytes()<=32*1024&&receipt.stderr_bytes()<=32*1024;
+                const bool allowedExit=receipt.exit_status_observed()&&(receipt.exit_status()==0||receipt.exit_status()==129);
+                const bool singleStream=(receipt.stdout_bytes()>0)!=(receipt.stderr_bytes()>0);
+                if(receipt.state()==NATIVE_HELP_BUILTIN_USAGE_OBSERVED&&receipt.builtin_listed()&&bounded&&allowedExit&&singleStream&&receipt.unavailable_reason().empty()&&!usage.isEmpty()&&usage.size()<=32*1024&&usage.startsWith(QStringLiteral("usage: git ")+topic+QStringLiteral(" "))){
                     nativeStatus->setText(tr("实际本机 Git %1 · 内建 %2 -h 简明用法。完整手册未核对；未启动查看器。").arg(version,topic));nativeStatus->setAccessibleDescription(topic);
                     nativeUsage->setPlainText(usage);nativeUsage->show();retireNative();refresh();return;
                 }
-                if((receipt.state()==NATIVE_HELP_NOT_LISTED&&!receipt.builtin_listed()||receipt.state()==NATIVE_HELP_USAGE_UNAVAILABLE&&receipt.builtin_listed())&&usage.isEmpty()){
-                    fail(tr("本机所选内建用法不可用；请阅读内置简要帮助或复制官方链接。未启动查看器。"));return;
+                if(receipt.state()==NATIVE_HELP_NOT_LISTED&&!receipt.builtin_listed()&&usage.isEmpty()&&receipt.unavailable_reason().empty()&&!receipt.exit_status_observed()&&!receipt.stdout_bytes()&&!receipt.stderr_bytes()){
+                    fail(tr("本机未列出所选内建命令；请阅读内置简要帮助或复制官方链接。未启动查看器。"));return;
+                }
+                if(receipt.state()==NATIVE_HELP_USAGE_UNAVAILABLE&&receipt.builtin_listed()&&usage.isEmpty()&&bounded){
+                    const auto reason=QString::fromStdString(receipt.unavailable_reason());QString why;
+                    if(reason=="unexpected_exit"&&!allowedExit)why=tr("退出状态不符合简明用法");
+                    else if(reason=="mixed_output_streams"&&allowedExit&&receipt.stdout_bytes()&&receipt.stderr_bytes())why=tr("输出与诊断流混杂");
+                    else if(reason=="empty_output"&&allowedExit&&!receipt.stdout_bytes()&&!receipt.stderr_bytes())why=tr("无用法输出");
+                    else if(allowedExit&&singleStream){
+                        if(reason=="invalid_utf8")why=tr("用法编码无法验证");
+                        else if(reason=="wrong_usage_header")why=tr("用法标题与选中命令不一致");
+                        else if(reason=="output_bound")why=tr("用法超出安全边界");
+                        else if(reason=="invalid_usage_character")why=tr("用法包含不支持的字符");
+                    }
+                    if(!why.isEmpty()){
+                        fail(tr("本机所选内建用法不可用（%1）；请阅读内置简要帮助或复制官方链接。未启动查看器。").arg(why));return;
+                    }
                 }
                 fail(tr("本机用法证据不一致；未应用。"));
             });

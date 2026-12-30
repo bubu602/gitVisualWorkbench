@@ -379,13 +379,18 @@ jobs:
                       index_export_tree_boundaries:: \
                       explicit_selected_direct_identity_pair_and_separate_native_author_committer_both_formats \
                       branch_selection:: private_objects::native_private_tree_commit_and_tag_construction_no_source_publication_both_formats \
-                      maintenance::storage_pack_index_unpack_real_protocol_both_formats; do
+                      maintenance::storage_pack_index_unpack_real_protocol_both_formats \
+                      maintenance::gd138_checksum_valid_malformed_pack_native_index_refusal_both_formats \
+                      maintenance::gd139_selected_pack_damage_ranges_and_stale_recheck_both_formats \
+                      ordinary_file::actual_move_target_compare_retires_old_plan_without_overwrite_both_formats; do
             run_native "$case" --test protocol "$case"
           done
           run_native stream-output-cancellation --lib stream_canceled_after_staged_readback_never_publishes_migration_name
           run_native numbered-mail-late-collision --lib numbered_mail_existing_capability_retains_first_after_late_second_collision
           run_native patch-native-diagnostic-boundaries --lib actual_apply_diagnostic_requires_exact_paired_unique_path_and_no_untrusted_lines
           run_native native-concise-help-boundaries --lib concise_usage_requires_exact_topic_and_rejects_diagnostics
+          run_native guarded-tag-no-hooks --lib same_tip_navigation_never_invokes_reference_transaction_hook_both_formats
+          run_native guarded-tag-terminal-unknown --lib outcome_storage_loss_is_typed_unknown_without_false_persistence
           if (( failures != 0 )); then
             echo "::error::Pinned native groups failed: $failures"
             exit 1
@@ -589,6 +594,21 @@ jobs:
         with:
           name: GitDock-pinned-qt-flow12-source-${{ matrix.os }}-${{ github.run_attempt }}
           path: acceptance/pinned-qt-flow12/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Isolated build-pinned native Qt FLOW13 source fixture
+        id: pinned_qt_flow13
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+        run: bash tools/pinned_qt_flow13.sh
+      - name: Upload pinned Qt FLOW13 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_flow13.outcome != 'skipped' && steps.pinned_qt_flow13.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-flow13-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/pinned-qt-flow13/
           if-no-files-found: error
           retention-days: 30
       - name: Prepare optional source-build visual evidence directory

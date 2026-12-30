@@ -341,7 +341,7 @@ fn maintenance_private_task_simulation_both_formats(){
 }
 #[test]
 fn storage_pack_index_unpack_real_protocol_both_formats(){
-    use gitdock_core::pb::{StoragePackQuery,StoragePackInput,StoragePackInputState as I};
+    use gitdock_core::pb::{StoragePackQuery,StoragePackInput,StoragePackInputState as I,StorageIndexCheckState as S};
     use sha2::{Digest,Sha256};
     for fmt in ["sha1","sha256"]{
         let d=workspace_fixture(fmt);let dir=d.path();
@@ -353,11 +353,13 @@ fn storage_pack_index_unpack_real_protocol_both_formats(){
         assert_eq!(p.pack_sha256,format!("{:x}",Sha256::digest(&p.pack)));assert_eq!(p.index_sha256,format!("{:x}",Sha256::digest(&p.index)));
         let input=|pack:Vec<u8>|StoragePackInput{tree_id:repo.tree_id.clone(),pack};
         let Reply::StorageIndex(idx)=c.call(Action::StorageIndex(input(p.pack.clone())))else{panic!("index")};
-        assert_eq!((idx.pack_id,idx.pack_sha256,idx.index,idx.objects),(p.pack_id.clone(),p.pack_sha256.clone(),p.index.clone(),p.objects));
+        assert_eq!(idx.state,S::IndexInputVerified as i32);assert!(idx.source_context_rechecked&&idx.checksum_checked&&idx.checksum_matches&&idx.native_strict_attempted&&idx.native_strict_verified);assert_eq!(idx.input_bytes,p.pack.len()as u64);assert_eq!((idx.pack_id,idx.pack_sha256,idx.index,idx.objects),(p.pack_id.clone(),p.pack_sha256.clone(),p.index.clone(),p.objects));
         let Reply::StorageUnpack(u)=c.call(Action::StorageUnpack(input(p.pack.clone())))else{panic!("unpack")};
         assert!(u.verified&&u.pack_id==p.pack_id&&u.objects==p.objects&&u.existing_objects==p.objects&&u.missing_objects==0);assert_eq!(before,snapshot(dir));
         let mut broken=p.pack.clone();*broken.last_mut().unwrap()^=1;
-        assert!(matches!(c.call(Action::StorageIndex(input(broken.clone()))),Reply::Failure(_)));
+        let Reply::StorageIndex(bad)=c.call(Action::StorageIndex(input(broken.clone())))else{panic!("actual corrupted index refusal")};
+        assert_eq!(bad.state,S::IndexInputChecksumMismatch as i32);assert_eq!(bad.pack_sha256,format!("{:x}",Sha256::digest(&broken)));assert_eq!(bad.input_bytes,broken.len()as u64);assert!(bad.checksum_checked&&!bad.checksum_matches&&!bad.native_strict_attempted&&!bad.native_strict_verified&&bad.source_context_rechecked);assert!(bad.index.is_empty()&&bad.index_sha256.is_empty()&&bad.pack_id.is_empty()&&bad.export_plan_id.is_empty()&&bad.objects==0);
+        let Reply::StorageIndex(short)=c.call(Action::StorageIndex(input(b"PACK".to_vec())))else{panic!("actual truncated input refusal")};assert_eq!(short.state,S::IndexInputTruncated as i32);assert!(short.index.is_empty()&&short.export_plan_id.is_empty()&&!short.native_strict_attempted&&short.source_context_rechecked);
         assert!(matches!(c.call(Action::StorageUnpack(input(broken))),Reply::Failure(_)));
         let unknown="f".repeat(head.len());
         let tree=String::from_utf8(git(dir,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
@@ -375,6 +377,42 @@ fn storage_pack_index_unpack_real_protocol_both_formats(){
         assert!(u.verified&&u.existing_objects==0&&u.missing_objects==p.objects);assert_eq!(untouched,snapshot(empty.path()));
     }
 }
+// The actual native strict-index error is independently testable from
+// supplied immutable pack bytes, without requiring ambient physical-mount
+// selection proof for a user-chosen external pack file (GD139).
+#[cfg(target_os="linux")]
+#[test]
+fn gd138_checksum_valid_malformed_pack_native_index_refusal_both_formats(){
+    use gitdock_core::pb::{StoragePackQuery,StoragePackInput,StorageIndexCheckState as S};
+    use sha2::{Digest,Sha256};
+    for fmt in ["sha1","sha256"]{
+        let fixture=workspace_fixture(fmt);let dir=fixture.path();
+        std::fs::write(dir.join("fixture.txt"),b"real bounded pack contents").unwrap();git(dir,&["add","fixture.txt"]);git(dir,&["commit","-qm","actual pack fixture"]);
+        let head=oid(dir);let before=snapshot(dir);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let Reply::StoragePack(pack)=c.call(Action::StoragePack(StoragePackQuery{tree_id:repo.tree_id.clone(),commit_oids:vec![head]}))else{panic!("actual native generated pack")};
+        assert!(pack.packing_attempted&&!pack.inputs_rejected&&pack.pack.starts_with(b"PACK")&&pack.objects>0);
+        // Retain the actual generated header and declared object count.
+        // Replace the object body with a reserved invalid type, then append
+        // the independently computed raw checksum in the correct format.
+        let width=if fmt=="sha1"{20}else{32};assert!(pack.pack.len()>12+width);
+        let mut malformed=pack.pack[..12].to_vec();malformed.push(0);
+        let checksum_fixture=TempDir::new().unwrap();let body=checksum_fixture.path().join("only-body");std::fs::write(&body,&malformed).unwrap();
+        let output=Command::new(if fmt=="sha1"{"sha1sum"}else{"sha256sum"}).arg(&body).output().unwrap();assert!(output.status.success());
+        let text=String::from_utf8(output.stdout).unwrap();let raw_hash=text.split_ascii_whitespace().next().unwrap();assert_eq!(raw_hash.len(),width*2);
+        for at in (0..raw_hash.len()).step_by(2){malformed.push(u8::from_str_radix(&raw_hash[at..at+2],16).unwrap());}
+        let input=|bytes:Vec<u8>|Action::StorageIndex(StoragePackInput{tree_id:repo.tree_id.clone(),pack:bytes});
+        let response=c.call(input(malformed.clone()));let Reply::StorageIndex(rejected)=response else{panic!("actual strict index refusal {response:?}")};
+        assert_eq!(rejected.state,S::IndexInputNativeStrictRejected as i32);assert!(rejected.checksum_checked&&rejected.checksum_matches&&rejected.native_strict_attempted&&!rejected.native_strict_verified&&rejected.source_context_rechecked);
+        assert_eq!(rejected.pack_sha256,format!("{:x}",Sha256::digest(&malformed)));assert_eq!(rejected.input_bytes,malformed.len()as u64);
+        assert!(rejected.index.is_empty()&&rejected.index_sha256.is_empty()&&rejected.pack_id.is_empty()&&rejected.export_plan_id.is_empty()&&rejected.objects==0);
+        assert_unchanged(&before,dir);
+        // No stale or failed private index is returned on a later genuine
+        // valid input. The original generated pack still independently agrees.
+        let Reply::StorageIndex(valid)=c.call(input(pack.pack.clone()))else{panic!("fresh valid index after rejection")};
+        assert_eq!(valid.state,S::IndexInputVerified as i32);assert!(valid.native_strict_verified&&valid.checksum_matches);assert_eq!(valid.index,pack.index);assert_eq!(valid.pack_id,pack.pack_id);assert_unchanged(&before,dir);
+    }
+}
+
 #[cfg(target_os="linux")]
 #[test]
 fn gd139_selected_pack_damage_ranges_and_stale_recheck_both_formats(){
@@ -402,6 +440,8 @@ fn gd139_selected_pack_damage_ranges_and_stale_recheck_both_formats(){
         let text=String::from_utf8(output.stdout).unwrap();let hash=text.split_ascii_whitespace().next().unwrap();assert_eq!(hash.len(),width*2);
         for at in (0..hash.len()).step_by(2){malformed.push(u8::from_str_radix(&hash[at..at+2],16).unwrap());}
         std::fs::write(&path,&malformed).unwrap();let Reply::SelectedPackUnpack(bad)=c.call(call(&q))else{panic!("actual strict native rejection")};assert_eq!(bad.state,S::NativeStrictRejected as i32);assert!(bad.checksum_checked&&bad.checksum_matches&&bad.native_strict_attempted&&!bad.native_strict_verified&&!bad.private_unpack_verified&&bad.observation_id.is_empty());assert_eq!((bad.range_start,bad.range_end_exclusive),(12,13));assert_unchanged(&original,source);
+        let Reply::StorageIndex(rejected)=c.call(Action::StorageIndex(gitdock_core::pb::StoragePackInput{tree_id:repo.tree_id.clone(),pack:malformed.clone()}))else{panic!("actual strict native index refusal")};
+        assert_eq!(rejected.state,gitdock_core::pb::StorageIndexCheckState::IndexInputNativeStrictRejected as i32);assert!(rejected.checksum_checked&&rejected.checksum_matches&&rejected.native_strict_attempted&&!rejected.native_strict_verified&&rejected.source_context_rechecked);assert!(rejected.index.is_empty()&&rejected.index_sha256.is_empty()&&rejected.pack_id.is_empty()&&rejected.export_plan_id.is_empty());assert_unchanged(&original,source);
         std::fs::write(&path,&p.pack).unwrap();let Reply::SelectedPackUnpack(fresh)=c.call(call(&q))else{panic!("fresh verified input")};let stale=SelectedPackUnpackQuery{expected_observation_id:fresh.observation_id,..q.clone()};
         std::fs::rename(&path,base.join("old.pack")).unwrap();std::fs::write(&path,&p.pack).unwrap();assert!(matches!(c.call(call(&stale)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         let alias=base.join("alias.pack");symlink(&path,&alias).unwrap();assert!(matches!(c.call(call(&SelectedPackUnpackQuery{pack_path:alias.to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));

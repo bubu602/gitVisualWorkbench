@@ -4,21 +4,23 @@ use super::*;
 use crate::pb::{NativeHelpQuery,NativeHelpResult,NativeHelpState};
 
 const TOPICS:&[&str]=&["restore","status","log","diff","switch"];
-fn exact_usage(raw:&[u8],topic:&str)->Option<String>{
-    if raw.is_empty()||raw.len()>32*1024{return None;}
-    let text=std::str::from_utf8(raw).ok()?;
+fn exact_usage(raw:&[u8],topic:&str)->std::result::Result<String,&'static str>{
+    if raw.is_empty(){return Err("empty_output");}
+    if raw.len()>32*1024{return Err("output_bound");}
+    let text=std::str::from_utf8(raw).map_err(|_|"invalid_utf8")?;
     let mut lines=text.lines();
-    let header=lines.next()?;
+    let header=lines.next().ok_or("empty_output")?;
     let prefix=format!("usage: git {topic}");
-    if !(header==prefix||header.strip_prefix(&prefix).is_some_and(|rest|rest.starts_with(' '))){return None;}
+    if !(header==prefix||header.strip_prefix(&prefix).is_some_and(|rest|rest.starts_with(' '))){return Err("wrong_usage_header");}
     let mut safe=Vec::new();
     for line in text.lines(){
-        if line.len()>512||safe.len()>=400||!line.bytes().all(|b|b==b'\t'||(0x20..=0x7e).contains(&b)){return None;}
+        if line.len()>512||safe.len()>=400{return Err("output_bound");}
+        if !line.bytes().all(|b|b==b'\t'||(0x20..=0x7e).contains(&b)){return Err("invalid_usage_character");}
         // Static installed usage has no source path or config context. Keep
         // normal secret/control redaction as an independent presentation guard.
         safe.push(display(&line.replace('\t',"    "),512));
     }
-    Some(safe.join("\n"))
+    Ok(safe.join("\n"))
 }
 impl Git{
     pub async fn native_help(&self,q:&NativeHelpQuery,cancel:Cancel)->Result<NativeHelpResult>{
@@ -38,7 +40,7 @@ impl Git{
         let absent=path.join("no-repository");
         let isolated=|args:&[String]|{
             let mut cmd=self.command(Some(path),args);
-            cmd.env("GIT_DIR",&absent).env("GIT_CONFIG_GLOBAL",&config).env("HOME",path).env("USERPROFILE",path).env("XDG_CONFIG_HOME",path);
+            cmd.env("LANG","C").env("LANGUAGE","C").env("GIT_DIR",&absent).env("GIT_CONFIG_GLOBAL",&config).env("HOME",path).env("USERPROFILE",path).env("XDG_CONFIG_HOME",path);
             cmd
         };
         let args=["--list-cmds=builtins".to_owned()];
@@ -51,12 +53,18 @@ impl Git{
         if !seen.contains(q.topic.as_str()){return Ok(out);}
         out.builtin_listed=true;out.state=NativeHelpState::NativeHelpUsageUnavailable as i32;
         let args=[q.topic.clone(),"-h".into()];
-        let (code,stdout,stderr)=self.run_child_diagnostic(isolated(&args),None,cancel.clone(),Duration::from_secs(8),true,None,32*1024,false).await?;
-        if !matches!(code,Some(0|129)){return Ok(out);}
-        // Git builtins use either stdout or stderr for usage, not an arbitrary
-        // failure diagnostic or multiple output streams.
-        let raw=if stderr.is_empty(){&stdout}else if stdout.is_empty(){&stderr}else{return Ok(out);};
-        if let Some(usage)=exact_usage(raw,&q.topic){out.state=NativeHelpState::NativeHelpBuiltinUsageObserved as i32;out.usage=usage;}
+        let (code,stdout,stderr)=self.run_child_diagnostic(isolated(&args),None,cancel.clone(),Duration::from_secs(8),true,None,32*1024,true).await?;
+        out.exit_status_observed=code.is_some();out.exit_status=code.unwrap_or_default();
+        out.stdout_bytes=stdout.len() as u32;out.stderr_bytes=stderr.len() as u32;
+        // Report only bounded machine reasons, lengths, and exit code. No
+        // arbitrary native diagnostic body, path, or partial usage escapes.
+        let observed=if !matches!(code,Some(0|129)){Err("unexpected_exit")}
+            else if !stdout.is_empty()&&!stderr.is_empty(){Err("mixed_output_streams")}
+            else {exact_usage(if stderr.is_empty(){&stdout}else{&stderr},&q.topic)};
+        match observed{
+            Ok(usage)=>{out.state=NativeHelpState::NativeHelpBuiltinUsageObserved as i32;out.usage=usage;},
+            Err(reason)=>out.unavailable_reason=reason.into(),
+        }
         if absent.exists(){return Err(failed());}
         if *cancel.borrow(){return Err(canceled());}
         Ok(out)
@@ -67,7 +75,8 @@ mod tests{
     use super::*;
     #[test]
     fn concise_usage_requires_exact_topic_and_rejects_diagnostics(){
-        assert!(exact_usage(b"usage: git restore [<options>]\n\n    --staged\n","restore").is_some());
-        for raw in [b"usage: git reset [<options>]\n".as_slice(),b"usage: git restore-other\n",b"fatal: repository missing\n",b"usage: git restore\n\x1b[31mhidden"]{assert!(exact_usage(raw,"restore").is_none());}
+        assert!(exact_usage(b"usage: git restore [<options>]\n\n    --staged\n","restore").is_ok());
+        assert!(exact_usage(b"usage: git restore [<options>]\r\n\r\n    --staged\r\n","restore").is_ok());
+        for raw in [b"usage: git reset [<options>]\n".as_slice(),b"usage: git restore-other\n",b"fatal: repository missing\n",b"usage: git restore\n\x1b[31mhidden"]{assert!(exact_usage(raw,"restore").is_err());}
     }
 }

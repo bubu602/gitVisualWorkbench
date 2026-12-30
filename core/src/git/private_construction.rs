@@ -60,7 +60,8 @@ impl Git{
         Ok(TreeConstructResult{tree_id:q.tree_id.clone(),tree_oid:oid,members,private_only:true,object_readback_verified:true,..Default::default()})
     }
     pub async fn commit_construct(&self,ctx:&Context,q:&CommitConstructQuery,cancel:Cancel)->Result<CommitConstructResult>{
-        if q.production_write||q.sign||!matches!(q.mode.as_str(),"commit"|"tag"){return Err(unsupported());}
+        if q.production_write||!matches!(q.mode.as_str(),"commit"|"tag"){return Err(unsupported());}
+        if q.sign{return Err(failure(ErrorCode::Unsupported,"此私有对象预览不执行签名，未生成对象或进入引用更新"));}
         if q.from_private_index{
             if q.mode!="commit"||q.expected_index_snapshot.len()!=64||!q.expected_index_snapshot.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(invalid());}
         }else if !q.expected_index_snapshot.is_empty(){return Err(invalid());}
@@ -92,31 +93,40 @@ impl Git{
             (self.fixed_object_view(ctx,&objects,&cancel).await?,config,None)
         };
         let dir=view.path();
+        let identity=repository_identity(&ctx.repo)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库身份已变化"));}
         let mut result=CommitConstructResult{tree_id:q.tree_id.clone(),mode:q.mode.clone(),private_only:true,identity:"GitDock Preview (synthetic)".into(),..Default::default()};
         let (args,input,expected_headers)=if q.mode=="commit"{
-            if q.parents.len()>8||q.parents.is_empty()&&!q.allow_root||!q.target_oid.is_empty()||!q.tag_name.is_empty(){return Err(invalid());}
+            if q.parents.len()>8||q.parents.is_empty()&&!q.allow_root||!q.target_oid.is_empty()||!q.tag_name.is_empty()||!q.expected_target_type.is_empty(){return Err(failure(ErrorCode::InvalidRequest,"父提交清单或根提交选择无效"));}
             strict_oid(q.tree_oid.as_bytes(),ctx.oid_len).map_err(|_|invalid())?;
-            if self.immutable_object_type(dir,&q.tree_oid,ctx.oid_len,&cancel).await?!="tree"{return Err(unsupported());}
+            if self.immutable_object_type(dir,&q.tree_oid,ctx.oid_len,&cancel).await?!="tree"{return Err(failure(ErrorCode::Unsupported,"树标识必须指向实际 tree 对象"));}
             let mut args=vec!["-c".to_owned(),"commit.gpgsign=false".into(),"commit-tree".into(),q.tree_oid.clone()];
             let mut seen=HashSet::new();let mut headers=vec![format!("tree {}",q.tree_oid)];
-            for parent in &q.parents{
-                strict_oid(parent.as_bytes(),ctx.oid_len).map_err(|_|invalid())?;
-                if !seen.insert(parent)||self.immutable_object_type(dir,parent,ctx.oid_len,&cancel).await?!="commit"{return Err(unsupported());}
+            for (i,parent) in q.parents.iter().enumerate(){
+                let invalid_parent=||failure(ErrorCode::InvalidRequest,&format!("第 {} 个父提交：标识无效、重复或实际类型不是 commit",i+1));
+                strict_oid(parent.as_bytes(),ctx.oid_len).map_err(|_|invalid_parent())?;
+                if !seen.insert(parent)||self.immutable_object_type(dir,parent,ctx.oid_len,&cancel).await?!="commit"{return Err(invalid_parent());}
                 args.extend(["-p".into(),parent.clone()]);headers.push(format!("parent {parent}"));
             }
             result.tree_oid=q.tree_oid.clone();result.parents=q.parents.clone();(args,q.message.as_bytes().to_vec(),headers)
         }else{
-            if !q.tree_oid.is_empty()||!q.parents.is_empty()||q.allow_root||q.tag_name.is_empty()||q.tag_name.len()>240||q.tag_name.starts_with('-')||q.tag_name.starts_with("refs/")||q.tag_name.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return Err(invalid());}
-            strict_oid(q.target_oid.as_bytes(),ctx.oid_len).map_err(|_|invalid())?;
+            if !q.tree_oid.is_empty()||!q.parents.is_empty()||q.allow_root||q.tag_name.is_empty()||q.tag_name.len()>240||q.tag_name.starts_with('-')||q.tag_name.starts_with("refs/")||q.tag_name.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return Err(failure(ErrorCode::InvalidRequest,"标签名称或对象字段无效"));}
+            strict_oid(q.target_oid.as_bytes(),ctx.oid_len).map_err(|_|failure(ErrorCode::InvalidRequest,"目标对象完整标识无效"))?;
+            if !matches!(q.expected_target_type.as_str(),""|"commit"|"tree"|"blob"|"tag"){return Err(failure(ErrorCode::InvalidRequest,"目标类型选择无效"));}
             let kind=self.immutable_object_type(dir,&q.target_oid,ctx.oid_len,&cancel).await?;
+            if !q.expected_target_type.is_empty()&&q.expected_target_type!=kind{return Err(failure(ErrorCode::InvalidRequest,"目标对象实际类型与所选类型不符"));}
             let args=["check-ref-format".to_owned(),format!("refs/tags/{}",q.tag_name)];
             let(code,_)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(12),true,None,128).await?;
-            if code!=Some(0){return Err(invalid());}
+            if code!=Some(0){return Err(failure(ErrorCode::InvalidRequest,"标签名称未通过严格引用格式检查"));}
             let headers=vec![format!("object {}",q.target_oid),format!("type {kind}"),format!("tag {}",q.tag_name)];
             let data=format!("{}\ntagger GitDock Preview <preview@example.invalid> 946684800 +0000\n\n{}\n",headers.join("\n"),q.message.trim_end_matches('\n'));
             result.target_oid=q.target_oid.clone();result.target_type=kind;result.tag_name=q.tag_name.clone();
             (vec!["mktag".to_owned()],data.into_bytes(),headers)
         };
+        let expected=if q.mode=="commit"{
+            let mut bytes=expected_headers.join("\n").into_bytes();
+            bytes.extend_from_slice(b"\nauthor GitDock Preview <preview@example.invalid> 946684800 +0000\ncommitter GitDock Preview <preview@example.invalid> 946684800 +0000\n\n");
+            bytes.extend_from_slice(q.message.as_bytes());bytes
+        }else{input.clone()};
         let mut command=self.command(Some(dir),&args);
         command.env("GIT_AUTHOR_NAME","GitDock Preview").env("GIT_AUTHOR_EMAIL","preview@example.invalid")
             .env("GIT_COMMITTER_NAME","GitDock Preview").env("GIT_COMMITTER_EMAIL","preview@example.invalid")
@@ -128,21 +138,19 @@ impl Git{
         let args=["cat-file",&q.mode,&oid].map(str::to_owned);
         let(code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(15),true,None,16384).await?;
         if code!=Some(0){return Err(failed());}
-        let mut lines=raw.split(|b|*b==b'\n');for expected in &expected_headers{if lines.next()!=Some(expected.as_bytes()){return Err(failed());}}
+        if raw!=expected{return Err(failed());}
+        result.raw_sha256=format!("{:x}",Sha256::digest(&raw));
+        let args=["hash-object","-t",&q.mode,"--stdin"].map(str::to_owned);
+        let(code,verified)=self.run_child(self.command(Some(dir),&args),Some(raw),cancel.clone(),Duration::from_secs(12),true,None,128).await?;
+        if code!=Some(0)||strict_oid(verified.strip_suffix(b"\n").ok_or_else(failed)?,ctx.oid_len)?!=oid{return Err(failed());}
         if q.from_private_index{
-            let mut expected=expected_headers.join("\n").into_bytes();
-            expected.extend_from_slice(b"\nauthor GitDock Preview <preview@example.invalid> 946684800 +0000\ncommitter GitDock Preview <preview@example.invalid> 946684800 +0000\n\n");
-            expected.extend_from_slice(q.message.as_bytes());
-            if raw!=expected{return Err(failed());}
-            let args=["hash-object","-t","commit","--stdin"].map(str::to_owned);
-            let(code,verified)=self.run_child(self.command(Some(dir),&args),Some(raw),cancel.clone(),Duration::from_secs(12),true,None,128).await?;
-            if code!=Some(0)||strict_oid(verified.strip_suffix(b"\n").ok_or_else(failed)?,ctx.oid_len)?!=oid{return Err(failed());}
             self.private_index_recheck(ctx,&q.tree_id,&config,true,index_digest,&cancel).await?;
             if self.physical_index_preview(ctx,&cancel).await?.as_ref()!=preview.as_ref().map(|p|&p.physical)
                 ||*ctx.private_tree_preview.lock().map_err(|_|failed())?!=preview{
                 return Err(failure(ErrorCode::StaleContext,"原暂存树或物理索引快照已变化"));
             }
         }else{paths(ctx,&q.tree_id)?;config.recheck(&cancel).await?;}
-        result.oid=oid;Ok(result)
+        if repository_identity(&ctx.repo)?!=identity{return Err(failure(ErrorCode::StaleContext,"仓库身份已变化"));}
+        result.oid=oid;result.object_readback_verified=true;Ok(result)
     }
 }

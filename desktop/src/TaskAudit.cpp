@@ -261,6 +261,7 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
         case R::kMaintenancePack:{const auto &v=q.maintenance_pack();if(validBornOid(v.pack_id()))sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.pack_id()));break;}
         case R::kMaintenanceIndex:{const auto &v=q.maintenance_index();if(validBornOid(v.pack_id()))sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.pack_id()));break;}
         case R::kStoragePack:sameTipQueryDigest_.insert(q.request_id(),scope(q.storage_pack().SerializeAsString()));break;
+        case R::kStorageIndex:{const auto &v=q.storage_index();const auto hash=QCryptographicHash::hash(QByteArray::fromStdString(v.pack()),QCryptographicHash::Sha256).toHex().toStdString();sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+hash+std::to_string(v.pack().size())));break;}
         case R::kStoragePackPublish:{const auto &v=q.storage_pack_publish();if(v.explicitly_publish_local()&&v.export_plan_id().size()==32){
             const auto base=v.export_plan_id()+v.pack_id()+"gitdock-pack-"+v.file_id()+"-"+v.pack_id();
             if(v.publish_pack())sameTipQueryDigest_.insert(q.request_id(),scope(base+".pack"+v.expected_pack_sha256()+std::to_string(v.expected_pack_bytes())));
@@ -305,6 +306,8 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
         case R::kBinaryConflict:conflictQueryDigest_.insert(q.request_id(),scope(q.binary_conflict().SerializeAsString()));break;
         case R::kTextConflict:conflictQueryDigest_.insert(q.request_id(),scope(q.text_conflict().SerializeAsString()));break;
         case R::kOrdinarySameTipSwitchBackup:sameTipQueryDigest_.insert(q.request_id(),scope(q.ordinary_same_tip_switch_backup().SerializeAsString()));break;
+        case R::kOrdinaryTagDetachPrepare:sameTipQueryDigest_.insert(q.request_id(),scope(q.ordinary_tag_detach_prepare().SerializeAsString()));break;
+        case R::kOrdinaryTagDetachConfirm:sameTipQueryDigest_.insert(q.request_id(),scope(q.ordinary_tag_detach_confirm().SerializeAsString()));break;
         case R::kOrdinarySameTipSwitchPrepare:sameTipQueryDigest_.insert(q.request_id(),scope(q.ordinary_same_tip_switch_prepare().SerializeAsString()));break;
         case R::kOrdinarySameTipSwitchConfirm:sameTipQueryDigest_.insert(q.request_id(),scope(q.ordinary_same_tip_switch_confirm().SerializeAsString()));break;
         default:break;
@@ -435,6 +438,11 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                 for(int i=0;exact&&i<v.input_rows_size();++i){const auto &row=v.input_rows(i);exact=validBornOid(row.oid())&&row.oid()==v.commit_oids(i)&&((row.state()==gitdock::v1::PACK_INPUT_COMMIT&&row.object_type()=="commit")||(row.state()==gitdock::v1::PACK_INPUT_MISSING&&row.object_type().empty())||(row.state()==gitdock::v1::PACK_INPUT_NOT_COMMIT&&(row.object_type()=="tree"||row.object_type()=="blob"||row.object_type()=="tag")));rejected|=row.state()!=gitdock::v1::PACK_INPUT_COMMIT;}
                 if(exact&&rejected&&v.inputs_rejected()&&!v.packing_attempted()&&v.pack().empty()&&v.index().empty()&&v.pack_id().empty()&&v.pack_sha256().empty()&&v.index_sha256().empty()&&v.objects()==0&&v.export_plan_id().empty()){r->state=Failed;r->error=int(gitdock::v1::INVALID_REQUEST);}
                 else if(exact&&!rejected&&!v.inputs_rejected()&&v.packing_attempted()&&validBornOid(v.pack_id())&&v.objects()>0&&v.pack().size()>0&&v.pack().size()<=384*1024&&v.index().size()>0&&v.index().size()<=192*1024&&QCryptographicHash::hash(QByteArray::fromStdString(v.pack()),QCryptographicHash::Sha256).toHex().toStdString()==v.pack_sha256()&&QCryptographicHash::hash(QByteArray::fromStdString(v.index()),QCryptographicHash::Sha256).toHex().toStdString()==v.index_sha256())r->state=Completed;
+            }break;
+        case R::kStorageIndex:
+            if(q.has_storage_index()){const auto &v=q.storage_index();const bool bound=sameTree(v.tree_id())&&!sameTipDigest.isEmpty()&&sameTipDigest==scope(v.tree_id()+v.pack_sha256()+std::to_string(v.input_bytes()))&&digest(QString::fromStdString(v.pack_sha256()))&&v.input_bytes()<=384*1024&&v.source_context_rechecked();
+                if(bound&&v.state()==gitdock::v1::INDEX_INPUT_VERIFIED&&v.checksum_checked()&&v.checksum_matches()&&v.native_strict_attempted()&&v.native_strict_verified()&&v.objects()>0&&v.objects()==v.declared_objects()&&validBornOid(v.pack_id())&&v.index().size()>0&&v.index().size()<=192*1024&&QCryptographicHash::hash(QByteArray::fromStdString(v.index()),QCryptographicHash::Sha256).toHex().toStdString()==v.index_sha256())r->state=Completed;
+                else if(bound&&v.state()>=gitdock::v1::INDEX_INPUT_TRUNCATED&&v.state()<=gitdock::v1::INDEX_INPUT_NATIVE_STRICT_REJECTED&&!v.native_strict_verified()&&v.index().empty()&&v.index_sha256().empty()&&v.pack_id().empty()&&v.objects()==0&&v.export_plan_id().empty()){r->state=Failed;r->error=int(gitdock::v1::GIT_FAILED);}
             }break;
         case R::kStoragePackPublish:
             if(q.has_storage_pack_publish()){const auto &v=q.storage_pack_publish();const auto check=[&](const gitdock::v1::StoragePackMemberReceipt &m,const QString &expected,uint cap){return !expected.isEmpty()&&m.created()&&m.verified()&&digest(QString::fromStdString(m.sha256()))&&m.bytes()>0&&m.bytes()<=cap&&scope(v.export_plan_id()+v.pack_id()+m.file_name()+m.sha256()+std::to_string(m.bytes()))==expected;};
@@ -688,6 +696,10 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                 const auto &v=q.ordinary_same_tip_switch_backup();const auto &x=v.query();
                 if(v.has_query()&&sameTree(x.tree_id())&&!sameTipDigest.isEmpty()&&scope(x.SerializeAsString())==sameTipDigest&&x.explicitly_selected()&&x.same_tip_only()&&validBornOid(x.target_oid())&&v.status()=="published_verified"&&v.independent_two_ref_restore()&&v.source_match_verified()&&v.archive_bytes()>0&&digest(QString::fromStdString(v.manifest_digest()))&&digest(QString::fromStdString(v.archive_sha256())))r->state=Completed;
             }break;
+        case R::kOrdinaryTagDetachPrepare:
+            if(q.has_ordinary_tag_detach_prepare()){const auto &v=q.ordinary_tag_detach_prepare();const auto &x=v.query();if(v.has_query()&&sameTree(x.tree_id())&&!sameTipDigest.isEmpty()&&scope(x.SerializeAsString())==sameTipDigest&&x.explicit_backup_and_vault()&&x.explicitly_same_commit_detach()&&validBornOid(x.target_oid())&&v.plan_id().size()==32&&v.receipt_digest().size()==32&&v.challenge().size()==32&&v.tag_backup_digest().size()==32&&v.independent_main_tag_restore()&&v.source_match_verified()&&v.native_prepare_abort_verified())r->state=Completed;}break;
+        case R::kOrdinaryTagDetachConfirm:
+            if(q.has_ordinary_tag_detach_confirm()){const auto &v=q.ordinary_tag_detach_confirm();const auto &x=v.query();if(v.has_query()&&sameTree(x.tree_id())&&!sameTipDigest.isEmpty()&&scope(x.SerializeAsString())==sameTipDigest&&x.explicitly_confirmed()&&x.explicitly_same_commit_detach()&&validBornOid(x.target_oid())&&x.tag_backup_digest().size()==32&&v.task_id()>0&&v.state()=="completed"&&v.outcome_recorded()&&v.confirmed_detached()&&v.main_tag_index_worktree_objects_unchanged()&&v.post_detach_independent_restore()&&v.verified_detached_oid()==x.target_oid())r->state=Completed;}break;
         case R::kOrdinarySameTipSwitchPrepare:
             if(q.has_ordinary_same_tip_switch_prepare()){
                 const auto &v=q.ordinary_same_tip_switch_prepare();const auto &x=v.query();
@@ -1010,7 +1022,7 @@ QString TaskAudit::actionName(int n){
         case R::kMaintenanceRegistration:return tr("本仓库注册配置只读复核");case R::kOrdinaryBatchStatus:return tr("所选仓库原始状态独立核验");
         case R::kRebaseStagedContinue:return tr("继续前完整暂存路径只读核对");case R::kOrdinaryRebaseAction:return tr("实际变基现场私有继续 / 跳过复核");case R::kFlow10StashPreview:return tr("所选贮藏固定目标私有预演");case R::kFlow08Review:return tr("分离提交与分支占用复核");case R::kWorktreeOpen:return tr("打开关联工作树");case R::kLinkedStagePreview:return tr("关联工作树原始选行预览");case R::kLinkedStageGuard:return tr("关联工作树暂存请求（写入阻止核查）");case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");
         case R::kAdvancedLog:return tr("高级只读日志查询");
-        case R::kStoragePack:return tr("选定对象包私有生成及输入核对");case R::kStoragePackPublish:return tr("已核验对象包/索引本机输出");
+        case R::kStorageIndex:return tr("选定包私有索引校验");case R::kStoragePack:return tr("选定对象包私有生成及输入核对");case R::kStoragePackPublish:return tr("已核验对象包/索引本机输出");
         case R::kStorageStreamPublish:return tr("本机历史流输出及读回");
         case R::kSelectedPackUnpack:return tr("所选对象包严格解包预检");
         case R::kSelectedStreamTarget:return tr("所选历史流与实际空目标只读核验");
@@ -1024,6 +1036,7 @@ QString TaskAudit::actionName(int n){
         case R::kRebaseAbortDraftBackup:return tr("实际变基草稿持久备份");case R::kRebaseAbortCapture:return tr("变基中止风险只读回执");case R::kRebaseAbortReview:return tr("外部变基中止终态只读核对");
         case R::kRebaseCompletionCapture:return tr("变基现场只读回执");case R::kRebaseCompletionReview:return tr("变基终态只读核对");
         case R::kOrdinaryIgnoreCreatePrepare:return tr("共享规则缺失备份与复核");case R::kOrdinaryIgnoreCreateConfirm:return tr("首次创建共享规则确认");
+        case R::kOrdinaryTagDetachPrepare:return tr("轻量标签分离复核");case R::kOrdinaryTagDetachConfirm:return tr("轻量标签分离确认");
         case R::kOrdinarySameTipSwitchBackup:return tr("同尖端切换备份");case R::kOrdinarySameTipSwitchPrepare:return tr("同尖端切换复核");case R::kOrdinarySameTipSwitchConfirm:return tr("同尖端切换确认");
         case R::kOrdinaryDetachedBackup:return tr("分离提交保留备份");case R::kOrdinaryDetachedPrepare:return tr("分离提交保留复核");case R::kOrdinaryDetachedConfirm:return tr("创建并附接保留分支确认");
         case R::kOrdinaryMoveReview:return tr("所选私有移动预演");case R::kOrdinaryMoveBackup:return tr("私有移动独立备份");case R::kOrdinaryMoveRecheck:return tr("私有移动只读复核");

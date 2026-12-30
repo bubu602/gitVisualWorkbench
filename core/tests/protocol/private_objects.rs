@@ -54,6 +54,7 @@ fn private_index_read_write_mode_and_exports_real_protocol_both_formats(){
 }
 #[test]
 fn native_private_tree_commit_and_tag_construction_no_source_publication_both_formats(){
+    use sha2::Digest;
     use gitdock_core::pb::{TreeConstructQuery,TreeMember,CommitConstructQuery};
     for fmt in ["sha1","sha256"]{
         let d=workspace_fixture(fmt);let dir=d.path();std::fs::write(dir.join("f"),b"data\n").unwrap();git(dir,&["add","f"]);git(dir,&["commit","-qm","base"]);
@@ -65,8 +66,15 @@ fn native_private_tree_commit_and_tag_construction_no_source_publication_both_fo
         let constructed=v.tree_oid;
         let build=|mode:&str|CommitConstructQuery{tree_id:repo.tree_id.clone(),mode:mode.into(),message:"private fixture".into(),..Default::default()};
         let Reply::CommitConstruct(v)=c.call(Action::CommitConstruct(CommitConstructQuery{tree_oid:tree.clone(),parents:vec![head.clone()],..build("commit")}))else{panic!("commit-tree")};
-        assert!(v.private_only);assert_eq!(v.parents,[head.clone()]);assert_eq!(v.tree_oid,tree);assert!(v.identity.contains("synthetic"));
-        let Reply::CommitConstruct(v)=c.call(Action::CommitConstruct(CommitConstructQuery{target_oid:head.clone(),tag_name:"private-tag".into(),..build("tag")}))else{panic!("mktag")};assert_eq!(v.target_type,"commit");assert!(v.private_only);
+        let commit_raw=format!("tree {tree}\nparent {head}\nauthor GitDock Preview <preview@example.invalid> 946684800 +0000\ncommitter GitDock Preview <preview@example.invalid> 946684800 +0000\n\nprivate fixture");
+        let expected=fixture_input(dir,&["hash-object","-t","commit","--stdin"],commit_raw.as_bytes());
+        assert_eq!(v.oid,String::from_utf8(expected).unwrap().trim());assert!(v.private_only&&v.object_readback_verified);assert_eq!(v.raw_sha256,format!("{:x}",sha2::Sha256::digest(commit_raw.as_bytes())));assert_eq!(v.parents,[head.clone()]);assert_eq!(v.tree_oid,tree);assert!(v.identity.contains("synthetic"));
+        let Reply::CommitConstruct(v)=c.call(Action::CommitConstruct(CommitConstructQuery{target_oid:head.clone(),tag_name:"private-tag".into(),expected_target_type:"commit".into(),..build("tag")}))else{panic!("mktag")};assert_eq!(v.target_type,"commit");assert!(v.private_only&&v.object_readback_verified);
+        let tag_raw=format!("object {head}\ntype commit\ntag private-tag\ntagger GitDock Preview <preview@example.invalid> 946684800 +0000\n\nprivate fixture\n");
+        let expected=fixture_input(dir,&["hash-object","-t","tag","--stdin"],tag_raw.as_bytes());assert_eq!(v.oid,String::from_utf8(expected).unwrap().trim());assert_eq!(v.raw_sha256,format!("{:x}",sha2::Sha256::digest(tag_raw.as_bytes())));
+        let Reply::Failure(f)=c.call(Action::CommitConstruct(CommitConstructQuery{target_oid:head.clone(),tag_name:"typed-mismatch".into(),expected_target_type:"blob".into(),..build("tag")}))else{panic!("actual type mismatch accepted")};assert!(f.message.contains("实际类型"));
+        let Reply::Failure(f)=c.call(Action::CommitConstruct(CommitConstructQuery{target_oid:head.clone(),tag_name:"private-tag".into(),message:"  ".into(),..build("tag")}))else{panic!("empty tag body accepted")};assert!(f.message.contains("为空"));
+        let Reply::Failure(f)=c.call(Action::CommitConstruct(CommitConstructQuery{tree_oid:tree.clone(),parents:vec![head.clone(),blob.clone()],..build("commit")}))else{panic!("bad second parent accepted")};assert!(f.message.contains("第 2 个父提交"));
         let mut invalid=q.clone();
         invalid.members.extend([
             TreeMember{name:"wrong-type".into(),mode:0o40000,oid:blob.clone()},

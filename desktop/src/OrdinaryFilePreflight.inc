@@ -1,6 +1,10 @@
 // GD026–031: ordinary selected-repository evidence only; no source writes.
-void MainWindow::queryOrdinaryFileKeys(bool stashApply){
+void MainWindow::queryOrdinaryFileKeys(bool stashApply,bool resumeMove){
     if(!hasRepo_||active_||repo_.bare())return;ordinaryApplySelected_=stashApply;
+    ordinaryMoveResume_.reset();
+    if(resumeMove&&ordinaryFileInput_.tree_id()==repo_.tree_id()&&ordinaryFileInput_.kind()==gitdock::v1::ORDINARY_FILE_KIND_MOVE&&ordinaryFileInput_.selected_keys_size()==1){
+        ordinaryMoveResume_=ordinaryFileInput_;ordinaryMoveResumeGeneration_=generation_+1;
+    }
     leavePreview();pages_->setCurrentWidget(historyPage_);
     gitdock::v1::Request q;q.mutable_ordinary_file_keys()->set_tree_id(repo_.tree_id());queue({Kind::OrdinaryFileKeys,std::move(q)});
 }
@@ -17,13 +21,25 @@ void MainWindow::showOrdinaryFileKeys(const gitdock::v1::OrdinaryFileKeys &keys)
     }
     auto *explicitKeys=new QTextEdit;explicitKeys->setObjectName("ordinaryFileExplicitKeys");explicitKeys->setAcceptRichText(false);explicitKeys->setPlaceholderText(tr("也可明确输入精确相对路径，一行一个（未跟踪候选不读内容）"));explicitKeys->setMaximumHeight(80);l->addWidget(explicitKeys);
     auto *target=new QLineEdit;target->setObjectName("ordinaryFileTarget");target->setPlaceholderText(tr("重命名目标相对路径（仅核对占用）"));l->addWidget(target);
+    auto *overwrite=new QCheckBox(tr("允许覆盖目标（禁止）"));overwrite->setObjectName("ordinaryMoveOverwriteBlocked");overwrite->setChecked(false);overwrite->setEnabled(false);l->addWidget(overwrite);
+    auto *resumeNotice=label(QString(),"info");resumeNotice->setObjectName("ordinaryMoveResumeNotice");resumeNotice->hide();l->addWidget(resumeNotice);
     auto *source=new QLineEdit;source->setObjectName("ordinaryFileSourceOid");source->setPlaceholderText(tr("恢复来源完整提交 ID，留空表示当前索引"));l->addWidget(source);
     auto *stash=new QLineEdit(ordinaryApplySelected_?ordinaryStashOid_:QString());stash->setObjectName("ordinaryFileStashOid");stash->setPlaceholderText(tr("明确选择的本地贮藏完整 OID"));l->addWidget(stash);
     auto *keep=new QCheckBox(tr("贮藏预检：保留暂存区"));keep->setObjectName("ordinaryFileKeepIndex");keep->setChecked(true);l->addWidget(keep);
     auto *untracked=new QCheckBox(tr("贮藏预检：包含明确选择的未跟踪路径"));untracked->setObjectName("ordinaryFileIncludeUntracked");l->addWidget(untracked);
     auto *raw=new QCheckBox(tr("另行授权所选普通跟踪文件的原始字节比较（最多 4 个；不显示内容）"));raw->setObjectName("ordinaryFileRawConsent");l->addWidget(raw);
     kind->setCurrentIndex(ordinaryApplySelected_?5:0);
-    auto update=[&]{const int k=kind->currentIndex();target->setEnabled(k==1);source->setEnabled(k==0);stash->setEnabled(k==5);keep->setEnabled(k==4);untracked->setEnabled(k==4);};
+    const bool resumed=ordinaryMoveResume_&&ordinaryMoveResumeGeneration_==generation_&&ordinaryMoveResume_->tree_id()==keys.tree_id();
+    if(resumed){
+        const auto &last=*ordinaryMoveResume_;kind->setCurrentIndex(1);
+        const auto key=QByteArray::fromStdString(last.selected_keys(0)),dest=QByteArray::fromStdString(last.target_key());bool found=false;
+        for(int i=0;i<list->count();++i)if(list->item(i)->data(Qt::UserRole).toByteArray()==key){list->setCurrentRow(i,QItemSelectionModel::ClearAndSelect);found=true;break;}
+        const auto targetText=QString::fromUtf8(dest);if(targetText.toUtf8()==dest)target->setText(targetText);
+        resumeNotice->setText(found?tr("原所选跟踪路径仍在本次新清单。请修改新路径后重新核对；原始字节授权不沿用。"):tr("原所选源路径不在此次新清单，请重新选择；不会猜测路径。"));resumeNotice->show();
+        QTimer::singleShot(0,&dialog,[target]{target->setFocus(Qt::OtherFocusReason);target->selectAll();});
+    }
+    ordinaryMoveResume_.reset();
+    auto update=[&]{const int k=kind->currentIndex();target->setEnabled(k==1);overwrite->setVisible(k==1);source->setEnabled(k==0);stash->setEnabled(k==5);keep->setEnabled(k==4);untracked->setEnabled(k==4);};
     connect(kind,&QComboBox::currentIndexChanged,&dialog,[&](int){update();});update();
     l->addWidget(label(tr("索引和配置进行独立只读核对；默认不读取工作树内容。即便原始字节一致也不是有效 Git 状态。未跟踪路径只检查所选路径和索引关系，不推断完整清理清单。普通仓库写入仍未授权。")));
     auto *run=button(tr("核对实际所选路径"));run->setObjectName("ordinaryFilePlanRun");l->addWidget(run);connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
@@ -72,8 +88,12 @@ void MainWindow::showOrdinaryFilePlan(const gitdock::v1::OrdinaryFilePlan &plan)
         for(int j=0;j<cells.size();++j){auto *item=new QTableWidgetItem(cells[j]);item->setToolTip(qs(r.note()));rows->setItem(i,j,item);}
     }
     if(plan.has_target()){
-        const auto &t=plan.target();l->addWidget(label(tr("目标：%1；元数据：%2；索引占用：%3；路径重叠：%4")
-          .arg(qs(t.display_path()),entry(t),t.index_occupied()?tr("是"):tr("否"),plan.target_overlap()?tr("是"):tr("否")),"ordinaryFileTargetStatus"));
+        const auto &t=plan.target();auto *targetLabel=label(tr("目标：%1；元数据：%2；索引占用：%3；路径重叠：%4")
+          .arg(qs(t.display_path()),entry(t),t.index_occupied()?tr("是"):tr("否"),plan.target_overlap()?tr("是"):tr("否")),"ordinaryFileTargetStatus");
+        targetLabel->setAccessibleDescription(qs(t.display_path()));l->addWidget(targetLabel);
+        if(plan.kind()==ORDINARY_FILE_KIND_MOVE&&(t.entry_kind()!=ORDINARY_ENTRY_KIND_MISSING||t.index_occupied()||plan.target_overlap())){
+            auto *block=label(tr("目标已占用或不安全：禁止覆盖。两端未修改；请返回新路径重新选择。"),"info");block->setObjectName("ordinaryMoveTargetBlocked");l->addWidget(block);
+        }
     }
     if(!plan.stash_oid().empty()){
         QStringList paths;for(const auto &p:plan.stash_paths())paths<<qs(p.display_path());
@@ -83,7 +103,11 @@ void MainWindow::showOrdinaryFilePlan(const gitdock::v1::OrdinaryFilePlan &plan)
     auto *hazards=new QTextEdit;hazards->setObjectName("ordinaryFileHazards");hazards->setReadOnly(true);QStringList notes;for(const auto &s:plan.hazards())notes<<qs(s);hazards->setPlainText(notes.join("\n"));hazards->setMaximumHeight(130);l->addWidget(hazards);
     QString action;
     auto *again=button(tr("重新核对实际现场"));again->setObjectName("ordinaryFileRecheck");l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,[&]{action="recheck";dialog.accept();});
-    auto *fresh=button(tr("修改选择并重新预检"));l->addWidget(fresh);connect(fresh,&QPushButton::clicked,&dialog,[&]{action="new";dialog.accept();});
+    const bool moveKind=plan.kind()==ORDINARY_FILE_KIND_MOVE;
+    auto *fresh=button(moveKind?tr("返回新路径并重新预检"):tr("修改选择并重新预检"));if(moveKind)fresh->setObjectName("ordinaryMoveReturnTarget");l->addWidget(fresh);connect(fresh,&QPushButton::clicked,&dialog,[&]{action=moveKind?"newmove":"new";dialog.accept();});
+    if(moveKind&&!ordinaryFileInput_.explicit_raw_consent()){
+        auto *conflict=button(tr("比较原目标与当前现场（仅元数据）"));conflict->setObjectName("ordinaryMoveConflictRead");l->addWidget(conflict);connect(conflict,&QPushButton::clicked,&dialog,[&]{action="moveconflict";dialog.accept();});
+    }
     if(plan.kind()==ORDINARY_FILE_KIND_STASH_CREATE&&ordinaryFileInput_.keep_index()&&!ordinaryFileInput_.include_untracked()&&repo_.head_ref()=="refs/heads/main"&&!repo_.head_oid().empty()){
         auto *stashKeep=button(tr("进一步复核首次贮藏（仅已暂存修改，保留暂存区）"));stashKeep->setObjectName("ordinaryStashKeepReview");l->addWidget(stashKeep);
         connect(stashKeep,&QPushButton::clicked,&dialog,[&]{action="stashkeep";dialog.accept();});
@@ -101,6 +125,10 @@ void MainWindow::showOrdinaryFilePlan(const gitdock::v1::OrdinaryFilePlan &plan)
     }
     if(action=="stashkeep"){const auto root=qs(repo_.root());if(showOrdinaryBornDialog(this,gitPath_,root,{},qs(repo_.head_oid()),QString{},false,true))openTrusted(root);return;}
     if(action=="new"){queryOrdinaryFileKeys();return;}
+    if(action=="newmove"){queryOrdinaryFileKeys(false,true);return;}
+    if(action=="moveconflict"&&ordinaryFileInput_.tree_id()==plan.tree_id()&&ordinaryFileInput_.kind()==ORDINARY_FILE_KIND_MOVE&&!ordinaryFileInput_.explicit_raw_consent()){
+        Request q;auto *v=q.mutable_ordinary_move_conflict_read();*v->mutable_input()=ordinaryFileInput_;v->set_plan_id(plan.plan_id());v->set_explicitly_compare_target(true);queue({Kind::OrdinaryMoveConflictRead,std::move(q)});return;
+    }
     if(action=="recheck"&&ordinaryFileInput_.tree_id()==plan.tree_id()&&ordinaryFileInput_.kind()==plan.kind()){
         if(ordinaryFileInput_.explicit_raw_consent()){
             QMessageBox consent(QMessageBox::Question,tr("重新读取原始字节授权"),tr("仅重复观察上次明确选择且仍符合证明的普通跟踪文件，不产生任何写入。"),QMessageBox::Yes|QMessageBox::Cancel,this);
@@ -108,6 +136,31 @@ void MainWindow::showOrdinaryFilePlan(const gitdock::v1::OrdinaryFilePlan &plan)
         }
         Request q;auto *v=q.mutable_ordinary_file_recheck();*v->mutable_input()=ordinaryFileInput_;v->set_plan_id(plan.plan_id());queue({Kind::OrdinaryFileRecheck,std::move(q)});
     }
+}
+void MainWindow::showOrdinaryMoveConflictRead(const gitdock::v1::OrdinaryMoveConflictReadResult &result){
+    using namespace gitdock::v1;const auto &q=result.query().input();
+    const bool available=result.has_current_target();const auto state=result.state();
+    if(!result.has_query()||!result.query().has_input()||q.kind()!=ORDINARY_FILE_KIND_MOVE||q.selected_keys_size()!=1||q.target_key().empty()||q.explicit_raw_consent()||
+        q.tree_id()!=repo_.tree_id()||result.source_display().empty()||!result.has_previous_target()||result.previous_target().path_key()!=q.target_key()||!result.original_retired()||result.execution_allowed()||
+        (available&&result.current_target().path_key()!=q.target_key())||
+        (state==ORDINARY_MOVE_CONFLICT_CURRENT_UNAVAILABLE?(available||result.target_changed()||result.other_scope_changed()):
+         state==ORDINARY_MOVE_CONFLICT_CHANGED?(!available||(!result.target_changed()&&!result.other_scope_changed())):
+         state==ORDINARY_MOVE_CONFLICT_UNCHANGED?(!available||result.target_changed()||result.other_scope_changed()):true)){
+        offline(tr("移动目标对照证据不一致；没有源移动。"));return;
+    }
+    const auto gen=generation_;QDialog d(this);d.setObjectName("ordinaryMoveConflictDialog");d.setWindowTitle(tr("移动目标冲突 · 原预检已结束"));d.resize(900,490);auto *l=column(&d,16);
+    auto *status=label(state==ORDINARY_MOVE_CONFLICT_CHANGED?tr("原预检失效：实际现场变化；禁止覆盖或清理。"):state==ORDINARY_MOVE_CONFLICT_CURRENT_UNAVAILABLE?tr("原预检失效：无法重新核对现场；当前目标状态未知，禁止覆盖。"):tr("本次元数据对照与原观察一致；原预检已结束，重新选择后方能另行复核。"),"info");status->setObjectName("ordinaryMoveConflictState");l->addWidget(status);
+    auto *target=label(tr("原源路径：%1\n实际所选目标：%2").arg(qs(result.source_display()),qs(result.previous_target().display_path())));target->setObjectName("ordinaryMoveConflictTarget");target->setAccessibleDescription(qs(result.previous_target().display_path()));l->addWidget(target);
+    auto observation=[&](const OrdinaryFileObservation &v,bool overlap){
+        const auto entry=v.entry_kind()==ORDINARY_ENTRY_KIND_REGULAR?tr("普通文件 · %1 字节").arg(v.observed_size()):v.entry_kind()==ORDINARY_ENTRY_KIND_MISSING?tr("不存在"):v.entry_kind()==ORDINARY_ENTRY_KIND_DIRECTORY?tr("目录"):v.entry_kind()==ORDINARY_ENTRY_KIND_UNSAFE?tr("链接/别名/特殊/阻塞"):tr("未知");
+        return tr("%1；索引占用：%2；路径重叠：%3").arg(entry,v.index_occupied()?tr("是"):tr("否"),overlap?tr("是"):tr("否"));
+    };
+    auto *table=new QTableWidget(2,2,&d);table->setObjectName("ordinaryMoveConflictRows");table->setHorizontalHeaderLabels({tr("观察"),tr("实际目标元数据")});table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setItem(0,0,new QTableWidgetItem(tr("原观察")));table->setItem(0,1,new QTableWidgetItem(observation(result.previous_target(),result.previous_target_overlap())));
+    table->setItem(1,0,new QTableWidgetItem(tr("当前观察")));table->setItem(1,1,new QTableWidgetItem(available?observation(result.current_target(),result.current_target_overlap()):tr("未知（未能重新读取）")));l->addWidget(table,1);
+    l->addWidget(label(tr("只核对明确的目标元数据，不推断目标父目录为空或有效 Git 状态；未读取目标文件内容，没有移动、覆盖、备份或清理。")));
+    auto *actions=new QHBoxLayout;l->addLayout(actions);actions->addStretch();auto *back=button(tr("返回新路径重新选择"),true);back->setObjectName("ordinaryMoveReturnTarget");actions->addWidget(back);auto *close=button(tr("关闭（不执行）"));actions->addWidget(close);connect(back,&QPushButton::clicked,&d,&QDialog::accept);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    if(d.exec()==QDialog::Accepted&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==q.tree_id()&&pages_->currentWidget()==historyPage_)queryOrdinaryFileKeys(false,true);
 }
 void MainWindow::queryOrdinaryStashChoices(){
     if(!hasRepo_||active_||repo_.bare())return;leavePreview();pages_->setCurrentWidget(historyPage_);
