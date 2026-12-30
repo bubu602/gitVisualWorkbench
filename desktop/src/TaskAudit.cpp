@@ -256,6 +256,7 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
     r.action=q.action_case();r.started=now();add(r);
     if(find(q.request_id())){
         switch(q.action_case()){
+        case R::kPatchInput:{const auto &v=q.patch_input();if(v.mode()==gitdock::v1::PATCH_MAIL_PARSE){const auto raw=QCryptographicHash::hash(QByteArray::fromStdString(v.input()),QCryptographicHash::Sha256).toHex().toStdString();sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+raw));}break;}
         case R::kStoragePackPublish:{const auto &v=q.storage_pack_publish();if(v.explicitly_publish_local()&&v.export_plan_id().size()==32){
             const auto base=v.export_plan_id()+v.pack_id()+"gitdock-pack-"+v.file_id()+"-"+v.pack_id();
             if(v.publish_pack())sameTipQueryDigest_.insert(q.request_id(),scope(base+".pack"+v.expected_pack_sha256()+std::to_string(v.expected_pack_bytes())));
@@ -412,6 +413,15 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                    v.private_receiver_verified()&&v.source_config_unchanged()&&v.source_head_unchanged()&&!v.network_used()&&
                    v.pack_bytes()>0&&v.pack_bytes()<=4u*1024u*1024u){
                     r->state=Completed;verifiedFetchBytes_.insert(r->id,v.pack_bytes());
+                }
+            }break;
+        case R::kPatchInput:
+            if(q.has_patch_input()){const auto &v=q.patch_input();using namespace gitdock::v1;
+                if(v.mode()!=PATCH_MAIL_PARSE){r->state=v.mode()==PATCH_MAIL_IMPORT_CHECK&&v.status()=="paused_private_preview"?Failed:Completed;}
+                else if(v.has_mail_parse()&&sameTree(v.tree_id())&&!sameTipDigest.isEmpty()&&sameTipDigest==scope(v.tree_id()+v.input_digest())&&digest(QString::fromStdString(v.input_digest()))&&v.mail_parse().native_exit_known()&&!v.applicable()){
+                    const auto &m=v.mail_parse();
+                    if(m.partial()&&v.status()=="parsed_partial"&&m.reason()!=MAIL_PARSE_REASON_UNSPECIFIED){r->state=Failed;r->error=int(m.native_exit_code()!=0?GIT_FAILED:INVALID_REQUEST);}
+                    else if(!m.partial()&&v.status()=="parsed"&&m.native_exit_code()==0&&!m.native_warning_observed()&&m.reason()==MAIL_PARSE_REASON_UNSPECIFIED&&m.message_present()&&m.patch_present())r->state=Completed;
                 }
             }break;
         case R::kStoragePackPublish:
@@ -666,6 +676,18 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
             if(q.has_ordinary_detached_prepare()){const auto &v=q.ordinary_detached_prepare();if(v.has_query()&&sameTree(v.query().tree_id())&&v.independent_restore_verified()&&v.source_match_verified()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)r->state=Completed;}break;
         case R::kOrdinaryDetachedConfirm:
             if(q.has_ordinary_detached_confirm()){const auto &v=q.ordinary_detached_confirm();if(v.has_query()&&sameTree(v.query().tree_id())&&v.state()=="completed"&&v.confirmed_attached()&&v.index_worktree_objects_unchanged()&&v.verified_oid()==v.query().detached_oid()&&v.verified_head_ref()=="refs/heads/"+v.query().new_name())r->state=Completed;}break;
+        case R::kOrdinaryMoveReview:
+            if(q.has_ordinary_move_review()){
+                const auto &v=q.ordinary_move_review();if(v.has_query()&&sameTree(v.query().tree_id())&&v.plan_id().size()==32&&v.private_native_move_verified()&&v.source_live_equal()&&v.destination_empty_parent_verified()&&!v.execution_allowed())r->state=Completed;
+            }break;
+        case R::kOrdinaryMoveBackup:
+            if(q.has_ordinary_move_backup()){
+                const auto &v=q.ordinary_move_backup();if(sameTree(v.tree_id())&&v.plan_id().size()==32&&v.receipt_digest().size()==32&&v.backup_digest().size()==32&&v.independently_verified()&&!v.execution_allowed())r->state=Completed;
+            }break;
+        case R::kOrdinaryMoveRecheck:
+            if(q.has_ordinary_move_recheck()){
+                const auto &v=q.ordinary_move_recheck();if(sameTree(v.tree_id())&&v.plan_id().size()==32&&v.backup_verified()&&!v.execution_allowed())r->state=v.source_match()?Completed:Failed;
+            }break;
         case R::kOrdinaryFileDeleteReview:
             if(q.has_ordinary_file_delete_review()){const auto &v=q.ordinary_file_delete_review();if(v.has_query()&&sameTree(v.query().tree_id())&&v.plan_id().size()==32&&v.index_live_equal()&&v.private_delete_verified()&&v.raw_index_unchanged()&&!v.execution_allowed())r->state=Completed;}break;
         case R::kOrdinaryFileDeleteBackup:
@@ -975,6 +997,7 @@ QString TaskAudit::actionName(int n){
         case R::kOrdinaryIgnoreCreatePrepare:return tr("共享规则缺失备份与复核");case R::kOrdinaryIgnoreCreateConfirm:return tr("首次创建共享规则确认");
         case R::kOrdinarySameTipSwitchBackup:return tr("同尖端切换备份");case R::kOrdinarySameTipSwitchPrepare:return tr("同尖端切换复核");case R::kOrdinarySameTipSwitchConfirm:return tr("同尖端切换确认");
         case R::kOrdinaryDetachedBackup:return tr("分离提交保留备份");case R::kOrdinaryDetachedPrepare:return tr("分离提交保留复核");case R::kOrdinaryDetachedConfirm:return tr("创建并附接保留分支确认");
+        case R::kOrdinaryMoveReview:return tr("所选私有移动预演");case R::kOrdinaryMoveBackup:return tr("私有移动独立备份");case R::kOrdinaryMoveRecheck:return tr("私有移动只读复核");
         case R::kOrdinaryFileDeleteReview:return tr("跟踪文件删除私有预演");case R::kOrdinaryFileDeleteBackup:return tr("删除预演备份");case R::kOrdinaryFileDeleteRecheck:return tr("删除预演只读复核");case R::kOrdinaryFileDeleteCancel:return tr("取消删除预演");
         case R::kOrdinaryDeleteBackup:return tr("本地分支删除备份");case R::kOrdinaryDeletePrepare:return tr("本地分支删除复核");case R::kOrdinaryDeleteConfirm:return tr("本地分支删除确认");
         case R::kOrdinaryCleanBackup:return tr("清理范围持久备份");case R::kOrdinaryCleanCancel:return tr("取消清理并保留备份");

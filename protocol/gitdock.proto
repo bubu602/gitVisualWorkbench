@@ -33,6 +33,9 @@ message Request {
     OrdinaryDetachedPrepare ordinary_detached_prepare = 402;
     OrdinaryDetachedConfirm ordinary_detached_confirm = 403;
     OrdinaryFileDeleteReviewQuery ordinary_file_delete_review = 425;
+    OrdinaryMoveReviewQuery ordinary_move_review = 754;
+    OrdinaryMoveBackupQuery ordinary_move_backup = 755;
+    OrdinaryMoveRecheckQuery ordinary_move_recheck = 756;
     OrdinaryFileDeleteBackupQuery ordinary_file_delete_backup = 426;
     OrdinaryFileDeleteRecheckQuery ordinary_file_delete_recheck = 427;
     OrdinaryFileDeleteCancelQuery ordinary_file_delete_cancel = 428;
@@ -507,6 +510,9 @@ message Response {
     OrdinaryDetachedPlan ordinary_detached_prepare = 402;
     OrdinaryDetachedResult ordinary_detached_confirm = 404;
     OrdinaryFileDeleteReview ordinary_file_delete_review = 425;
+    OrdinaryMoveReview ordinary_move_review = 757;
+    OrdinaryMoveBackup ordinary_move_backup = 758;
+    OrdinaryMoveRecheck ordinary_move_recheck = 759;
     OrdinaryFileDeleteBackup ordinary_file_delete_backup = 426;
     OrdinaryFileDeleteRecheck ordinary_file_delete_recheck = 427;
     OrdinaryFileDeleteCanceled ordinary_file_delete_cancel = 428;
@@ -838,12 +844,14 @@ message RefList { string tree_id = 1; RefListKind kind = 2; repeated RefEntry re
   // Only exact complete direct HEAD log raw rows matched to native results.
   bytes head_reflog_sha256 = 5;
 }
-// Compare pinned local branch/HEAD tips from the opened repository only.
-message BranchComparisonQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; }
+// Compare pinned local branch/HEAD tips, or opened HEAD against one exact
+// currently observed HEAD reflog row (one-based; zero is ordinary branch scope).
+message BranchComparisonQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; uint32 head_reflog_row = 4; }
 message BranchComparison {
   string tree_id = 1; string left_oid = 2; string right_oid = 3;
   uint64 left_only = 4; uint64 right_only = 5; repeated string merge_bases = 6;
   bool shallow = 7; repeated BranchMembership membership = 8; bool membership_truncated = 9;
+  uint32 head_reflog_row = 10;
 }
 message BranchMembership { string oid = 1; bool left = 2; bool right = 3; }
 // Non-executable branch creation/recovery review; name must be short/local.
@@ -1724,7 +1732,16 @@ message PatchExportResult { PatchExportQuery query = 1; repeated PatchMailFile f
 enum PatchInputMode { PATCH_INPUT_UNSPECIFIED = 0; PATCH_APPLY_CHECK = 1; PATCH_MAIL_PARSE = 2; PATCH_MAIL_SPLIT = 3; PATCH_TRAILERS = 4; PATCH_STRIPSPACE = 5; PATCH_ID_INPUT = 6; PATCH_MAIL_IMPORT_CHECK = 7; }
 message PatchInputQuery { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; bytes input = 4; bool strip_comments = 5; }
 message PatchApplyRow { bytes path_key = 1; string display_path = 2; uint64 added = 3; uint64 deleted = 4; bool binary = 5; bool checked = 6; }
-message PatchInputResult { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; string input_digest = 4; string status = 5; bool applicable = 6; repeated PatchMailFile files = 7; repeated PatchApplyRow rows = 8; string preview_text = 9; string ephemeral_tree_oid = 10; }
+enum MailTransferCheck { MAIL_TRANSFER_CHECK_UNSPECIFIED = 0; MAIL_TRANSFER_CHECK_NATIVE_ONLY = 1; MAIL_TRANSFER_CHECK_TOP_LEVEL_BASE64 = 2; MAIL_TRANSFER_CHECK_TOP_LEVEL_QUOTED_PRINTABLE = 3; }
+enum MailParseReason { MAIL_PARSE_REASON_UNSPECIFIED = 0; MAIL_PARSE_REASON_BASE64_MALFORMED = 1; MAIL_PARSE_REASON_QUOTED_PRINTABLE_MALFORMED = 2; MAIL_PARSE_REASON_NATIVE_REJECTED = 3; MAIL_PARSE_REASON_AMBIGUOUS_TRANSFER = 4; MAIL_PARSE_REASON_OUTPUT_INCOMPLETE = 5; MAIL_PARSE_REASON_NATIVE_WARNING = 6; }
+message MailParseDiagnostic {
+  bool partial = 1; bool native_exit_known = 2; int32 native_exit_code = 3;
+  MailTransferCheck transfer_check = 4; MailParseReason reason = 5;
+  uint64 range_start = 6; uint64 range_end_exclusive = 7;
+  bool message_present = 8; bool patch_present = 9;
+  string recognized_author = 10; string recognized_subject = 11; bool native_warning_observed = 12;
+}
+message PatchInputResult { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; string input_digest = 4; string status = 5; bool applicable = 6; repeated PatchMailFile files = 7; repeated PatchApplyRow rows = 8; string preview_text = 9; string ephemeral_tree_oid = 10; MailParseDiagnostic mail_parse = 11; }
 message StoragePackQuery { string tree_id = 1; repeated string commit_oids = 2; }
 message StoragePackInput { string tree_id = 1; bytes pack = 2; }
 message StoragePackResult {
@@ -2757,3 +2774,16 @@ message OrdinaryHistoricalBranchResult {
   OrdinaryHistoricalBranchConfirm query=1; int64 task_id=2; string state=3; string verified_ref=4; string verified_oid=5;
   bool index_head_worktree_reflogs_unchanged=6; bool independently_restored=7;
 }
+
+
+// Actual private move/readback only. No source execution/confirmation API.
+message OrdinaryMoveReviewQuery { string tree_id=1; bytes source_path=2; bytes destination_path=3; bool explicitly_read_selected=4; }
+message OrdinaryMoveReview {
+  OrdinaryMoveReviewQuery query=1; bytes plan_id=2; string head_oid=3; string index_oid=4; uint32 mode=5;
+  bytes original_index_sha256=6; bytes private_index_sha256=7; bool source_live_equal=8; bool destination_empty_parent_verified=9;
+  bool private_native_move_verified=10; bool execution_allowed=11;
+}
+message OrdinaryMoveBackupQuery { string tree_id=1; bytes plan_id=2; string vault_directory=3; bool explicitly_create_backup=4; }
+message OrdinaryMoveBackup { string tree_id=1; bytes plan_id=2; bytes receipt_digest=3; bytes backup_digest=4; bool independently_verified=5; bool execution_allowed=6; }
+message OrdinaryMoveRecheckQuery { string tree_id=1; bytes plan_id=2; bytes receipt_digest=3; bool explicitly_recheck=4; }
+message OrdinaryMoveRecheck { string tree_id=1; bytes plan_id=2; bool source_match=3; bool backup_verified=4; bool execution_allowed=5; }

@@ -261,7 +261,7 @@ fn history_c_gd066_exact_tag_description_selected_scope_both_formats() {
 fn history_c_gd067_exact_branch_membership_selected_scope_both_formats() {
     exercise(
         |f, tree, s| Action::BranchComparison(BranchComparisonQuery {
-            tree_id: tree.into(), left_oid: f.base.clone(), right_oid: f.id(s).into()
+            tree_id: tree.into(), left_oid: f.base.clone(), right_oid: f.id(s).into(), head_reflog_row:0
         }),
         |reply, f, tree, s| {
             let Reply::BranchComparison(v) = reply else { panic!("GD067: {reply:?}") };

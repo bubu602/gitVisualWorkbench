@@ -88,8 +88,17 @@ void MainWindow::showOrdinaryFilePlan(const gitdock::v1::OrdinaryFilePlan &plan)
         auto *stashKeep=button(tr("进一步复核首次贮藏（仅已暂存修改，保留暂存区）"));stashKeep->setObjectName("ordinaryStashKeepReview");l->addWidget(stashKeep);
         connect(stashKeep,&QPushButton::clicked,&dialog,[&]{action="stashkeep";dialog.accept();});
     }
+    if(plan.kind()==ORDINARY_FILE_KIND_MOVE&&ordinaryFileInput_.selected_keys_size()==1&&plan.rows_size()==1&&plan.rows(0).regular_index_member()&&plan.has_target()&&plan.target().entry_kind()==ORDINARY_ENTRY_KIND_MISSING&&!plan.target().index_occupied()&&!plan.target_overlap()){
+        auto *move=button(tr("独立私有移动与持久备份复核（不执行源移动）"));move->setObjectName("ordinaryPrivateMoveReview");l->addWidget(move);connect(move,&QPushButton::clicked,&dialog,[&]{action="privatemove";dialog.accept();});
+    }
     auto *close=button(tr("关闭（不执行）"));close->setObjectName("ordinaryFileClose");l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=plan.tree_id())return;
+    if(action=="privatemove"){
+        const auto selection=ordinaryFileInput_;const auto gen=generation_;
+        QMessageBox consent(QMessageBox::Question,tr("选中文件私有移动预演"),tr("只读取本次明确所选跟踪文件，并核对空目标目录的元数据。真实 Git 移动仅在独立私有副本执行；不会移动源文件、修改源索引或覆盖目标。"),QMessageBox::Yes|QMessageBox::No,this);consent.setDefaultButton(QMessageBox::No);
+        if(consent.exec()!=QMessageBox::Yes||generation_!=gen||!hasRepo_||active_||repo_.tree_id()!=selection.tree_id()||selection.selected_keys_size()!=1)return;
+        Request q;auto *v=q.mutable_ordinary_move_review();v->set_tree_id(selection.tree_id());v->set_source_path(selection.selected_keys(0));v->set_destination_path(selection.target_key());v->set_explicitly_read_selected(true);queue({Kind::OrdinaryMoveReview,std::move(q)});return;
+    }
     if(action=="stashkeep"){const auto root=qs(repo_.root());if(showOrdinaryBornDialog(this,gitPath_,root,{},qs(repo_.head_oid()),QString{},false,true))openTrusted(root);return;}
     if(action=="new"){queryOrdinaryFileKeys();return;}
     if(action=="recheck"&&ordinaryFileInput_.tree_id()==plan.tree_id()&&ordinaryFileInput_.kind()==plan.kind()){

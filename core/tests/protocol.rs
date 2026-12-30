@@ -395,7 +395,7 @@ fn branch_divergence_and_head_reflog_use_local_exact_objects(){
         // The reflog is current and local; branch comparison uses fixed tips.
         git(dir,&["commit","--allow-empty","-qm","token=fixture-only-marker"]);let live=oid(dir);
         let before=snapshot(dir);
-        let compare=|l:&str,r:&str|Action::BranchComparison(BranchComparisonQuery{tree_id:repo.tree_id.clone(),left_oid:l.into(),right_oid:r.into()});
+        let compare=|l:&str,r:&str|Action::BranchComparison(BranchComparisonQuery{tree_id:repo.tree_id.clone(),left_oid:l.into(),right_oid:r.into(),head_reflog_row:0});
         let Reply::BranchComparison(result)=c.call(compare(&left,&right)) else{panic!("compare")};
         assert_eq!((result.left_only,result.right_only),(2,1));assert_eq!(result.merge_bases,vec![base.clone()]);assert!(!result.shallow);
         assert_eq!(result.membership.len(),4);assert!(result.membership.iter().any(|r|r.oid==base&&r.left&&r.right));assert!(result.membership.iter().any(|r|r.oid==left&&r.left&&!r.right));
@@ -415,6 +415,43 @@ fn branch_divergence_and_head_reflog_use_local_exact_objects(){
         std::fs::write(dir.join(".git/shallow"),format!("{live}\n")).unwrap();let changed=snapshot(dir);
         assert!(matches!(c.call(compare(&left,&right)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         assert_eq!(snapshot(dir),changed);c.close_cleanly();
+    }
+}
+
+#[test]
+fn selected_head_reflog_comparison_requires_exact_current_row_both_formats(){
+    use gitdock_core::pb::{BranchComparisonQuery,RefListQuery,RefListKind};
+    for format in ["sha1","sha256"] {
+        let fixture=workspace_fixture(format);let dir=fixture.path();
+        git(dir,&["commit","--allow-empty","-qm","old"]);let old=oid(dir);
+        git(dir,&["commit","--allow-empty","-qm","new"]);let tip=oid(dir);
+        // An existing commit object that has never been a HEAD reflog row.
+        let tree=String::from_utf8(git(dir,&["rev-parse","HEAD^{tree}"])).unwrap();
+        let absent=String::from_utf8(git(dir,&["commit-tree",tree.trim(),"-m","unlisted fixture"])).unwrap().trim().to_owned();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};
+        let logs=Action::RefList(RefListQuery{tree_id:repo.tree_id.clone(),kind:RefListKind::RefListHeadReflog as i32});
+        let Reply::RefList(log)=c.call(logs) else{panic!("actual HEAD reflog")};
+        let row=(log.refs.iter().position(|r|r.commit_oid==old).unwrap()+1) as u32;
+        assert!(row>1);assert!(!log.refs.iter().any(|r|r.commit_oid==absent));
+        let before=snapshot(dir);
+        let compare=|l:&str,r:&str,n|Action::BranchComparison(BranchComparisonQuery{tree_id:repo.tree_id.clone(),left_oid:l.into(),right_oid:r.into(),head_reflog_row:n});
+        assert!(matches!(c.call(compare(&tip,&old,0)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(compare(&old,&absent,row)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(compare(&tip,&old,201)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(compare(&tip,&absent,row)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(compare(&tip,&old,1)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let Reply::BranchComparison(result)=c.call(compare(&tip,&old,row)) else{panic!("actual historical comparison")};
+        assert_eq!(result.head_reflog_row,row);assert_eq!((result.left_only,result.right_only),(1,0));
+        assert_eq!(result.left_oid,tip);assert_eq!(result.right_oid,old);assert_eq!(result.merge_bases,vec![old.clone()]);
+        let Reply::BranchComparison(reverse)=c.call(compare(&old,&tip,row)) else{panic!("actual historical reverse")};
+        assert_eq!(reverse.head_reflog_row,row);assert_eq!((reverse.left_only,reverse.right_only),(0,1));
+        assert_eq!(reverse.merge_bases,vec![old.clone()]);assert_eq!(snapshot(dir),before);
+        // A later genuine native append shifts the selected row, even though
+        // the old object still exists and is still listed. Never guess a row.
+        git(dir,&["commit","--allow-empty","-qm","external append"]);
+        let fresh=snapshot(dir);
+        assert!(matches!(c.call(compare(&tip,&old,row)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_eq!(snapshot(dir),fresh);c.close_cleanly();
     }
 }
 
@@ -2217,6 +2254,38 @@ fn remote_endpoint_drafts_validate_direction_and_never_echo_or_change_addresses(
 }
 
 #[test]
+fn gd091_actual_damaged_mail_preserves_recovered_parts_and_halts_import_both_formats(){
+    use gitdock_core::pb::{PatchInputQuery,PatchInputMode,MailParseReason as Why,MailTransferCheck as Transfer};
+    use std::io::Write;
+    fn encode_base64(raw:&[u8])->Vec<u8>{const ALPHABET:&[u8]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";let mut out=Vec::new();for chunk in raw.chunks(3){let a=chunk[0]as usize;let b=chunk.get(1).copied().unwrap_or(0)as usize;let c=chunk.get(2).copied().unwrap_or(0)as usize;out.extend_from_slice(&[ALPHABET[a>>2],ALPHABET[(a&3)*16+(b>>4)],if chunk.len()>1{ALPHABET[(b&15)*4+(c>>6)]}else{b'='},if chunk.len()>2{ALPHABET[c&63]}else{b'='}]);}out}
+    fn native_mail(raw:&[u8])->(Vec<u8>,Vec<u8>){
+        let d=TempDir::new().unwrap();let mut cmd=Command::new(executable());cmd.current_dir(d.path()).args(["mailinfo","message.output","patch.output"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (k,_) in std::env::vars_os(){if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}}
+        cmd.env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",d.path().join("empty-global"));std::fs::write(d.path().join("empty-global"),b"").unwrap();
+        let mut child=cmd.spawn().unwrap();child.stdin.take().unwrap().write_all(raw).unwrap();let out=child.wait_with_output().unwrap();assert!(out.status.success(),"actual native mailinfo fixture exit: {:?}",out.status);
+        (std::fs::read(d.path().join("message.output")).unwrap(),std::fs::read(d.path().join("patch.output")).unwrap())
+    }
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let p=d.path();std::fs::write(p.join("file"),b"base\n").unwrap();git(p,&["add","file"]);git(p,&["commit","-qm","base"]);let base=oid(p);let before=snapshot(p);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
+        let query=|mode:PatchInputMode,oid:&str,input:Vec<u8>|Action::PatchInput(PatchInputQuery{tree_id:repo.tree_id.clone(),mode:mode as i32,oid:oid.into(),input,strip_comments:false});
+        let head=b"From: Fixture Author <fixture@example.invalid>\nSubject: [PATCH] damaged fixture\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: base64\n\n";
+        let body=b"Actual recoverable explanation\n\n---\ndiff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-base\n+changed\n";
+        let encoded=encode_base64(body);let valid=[head.as_slice(),encoded.as_slice(),b"\n"].concat();let broken=[head.as_slice(),&encoded[..encoded.len()-3],b"\n"].concat();
+        let original_file=TempDir::new().unwrap();let path=original_file.path().join("damaged.eml");std::fs::write(&path,&broken).unwrap();
+        let exact_valid=native_mail(&valid);let exact_broken=native_mail(&broken);assert_eq!(exact_valid.0,exact_broken.0);assert!(exact_broken.1.len()<exact_valid.1.len());
+        let Reply::PatchInput(good)=c.call(query(PatchInputMode::PatchMailParse,"",valid.clone()))else{panic!("valid mail")};let good_diag=good.mail_parse.as_ref().unwrap();assert_eq!(good.status,"parsed");assert!(!good_diag.partial&&good_diag.native_exit_known&&good_diag.native_exit_code==0);assert_eq!(good_diag.transfer_check,Transfer::TopLevelBase64 as i32);assert_eq!(good.files[0].data,exact_valid.0);assert_eq!(good.files[1].data,exact_valid.1);
+        let Reply::PatchInput(bad)=c.call(query(PatchInputMode::PatchMailParse,"",std::fs::read(&path).unwrap()))else{panic!("actual partial mail")};let diag=bad.mail_parse.as_ref().unwrap();
+        assert_eq!(bad.status,"parsed_partial");assert!(diag.partial&&diag.native_exit_known&&diag.native_exit_code==0&&diag.message_present&&diag.patch_present&&!bad.applicable);assert_eq!(diag.reason,Why::Base64Malformed as i32);assert_eq!(diag.transfer_check,Transfer::TopLevelBase64 as i32);assert_eq!((diag.range_start,diag.range_end_exclusive),(broken.len()as u64-2,broken.len()as u64-1));assert_eq!(diag.recognized_author,"Fixture Author");assert_eq!(diag.recognized_subject,"damaged fixture");assert_eq!(bad.files[0].data,exact_broken.0);assert_eq!(bad.files[1].data,exact_broken.1);assert!(bad.files.iter().all(|f|f.status=="partial_unverified"));assert_eq!(std::fs::read(&path).unwrap(),broken);
+        let qp_head=String::from_utf8(head.to_vec()).unwrap().replace("base64","quoted-printable");let qp=[qp_head.as_bytes(),b"Recoverable explanation\nBad =GG escape\n"].concat();let at=qp.windows(3).position(|v|v==b"=GG").unwrap();let exact_qp=native_mail(&qp);
+        let Reply::PatchInput(bad_qp)=c.call(query(PatchInputMode::PatchMailParse,"",qp))else{panic!("actual malformed quoted printable")};let qd=bad_qp.mail_parse.unwrap();assert!(qd.partial&&qd.native_exit_code==0);assert_eq!((qd.reason,qd.range_start,qd.range_end_exclusive),(Why::QuotedPrintableMalformed as i32,at as u64,(at+3)as u64));assert_eq!(bad_qp.files[0].data,exact_qp.0);
+        let envelope=b"From 0123456789012345678901234567890123456789 Mon Sep 17 00:00:00 2001\n";
+        let mailbox=[envelope.as_slice(),broken.as_slice(),b"\n",envelope.as_slice(),valid.as_slice()].concat();let Reply::PatchInput(paused)=c.call(query(PatchInputMode::PatchMailImportCheck,&base,mailbox))else{panic!("actual damaged mail import halt")};
+        assert_eq!(paused.status,"paused_private_preview");assert_eq!(paused.files.iter().map(|f|f.status.as_str()).collect::<Vec<_>>(),["parse_failed","pending"]);let tree=String::from_utf8(git(p,&["rev-parse","HEAD^{tree}"])).unwrap();assert_eq!(paused.ephemeral_tree_oid,tree.trim());assert_unchanged(&before,p);
+    }
+}
+
+#[test]
 fn local_patch_series_bytes_mail_parse_split_and_private_application_both_formats(){
     use gitdock_core::pb::{PatchExportQuery,PatchInputQuery,PatchInputMode};
     for fmt in ["sha1","sha256"]{
@@ -2245,7 +2314,7 @@ fn local_patch_series_bytes_mail_parse_split_and_private_application_both_format
         assert_eq!(import.status,"private_preview_complete");assert_eq!(import.files.iter().map(|v|v.status.as_str()).collect::<Vec<_>>(),vec!["no_patch","applied_private_index","applied_private_index"]);
         let tree=String::from_utf8(git(p,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();assert_eq!(import.ephemeral_tree_oid,tree);
         assert!(matches!(c.call(input(PatchInputMode::PatchMailParse,"",b"not an e-mail".to_vec())),Reply::Failure(_)));
-        let Reply::PatchInput(empty)=c.call(input(PatchInputMode::PatchIdInput,"",b"not a diff\n".to_vec()))else{panic!("empty patch id")};assert_eq!(empty.status,"empty");
+        let Reply::PatchInput(empty)=c.call(input(PatchInputMode::PatchIdInput,"",b"not a diff\n".to_vec()))else{panic!("empty patch id")};assert_eq!(empty.status,"not_computable");assert!(empty.preview_text.is_empty());
         let Reply::PatchInput(trailers)=c.call(input(PatchInputMode::PatchTrailers,"",b"body: not a trailer\n\nSigned-off-by: Fixture <fixture@example.invalid>\n".to_vec()))else{panic!("trailers")};assert!(trailers.preview_text.contains("Signed-off-by:"));assert!(!trailers.preview_text.contains("body:"));
         let Reply::PatchInput(strip)=c.call(input(PatchInputMode::PatchStripspace,"",b"# comment\n\n   \nmessage  \n\n".to_vec()))else{panic!("strip")};assert_eq!(strip.preview_text,"message\n");
         let Reply::PatchExport(summary)=c.call(Action::PatchExport(PatchExportQuery{request_summary:true,cover_letter:false,remote_ref:"refs/remotes/origin/topic".into(),..q}))else{panic!("summary")};assert!(summary.summary.contains("first patch")&&summary.summary.contains("second patch"));assert!(!summary.local_tracking_matches);assert_eq!(summary.observed_remote_oid,first);
@@ -2655,3 +2724,6 @@ mod tag_signature_scope;
 
 #[path = "protocol/merge_review_boundaries.rs"]
 mod merge_review_boundaries;
+
+#[path = "protocol/patch_trailer_boundaries.rs"]
+mod patch_trailer_boundaries;

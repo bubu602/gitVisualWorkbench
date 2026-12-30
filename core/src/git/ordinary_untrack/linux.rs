@@ -590,3 +590,5 @@ pub(in crate::git) use unstage_publish::LineSession;
 pub(in crate::git) mod file_delete_review;
 
 pub(in crate::git) mod conflict_publish;
+
+pub(in crate::git) mod move_review;

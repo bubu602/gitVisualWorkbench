@@ -67,3 +67,41 @@ fn ordinary_file_delete_changed_inode_and_dirty_or_attrs_refused(){
     let Reply::OrdinaryFileDeleteCancel(done)=c.call(Action::OrdinaryFileDeleteCancel(OrdinaryFileDeleteCancelQuery{tree_id:repo.tree_id,plan_id:v.plan_id,receipt_digest:b.receipt_digest,explicitly_cancel:true}))else{panic!("cancel")};
     assert!(done.backup_retained&&path.join(done.cancel_relative_path).is_file());assert_unchanged(&changed,root);
 }
+
+#[test]
+fn ordinary_selected_private_native_move_durable_recheck_no_source_write_both_formats(){
+    use gitdock_core::pb::{OrdinaryMoveReviewQuery,OrdinaryMoveBackupQuery,OrdinaryMoveRecheckQuery};
+    use sha2::{Digest,Sha256};
+    let pin=option_env!("GITDOCK_OWNED_GIT_SHA256").unwrap_or("");
+    if std::env::var("GITDOCK_REQUIRE_PINNED_OWNED_TEST").as_deref()==Ok("1"){assert_eq!(pin.len(),64);}
+    for fmt in ["sha1","sha256"]{
+        let d=fixture(fmt);let root=d.path();std::fs::create_dir(root.join("dest")).unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open")};let before=snapshot(root);
+        let q=OrdinaryMoveReviewQuery{tree_id:repo.tree_id.clone(),source_path:b"dir/selected.txt".to_vec(),destination_path:b"dest/renamed.txt".to_vec(),explicitly_read_selected:true};
+        assert!(matches!(c.call(Action::OrdinaryMoveReview(OrdinaryMoveReviewQuery{explicitly_read_selected:false,..q.clone()})),Reply::Failure(_)));
+        std::fs::write(root.join("dest/renamed.txt"),b"external winner").unwrap();let occupied=snapshot(root);
+        assert!(matches!(c.call(Action::OrdinaryMoveReview(q.clone())),Reply::Failure(_)));assert_unchanged(&occupied,root);std::fs::remove_file(root.join("dest/renamed.txt")).unwrap();assert_unchanged(&before,root);
+        let reply=c.call(Action::OrdinaryMoveReview(q.clone()));
+        if pin.is_empty()||!cfg!(target_os="linux"){assert!(matches!(reply,Reply::Failure(_)));assert_unchanged(&before,root);continue;}
+        let Reply::OrdinaryMoveReview(v)=reply else{panic!("actual selected private move {reply:?}")};
+        assert_eq!(v.query,Some(q.clone()));assert!(v.source_live_equal&&v.destination_empty_parent_verified&&v.private_native_move_verified&&!v.execution_allowed);
+        assert_eq!(v.index_oid,String::from_utf8(git(root,&["rev-parse",":dir/selected.txt"])).unwrap().trim());
+        assert_ne!(v.index_oid,String::from_utf8(git(root,&["rev-parse","HEAD:dir/selected.txt"])).unwrap().trim());
+        assert_eq!(v.mode,0o755);assert_eq!(v.original_index_sha256,Sha256::digest(before.get(Path::new(".git/index")).unwrap().as_ref().unwrap()).to_vec());
+        assert_ne!(v.original_index_sha256,v.private_index_sha256);assert_unchanged(&before,root);
+        let keep=vault();let path=keep.path().canonicalize().unwrap();
+        let bq=OrdinaryMoveBackupQuery{tree_id:repo.tree_id.clone(),plan_id:v.plan_id.clone(),vault_directory:path.to_str().unwrap().into(),explicitly_create_backup:true};
+        assert!(matches!(c.call(Action::OrdinaryMoveBackup(OrdinaryMoveBackupQuery{explicitly_create_backup:false,..bq.clone()})),Reply::Failure(_)));
+        let Reply::OrdinaryMoveBackup(b)=c.call(Action::OrdinaryMoveBackup(bq))else{panic!("independent durable private move backup")};
+        assert!(b.independently_verified&&!b.execution_allowed);assert_eq!(b.backup_digest.len(),32);assert_unchanged(&before,root);
+        let rq=OrdinaryMoveRecheckQuery{tree_id:repo.tree_id.clone(),plan_id:v.plan_id,receipt_digest:b.receipt_digest,explicitly_recheck:true};
+        let Reply::OrdinaryMoveRecheck(r)=c.call(Action::OrdinaryMoveRecheck(rq.clone()))else{panic!("exact source recheck")};assert!(r.source_match&&r.backup_verified&&!r.execution_allowed);
+        assert!(matches!(c.call(Action::OrdinaryMoveRecheck(rq)),Reply::Failure(_)));assert_unchanged(&before,root);
+        let Reply::OrdinaryMoveReview(v)=c.call(Action::OrdinaryMoveReview(q))else{panic!("fresh selected move")};
+        let keep2=vault();let Reply::OrdinaryMoveBackup(b)=c.call(Action::OrdinaryMoveBackup(OrdinaryMoveBackupQuery{tree_id:repo.tree_id.clone(),plan_id:v.plan_id.clone(),vault_directory:keep2.path().canonicalize().unwrap().to_str().unwrap().into(),explicitly_create_backup:true}))else{panic!("fresh backup")};
+        std::fs::write(root.join("dest/late.txt"),b"new destination content").unwrap();let changed=snapshot(root);
+        let rq=OrdinaryMoveRecheckQuery{tree_id:repo.tree_id.clone(),plan_id:v.plan_id,receipt_digest:b.receipt_digest,explicitly_recheck:true};
+        let Reply::OrdinaryMoveRecheck(r)=c.call(Action::OrdinaryMoveRecheck(rq.clone()))else{panic!("changed target recheck")};assert!(!r.source_match&&r.backup_verified&&!r.execution_allowed);
+        assert_unchanged(&changed,root);assert!(matches!(c.call(Action::OrdinaryMoveRecheck(rq)),Reply::Failure(_)));
+    }
+}

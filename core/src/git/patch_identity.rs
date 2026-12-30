@@ -93,7 +93,7 @@ impl Git {
                 if !matches!(modes.next(),Some("000000"|"100644"|"100755"|"120000")){return Err(unsupported());}
             }
         }
-        if objects.is_empty() { return Err(failure(ErrorCode::Unsupported, "空提交没有补丁标识")); }
+        if objects.is_empty() { return Err(failure(ErrorCode::Unsupported, "无有效差异，补丁标识不可计算（空提交）")); }
         let ids = objects.iter().map(|id| format!("{id}\n")).collect::<String>().into_bytes();
         let sizes = self.run_index_command(private,
             &["cat-file".into(), "--batch-check=%(objecttype) %(objectsize)".into()],
@@ -117,9 +117,10 @@ impl Git {
             None, cancel.clone(), None, budget.step()?).await?;
         let out = self.run_index_command(private, &["patch-id".into(), "--stable".into()],
             Some(patch), cancel.clone(), None, budget.step()?).await?;
+        if out.is_empty(){return Err(failure(ErrorCode::Unsupported,"无有效差异，补丁标识不可计算"));}
         let record = line(&out)?;
         let (id, source) = record.split_once(' ').ok_or_else(failed)?;
-        if !is_oid(id, ctx.oid_len) || source.len() != ctx.oid_len || !source.bytes().all(|b| b == b'0') {
+        if !is_oid(id, ctx.oid_len) || id.bytes().all(|v|v==b'0') || source.len() != ctx.oid_len || !source.bytes().all(|b| b == b'0') {
             return Err(failed());
         }
         Ok(PatchIdentity {

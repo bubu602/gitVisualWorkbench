@@ -464,12 +464,41 @@ jobs:
           path: acceptance/pinned-qt-flow05/
           if-no-files-found: error
           retention-days: 30
+      - name: Isolated build-pinned native Qt FLOW06 source fixture
+        id: pinned_qt_flow06
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+        run: bash tools/pinned_qt_flow06.sh
+      - name: Upload pinned Qt FLOW06 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_flow06.outcome != 'skipped' && steps.pinned_qt_flow06.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-flow06-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/pinned-qt-flow06/
+          if-no-files-found: error
+          retention-days: 30
       - name: Prepare optional source-build visual evidence directory
         if: ${{ !cancelled() && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
         shell: bash
         run: cmake -E make_directory acceptance/source-visual
+      - name: Desktop model tests (Windows offscreen with actual installed fonts)
+        if: ${{ !cancelled() && steps.desktop_build.outcome == 'success' && runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          GITDOCK_COMMON_SOURCE_CAPTURE: ${{ (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) && format('{0}/acceptance/source-visual',github.workspace) || '' }}
+          GITDOCK_SOURCE_CAPTURE_UNIQUE: '1'
+        run: |
+          # Only this source fixture process sees the private font directory.
+          # Never export through GITHUB_ENV into package or installed app steps.
+          $ErrorActionPreference = 'Stop'
+          $env:QT_QPA_FONTDIR = & ./tools/windows_offscreen_fonts.ps1
+          if (-not $env:QT_QPA_FONTDIR -or -not (Test-Path -LiteralPath $env:QT_QPA_FONTDIR -PathType Container)) { throw 'Offscreen font setup did not produce an actual directory' }
+          ctest --test-dir build -C Release --output-on-failure --timeout 90
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Desktop model tests
-        if: ${{ !cancelled() && steps.desktop_build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.desktop_build.outcome == 'success' && runner.os != 'Windows' }}
         env:
           GITDOCK_COMMON_SOURCE_CAPTURE: ${{ (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) && format('{0}/acceptance/source-visual',github.workspace) || '' }}
           GITDOCK_SOURCE_CAPTURE_UNIQUE: '1'

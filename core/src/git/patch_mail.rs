@@ -2,7 +2,7 @@
 //! fresh private leases. Input byte payloads are explicitly selected by the UI;
 //! never interpret caller paths, execute send-email/imap-send/am, or network.
 use super::*;
-use crate::pb::{PatchExportQuery,PatchExportResult,PatchMailFile,PatchInputQuery,PatchInputResult,PatchInputMode,PatchApplyRow};
+use crate::pb::{PatchExportQuery,PatchExportResult,PatchMailFile,PatchInputQuery,PatchInputResult,PatchInputMode,PatchApplyRow,MailParseDiagnostic,MailTransferCheck as Transfer,MailParseReason as Reason};
 use sha2::{Digest,Sha256};
 const BYTES:usize=384*1024;
 const FILES:usize=9;
@@ -37,6 +37,66 @@ fn recipient_hints(mail:&[u8])->Vec<String>{
     }hints
 }
 
+// Native mailinfo is deliberately permissive (including truncated Base64
+// and invalid QP escapes with exit 0). Independently validate only a
+// declared, unambiguous top-level single-part transfer syntax; this is not
+// a general MIME tree/charset/signature attestation.
+#[derive(Clone,Copy)]
+struct TransferObservation{check:Transfer,reason:Reason,start:usize,end:usize}
+fn transfer_observation(raw:&[u8])->TransferObservation{
+    let native=TransferObservation{check:Transfer::NativeOnly,reason:Reason::Unspecified,start:0,end:0};
+    let mut at=0usize;let mut headers=0usize;let mut encoding:Option<(usize,Vec<u8>)>=None;let mut content_type:Option<Vec<u8>>=None;let mut active=0u8;let body;
+    loop{
+        if headers>=160||at>=raw.len()||at>32*1024{return native;}
+        let Some(n)=raw[at..].iter().position(|b|*b==b'\n')else{return native;};let next=at+n+1;let row=raw[at..at+n].strip_suffix(b"\r").unwrap_or(&raw[at..at+n]);
+        if row.is_empty(){body=next;break;}
+        headers+=1;
+        if row.first().is_some_and(|b|matches!(*b,b' '|b'\t')){
+            if active==1{if let Some((_,value))=encoding.as_mut(){value.push(b' ');value.extend_from_slice(&row.trim_ascii().to_ascii_lowercase());}}
+            if active==2{if let Some(value)=content_type.as_mut(){value.push(b' ');value.extend_from_slice(&row.trim_ascii().to_ascii_lowercase());}}
+        }else if let Some(colon)=row.iter().position(|b|*b==b':'){
+            let name=&row[..colon];let val=row[colon+1..].trim_ascii().to_ascii_lowercase();
+            if name.eq_ignore_ascii_case(b"content-transfer-encoding"){
+                if encoding.is_some(){return TransferObservation{reason:Reason::AmbiguousTransfer,start:at,end:next,..native};}
+                encoding=Some((at,val));active=1;
+            }else if name.eq_ignore_ascii_case(b"content-type"){
+                if content_type.is_some(){return TransferObservation{reason:Reason::AmbiguousTransfer,start:at,end:next,..native};}
+                content_type=Some(val);active=2;
+            }else{active=0;}
+        }else{active=0;}
+        at=next;
+    }
+    if content_type.as_ref().is_some_and(|v|v.starts_with(b"multipart/")){return native;}
+    let Some((_,encoding))=encoding else{return native;};
+    let enc=encoding.trim_ascii();
+    if enc==b"base64"{
+        let base=TransferObservation{check:Transfer::TopLevelBase64,..native};
+        let bad=|start,end|TransferObservation{reason:Reason::Base64Malformed,start,end,..base};
+        let mut group=[0u8;4];let mut pos=[0usize;4];let mut n=0usize;let mut padded=false;
+        for (i,b) in raw.iter().copied().enumerate().skip(body){
+            if matches!(b,b' '|b'\t'|b'\r'|b'\n'){continue;}
+            if padded{return bad(i,i+1);}
+            let value=match b{b'A'..=b'Z'=>b-b'A',b'a'..=b'z'=>b-b'a'+26,b'0'..=b'9'=>b-b'0'+52,b'+'=>62,b'/'=>63,b'='=>64,_=>return bad(i,i+1)};
+            group[n]=value;pos[n]=i;n+=1;
+            if n==4{
+                if group[0]==64||group[1]==64||group[2]==64&&(group[3]!=64||group[1]&15!=0)||group[3]==64&&group[2]!=64&&group[2]&3!=0{return bad(pos[0],pos[3]+1);}
+                padded=group[2]==64||group[3]==64;n=0;
+            }
+        }
+        if n!=0{return bad(pos[0],pos[n-1]+1);}return base;
+    }
+    if enc==b"quoted-printable"{
+        let base=TransferObservation{check:Transfer::TopLevelQuotedPrintable,..native};
+        let mut i=body;
+        while i<raw.len(){if raw[i]!=b'='{i+=1;continue;}
+            match raw.get(i+1..){Some(v)if v.starts_with(b"\r\n")=>i+=3,Some(v)if v.starts_with(b"\n")=>i+=2,
+                Some(v)if v.len()>=2&&v[0].is_ascii_hexdigit()&&v[1].is_ascii_hexdigit()=>i+=3,
+                _=>return TransferObservation{reason:Reason::QuotedPrintableMalformed,start:i,end:(i+3).min(raw.len()),..base}}
+        }return base;
+    }
+    native
+}
+struct ParsedMail{files:Vec<PatchMailFile>,diagnostic:MailParseDiagnostic}
 fn ordinary_text_patch(raw:&[u8])->bool{
     if raw.windows(b"GIT binary patch".len()).any(|w|w==b"GIT binary patch"){return false;}
     for row in raw.split(|b|*b==b'\n'){
@@ -122,21 +182,43 @@ impl Git{
         self.graph_shallow_guard(ctx,&c).await?;self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;
         Ok(result)
     }
-    async fn parse_mail(&self,dir:&Path,raw:&[u8],c:&Cancel)->Result<Vec<PatchMailFile>>{
-        let (code,meta)=self.mail_call(dir,&["mailinfo","message.output","patch.output"],Some(raw.to_vec()),c,8192).await?;
-        if code!=Some(0){return Err(failure(ErrorCode::InvalidRequest,"邮件解析失败；源文件未修改"));}
+    async fn parse_mail(&self,dir:&Path,raw:&[u8],ordinal:usize,c:&Cancel)->Result<ParsedMail>{
+        if ordinal>FILES{return Err(limited());}
+        let observation=transfer_observation(raw);let folder=format!("mail-parse-{ordinal:04}");let output=dir.join(&folder);
+        // Each mail gets a new private namespace. A native failure cannot
+        // accidentally report a previous mail's files as its recovered bytes.
+        std::fs::create_dir(&output).map_err(|_|failed())?;
+        let msg_name=format!("{folder}/message.output");let patch_name=format!("{folder}/patch.output");
+        // A bounded native warning is evidence of an incomplete extraction,
+        // not permission to trust success. Keep raw stderr private; this
+        // diagnostic path alone permits typed warning/partial reporting.
+        let args=vec!["mailinfo".to_owned(),msg_name,patch_name];
+        let (code,meta,native_warning)=self.run_child_diagnostic(self.command(Some(dir),&args),Some(raw.to_vec()),c.clone(),TIME,true,None,8192,true).await?;
+        if *c.borrow(){return Err(canceled());}let code=code.ok_or_else(failed)?;let warning=!native_warning.is_empty();
         let mut subject=String::new();let mut author=String::new();
         for row in meta.split(|b|*b==b'\n'){if let Some(v)=row.strip_prefix(b"Subject: "){subject=safe_metadata(v);}if let Some(v)=row.strip_prefix(b"Author: "){author=safe_metadata(v);}}
-        let msg=read_private(&dir.join("message.output"),BYTES)?;let patch=read_private(&dir.join("patch.output"),BYTES-msg.len())?;
-        if subject.is_empty()&&author.is_empty()&&patch.is_empty(){return Err(failure(ErrorCode::InvalidRequest,"未识别有效邮件头或补丁正文"));}
-        let hints=recipient_hints(raw);Ok(vec![PatchMailFile{name:"message.txt".into(),subject:subject.clone(),author:author.clone(),embedded_addresses:!hints.is_empty(),recipient_hints:hints.clone(),data:msg,..Default::default()},PatchMailFile{name:"patch.diff".into(),subject,author,embedded_addresses:!hints.is_empty(),recipient_hints:hints,data:patch,..Default::default()}])
+        let read=|name:&str,cap:usize|->Result<Option<Vec<u8>>>{let path=output.join(name);match std::fs::symlink_metadata(&path){
+            Ok(_)=>Ok(Some(read_private(&path,cap)?)),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(_)=>Err(failed())}};
+        let msg=read("message.output",BYTES)?;let patch=read("patch.output",BYTES-msg.as_ref().map_or(0,Vec::len))?;
+        if subject.is_empty()&&author.is_empty()&&patch.as_ref().is_none_or(Vec::is_empty){return Err(failure(ErrorCode::InvalidRequest,"未识别有效邮件头或补丁正文"));}
+        let partial=code!=0||warning||observation.reason!=Reason::Unspecified||msg.is_none()||patch.is_none();
+        let reason=if observation.reason!=Reason::Unspecified{observation.reason}else if code!=0{Reason::NativeRejected}else if warning{Reason::NativeWarning}else if partial{Reason::OutputIncomplete}else{Reason::Unspecified};
+        let diagnostic=MailParseDiagnostic{partial,native_exit_known:true,native_exit_code:code,transfer_check:observation.check as i32,reason:reason as i32,
+            range_start:observation.start as u64,range_end_exclusive:observation.end as u64,message_present:msg.is_some(),patch_present:patch.is_some(),recognized_author:author.clone(),recognized_subject:subject.clone(),native_warning_observed:warning};
+        let hints=recipient_hints(raw);let mut files=Vec::new();
+        for (name,data) in [("message.txt",msg),("patch.diff",patch)]{if let Some(data)=data{files.push(PatchMailFile{name:name.into(),subject:subject.clone(),author:author.clone(),embedded_addresses:!hints.is_empty(),recipient_hints:hints.clone(),data,status:if partial{"partial_unverified".into()}else{String::new()},..Default::default()});}}
+        Ok(ParsedMail{files,diagnostic})
     }
     pub async fn patch_input(&self,ctx:&Context,q:&PatchInputQuery,c:Cancel)->Result<PatchInputResult>{
         if q.tree_id!=ctx.repo.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
-        if q.input.is_empty()||q.input.len()>BYTES{return Err(invalid());}
+        if q.input.len()>BYTES{return Err(invalid());}
+        let mode=PatchInputMode::try_from(q.mode).map_err(|_|invalid())?;
+        if q.input.is_empty()&&!matches!(mode,PatchInputMode::PatchIdInput|PatchInputMode::PatchTrailers){return Err(invalid());}
+        if matches!(mode,PatchInputMode::PatchIdInput|PatchInputMode::PatchTrailers)&&!q.oid.is_empty(){return Err(invalid());}
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"补丁输入所属仓库已改变"));}
         super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&c)).await?;self.check_context(ctx,&q.tree_id,&c).await?;
         let private=self.private_object_view(ctx,&c).await?;let dir=private.path();
-        let mode=PatchInputMode::try_from(q.mode).map_err(|_|invalid())?;
         let mut result=PatchInputResult{tree_id:q.tree_id.clone(),mode:q.mode,oid:q.oid.clone(),input_digest:digest(&q.input),..Default::default()};
         match mode{
             PatchInputMode::PatchApplyCheck=>{
@@ -165,12 +247,13 @@ impl Git{
                 }
                 let (code,_)=self.mail_call(dir,&["read-tree",&q.oid],None,&c,256).await?;if code!=Some(0){return Err(failed());}
                 let mut files=Box::pin(self.split_mail(dir,q.input.clone(),&c)).await?;let mut halted=false;let deadline=Instant::now()+Duration::from_secs(25);
-                for file in &mut files{
+                for (ordinal,file) in files.iter_mut().enumerate(){
                     if halted{file.status="pending".into();continue;}
                     if Instant::now()>=deadline{return Err(limited());}
-                    let parsed=match Box::pin(self.parse_mail(dir,&file.data,&c)).await{Ok(v)=>v,Err(e) if e.code==ErrorCode::InvalidRequest as i32=>{file.status="parse_failed".into();halted=true;continue;},Err(e)=>return Err(e)};
-                    file.subject=parsed[1].subject.clone();file.author=parsed[1].author.clone();
-                    let patch=&parsed[1].data;if patch.is_empty(){file.status="no_patch".into();continue;}
+                    let parsed=match Box::pin(self.parse_mail(dir,&file.data,ordinal,&c)).await{Ok(v)=>v,Err(e) if e.code==ErrorCode::InvalidRequest as i32=>{file.status="parse_failed".into();halted=true;continue;},Err(e)=>return Err(e)};
+                    file.subject=parsed.diagnostic.recognized_subject.clone();file.author=parsed.diagnostic.recognized_author.clone();
+                    if parsed.diagnostic.partial{file.status="parse_failed".into();halted=true;continue;}
+                    let patch=&parsed.files.get(1).ok_or_else(failed)?.data;if patch.is_empty(){file.status="no_patch".into();continue;}
                     // Text-only application; never expand arbitrary compressed
                     // binary literal/delta payloads in the private cache.
                     if !ordinary_text_patch(patch){file.status="unsupported_patch".into();halted=true;continue;}
@@ -180,15 +263,49 @@ impl Git{
                 let (code,out)=self.mail_call(dir,&["write-tree"],None,&c,256).await?;if code!=Some(0){return Err(failed());}
                 let oid=line(&out)?;if !is_oid(&oid,ctx.oid_len){return Err(failed());}result.ephemeral_tree_oid=oid;result.files=files;result.status=if halted{"paused_private_preview"}else{"private_preview_complete"}.into();
             },
-            PatchInputMode::PatchMailParse=>{result.files=Box::pin(self.parse_mail(dir,&q.input,&c)).await?;result.status="parsed".into();},
+            PatchInputMode::PatchMailParse=>{let parsed=Box::pin(self.parse_mail(dir,&q.input,0,&c)).await?;result.status=if parsed.diagnostic.partial{"parsed_partial"}else{"parsed"}.into();result.files=parsed.files;result.mail_parse=Some(parsed.diagnostic);},
             PatchInputMode::PatchMailSplit=>{result.files=Box::pin(self.split_mail(dir,q.input.clone(),&c)).await?;result.status="split".into();},
-            PatchInputMode::PatchTrailers|PatchInputMode::PatchStripspace|PatchInputMode::PatchIdInput=>{
-                let args=match mode{PatchInputMode::PatchTrailers=>vec!["interpret-trailers","--parse"],PatchInputMode::PatchStripspace=>if q.strip_comments{vec!["stripspace","--strip-comments"]}else{vec!["stripspace"]},_=>vec!["patch-id","--stable"]};
+            PatchInputMode::PatchIdInput=>{
+                // patch-id alone can hash a bare diff header or a truncated
+                // hunk. Require independent native evidence of actual change:
+                // parsed additions/deletions/binary or structural summary
+                // (e.g. mode-only or empty-file creation/deletion/rename).
+                // Both apply invocations are output-only; never apply/check
+                // contents against the live index or worktree.
+                result.status="not_computable".into();
+                let (code,stats)=self.mail_call(dir,&["apply","--numstat","-z","--allow-empty","-"],Some(q.input.clone()),&c,OUTPUT_LIMIT).await?;
+                if code==Some(0){
+                    let files=parse_stats(&stats)?;
+                    let mut changed=files.iter().any(|f|f.binary||f.added>0||f.deleted>0);
+                    if !changed&&!files.is_empty(){
+                        let (code,summary)=self.mail_call(dir,&["apply","--summary","--allow-empty","-"],Some(q.input.clone()),&c,BYTES).await?;
+                        changed=code==Some(0)&&!summary.is_empty();
+                    }
+                    if changed{
+                        let (code,out)=self.mail_call(dir,&["patch-id","--stable"],Some(q.input.clone()),&c,BYTES).await?;
+                        if code!=Some(0){return Err(failed());}
+                        if !out.is_empty(){
+                            let text=std::str::from_utf8(&out).map_err(|_|unsupported())?;
+                            let body=text.strip_suffix('\n').ok_or_else(failed)?;
+                            for row in body.split('\n'){
+                                let (id,source)=row.split_once(' ').ok_or_else(failed)?;
+                                if !is_oid(id,ctx.oid_len)||id.bytes().all(|b|b==b'0')||!is_oid(source,ctx.oid_len){return Err(failed());}
+                            }
+                            result.preview_text=text.to_owned();result.status="ready".into();
+                        }
+                    }
+                }else if !matches!(code,Some(1)|Some(128)){return Err(failed());}
+            },
+            PatchInputMode::PatchTrailers|PatchInputMode::PatchStripspace=>{
+                let args=if mode==PatchInputMode::PatchTrailers{vec!["interpret-trailers","--parse"]}else if q.strip_comments{vec!["stripspace","--strip-comments"]}else{vec!["stripspace"]};
                 let (code,out)=self.mail_call(dir,&args,Some(q.input.clone()),&c,BYTES).await?;if code!=Some(0){return Err(failed());}
-                result.preview_text=String::from_utf8(out).map_err(|_|unsupported())?;result.status=if result.preview_text.trim().is_empty(){"empty"}else{"ready"}.into();
+                result.preview_text=String::from_utf8(out).map_err(|_|unsupported())?;
+                result.status=if result.preview_text.trim().is_empty(){if mode==PatchInputMode::PatchTrailers{"no_trailers"}else{"empty"}}else{"ready"}.into();
             },
             _=>return Err(invalid())
         }
-        self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;Ok(result)
+        self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"补丁输入所属仓库已改变"));}
+        Ok(result)
     }
 }

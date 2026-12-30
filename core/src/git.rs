@@ -67,6 +67,7 @@ mod local_inventory;
 mod ordinary_file_preflight;
 mod ordinary_untrack;
 mod ordinary_file_delete;
+mod ordinary_move;
 mod ordinary_conflict_index;
 mod ordinary_restore;
 mod ordinary_unstage;
@@ -150,6 +151,7 @@ pub struct Context {
     unborn_stage_publication:Option<Arc<std::sync::Mutex<ordinary_stage_publication::StageSession>>>,
     ordinary_stage_publication:Option<Arc<std::sync::Mutex<ordinary_stage_publication::StageSession>>>,
     ordinary_file_delete:Option<Arc<std::sync::Mutex<ordinary_file_delete::Session>>>,
+    ordinary_move:Option<Arc<std::sync::Mutex<ordinary_move::Session>>>,
     ordinary_clean:Option<Arc<std::sync::Mutex<ordinary_clean::Session>>>,
     ordinary_untrack:Option<Arc<std::sync::Mutex<ordinary_untrack::Session>>>,
     ordinary_branch:Option<Arc<ordinary_branch::Plan>>,
@@ -772,7 +774,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_historical_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_historical_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_move:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
@@ -971,10 +973,30 @@ impl Git {
     pub async fn branch_comparison(&self,ctx:&Context,q:&crate::pb::BranchComparisonQuery,cancel:Cancel)
         ->Result<crate::pb::BranchComparison>{
         let known=|oid:&str| is_oid(oid,ctx.oid_len)&&(ctx.repo.head_oid==oid||ctx.repo.branches.iter().any(|b|b.oid==oid));
-        if !known(&q.left_oid)||!known(&q.right_oid){return Err(invalid());}
+        let historical=if q.head_reflog_row==0 {
+            if !known(&q.left_oid)||!known(&q.right_oid){return Err(invalid());}
+            None
+        } else {
+            if q.head_reflog_row>200||!is_oid(&q.left_oid,ctx.oid_len)||!is_oid(&q.right_oid,ctx.oid_len){return Err(invalid());}
+            let selected=if q.left_oid==ctx.repo.head_oid{&q.right_oid}
+                else if q.right_oid==ctx.repo.head_oid{&q.left_oid}else{return Err(invalid());};
+            Some(selected)
+        };
         if ctx.repo.tree_id!=q.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
         fixed_graph::graph_layout(ctx)?;let cfg=self.draft_config(ctx,&cancel).await?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let log_query=crate::pb::RefListQuery{tree_id:q.tree_id.clone(),kind:crate::pb::RefListKind::RefListHeadReflog as i32};
+        let selected_row=|log:&crate::pb::RefList|->Result<crate::pb::RefEntry>{
+            let selected=historical.ok_or_else(invalid)?;
+            log.refs.get((q.head_reflog_row-1) as usize)
+                .filter(|row|row.oid==*selected&&row.commit_oid==*selected&&row.object_type=="commit")
+                .cloned().ok_or_else(||failure(ErrorCode::StaleContext,"所选 HEAD 日志记录已变化，请重新选择"))
+        };
+        // Native fixed HEAD reflog query only, never a user-supplied selector.
+        // Match exact row and OID before evaluating the graph and again after.
+        let original_row=if historical.is_some(){
+            Some(selected_row(&self.local_reflog(ctx,&log_query,cancel.clone()).await?)?)
+        }else{None};
         let verify_shallow=|value:Vec<u8>|->Result<()>{
             if boolean(&value)?!=ctx.repo.shallow{return Err(failure(ErrorCode::StaleContext,"仓库浅克隆边界已变化，请刷新"));}Ok(())
         };
@@ -1023,8 +1045,13 @@ impl Git {
         verify_shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         cfg.recheck(&cancel).await?;fixed_graph::graph_layout(ctx)?;
+        if let Some(original)=original_row {
+            let current=selected_row(&self.local_reflog(ctx,&log_query,cancel.clone()).await?)?;
+            if original!=current{return Err(failure(ErrorCode::StaleContext,"所选 HEAD 日志记录已变化，请重新选择"));}
+            cfg.recheck(&cancel).await?;fixed_graph::graph_layout(ctx)?;
+        }
         Ok(crate::pb::BranchComparison{tree_id:q.tree_id.clone(),left_oid:q.left_oid.clone(),right_oid:q.right_oid.clone(),
-            left_only:values[0],right_only:values[1],merge_bases:bases,shallow:ctx.repo.shallow,membership,membership_truncated})
+            left_only:values[0],right_only:values[1],merge_bases:bases,shallow:ctx.repo.shallow,membership,membership_truncated,head_reflog_row:q.head_reflog_row})
     }
 
     pub async fn prepare_history_index(&self, ctx: &mut Context, q: &crate::pb::PrepareHistoryIndex,

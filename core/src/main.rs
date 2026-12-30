@@ -44,6 +44,7 @@ fn mutation_outcome_required(action:Option<&Action>)->bool{
         Some(Action::OrdinaryUnstageLinesConfirm(q))=>q.explicitly_confirmed&&q.explicitly_recheck_selected,
         Some(Action::OrdinaryCleanBackup(q))=>q.explicitly_create_backup,
         Some(Action::OrdinaryFileDeleteBackup(q))=>q.explicitly_create_backup,
+        Some(Action::OrdinaryMoveBackup(q))=>q.explicitly_create_backup,
         Some(Action::OrdinaryFileDeleteCancel(q))=>q.explicitly_cancel,
         Some(Action::OrdinaryCleanCancel(q))=>q.explicitly_cancel,
         Some(Action::UnbornUnstageBackup(q))|Some(Action::UnbornStageBackup(q))|Some(Action::OrdinaryStagePublicationBackup(q))=>q.explicitly_create_backup&&q.explicitly_recheck_selected,
@@ -265,6 +266,9 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::OrdinaryFileDeleteBackup(q)) if git.is_some()&&ctx.is_some()=>Box::pin(git.unwrap().ordinary_file_delete_backup(&ctx.unwrap(),&q,cancel)).await.map(Reply::OrdinaryFileDeleteBackup),
         Some(Action::OrdinaryFileDeleteRecheck(q)) if git.is_some()&&ctx.is_some()=>Box::pin(git.unwrap().ordinary_file_delete_recheck(&ctx.unwrap(),&q,cancel)).await.map(Reply::OrdinaryFileDeleteRecheck),
         Some(Action::OrdinaryFileDeleteCancel(q)) if git.is_some()&&ctx.is_some()=>Box::pin(git.unwrap().ordinary_file_delete_cancel(&ctx.unwrap(),&q,cancel)).await.map(Reply::OrdinaryFileDeleteCancel),
+        Some(Action::OrdinaryMoveReview(q)) if git.is_some()&&ctx.is_some()=>{let mut c=ctx.unwrap();Box::pin(git.unwrap().ordinary_move_review(&mut c,&q,cancel)).await.map(|v|{update=Update::Repository(c);Reply::OrdinaryMoveReview(v)})},
+        Some(Action::OrdinaryMoveBackup(q)) if git.is_some()&&ctx.is_some()=>Box::pin(git.unwrap().ordinary_move_backup(&ctx.unwrap(),&q,cancel)).await.map(Reply::OrdinaryMoveBackup),
+        Some(Action::OrdinaryMoveRecheck(q)) if git.is_some()&&ctx.is_some()=>{let mut c=ctx.unwrap();Box::pin(git.unwrap().ordinary_move_recheck(&mut c,&q,cancel)).await.map(Reply::OrdinaryMoveRecheck)},
         Some(Action::OrdinaryBatchStatus(q)) if git.is_some()&&ctx.is_some()=>Box::pin(git.unwrap().ordinary_batch_status(&ctx.unwrap(),&q,cancel)).await.map(Reply::OrdinaryBatchStatus),
         Some(Action::OrdinaryCleanReview(q)) if git.is_some()&&ctx.is_some()=>{
             let mut c=ctx.unwrap();Box::pin(git.unwrap().ordinary_clean_review(&mut c,&q,cancel)).await.map(|v|{update=Update::Repository(c);Reply::OrdinaryCleanReview(v)})
@@ -1218,6 +1222,7 @@ async fn main() -> std::io::Result<()> {
                 // cancellation must not leave an earlier backed-up plan live.
                 if matches!(&r.action,Some(Action::OrdinaryConflictIndexReview(_)|Action::OrdinaryManualConflictReview(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_conflict_index();}}
                 if matches!(&r.action,Some(Action::OrdinaryFileDeleteReview(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_file_delete();}}
+                if !matches!(&r.action,Some(Action::OrdinaryMoveBackup(_)|Action::OrdinaryMoveRecheck(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_move();}}
                 if matches!(&r.action,Some(Action::OrdinaryCleanReview(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_clean();}}
                 if matches!(&r.action,Some(Action::OrdinaryUntrackReview(_))){
                     if let Some(c)=ctx.as_mut(){c.discard_ordinary_untrack();}
@@ -1250,6 +1255,7 @@ async fn main() -> std::io::Result<()> {
                 if !matches!(&r.action,Some(Action::OrdinarySameTipSwitchConfirm(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_same_tip_switch();}}
                 if !matches!(&r.action,Some(Action::OrdinaryIgnoreCreateConfirm(_)))&&!matches!(audited_unborn_action(r.action.as_ref()),Some(AuditedUnbornAction::IgnoreConfirm(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_ignore_create();}}
                 let mut worker_ctx = ctx.clone();
+                if matches!(&r.action,Some(Action::OrdinaryMoveRecheck(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_move();}}
                 // One-shot static ZIP offer; any subsequent query or failed
                 // confirmation retires the original before dispatch.
                 if let Some(c)=ctx.as_mut(){c.discard_static_export();c.discard_storage_pack_export();}
