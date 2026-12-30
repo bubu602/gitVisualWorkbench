@@ -49,7 +49,7 @@ impl Fixture{
     }
     fn plan(&self,branch:&str,format:&str,c:&Cancel)->Result<Plan>{
         let q=InitPreflightQuery{directory:self.target.to_str().unwrap().into(),branch:branch.into(),
-            object_format:format.into(),bare:false,trusted:true};
+            object_format:format.into(),bare:false,trusted:true,previous_snapshot_id:String::new()};
         validate(&q)?;
         if !self.git(self._root.path(),&["check-ref-format",&format!("refs/heads/{branch}")]).status.success(){return Err(invalid());}
         let before=observe(&self.target,c,false)?;
@@ -156,7 +156,7 @@ async fn production_preflight_validates_git_branch_and_never_creates(){
     let git=crate::git::Git::probe(f.git.to_str().unwrap(),c.clone()).await.unwrap();
     for format in ["default","sha1","sha256"]{
         let mut q=InitPreflightQuery{directory:f.target.to_str().unwrap().into(),branch:"main".into(),
-            object_format:format.into(),bare:false,trusted:true};
+            object_format:format.into(),bare:false,trusted:true,previous_snapshot_id:String::new()};
         let result=git.init_preflight(&q,c.clone()).await.unwrap();
         assert!(result.read_only&&!result.production_create_available);
         assert_eq!((result.files,result.directories,result.total_bytes),(1,1,17));

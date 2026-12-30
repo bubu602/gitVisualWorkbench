@@ -2268,7 +2268,7 @@ fn gd091_actual_damaged_mail_preserves_recovered_parts_and_halts_import_both_for
     for fmt in ["sha1","sha256"]{
         let d=workspace_fixture(fmt);let p=d.path();std::fs::write(p.join("file"),b"base\n").unwrap();git(p,&["add","file"]);git(p,&["commit","-qm","base"]);let base=oid(p);let before=snapshot(p);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
-        let query=|mode:PatchInputMode,oid:&str,input:Vec<u8>|Action::PatchInput(PatchInputQuery{tree_id:repo.tree_id.clone(),mode:mode as i32,oid:oid.into(),input,strip_comments:false});
+        let query=|mode:PatchInputMode,oid:&str,input:Vec<u8>|Action::PatchInput(PatchInputQuery{tree_id:repo.tree_id.clone(),mode:mode as i32,oid:oid.into(),input,strip_comments:false,..Default::default()});
         let head=b"From: Fixture Author <fixture@example.invalid>\nSubject: [PATCH] damaged fixture\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: base64\n\n";
         let body=b"Actual recoverable explanation\n\n---\ndiff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-base\n+changed\n";
         let encoded=encode_base64(body);let valid=[head.as_slice(),encoded.as_slice(),b"\n"].concat();let broken=[head.as_slice(),&encoded[..encoded.len()-3],b"\n"].concat();
@@ -2299,7 +2299,7 @@ fn local_patch_series_bytes_mail_parse_split_and_private_application_both_format
         assert_eq!(export.files.len(),3);assert!(export.files[0].cover);assert_eq!(export.files[1].name,"0001.patch");
         assert!(String::from_utf8_lossy(&export.files[1].data).contains("diff --git a/file b/file"));
         let bytes=export.files.iter().flat_map(|f|f.data.iter().copied()).collect::<Vec<_>>();
-        let input=|mode:PatchInputMode,oid:&str,data:Vec<u8>|Action::PatchInput(PatchInputQuery{tree_id:repo.tree_id.clone(),mode:mode as i32,oid:oid.into(),input:data,strip_comments:true});
+        let input=|mode:PatchInputMode,oid:&str,data:Vec<u8>|Action::PatchInput(PatchInputQuery{tree_id:repo.tree_id.clone(),mode:mode as i32,oid:oid.into(),input:data,strip_comments:true,..Default::default()});
         let Reply::PatchInput(split)=c.call(input(PatchInputMode::PatchMailSplit,"",bytes.clone()))else{panic!("split")};assert_eq!(split.files.len(),3);
         let Reply::PatchInput(parsed)=c.call(input(PatchInputMode::PatchMailParse,"",export.files[1].data.clone()))else{panic!("parse")};assert_eq!(parsed.files.len(),2);
         assert!(String::from_utf8_lossy(&parsed.files[1].data).contains("diff --git a/file b/file"));
@@ -2730,3 +2730,44 @@ mod patch_trailer_boundaries;
 
 #[path = "protocol/mailmap_request_boundaries.rs"]
 mod mailmap_request_boundaries;
+
+#[cfg(target_os="linux")]
+#[test]
+fn init_existing_marker_and_exact_source_recheck_both_formats(){
+    use gitdock_core::pb::{InitPreflightQuery,InitExistingOpenQuery,InitPreflightState};
+    for format in ["sha1","sha256"]{
+        let d=TempDir::new().unwrap();let dir=d.path().canonicalize().unwrap();let path=dir.to_str().unwrap().to_owned();
+        std::fs::write(dir.join("existing.txt"),b"before").unwrap();
+        let mut c=Client::new();c.hello();
+        let q=InitPreflightQuery{directory:path.clone(),branch:"main".into(),object_format:format.into(),bare:false,trusted:true,previous_snapshot_id:String::new()};
+        let before=snapshot(&dir);
+        let Reply::InitPreflight(fresh)=c.call(Action::InitPreflight(q.clone()))else{panic!("actual source preview")};
+        assert_eq!(fresh.state,InitPreflightState::InitPreflightSourceObserved as i32);assert_eq!(fresh.snapshot_id.len(),64);
+        assert!(fresh.read_only&&!fresh.production_create_available);assert_eq!(fresh.files,1);assert_unchanged(&before,&dir);
+        let recheck=InitPreflightQuery{previous_snapshot_id:fresh.snapshot_id.clone(),..q.clone()};
+        let Reply::InitPreflight(same)=c.call(Action::InitPreflight(recheck.clone()))else{panic!("same source recheck")};
+        assert_eq!(same.state,fresh.state);assert_eq!(same.snapshot_id,fresh.snapshot_id);
+        std::fs::write(dir.join("existing.txt"),b"change").unwrap();let changed=snapshot(&dir);
+        let Reply::InitPreflight(conflict)=c.call(Action::InitPreflight(recheck.clone()))else{panic!("changed source conflict")};
+        assert_eq!(conflict.state,InitPreflightState::InitPreflightTargetConflict as i32);
+        assert_eq!(conflict.directory,path);assert_eq!(conflict.previous_snapshot_id,fresh.snapshot_id);assert!(conflict.snapshot_id.is_empty()&&!conflict.production_create_available);
+        assert_unchanged(&changed,&dir);assert!(!dir.join(".git").exists());
+        git(&dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
+        git(&dir,&["add","existing.txt"]);git(&dir,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","commit","-qm","existing"]);
+        let existing_before=snapshot(&dir);
+        let Reply::InitPreflight(occupied)=c.call(Action::InitPreflight(recheck))else{panic!("new repository collision")};
+        assert_eq!(occupied.state,InitPreflightState::InitPreflightTargetConflict as i32);assert!(occupied.snapshot_id.is_empty());
+        let Reply::InitPreflight(existing)=c.call(Action::InitPreflight(q.clone()))else{panic!("direct marker observation")};
+        assert_eq!(existing.state,InitPreflightState::InitPreflightExistingDirectMarker as i32);assert_eq!(existing.observed_head,"ref: refs/heads/main");
+        assert_eq!(existing.snapshot_id.len(),64);assert!(existing.read_only&&!existing.production_create_available&&existing.entries.is_empty());
+        let open=InitExistingOpenQuery{directory:path.clone(),marker_snapshot_id:existing.snapshot_id.clone(),trusted:true};
+        assert!(matches!(c.call(Action::InitExistingOpen(InitExistingOpenQuery{trusted:false,..open.clone()})),Reply::Failure(_)));
+        let Reply::Repository(repo)=c.call(Action::InitExistingOpen(open.clone()))else{panic!("separately trusted exact direct existing repository")};
+        assert_eq!(repo.root,path);assert_eq!(repo.object_format,format);assert_eq!(repo.head_ref,"refs/heads/main");assert_unchanged(&existing_before,&dir);
+        git(&dir,&["symbolic-ref","HEAD","refs/heads/different"]);let changed_head=snapshot(&dir);
+        assert!(matches!(c.call(Action::InitExistingOpen(open)),Reply::Failure(_)));assert_unchanged(&changed_head,&dir);
+        c.close_cleanly();
+    }
+}
+#[path = "protocol/mail_split_stripspace.rs"]
+mod mail_split_stripspace;

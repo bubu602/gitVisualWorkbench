@@ -7,6 +7,7 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    InitExistingOpenQuery init_existing_open = 814;
     RebaseAbortDraftBackupQuery rebase_abort_draft_backup = 540;
     OrdinaryManualConflictReviewQuery ordinary_manual_conflict_review = 560;
     OrdinaryConflictIndexBackupQuery ordinary_manual_conflict_backup = 561;
@@ -207,6 +208,7 @@ message Request {
     OwnedRemoteResultQuery owned_remote_result_query = 460;
     OwnedProtectedReviewQuery owned_protected_review = 485;
     StorageStreamQuery storage_stream = 157;
+    StorageStreamPublishQuery storage_stream_publish = 808;
     StorageStreamInput storage_stream_import = 158;
     SelectedStreamTargetQuery selected_stream_target = 700;
     IgnoreEditorOpenQuery ignore_editor_open = 250;
@@ -335,6 +337,7 @@ message Request {
     FileHashQuery file_hash = 94;
     RefNameQuery ref_name_check = 93;
     ReplacementQuery replacements = 69;
+    ReplacementPrivateQuery replacement_private = 802;
     CommitNoteQuery commit_note = 75;
     ObjectMetadataQuery object_metadata = 50;
     BisectDraftQuery bisect_draft = 41;
@@ -672,6 +675,7 @@ message Response {
     OwnedRemotePlan owned_remote_plan = 168;
     OwnedRemoteStatus owned_remote_status = 169;
     StorageStreamResult storage_stream = 157;
+    StorageStreamPublishResult storage_stream_publish = 808;
     StorageStreamImportResult storage_stream_import = 158;
     SelectedStreamTargetReview selected_stream_target = 700;
     IgnoreEditorState ignore_editor_open = 250;
@@ -798,6 +802,7 @@ message Response {
     FileHashResult file_hash = 94;
     RefNameCheck ref_name_check = 93;
     ReplacementOverview replacements = 70;
+    ReplacementPrivateResult replacement_private = 803;
     CommitNote commit_note = 76;
     ObjectMetadata object_metadata = 51;
     BisectDraft bisect_draft = 42;
@@ -1002,6 +1007,8 @@ message RefNameCheck { string tree_id=1; string name=2; bool branch=3; bool vali
 message ReplacementQuery { string tree_id = 1; }
 message ReplacementRow { string original = 1; string replacement = 2; string original_type = 3; string replacement_type = 4; }
 message ReplacementOverview { string tree_id = 1; uint32 total = 2; repeated ReplacementRow rows = 3; }
+message ReplacementPrivateQuery { string tree_id=1; string original_oid=2; string replacement_oid=3; bool explicitly_private_only=4; }
+message ReplacementPrivateResult { ReplacementPrivateQuery selection=1; string original_type=2; string replacement_type=3; string original_raw_sha256=4; string replacement_raw_sha256=5; uint64 original_bytes=6; uint64 replacement_bytes=7; uint32 existing_mapping_count=8; string occupied_target_oid=9; bool cycle_risk=10; string status=11; string private_ref=12; string private_ref_target=13; string source_snapshot_sha256=14; bool source_unchanged=15; bool original_objects_verified=16; bool private_native_ref_verified=17; bool source_execution_allowed=18; }
 message CommitNoteQuery { string tree_id = 1; string oid = 2; }
 message CommitNote { string tree_id = 1; string oid = 2; string notes_tip = 3; string blob_oid = 4; string text = 5; bool masked = 6; }
 message ObjectMetadataQuery { string tree_id = 1; string oid = 2; }
@@ -1448,8 +1455,14 @@ message MaintenancePack {
   bool missing_pair = 5;
 }
 // Read-only preflight; there is deliberately no production initialization command.
-message InitPreflightQuery { string directory = 1; string branch = 2; string object_format = 3; bool bare = 4; bool trusted = 5; }
-message InitPreflight { string directory = 1; string branch = 2; string object_format = 3; uint32 files = 4; uint32 directories = 5; uint64 total_bytes = 6; bool read_only = 7; bool production_create_available = 8; repeated InitPreviewEntry entries = 9; bool preview_truncated = 10; }
+message InitPreflightQuery { string directory = 1; string branch = 2; string object_format = 3; bool bare = 4; bool trusted = 5; string previous_snapshot_id = 6; }
+enum InitPreflightState { INIT_PREFLIGHT_UNSPECIFIED=0; INIT_PREFLIGHT_SOURCE_OBSERVED=1; INIT_PREFLIGHT_EXISTING_DIRECT_MARKER=2; INIT_PREFLIGHT_TARGET_CONFLICT=3; }
+message InitPreflight { string directory = 1; string branch = 2; string object_format = 3; uint32 files = 4; uint32 directories = 5; uint64 total_bytes = 6; bool read_only = 7; bool production_create_available = 8; repeated InitPreviewEntry entries = 9; bool preview_truncated = 10;
+  InitPreflightState state=11; string snapshot_id=12; string previous_snapshot_id=13; string observed_head=14;
+}
+// Explicit separately trusted read-only Open, bound to an existing direct
+// marker observation, returning the ordinary Repository response only.
+message InitExistingOpenQuery { string directory=1; string marker_snapshot_id=2; bool trusted=3; }
 message InitPreviewEntry { string display_name = 1; bool directory = 2; }
 
 // Reserved write-transaction contract. The normal installed dispatcher remains
@@ -1740,7 +1753,7 @@ message PatchMailFile { string name = 1; string subject = 2; string author = 3; 
 enum PatchReceiverState { PATCH_RECEIVER_NOT_REQUESTED = 0; PATCH_RECEIVER_UNKNOWN = 1; PATCH_RECEIVER_ABSENT = 2; PATCH_RECEIVER_MISMATCH = 3; PATCH_RECEIVER_MATCH = 4; }
 message PatchExportResult { PatchExportQuery query = 1; repeated PatchMailFile files = 2; string summary = 3; string observed_remote_oid = 4; bool local_tracking_matches = 5; PatchReceiverState receiver_state = 6; string receiver_main_oid = 7; int64 receiver_observed_unix_ms = 8; }
 enum PatchInputMode { PATCH_INPUT_UNSPECIFIED = 0; PATCH_APPLY_CHECK = 1; PATCH_MAIL_PARSE = 2; PATCH_MAIL_SPLIT = 3; PATCH_TRAILERS = 4; PATCH_STRIPSPACE = 5; PATCH_ID_INPUT = 6; PATCH_MAIL_IMPORT_CHECK = 7; }
-message PatchInputQuery { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; bytes input = 4; bool strip_comments = 5; }
+message PatchInputQuery { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; bytes input = 4; bool strip_comments = 5; bool explicitly_publish_split = 6; string destination_directory = 7; repeated string expected_split_sha256 = 8; }
 message PatchApplyRow { bytes path_key = 1; string display_path = 2; uint64 added = 3; uint64 deleted = 4; bool binary = 5; bool checked = 6; }
 enum MailTransferCheck { MAIL_TRANSFER_CHECK_UNSPECIFIED = 0; MAIL_TRANSFER_CHECK_NATIVE_ONLY = 1; MAIL_TRANSFER_CHECK_TOP_LEVEL_BASE64 = 2; MAIL_TRANSFER_CHECK_TOP_LEVEL_QUOTED_PRINTABLE = 3; }
 enum MailParseReason { MAIL_PARSE_REASON_UNSPECIFIED = 0; MAIL_PARSE_REASON_BASE64_MALFORMED = 1; MAIL_PARSE_REASON_QUOTED_PRINTABLE_MALFORMED = 2; MAIL_PARSE_REASON_NATIVE_REJECTED = 3; MAIL_PARSE_REASON_AMBIGUOUS_TRANSFER = 4; MAIL_PARSE_REASON_OUTPUT_INCOMPLETE = 5; MAIL_PARSE_REASON_NATIVE_WARNING = 6; }
@@ -1751,7 +1764,10 @@ message MailParseDiagnostic {
   bool message_present = 8; bool patch_present = 9;
   string recognized_author = 10; string recognized_subject = 11; bool native_warning_observed = 12;
 }
-message PatchInputResult { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; string input_digest = 4; string status = 5; bool applicable = 6; repeated PatchMailFile files = 7; repeated PatchApplyRow rows = 8; string preview_text = 9; string ephemeral_tree_oid = 10; MailParseDiagnostic mail_parse = 11; }
+enum PatchSplitOutputState { PATCH_SPLIT_NOT_WRITTEN = 0; PATCH_SPLIT_BLOCKED = 1; PATCH_SPLIT_PUBLISHED_VERIFIED = 2; PATCH_SPLIT_PUBLISHED_UNVERIFIED = 3; }
+message PatchSplitOutputMember { string file_name = 1; string sha256 = 2; uint64 bytes = 3; PatchSplitOutputState state = 4; }
+message PatchSplitPublication { string destination_directory = 1; repeated PatchSplitOutputMember members = 2; bool source_rechecked = 3; }
+message PatchInputResult { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; string input_digest = 4; string status = 5; bool applicable = 6; repeated PatchMailFile files = 7; repeated PatchApplyRow rows = 8; string preview_text = 9; string ephemeral_tree_oid = 10; MailParseDiagnostic mail_parse = 11; PatchSplitPublication split_publication = 12; }
 message StoragePackQuery { string tree_id = 1; repeated string commit_oids = 2; }
 message StoragePackInput { string tree_id = 1; bytes pack = 2; }
 message StoragePackResult {
@@ -1945,6 +1961,16 @@ message SelectedStreamTargetReview {
 message StorageStreamResult {
   string tree_id = 1; string commit_oid = 2; bool anonymize = 3; bytes stream = 4; string sha256 = 5;
   string synthetic_ref = 6; string private_tip = 7; uint32 commits = 8; uint32 blobs = 9;
+  bytes export_plan_id = 10;
+}
+message StorageStreamPublishQuery {
+  string tree_id = 1; bytes export_plan_id = 2; string destination_path = 3;
+  string expected_sha256 = 4; uint64 expected_bytes = 5; bool explicitly_publish_local = 6;
+}
+message StorageStreamPublishResult {
+  string tree_id = 1; bytes export_plan_id = 2;
+  string sha256 = 3; uint64 bytes = 4; bool destination_created = 5;
+  bool published_verified = 6; bool source_snapshot_rechecked = 7;
 }
 message StorageStreamImportResult {
   string tree_id = 1; string sha256 = 2; string synthetic_ref = 3; string private_tip = 4;

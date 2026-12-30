@@ -3,7 +3,7 @@
 namespace {
 constexpr qsizetype storageStreamLimit=384*1024;
 QByteArray readStorageStreamFile(const QString &input){
-    if(input.isEmpty()||!QDir::isAbsolutePath(input))return {};
+    if(input.isEmpty()||!QDir::isAbsolutePath(input)||!input.endsWith(".stream",Qt::CaseSensitive))return {};
     QFileInfo info(input);if(!info.isFile()||info.isSymLink()||info.size()<13||info.size()>storageStreamLimit)return {};
     const auto canonical=info.canonicalFilePath();if(canonical.isEmpty())return {};
     QFile file(canonical);if(!file.open(QIODevice::ReadOnly)||file.read(13)!="feature done\n"||!file.seek(0))return {};
@@ -26,7 +26,7 @@ void MainWindow::prepareStorageStream(){
     if(!fullStorageOid(oid->text(),len)){setStatus(tr("请提供完整小写提交对象标识"));return;}
     leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_storage_stream();v->set_tree_id(tree);v->set_commit_oid(utf8(oid->text()));v->set_anonymize(anonymous->isChecked());queue({Kind::StorageStream,std::move(q)});
 }
-void MainWindow::showStorageStream(const gitdock::v1::StorageStreamResult &stream){
+void MainWindow::showStorageStream(const gitdock::v1::StorageStreamResult &stream,quint64 receiptRequest){
     const QByteArray bytes(stream.stream().data(),qsizetype(stream.stream().size()));
     const bool ok=!bytes.isEmpty()&&bytes.size()<=storageStreamLimit&&maintenanceDigest(bytes)==qs(stream.sha256());
     QDialog dialog(this);dialog.setWindowTitle(tr("导出历史流（本地）"));dialog.resize(920,490);
@@ -40,11 +40,32 @@ void MainWindow::showStorageStream(const gitdock::v1::StorageStreamResult &strea
     auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);r->addWidget(label(tr("独立导入读回 / 内容"),"section"));
     r->addWidget(label(tr("替代分支：%1\n私有读回提交：%2\n实际提交数：%3；blob 记录：%4；原始流 %5 字节").arg(qs(stream.synthetic_ref()),qs(stream.private_tip())).arg(stream.commits()).arg(stream.blobs()).arg(bytes.size())));
     auto *status=label(ok?tr("已在独立空目标完成格式受限与实际读回校验；尚未公布本机文件。"):tr("流摘要校验失败，禁止输出。"));
-    status->setObjectName("storageStreamStatus");r->addWidget(status);
+    status->setObjectName("storageStreamStatus");status->setWordWrap(true);r->addWidget(status);
     auto *write=button(tr("保存历史流（新文件）"));write->setObjectName("storageStreamWrite");r->addWidget(write);write->setEnabled(ok);
+#ifdef Q_OS_LINUX
+    const auto gen=generation_;
+    auto *consent=new QCheckBox(tr("确认仅向所选本机目录新建此已核验历史流"));consent->setObjectName("storageStreamPublishConsent");r->insertWidget(r->count()-1,consent);
+    const bool ready=ok&&stream.export_plan_id().size()==32;
+    auto update=[&]{write->setEnabled(ready&&consent->isChecked()&&QDir::isAbsolutePath(dir->text())&&QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$").match(id->text()).hasMatch());};
+    connect(dir,&QLineEdit::textChanged,&dialog,[&]{consent->setChecked(false);update();});connect(id,&QLineEdit::textChanged,&dialog,[&]{consent->setChecked(false);update();});connect(consent,&QCheckBox::toggled,&dialog,[&]{update();});update();
+    if(!ready)status->setText(tr("缺少受保护本机输出计划；不允许保存。"));
+    connect(write,&QPushButton::clicked,&dialog,[&]{if(write->isEnabled())dialog.accept();});
+#else
+    Q_UNUSED(receiptRequest);
     connect(write,&QPushButton::clicked,&dialog,[&]{if(!ok||!hasRepo_||repo_.tree_id()!=stream.tree_id())return;
-        status->setText(publishMaintenanceFile(dir->text(),id->text(),"gitdock-stream-",".stream",bytes,{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())},storageStreamLimit).message);});
-    auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
+        const auto result=publishMaintenanceFile(dir->text(),id->text(),"gitdock-stream-",".stream",bytes,{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())},storageStreamLimit);
+        status->setText(result.message+(result.complete?QString():tr("\n不完整或未核验的产物不得作为有效迁移源；不要自动重试。")));});
+#endif
+    auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    const auto answer=dialog.exec();
+#ifdef Q_OS_LINUX
+    if(answer==QDialog::Accepted&&ready&&consent->isChecked()&&write->isEnabled()&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==stream.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request q;auto *v=q.mutable_storage_stream_publish();v->set_tree_id(stream.tree_id());v->set_export_plan_id(stream.export_plan_id());v->set_destination_path(utf8(QDir(dir->text()).filePath("gitdock-stream-"+id->text()+".stream")));v->set_expected_sha256(stream.sha256());v->set_expected_bytes(bytes.size());v->set_explicitly_publish_local(true);queue({Kind::StorageStreamPublish,std::move(q)});
+    }else if(stream.export_plan_id().size()==32)retireScopedReadReceipt(receiptRequest);
+#else
+    Q_UNUSED(answer);
+#endif
+
 }
 void MainWindow::prepareStorageStreamImport(){
     if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();

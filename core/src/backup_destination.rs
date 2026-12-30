@@ -102,8 +102,8 @@ mod native{
         }Ok(())
     }
     #[derive(Clone,Copy,PartialEq,Eq)]
-    enum OutputKind{Backup,StaticZip,Pack,Index}
-    impl OutputKind{fn suffix(self)->&'static str{match self{Self::Backup=>".gda",Self::StaticZip=>".zip",Self::Pack=>".pack",Self::Index=>".idx"}}}
+    enum OutputKind{Backup,StaticZip,Pack,Index,Stream,NumberedMail}
+    impl OutputKind{fn suffix(self)->&'static str{match self{Self::Backup=>".gda",Self::StaticZip=>".zip",Self::Pack=>".pack",Self::Index=>".idx",Self::Stream=>".stream",Self::NumberedMail=>".eml"}}}
     pub(crate) struct Destination {parent:PathBuf,leaf:String,dir:Dir,id:Id,excluded:Vec<(PathBuf,Id,u64)>,kind:OutputKind}
     impl Destination{
         pub(crate) fn prepare(path:&str,roots:&[PathBuf],c:&Cancel)->Result<Self>{
@@ -127,6 +127,48 @@ mod native{
         #[cfg(not(target_os="linux"))]
         pub(crate) fn prepare_storage_artifact(_:&str,_:&[PathBuf],_:&Cancel,_:&str,_:bool)->Result<Self>{Err(invalid())}
         pub(crate) fn recheck_storage_artifact(&self,c:&Cancel)->Result<()>{if !matches!(self.kind,OutputKind::Pack|OutputKind::Index){return Err(invalid());}self.recheck(c,true)}
+        #[cfg(target_os="linux")]
+        pub(crate) fn prepare_stream(path:&str,roots:&[PathBuf],c:&Cancel)->Result<Self>{
+            let name=Path::new(path).file_name().and_then(|v|v.to_str()).and_then(|v|v.strip_prefix("gitdock-stream-")).and_then(|v|v.strip_suffix(".stream")).ok_or_else(invalid)?;
+            if name.is_empty()||name.len()>48||!name.as_bytes()[0].is_ascii_alphanumeric()||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b"_-".contains(&b)){return Err(invalid());}
+            Self::prepare_kind(path,roots,c,OutputKind::Stream)
+        }
+        #[cfg(not(target_os="linux"))]
+        pub(crate) fn prepare_stream(_:&str,_:&[PathBuf],_:&Cancel)->Result<Self>{Err(invalid())}
+        #[cfg(target_os="linux")]
+        pub(crate) fn publish_stream(&self,private:&Path,expected:&[u8],c:&Cancel,before_link:impl FnOnce()->Result<()>)->Result<Published>{
+            if self.kind!=OutputKind::Stream||expected.is_empty()||expected.len()>384*1024{return Err(invalid());}
+            self.publish_checked(private,c,|file,_|{let mut raw=Vec::new();file.take(expected.len()as u64+1).read_to_end(&mut raw).map_err(|_|failed())?;if raw!=expected{return Err(failed());}Ok(())},before_link)
+        }
+        #[cfg(not(target_os="linux"))]
+        pub(crate) fn publish_stream(&self,_:&Path,_:&[u8],_:&Cancel,_:impl FnOnce()->Result<()>)->Result<Published>{Err(invalid())}
+        #[cfg(target_os="linux")]
+        pub(crate) fn prepare_numbered_mail(path:&str,roots:&[PathBuf],c:&Cancel,ordinal:usize)->Result<Self>{
+            if !(1..=9).contains(&ordinal)||Path::new(path).file_name().and_then(|s|s.to_str())!=Some(format!("{ordinal:04}.eml").as_str()){return Err(invalid());}
+            Self::prepare_kind(path,roots,c,OutputKind::NumberedMail)
+        }
+        #[cfg(not(target_os="linux"))]
+        pub(crate) fn prepare_numbered_mail(_:&str,_:&[PathBuf],_:&Cancel,_:usize)->Result<Self>{Err(invalid())}
+        pub(crate) fn same_mail_parent(&self,other:&Self)->bool{
+            self.kind==OutputKind::NumberedMail&&other.kind==OutputKind::NumberedMail&&self.parent==other.parent&&self.id==other.id&&self.excluded==other.excluded
+        }
+        pub(crate) fn recheck_numbered_mail(&self,c:&Cancel)->Result<()>{if self.kind!=OutputKind::NumberedMail{return Err(invalid());}self.recheck(c,true)}
+        #[cfg(target_os="linux")]
+        pub(crate) fn publish_numbered_mail(&self,private:&Path,expected:&[u8],c:&Cancel,before_link:impl FnOnce()->Result<()>)->Result<Published>{
+            if self.kind!=OutputKind::NumberedMail||expected.is_empty()||expected.len()>384*1024{return Err(invalid());}
+            self.publish_checked(private,c,|file,_|{
+                let mut bytes=Vec::new();file.take(expected.len()as u64+1).read_to_end(&mut bytes).map_err(|_|failed())?;if bytes!=expected{return Err(failed());}Ok(())
+            },before_link)
+        }
+        #[cfg(not(target_os="linux"))]
+        pub(crate) fn publish_numbered_mail(&self,_:&Path,_:&[u8],_:&Cancel,_:impl FnOnce()->Result<()>)->Result<Published>{Err(invalid())}
+        pub(crate) fn verify_numbered_mail(&self,expected:&[u8],c:&Cancel)->Result<()>{
+            if self.kind!=OutputKind::NumberedMail||expected.is_empty()||expected.len()>384*1024{return Err(invalid());}
+            self.recheck(c,false)?;check_published_name(&self.dir,&self.leaf)?;
+            let (file,id,size)=read_file(&self.dir,&self.leaf)?;safe_file_mode(&file)?;if size!=expected.len()as u64{return Err(changed());}
+            let mut bytes=Vec::new();file.take(size+1).read_to_end(&mut bytes).map_err(|_|failed())?;if bytes!=expected{return Err(changed());}
+            self.recheck(c,false)?;check_file(&self.dir,&self.leaf,id,size,1)?;Ok(())
+        }
         fn prepare_kind(path:&str,roots:&[PathBuf],c:&Cancel,kind:OutputKind)->Result<Self>{
             let path=Path::new(path);let (parent,leaf,dir,id)=canonical_parent(path,kind.suffix())?;
             if kind==OutputKind::StaticZip{
@@ -147,7 +189,7 @@ mod native{
                 if id==rid||id.0==rid.0&&mount!=rm{return Err(invalid());}
                 excluded.push((root,rid,rm));
             }
-            check_unoccupied(&dir,&leaf,c).map_err(|e|if matches!(kind,OutputKind::Pack|OutputKind::Index){failure(ErrorCode::InvalidRequest,"目标同名或无法确认空闲；保留原文件，请另选输出标识或目录")}else{e})?;check_parent(&parent,&dir,id)?;
+            check_unoccupied(&dir,&leaf,c).map_err(|e|if matches!(kind,OutputKind::Pack|OutputKind::Index|OutputKind::Stream){failure(ErrorCode::InvalidRequest,"目标同名或无法确认空闲；保留原文件，请另选输出标识或目录")}else{e})?;check_parent(&parent,&dir,id)?;
             if fs2::available_space(&parent).map_err(|_|invalid())?<MAX+32*1024*1024{return Err(invalid());}
             Ok(Self{parent,leaf,dir,id,excluded,kind})
         }
@@ -197,7 +239,7 @@ mod native{
             let input=File::open(private).map_err(|_|failed())?;
             let size=input.metadata().map_err(|_|failed())?.len();if size==0||size>MAX{return Err(invalid());}
             let mut nonce=[0;16];File::open("/dev/urandom").map_err(|_|failed())?.read_exact(&mut nonce).map_err(|_|failed())?;
-            let pending=format!(".gitdock-pending-{}{}",hex(&nonce),self.kind.suffix());
+            let pending=format!(".gitdock-pending-{}{}",hex(&nonce),if self.kind==OutputKind::Stream{".incomplete"}else{self.kind.suffix()});
             let mut opt=OpenOptions::new();opt.read(true).write(true).create_new(true).follow(FollowSymlinks::No).mode(0o600).custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);
             let mut f=self.dir.open_with(&pending,&opt).map_err(|_|invalid())?.into_std();
             let md=f.metadata().map_err(|_|failed())?;let identity=file_id(&md);
@@ -210,7 +252,7 @@ mod native{
                 f.seek(SeekFrom::Start(0)).map_err(|_|failed())?;
                 verify(f.try_clone().map_err(|_|failed())?,false)?;
                 self.recheck(c,true)?;safe_file_mode(&f)?;check_file(&self.dir,&pending,identity,size,1)?;
-                before_link()?;self.recheck(c,true)?;if *c.borrow(){return Err(failure(ErrorCode::Canceled,"本机输出已取消"));}
+                before_link()?;if *c.borrow(){return Err(failure(ErrorCode::Canceled,"本机输出已取消，未公布新文件"));}self.recheck(c,true)?;if *c.borrow(){return Err(failure(ErrorCode::Canceled,"本机输出已取消，未公布新文件"));}
                 // The only irreversible step. Never replace an existing name.
                 self.dir.hard_link(&pending,&self.dir,&self.leaf).map_err(|_|invalid())?;
                 // Once the final name exists, finish the bounded readback even
@@ -281,7 +323,14 @@ pub(crate) struct Destination;
 impl Destination{
     pub(crate) fn prepare(_: &str,_:&[PathBuf],_:&Cancel)->Result<Self>{Err(unsupported())}
     pub(crate) fn publish(&self,_:&Path,_:VerifiedContent,_:&Cancel)->Result<Published>{Err(unsupported())}
+    pub(crate) fn prepare_numbered_mail(_:&str,_:&[PathBuf],_:&Cancel,_:usize)->Result<Self>{Err(unsupported())}
+    pub(crate) fn same_mail_parent(&self,_:&Self)->bool{false}
+    pub(crate) fn recheck_numbered_mail(&self,_:&Cancel)->Result<()>{Err(unsupported())}
+    pub(crate) fn publish_numbered_mail(&self,_:&Path,_:&[u8],_:&Cancel,_:impl FnOnce()->Result<()>)->Result<Published>{Err(unsupported())}
+    pub(crate) fn verify_numbered_mail(&self,_:&[u8],_:&Cancel)->Result<()>{Err(unsupported())}
     pub(crate) fn prepare_static_zip(_: &str,_:&[PathBuf],_:&Cancel)->Result<Self>{Err(unsupported())}
+    pub(crate) fn prepare_stream(_: &str,_:&[PathBuf],_:&Cancel)->Result<Self>{Err(unsupported())}
+    pub(crate) fn publish_stream(&self,_:&Path,_:&[u8],_:&Cancel,_:impl FnOnce()->Result<()>)->Result<Published>{Err(unsupported())}
     pub(crate) fn prepare_storage_artifact(_:&str,_:&[PathBuf],_:&Cancel,_:&str,_:bool)->Result<Self>{Err(unsupported())}
     pub(crate) fn recheck_storage_artifact(&self,_:&Cancel)->Result<()>{Err(unsupported())}
     pub(crate) fn verify_storage_artifact(&self,_:&[u8],_:&Cancel)->Result<()>{Err(unsupported())}
@@ -300,6 +349,46 @@ impl Selected{
 #[cfg(all(test,unix))]
 mod tests{
     use super::*;
+    #[cfg(target_os="linux")]
+    #[test]
+    fn stream_canceled_after_staged_readback_never_publishes_migration_name(){
+        let source=tempfile::tempdir().unwrap();let out=tempfile::tempdir().unwrap();
+        let parent=out.path().canonicalize().unwrap();let final_path=parent.join("gitdock-stream-cancel.stream");
+        let private=source.path().join("private.stream");
+        // Actual bounded payload write/read/fsync reaches the before-link
+        // boundary. Cancel there deterministically, not through a fake error.
+        let bytes=b"feature done\nblob\nmark :1\ndata 3\nhi\n";
+        std::fs::write(&private,bytes).unwrap();
+        let (tx,c)=tokio::sync::watch::channel(false);
+        let dest=Destination::prepare_stream(final_path.to_str().unwrap(),&[source.path().canonicalize().unwrap()],&c).unwrap();
+        let result=dest.publish_stream(&private,bytes,&c,||{
+            let names=std::fs::read_dir(&parent).unwrap().collect::<std::result::Result<Vec<_>,_>>().unwrap();
+            assert_eq!(names.len(),1);assert_eq!(names[0].path().extension().and_then(|s|s.to_str()),Some("incomplete"));
+            assert_eq!(std::fs::read(names[0].path()).unwrap(),bytes);assert!(!final_path.exists());
+            tx.send(true).unwrap();Ok(())
+        });
+        assert!(matches!(result,Err(f) if f.code==ErrorCode::Canceled as i32));assert!(!final_path.exists());
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(),0);
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn numbered_mail_existing_capability_retains_first_after_late_second_collision(){
+        let source=tempfile::tempdir().unwrap();let d=tempfile::tempdir().unwrap();let parent=d.path().canonicalize().unwrap();
+        let first=parent.join("0001.eml");let second=parent.join("0002.eml");
+        let a=source.path().join("first");let b=source.path().join("second");
+        std::fs::write(&a,b"first native candidate").unwrap();std::fs::write(&b,b"second native candidate").unwrap();
+        let (_tx,c)=tokio::sync::watch::channel(false);let roots=[source.path().to_path_buf()];
+        let one=Destination::prepare_numbered_mail(first.to_str().unwrap(),&roots,&c,1).unwrap();
+        let two=Destination::prepare_numbered_mail(second.to_str().unwrap(),&roots,&c,2).unwrap();assert!(one.same_mail_parent(&two));
+        let receipt=one.publish_numbered_mail(&a,b"first native candidate",&c,||two.recheck_numbered_mail(&c)).unwrap();assert!(receipt.verified);
+        // Simulate another writer after the second file's private bytes
+        // were verified but before its irreversible link publication.
+        assert!(two.publish_numbered_mail(&b,b"second native candidate",&c,||{
+            std::fs::write(&second,b"late existing file").unwrap();Ok(())
+        }).is_err());
+        one.verify_numbered_mail(b"first native candidate",&c).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(),b"first native candidate");assert_eq!(std::fs::read(&second).unwrap(),b"late existing file");assert_eq!(std::fs::read_dir(parent).unwrap().count(),2);
+    }
     #[test]
     fn destination_late_occupation_never_consumes_or_replaces_existing_file(){
         let source=tempfile::tempdir().unwrap();let out=tempfile::tempdir().unwrap();

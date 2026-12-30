@@ -71,6 +71,8 @@
 namespace {
 QString qs(const std::string &s) { return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size())); }
 std::string utf8(const QString &s) { auto b = s.toUtf8(); return {b.constData(), static_cast<size_t>(b.size())}; }
+bool exactSplitPublication(const gitdock::v1::PatchInputResult &,const gitdock::v1::PatchInputQuery &);
+QString splitPublicationSummary(const gitdock::v1::PatchSplitPublication &);
 bool exactStoragePackReceipt(const gitdock::v1::StoragePackPublishResult &v,const gitdock::v1::StoragePackPublishQuery &q){
     if(!v.complete()||!v.source_snapshot_rechecked()||v.tree_id()!=q.tree_id()||v.export_plan_id()!=q.export_plan_id()||v.pack_id()!=q.pack_id()||!q.explicitly_publish_local()||!(q.publish_pack()||q.publish_index()))return false;
     auto exact=[&](const gitdock::v1::StoragePackMemberReceipt &p,bool index){const auto expectedName=std::string("gitdock-pack-")+q.file_id()+"-"+q.pack_id()+(index?".idx":".pack");const auto &digest=index?q.expected_index_sha256():q.expected_pack_sha256();const auto size=index?q.expected_index_bytes():q.expected_pack_bytes();return p.created()&&p.verified()&&p.file_name()==expectedName&&p.sha256()==digest&&p.bytes()==size&&size>0&&size<=(index?192u:384u)*1024u&&QRegularExpression("^[0-9a-f]{64}$").match(QString::fromStdString(digest)).hasMatch();};
@@ -1529,7 +1531,7 @@ void MainWindow::showInitForm(){
     if(git.isEmpty()){setStatus(tr("未找到可信 Git；无法预检。"));return;}
     QMessageBox trust(QMessageBox::Question,tr("确认只读预检"),
         tr("读取所选目录的有限文件内容，检查变更与覆盖风险，不显示内容、不创建仓库。\n目录：%1\nGit：%2").arg(visiblePath(path->text()),visiblePath(git)),QMessageBox::Yes|QMessageBox::Cancel,this);
-    trust.setTextFormat(Qt::PlainText);trust.setDefaultButton(QMessageBox::Cancel);
+    trust.setObjectName("initPreflightConsent");trust.setTextFormat(Qt::PlainText);trust.setDefaultButton(QMessageBox::Cancel);
     if(trust.exec()!=QMessageBox::Yes||active_)return;
     gitdock::v1::Request request;auto *q=request.mutable_init_preflight();
     q->set_directory(utf8(path->text()));q->set_branch(utf8(branch->text()));q->set_object_format(utf8(format->currentData().toString()));
@@ -1541,16 +1543,36 @@ void MainWindow::showInitForm(){
     }
 }
 void MainWindow::showInitPreflight(const gitdock::v1::InitPreflight &r){
-    setStatus(tr("已完成只读初始化预检；未创建仓库。"));
-    QDialog dialog(this);dialog.setWindowTitle(tr("初始化预检 · 只读"));
+    using namespace gitdock::v1;
+    const bool existing=r.state()==INIT_PREFLIGHT_EXISTING_DIRECT_MARKER,conflict=r.state()==INIT_PREFLIGHT_TARGET_CONFLICT;
+    const auto gen=generation_;const auto selected=qs(r.directory());
+    const auto validSeal=[](const std::string &s){return s.size()==64&&s.find_first_not_of("0123456789abcdef")==std::string::npos;};
+    const bool fresh=r.state()==INIT_PREFLIGHT_SOURCE_OBSERVED;
+    if(!QDir::isAbsolutePath(selected)||(!fresh&&!existing&&!conflict)||
+       (conflict?(!validSeal(r.previous_snapshot_id())||!r.snapshot_id().empty()):!validSeal(r.snapshot_id()))||
+       (existing?(!r.previous_snapshot_id().empty()||r.observed_head().empty()||r.observed_head().size()>1024):!r.observed_head().empty())||
+       ((existing||conflict)&&(r.entries_size()||r.files()||r.directories()||r.total_bytes()||r.preview_truncated()))||
+       (fresh&&!r.previous_snapshot_id().empty()&&r.previous_snapshot_id()!=r.snapshot_id())){
+        offline(tr("初始化预检证据不一致；没有创建仓库。"));return;
+    }
+    setStatus(existing?tr("目标已有直接仓库标记；禁止重新初始化。"):conflict?tr("目标已变化或无法重新核对；阻止覆盖。"):tr("已完成只读初始化预检；未创建仓库。"));
+    QDialog dialog(this);dialog.setWindowTitle(existing?tr("已有仓库 · 初始化已阻止"):conflict?tr("初始化目标冲突 · 未修改"):tr("初始化预检 · 只读"));
     auto *outer=column(&dialog);
     auto *body=new QHBoxLayout;outer->addLayout(body);
     auto *left=new QVBoxLayout;body->addLayout(left,1);
     left->addWidget(label(tr("仓库位置"),"section"));
-    left->addWidget(label(tr("目录：%1").arg(visiblePath(qs(r.directory())))));
-    left->addWidget(label(tr("初始分支：%1").arg(qs(r.branch()))));
-    left->addWidget(label(tr("对象格式：%1").arg(qs(r.object_format()))));
-    left->addWidget(label(tr("%1 文件、%2 子目录，%3 字节；未修改").arg(r.files()).arg(r.directories()).arg(r.total_bytes()),"info"));
+    auto *target=label(tr("目录：%1").arg(visiblePath(selected)),"initObservedDirectory");target->setAccessibleDescription(selected);left->addWidget(target);
+    left->addWidget(label(tr("拟初始化分支：%1").arg(qs(r.branch()))));
+    left->addWidget(label(tr("拟初始化对象格式：%1").arg(qs(r.object_format()))));
+    if(existing){
+        auto *observed=label(tr("已观察直接 .git/HEAD：\n%1").arg(qs(r.observed_head())),"initObservedExistingHead");observed->setAccessibleDescription(qs(r.observed_head()));left->addWidget(observed);
+        left->addWidget(label(tr("已独立观察 .git、HEAD、objects、refs 的直接目录/文件身份。现有仓库的实际对象格式及引用须单独可信打开后核验；不会重新初始化。"),"info"));
+    }else if(conflict){
+        left->addWidget(label(tr("冲突目标：原观察已失效；目录内容、身份或仓库标记变化，或无法安全重新读取。禁止覆盖，也不会删除任何现有文件。"),"initConflictState"));
+    }else{
+        left->addWidget(label(tr("%1 文件、%2 子目录，%3 字节；未修改").arg(r.files()).arg(r.directories()).arg(r.total_bytes()),"info"));
+        if(!r.previous_snapshot_id().empty())left->addWidget(label(tr("重新核对与原只读观察一致；不是写入许可证。"),"initRecheckedState"));
+    }
     left->addWidget(label(tr("生产初始化未通过安全验收，不提供写入授权"),"info"));
     left->addStretch();
     auto *right=new QVBoxLayout;body->addLayout(right,1);
@@ -1562,14 +1584,29 @@ void MainWindow::showInitPreflight(const gitdock::v1::InitPreflight &r){
     auto row=[&](int i,const QString &name,const QString &type,const QString &effect){
         table->setItem(i,0,new QTableWidgetItem(name));table->setItem(i,1,new QTableWidgetItem(type));table->setItem(i,2,new QTableWidgetItem(effect));
     };
-    row(0,".git",tr("仓库目录"),tr("未创建（写入已阻止）"));
+    if(existing)row(0,".git",tr("已有直接仓库标记"),tr("保留（禁止重新初始化）"));
+    else if(conflict)row(0,visiblePath(selected),tr("冲突目标目录"),tr("保留（禁止覆盖或清理）"));
+    else row(0,".git",tr("仓库目录"),tr("未创建（写入已阻止）"));
     for(int i=0;i<r.entries_size();++i){
         const auto &e=r.entries(i);row(i+1,visiblePath(qs(e.display_name())),e.directory()?tr("已有目录"):tr("已有文件"),tr("保留"));
     }
     right->addWidget(table);
     if(r.preview_truncated())right->addWidget(label(tr("仅显示前 100 个一级项目；上方统计为本次完整有界扫描。"),"info"));
-    auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);
-    dialog.resize(920,460);dialog.exec();
+    auto *actions=new QHBoxLayout;outer->addLayout(actions);actions->addStretch();int next=0;
+    if(existing){auto *open=button(tr("打开现有仓库"),true);open->setObjectName("initOpenExistingVerified");actions->addWidget(open);connect(open,&QPushButton::clicked,&dialog,[&]{next=1;dialog.accept();});}
+    if(fresh){auto *recheck=button(tr("重新核对原目标（只读）"));recheck->setObjectName("initRecheckSnapshot");actions->addWidget(recheck);connect(recheck,&QPushButton::clicked,&dialog,[&]{next=2;dialog.accept();});}
+    auto *close=button(tr("关闭"));close->setObjectName("initPreviewClose");actions->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    dialog.resize(920,460);
+    if(dialog.exec()!=QDialog::Accepted||active_||!handshaken_||generation_!=gen||pages_->currentWidget()!=recentPage_)return;
+    if(next==2){
+        Request req;auto *q=req.mutable_init_preflight();q->set_directory(r.directory());q->set_branch(r.branch());q->set_object_format(r.object_format());q->set_trusted(true);q->set_previous_snapshot_id(r.snapshot_id());
+        queue({Kind::InitPreflight,std::move(req)});
+    }else if(next==1){
+        QMessageBox trust(QMessageBox::Warning,tr("确认打开现有仓库"),tr("只读打开已观察的直接仓库目录；Git 将读取其本地配置。\n目录：%1\nGit：%2\n若目录或标记变化，停止；不打开祖先或其他仓库，不重新初始化。").arg(visiblePath(selected),visiblePath(observedGitPath_)),QMessageBox::Yes|QMessageBox::Cancel,this);
+        trust.setObjectName("initExistingOpenConsent");trust.setTextFormat(Qt::PlainText);trust.setDefaultButton(QMessageBox::Cancel);
+        if(trust.exec()!=QMessageBox::Yes||active_||generation_!=gen||pages_->currentWidget()!=recentPage_)return;
+        relocateFrom_.clear();openTrusted(selected,qs(r.snapshot_id()));
+    }
 }
 void MainWindow::chooseDirectory() {
     const auto dir=QFileDialog::getExistingDirectory(this,tr("选择 Git 仓库目录"),authorizedPath_);
@@ -1617,7 +1654,7 @@ void MainWindow::beginHello() {
     gitdock::v1::Request request;auto *h=request.mutable_hello();h->set_major(1);h->set_git_executable(utf8(gitPath_));
     queue({Kind::Hello,std::move(request)});
 }
-void MainWindow::openTrusted(const QString &path) {
+void MainWindow::openTrusted(const QString &path,const QString &initMarkerSeal) {
     componentIntegrityReports_.clear();componentModules_.reset();componentModulePath_.clear();
     unbornStageAuditedHook_=false;ordinaryIgnoreAuditedHook_=false;
     ordinaryUnstageLinesReview_.Clear();ordinaryUnstageLinesBackup_.Clear();ordinaryUnstageLinesConfirmed_=false;
@@ -1634,7 +1671,9 @@ void MainWindow::openTrusted(const QString &path) {
     setHeaderIdentity(repoName_,tr("正在打开…"));setHeaderIdentity(branchName_,QStringLiteral("—"));
     pages_->setCurrentWidget(recentPage_);
     authorizedPath_=path;
-    gitdock::v1::Request r;auto *o=r.mutable_open();o->set_directory(utf8(path));o->set_trusted(true);
+    gitdock::v1::Request r;
+    if(initMarkerSeal.isEmpty()){auto *o=r.mutable_open();o->set_directory(utf8(path));o->set_trusted(true);}
+    else{auto *o=r.mutable_init_existing_open();o->set_directory(utf8(path));o->set_marker_snapshot_id(utf8(initMarkerSeal));o->set_trusted(true);}
     queue({Kind::Open,std::move(r)});
 }
 // The visible job retains its original typed selector for all existing
@@ -1735,7 +1774,9 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         (kind==Kind::OrdinaryCleanCancel&&completedRequest.ordinary_clean_cancel().explicitly_cancel())||
         (kind==Kind::DurableRestoreTarget&&completedRequest.durable_restore_target().execute()&&completedRequest.durable_restore_target().explicitly_selected())||
         (kind==Kind::StorageStaticExport&&completedRequest.storage_static_export().explicitly_publish_local())||
+        (kind==Kind::StorageStreamPublish&&completedRequest.storage_stream_publish().explicitly_publish_local())||
         (kind==Kind::StoragePackPublish&&completedRequest.storage_pack_publish().explicitly_publish_local())||
+        (kind==Kind::PatchInput&&completedRequest.patch_input().explicitly_publish_split())||
         (kind==Kind::DurableBackupExport&&completedRequest.durable_backup_export().explicitly_selected())||
         (kind==Kind::OrdinaryUntrackBackup&&completedRequest.ordinary_untrack_backup().explicitly_create_backup())||
         (kind==Kind::OrdinaryUntrackConfirm&&completedRequest.ordinary_untrack_confirm().explicitly_confirmed())||
@@ -1820,9 +1861,19 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                     staleMutationNotice=tr("原本机静态元数据 ZIP 已实际发布并读回；不会重放。\n目标：%1").arg(visiblePath(qs(input.destination_path())));
             }
         }
+        if(!staleMatched&&(kind==Kind::StorageStreamPublish&&q.storage_stream_publish().explicitly_publish_local())){staleMatched=true;
+            const auto &input=q.storage_stream_publish();staleMutationNotice=uncertain+tr("\n原历史流目标：%1；不得作为已核验迁移源。").arg(visiblePath(qs(input.destination_path())));
+            if(boundGeneration&&r.has_failure()&&r.failure().code()==gitdock::v1::CANCELED)staleMutationNotice=tr("历史流输出已在公布前取消；不完整候选不得作为有效迁移源。不会重放。");
+            if(boundGeneration&&r.has_storage_stream_publish()){const auto &v=r.storage_stream_publish();if(v.tree_id()==input.tree_id()&&v.export_plan_id()==input.export_plan_id()&&v.destination_created()&&v.published_verified()&&v.source_snapshot_rechecked()&&v.sha256()==input.expected_sha256()&&v.bytes()==input.expected_bytes()&&v.bytes()>0&&v.bytes()<=384*1024)
+                staleMutationNotice=tr("原本机历史流已读回核验；不会重放。\n目标：%1").arg(visiblePath(qs(input.destination_path())));}
+        }
         if(!staleMatched&&(kind==Kind::StoragePackPublish&&q.storage_pack_publish().explicitly_publish_local())){staleMatched=true;
             const auto &input=q.storage_pack_publish();staleMutationNotice=uncertain+tr("\n原本机包输出目录：%1").arg(visiblePath(qs(input.destination_directory())));
             if(boundGeneration&&r.has_storage_pack_publish()&&exactStoragePackReceipt(r.storage_pack_publish(),input))staleMutationNotice=tr("原本机对象包输出已独立读回核验；不会重放。\n目标：%1").arg(visiblePath(qs(input.destination_directory())));
+        }
+        if(!staleMatched&&(kind==Kind::PatchInput&&q.patch_input().explicitly_publish_split())){staleMatched=true;
+            const auto &input=q.patch_input();staleMutationNotice=uncertain+tr("\n原拆分邮件另存目录：%1").arg(visiblePath(qs(input.destination_directory())));
+            if(boundGeneration&&r.has_patch_input()&&exactSplitPublication(r.patch_input(),input))staleMutationNotice=splitPublicationSummary(r.patch_input().split_publication())+tr("\n原另存目录：%1；不会重放。").arg(visiblePath(qs(input.destination_directory())));
         }
         if(!staleMatched&&kind==Kind::OrdinaryMoveBackup){staleMatched=true;staleMutationNotice=uncertain+tr("\n原私有移动备份，请核对保管目录；没有源移动。");}
         if(!staleMatched&&(kind==Kind::OrdinaryFileDeleteBackup&&q.ordinary_file_delete_backup().explicitly_create_backup())){staleMatched=true;
@@ -2240,6 +2291,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         bool responseMatched=false;
         if(r.has_failure()) {responseMatched=true;
             setStatus(qs(r.failure().message()));
+            if(kind==Kind::StorageStreamPublish)setStatus(qs(r.failure().message())+tr("\n未完成本次有效迁移流输出；任何不完整候选不得使用。"));
             if(kind==Kind::AdvancedLog&&hasRepo_&&finished.request.advanced_log().tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_&&!terminalDialogOpen_)
                 showTerminalSessions(finished.request.advanced_log().session_id());
             if(kind==Kind::LinkedStageGuard&&hasRepo_&&finished.request.linked_stage_guard().tree_id()==repo_.tree_id()){
@@ -2732,7 +2784,14 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             if(pages_->currentWidget()==historyPage_)showMigrationWeb(r.migration_web());
         }
         if(!responseMatched&&(kind==Kind::StorageStream&&r.has_storage_stream()&&r.storage_stream().tree_id()==repo_.tree_id()&&r.storage_stream().tree_id()==finished.request.storage_stream().tree_id()&&r.storage_stream().commit_oid()==finished.request.storage_stream().commit_oid()&&r.storage_stream().anonymize()==finished.request.storage_stream().anonymize())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_)showStorageStream(r.storage_stream());
+            if(pages_->currentWidget()==historyPage_)showStorageStream(r.storage_stream(),r.request_id());else if(r.storage_stream().export_plan_id().size()==32)retireScopedReadReceipt(r.request_id());
+        }
+        if(!responseMatched&&(kind==Kind::StorageStreamPublish&&r.has_storage_stream_publish()&&r.storage_stream_publish().tree_id()==finished.request.storage_stream_publish().tree_id()&&r.storage_stream_publish().export_plan_id()==finished.request.storage_stream_publish().export_plan_id())){responseMatched=true;
+            const auto &v=r.storage_stream_publish();const auto &q=finished.request.storage_stream_publish();
+            const bool done=v.destination_created()&&v.published_verified()&&v.source_snapshot_rechecked()&&v.bytes()==q.expected_bytes()&&v.sha256()==q.expected_sha256()&&v.bytes()>0&&v.bytes()<=384*1024&&QRegularExpression("^[0-9a-f]{64}$").match(qs(v.sha256())).hasMatch();
+            QDialog report(this);report.setWindowTitle(tr("GD-140 · 历史流输出结果"));report.resize(880,510);auto *layout=column(&report);
+            auto *status=label(done?tr("已生成本机历史流并独立读回校验：%1\nSHA-256: %2\n%3 字节；源对象及引用再次核验不变。").arg(visiblePath(qs(q.destination_path())),qs(v.sha256())).arg(v.bytes()):tr("文件可能已产生，但完整读回或源快照未确认；不得作为已核验迁移源，不自动删除或重试。\n%1").arg(visiblePath(qs(q.destination_path()))));
+            status->setTextFormat(Qt::PlainText);status->setWordWrap(true);status->setObjectName("storageStreamPublishResult");layout->addWidget(status);layout->addStretch();auto *close=button(tr("关闭"));layout->addWidget(close);connect(close,&QPushButton::clicked,&report,&QDialog::reject);report.exec();
         }
         if(!responseMatched&&(kind==Kind::StorageStreamImport&&r.has_storage_stream_import()&&r.storage_stream_import().tree_id()==repo_.tree_id()&&r.storage_stream_import().tree_id()==finished.request.storage_stream_import().tree_id())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showStorageStreamImport(r.storage_stream_import(),finished.request.storage_stream_import());
@@ -3342,9 +3401,36 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                 }
                 table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->horizontalHeader()->setStretchLastSection(true);auto *split=new QSplitter(Qt::Horizontal);split->setObjectName("replacementMappingSplit");split->addWidget(table);
                 auto *checks=new QWidget;auto *cl=column(checks,14);cl->addWidget(label(tr("所选现有映射"),"section"));auto *original=label(tr("尚未选择映射"),"info");original->setObjectName("replacementSelectedOriginal");original->setMinimumHeight(78);cl->addWidget(original);auto *replacement=label(tr("尚未选择映射"),"info");replacement->setObjectName("replacementSelectedTarget");replacement->setMinimumHeight(78);cl->addWidget(replacement);auto *status=label(tr("选择实际观察行后检查类型。"),"info");status->setObjectName("replacementSelectedStatus");status->setMinimumHeight(76);cl->addWidget(status);
-                auto *make=blocked(tr("创建或覆盖替换引用（未开放）"));make->setObjectName("replacementWriteBlocked");cl->addWidget(make);cl->addStretch();split->addWidget(checks);split->setSizes({760,370});split->setStretchFactor(0,1);l->addWidget(split,1);
+                auto *make=blocked(tr("创建或覆盖替换引用（未开放）"));make->setObjectName("replacementWriteBlocked");cl->addWidget(make);
+                cl->addWidget(label(tr("首次映射 · 私有原生预演"),"section"));
+                auto *from=new QLineEdit(checks);from->setObjectName("replacementOriginalOid");from->setPlaceholderText(tr("原对象完整 ID"));from->setText(detailOid_);cl->addWidget(from);
+                auto *to=new QLineEdit(checks);to->setObjectName("replacementTargetOid");to->setPlaceholderText(tr("替代对象完整 ID"));cl->addWidget(to);
+                auto *privateOnly=new QCheckBox(tr("仅预演：复制对象到独立私有仓库，不创建来源引用"),checks);cl->addWidget(privateOnly);
+                auto *review=button(tr("核验类型并实际预演私有映射"));review->setObjectName("replacementPrivatePreview");cl->addWidget(review);
+                const auto width=int(repo_.head_oid().size());const auto validId=[width](const QString &s){return (width==40||width==64)&&s.size()==width&&QRegularExpression(QStringLiteral("^[0-9a-f]+$")).match(s).hasMatch()&&s!=QString(width,'0');};
+                auto refresh=[&]{review->setEnabled(validId(from->text())&&validId(to->text())&&privateOnly->isChecked());};
+                connect(from,&QLineEdit::textChanged,&dialog,[&]{refresh();});connect(to,&QLineEdit::textChanged,&dialog,[&]{refresh();});connect(privateOnly,&QCheckBox::toggled,&dialog,[&]{refresh();});refresh();
+                gitdock::v1::Request privateRequest;
+                connect(review,&QPushButton::clicked,&dialog,[&]{if(!review->isEnabled())return;auto *q=privateRequest.mutable_replacement_private();q->set_tree_id(repo_.tree_id());q->set_original_oid(from->text().toStdString());q->set_replacement_oid(to->text().toStdString());q->set_explicitly_private_only(true);dialog.accept();});
+                cl->addStretch();split->addWidget(checks);split->setSizes({760,370});split->setStretchFactor(0,1);l->addWidget(split,1);
                 connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{const int i=table->currentRow();if(i<0||i>=v.rows_size()||table->selectedItems().isEmpty()){original->setText(tr("尚未选择映射"));replacement->setText(tr("尚未选择映射"));status->setText(tr("选择实际观察行后检查类型。"));return;}const auto &row=v.rows(i);original->setText(tr("原始对象：%1\n类型：%2").arg(qs(row.original()),qs(row.original_type())));replacement->setText(tr("替代对象：%1\n类型：%2").arg(qs(row.replacement()),qs(row.replacement_type())));status->setText(row.original_type().empty()||row.replacement_type().empty()?tr("对象缺失；不可写入。"):row.original_type()!=row.replacement_type()?tr("类型不匹配；不能默认应用。此处未验证循环风险。") :tr("已观察类型一致；已有映射，未验证覆盖、循环与引用影响。"));});
                 auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
+                if(privateRequest.has_replacement_private()&&privateRequest.replacement_private().tree_id()==repo_.tree_id())queue({Kind::ReplacementPrivate,std::move(privateRequest)});
+            }
+        }
+        if(!responseMatched&&kind==Kind::ReplacementPrivate&&r.has_replacement_private()){
+            const auto &v=r.replacement_private();const auto &q=finished.request.replacement_private();
+            if(v.has_selection()&&v.selection().tree_id()==repo_.tree_id()&&v.selection().tree_id()==q.tree_id()&&v.selection().original_oid()==q.original_oid()&&v.selection().replacement_oid()==q.replacement_oid()&&v.selection().explicitly_private_only()&&v.source_unchanged()&&!v.source_execution_allowed()&&v.source_snapshot_sha256().size()==64){
+                const bool positive=v.status()=="private_only"&&v.private_native_ref_verified()&&v.original_objects_verified()&&v.existing_mapping_count()==0&&!v.cycle_risk()&&v.original_type()==v.replacement_type()&&v.private_ref()=="refs/replace/"+q.original_oid()&&v.private_ref_target()==q.replacement_oid();
+                const bool refusal=(v.status()=="occupied"||v.status()=="cycle"||v.status()=="missing"||v.status()=="type_mismatch"||v.status()=="existing_mappings")&&!v.private_native_ref_verified()&&v.private_ref().empty()&&v.private_ref_target().empty();
+                if(positive||refusal){responseMatched=true;QDialog dialog(this);dialog.setWindowTitle(tr("对象替换 · 私有原生复核"));dialog.resize(820,520);auto *l=column(&dialog);
+                    const QString status=positive?tr("私有映射已实际创建并回读；来源仓库完全未变。"):v.status()=="occupied"?tr("已有选定映射；禁止覆盖。"):v.status()=="cycle"?tr("检测到循环风险；未创建映射。"):v.status()=="missing"?tr("对象缺失；未创建映射。"):v.status()=="type_mismatch"?tr("类型不一致；未创建映射。"):tr("已存在其他映射；仅支持首次私有预演。");
+                    l->addWidget(label(status,"title"));auto *proof=label(tr("原对象：%1\n原类型：%2 / %3 字节\n原始内容 SHA-256：%4\n替代对象：%5\n替代类型：%6 / %7 字节\n替代内容 SHA-256：%8\n现有映射：%9")
+                        .arg(qs(q.original_oid()),qs(v.original_type())).arg(v.original_bytes()).arg(qs(v.original_raw_sha256()),qs(q.replacement_oid()),qs(v.replacement_type())).arg(v.replacement_bytes()).arg(qs(v.replacement_raw_sha256())).arg(v.existing_mapping_count()),"info");proof->setTextFormat(Qt::PlainText);proof->setWordWrap(true);l->addWidget(proof);
+                    auto *mapping=label(positive?tr("私有引用：%1\n目标：%2").arg(qs(v.private_ref()),qs(v.private_ref_target())):tr("已有目标：%1").arg(qs(v.occupied_target_oid())),"info");mapping->setTextFormat(Qt::PlainText);mapping->setWordWrap(true);l->addWidget(mapping);
+                    l->addWidget(label(tr("不会在来源仓库创建、覆盖或应用映射。私有仓库已释放；不能作为持久化执行计划。"),"info"));
+                    auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
+                }
             }
         }
         if(!responseMatched&&(kind==Kind::CommitNote&&r.has_commit_note()&&r.commit_note().tree_id()==repo_.tree_id()&&
@@ -3415,10 +3501,17 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                   r.init_preflight().directory()==finished.request.init_preflight().directory() &&
                   r.init_preflight().branch()==finished.request.init_preflight().branch() &&
                   r.init_preflight().object_format()==finished.request.init_preflight().object_format() &&
+                  r.init_preflight().previous_snapshot_id()==finished.request.init_preflight().previous_snapshot_id() &&
                   r.init_preflight().read_only()&&!r.init_preflight().production_create_available()&&r.init_preflight().entries_size()<=100)){responseMatched=true;
-            if(pages_->currentWidget()==recentPage_)showInitPreflight(r.init_preflight());
+            if(!cancellationRequested&&pages_->currentWidget()==recentPage_)showInitPreflight(r.init_preflight());
         }
         if(!responseMatched&&(kind==Kind::Open && r.has_repository())) {responseMatched=true;
+            if(finished.request.has_init_existing_open()){
+                const auto &q=finished.request.init_existing_open();
+                if(r.repository().bare()||r.repository().root()!=q.directory()||qs(q.directory())!=authorizedPath_||qs(r.repository().git_dir())!=QDir(authorizedPath_).filePath(".git")||r.repository().common_dir()!=r.repository().git_dir()){
+                    offline(tr("已观察的直接仓库打开结果不一致；没有更新最近列表。"));return;
+                }
+            }
             if(!relocateFrom_.isEmpty()){
                 const auto selected=QFileInfo(qs(finished.request.open().directory())).canonicalFilePath();
                 const auto root=QFileInfo(qs(r.repository().root())).canonicalFilePath();

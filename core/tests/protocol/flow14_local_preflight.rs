@@ -23,7 +23,7 @@ fn flow14_fixed_patch_mail_private_stream_and_occupied_preview_both_formats(){
         assert!(v.files[1].data.windows(b"diff --git a/focus.txt b/focus.txt".len()).any(|s|s==b"diff --git a/focus.txt b/focus.txt"));
         let mbox=v.files.iter().flat_map(|f|f.data.iter().copied()).collect::<Vec<_>>();
         assert_unchanged(&before,p);
-        let patch_input=|mode:PatchInputMode,oid:&str,input:Vec<u8>|Action::PatchInput(PatchInputQuery{tree_id:repo.tree_id.clone(),mode:mode as i32,oid:oid.into(),input,strip_comments:false});
+        let patch_input=|mode:PatchInputMode,oid:&str,input:Vec<u8>|Action::PatchInput(PatchInputQuery{tree_id:repo.tree_id.clone(),mode:mode as i32,oid:oid.into(),input,strip_comments:false,..Default::default()});
         let Reply::PatchInput(split)=c.call(patch_input(PatchInputMode::PatchMailSplit,"",mbox.clone()))else{panic!("actual split")};
         assert_eq!(split.files.len(),3);assert_eq!(split.input_digest,format!("{:x}",Sha256::digest(&mbox)));
         let Reply::PatchInput(parsed)=c.call(patch_input(PatchInputMode::PatchMailParse,"",v.files[1].data.clone()))else{panic!("actual parse")};

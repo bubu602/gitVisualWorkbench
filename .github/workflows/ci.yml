@@ -361,9 +361,16 @@ jobs:
                       migration_target_readiness:: rebase_abort:: flow07_reset_restore:: flow03_auth_protection:: flow05:: \
                       flow11_merge_revert:: advanced_log::flow12_ flow13:: flow14_local_preflight:: flow15_shared_repository_ \
                       storage_daemon_selected_local_listener_observation migration_quilt_cvs_web_actual_preflight internal_components:: \
-                      history_c_ gd147_private_metadata_matches_independent_native_catalog_both_formats; do
+                      history_c_ gd147_private_metadata_matches_independent_native_catalog_both_formats \
+                      bisect_explicit_dirty_start_observes_exact_index_without_starting_both_formats \
+                      mailmap_request_boundaries:: ordinary_batch_status:: \
+                      replacements::actual_first_replacement_private_ref_readback_raw_objects_source_unchanged_both_formats \
+                      init_existing_marker_and_exact_source_recheck_both_formats mail_split_stripspace:: \
+                      maintenance::storage_stream_export_import_real_protocol_both_formats; do
             run_native "$case" --test protocol "$case"
           done
+          run_native stream-output-cancellation --lib stream_canceled_after_staged_readback_never_publishes_migration_name
+          run_native numbered-mail-late-collision --lib numbered_mail_existing_capability_retains_first_after_late_second_collision
           if (( failures != 0 )); then
             echo "::error::Pinned native groups failed: $failures"
             exit 1
@@ -492,6 +499,21 @@ jobs:
         with:
           name: GitDock-pinned-qt-flow07-source-${{ matrix.os }}-${{ github.run_attempt }}
           path: acceptance/pinned-qt-flow07/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Isolated build-pinned native Qt FLOW08 source fixture
+        id: pinned_qt_flow08
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+        run: bash tools/pinned_qt_flow08.sh
+      - name: Upload pinned Qt FLOW08 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_flow08.outcome != 'skipped' && steps.pinned_qt_flow08.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-flow08-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/pinned-qt-flow08/
           if-no-files-found: error
           retention-days: 30
       - name: Prepare optional source-build visual evidence directory

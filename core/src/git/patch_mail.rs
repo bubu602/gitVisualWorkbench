@@ -2,7 +2,7 @@
 //! fresh private leases. Input byte payloads are explicitly selected by the UI;
 //! never interpret caller paths, execute send-email/imap-send/am, or network.
 use super::*;
-use crate::pb::{PatchExportQuery,PatchExportResult,PatchMailFile,PatchInputQuery,PatchInputResult,PatchInputMode,PatchApplyRow,PatchReceiverState,MailParseDiagnostic,MailTransferCheck as Transfer,MailParseReason as Reason};
+use crate::pb::{PatchExportQuery,PatchExportResult,PatchMailFile,PatchInputQuery,PatchInputResult,PatchInputMode,PatchApplyRow,PatchReceiverState,PatchSplitOutputState,PatchSplitOutputMember,PatchSplitPublication,MailParseDiagnostic,MailTransferCheck as Transfer,MailParseReason as Reason};
 use sha2::{Digest,Sha256};
 const BYTES:usize=384*1024;
 const FILES:usize=9;
@@ -262,12 +262,67 @@ impl Git{
         for (name,data) in [("message.txt",msg),("patch.diff",patch)]{if let Some(data)=data{files.push(PatchMailFile{name:name.into(),subject:subject.clone(),author:author.clone(),embedded_addresses:!hints.is_empty(),recipient_hints:hints.clone(),data,status:if partial{"partial_unverified".into()}else{String::new()},..Default::default()});}}
         Ok(ParsedMail{files,diagnostic})
     }
+    fn publish_split_members(&self,ctx:&Context,q:&PatchInputQuery,private:&Path,files:&[PatchMailFile],identity:[(u64,u64);3],c:&Cancel)->Result<PatchSplitPublication>{
+        use crate::backup_destination::Destination;
+        use PatchSplitOutputState as State;
+        let mut receipt=PatchSplitPublication{destination_directory:q.destination_directory.clone(),..Default::default()};
+        let roots=[PathBuf::from(&ctx.repo.root),PathBuf::from(&ctx.repo.git_dir),PathBuf::from(&ctx.repo.common_dir)];
+        let parent=Path::new(&q.destination_directory);
+        for (i,f) in files.iter().enumerate(){
+            let name=format!("{:04}.eml",i+1);if f.name!=name||f.data.is_empty(){return Err(failed());}
+            receipt.members.push(PatchSplitOutputMember{file_name:name,sha256:digest(&f.data),bytes:f.data.len() as u64,..Default::default()});
+        }
+        // Every sibling prepared with the existing protected destination
+        // capability before publishing any file. This inherits canonical,
+        // source/mount/ancestor, owner-mode and case-alias occupancy checks.
+        let mut destinations:Vec<Option<Destination>>=Vec::new();let mut blocked=false;
+        for (i,f) in files.iter().enumerate(){
+            let path=parent.join(&f.name);let path=path.to_str().ok_or_else(invalid)?;
+            match Destination::prepare_numbered_mail(path,&roots,c,i+1){
+                Ok(d)=>destinations.push(Some(d)),Err(_)=>{blocked=true;destinations.push(None);receipt.members[i].state=State::PatchSplitBlocked as i32;}
+            }
+        }
+        if blocked{return Ok(receipt);}
+        let destinations=destinations.into_iter().collect::<Option<Vec<_>>>().ok_or_else(failed)?;
+        if destinations.iter().any(|d|!destinations[0].same_mail_parent(d)){
+            receipt.members[0].state=State::PatchSplitBlocked as i32;return Ok(receipt);
+        }
+        let source_gate=||->Result<()>{
+            if *c.borrow(){return Err(canceled());}
+            if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"拆分源仓库已变化"));}
+            super::fixed_graph::graph_layout(ctx)
+        };
+        for (i,(dest,f)) in destinations.iter().zip(files).enumerate(){
+            let actual=private.join("mail-parts").join(format!("{:04}",i+1));
+            let attempt=dest.publish_numbered_mail(&actual,&f.data,c,||{
+                source_gate()?;for next in &destinations[i+1..]{next.recheck_numbered_mail(c)?;}Ok(())
+            });
+            match attempt{
+                Ok(p) if p.verified&&p.sha256==receipt.members[i].sha256&&p.bytes==receipt.members[i].bytes=>receipt.members[i].state=State::PatchSplitPublishedVerified as i32,
+                Ok(_)=>{receipt.members[i].state=State::PatchSplitPublishedUnverified as i32;break;},
+                Err(_)=>{receipt.members[i].state=State::PatchSplitBlocked as i32;break;},
+            }
+        }
+        // Earlier output might have been altered while a later sibling was
+        // processed. Downgrade only, never write/retry/delete a final name.
+        for (i,d) in destinations.iter().enumerate(){
+            if receipt.members[i].state==State::PatchSplitPublishedVerified as i32&&d.verify_numbered_mail(&files[i].data,c).is_err(){
+                receipt.members[i].state=State::PatchSplitPublishedUnverified as i32;
+            }
+        }
+        Ok(receipt)
+    }
     pub async fn patch_input(&self,ctx:&Context,q:&PatchInputQuery,c:Cancel)->Result<PatchInputResult>{
         if q.tree_id!=ctx.repo.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
         if q.input.len()>BYTES{return Err(invalid());}
         let mode=PatchInputMode::try_from(q.mode).map_err(|_|invalid())?;
-        if q.input.is_empty()&&!matches!(mode,PatchInputMode::PatchIdInput|PatchInputMode::PatchTrailers){return Err(invalid());}
-        if matches!(mode,PatchInputMode::PatchIdInput|PatchInputMode::PatchTrailers)&&!q.oid.is_empty(){return Err(invalid());}
+        if q.explicitly_publish_split{
+            if mode!=PatchInputMode::PatchMailSplit||!q.oid.is_empty()||q.destination_directory.is_empty()||q.expected_split_sha256.is_empty()||q.expected_split_sha256.len()>FILES||q.expected_split_sha256.iter().any(|v|!is_oid(v,64)){return Err(invalid());}
+            #[cfg(not(target_os="linux"))]
+            return Err(failure(ErrorCode::Unsupported,"当前平台未核验严格编号邮件输出，只支持拆分预览"));
+        }else if !q.destination_directory.is_empty()||!q.expected_split_sha256.is_empty(){return Err(invalid());}
+        if q.input.is_empty()&&!matches!(mode,PatchInputMode::PatchIdInput|PatchInputMode::PatchTrailers|PatchInputMode::PatchStripspace){return Err(invalid());}
+        if matches!(mode,PatchInputMode::PatchIdInput|PatchInputMode::PatchTrailers|PatchInputMode::PatchStripspace)&&!q.oid.is_empty(){return Err(invalid());}
         let identity=preview_context_identity(ctx)?;
         if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"补丁输入所属仓库已改变"));}
         super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&c)).await?;self.check_context(ctx,&q.tree_id,&c).await?;
@@ -317,7 +372,21 @@ impl Git{
                 let oid=line(&out)?;if !is_oid(&oid,ctx.oid_len){return Err(failed());}result.ephemeral_tree_oid=oid;result.files=files;result.status=if halted{"paused_private_preview"}else{"private_preview_complete"}.into();
             },
             PatchInputMode::PatchMailParse=>{let parsed=Box::pin(self.parse_mail(dir,&q.input,0,&c)).await?;result.status=if parsed.diagnostic.partial{"parsed_partial"}else{"parsed"}.into();result.files=parsed.files;result.mail_parse=Some(parsed.diagnostic);},
-            PatchInputMode::PatchMailSplit=>{result.files=Box::pin(self.split_mail(dir,q.input.clone(),&c)).await?;result.status="split".into();},
+            PatchInputMode::PatchMailSplit=>{
+                let files=Box::pin(self.split_mail(dir,q.input.clone(),&c)).await?;
+                if q.explicitly_publish_split{
+                    if files.len()!=q.expected_split_sha256.len()||files.iter().zip(&q.expected_split_sha256).any(|(f,h)|digest(&f.data)!=*h){return Err(failure(ErrorCode::StaleContext,"实际邮件拆分字节与先前复核清单不一致；未公布文件"));}
+                    cfg.recheck(&c).await?;self.check_context(ctx,&q.tree_id,&c).await?;super::fixed_graph::graph_layout(ctx)?;
+                    if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"拆分源仓库已变化"));}
+                    let mut receipt=self.publish_split_members(ctx,q,dir,&files,identity,&c)?;
+                    // Once an output may exist, never replace its authoritative
+                    // receipt with a generic canceled/stale error.
+                    receipt.source_rechecked=cfg.recheck(&c).await.is_ok()&&self.check_context(ctx,&q.tree_id,&c).await.is_ok()&&
+                        super::fixed_graph::graph_layout(ctx).is_ok()&&preview_context_identity(ctx).ok()==Some(identity);
+                    result.split_publication=Some(receipt);result.status="split_publication".into();return Ok(result);
+                }
+                result.files=files;result.status="split".into();
+            },
             PatchInputMode::PatchIdInput=>{
                 // patch-id alone can hash a bare diff header or a truncated
                 // hunk. Require independent native evidence of actual change:
@@ -353,7 +422,7 @@ impl Git{
                 let args=if mode==PatchInputMode::PatchTrailers{vec!["interpret-trailers","--parse"]}else if q.strip_comments{vec!["stripspace","--strip-comments"]}else{vec!["stripspace"]};
                 let (code,out)=self.mail_call(dir,&args,Some(q.input.clone()),&c,BYTES).await?;if code!=Some(0){return Err(failed());}
                 result.preview_text=String::from_utf8(out).map_err(|_|unsupported())?;
-                result.status=if result.preview_text.trim().is_empty(){if mode==PatchInputMode::PatchTrailers{"no_trailers"}else{"empty"}}else{"ready"}.into();
+                result.status=if result.preview_text.trim().is_empty(){if mode==PatchInputMode::PatchTrailers{"no_trailers"}else{"empty_normalized"}}else{"ready"}.into();
             },
             _=>return Err(invalid())
         }

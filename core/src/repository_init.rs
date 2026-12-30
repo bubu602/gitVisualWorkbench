@@ -1,7 +1,7 @@
 //! GD-012: read-only bounded initialization preflight. Real mutation adapter
 //! is compiled only into Linux tests, and owns an isolated fixture root.
 //! A snapshot is NOT production write authorization or a filesystem lock.
-use crate::{git::{self, Cancel}, pb::{ErrorCode,Failure,InitPreflight,InitPreflightQuery}};
+use crate::{git::{self, Cancel}, pb::{ErrorCode,Failure,InitPreflight,InitPreflightQuery,InitPreflightState}};
 type Result<T> = std::result::Result<T, Failure>;
 
 fn invalid() -> Failure {git::failure(ErrorCode::InvalidRequest,"初始化参数无效")}
@@ -18,6 +18,7 @@ pub(crate) fn validate(q:&InitPreflightQuery)->Result<()> {
         q.branch.eq_ignore_ascii_case("HEAD") || q.branch.to_ascii_lowercase().starts_with("refs/") ||
         !q.branch.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-/".contains(&b)) ||
         !matches!(q.object_format.as_str(),"default"|"sha1"|"sha256") {return Err(invalid());}
+    if !q.previous_snapshot_id.is_empty()&&!git::is_oid(&q.previous_snapshot_id,64){return Err(invalid());}
     if q.bare{return Err(blocked());}
     Ok(())
 }
@@ -25,10 +26,43 @@ pub(crate) fn inspect(q:&InitPreflightQuery,cancel:&Cancel)->Result<InitPrefligh
     validate(q)?;
     #[cfg(target_os="linux")]
     {
-        let seal=linux::observe(std::path::Path::new(&q.directory),cancel,false)?;
-        Ok(InitPreflight{directory:q.directory.clone(),branch:q.branch.clone(),object_format:q.object_format.clone(),
-            files:seal.files, directories:seal.directories, total_bytes:seal.bytes,
-            read_only:true, production_create_available:false,entries:seal.preview,preview_truncated:seal.preview_truncated})
+        let path=std::path::Path::new(&q.directory);
+        let mut result=InitPreflight{directory:q.directory.clone(),branch:q.branch.clone(),object_format:q.object_format.clone(),
+            read_only:true,production_create_available:false,previous_snapshot_id:q.previous_snapshot_id.clone(),..Default::default()};
+        if q.previous_snapshot_id.is_empty(){
+            if let Some(marker)=linux::existing_direct(path,cancel)?{
+                result.state=InitPreflightState::InitPreflightExistingDirectMarker as i32;
+                result.snapshot_id=marker.token;result.observed_head=marker.head;
+                return Ok(result);
+            }
+        }
+        let seal=match linux::observe(path,cancel,false){
+            Ok(v)=>v,
+            Err(e) if !q.previous_snapshot_id.is_empty()&&e.code!=ErrorCode::Canceled as i32=>{
+                result.state=InitPreflightState::InitPreflightTargetConflict as i32;return Ok(result);
+            },
+            Err(e)=>return Err(e),
+        };
+        let token=seal.token(q);
+        if !q.previous_snapshot_id.is_empty()&&q.previous_snapshot_id!=token{
+            result.state=InitPreflightState::InitPreflightTargetConflict as i32;return Ok(result);
+        }
+        result.state=InitPreflightState::InitPreflightSourceObserved as i32;
+        result.snapshot_id=token;result.files=seal.files;result.directories=seal.directories;result.total_bytes=seal.bytes;
+        result.entries=seal.preview;result.preview_truncated=seal.preview_truncated;
+        Ok(result)
+    }
+    #[cfg(not(target_os="linux"))]
+    {let _=cancel;Err(blocked())}
+}
+
+pub(crate) fn verify_existing_marker(directory:&str,token:&str,cancel:&Cancel)->Result<()>{
+    if !std::path::Path::new(directory).is_absolute()||directory.len()>4096||!git::is_oid(token,64){return Err(invalid());}
+    #[cfg(target_os="linux")]
+    {
+        let observed=linux::existing_direct(std::path::Path::new(directory),cancel)?.ok_or_else(stale)?;
+        if observed.token!=token{return Err(stale());}
+        Ok(())
     }
     #[cfg(not(target_os="linux"))]
     {let _=cancel;Err(blocked())}
@@ -71,6 +105,52 @@ mod linux{
     pub(super) struct Seal{pub files:u32,pub directories:u32,pub bytes:u64,seal:[u8;32],root:Id,chain:[u8;32],pub preview:Vec<crate::pb::InitPreviewEntry>,pub preview_truncated:bool}
     impl PartialEq for Seal{fn eq(&self,o:&Self)->bool{self.seal==o.seal&&self.root==o.root&&self.chain==o.chain&&self.files==o.files&&self.directories==o.directories&&self.bytes==o.bytes}}
     impl Eq for Seal{}
+    impl Seal{pub(super) fn token(&self,q:&InitPreflightQuery)->String{
+        let mut digest=Sha256::new();hash(&mut digest,b"gitdock/init-source-observation/v2");hash(&mut digest,&self.seal);
+        hash(&mut digest,q.directory.as_bytes());hash(&mut digest,q.branch.as_bytes());hash(&mut digest,q.object_format.as_bytes());
+        format!("{:x}",digest.finalize())
+    }}
+    #[derive(PartialEq,Eq)]
+    pub(super) struct ExistingMarker{pub token:String,pub head:String}
+    fn direct_marker_once(path:&Path,c:&Cancel)->Result<Option<ExistingMarker>>{
+        let mut budget=0;let(dir,mut digest)=open_chain(path,c,&mut budget)?;
+        let names=entries(&dir,c,&mut budget)?;
+        let markers=names.iter().filter(|n|n.as_bytes().eq_ignore_ascii_case(b".git")).collect::<Vec<_>>();
+        if markers.is_empty(){return Ok(None);}
+        if markers.len()!=1||markers[0].as_bytes()!=b".git"||
+            [b"HEAD".as_slice(),b"objects".as_slice(),b"refs".as_slice()].iter().all(|n|names.iter().any(|p|p.as_bytes().eq_ignore_ascii_case(n))){return Err(exists());}
+        let root=id(&dir.dir_metadata().map_err(|_|io_failed())?);let root_mount=mount(&dir.try_clone().map_err(|_|io_failed())?.into_std_file())?;
+        let meta=dir.symlink_metadata(".git").map_err(|_|stale())?;
+        if !meta.is_dir()||id(&meta).0!=root.0{return Err(exists());}
+        let git=dir.open_dir_nofollow(".git").map_err(|_|exists())?;
+        if id(&git.dir_metadata().map_err(|_|io_failed())?)!=id(&meta)||mount(&git.try_clone().map_err(|_|io_failed())?.into_std_file())?!=root_mount{return Err(stale());}
+        hash(&mut digest,b"direct-marker/v1");identity(&mut digest,root);identity(&mut digest,id(&meta));digest.update(root_mount.to_be_bytes());
+        for name in ["objects","refs"]{
+            let m=git.symlink_metadata(name).map_err(|_|exists())?;
+            if !m.is_dir()||id(&m).0!=root.0{return Err(exists());}
+            let child=git.open_dir_nofollow(name).map_err(|_|exists())?;
+            if id(&child.dir_metadata().map_err(|_|io_failed())?)!=id(&m)||mount(&child.into_std_file())?!=root_mount{return Err(stale());}
+            identity(&mut digest,id(&m));
+        }
+        let head=git.symlink_metadata("HEAD").map_err(|_|exists())?;
+        if !head.is_file()||head.nlink()!=1||head.len()>1024||id(&head).0!=root.0{return Err(exists());}
+        let mut options=OpenOptions::new();options.read(true).follow(FollowSymlinks::No).custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);
+        let file=git.open_with("HEAD",&options).map_err(|_|exists())?.into_std();
+        let pre=file.metadata().map_err(|_|io_failed())?;
+        if !pre.is_file()||StdMetadataExt::nlink(&pre)!=1||(StdMetadataExt::dev(&pre),StdMetadataExt::ino(&pre))!=id(&head)||pre.len()!=head.len()||mount(&file)?!=root_mount{return Err(stale());}
+        let mut bytes=Vec::new();(&file).take(1025).read_to_end(&mut bytes).map_err(|_|io_failed())?;
+        let post=file.metadata().map_err(|_|io_failed())?;
+        if bytes.len() as u64!=pre.len()||pre.ctime()!=post.ctime()||pre.ctime_nsec()!=post.ctime_nsec()||pre.mtime()!=post.mtime()||pre.mtime_nsec()!=post.mtime_nsec(){return Err(stale());}
+        let raw=std::str::from_utf8(&bytes).map_err(|_|exists())?.strip_suffix('\n').ok_or_else(exists)?;
+        if !(git::is_oid(raw,40)||git::is_oid(raw,64)||raw.strip_prefix("ref: refs/heads/").is_some_and(|v|!v.is_empty()&&v.len()<=240&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-/".contains(&b)))){return Err(exists());}
+        hash(&mut digest,&bytes);identity(&mut digest,id(&head));digest.update(pre.ctime().to_be_bytes());digest.update(pre.ctime_nsec().to_be_bytes());digest.update(pre.mtime().to_be_bytes());digest.update(pre.mtime_nsec().to_be_bytes());
+        let token=format!("{:x}",digest.finalize());
+        check(c)?;Ok(Some(ExistingMarker{token,head:raw.to_owned()}))
+    }
+    pub(super) fn existing_direct(path:&Path,c:&Cancel)->Result<Option<ExistingMarker>>{
+        let first=direct_marker_once(path,c)?;let second=direct_marker_once(path,c)?;
+        if first!=second{return Err(stale());}Ok(first)
+    }
     fn open_chain(path:&Path,c:&Cancel,budget:&mut u32)->Result<(Dir,Sha256)>{
         // Reject lexical aliases (including trailing slashes, dot and dot-dot),
         // and every symlink by opening literal names relative to pinned fds.

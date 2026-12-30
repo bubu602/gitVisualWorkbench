@@ -4,12 +4,19 @@
 use super::*;
 use super::maintenance::{snapshot,hex};
 use super::storage_pack::sha256;
-use crate::pb::{StorageStreamQuery,StorageStreamInput,StorageStreamResult,StorageStreamImportResult};
+use crate::pb::{StorageStreamQuery,StorageStreamInput,StorageStreamResult,StorageStreamImportResult,StorageStreamPublishQuery,StorageStreamPublishResult};
 use std::collections::BTreeSet;
 const STREAM_CAP:usize=384*1024;
 const COMMAND_CAP:usize=40000;
 const MARK_CAP:u32=20000;
 struct Shape{target:String,commits:u32,blobs:u32}
+pub(super) struct StreamExportPlan{generation:u64,token:Vec<u8>,bytes:Vec<u8>,object_digest:[u8;32],roots:super::maintenance_integrity::Roots,identity:[(u64,u64);3]}
+impl Context{pub fn discard_storage_stream_export(&mut self){self.storage_stream_export=None;}}
+fn source_match(ctx:&Context,p:&StreamExportPlan,c:&Cancel)->Result<()>{
+    if *c.borrow(){return Err(canceled());}
+    if ctx.opened_identity!=Some(p.identity)||preview_context_identity(ctx)?!=p.identity||super::maintenance_integrity::capture_roots(ctx,&ctx.repo.tree_id,true,c)?!=p.roots||super::storage_diagnostics::files_digest(&snapshot(ctx,&ctx.repo.tree_id,c,None)?)!=p.object_digest{return Err(failure(ErrorCode::StaleContext,"历史流源仓库或对象快照已变化；重新生成"));}
+    Ok(())
+}
 struct Readback{target:String,tip:String,commits:u32,blobs:u32}
 
 fn safe_target(raw:&[u8])->Result<String>{
@@ -101,8 +108,11 @@ impl Git{
         self.storage_bound_objects(ctx,path,cancel).await?;
         Ok(Readback{target:parsed.target,tip,commits:count,blobs:parsed.blobs})
     }
-    pub async fn storage_stream(&self,ctx:&Context,q:&StorageStreamQuery,cancel:Cancel)->Result<StorageStreamResult>{
+    pub async fn storage_stream(&self,ctx:&mut Context,q:&StorageStreamQuery,generation:u64,cancel:Cancel)->Result<StorageStreamResult>{
+        ctx.storage_stream_export=None;
         if !hex(&q.commit_oid,ctx.oid_len){return Err(invalid());}
+        #[cfg(target_os="linux")]
+        let roots=super::maintenance_integrity::capture_roots(ctx,&q.tree_id,true,&cancel)?;
         let files=snapshot(ctx,&q.tree_id,&cancel,None)?;
         let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;let path=scratch.path();
         self.storage_bound_objects(ctx,path,&cancel).await?;
@@ -115,8 +125,30 @@ impl Git{
         if code!=Some(0){return Err(failure(ErrorCode::GitFailed,"历史流未完整生成；未公布文件"));}
         let verified=self.stream_readback(ctx,&stream,&cancel).await?;
         if snapshot(ctx,&q.tree_id,&cancel,None)?!=files{return Err(failure(ErrorCode::StaleContext,"源对象变化，旧导出流失效"));}
-        Ok(StorageStreamResult{tree_id:q.tree_id.clone(),commit_oid:q.commit_oid.clone(),anonymize:q.anonymize,
-            sha256:sha256(&stream),stream,synthetic_ref:verified.target,private_tip:verified.tip,commits:verified.commits,blobs:verified.blobs})
+        let mut result=StorageStreamResult{tree_id:q.tree_id.clone(),commit_oid:q.commit_oid.clone(),anonymize:q.anonymize,
+            sha256:sha256(&stream),stream,synthetic_ref:verified.target,private_tip:verified.tip,commits:verified.commits,blobs:verified.blobs,..Default::default()};
+        #[cfg(target_os="linux")]
+        if let Some(identity)=ctx.opened_identity{
+            if super::maintenance_integrity::capture_roots(ctx,&q.tree_id,true,&cancel)?!=roots{return Err(failure(ErrorCode::StaleContext,"源引用变化，旧导出流失效"));}
+            use std::io::Read;
+            let mut token=vec![0;32];std::fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut token)).map_err(|_|failed())?;
+            let p=StreamExportPlan{generation,token:token.clone(),bytes:result.stream.clone(),object_digest:super::storage_diagnostics::files_digest(&files),roots,identity};
+            source_match(ctx,&p,&cancel)?;ctx.storage_stream_export=Some(Arc::new(p));result.export_plan_id=token;
+        }
+        Ok(result)
+    }
+    pub async fn storage_stream_publish(&self,ctx:&mut Context,q:&StorageStreamPublishQuery,generation:u64,c:Cancel)->Result<StorageStreamPublishResult>{
+        let p=ctx.storage_stream_export.take().ok_or_else(||failure(ErrorCode::StaleContext,"历史流计划已消费或失效；重新生成"))?;
+        if !q.explicitly_publish_local||q.tree_id!=ctx.repo.tree_id||p.token!=q.export_plan_id||p.generation.checked_add(1)!=Some(generation)||sha256(&p.bytes)!=q.expected_sha256||p.bytes.len()as u64!=q.expected_bytes{return Err(failure(ErrorCode::StaleContext,"历史流授权或候选摘要不匹配；未公布文件"));}
+        source_match(ctx,&p,&c)?;
+        let roots=[PathBuf::from(&ctx.repo.root),PathBuf::from(&ctx.repo.git_dir),PathBuf::from(&ctx.repo.common_dir)];
+        let dest=crate::backup_destination::Destination::prepare_stream(&q.destination_path,&roots,&c)?;
+        let scratch=Self::private_git_cache(ctx,None)?;let private=scratch.path().join("verified.stream");
+        use std::io::Write;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&private).and_then(|mut f|{f.write_all(&p.bytes)?;f.sync_all()}).map_err(|_|failure(ErrorCode::GitFailed,"私有流候选写入失败；未公布迁移源"))?;
+        let receipt=dest.publish_stream(&private,&p.bytes,&c,||source_match(ctx,&p,&c))?;
+        let source_ok=source_match(ctx,&p,&watch::channel(false).1).is_ok();
+        Ok(StorageStreamPublishResult{tree_id:q.tree_id.clone(),export_plan_id:q.export_plan_id.clone(),sha256:receipt.sha256,bytes:receipt.bytes,destination_created:true,published_verified:receipt.verified&&source_ok,source_snapshot_rechecked:source_ok})
     }
     pub async fn storage_stream_import(&self,ctx:&Context,q:&StorageStreamInput,cancel:Cancel)->Result<StorageStreamImportResult>{
         super::config_overview::direct_context(ctx,&q.tree_id)?;

@@ -148,3 +148,11 @@ impl Git{
         #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
     }
 }
+
+
+// Only a copied, build-pinned executable for independently scoped private
+// object previews. No ref writer or source authorization is returned.
+#[cfg(target_os="linux")]
+pub(super) fn private_preview_git(g:&Git,ctx:&Context)->Result<(tempfile::TempDir,Git)>{linux::private_git(g,ctx)}
+#[cfg(target_os="linux")]
+pub(super) fn attest_private_preview_git(g:&Git)->Result<()>{linux::attest(g)}

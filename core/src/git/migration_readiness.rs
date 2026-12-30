@@ -289,7 +289,7 @@ pub(in crate::git) fn selected_pack_file(ctx:&Context,raw:&str,c:&Cancel)->Resul
 }
 impl Git{
     pub(super) async fn selected_stream_target_linux(&self,ctx:&Context,q:&SelectedStreamTargetQuery,c:Cancel)->Result<SelectedStreamTargetReview>{
-        let src=path(&q.stream_path)?;let dst=path(&q.target_directory)?;let table=mounts()?;let protected=stream_roots(ctx,&table,&c)?;
+        let src=path(&q.stream_path)?;if src.extension().and_then(|x|x.to_str())!=Some("stream"){return Err(invalid());}let dst=path(&q.target_directory)?;let table=mounts()?;let protected=stream_roots(ctx,&table,&c)?;
         let target=selected_target(ctx,&dst,&table,&protected,&c)?;
         if target.state!=P::Empty||src.starts_with(&dst){
             if !q.expected_observation_id.is_empty(){return Err(stale_selection());}

@@ -188,3 +188,73 @@ impl Git{
         let sha=self.native_finish(ctx,&q.tree_id,&view,&c).await?;let mut result=work?;result.source_snapshot_sha256=sha;result.source_unchanged=true;result.private_refs_unchanged=true;Ok(result)
     }
 }
+
+
+// GD046: actual create-only replacement reference in the independently copied
+// private store. Never apply a replacement to general native reads, and never
+// authorize the source ref: a live refs/replace namespace would invalidate
+// ordinary source enrollment/readback and alter external Git interpretation.
+#[cfg(target_os="linux")]
+impl Git{
+    async fn replacement_raw(&self,p:&Path,oid:&str,len:usize,c:&Cancel)->Result<(String,Vec<u8>)>{
+        strict_oid(oid.as_bytes(),len)?;
+        let kind=line(&self.query(p,&["cat-file","-t",oid],c).await?)?.to_owned();
+        if !matches!(kind.as_str(),"commit"|"tree"|"blob"|"tag"){return Err(no_native());}
+        let size=line(&self.query(p,&["cat-file","-s",oid],c).await?)?.parse::<usize>().map_err(|_|failed())?;
+        if size>512*1024{return Err(limited());}
+        let raw=self.query(p,&["cat-file",&kind,oid],c).await?;
+        if raw.len()!=size{return Err(failed());}
+        let (code,hash)=self.run_input(Some(p),&["hash-object".into(),"-t".into(),kind.clone(),"--stdin".into()],Some(raw.clone()),c.clone()).await?;
+        if code!=Some(0)||line(&hash)?!=oid{return Err(failed());}
+        Ok((kind,raw))
+    }
+    pub async fn replacement_private(&self,ctx:&Context,q:&crate::pb::ReplacementPrivateQuery,c:Cancel)->Result<crate::pb::ReplacementPrivateResult>{
+        let len=ctx.oid_len;
+        if !q.explicitly_private_only{return Err(invalid());}
+        strict_oid(q.original_oid.as_bytes(),len)?;strict_oid(q.replacement_oid.as_bytes(),len)?;
+        let config=Box::pin(self.draft_config(ctx,&c)).await?;
+        if !config.files_backend{return Err(no_native());}
+        let (root,_)=paths(ctx,&q.tree_id)?;
+        let maps=super::replacements::mappings(&root,len,&c)?;
+        let (_pin,native)=super::ordinary_branch::private_preview_git(self,ctx)?;
+        let mut view=Box::pin(native.native_plan_prepare(ctx,&q.tree_id,&c)).await?;
+        let path=view.scratch.path();
+        let a=if view.objects.contains(&q.original_oid){Some(native.replacement_raw(path,&q.original_oid,len,&c).await?)}else{None};
+        let b=if view.objects.contains(&q.replacement_oid){Some(native.replacement_raw(path,&q.replacement_oid,len,&c).await?)}else{None};
+        let mut chain=BTreeSet::new();let mut cursor=&q.replacement_oid;let mut cycle=false;
+        loop{if cursor==&q.original_oid||!chain.insert(cursor.clone()){cycle=true;break;}if let Some(next)=maps.get(cursor){cursor=next;}else{break;}}
+        let occupied=maps.get(&q.original_oid).cloned().unwrap_or_default();
+        let mut result=crate::pb::ReplacementPrivateResult{selection:Some(q.clone()),existing_mapping_count:maps.len() as u32,
+            occupied_target_oid:occupied,cycle_risk:cycle,source_execution_allowed:false,..Default::default()};
+        if let Some((kind,raw))=&a{result.original_type=kind.clone();result.original_raw_sha256=format!("{:x}",Sha256::digest(raw));result.original_bytes=raw.len() as u64;}
+        if let Some((kind,raw))=&b{result.replacement_type=kind.clone();result.replacement_raw_sha256=format!("{:x}",Sha256::digest(raw));result.replacement_bytes=raw.len() as u64;}
+        result.original_objects_verified=a.is_some()&&b.is_some();
+        result.status=if a.is_none()||b.is_none(){"missing"}else if result.original_type!=result.replacement_type{"type_mismatch"}else if !result.occupied_target_oid.is_empty(){"occupied"}else if cycle{"cycle"}else if !maps.is_empty(){"existing_mappings"}else{"private_only"}.into();
+        if result.status=="private_only"{
+            // Even the private action is first-mapping only. Git's replace
+            // builtin is invoked without --force; no executable command is
+            // returned and the global --no-replace-objects flag stays on.
+            super::ordinary_branch::attest_private_preview_git(&native)?;
+            native.query(path,&["-c","core.hooksPath=/dev/null","replace",&q.original_oid,&q.replacement_oid],&c).await?;
+            let reference=format!("refs/replace/{}",q.original_oid);
+            let mut expected=view.refs.clone();if expected.insert(reference.clone(),format!("{}\n",q.replacement_oid).into_bytes()).is_some(){return Err(failed());}
+            let private=crate::worktree_capture::open_root(path)?;
+            if ref_diagnostics::capture(&private,&c)?!=expected||native.query(path,&["show-ref","--verify","--hash",&reference],&c).await?!=format!("{}\n",q.replacement_oid).as_bytes(){return Err(failed());}
+            if Some(native.replacement_raw(path,&q.original_oid,len,&c).await?)!=a||Some(native.replacement_raw(path,&q.replacement_oid,len,&c).await?)!=b||native.native_object_ids(path,len,&c).await?!=view.objects{return Err(failed());}
+            native.native_fsck(path,&c).await?;
+            result.private_ref=reference;result.private_ref_target=q.replacement_oid.clone();result.private_native_ref_verified=true;
+            view.refs=expected;
+        }
+        super::ordinary_branch::attest_private_preview_git(&native)?;
+        result.source_snapshot_sha256=native.native_finish(ctx,&q.tree_id,&view,&c).await?;
+        let (again,_)=paths(ctx,&q.tree_id)?;
+        if maps!=super::replacements::mappings(&again,len,&c)?{return Err(stale_source());}
+        config.recheck(&c).await?;
+        result.source_unchanged=true;
+        Ok(result)
+    }
+}
+#[cfg(not(target_os="linux"))]
+impl Git{
+    pub async fn replacement_private(&self,_:&Context,_:&crate::pb::ReplacementPrivateQuery,_:Cancel)->Result<crate::pb::ReplacementPrivateResult>{Err(no_native())}
+}

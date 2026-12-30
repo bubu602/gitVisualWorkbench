@@ -8,7 +8,7 @@ use std::collections::{BTreeMap,BTreeSet};
 
 const MAX_MAPPINGS:usize=2048;
 const DISPLAY:usize=100;
-fn mappings(root:&Dir,len:usize,cancel:&Cancel)->Result<BTreeMap<String,String>>{
+pub(super) fn mappings(root:&Dir,len:usize,cancel:&Cancel)->Result<BTreeMap<String,String>>{
     exact_if_present(root,"refs")?;exact_if_present(root,"packed-refs")?;
     let mut rows=BTreeMap::new();
     if let Some(raw)=read_plain(root,"packed-refs",2*1024*1024)?{

@@ -592,6 +592,22 @@ fn storage_stream_export_import_real_protocol_both_formats(){
         let Reply::StorageStream(v)=c.call(q(false))else{panic!("stream export")};
         assert!(v.stream.starts_with(b"feature done\n")&&v.commits==2&&v.synthetic_ref=="refs/heads/gitdock-export"&&v.private_tip==head);
         assert!(String::from_utf8_lossy(&v.stream).contains("fixture-sensitive-content"));assert_eq!(v.sha256,format!("{:x}",Sha256::digest(&v.stream)));
+        #[cfg(target_os="linux")]
+        {
+            use gitdock_core::pb::StorageStreamPublishQuery;
+            let out=TempDir::new().unwrap();let path=out.path().canonicalize().unwrap().join("gitdock-stream-fixture.stream");
+            let request=|v:&gitdock_core::pb::StorageStreamResult|StorageStreamPublishQuery{tree_id:repo.tree_id.clone(),export_plan_id:v.export_plan_id.clone(),destination_path:path.to_str().unwrap().into(),expected_sha256:v.sha256.clone(),expected_bytes:v.stream.len()as u64,explicitly_publish_local:true};
+            assert_eq!(v.export_plan_id.len(),32);
+            let r=c.call(Action::StorageStreamPublish(request(&v)));let Reply::StorageStreamPublish(receipt)=r else{panic!("protected actual history stream publication: {r:?}")};
+            assert!(receipt.destination_created&&receipt.published_verified&&receipt.source_snapshot_rechecked);assert_eq!(receipt.sha256,v.sha256);assert_eq!(std::fs::read(&path).unwrap(),v.stream);
+            assert!(matches!(c.call(Action::StorageStreamPublish(request(&v))),Reply::Failure(f)if f.code==ErrorCode::StaleContext as i32));
+            let Reply::StorageStream(latest)=c.call(q(false))else{panic!("new collision candidate")};
+            assert!(matches!(c.call(Action::StorageStreamPublish(request(&latest))),Reply::Failure(_)));assert_eq!(std::fs::read(&path).unwrap(),v.stream);
+            let Reply::StorageStream(latest)=c.call(q(false))else{panic!("new consent candidate")};
+            let absent=out.path().join("gitdock-stream-unconfirmed.stream");let mut denied=request(&latest);denied.destination_path=absent.to_str().unwrap().into();denied.explicitly_publish_local=false;
+            assert!(matches!(c.call(Action::StorageStreamPublish(denied)),Reply::Failure(_)));assert!(!absent.exists());
+            assert_eq!(std::fs::read_dir(out.path()).unwrap().count(),1);
+        }
         let imported=|stream|Action::StorageStreamImport(StorageStreamInput{tree_id:repo.tree_id.clone(),stream});
         let Reply::StorageStreamImport(i)=c.call(imported(v.stream.clone()))else{panic!("private import")};
         assert!(i.verified&&i.commits==v.commits&&i.private_tip==v.private_tip&&i.sha256==v.sha256);
@@ -630,6 +646,7 @@ fn gd141_selected_real_stream_and_empty_target_identity_both_formats(){
         let Reply::SelectedStreamTarget(fresh)=c.call(request(&q))else{panic!("fresh actual target")};let fresh_again=SelectedStreamTargetQuery{expected_observation_id:fresh.observation_id.clone(),..q.clone()};
         let mut altered=v.stream.clone();altered.extend_from_slice(b"\n");std::fs::write(&src,&altered).unwrap();assert!(matches!(c.call(request(&fresh_again)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_eq!(std::fs::read(&src).unwrap(),altered);assert!(std::fs::read_dir(&dst).unwrap().next().is_none());
         std::fs::write(&src,&v.stream).unwrap();let Reply::SelectedStreamTarget(fresh)=c.call(request(&q))else{panic!("fresh input")};std::fs::rename(&dst,base.join("old empty directory")).unwrap();std::fs::create_dir(&dst).unwrap();assert!(matches!(c.call(request(&SelectedStreamTargetQuery{expected_observation_id:fresh.observation_id,..q.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let pending=base.join(".gitdock-pending-fixture.incomplete");std::fs::write(&pending,&v.stream).unwrap();assert!(matches!(c.call(request(&SelectedStreamTargetQuery{stream_path:pending.to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));assert_eq!(std::fs::read(&pending).unwrap(),v.stream);
         let alias=base.join("alias.stream");symlink(&src,&alias).unwrap();assert!(matches!(c.call(request(&SelectedStreamTargetQuery{stream_path:alias.to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));
         let linked=base.join("hardlink.stream");std::fs::hard_link(&src,&linked).unwrap();assert!(matches!(c.call(request(&q)),Reply::Failure(_)));std::fs::remove_file(&linked).unwrap();
         let target_link=base.join("target alias");symlink(&dst,&target_link).unwrap();let Reply::SelectedStreamTarget(blocked)=c.call(request(&SelectedStreamTargetQuery{target_directory:target_link.to_str().unwrap().into(),..q.clone()}))else{panic!("unsafe selected directory")};assert_eq!(blocked.target_state,P::Unsafe as i32);assert!(!blocked.independently_verified);

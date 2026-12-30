@@ -138,6 +138,7 @@ pub struct Context {
     opened_identity:Option<[(u64,u64);3]>,
     static_export:Option<Arc<storage_diagnostics::StaticExportPlan>>,
     storage_pack_export:Option<Arc<storage_pack::PackExportPlan>>,
+    storage_stream_export:Option<Arc<storage_stream::StreamExportPlan>>,
     reset_readback:Option<Arc<reset_rehearsal::readback::Plan>>,
     ordinary_preflight:Option<Arc<ordinary_file_preflight::PlanSeal>>,
     ordinary_raw_plan:Option<Arc<ordinary_raw::RawPlan>>,
@@ -719,7 +720,18 @@ impl Git {
         Ok(result)
     }
 
+    pub async fn open_existing_init(&self,q:&crate::pb::InitExistingOpenQuery,cancel:Cancel)->Result<Context>{
+        if !q.trusted{return Err(failure(ErrorCode::TrustRequired,"打开现有仓库前须单独确认信任"));}
+        crate::repository_init::verify_existing_marker(&q.directory,&q.marker_snapshot_id,&cancel)?;
+        let ctx=Box::pin(self.open_scoped(&q.directory,true,true,cancel.clone())).await?;
+        crate::repository_init::verify_existing_marker(&q.directory,&q.marker_snapshot_id,&cancel)?;
+        Ok(ctx)
+    }
+
     pub async fn open(&self, directory: &str, trusted: bool, cancel: Cancel) -> Result<Context> {
+        Box::pin(self.open_scoped(directory,trusted,false,cancel)).await
+    }
+    async fn open_scoped(&self,directory:&str,trusted:bool,exact_direct:bool,cancel:Cancel)->Result<Context>{
         if !trusted { return Err(failure(ErrorCode::TrustRequired, "打开前须确认仓库来源可信")); }
         if directory.len() > 8192 || !Path::new(directory).is_absolute() { return Err(invalid()); }
         let cwd = Path::new(directory).canonicalize().map_err(|_| failure(ErrorCode::NotRepository, "目录不存在或无法访问"))?;
@@ -732,6 +744,9 @@ impl Git {
         let root = if bare { git_dir.clone() } else {
             canonical_path(&self.query(&cwd, &["rev-parse", "--show-toplevel"], &cancel).await?)?
         };
+        if exact_direct&&(bare||root!=cwd||git_dir!=cwd.join(".git")||common_dir!=git_dir||cwd.as_os_str()!=Path::new(directory).as_os_str()){
+            return Err(failure(ErrorCode::StaleContext,"所选目录不再是已观察的直接普通仓库；没有打开祖先或其他仓库"));
+        }
         let object_format = line(&self.query(&cwd, &["rev-parse", "--show-object-format"], &cancel).await?)?;
         let oid_len = match object_format.as_str() { "sha1" => 40, "sha256" => 64, _ => return Err(unsupported()) };
         let shallow = boolean(&self.query(&cwd, &["rev-parse", "--is-shallow-repository"], &cancel).await?)?;
@@ -774,7 +789,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_historical_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_move:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,storage_stream_export:None,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_historical_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_move:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

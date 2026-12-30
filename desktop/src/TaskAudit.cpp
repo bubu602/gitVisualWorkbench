@@ -214,11 +214,11 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
         submitted(plain);if(find(q.request_id()))auditedUnbornPhase_.insert(q.request_id(),phase);return;
     }
     using R=gitdock::v1::Request;
-    if(q.action_case()==R::kOpen){
+    if(q.action_case()==R::kOpen||q.action_case()==R::kInitExistingOpen){
         // Only the server's successful trusted Open supplies a repository
         // identity. Never persist an attempted path or scope failure.
         repository_.clear();tree_.clear();treeId_.clear();
-        openRequest_=q.open().trusted()?q.request_id():0;openGeneration_=q.generation();openStarted_=now();relatedOpen_=false;return;
+        openRequest_=(q.has_open()?q.open().trusted():q.init_existing_open().trusted())?q.request_id():0;openGeneration_=q.generation();openStarted_=now();relatedOpen_=false;return;
     }
     if(q.action_case()==R::kCancel){
         if(auto *r=find(q.cancel().target_request_id())){r->state=CancelRequested;persist(*r);}
@@ -263,6 +263,7 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
             if(v.publish_pack())sameTipQueryDigest_.insert(q.request_id(),scope(base+".pack"+v.expected_pack_sha256()+std::to_string(v.expected_pack_bytes())));
             if(v.publish_index())conflictQueryDigest_.insert(q.request_id(),scope(base+".idx"+v.expected_index_sha256()+std::to_string(v.expected_index_bytes())));
         }break;}
+        case R::kStorageStreamPublish:{const auto &v=q.storage_stream_publish();if(v.explicitly_publish_local()&&v.export_plan_id().size()==32&&v.expected_sha256().size()==64&&v.expected_bytes()>0&&v.expected_bytes()<=384*1024)sameTipQueryDigest_.insert(q.request_id(),scope(v.export_plan_id()+v.expected_sha256()+std::to_string(v.expected_bytes())));break;}
         case R::kStorageStaticExport:{const auto &v=q.storage_static_export();if(v.explicitly_publish_local()&&v.export_plan_id().size()==32&&v.expected_zip_sha256().size()==64&&v.expected_zip_bytes()>0&&v.expected_zip_bytes()<=64*1024)sameTipQueryDigest_.insert(q.request_id(),scope(v.export_plan_id()+v.expected_zip_sha256()+std::to_string(v.expected_zip_bytes())));break;}
         case R::kSelectedAuthRun:{
             const auto &v=q.selected_auth_run();
@@ -429,6 +430,8 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
             if(q.has_storage_pack_publish()){const auto &v=q.storage_pack_publish();const auto check=[&](const gitdock::v1::StoragePackMemberReceipt &m,const QString &expected,uint cap){return !expected.isEmpty()&&m.created()&&m.verified()&&digest(QString::fromStdString(m.sha256()))&&m.bytes()>0&&m.bytes()<=cap&&scope(v.export_plan_id()+v.pack_id()+m.file_name()+m.sha256()+std::to_string(m.bytes()))==expected;};
                 if(sameTree(v.tree_id())&&v.export_plan_id().size()==32&&validBornOid(v.pack_id())&&v.complete()&&v.source_snapshot_rechecked()&&(!sameTipDigest.isEmpty()||!conflictDigest.isEmpty())&&(sameTipDigest.isEmpty()?!v.has_pack():v.has_pack()&&check(v.pack(),sameTipDigest,384u*1024u))&&(conflictDigest.isEmpty()?!v.has_index():v.has_index()&&check(v.index(),conflictDigest,192u*1024u)))r->state=Completed;
             }break;
+        case R::kStorageStreamPublish:
+            if(q.has_storage_stream_publish()){const auto &v=q.storage_stream_publish();if(sameTree(v.tree_id())&&v.export_plan_id().size()==32&&!sameTipDigest.isEmpty()&&sameTipDigest==scope(v.export_plan_id()+v.sha256()+std::to_string(v.bytes()))&&v.destination_created()&&v.published_verified()&&v.source_snapshot_rechecked()&&v.bytes()>0&&v.bytes()<=384*1024&&digest(QString::fromStdString(v.sha256())))r->state=Completed;}break;
         case R::kStorageStaticExport:
             if(q.has_storage_static_export()){
                 const auto &v=q.storage_static_export();if(sameTree(v.tree_id())&&v.export_plan_id().size()==32&&!sameTipDigest.isEmpty()&&sameTipDigest==scope(v.export_plan_id()+v.zip_sha256()+std::to_string(v.zip_bytes()))&&v.destination_created()&&v.published_verified()&&v.source_snapshot_rechecked()&&v.zip_bytes()>0&&v.zip_bytes()<=64*1024&&digest(QString::fromStdString(v.zip_sha256())))r->state=Completed;
@@ -972,7 +975,7 @@ QVector<TaskAudit::Record> TaskAudit::records() const{
 }
 QString TaskAudit::actionName(int n){
     using R=gitdock::v1::Request;
-    switch(n){case R::kOpen:return tr("打开可信仓库");case R::kHistory:return tr("查询提交历史");case R::kDetail:return tr("查询提交详情");
+    switch(n){case R::kOpen:return tr("打开可信仓库");case R::kInitExistingOpen:return tr("打开已观察的直接现有仓库");case R::kHistory:return tr("查询提交历史");case R::kDetail:return tr("查询提交详情");
         case R::kStaged:return tr("读取暂存区");case R::kCommitReview:return tr("提交复核（只读）");case R::kUnstageRecheck:return tr("索引重新检查");
         case R::kBackupInspect:return tr("本地备份内容核验");case R::kBackupRestorePrecheck:return tr("恢复目录预检查");
         case R::kOrdinaryTwoLayer:return tr("所选文件两层原始差异复核");
@@ -984,6 +987,7 @@ QString TaskAudit::actionName(int n){
         case R::kRebaseStagedContinue:return tr("继续前完整暂存路径只读核对");case R::kOrdinaryRebaseAction:return tr("实际变基现场私有继续 / 跳过复核");case R::kFlow10StashPreview:return tr("所选贮藏固定目标私有预演");case R::kFlow08Review:return tr("分离提交与分支占用复核");case R::kWorktreeOpen:return tr("打开关联工作树");case R::kLinkedStagePreview:return tr("关联工作树原始选行预览");case R::kLinkedStageGuard:return tr("关联工作树暂存请求（写入阻止核查）");case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");
         case R::kAdvancedLog:return tr("高级只读日志查询");
         case R::kStoragePackPublish:return tr("已核验对象包/索引本机输出");
+        case R::kStorageStreamPublish:return tr("本机历史流输出及读回");
         case R::kSelectedPackUnpack:return tr("所选对象包严格解包预检");
         case R::kSelectedStreamTarget:return tr("所选历史流与实际空目标只读核验");
         case R::kMigrationTargetReview:return tr("所选迁移目录只读核验");
