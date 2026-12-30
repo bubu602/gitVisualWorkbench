@@ -1,9 +1,24 @@
 //! Real generated local transfer foundation. Normal runtime is deliberately
-//! not wired until installation attestation and hostile-path review pass.
+//! installation-pinned, explicitly generated capability; unpinned/unsupported fail closed.
 //! No user paths/remote URLs/commands enter the typed plan; no transport helpers
-//! or network. The test lane exercises pinned builtins, immutable receipts,
+//! or network. Both normal and test lanes exercise pinned builtins, immutable receipts,
 //! one-shot claims and target-ref CAS, then verifies actual receiver contents.
-use crate::{pb,git::{Cancel,failure},task_ledger::{self,Key,Ledger,State,Task,Confirmation,Intent,Outcome},
+use crate::{pb,git::{Cancel,failure}};
+pub type Result<T>=std::result::Result<T,pb::Failure>;
+fn denied()->pb::Failure{failure(pb::ErrorCode::Unsupported,"应用自有远端能力未通过当前安装登记；普通仓库仍只读")}
+#[cfg(not(target_os="linux"))]
+pub struct Session;
+#[cfg(not(target_os="linux"))]
+impl Session {
+    pub async fn prepare(_:std::path::PathBuf,_:pb::OwnedRemotePrepare,_:u64,_:Cancel)->Result<(pb::OwnedRemotePlan,Self)>{Err(denied())}
+    pub async fn confirm(self,_:pb::OwnedRemoteConfirm,_:u64,_:Cancel)->(Result<pb::OwnedRemoteStatus>,Self){(Err(denied()),self)}
+    pub async fn recheck(self,_:pb::OwnedRemoteRecheck,_:u64,_:Cancel)->(Result<pb::OwnedRemoteStatus>,Self){(Err(denied()),self)}
+    pub async fn recover(_:std::path::PathBuf,_:pb::OwnedRemoteRecheck,_:Cancel)->Result<pb::OwnedRemoteStatus>{Err(denied())}
+}
+#[cfg(target_os="linux")]
+mod linux {
+use super::*;
+use crate::{task_ledger::{self,Key,Ledger,State,Task,Confirmation,Intent,Outcome},
     task_store::{self,Store,RecordSpec,Kind},process_isolation};
 use sha2::{Digest,Sha256};
 use std::{fs,io::{Read,Write,Cursor},os::unix::fs::{MetadataExt,OpenOptionsExt,PermissionsExt},
@@ -13,10 +28,23 @@ const REF:&str="refs/heads/main";
 const MAX_PACK:usize=4*1024*1024;
 const MAX_EXE:usize=64*1024*1024;
 const MAX_TREE:usize=16*1024*1024;
-type Result<T>=std::result::Result<T,pb::Failure>;
+const PREFIX:&str="gitdock-owned-remote-";
+const PIN:&str=match option_env!("GITDOCK_OWNED_GIT_SHA256"){Some(v)=>v,None=>""};
+fn build_pin()->Result<Key>{
+    if PIN.len()!=64||!PIN.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){return Err(denied());}
+    let mut out=[0u8;32];for(i,x)in out.iter_mut().enumerate(){*x=u8::from_str_radix(&PIN[2*i..2*i+2],16).map_err(|_|denied())?;}Ok(Key(out))
+}
+fn valid_id(id:&str)->bool{id.len()==16&&id.bytes().all(|b|b.is_ascii_alphanumeric())}
+fn root_parent()->Result<PathBuf>{Path::new("/tmp").canonicalize().map_err(|_|denied())}
+fn digest_executable(exe:&Path)->Result<Key>{
+    let exe=exe.canonicalize().map_err(|_|denied())?;
+    let mut f=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(exe).map_err(|_|denied())?;
+    let m=f.metadata().map_err(|_|denied())?;if !m.is_file()||m.len()>MAX_EXE as u64{return Err(denied());}
+    let mut bytes=Vec::new();(&mut f).take(MAX_EXE as u64+1).read_to_end(&mut bytes).map_err(|_|denied())?;
+    if bytes.len()>MAX_EXE{return Err(denied());}Ok(key(&bytes))
+}
 fn invalid()->pb::Failure{failure(pb::ErrorCode::InvalidRequest,"自有远端演练参数或确认无效")}
 fn stale()->pb::Failure{failure(pb::ErrorCode::StaleContext,"自有演练工作区或远端证据已变化；未重放")}
-fn denied()->pb::Failure{failure(pb::ErrorCode::Unsupported,"自有远端能力尚未通过当前安装登记；普通仓库仍只读")}
 fn busy()->pb::Failure{failure(pb::ErrorCode::Busy,"自有远端任务或资源正被占用")}
 fn canceled()->pb::Failure{failure(pb::ErrorCode::Canceled,"演练已取消；如结果未知需只读核对")}
 fn check(c:&Cancel)->Result<()>{if *c.borrow(){Err(canceled())}else{Ok(())}}
@@ -61,6 +89,8 @@ fn snapshot(root:&Path,receiver_metadata_only:bool,c:&Cancel)->Result<Key>{
         for e in entries{
             check(c)?;budget.0+=1;if budget.0>2048{return Err(stale());}
             let p=e.path();let rel=p.strip_prefix(root).map_err(|_|stale())?;let name=rel.to_str().ok_or_else(stale)?;
+            let basename=e.file_name();let basename=basename.to_str().ok_or_else(stale)?;
+            if basename.ends_with(".lock")||basename.starts_with("tmp_pack_")||basename.starts_with("tmp_idx_"){return Err(busy());}
             if meta_only&&(name=="objects"||name==REF){continue;}
             // Git may never operate on symlinked, hard-linked or foreign files.
             let m=fs::symlink_metadata(&p).map_err(|_|stale())?;
@@ -102,8 +132,38 @@ impl Native{
         if m.mode()&0o777!=0o500||key(&regular(&self.exe,MAX_EXE)?)!=self.pin{return Err(denied());}
         Ok(())
     }
+    fn safe_layout(&self,repo:Repo,c:&Cancel)->Result<()>{
+        let cwd=self.path(repo);private(&cwd)?;snapshot(&cwd,false,c)?;
+        let gitdir=if matches!(repo,Repo::Source){cwd.join(".git")}else{cwd.clone()};
+        let cfg=regular(&gitdir.join("config"),1024)?;
+        let bare=if matches!(repo,Repo::Source){"false"}else{"true"};
+        let simple=format!("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = {bare}\n");
+        let extended=format!("[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = {bare}\n[extensions]\n\tobjectformat = sha256\n");
+        // Git 2.56 emits the same SHA-256 init fields in extensions-first
+        // order; accept only these exact generated forms, no extra keys.
+        let extensions_first=format!("[extensions]\n\tobjectformat = sha256\n[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = {bare}\n");
+        if cfg!=simple.as_bytes()&&cfg!=extended.as_bytes()&&cfg!=extensions_first.as_bytes(){return Err(stale());}
+        if regular(&gitdir.join("HEAD"),128)?!=b"ref: refs/heads/main\n"{return Err(stale());}
+        for p in ["commondir","worktrees","packed-refs","shallow","config.worktree","objects/info/alternates","objects/info/http-alternates","info/grafts","info/attributes","refs/replace","reftable","MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer","rebase-merge","rebase-apply"]{
+            if !matches!(fs::symlink_metadata(gitdir.join(p)),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(stale());}
+        }
+        for p in ["objects","refs","refs/heads"]{dir_id(&gitdir.join(p))?;}
+        for p in ["hooks","refs/tags","objects/info","info"]{
+            match fs::symlink_metadata(gitdir.join(p)){
+                Ok(m) if m.is_dir()=>{if fs::read_dir(gitdir.join(p)).map_err(|_|stale())?.next().is_some(){return Err(stale());}},
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(stale()),
+            }
+        }
+        for e in fs::read_dir(gitdir.join("refs")).map_err(|_|stale())?{
+            let name=e.map_err(|_|stale())?.file_name();if name!="heads"&&name!="tags"{return Err(stale());}
+        }
+        for e in fs::read_dir(gitdir.join("refs/heads")).map_err(|_|stale())?{if e.map_err(|_|stale())?.file_name()!="main"{return Err(stale());}}
+        if matches!(repo,Repo::Source){for e in fs::read_dir(&cwd).map_err(|_|stale())?{let n=e.map_err(|_|stale())?.file_name();if n!=".git"&&n!="draft.txt"&&n!="loose.txt"{return Err(stale());}}}
+        Ok(())
+    }
     fn run(&self,repo:Repo,args:&[&str],input:Option<&[u8]>,cancel:&Cancel)->Result<Vec<u8>>{
         self.attest()?;check(cancel)?;let cwd=self.path(repo);let id=private(&cwd)?;
+        if args.first()==Some(&"init"){if fs::read_dir(&cwd).map_err(|_|stale())?.next().is_some(){return Err(stale());}}else{self.safe_layout(repo,cancel)?;}
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|stale())?;
         let out=rt.block_on(async{
             let mut cmd=Command::new(&self.exe);
@@ -126,7 +186,7 @@ impl Native{
             if result.is_err(){let _=isolation.stop();let _=child.start_kill();let _=child.wait().await;}
             result
         })?;
-        self.attest()?;if private(&cwd)?!=id{return Err(stale());}check(cancel)?;Ok(out)
+        self.attest()?;if private(&cwd)?!=id{return Err(stale());}self.safe_layout(repo,cancel)?;check(cancel)?;Ok(out)
     }
     fn init(&self,repo:Repo,format:&str,c:&Cancel)->Result<()>{
         let path=self.path(repo);create_private(&path)?;
@@ -158,6 +218,25 @@ impl Receipt{
         for s in [&self.format,&self.candidate]{out.extend_from_slice(&(s.len() as u16).to_be_bytes());out.extend_from_slice(s.as_bytes());}
         out
     }
+    fn decode(bytes:&[u8])->Result<Self>{
+        let data=bytes.strip_prefix(b"GITDOCK-OWNED-REMOTE-RECEIPT-V1\0").ok_or_else(stale)?;
+        if data.len()<268||data.len()>512{return Err(stale());}
+        let mut keys=data[..256].chunks_exact(32);
+        let mut next=||keys.next().and_then(|x|x.try_into().ok()).map(Key).ok_or_else(stale);
+        let source_id=next()?;let receiver_id=next()?;let receiver_objects=next()?;let receiver_heads=next()?;
+        let source_seal=next()?;let receiver_before=next()?;let receiver_meta=next()?;let pack_digest=next()?;
+        let pack_len=u64::from_be_bytes(data[256..264].try_into().map_err(|_|stale())?);
+        let mut rest=&data[264..];
+        let mut string=||->Result<String>{
+            if rest.len()<2{return Err(stale());}
+            let n=u16::from_be_bytes(rest[..2].try_into().map_err(|_|stale())?) as usize;rest=&rest[2..];
+            if n>rest.len(){return Err(stale());}let value=std::str::from_utf8(&rest[..n]).map_err(|_|stale())?.to_owned();rest=&rest[n..];Ok(value)
+        };
+        let format=string()?;let candidate=string()?;
+        if !rest.is_empty()||!matches!(format.as_str(),"sha1"|"sha256")||!oid(&candidate,&format)||pack_len==0||pack_len>MAX_PACK as u64{return Err(stale());}
+        let r=Self{source_id,receiver_id,receiver_objects,receiver_heads,source_seal,receiver_before,receiver_meta,pack_digest,format,candidate,pack_len};
+        if r.encode()!=bytes{return Err(stale());}Ok(r)
+    }
     fn plan(&self)->Key{domain(b"gitdock/owned-remote-plan/v1",&self.encode())}
     fn confirmation(&self)->Confirmation{
         Confirmation{plan:self.plan(),dedup:domain(b"gitdock/owned-remote-once/v1",&self.plan().0),
@@ -165,19 +244,55 @@ impl Receipt{
     }
     fn record(&self)->RecordSpec{let bytes=self.encode();RecordSpec{kind:Kind::Receipt,id:self.plan(),len:bytes.len() as u64,digest:key(&bytes)}}
 }
-struct Session{
-    _root:tempfile::TempDir,native:Native,receipt:Receipt,pack:Option<Vec<u8>>,challenge:[u8;32],generation:u64,last_request:u64,
+struct Enrollment{root_id:Key,registration:Key,record:RecordSpec}
+const ENROLL:&[u8]=b"GITDOCK-OWNED-REMOTE-ENROLLMENT-V1\0";
+impl Enrollment {
+    fn save(&self,root:&Path)->Result<()>{
+        let mut data=ENROLL.to_vec();for k in [self.root_id,self.registration,self.record.id,self.record.digest]{data.extend(k.0);}
+        data.extend(self.record.len.to_be_bytes());
+        let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(root.join("enrollment")).map_err(|_|stale())?;
+        file.write_all(&data).and_then(|_|file.sync_all()).map_err(|_|stale())?;
+        fs::File::open(root).and_then(|f|f.sync_all()).map_err(|_|stale())?;
+        fs::File::open(root.parent().ok_or_else(stale)?).and_then(|f|f.sync_all()).map_err(|_|stale())
+    }
+    fn open(root:&Path)->Result<Self>{
+        let root_id=private(root)?;let path=root.join("enrollment");if fs::symlink_metadata(&path).map_err(|_|stale())?.mode()&0o777!=0o600{return Err(stale());}let bytes=regular(&path,512)?;
+        let data=bytes.strip_prefix(ENROLL).ok_or_else(stale)?;
+        if data.len()!=136{return Err(stale());}
+        let k=|i:usize|data[i..i+32].try_into().map(Key).map_err(|_|stale());
+        if k(0)?!=root_id{return Err(stale());}
+        let len=u64::from_be_bytes(data[128..].try_into().map_err(|_|stale())?);
+        if len==0||len>512{return Err(stale());}
+        Ok(Self{root_id,registration:k(32)?,record:RecordSpec{kind:Kind::Receipt,id:k(64)?,digest:k(96)?,len}})
+    }
+}
+pub struct Session{
+    _temp:Option<tempfile::TempDir>,root:PathBuf,id:String,native:Native,receipt:Receipt,pack:Option<Vec<u8>>,challenge:[u8;32],generation:u64,last_request:u64,
     store:Option<Store>,registration:Key,ledger:Option<Ledger>,task:Option<i64>,
 }
 impl Session{
-    fn prepare(exe:&Path,pin:Key,format:&str,generation:u64,c:&Cancel)->Result<Self>{
+    pub async fn prepare(exe:PathBuf,q:pb::OwnedRemotePrepare,generation:u64,cancel:Cancel)->Result<(pb::OwnedRemotePlan,Self)>{
+        tokio::task::spawn_blocking(move||{
+            if !q.explicitly_create_owned{return Err(invalid());}
+            let pin=build_pin()?;
+            let session=Self::prepare_sync(&exe,pin,&q.object_format,generation,&cancel,true)?;
+            Ok((session.plan(),session))
+        }).await.map_err(|_|stale())?
+    }
+    fn prepare_sync(exe:&Path,pin:Key,format:&str,generation:u64,c:&Cancel,persist:bool)->Result<Self>{
         if !matches!(format,"sha1"|"sha256")||generation==0{return Err(invalid());}
         check(c)?;
-        let root=tempfile::Builder::new().prefix("gitdock-owned-remote-").permissions(fs::Permissions::from_mode(0o700)).tempdir_in("/tmp").map_err(|_|stale())?;
-        let native=Native::install(root.path(),exe,pin)?;
+        let temp=tempfile::Builder::new().prefix(PREFIX).rand_bytes(16).permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root_parent()?).map_err(|_|stale())?;
+        let root=temp.path().to_owned();let id=root.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix(PREFIX)).filter(|s|valid_id(s)).ok_or_else(stale)?.to_owned();
+        let native=Native::install(&root,exe,pin)?;
         native.init(Repo::Source,format,c)?;native.init(Repo::Receiver,format,c)?;native.init(Repo::Independent,format,c)?;
         let source=native.path(Repo::Source);let receiver=native.path(Repo::Receiver);let independent=native.path(Repo::Independent);
-        let body=b"generated transfer fixture\n";fs::write(source.join("draft.txt"),body).map_err(|_|stale())?;fs::write(source.join("loose.txt"),b"untracked remains local\n").map_err(|_|stale())?;
+        let body=b"generated transfer fixture\n";
+        for(name,bytes)in [("draft.txt",body.as_slice()),("loose.txt",b"untracked remains local\n".as_slice())]{
+            let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(source.join(name)).map_err(|_|stale())?;
+            file.write_all(bytes).and_then(|_|file.sync_all()).map_err(|_|stale())?;
+        }
+        fs::File::open(&source).and_then(|f|f.sync_all()).map_err(|_|stale())?;
         let blob=line(native.run(Repo::Source,&["hash-object","-w","--stdin"],Some(body),c)?)?;
         if !oid(&blob,format){return Err(stale());}
         native.run(Repo::Source,&["update-index","--add","--cacheinfo",&format!("100644,{blob},draft.txt")],None,c)?;
@@ -197,11 +312,14 @@ impl Session{
         if native.read_ref(Repo::Independent,format,c)?.as_deref()!=Some(candidate.as_str())||native.read_ref(Repo::Receiver,format,c)?.is_some(){return Err(stale());}
         let receipt=Receipt{source_id:dir_id(&source)?,receiver_id:dir_id(&receiver)?,receiver_objects:dir_id(&receiver.join("objects"))?,receiver_heads:dir_id(&receiver.join("refs/heads"))?,
             source_seal,receiver_before:snapshot(&receiver,false,c)?,receiver_meta:snapshot(&receiver,true,c)?,pack_digest:key(&pack),format:format.into(),candidate,pack_len:pack.len() as u64};
-        let store=Store::create(root.path(),&[&source,&receiver,&independent]).map_err(store_err)?;
+        let store=Store::create(&root,&[&source,&receiver,&independent]).map_err(store_err)?;
         store.publish(receipt.record(),Cursor::new(receipt.encode()),||*c.borrow()).map_err(store_err)?;let registration=store.registration();
-        let ledger=Ledger::create_private(&root.path().join("tasks.sqlite")).map_err(ledger_err)?;
+        let ledger=Ledger::create_private(&root.join("tasks.sqlite")).map_err(ledger_err)?;
         let mut challenge=[0;32];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut challenge)).map_err(|_|denied())?;
-        Ok(Self{_root:root,native,receipt,pack:Some(pack),challenge,generation,last_request:0,store:Some(store),registration,ledger:Some(ledger),task:None})
+        Enrollment{root_id:native.root_id,registration,record:receipt.record()}.save(&root)?;
+        check(c)?;
+        let keep=if persist{let kept=temp.into_path();if kept!=root{return Err(stale());}None}else{Some(temp)};
+        Ok(Self{_temp:keep,root,id,native,receipt,pack:Some(pack),challenge,generation,last_request:0,store:Some(store),registration,ledger:Some(ledger),task:None})
     }
     fn verify_receipt(&self,c:&Cancel)->Result<()>{
         let mut bytes=Vec::new();self.store.as_ref().ok_or_else(stale)?.read(self.receipt.record(),||*c.borrow()).map_err(store_err)?.read_to_end(&mut bytes).map_err(|_|stale())?;
@@ -217,7 +335,7 @@ impl Session{
     }
     fn plan(&self)->pb::OwnedRemotePlan{
         pb::OwnedRemotePlan{plan_id:self.receipt.plan().0.to_vec(),receipt_digest:self.receipt.record().digest.0.to_vec(),
-            challenge:self.challenge.to_vec(),candidate_oid:self.receipt.candidate.clone(),pack_bytes:self.receipt.pack_len,independent_receiver_verified:true,object_format:self.receipt.format.clone()}
+            challenge:self.challenge.to_vec(),candidate_oid:self.receipt.candidate.clone(),pack_bytes:self.receipt.pack_len,independent_receiver_verified:true,object_format:self.receipt.format.clone(),workspace_id:self.id.clone()}
     }
     fn observe(&self,c:&Cancel)->Result<Option<String>>{
         self.check_scene(c)?;
@@ -232,10 +350,13 @@ impl Session{
         let verified=observed.is_ok();let observed=observed.ok().flatten().unwrap_or_default();
         let completed=t.state==State::Completed&&verified&&observed==self.receipt.candidate;
         pb::OwnedRemoteStatus{plan_id:self.receipt.plan().0.to_vec(),task_id:t.id,candidate_oid:self.receipt.candidate.clone(),
-            observed_remote_oid:observed,verified_source_unchanged:verified,completed,unknown:!completed,upstream_configured:false,remote_read_verified:verified}
+            observed_remote_oid:observed,verified_source_unchanged:verified,completed,unknown:!completed,upstream_configured:false,remote_read_verified:verified,workspace_id:self.id.clone(),sequence:t.sequence}
     }
-    fn confirm(&mut self,q:pb::OwnedRemoteConfirm,c:&Cancel,lose_receipt:bool)->Result<pb::OwnedRemoteStatus>{
-        if !q.explicitly_confirmed||q.plan_id!=self.receipt.plan().0||q.receipt_digest!=self.receipt.record().digest.0||q.challenge!=self.challenge{return Err(invalid());}
+    pub async fn confirm(self,q:pb::OwnedRemoteConfirm,generation:u64,cancel:Cancel)->(Result<pb::OwnedRemoteStatus>,Self){
+        tokio::task::spawn_blocking(move||{let mut s=self;let result=if generation!=s.generation{Err(invalid())}else{s.confirm_sync(q,&cancel,false)};(result,s)}).await.expect("owned remote worker stopped; no replay")
+    }
+    fn confirm_sync(&mut self,q:pb::OwnedRemoteConfirm,c:&Cancel,lose_receipt:bool)->Result<pb::OwnedRemoteStatus>{
+        if !q.explicitly_confirmed||q.workspace_id!=self.id||q.plan_id!=self.receipt.plan().0||q.receipt_digest!=self.receipt.record().digest.0||q.challenge!=self.challenge{return Err(invalid());}
         self.verify_receipt(c)?;
         if let Some(id)=self.task{let task=self.ledger.as_ref().ok_or_else(stale)?.get(id).map_err(ledger_err)?;return Ok(self.status(task,self.observe(c)));}
         self.check_scene(c)?;
@@ -262,35 +383,65 @@ impl Session{
         let task=self.ledger.as_mut().ok_or_else(stale)?.record_outcome(running,outcome).map_err(ledger_err)?;
         Ok(self.status(task,execute))
     }
-    fn recheck(&mut self,q:pb::OwnedRemoteRecheck,c:&Cancel)->Result<pb::OwnedRemoteStatus>{
-        if q.plan_id!=self.receipt.plan().0{return Err(invalid());}
+    pub async fn recheck(self,q:pb::OwnedRemoteRecheck,generation:u64,cancel:Cancel)->(Result<pb::OwnedRemoteStatus>,Self){
+        tokio::task::spawn_blocking(move||{let mut s=self;let result=if generation==0{Err(invalid())}else{s.recheck_sync(q,&cancel)};(result,s)}).await.expect("owned remote worker stopped; no replay")
+    }
+    fn recheck_sync(&mut self,q:pb::OwnedRemoteRecheck,c:&Cancel)->Result<pb::OwnedRemoteStatus>{
+        if q.workspace_id!=self.id||q.plan_id!=self.receipt.plan().0{return Err(invalid());}
         self.verify_receipt(c)?;
         let id=self.task.ok_or_else(stale)?;let task=self.ledger.as_ref().ok_or_else(stale)?.get(id).map_err(ledger_err)?;
         let observed=self.observe(c);
-        let task=match &observed{Ok(Some(value)) if value==&self.receipt.candidate&&task.state==State::Unknown=>{
+        let task=match &observed{Ok(Some(value)) if value==&self.receipt.candidate&&matches!(task.state,State::Unknown|State::Running|State::CancelRequested|State::Partial|State::Paused)=>{
             let evidence=self.evidence(value);self.ledger.as_mut().ok_or_else(stale)?.reconcile_after_verification(task,Outcome::Completed(evidence)).map_err(ledger_err)?
         },_=>task};
         Ok(self.status(task,observed))
     }
+    pub async fn recover(exe:PathBuf,q:pb::OwnedRemoteRecheck,cancel:Cancel)->Result<pb::OwnedRemoteStatus>{
+        tokio::task::spawn_blocking(move||Self::recover_sync(&exe,q,&cancel)).await.map_err(|_|stale())?
+    }
+    fn recover_sync(exe:&Path,q:pb::OwnedRemoteRecheck,c:&Cancel)->Result<pb::OwnedRemoteStatus>{
+        let pin=build_pin()?;if digest_executable(exe)?!=pin{return Err(denied());}
+        if !valid_id(&q.workspace_id)||q.plan_id.len()!=32{return Err(invalid());}
+        let root=root_parent()?.join(format!("{PREFIX}{}",q.workspace_id));
+        let enrollment=Enrollment::open(&root)?;
+        if q.plan_id!=enrollment.record.id.0{return Err(stale());}
+        let native=Native{exe:root.join("pinned-git"),home:root.join("home"),root:root.clone(),root_id:enrollment.root_id,pin};
+        native.attest()?;
+        let source=native.path(Repo::Source);let receiver=native.path(Repo::Receiver);let independent=native.path(Repo::Independent);
+        for p in [&source,&receiver,&independent]{private(p)?;}
+        // Exclusive durable Store open plus Linux parent-death isolation and
+        // absent Git lock files fence old executors; no task/ticket creation.
+        let store=Store::open(&root,&[&source,&receiver,&independent],enrollment.registration).map_err(store_err)?;
+        let mut bytes=Vec::new();store.read(enrollment.record,||*c.borrow()).map_err(store_err)?.read_to_end(&mut bytes).map_err(|_|stale())?;
+        let receipt=Receipt::decode(&bytes)?;let spec=receipt.record();
+        if spec.id!=enrollment.record.id||spec.len!=enrollment.record.len||spec.digest!=enrollment.record.digest{return Err(stale());}
+        let ledger=Ledger::open_private(&root.join("tasks.sqlite")).map_err(ledger_err)?;
+        let task=ledger.lookup_plan(receipt.source_id,receipt.plan()).map_err(ledger_err)?.ok_or_else(stale)?;
+        ledger.verify_identity(task.id,&receipt.confirmation()).map_err(ledger_err)?;
+        let mut session=Self{_temp:None,root,id:q.workspace_id.clone(),native,receipt,pack:None,challenge:[0;32],generation:0,last_request:0,store:Some(store),registration:enrollment.registration,ledger:Some(ledger),task:Some(task.id)};
+        session.recheck_sync(q,c)
+    }
+    #[cfg(test)]
     fn dispatch(&mut self,r:pb::Request,c:&Cancel,lose_receipt:bool)->pb::Response{
         use pb::{request::Action,response::Result as Reply};
         let result=(||{
             if r.generation!=self.generation||r.request_id==0||r.request_id<=self.last_request{return Err(stale());}
             self.last_request=r.request_id;
             match r.action{
-                Some(Action::OwnedRemotePrepare(q)) if q.object_format==self.receipt.format&&self.task.is_none()=>Ok(Reply::OwnedRemotePlan(self.plan())),
-                Some(Action::OwnedRemoteConfirm(q))=>self.confirm(q,c,lose_receipt).map(Reply::OwnedRemoteStatus),
-                Some(Action::OwnedRemoteRecheck(q))=>self.recheck(q,c).map(Reply::OwnedRemoteStatus),
+                Some(Action::OwnedRemotePrepare(q)) if q.explicitly_create_owned&&q.object_format==self.receipt.format&&self.task.is_none()=>Ok(Reply::OwnedRemotePlan(self.plan())),
+                Some(Action::OwnedRemoteConfirm(q))=>self.confirm_sync(q,c,lose_receipt).map(Reply::OwnedRemoteStatus),
+                Some(Action::OwnedRemoteRecheck(q))=>self.recheck_sync(q,c).map(Reply::OwnedRemoteStatus),
                 _=>Err(invalid())
             }
         })().unwrap_or_else(Reply::Failure);
         pb::Response{request_id:r.request_id,generation:r.generation,result:Some(result)}
     }
+    #[cfg(test)]
     fn reopen_receipts(&mut self)->Result<()>{
         self.store.take();self.ledger.take();
         let source=self.native.path(Repo::Source);let receiver=self.native.path(Repo::Receiver);let independent=self.native.path(Repo::Independent);
-        self.store=Some(Store::open(self._root.path(),&[&source,&receiver,&independent],self.registration).map_err(store_err)?);
-        self.ledger=Some(Ledger::open_private(&self._root.path().join("tasks.sqlite")).map_err(ledger_err)?);
+        self.store=Some(Store::open(&self.root,&[&source,&receiver,&independent],self.registration).map_err(store_err)?);
+        self.ledger=Some(Ledger::open_private(&self.root.join("tasks.sqlite")).map_err(ledger_err)?);
         // This reopening path is readback only; it can never reconstruct the
         // one-shot pack or create a new write permit after a lost receipt.
         self.pack.take();Ok(())
@@ -307,15 +458,15 @@ mod tests{
         // Only this test-only enrollment calculates a fixture pin; runtime
         // pinning is a separate reviewed install-attestation requirement.
         let (tx,c)=tokio::sync::watch::channel(false);
-        (Session::prepare(&exe,pin,format,7,&c).unwrap(),c,tx)
+        (Session::prepare_sync(&exe,pin,format,7,&c,false).unwrap(),c,tx)
     }
     fn request(id:u64,action:Action)->pb::Request{pb::Request{request_id:id,generation:7,action:Some(action)}}
     fn plan(s:&mut Session,c:&Cancel,format:&str)->pb::OwnedRemotePlan{
-        let Reply::OwnedRemotePlan(p)=s.dispatch(request(1,Action::OwnedRemotePrepare(pb::OwnedRemotePrepare{object_format:format.into()})),c,false).result.unwrap()else{panic!("plan")};
+        let Reply::OwnedRemotePlan(p)=s.dispatch(request(1,Action::OwnedRemotePrepare(pb::OwnedRemotePrepare{object_format:format.into(),explicitly_create_owned:true})),c,false).result.unwrap()else{panic!("plan")};
         assert!(p.independent_receiver_verified&&p.pack_bytes>0&&p.pack_bytes<=MAX_PACK as u64&&oid(&p.candidate_oid,format));p
     }
-    fn confirm(p:&pb::OwnedRemotePlan)->Action{Action::OwnedRemoteConfirm(pb::OwnedRemoteConfirm{plan_id:p.plan_id.clone(),receipt_digest:p.receipt_digest.clone(),challenge:p.challenge.clone(),explicitly_confirmed:true})}
-    fn recheck(p:&pb::OwnedRemotePlan)->Action{Action::OwnedRemoteRecheck(pb::OwnedRemoteRecheck{plan_id:p.plan_id.clone()})}
+    fn confirm(p:&pb::OwnedRemotePlan)->Action{Action::OwnedRemoteConfirm(pb::OwnedRemoteConfirm{plan_id:p.plan_id.clone(),receipt_digest:p.receipt_digest.clone(),challenge:p.challenge.clone(),explicitly_confirmed:true,workspace_id:p.workspace_id.clone()})}
+    fn recheck(p:&pb::OwnedRemotePlan)->Action{Action::OwnedRemoteRecheck(pb::OwnedRemoteRecheck{plan_id:p.plan_id.clone(),workspace_id:p.workspace_id.clone()})}
     #[test]fn real_generated_owned_remote_transfer_one_shot_and_readback(){
         for format in ["sha1","sha256"]{
             let (mut s,c,_tx)=fixture(format);let p=plan(&mut s,&c,format);
@@ -371,3 +522,7 @@ mod tests{
         }
     }
 }
+
+}
+#[cfg(target_os="linux")]
+pub use linux::Session;

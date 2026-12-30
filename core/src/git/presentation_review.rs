@@ -70,7 +70,7 @@ fn parse_url(text:&str)->Result<UrlParts>{
     Ok(r)
 }
 impl Git{
-    async fn read_presentation_blob(&self,dir:&Path,oid:&str,len:usize,cap:usize,cancel:&Cancel)->Result<Vec<u8>>{
+    pub(super) async fn read_presentation_blob(&self,dir:&Path,oid:&str,len:usize,cap:usize,cancel:&Cancel)->Result<Vec<u8>>{
         strict_oid(oid.as_bytes(),len).map_err(|_|invalid())?;
         if self.immutable_object_type(dir,oid,len,cancel).await?!="blob"{return Err(unsupported());}
         let args=["cat-file","-s",oid].map(str::to_owned);

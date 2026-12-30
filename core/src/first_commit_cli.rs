@@ -463,3 +463,214 @@ mod tests{
         }
     }
 }
+
+// Separate native expected-old gate for the future app-owned born commit.
+// No caller is wired in the normal binary until a complete born-archive
+// independent restore and durable receipt proves all logical layers.
+#[allow(dead_code)]
+pub(crate) struct BornUpdate<'a>{
+    root:PathBuf,executable:PathBuf,branch:String,old:String,next:String,before:Snapshot,
+    old_ref:(Identity,Vec<u8>),lease:&'a IndexLease,
+}
+#[allow(dead_code)]
+impl<'a> BornUpdate<'a>{
+    /// Caller must independently verify object identity and restore the full
+    /// born DAG and all layers before pinning. No arbitrary ref target or
+    /// detached HEAD. Payload must bind one exact parent and staged tree.
+    pub(crate) fn pin(root:&Path,executable:&Path,branch:&str,old:&CommitStamp,candidate:&CommitStamp,raw_candidate:&[u8],lease:&'a IndexLease)->Result<Self>{
+        leaf(branch)?;
+        if !root.is_absolute()||!executable.is_absolute()||fs::canonicalize(root).map_err(|_|Error::Unverified)?!=root{return Err(Error::Unsupported);}
+        let fmt=match old.oid.len(){40=>crate::backup_manifest::ObjectFormat::Sha1,64=>crate::backup_manifest::ObjectFormat::Sha256,_=>return Err(Error::Invalid)};
+        old.validate(fmt)?;candidate.validate(fmt)?;
+        if candidate.parents!=1||candidate.oid==old.oid||raw_candidate.len()>LIMIT as usize||
+            candidate.payload_digest.0!=<[u8;32]>::from(Sha256::digest(raw_candidate)){return Err(Error::Unverified);}
+        let split=raw_candidate.windows(2).position(|b|b==b"\n\n").ok_or(Error::Unverified)?;
+        let head=&raw_candidate[..split];let message=&raw_candidate[split+2..];
+        if candidate.message_digest.0!=<[u8;32]>::from(Sha256::digest(message)){return Err(Error::Unverified);}
+        let mut lines=head.split(|b|*b==b'\n');let mut tree=b"tree ".to_vec();tree.extend_from_slice(&candidate.tree_oid);
+        if lines.next()!=Some(tree.as_slice()){return Err(Error::Unverified);}
+        let mut parent=b"parent ".to_vec();parent.extend_from_slice(&old.oid);
+        if lines.next()!=Some(parent.as_slice())||lines.any(|b|b.starts_with(b"parent ")||b.starts_with(b"tree ")){return Err(Error::Unverified);}
+        let before=Snapshot::read(root)?;
+        if before.head!=format!("ref: refs/heads/{branch}\n").as_bytes()||lease.root!=root{return Err(Error::Stale);}
+        lease.verify()?;let g=root.join(".git");
+        absent(&g.join("HEAD.lock"))?;absent(&g.join("refs/heads").join(format!("{branch}.lock")))?;
+        let old_ref=regular(&g.join("refs/heads").join(branch))?;
+        let mut expected=old.oid.clone();expected.push(b'\n');if old_ref.1!=expected{return Err(Error::Stale);}
+        Ok(Self{root:root.into(),executable:executable.into(),branch:branch.into(),old:String::from_utf8(old.oid.clone()).map_err(|_|Error::Invalid)?,
+            next:String::from_utf8(candidate.oid.clone()).map_err(|_|Error::Invalid)?,before,old_ref,lease})
+    }
+    fn recheck(&self)->Result<()>{
+        self.lease.verify()?;
+        if Snapshot::read(&self.root)?!=self.before||regular(&self.root.join(".git/refs/heads").join(&self.branch))?!=self.old_ref{return Err(Error::Stale);}Ok(())
+    }
+    pub(crate) async fn prepare(self)->Result<PreparedBorn<'a>>{
+        self.recheck()?;
+        let mut cmd=Command::new(&self.executable);
+        cmd.env_clear().env("HOME",&self.root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1")
+            .env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","")
+            .current_dir(&self.root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","update-ref","--stdin"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
+        let mut t=PreparedBorn{pinned:self,child,isolation,locks:None};
+        let command=format!("start\noption no-deref\nupdate refs/heads/{} {} {}\nprepare\n",t.pinned.branch,t.pinned.next,t.pinned.old);
+        if t.exchange(&command,b"start: ok\nprepare: ok\n").await.is_err(){t.abort().await;return Err(Error::Unverified);}
+        let checks=(||{t.pinned.recheck()?;let g=t.pinned.root.join(".git");
+            let head=regular(&g.join("HEAD.lock"))?.0;let r=regular(&g.join("refs/heads").join(format!("{}.lock",t.pinned.branch)))?.0;
+            t.pinned.recheck()?;Ok((head,r))})();
+        match checks{Ok(locks)=>{t.locks=Some(locks);Ok(t)},Err(e)=>{t.abort().await;Err(e)}}
+    }
+}
+#[allow(dead_code)]
+pub(crate) struct PreparedBorn<'a>{pinned:BornUpdate<'a>,child:Child,isolation:Isolation,locks:Option<(Identity,Identity)>}
+#[allow(dead_code)]
+impl PreparedBorn<'_>{
+    async fn exchange(&mut self,command:&str,expected:&[u8])->Result<()>{
+        timeout(WAIT,async{
+            self.child.stdin.as_mut().ok_or(Error::Unverified)?.write_all(command.as_bytes()).await.map_err(|_|Error::Unverified)?;
+            let mut out=vec![0;expected.len()];self.child.stdout.as_mut().ok_or(Error::Unverified)?.read_exact(&mut out).await.map_err(|_|Error::Unverified)?;
+            if out!=expected{return Err(Error::Unverified);}Ok(())
+        }).await.map_err(|_|Error::Unverified)?
+    }
+    async fn stop(&mut self)->bool{
+        self.child.stdin.take();match timeout(WAIT,self.isolation.wait(&mut self.child)).await{Ok(Ok(s))=>s.success(),_=>{let _=self.isolation.stop();false}}
+    }
+    pub(crate) async fn abort(mut self){let _=self.exchange("abort\n",b"abort: ok\n").await;self.stop().await;}
+    pub(crate) fn verify_locks(&self)->Result<()>{
+        self.pinned.recheck()?;let g=self.pinned.root.join(".git");
+        let r=(regular(&g.join("HEAD.lock"))?.0,regular(&g.join("refs/heads").join(format!("{}.lock",self.pinned.branch)))?.0);
+        if Some(r)!=self.locks{return Err(Error::Stale);}Ok(())
+    }
+    pub(crate) async fn commit(mut self)->Publication{
+        if self.verify_locks().is_err(){self.abort().await;return Publication::Unknown;}
+        let response=self.exchange("commit\n",b"commit: ok\n").await;let stopped=self.stop().await;
+        if response.is_ok()&&stopped{Publication::Published}else{Publication::Unknown}
+    }
+}
+
+#[cfg(test)]
+mod born_gate_tests{
+    use super::*;
+    use crate::task_ledger::Key;
+    use std::{io::Write,process::Command};
+    fn git(exe:&Path,root:&Path,args:&[&str],input:&[u8])->Vec<u8>{
+        let mut child=Command::new(exe).current_dir(root).env_clear().env("HOME",root).env("GIT_CONFIG_NOSYSTEM","1")
+            .env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_ALLOW_PROTOCOL","").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.as_mut().unwrap().write_all(input).unwrap();let o=child.wait_with_output().unwrap();assert!(o.status.success(),"{args:?}: {}",String::from_utf8_lossy(&o.stderr));o.stdout
+    }
+    fn string(b:Vec<u8>)->String{String::from_utf8(b).unwrap().trim_end().into()}
+    fn stamp(oid:&str,tree:&str,raw:&[u8],parents:u32)->CommitStamp{
+        let n=raw.windows(2).position(|x|x==b"\n\n").unwrap();
+        CommitStamp{oid:oid.as_bytes().to_vec(),tree_oid:tree.as_bytes().to_vec(),payload_digest:Key(Sha256::digest(raw).into()),message_digest:Key(Sha256::digest(&raw[n+2..]).into()),parents}
+    }
+    #[tokio::test]
+    async fn exact_old_ref_and_candidate_parent_preserve_external_winner_and_staged_tree(){
+        let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p|p.join("git")).find(|p|p.is_absolute()&&p.is_file()).unwrap().canonicalize().unwrap();
+        for fmt in ["sha1","sha256"]{
+            let t=tempfile::tempdir().unwrap();let r=t.path();let scratch=tempfile::tempdir().unwrap();let p=scratch.path();
+            let init=format!("--object-format={fmt}");
+            for path in [r,p]{git(&exe,path,&["init","-q","--template=","-b","main",&init],b"");}
+            fs::write(r.join("draft"),b"first\n").unwrap();git(&exe,r,&["add","draft"],b"");
+            git(&exe,r,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","first"],b"");
+            let old=string(git(&exe,r,&["rev-parse","HEAD"],b""));let old_tree=string(git(&exe,r,&["rev-parse","HEAD^{tree}"],b""));
+            let old_raw=git(&exe,r,&["cat-file","commit",&old],b"");let old_stamp=stamp(&old,&old_tree,&old_raw,0);
+            // Copy real born objects to independent private scratch; restore
+            // exact old commit and tree and independently build new staged tree.
+            let pack=git(&exe,r,&["pack-objects","--stdout","--revs"],format!("{old}\n").as_bytes());
+            git(&exe,p,&["unpack-objects"],&pack);assert_eq!(git(&exe,p,&["cat-file","commit",&old],b""),old_raw);
+            git(&exe,p,&["update-ref","refs/heads/main",&old],b"");
+            assert_eq!(git(&exe,p,&["show","HEAD:draft"],b""),b"first\n");
+            fs::write(r.join("draft"),b"second\n").unwrap();git(&exe,r,&["add","draft"],b"");
+            fs::write(r.join("draft"),b"unstaged\n").unwrap();
+            let index=fs::read(r.join(".git/index")).unwrap();let blob=string(git(&exe,r,&["rev-parse",":draft"],b""));
+            let bytes=git(&exe,r,&["cat-file","blob",&blob],b"");assert_eq!(bytes,b"second\n");
+            assert_eq!(string(git(&exe,p,&["hash-object","-w","--stdin"],&bytes)),blob);
+            git(&exe,p,&["update-index","--add","--cacheinfo",&format!("100644,{blob},draft")],b"");
+            let tree=string(git(&exe,p,&["write-tree"],b""));
+            let raw=format!("tree {tree}\nparent {old}\nauthor Fixture <fixture@example.invalid> 1600000000 +0000\ncommitter Fixture <fixture@example.invalid> 1600000000 +0000\n\nsecond\n");
+            let next=string(git(&exe,p,&["hash-object","-w","-t","commit","--stdin"],raw.as_bytes()));let candidate=stamp(&next,&tree,raw.as_bytes(),1);
+            let pack=git(&exe,p,&["pack-objects","--stdout","--revs"],format!("{next}\n").as_bytes());git(&exe,r,&["unpack-objects"],&pack);
+            assert_eq!(git(&exe,r,&["cat-file","commit",&next],b""),raw.as_bytes());
+            let lease=IndexLease::acquire(r).unwrap();
+            let mut forged=raw.clone();forged.push('x');assert!(BornUpdate::pin(r,&exe,"main",&old_stamp,&candidate,forged.as_bytes(),&lease).is_err());
+            let gate=BornUpdate::pin(r,&exe,"main",&old_stamp,&candidate,raw.as_bytes(),&lease).unwrap();
+            // Native concurrent winner between pin and prepare is preserved.
+            let winner=string(git(&exe,r,&["hash-object","-w","-t","commit","--stdin"],format!("{raw}winner\n").as_bytes()));
+            git(&exe,r,&["update-ref","refs/heads/main",&winner,&old],b"");
+            assert!(gate.prepare().await.is_err());assert_eq!(string(git(&exe,r,&["rev-parse","HEAD"],b"")),winner);
+            git(&exe,r,&["update-ref","refs/heads/main",&old,&winner],b"");
+            let prepared=BornUpdate::pin(r,&exe,"main",&old_stamp,&candidate,raw.as_bytes(),&lease).unwrap().prepare().await.unwrap();
+            assert!(r.join(".git/HEAD.lock").is_file());assert!(r.join(".git/refs/heads/main.lock").is_file());assert!(r.join(".git/index.lock").is_file());
+            prepared.verify_locks().unwrap();assert!(matches!(prepared.commit().await,Publication::Published));drop(lease);
+            assert_eq!(string(git(&exe,r,&["rev-parse","HEAD"],b"")),next);
+            assert_eq!(string(git(&exe,r,&["rev-parse","HEAD^"],b"")),old);
+            assert_eq!(git(&exe,r,&["show","HEAD:draft"],b""),b"second\n");
+            assert_eq!(fs::read(r.join("draft")).unwrap(),b"unstaged\n");assert_eq!(fs::read(r.join(".git/index")).unwrap(),index);
+            let lease=IndexLease::acquire(r).unwrap();assert!(BornUpdate::pin(r,&exe,"main",&old_stamp,&candidate,raw.as_bytes(),&lease).is_err());
+        }
+    }
+}
+
+// Stage publication in a private, expressly enrolled owned repository only.
+// Git supplies the exact candidate index bytes from independent storage. The
+// application writes no index semantics; it exclusively publishes that image
+// via Git's native index.lock convention under prepared native ref verification.
+pub(crate) struct PreparedStage<'a>{
+    root:PathBuf,branch:String,old_ref:(Identity,Vec<u8>),before:Snapshot,lease:&'a IndexLease,
+    child:Child,isolation:Isolation,locks:Option<(Identity,Identity)>,
+}
+impl<'a> PreparedStage<'a>{
+    pub(crate) async fn pin(root:&Path,executable:&Path,branch:&str,old:&str,lease:&'a IndexLease)->Result<Self>{
+        leaf(branch)?;if !root.is_absolute()||!executable.is_absolute()||lease.root!=root||fs::canonicalize(root).map_err(|_|Error::Unverified)?!=root||
+            !matches!(old.len(),40|64)||!old.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Unsupported);}
+        let before=Snapshot::read(root)?;let g=root.join(".git");
+        if before.head!=format!("ref: refs/heads/{branch}\n").as_bytes(){return Err(Error::Stale);}
+        lease.verify()?;absent(&g.join("HEAD.lock"))?;absent(&g.join("refs/heads").join(format!("{branch}.lock")))?;
+        let old_ref=regular(&g.join("refs/heads").join(branch))?;
+        if old_ref.1!=format!("{old}\n").as_bytes(){return Err(Error::Stale);}
+        let mut cmd=Command::new(executable);
+        cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1")
+            .env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","")
+            .current_dir(root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","update-ref","--stdin"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
+        let mut t=Self{root:root.into(),branch:branch.into(),old_ref,before,lease,child,isolation,locks:None};
+        let q=format!("start\noption no-deref\nverify refs/heads/{branch} {old}\nprepare\n");
+        if t.exchange(&q,b"start: ok\nprepare: ok\n").await.is_err(){t.abort().await;return Err(Error::Unverified);}
+        let locks=t.lock_id();match locks{
+            Ok(locks)=>{t.locks=Some(locks);if t.verify().is_ok(){Ok(t)}else{t.abort().await;Err(Error::Stale)}},
+            Err(e)=>{t.abort().await;Err(e)}}
+    }
+    async fn exchange(&mut self,command:&str,expected:&[u8])->Result<()>{
+        timeout(WAIT,async{self.child.stdin.as_mut().ok_or(Error::Unverified)?.write_all(command.as_bytes()).await.map_err(|_|Error::Unverified)?;
+            let mut out=vec![0;expected.len()];self.child.stdout.as_mut().ok_or(Error::Unverified)?.read_exact(&mut out).await.map_err(|_|Error::Unverified)?;
+            if out!=expected{return Err(Error::Unverified);}Ok(())}).await.map_err(|_|Error::Unverified)?
+    }
+    fn lock_id(&self)->Result<(Identity,Identity)>{
+        let g=self.root.join(".git");Ok((regular(&g.join("HEAD.lock"))?.0,regular(&g.join("refs/heads").join(format!("{}.lock",self.branch)))?.0))
+    }
+    fn source_same(&self)->Result<()>{
+        if Snapshot::read(&self.root)?!=self.before||regular(&self.root.join(".git/refs/heads").join(&self.branch))?!=self.old_ref||
+            Some(self.lock_id()?)!=self.locks{return Err(Error::Stale);}Ok(())
+    }
+    pub(crate) fn verify(&self)->Result<()>{self.lease.verify()?;self.source_same()}
+    async fn stop(&mut self)->bool{self.child.stdin.take();match timeout(WAIT,self.isolation.wait(&mut self.child)).await{Ok(Ok(s))=>s.success(),_=>{let _=self.isolation.stop();false}}}
+    async fn finish(&mut self)->bool{let ok=self.exchange("abort\n",b"abort: ok\n").await.is_ok();self.stop().await&&ok}
+    pub(crate) async fn abort(mut self){let _=self.finish().await;}
+    pub(crate) async fn publish(mut self,bytes:&[u8],expected:[u8;32])->Publication{
+        use std::io::Write;
+        if self.verify().is_err()||bytes.len()>LIMIT as usize||bytes.len()<12||!bytes.starts_with(b"DIRC")||
+            <[u8;32]>::from(Sha256::digest(bytes))!=expected{self.abort().await;return Publication::Rejected;}
+        let mut handle=&self.lease._handle;
+        // Persist the complete independently built native index under the
+        // already-owned exclusive lock, then verify exact file identity.
+        if handle.write_all(bytes).and_then(|_|handle.sync_all()).is_err(){self.abort().await;return Publication::Unknown;}
+        let g=self.root.join(".git");let lock=g.join("index.lock");
+        let exact=regular(&lock).ok().is_some_and(|(id,b)|id==self.lease.identity&&b==bytes);
+        if !exact||self.source_same().is_err(){self.abort().await;return Publication::Unknown;}
+        if fs::rename(&lock,g.join("index")).is_err()||fs::File::open(&g).and_then(|f|f.sync_all()).is_err(){
+            self.abort().await;return Publication::Unknown;}
+        let ok=self.finish().await;
+        if ok&&regular(&g.join("index")).ok().is_some_and(|(id,b)|id==self.lease.identity&&b==bytes){Publication::Published}else{Publication::Unknown}
+    }
+}

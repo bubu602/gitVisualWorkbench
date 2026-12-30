@@ -465,6 +465,8 @@ def sample_app(exe, git, fixture, state, env, label):
 # Deliberately partial evidence export, separate from release_manifest.json.
 # Canonical reference digests are checked against the pinned CSVs in unit tests.
 V3_PARTIAL_REFERENCES = {
+    "GD-001": "bba124eb0aba5557d92baa02841914746bb4d08d2b2b9106583e0a8f46388605",
+    "GD-002": "b788765a7ae4bb9267d13d4843bb29947641014c6c84bf89f3d46795a2b3d414",
     "GD-010": "2c278a2a0add4316b7e5a642597d58e8a29d3f5e32f5f6b632fc5b9c67050380",
     "GD-013": "172b65acaf35b1b2aa783dca7b9b69eb9fe5b1c03df9a202c1be43d40cd204fb",
     "GD-017": "b56aa4fa7827cfcbdb6b854da0b3c1c482aac38ce9b59ee03783eae578d52559",
@@ -481,7 +483,7 @@ def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_ins
     repo_probe.mkdir()
     git = Path(shutil.which("git", path=env.get("PATH")) or "").resolve(strict=True)
     execute([exe, "--v3-repository-evidence-probe", git, fixture, repo_probe],
-            cwd=exe.parent, env=env, timeout=90)
+            cwd=exe.parent, env=env, timeout=130)
     observed = snapshot(fixture)
     if original != observed:
         raise RuntimeError("V3 probe changed repository")
@@ -493,7 +495,7 @@ def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_ins
     repo_raw = json.loads((repo_probe / "probe.json").read_text(encoding="utf-8"))
     if (repo_raw.get("schema") != "v3-repository-partial-probe-1"
             or repo_raw.get("probe_completed") is not True or repo_raw.get("release_eligible") is not False
-            or set(repo_raw.get("results", {})) != {"GD-010", "GD-013"}
+            or set(repo_raw.get("results", {})) != {"GD-001", "GD-002", "GD-010", "GD-013"}
             or repo_raw.get("display_backend") != raw.get("display_backend")
             or any(not v.get("scope") or not v.get("assertions")
                    or not all(a.get("pass") is True for a in v["assertions"]) for v in repo_raw["results"].values())):
@@ -539,12 +541,26 @@ def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_ins
         results[identifier] = {"reference_sha256":reference_sha,"result":"partial",
             "observations":{"path":obs.name,"sha256":digest(obs)},
             "screenshot":{"path":png.name,"sha256":png_sha}}
+    supplemental = {}
+    for name, scope in (
+        ("GD-002-overview.png", "actual staged overview, supplemental to GD-002; no independent acceptance ID"),
+        ("GD-002-staged-diff.png", "actual guarded staged diff, supplemental to GD-002; no independent acceptance ID"),
+    ):
+        png = repo_probe / name
+        if png.stat().st_size < 32 or png.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+            raise RuntimeError("V3 supplemental screenshot missing or malformed")
+        png_sha = digest(png)
+        if png_sha in screenshot_hashes:
+            raise RuntimeError("V3 supplemental screenshot reuses existing pixels")
+        screenshot_hashes.add(png_sha)
+        shutil.copyfile(png, output / name)
+        supplemental[name] = {"path":name,"sha256":png_sha,"scope":scope,"release_eligible":False}
     manifest = {
         "schema":"v3-partial-evidence-1","candidate":identity["candidate_sha"],
         "platform":platform_id,"package_sha256":identity["package_sha256"],
         "run_id":identity["run_id"],"native_installed":bool(native_installed),
         "display_backend":raw["display_backend"],"release_eligible":False,
-        "results":results,"limitations":["fallback viewer absence not independently probed",
+        "results":results,"supplemental_artifacts":supplemental,"limitations":["fallback viewer absence not independently probed",
         "visual reference review and full cases not performed","no independent manifest attestation"]
     }
     (output/"partial-manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")

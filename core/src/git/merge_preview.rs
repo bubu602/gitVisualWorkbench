@@ -8,13 +8,13 @@ use crate::pb::{MergePreviewQuery,MergePreview,MergePreviewEntry,
 const ENTRY_MAX:usize=2_000;
 const DISPLAY_MAX:usize=200;
 const FILE_MAX:u64=2*1024*1024;
-const INPUT_MAX:u64=32*1024*1024;
+pub(super) const INPUT_MAX:u64=32*1024*1024;
 const SCRATCH_MAX:u64=128*1024*1024;
-const DISK_MIN:u64=512*1024*1024;
+pub(super) const DISK_MIN:u64=512*1024*1024;
 fn path_ok(key:&[u8])->bool{
     !key.is_empty()&&key.len()<=4096&&!key.contains(&0)&&key.split(|b|*b==b'/').all(|p|!p.is_empty()&&p!=b"."&&p!=b"..")
 }
-fn tree_budget(data:&[u8],oid_len:usize)->Result<u64>{
+pub(super) fn tree_budget(data:&[u8],oid_len:usize)->Result<u64>{
     if data.is_empty(){return Ok(0);}
     let body=data.strip_suffix(&[0]).ok_or_else(failed)?;
     let mut paths=HashSet::new();let mut total=0u64;
@@ -37,7 +37,7 @@ fn tree_budget(data:&[u8],oid_len:usize)->Result<u64>{
 fn entry(key:&[u8],kind:Change)->MergePreviewEntry{
     MergePreviewEntry{path_key:key.to_vec(),display_path:path_display(key),kind:kind as i32}
 }
-fn parse_simulation(raw:&[u8],code:Option<i32>,oid_len:usize)->Result<(String,Vec<MergePreviewEntry>,u32)>{
+pub(super) fn parse_simulation(raw:&[u8],code:Option<i32>,oid_len:usize)->Result<(String,Vec<MergePreviewEntry>,u32)>{
     if !matches!(code,Some(0)|Some(1)){return Err(failed());}
     let body=raw.strip_suffix(&[0]).ok_or_else(failed)?;
     let mut rows=body.split(|b|*b==0);
@@ -53,7 +53,7 @@ fn parse_simulation(raw:&[u8],code:Option<i32>,oid_len:usize)->Result<(String,Ve
     // Keep conflict status and allow a zero-path manual-review result.
     Ok((tree.into(),entries,paths.len() as u32))
 }
-fn parse_changes(raw:&[u8])->Result<(Vec<MergePreviewEntry>,u32)>{
+pub(super) fn parse_changes(raw:&[u8])->Result<(Vec<MergePreviewEntry>,u32)>{
     if raw.is_empty(){return Ok((vec![],0));}
     let body=raw.strip_suffix(&[0]).ok_or_else(failed)?;
     let rows=body.split(|b|*b==0).collect::<Vec<_>>();
@@ -73,7 +73,7 @@ fn parse_changes(raw:&[u8])->Result<(Vec<MergePreviewEntry>,u32)>{
 // Account for newly generated loose objects without following the source
 // alternate. This is a post-run check, not a hard OS disk cap. Input logical
 // budgets, free-space sampling, timeout and memory isolation bound the run.
-fn scratch_budget(objects:&Path)->Result<()>{
+pub(super) fn scratch_budget(objects:&Path)->Result<()>{
     let mut stack=vec![(objects.to_path_buf(),0usize)];let mut total=0u64;let mut count=0usize;
     while let Some((path,depth))=stack.pop(){
         if depth>2{return Err(limited());}

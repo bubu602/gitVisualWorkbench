@@ -8,12 +8,14 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <optional>
 #include <algorithm>
+#include <functional>
 namespace {
 using namespace gitdock::v1;
 QString tr(const char *s){return QObject::tr(s);}
@@ -34,6 +36,7 @@ QString state(FirstCommitTaskState s){
     }
 }
 }
+static void showOwnedChangeDialog(QWidget *,const QString &,const QString &);
 void showOwnedFirstDialog(QWidget *parent,const QString &gitExecutableHint){
     QDialog dialog(parent);dialog.setWindowTitle(tr("应用自有临时工作区 · 首次提交"));dialog.resize(760,680);
     CoreClient core(&dialog);
@@ -55,6 +58,7 @@ void showOwnedFirstDialog(QWidget *parent,const QString &gitExecutableHint){
     workspace->setPlaceholderText(tr("工作区标识（重启后只读核验）"));auto *recover=new QPushButton(tr("核验已有工作区"),&dialog);
     recoveryRow->addWidget(workspace,1);recoveryRow->addWidget(recover);l->addLayout(recoveryRow);
     auto *status=new QLabel(&dialog);status->setWordWrap(true);status->setTextFormat(Qt::PlainText);status->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(status);
+    auto *next=new QPushButton(tr("自有工作区 · 选行暂存与后续提交"),&dialog);l->addWidget(next);bool followup=false;
     auto *close=new QPushButton(tr("关闭"),&dialog);l->addWidget(close);close->setDefault(true);
     quint64 requestId=0,generation=0,pendingId=0,pendingGeneration=0,reviewGeneration=0;
     enum Phase {Idle,HelloPlan,HelloRecover,Plan,Confirm,Recover};Phase phase=Idle;
@@ -67,6 +71,7 @@ void showOwnedFirstDialog(QWidget *parent,const QString &gitExecutableHint){
         create->setEnabled(!busy&&!plan);
         planButton->setEnabled(!busy&&!plan&&create->isChecked()&&!gitPath->text().isEmpty()&&!draft->toPlainText().isEmpty()&&!message->toPlainText().trimmed().isEmpty());
         consent->setEnabled(!busy&&plan&&!submitted);confirm->setEnabled(!busy&&plan&&!submitted&&consent->isChecked());
+        next->setEnabled(!busy&&idValid(workspace->text().toStdString())&&!gitPath->text().isEmpty());
         workspace->setEnabled(!busy);recover->setEnabled(!busy&&!plan&&idValid(workspace->text().toStdString())&&!gitPath->text().isEmpty());
     };
     auto send=[&](Request r,Phase p,quint64 gen){
@@ -138,8 +143,97 @@ void showOwnedFirstDialog(QWidget *parent,const QString &gitExecutableHint){
         status->setText(tr("提交请求已发送。关闭窗口不代表回滚；保留工作区标识以便重新核验。"));send(std::move(r),Confirm,reviewGeneration);
     });
     QObject::connect(recover,&QPushButton::clicked,&dialog,[&]{if(!recover->isEnabled())return;recoverId=workspace->text();if(handshaken)sendRecovery();else hello(HelloRecover);});
+    QObject::connect(next,&QPushButton::clicked,&dialog,[&]{if(next->isEnabled()){followup=true;dialog.accept();}});
     QObject::connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     refresh();dialog.exec();
     // Disconnect callbacks while their captured local state is still alive.
     QObject::disconnect(&core,nullptr,&dialog,nullptr);core.closeSession();
+    if(followup)showOwnedChangeDialog(parent,gitPath->text(),workspace->text());
+}
+
+
+static void showOwnedChangeDialog(QWidget *parent,const QString &gitPath,const QString &id){
+    QDialog d(parent);d.setWindowTitle(tr("应用自有工作区 · 选行及后续提交"));d.resize(800,720);CoreClient core(&d);
+    auto *layout=new QVBoxLayout(&d);auto *note=new QLabel(tr("限于已完成首次提交的该应用自有工作区。选行将更新暂存索引，工作文件保持原样；之后另行核对并提交选中内容。所有写入均需独立备份恢复，普通仓库不受影响。此初始能力仅支持一次暂存及后续提交。"),&d);
+    note->setWordWrap(true);note->setTextFormat(Qt::PlainText);layout->addWidget(note);
+    auto *workspace=new QLineEdit(id,&d);workspace->setReadOnly(true);layout->addWidget(workspace);
+    auto *draft=new QPlainTextEdit(&d);draft->setPlaceholderText(tr("拟暂存的新文本（不会直接修改工作文件）"));layout->addWidget(draft,1);
+    auto *preview=new QPushButton(tr("预览选择项"),&d);layout->addWidget(preview);
+    auto *rows=new QListWidget(&d);rows->setSelectionMode(QAbstractItemView::NoSelection);layout->addWidget(rows,1);
+    auto *planStage=new QPushButton(tr("复核选中行的暂存候选"),&d);layout->addWidget(planStage);
+    auto *message=new QPlainTextEdit(&d);message->setPlaceholderText(tr("后续提交说明"));message->setMaximumHeight(85);layout->addWidget(message);
+    auto *planCommit=new QPushButton(tr("复核后续提交候选"),&d);layout->addWidget(planCommit);
+    auto *result=new QLabel(tr("尚未核验候选。"),&d);result->setWordWrap(true);result->setTextFormat(Qt::PlainText);result->setTextInteractionFlags(Qt::TextSelectableByMouse);layout->addWidget(result);
+    auto *confirm=new QPushButton(tr("确认已复核的单项操作"),&d);layout->addWidget(confirm);
+    auto *recovery=new QHBoxLayout;auto *recoverStage=new QPushButton(tr("只读核验暂存回执"),&d);auto *recoverCommit=new QPushButton(tr("只读核验提交回执"),&d);
+    recovery->addWidget(recoverStage);recovery->addWidget(recoverCommit);layout->addLayout(recovery);auto *close=new QPushButton(tr("关闭"),&d);layout->addWidget(close);
+    enum Phase{Idle,Hello,Preview,StagePlan,CommitPlan,Confirm,StageRecovery,CommitRecovery};Phase phase=Idle,afterHello=Idle;
+    quint64 serial=0,gen=0,pending=0,pendingGen=0,previewGen=0,planGen=0;bool handshaken=false,submitted=false,staged=false;
+    std::optional<OwnedChangePlan> prev,plan;QString frozenText;
+    auto checked=[&]{for(int i=0;i<rows->count();++i)if(rows->item(i)->checkState()==Qt::Checked)return true;return false;};
+    auto refresh=[&]{bool busy=phase!=Idle;draft->setReadOnly(busy||plan.has_value()||staged);rows->setEnabled(!busy&&!plan&&prev.has_value());message->setReadOnly(busy||plan.has_value());
+        preview->setEnabled(!busy&&!plan&&!staged&&!draft->toPlainText().isEmpty());planStage->setEnabled(!busy&&!plan&&!staged&&prev&&checked()&&frozenText==draft->toPlainText());
+        planCommit->setEnabled(!busy&&!plan&&staged&&!message->toPlainText().trimmed().isEmpty());confirm->setEnabled(!busy&&plan&&!submitted);
+        recoverStage->setEnabled(!busy&&!plan);recoverCommit->setEnabled(!busy&&!plan);};
+    auto send=[&](Request r,Phase p,quint64 g){r.set_request_id(++serial);r.set_generation(g);phase=p;pending=serial;pendingGen=g;
+        if(!core.send(r)){phase=Idle;result->setText(tr("核心不可用；操作不自动重放。"));}refresh();};
+    std::function<void(Phase)> start;
+    start=[&](Phase p){
+        if(!handshaken){afterHello=p;phase=Hello;refresh();if(!core.ready())core.start();else{
+            Request r;auto *h=r.mutable_hello();h->set_major(1);h->set_git_executable(gitPath.toStdString());send(std::move(r),Hello,++gen);}return;}
+        Request r;
+        if(p==Preview){auto *q=r.mutable_owned_change_plan();q->set_workspace_id(id.toStdString());frozenText=draft->toPlainText();q->set_proposed_text(frozenText.toUtf8().toStdString());q->set_preview_only(true);
+            previewGen=++gen;send(std::move(r),p,previewGen);}
+        else if(p==StagePlan&&prev){auto *q=r.mutable_owned_change_plan();q->set_workspace_id(id.toStdString());q->set_proposed_text(frozenText.toUtf8().toStdString());q->set_preview_seal(prev->preview_seal());q->set_explicitly_stage_selected(true);
+            for(int i=0;i<rows->count();++i)if(rows->item(i)->checkState()==Qt::Checked)*q->add_selected()=prev->edits(i);planGen=previewGen;send(std::move(r),p,planGen);}
+        else if(p==CommitPlan){auto *q=r.mutable_owned_change_plan();q->set_workspace_id(id.toStdString());q->set_commit_message(message->toPlainText().toUtf8().toStdString());planGen=++gen;send(std::move(r),p,planGen);}
+        else if(p==StageRecovery||p==CommitRecovery){auto *q=r.mutable_owned_change_confirm();q->set_workspace_id(id.toStdString());q->set_recover_only(true);q->set_commit(p==CommitRecovery);send(std::move(r),p,++gen);}
+    };
+    QObject::connect(&core,&CoreClient::online,&d,[&]{if(phase!=Hello)return;Request r;auto *h=r.mutable_hello();h->set_major(1);h->set_git_executable(gitPath.toStdString());send(std::move(r),Hello,++gen);});
+    QObject::connect(&core,&CoreClient::offline,&d,[&](const QString&t){phase=Idle;handshaken=false;result->setText(t+tr("。请保留标识并只读核验，不自动重放。"));refresh();});
+    QObject::connect(&core,&CoreClient::response,&d,[&](const Response &r){
+        if(phase==Idle||r.request_id()!=pending||r.generation()!=pendingGen)return;auto p=phase;phase=Idle;
+        if(r.has_failure()){result->setText(QString::fromStdString(r.failure().message())+tr("。未证明成功，不自动重放。"));refresh();return;}
+        if(p==Hello){if(!r.has_hello()||r.hello().major()!=1||!r.hello().read_only()){result->setText(tr("握手无效"));refresh();return;}handshaken=true;start(afterHello);return;}
+        if(p==Preview&&r.has_owned_change_plan()){
+            const auto &v=r.owned_change_plan();if(v.workspace_id()!=id.toStdString()||!v.preview_only()||!v.worktree_unchanged()||v.preview_seal().size()!=32||
+                v.edits_size()==0||v.edits_size()!=v.edit_rows_size()||v.edits_size()>128){result->setText(tr("预览响应无效"));refresh();return;}
+            prev=v;rows->clear();for(int i=0;i<v.edits_size();++i){const auto &e=v.edits(i);const auto &x=v.edit_rows(i);
+                if(!x.has_id()||x.id().SerializeAsString()!=e.SerializeAsString()){rows->clear();prev.reset();break;}
+                auto *item=new QListWidgetItem(tr("%1 %2 · %3").arg(e.added()?tr("新增"):tr("删除")).arg(x.source_line()).arg(x.masked()?tr("[内容隐藏]"):QString::fromStdString(x.display_text())),rows);
+                item->setFlags(item->flags()|Qt::ItemIsUserCheckable);item->setCheckState(Qt::Unchecked);}
+            result->setText(tr("请勾选需要暂存的新增或删除行。工作文件保持原样。"));
+        }else if((p==StagePlan||p==CommitPlan)&&r.has_owned_change_plan()){
+            const auto &v=r.owned_change_plan();if(v.workspace_id()!=id.toStdString()||v.preview_only()||!v.independently_restored()||!v.worktree_unchanged()||v.commit()!=(p==CommitPlan)||
+                v.plan_id().size()!=32||v.receipt_digest().size()!=32||v.challenge().size()!=32||(!hexOid(v.candidate_oid(),40)&&!hexOid(v.candidate_oid(),64))||
+                (p==CommitPlan&&(!hexOid(v.expected_old_oid(),int(v.candidate_oid().size()))||!hexOid(v.tree_oid(),int(v.candidate_oid().size()))))){result->setText(tr("候选核验响应无效"));refresh();return;}
+            plan=v;submitted=false;
+            result->setText(p==StagePlan?tr("独立恢复已核验。候选暂存对象：%1\n已选变更：%2；工作文件和 HEAD 均保持原样。").arg(QString::fromStdString(v.candidate_oid())).arg(v.selected_edits()):
+                tr("独立恢复已核验。当前提交：%1\n候选提交：%2\n候选树：%3。暂存及工作文件不变。").arg(QString::fromStdString(v.expected_old_oid()),QString::fromStdString(v.candidate_oid()),QString::fromStdString(v.tree_oid())));
+        }else if((p==Confirm||p==StageRecovery||p==CommitRecovery)&&r.has_owned_change_confirm()){
+            const auto &v=r.owned_change_confirm();bool isCommit=p==CommitRecovery||(p==Confirm&&plan&&plan->commit());
+            bool complete=v.state()==FIRST_COMMIT_TASK_STATE_COMPLETED;
+            if(v.workspace_id()!=id.toStdString()||v.task_id()<=0||v.sequence()<=0||v.plan_id().size()!=32||
+                (p==Confirm&&(!plan||v.plan_id()!=plan->plan_id()))||
+                (complete&&(!hexOid(v.verified_staged_oid(),40)&&!hexOid(v.verified_staged_oid(),64)))||
+                (complete&&p==Confirm&&plan&&(isCommit?v.verified_commit_oid()!=plan->candidate_oid():v.verified_staged_oid()!=plan->candidate_oid()))||
+                (complete&&isCommit&&(!hexOid(v.verified_commit_oid(),40)&&!hexOid(v.verified_commit_oid(),64)))||
+                (!complete&&(!v.verified_commit_oid().empty()||!v.verified_staged_oid().empty()))){result->setText(tr("回执无效，请只读核验"));refresh();return;}
+            result->setText(complete?tr("任务 %1 · 已核验%2\n对象：%3").arg(v.task_id()).arg(isCommit?tr("后续本地提交"):tr("选行暂存"),QString::fromStdString(isCommit?v.verified_commit_oid():v.verified_staged_oid())):
+                tr("任务 %1 · %2；不会自动重放。").arg(v.task_id()).arg(state(v.state())));
+            if(complete){staged=!isCommit;plan.reset();prev.reset();rows->clear();if(isCommit){draft->clear();message->clear();}}
+        }else result->setText(tr("意外核心响应，不会自动重放。"));refresh();
+    });
+    QObject::connect(draft,&QPlainTextEdit::textChanged,&d,[&]{if(frozenText!=draft->toPlainText()){prev.reset();rows->clear();}refresh();});
+    QObject::connect(rows,&QListWidget::itemChanged,&d,[&](QListWidgetItem*){refresh();});QObject::connect(message,&QPlainTextEdit::textChanged,&d,refresh);
+    QObject::connect(preview,&QPushButton::clicked,&d,[&]{if(preview->isEnabled())start(Preview);});
+    QObject::connect(planStage,&QPushButton::clicked,&d,[&]{if(planStage->isEnabled())start(StagePlan);});
+    QObject::connect(planCommit,&QPushButton::clicked,&d,[&]{if(planCommit->isEnabled())start(CommitPlan);});
+    QObject::connect(confirm,&QPushButton::clicked,&d,[&]{if(!confirm->isEnabled()||!plan)return;
+        QMessageBox box(QMessageBox::Question,tr("最终确认"),plan->commit()?tr("仅创建已核验的自有后续提交，不推送。"):tr("仅暂存已核验选中行；工作文件和 HEAD 原样保留。"),QMessageBox::Yes|QMessageBox::No,&d);
+        box.setDefaultButton(QMessageBox::No);if(box.exec()!=QMessageBox::Yes)return;
+        Request r;auto *q=r.mutable_owned_change_confirm();q->set_workspace_id(plan->workspace_id());q->set_plan_id(plan->plan_id());q->set_receipt_digest(plan->receipt_digest());q->set_challenge(plan->challenge());q->set_commit(plan->commit());q->set_explicitly_confirmed(true);submitted=true;send(std::move(r),Confirm,planGen);
+    });
+    QObject::connect(recoverStage,&QPushButton::clicked,&d,[&]{if(recoverStage->isEnabled())start(StageRecovery);});QObject::connect(recoverCommit,&QPushButton::clicked,&d,[&]{if(recoverCommit->isEnabled())start(CommitRecovery);});
+    QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);refresh();d.exec();QObject::disconnect(&core,nullptr,&d,nullptr);core.closeSession();
 }

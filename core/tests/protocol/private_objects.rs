@@ -1,0 +1,117 @@
+use super::*;
+fn fixture_input(dir:&Path,args:&[&str],input:&[u8])->Vec<u8>{
+    let mut command=Command::new(executable());for(k,_)in std::env::vars_os(){if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){command.env_remove(k);}}
+    let mut child=command.current_dir(dir).args(args).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();let out=child.wait_with_output().unwrap();assert!(out.status.success());out.stdout
+}
+fn fixture_blob(dir:&Path,bytes:&[u8])->String{String::from_utf8(fixture_input(dir,&["hash-object","-w","--stdin"],bytes)).unwrap().trim().into()}
+fn git_id(dir:&Path,args:&[&str])->String{String::from_utf8(git(dir,args)).unwrap().trim().into()}
+#[test]
+fn private_index_read_write_mode_and_exports_real_protocol_both_formats(){
+    use gitdock_core::pb::{IndexObjectQuery,PrivateExportQuery};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::write(dir.join("focus.txt"),b"head\n").unwrap();
+        git(dir,&["add","focus.txt"]);git(dir,&["commit","-qm","base"]);
+        let base_tree=git_id(dir,&["rev-parse","HEAD^{tree}"]);let base_blob=git_id(dir,&["rev-parse","HEAD:focus.txt"]);
+        std::fs::write(dir.join("focus.txt"),b"staged\n").unwrap();git(dir,&["add","focus.txt"]);
+        let staged_blob=git_id(dir,&["rev-parse",":focus.txt"]);std::fs::write(dir.join("focus.txt"),b"live\n").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let req=|mode:&str|IndexObjectQuery{tree_id:repo.tree_id.clone(),mode:mode.into(),..Default::default()};
+        let before=snapshot(dir);
+        let Reply::IndexObject(v)=c.call(Action::IndexObject(IndexObjectQuery{tree_oid:base_tree.clone(),..req("read_tree")}))else{panic!("read-tree")};
+        assert_eq!(v.status,"loaded_private");assert_eq!(v.rows[0].stages[0].oid,base_blob);assert!(v.private_only);
+        let Reply::IndexObject(v)=c.call(Action::IndexObject(req("write_tree")))else{panic!("write-tree")};assert_eq!(v.status,"private_tree");assert_eq!(v.rows[0].stages[0].oid,staged_blob);
+        let tree=v.tree_oid;let digest=v.snapshot_id;
+        let Reply::IndexObject(v)=c.call(Action::IndexObject(IndexObjectQuery{path_key:b"focus.txt".to_vec(),executable:true,expected_snapshot:digest.clone(),..req("chmod")}))else{panic!("mode")};
+        assert_eq!(v.status,"mode_simulated_live_unverified");assert_eq!(v.old_mode,0o100644);assert_eq!(v.new_mode,0o100755);assert_eq!(v.content_oid,staged_blob);
+        let export=|mode:&str|PrivateExportQuery{tree_id:repo.tree_id.clone(),mode:mode.into(),confirm_private:true,..Default::default()};
+        let Reply::PrivateExport(v)=c.call(Action::PrivateExport(PrivateExportQuery{paths:vec![b"focus.txt".to_vec()],expected_snapshot:digest.clone(),..export("index")}))else{panic!("export")};
+        assert_eq!(v.status,"private_exported");let root=PathBuf::from(v.output_path);assert_eq!(std::fs::read(root.join("focus.txt")).unwrap(),b"staged\n");
+        let Reply::PrivateExport(v)=c.call(Action::PrivateExport(PrivateExportQuery{blob_oid:base_blob,..export("blob")}))else{panic!("extract")};
+        let file=PathBuf::from(v.output_path);assert_eq!(std::fs::read(&file).unwrap(),b"head\n");
+        assert!(matches!(c.call(Action::PrivateExport(PrivateExportQuery{external_destination:true,..export("index")})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::PrivateExport(PrivateExportQuery{blob_oid:base_tree.clone(),..export("blob")})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::IndexObject(IndexObjectQuery{tree_oid:base_tree,sync_worktree:true,..req("read_tree")})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::IndexObject(IndexObjectQuery{production_write:true,..req("write_tree")})),Reply::Failure(_)));
+        assert_eq!(before,snapshot(dir));
+        let expected=git_id(dir,&["write-tree"]);assert_eq!(tree,expected);
+        std::fs::write(dir.join("focus.txt"),b"new index").unwrap();git(dir,&["add","focus.txt"]);
+        assert!(matches!(c.call(Action::IndexObject(IndexObjectQuery{path_key:b"focus.txt".to_vec(),executable:true,expected_snapshot:digest,..req("chmod")})),Reply::Failure(_)));
+        std::fs::write(dir.join("intent"),b"not staged").unwrap();git(dir,&["add","-N","--","intent"]);
+        let Reply::PrivateExport(v)=c.call(Action::PrivateExport(PrivateExportQuery{paths:vec![b"intent".to_vec()],..export("index")}))else{panic!("intent export")};assert_eq!(v.status,"blocked_special_or_conflict");
+        assert!(matches!(c.call(Action::IndexObject(IndexObjectQuery{path_key:b"intent".to_vec(),executable:true,..req("chmod")})),Reply::Failure(_)));
+        let Reply::IndexObject(v)=c.call(Action::IndexObject(req("write_tree")))else{panic!("intent tree")};assert_eq!(v.status,"unsupported_index_flags");
+        git(dir,&["update-index","--force-remove","--","intent"]);
+        git(dir,&["update-index","--force-remove","--","focus.txt"]);
+        fixture_input(dir,&["update-index","--index-info"],format!("100644 {staged_blob} 3\tfocus.txt\n").as_bytes());
+        let before_conflict=snapshot(dir);
+        let Reply::PrivateExport(v)=c.call(Action::PrivateExport(PrivateExportQuery{all:true,..export("index")}))else{panic!("conflict export")};assert_eq!(v.status,"blocked_special_or_conflict");assert!(v.output_path.is_empty());
+        let Reply::IndexObject(v)=c.call(Action::IndexObject(req("write_tree")))else{panic!("conflict tree")};assert_eq!(v.status,"conflict");
+        assert_eq!(before_conflict,snapshot(dir));
+        c.close_cleanly();assert!(!root.exists()&&!file.exists());
+    }
+}
+#[test]
+fn native_private_tree_commit_and_tag_construction_no_source_publication_both_formats(){
+    use gitdock_core::pb::{TreeConstructQuery,TreeMember,CommitConstructQuery};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::write(dir.join("f"),b"data\n").unwrap();git(dir,&["add","f"]);git(dir,&["commit","-qm","base"]);
+        let head=oid(dir);let tree=git_id(dir,&["rev-parse","HEAD^{tree}"]);let blob=git_id(dir,&["rev-parse","HEAD:f"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=TreeConstructQuery{tree_id:repo.tree_id.clone(),members:vec![TreeMember{name:"private-name".into(),mode:0o100644,oid:blob.clone()}],..Default::default()};
+        let before=snapshot(dir);
+        let Reply::TreeConstruct(v)=c.call(Action::TreeConstruct(q.clone()))else{panic!("mktree")};assert!(v.private_only);assert_eq!(v.members,q.members);
+        let constructed=v.tree_oid;
+        let build=|mode:&str|CommitConstructQuery{tree_id:repo.tree_id.clone(),mode:mode.into(),message:"private fixture".into(),..Default::default()};
+        let Reply::CommitConstruct(v)=c.call(Action::CommitConstruct(CommitConstructQuery{tree_oid:tree.clone(),parents:vec![head.clone()],..build("commit")}))else{panic!("commit-tree")};
+        assert!(v.private_only);assert_eq!(v.parents,[head.clone()]);assert_eq!(v.tree_oid,tree);assert!(v.identity.contains("synthetic"));
+        let Reply::CommitConstruct(v)=c.call(Action::CommitConstruct(CommitConstructQuery{target_oid:head.clone(),tag_name:"private-tag".into(),..build("tag")}))else{panic!("mktag")};assert_eq!(v.target_type,"commit");assert!(v.private_only);
+        let mut invalid=q.clone();invalid.members[0].mode=0o40000;assert!(matches!(c.call(Action::TreeConstruct(invalid)),Reply::Failure(_)));
+        let mut invalid=q.clone();invalid.members[0].name="../bad".into();assert!(matches!(c.call(Action::TreeConstruct(invalid)),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::CommitConstruct(CommitConstructQuery{target_oid:head,tag_name:"bad..name".into(),..build("tag")})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::CommitConstruct(CommitConstructQuery{tree_oid:tree,parents:vec![blob.clone()],..build("commit")})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::CommitConstruct(CommitConstructQuery{sign:true,..build("commit")})),Reply::Failure(_)));
+        assert_eq!(before,snapshot(dir));
+        let expected=fixture_input(dir,&["mktree"],format!("100644 blob {blob}\tprivate-name\n").as_bytes());
+        assert_eq!(constructed,String::from_utf8(expected).unwrap().trim());
+    }
+}
+#[test]
+fn private_tree_index_and_object_pair_diffs_actual_protocol_both_formats(){
+    use gitdock_core::pb::{TreeIndexDiffQuery,ObjectPairDiffQuery,ObjectPair};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::write(dir.join("old"),b"one\n").unwrap();git(dir,&["add","old"]);git(dir,&["commit","-qm","base"]);
+        let left=git_id(dir,&["rev-parse","HEAD^{tree}"]);let first=git_id(dir,&["rev-parse","HEAD:old"]);
+        git(dir,&["rm","old"]);std::fs::write(dir.join("new"),b"one\ntwo\n").unwrap();git(dir,&["add","new"]);git(dir,&["commit","-qm","next"]);
+        let right=git_id(dir,&["rev-parse","HEAD^{tree}"]);let second=git_id(dir,&["rev-parse","HEAD:new"]);
+        std::fs::write(dir.join("new"),b"one\ntwo\nstaged\n").unwrap();git(dir,&["add","new"]);std::fs::write(dir.join("new"),b"live\n").unwrap();
+        let record=format!(":100644 100644 {first} {second} M\0one.txt\0:100644 100644 {second} {first} M\0two.txt\0");
+        let records=fixture_blob(dir,record.as_bytes());let truncated=fixture_blob(dir,&record.as_bytes()[..record.len()-1]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let diff=|mode:&str,left:&str,right:&str|TreeIndexDiffQuery{tree_id:repo.tree_id.clone(),mode:mode.into(),left_tree:left.into(),right_tree:right.into(),..Default::default()};
+        let before=snapshot(dir);
+        let Reply::TreeIndexDiff(v)=c.call(Action::TreeIndexDiff(diff("tree",&left,&right)))else{panic!("tree diff")};assert_eq!(v.rows.len(),2);assert_eq!(v.status,"ok");
+        let Reply::TreeIndexDiff(reverse)=c.call(Action::TreeIndexDiff(diff("tree",&right,&left)))else{panic!("reverse")};
+        let forward_old=v.rows.iter().find(|r|r.change.as_ref().unwrap().path_key==b"old").unwrap().change.as_ref().unwrap();
+        let reverse_old=reverse.rows.iter().find(|r|r.change.as_ref().unwrap().path_key==b"old").unwrap().change.as_ref().unwrap();assert_ne!(forward_old.kind,reverse_old.kind);
+        let Reply::TreeIndexDiff(v)=c.call(Action::TreeIndexDiff(diff("tree",&left,&first)))else{panic!("bad right")};assert_eq!(v.status,"invalid_right");assert_eq!(v.left_tree,left);
+        let Reply::TreeIndexDiff(v)=c.call(Action::TreeIndexDiff(diff("index","HEAD","")))else{panic!("index diff")};assert_eq!(v.rows.len(),1);
+        let Reply::TreeIndexDiff(v)=c.call(Action::TreeIndexDiff(TreeIndexDiffQuery{path_key:b"new".to_vec(),expected_snapshot:v.snapshot_id,..diff("index","HEAD","")}))else{panic!("patch")};
+        assert!(v.patch.contains("+staged")&&!v.patch.contains("+live"));
+        let pair_req=|oid:&str|Action::ObjectPairDiff(ObjectPairDiffQuery{tree_id:repo.tree_id.clone(),input_blob_oid:oid.into(),include_patch:true,..Default::default()});
+        let mut native=Command::new(executable());for(k,_)in std::env::vars_os(){if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){native.env_remove(k);}}
+        let help=native.current_dir(dir).args(["diff-pairs","-h"]).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).output().unwrap();
+        let supported=help.stdout.windows(b"git diff-pairs".len()).chain(help.stderr.windows(b"git diff-pairs".len())).any(|p|p==b"git diff-pairs");
+        let Reply::ObjectPairDiff(v)=c.call(pair_req(&records))else{panic!("pairs")};assert_eq!(v.status=="ok",supported);
+        if v.status=="ok"{assert_eq!(v.rows.len(),2);assert_eq!(v.rows[0].pair.as_ref().unwrap().old_oid,first);assert_eq!(v.rows[1].pair.as_ref().unwrap().old_oid,second);assert_eq!(v.rows[0].stat.as_ref().unwrap().added,1);assert!(v.rows[0].patch.contains("+two"));}
+        else{assert_eq!(v.status,"native_unavailable_or_failed");assert!(v.rows.is_empty());}
+        let Reply::ObjectPairDiff(v)=c.call(pair_req(&truncated))else{panic!("truncated")};assert_eq!(v.status,"invalid_record");assert_eq!(v.failed_pair,2);assert!(v.failed_offset>0);assert!(v.rows.is_empty());
+        let Reply::ObjectPairDiff(v)=c.call(Action::ObjectPairDiff(ObjectPairDiffQuery{tree_id:repo.tree_id.clone(),pairs:vec![ObjectPair{old_oid:first,new_oid:second,path_key:b"x".to_vec()}],..Default::default()}))else{panic!("typed pair")};assert!(matches!(v.status.as_str(),"ok"|"native_unavailable_or_failed"));
+        assert_eq!(before,snapshot(dir));
+        let unborn=workspace_fixture(fmt);let p=unborn.path();std::fs::write(p.join("first"),b"initial\n").unwrap();git(p,&["add","first"]);
+        let mut u=Client::new();u.hello();let Reply::Repository(r)=u.open(p,true)else{panic!("unborn")};let before=snapshot(p);
+        let Reply::TreeIndexDiff(v)=u.call(Action::TreeIndexDiff(TreeIndexDiffQuery{tree_id:r.tree_id,mode:"index".into(),left_tree:"HEAD".into(),..Default::default()}))else{panic!("unborn diff")};
+        assert_eq!(v.status,"ok");assert_eq!(v.rows.len(),1);assert_eq!(before,snapshot(p));
+    }
+}

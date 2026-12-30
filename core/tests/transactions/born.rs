@@ -409,3 +409,69 @@ fn ref_move_create_absent_and_delete_expected_are_one_transaction() {
         }
     }
 }
+
+fn stamp_commit(repo:&Path,oid:&str)->gitdock_core::first_commit::CommitStamp{
+    let raw=git(repo,&["cat-file","commit",oid]);
+    let split=raw.windows(2).position(|x|x==b"\n\n").unwrap();
+    let tree=raw[..split].split(|b|*b==b'\n').next().unwrap().strip_prefix(b"tree ").unwrap().to_vec();
+    gitdock_core::first_commit::CommitStamp{oid:oid.as_bytes().to_vec(),tree_oid:tree,payload_digest:digest(&raw),
+        message_digest:digest(&raw[split+2..]),parents:parents(repo,oid).len() as u32}
+}
+fn born_image(repo:&Path)->gitdock_core::first_commit::Image{
+    let i=observe(repo);let stamp=stamp_commit(repo,std::str::from_utf8(&i.head_oid).unwrap());
+    gitdock_core::first_commit::Image{repository:i.repository,tree:i.tree,safeguards:i.safeguards,index_image:i.index_image,catalog:catalog(&i),commit:Some(stamp)}
+}
+struct BornRecovery<'a>(&'a Fixture);
+impl gitdock_core::born_commit::RecoveryGuard for BornRecovery<'_>{
+    fn verify_backup(&self,r:&gitdock_core::born_commit::Receipt)->Result<gitdock_core::born_commit::CheckedBackup>{
+        r.recheck_backup(File::open(self.0.archive_path(r.plan_key())).unwrap(),||false)
+    }
+    fn verify_raw_index(&self,r:&gitdock_core::born_commit::Receipt)->Result<()>{r.verify_raw_index(&fs::read(self.0.vault.join("original.index")).unwrap())}
+    fn observe_after_stop(&self,_:Task)->Result<gitdock_core::first_commit::Image>{Ok(born_image(&self.0.source))}
+}
+struct BornPublisher<'a>{fixture:&'a Fixture,plan:Key,old:String,candidate:String}
+impl gitdock_core::born_commit::LockedBornCommit for BornPublisher<'_>{
+    fn observe(&self)->Result<gitdock_core::first_commit::Image>{Ok(born_image(&self.fixture.source))}
+    fn verify_backup(&self,r:&gitdock_core::born_commit::Receipt)->Result<gitdock_core::born_commit::CheckedBackup>{
+        if r.plan_key()!=self.plan{return Err(Error::Stale);}
+        r.recheck_backup(File::open(self.fixture.archive_path(self.plan)).unwrap(),||false)
+    }
+    fn verify_raw_index(&self,r:&gitdock_core::born_commit::Receipt)->Result<()>{r.verify_raw_index(&fs::read(self.fixture.vault.join("original.index")).unwrap())}
+    fn prepare(&mut self,old:&gitdock_core::first_commit::CommitStamp,c:&gitdock_core::first_commit::CommitStamp)->Result<()>{
+        if old!=&stamp_commit(&self.fixture.source,&self.old)||c!=&stamp_commit(&self.fixture.source,&self.candidate)||
+            c.tree_oid!=staged_tree(&self.fixture.source,&self.fixture.vault).as_bytes(){return Err(Error::Stale);}Ok(())
+    }
+    fn publish(self)->Publication{
+        // Deliberate lost response after actual one-shot native update on this
+        // disposable fixture. Separate core native BornUpdate proves lock gate.
+        assert!(publish(self.fixture,&transaction(&format!("update refs/heads/main {} {}\n",self.candidate,self.old))));
+        Publication::Unknown
+    }
+}
+#[test]
+fn typed_born_receipt_binds_real_independent_restore_and_reconciles_lost_response(){
+    use gitdock_core::born_commit::{Review as BornReview,Receipt as BornReceipt};
+    for fmt in ["sha1","sha256"]{
+        let f=Fixture::new(fmt);let old=oid(&f.source,"HEAD");let tree=staged_tree(&f.source,&f.vault);
+        let candidate=commit(&f.source,&tree,&[old.clone()],"approved");
+        let raw=git(&f.source,&["cat-file","commit",&candidate]);let stamp=stamp_commit(&f.source,&candidate);
+        let initial=born_image(&f.source);let raw_index=fs::read(f.source.join(".git/index")).unwrap();persist(&f.vault.join("original.index"),&raw_index);let review=BornReview::prepare(&initial,"approved\n",tree.as_bytes(),stamp,&raw).unwrap();
+        let plan=review.plan_key();let mut archive=f.backup_with(plan,|bundle|review.manifest(&initial,bundle).unwrap());
+        let restored=f.vault.join("independently-restored");let proof=Fixture::restore(&mut archive,&restored);
+        git(&restored,&["fsck","--full","--strict"]);
+        let restore_stamp=stamp_commit(&restored,&old);let restore_tree=staged_tree(&restored,&f.vault);
+        assert_eq!(commit(&restored,&restore_tree,&[old.clone()],"approved"),candidate);
+        let prepared=review.verify(&initial,&proof,&restore_stamp,restore_tree.as_bytes(),&mut archive,||false).unwrap();
+        let serialized=prepared.receipt().encode();persist(&f.receipt_path(plan),&serialized);
+        let r=fs::read(f.receipt_path(plan)).unwrap();let mut ledger=f.ledger();let (_,pending)=prepared.confirm(&mut ledger,&r,&raw_index).unwrap();
+        let active=pending.unwrap().claim(&mut ledger).unwrap();let id=active.task_id();
+        let t=active.execute(&mut ledger,||Ok(BornPublisher{fixture:&f,plan,old,candidate}),||Ok(born_image(&f.source))).unwrap();
+        assert_eq!(t.state,State::Unknown);drop(ledger);
+        let mut ledger=f.ledger();let unresolved=f.unresolved(&ledger);
+        let receipt=BornReceipt::load_unresolved(&ledger,&unresolved,&r).unwrap();
+        let mut corrupt=r.clone();corrupt[5]^=1;assert!(BornReceipt::load_unresolved(&ledger,&unresolved,&corrupt).is_err());
+        assert_eq!(receipt.reconcile(&mut ledger,id,&BornRecovery(&f)).unwrap().state,State::Completed);
+        assert_eq!(f.publications.get(),1);assert!(receipt.reconcile(&mut ledger,id,&BornRecovery(&f)).is_err());
+        let actual=born_image(&f.source);assert_eq!(actual.index_image,initial.index_image);assert_eq!(actual.catalog.index,initial.catalog.index);assert_eq!(actual.catalog.worktree,initial.catalog.worktree);
+    }
+}

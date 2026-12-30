@@ -70,6 +70,30 @@ void compareGraph(const HistoryModel &actual, const HistoryModel &expected) {
 class HistoryModelTest : public QObject {
     Q_OBJECT
 private slots:
+    void observedBranchBadgesPreserveExactSubjectAndTimestamp(){
+        HistoryModel model;Batch batch;
+        auto *revision=addCommit(batch,40,1);revision->set_subject("real subject");revision->set_authored_at("2026-01-01T12:00:00+00:00");
+        const auto oid=QString::fromStdString(revision->oid());model.setBranchLabels({{oid,QStringList{"main","feature/export"}}});
+        QVERIFY(model.append(batch));
+        QCOMPARE(model.index(0,1).data().toString(),QStringLiteral("real subject"));
+        QCOMPARE(model.index(0,1).data(HistoryModel::BranchLabelsRole).toStringList(),QStringList({"main","feature/export"}));
+        QVERIFY(model.index(0,1).data(Qt::ToolTipRole).toString().contains("feature/export"));
+        QVERIFY(model.index(0,4).data(Qt::ToolTipRole).toString().contains("2026-01-01T12:00:00+00:00"));
+        model.setBranchLabels({});QVERIFY(model.index(0,1).data(HistoryModel::BranchLabelsRole).toStringList().isEmpty());
+    }
+    void inventoryMetadataColumnsRemainAvailable(){
+        WorktreePreviewPane pane;pane.show();pane.activateWindow();
+        QVERIFY(pane.offerTrackedFiles("tree",QByteArray(64,'a'),{{"src/a","src/a"}}, {}, {}));
+        pane.setFocus();
+        auto *table=pane.findChild<QTableView*>("worktreeTrackedFiles");auto *toggle=pane.findChild<QCheckBox*>("worktreeIndexColumns");
+        QVERIFY(table&&toggle);QCOMPARE(table->model()->columnCount(),5);
+        QVERIFY(table->isColumnHidden(3)&&table->isColumnHidden(4));
+        toggle->setChecked(true);QVERIFY(!table->isColumnHidden(3)&&!table->isColumnHidden(4));
+        toggle->setChecked(false);QVERIFY(table->isColumnHidden(3)&&table->isColumnHidden(4));
+        auto *filter=pane.findChild<QLineEdit*>("trackedFileFilter");QVERIFY(filter);
+        QTRY_VERIFY(filter->hasFocus());QTest::keyClick(filter,Qt::Key_I,Qt::ControlModifier|Qt::ShiftModifier);
+        QTRY_VERIFY(!table->isColumnHidden(3)&&!table->isColumnHidden(4));QVERIFY(filter->hasFocus());
+    }
     void worktreePaneRetiresLateResponses() {
         WorktreePreviewPane pane;
         pane.show();

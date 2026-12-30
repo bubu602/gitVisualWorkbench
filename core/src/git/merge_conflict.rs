@@ -24,13 +24,14 @@ impl Git{
         if key!=path{return Err(failure(ErrorCode::StaleContext,"合并冲突路径与历史对象不一致"));}
         side.mode=mode;side.object_oid=oid.clone();
         if mode==0o040000{side.state=Side::ConflictSideDirectory as i32;return Ok(side);}
-        if !matches!(mode,0o100644|0o100755){return Err(unsupported());}
+        if mode==0o160000 {side.state=Side::ConflictSideMetadataOnly as i32;return Ok(side);}
+        if !matches!(mode,0o100644|0o100755|0o120000){return Err(unsupported());}
         let (code,meta)=self.run_input(Some(private),&["cat-file".into(),"--batch-check=%(objecttype) %(objectsize)".into()],
             Some(format!("{oid}\n").into_bytes()),cancel.clone()).await?;
         if code!=Some(0){return Err(failed());}
         let size=line(&meta)?.strip_prefix("blob ").and_then(|v|v.parse::<u64>().ok()).ok_or_else(failed)?;
         side.byte_length=size;side.state=Side::ConflictSideMetadataOnly as i32;
-        if size>MAX_BYTES as u64{return Ok(side);}
+        if size>MAX_BYTES as u64||mode==0o120000{return Ok(side);}
         let selection::Blob::Regular{bytes,..}=Box::pin(self.preview_blob_bounded(private,mode,&oid,MAX_BYTES,cancel)).await? else{return Err(unsupported());};
         if bytes.len() as u64!=size{return Err(failed());}
         let hint=commit_review::content_hint(&bytes);

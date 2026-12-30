@@ -240,7 +240,7 @@ jobs:
           # flag. The ordinary packaged candidate below remains unpinned.
           GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
             CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
-            cargo test --locked --manifest-path core/Cargo.toml --test owned_first_runtime \
+            cargo test --locked --manifest-path core/Cargo.toml --test owned_first_runtime --test owned_remote_runtime \
               --config 'profile.dev.package.sha2.opt-level=3' \
               --config 'profile.dev.package.digest.opt-level=3'
       - name: Build desktop and core

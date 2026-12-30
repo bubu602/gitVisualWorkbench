@@ -403,3 +403,58 @@ fn storage_stream_export_import_real_protocol_both_formats(){
         assert_eq!(before,snapshot(dir));
     }
 }
+#[test]
+fn migration_bridge_and_tools_actual_capability_both_formats(){
+    use gitdock_core::pb::{MigrationBridgeQuery,MigrationBridgeKind as B,MigrationSourceKind as S,MigrationToolQuery,MigrationToolKind as T};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","fixture"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let before=snapshot(dir);let actual=Command::new(executable()).arg("--list-cmds=builtins,main,others").output().unwrap();assert!(actual.status.success());
+        let text=String::from_utf8(actual.stdout).unwrap();
+        for (kind,source,cmd,dep,mode) in [(B::Svn,S::Network,"svn","svn",1),(B::Svn,S::Local,"svn","svn",2),
+            (B::P4,S::Depot,"p4","p4",2),(B::Arch,S::Archive,"archimport","tla",1),(B::Cvs,S::Module,"cvsimport","cvs",1)]{
+            let authors=if kind==B::Cvs{b"fixture=Fixture Person <fixture@example.invalid>\nfixture=Other Person <other@example.invalid>\ninvalid".to_vec()}else{Vec::new()};
+            let Reply::MigrationBridge(v)=c.call(Action::MigrationBridge(MigrationBridgeQuery{tree_id:repo.tree_id.clone(),kind:kind as i32,source:source as i32,mode,authors}))else{panic!("bridge")};
+            assert_eq!((v.command_present,v.dependency.as_str()),(text.split_ascii_whitespace().any(|s|s==cmd),dep));
+            if kind==B::Cvs{assert_eq!(v.author_rows,3);assert_eq!(v.duplicate_lines,[1,2]);assert_eq!(v.malformed_lines,[3]);assert!(!format!("{v:?}").contains("example.invalid"));}
+        }
+        for (kind,name) in [(T::CvsServer,"cvsserver"),(T::FilterBranch,"filter-branch"),(T::Gui,"gui"),(T::Gitk,"gitk"),(T::Citool,"citool"),(T::Gitweb,"gitweb")]{
+            let Reply::MigrationTool(v)=c.call(Action::MigrationTool(MigrationToolQuery{tree_id:repo.tree_id.clone(),kind:kind as i32}))else{panic!("tool")};
+            assert!(!v.history_collected&&!v.git_version.is_empty()&&v.command==name&&v.command_present==text.split_ascii_whitespace().any(|s|s==name));
+        }
+        assert!(matches!(c.call(Action::MigrationBridge(MigrationBridgeQuery{tree_id:repo.tree_id.clone(),kind:B::Svn as i32,source:S::Depot as i32,mode:100,authors:vec![]})),Reply::Failure(_)));
+        assert_eq!(before,snapshot(dir));
+    }
+}
+#[test]
+fn migration_quilt_cvs_web_actual_preflight_both_formats(){
+    use gitdock_core::pb::{MigrationQuiltQuery,MigrationQuiltItem,MigrationCvsQuery,MigrationWebQuery,MigrationPortState as P};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::write(dir.join("focus.txt"),b"a\n").unwrap();
+        git(dir,&["add","focus.txt"]);git(dir,&["commit","-qm","fixture base"]);let base=oid(dir);
+        std::fs::write(dir.join("focus.txt"),b"c\n").unwrap();git(dir,&["commit","-qam","fixture expected"]);let expected=git(dir,&["rev-parse","HEAD^{tree}"]);
+        let head=oid(dir);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let before=snapshot(dir);
+        let patch=|name:&str,old:&str,new:&str|MigrationQuiltItem{name:name.into(),data:format!("Subject: fixture patch\nFrom: Fixture <fixture@example.invalid>\n\ndiff --git a/focus.txt b/focus.txt\n--- a/focus.txt\n+++ b/focus.txt\n@@ -1 +1 @@\n-{old}\n+{new}\n").into_bytes()};
+        let q=|series:&[u8],patches:Vec<MigrationQuiltItem>,skip_empty|Action::MigrationQuilt(MigrationQuiltQuery{tree_id:repo.tree_id.clone(),base_oid:base.clone(),series:series.to_vec(),patches,skip_empty});
+        let first=patch("first.patch","a","b");let second=patch("second.patch","b","c");
+        let Reply::MigrationQuilt(v)=c.call(q(b"first.patch -p1\nsecond.patch\n",vec![second.clone(),first.clone()],false))else{panic!("quilt")};
+        assert!(v.complete&&v.failed_line==0&&v.rows.len()==2&&v.rows.iter().all(|r|r.checked&&r.subject_present&&r.author_present));assert_eq!(v.private_tree_oid,String::from_utf8(expected).unwrap().trim());
+        let Reply::MigrationQuilt(v)=c.call(q(b"first.patch\nsecond.patch\n",vec![first.clone(),patch("second.patch","wrong","c")],false))else{panic!("bad sequence")};
+        assert!(!v.complete&&v.failed_line==2&&v.private_tree_oid.is_empty()&&v.rows[0].checked&&!v.rows[1].checked);
+        assert!(matches!(c.call(q(b"../escape.patch\n",vec![first.clone()],false)),Reply::Failure(_)));
+        assert!(matches!(c.call(q(b"first.patch\nsecond.patch\n",vec![first.clone()],false)),Reply::Failure(_)));
+        let Reply::MigrationQuilt(v)=c.call(q(b"empty.patch\nfirst.patch\n",vec![MigrationQuiltItem{name:"empty.patch".into(),data:vec![]},first],true))else{panic!("skip")};
+        assert!(v.complete&&v.rows[0].skipped&&v.rows[1].checked);
+        let Reply::MigrationCvs(v)=c.call(Action::MigrationCvs(MigrationCvsQuery{tree_id:repo.tree_id.clone(),commit_oid:head.clone()}))else{panic!("cvs")};
+        assert_eq!(v.commit_oid,head);assert!(v.stats_available&&v.files.len()==1&&v.files[0].display_path=="focus.txt"&&v.files[0].added==1&&v.files[0].deleted==1);
+        let socket=std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).unwrap();let port=u32::from(socket.local_addr().unwrap().port());
+        let web=|port|Action::MigrationWeb(MigrationWebQuery{tree_id:repo.tree_id.clone(),port});
+        let Reply::MigrationWeb(v)=c.call(web(port))else{panic!("occupied")};assert_eq!(v.port_state,P::Occupied as i32);
+        drop(socket);
+        let Reply::MigrationWeb(v)=c.call(web(port))else{panic!("available")};assert_eq!(v.port_state,P::Available as i32);
+        let again=std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,port as u16)).unwrap();drop(again);
+        assert!(matches!(c.call(web(0)),Reply::Failure(_)));assert!(matches!(c.call(web(65536)),Reply::Failure(_)));
+        assert_eq!(before,snapshot(dir));assert_eq!(std::fs::read(dir.join("focus.txt")).unwrap(),b"c\n");
+    }
+}

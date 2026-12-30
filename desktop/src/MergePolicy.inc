@@ -1,12 +1,14 @@
 void MainWindow::showThreeWayFile(const gitdock::v1::MergeConflictQuery &q,const gitdock::v1::ThreeWayFileResult &r){
     if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||
         r.base_blob()!=q.expected_base_blob()||r.left_blob()!=q.expected_left_blob()||r.right_blob()!=q.expected_right_blob()||
-        r.conflicts()>127||r.total_lines()>65536||r.lines_size()!=static_cast<int>(std::min(400u,r.total_lines()))||r.truncated()!=(r.total_lines()>400)){offline(tr("三方文件合并结果不一致"));return;}
+        r.conflicts()>127||r.original_conflicts()>127||
+        (q.preference()==gitdock::v1::CONFLICT_PREFERENCE_NONE?r.original_conflicts()!=r.conflicts():r.conflicts()!=0)||r.total_lines()>65536||r.lines_size()!=static_cast<int>(std::min(400u,r.total_lines()))||r.truncated()!=(r.total_lines()>400)){offline(tr("三方文件合并结果不一致"));return;}
     for(int i=0;i<r.lines_size();++i)if(r.lines(i).line()!=static_cast<uint32_t>(i+1)){offline(tr("三方结果行号不一致"));return;}
     if(r.has_reuse()!=q.include_reuse()){offline(tr("冲突复用响应与请求不一致"));return;}
     if(pages_->currentWidget()!=historyPage_)return;
     const auto gen=generation_;QDialog d(this);d.resize(1100,650);d.setWindowTitle(tr("三方文件合并结果（只读）"));auto *l=column(&d);
     l->addWidget(label(tr("共同祖先：%1\n目标：%2\n来源：%3\n%4；仅生成临时文本，三个源文件和索引未改写。").arg(qs(q.base_oid()),qs(q.left_oid()),qs(q.right_oid()),r.conflicts()?tr("发现 %1 个冲突片段").arg(r.conflicts()):tr("文件内容模拟无冲突"))));
+    if(q.preference()!=gitdock::v1::CONFLICT_PREFERENCE_NONE)l->addWidget(label(tr("原始三方模拟有 %1 个冲突；本结果仅对冲突片段偏向 %2，同时保留可无冲突合入部分，不是整个树策略或真实冲突已解决。").arg(r.original_conflicts()).arg(q.preference()==gitdock::v1::CONFLICT_PREFERENCE_TARGET?tr("目标左侧"):tr("来源右侧"))));
     QStringList values;for(const auto &line:r.lines())values<<qs(line.text());if(r.truncated())values<<tr("[仅显示前400行，剩余内容未展示]");
     auto *text=new QTextEdit(&d);text->setReadOnly(true);text->setPlainText(values.join('\n'));l->addWidget(text,1);
     if(r.has_reuse()){
@@ -22,7 +24,7 @@ void MainWindow::showThreeWayFile(const gitdock::v1::MergeConflictQuery &q,const
     }
     auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);auto *back=b->addButton(tr("返回三方源文件"),QDialogButtonBox::ActionRole);connect(back,&QPushButton::clicked,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||gen!=generation_||q.tree_id()!=repo_.tree_id()||pages_->currentWidget()!=historyPage_)return;
-    gitdock::v1::Request request;*request.mutable_merge_conflict()=q;request.mutable_merge_conflict()->clear_expected_base_blob();request.mutable_merge_conflict()->clear_expected_left_blob();request.mutable_merge_conflict()->clear_expected_right_blob();request.mutable_merge_conflict()->set_include_reuse(false);queue({Kind::MergeConflict,std::move(request)});
+    gitdock::v1::Request request;*request.mutable_merge_conflict()=q;request.mutable_merge_conflict()->clear_expected_base_blob();request.mutable_merge_conflict()->clear_expected_left_blob();request.mutable_merge_conflict()->clear_expected_right_blob();request.mutable_merge_conflict()->set_include_reuse(false);request.mutable_merge_conflict()->set_preference(gitdock::v1::CONFLICT_PREFERENCE_NONE);queue({Kind::MergeConflict,std::move(request)});
 }
 void MainWindow::showMergeMessage(const gitdock::v1::MergeMessageQuery &q,const gitdock::v1::MergeMessageDraft &r){
     if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||r.sources_size()>30||r.text().size()>4096){offline(tr("合并说明来源不一致"));return;}

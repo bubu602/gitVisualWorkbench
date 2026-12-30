@@ -1,3 +1,5 @@
+#[path = "protocol/connection_security.rs"]
+mod connection_security;
 #[path = "protocol/environment.rs"]
 mod environment;
 #[path = "protocol/maintenance.rs"]
@@ -26,6 +28,8 @@ mod ref_diagnostics;
 mod revision_review;
 #[path = "protocol/presentation_review.rs"]
 mod presentation_review;
+#[path = "protocol/private_objects.rs"]
+mod private_objects;
 #[path = "protocol/replacements.rs"]
 mod replacements;
 #[path = "protocol/attr_object.rs"]
@@ -2119,6 +2123,10 @@ fn private_diff3_reuses_only_exact_observed_record_and_generates_merge_draft(){
         assert_eq!(sim.conflicts,1);assert!(sim.reuse.is_none());assert!(sim.lines.iter().any(|v|v.text.contains("TARGET")));assert!(sim.lines.iter().any(|v|v.text=="source"));
         let Reply::ThreeWayFile(sim)=c.call(Action::ThreeWayFile(MergeConflictQuery{include_reuse:true,..q.clone()}))else{panic!("reuse")};
         let hit=sim.reuse.unwrap();assert_eq!(hit.status,"matched");assert!(hit.lines.iter().any(|v|v.text=="verified historic resolution"));
+        for (preference,text) in [(gitdock_core::pb::ConflictPreference::Target,"target"),(gitdock_core::pb::ConflictPreference::Source,"source")]{
+            let Reply::ThreeWayFile(v)=c.call(Action::ThreeWayFile(MergeConflictQuery{preference:preference as i32,..q.clone()}))else{panic!("favored")};
+            assert_eq!(v.conflicts,0);assert_eq!(v.original_conflicts,1);assert_eq!(v.lines[0].text,text);
+        }
         let bad=MergeConflictQuery{expected_base_blob:"0".repeat(base.len()),..q};assert!(matches!(c.call(Action::ThreeWayFile(bad)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         let Reply::MergeMessage(draft)=c.call(Action::MergeMessage(MergeMessageQuery{tree_id:repo.tree_id,left_oid:left,right_oid:right.clone(),base_oid:base}))else{panic!("draft")};assert_eq!(draft.sources.len(),1);assert_eq!(draft.sources[0].oid,right);assert!(draft.text.contains("source"));
         assert_unchanged(&before,p);
@@ -2198,9 +2206,107 @@ fn local_patch_series_bytes_mail_parse_split_and_private_application_both_format
 }
 
 #[test]
+fn fixed_mailmap_ignores_live_and_configured_sources(){
+    use gitdock_core::pb::MailmapQuery;
+    for format in ["sha1","sha256"]{
+        let r=workspace_fixture(format);let p=r.path();git(p,&["commit","--allow-empty","-qm","initial"]);let old=oid(p);
+        std::fs::write(p.join(".mailmap"),"Normalized <new@example.invalid> Original <old@example.invalid>\n").unwrap();
+        git(p,&["add",".mailmap"]);git(p,&["commit","-qm","fixed map"]);let tip=oid(p);
+        std::fs::write(p.join(".mailmap"),"Live <live@example.invalid> <old@example.invalid>\n").unwrap();
+        git(p,&["config","mailmap.file","/nonexistent/external-fixture-map"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let q=MailmapQuery{tree_id:repo.tree_id,oid:tip,identity:"Original <old@example.invalid>".into()};
+        let Reply::Mailmap(v)=c.call(Action::Mailmap(q.clone()))else{panic!("map")};
+        assert_eq!(v.normalized,"Normalized <new@example.invalid>");assert!(v.mapped);assert!(!v.mailmap_blob.is_empty());assert_eq!(v.query,Some(q.clone()));
+        let Reply::Mailmap(v)=c.call(Action::Mailmap(MailmapQuery{identity:"Other <untouched@example.invalid>".into(),..q.clone()}))else{panic!("unmatched")};assert!(!v.mapped);assert_eq!(v.normalized,"Other <untouched@example.invalid>");
+        let Reply::Mailmap(v)=c.call(Action::Mailmap(MailmapQuery{identity:"Other   <untouched@example.invalid>".into(),..q.clone()}))else{panic!("unmatched formatting")};assert!(!v.mapped);assert_eq!(v.normalized,"Other   <untouched@example.invalid>");
+        let Reply::Mailmap(v)=c.call(Action::Mailmap(MailmapQuery{oid:old,..q.clone()}))else{panic!("absent")};assert!(!v.mapped);assert!(v.mailmap_blob.is_empty());
+        assert!(matches!(c.call(Action::Mailmap(MailmapQuery{identity:"Bad\nOther <x@x>".into(),..q})),Reply::Failure(_)));assert_unchanged(&before,p);
+    }
+}
+
+#[test]
+fn favored_conflict_blocks_retain_nonconflicting_edits(){
+    use gitdock_core::pb::{MergeConflictQuery,MergePreviewQuery,ConflictPreference};
+    for format in ["sha1","sha256"]{
+        let r=workspace_fixture(format);let p=r.path();
+        let base_text="start\na\nb\nc\nd\ncenter\ne\nf\ng\nh\nend\n";
+        std::fs::write(p.join("f"),base_text).unwrap();git(p,&["add","f"]);git(p,&["commit","-qm","base"]);let base=oid(p);
+        git(p,&["branch","source"]);std::fs::write(p.join("f"),base_text.replace("start","left safe").replace("center","left conflict")).unwrap();git(p,&["commit","-qam","left"]);let left=oid(p);
+        git(p,&["switch","-q","source"]);std::fs::write(p.join("f"),base_text.replace("center","right conflict").replace("end","right safe")).unwrap();git(p,&["commit","-qam","right"]);let right=oid(p);git(p,&["switch","-q","main"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let pv=MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone()};assert!(matches!(c.call(Action::MergePreview(pv)),Reply::MergePreview(_)));
+        let q=MergeConflictQuery{tree_id:repo.tree_id,left_oid:left,right_oid:right,base_oid:base,path_key:b"f".to_vec(),..Default::default()};
+        let Reply::MergeConflict(s)=c.call(Action::MergeConflict(q.clone()))else{panic!("sides")};
+        let q=MergeConflictQuery{expected_base_blob:s.sides[0].object_oid.clone(),expected_left_blob:s.sides[1].object_oid.clone(),expected_right_blob:s.sides[2].object_oid.clone(),..q};
+        for (preference,chosen,rejected) in [(ConflictPreference::Target,"left conflict","right conflict"),(ConflictPreference::Source,"right conflict","left conflict")] {
+            let Reply::ThreeWayFile(v)=c.call(Action::ThreeWayFile(MergeConflictQuery{preference:preference as i32,..q.clone()}))else{panic!("preferred")};
+            assert_eq!(v.original_conflicts,1);assert_eq!(v.conflicts,0);
+            let lines=v.lines.iter().map(|x|x.text.as_str()).collect::<Vec<_>>();
+            assert!(lines.contains(&chosen)&&!lines.contains(&rejected)&&lines.contains(&"left safe")&&lines.contains(&"right safe"));
+        }
+        assert_unchanged(&before,p);
+    }
+}
+
+#[test]
 fn normal_runtime_denies_unenrolled_owned_remote_transfer(){
     use gitdock_core::pb::OwnedRemotePrepare;
     let mut c=Client::new();c.hello();
-    assert!(matches!(c.call(Action::OwnedRemotePrepare(OwnedRemotePrepare{object_format:"sha1".into()})),Reply::Failure(_)));
+    assert!(matches!(c.call(Action::OwnedRemotePrepare(OwnedRemotePrepare{object_format:"sha1".into(),..Default::default()})),Reply::Failure(_)));
     c.close_cleanly();
+}
+
+#[test]
+fn fixed_conflict_index_review_candidate_hash_and_external_resolution(){
+    use gitdock_core::pb::{IndexInspectQuery,IndexConflictQuery};
+    for format in ["sha1","sha256"]{
+        let r=workspace_fixture(format);let p=r.path();
+        std::fs::write(p.join("f"),"base\n").unwrap();git(p,&["add","f"]);git(p,&["commit","-qm","base"]);git(p,&["branch","source"]);
+        std::fs::write(p.join("f"),"target\n").unwrap();git(p,&["commit","-qam","target"]);git(p,&["switch","-q","source"]);std::fs::write(p.join("f"),"source\n").unwrap();git(p,&["commit","-qam","source"]);git(p,&["switch","-q","main"]);
+        let mut cmd=Command::new(executable());for (key,_) in std::env::vars_os(){if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(key);}}
+        assert!(!cmd.current_dir(p).args(["-c","maintenance.auto=false","-c","gc.auto=0","merge","--no-ff","source"]).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).output().unwrap().status.success());
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let iq=IndexInspectQuery{tree_id:repo.tree_id.clone(),path_prefix:vec![],conflicts_only:true};
+        let Reply::IndexInspect(v)=c.call(Action::IndexInspect(iq.clone()))else{panic!("index")};assert_eq!(v.rows.len(),1);
+        let q=IndexConflictQuery{tree_id:repo.tree_id,snapshot_id:v.snapshot_id,path_key:b"f".to_vec(),..Default::default()};
+        let Reply::IndexConflict(v)=c.call(Action::IndexConflict(q.clone()))else{panic!("conflict")};assert_eq!(v.sequence,"merge");assert!(v.can_edit);assert_eq!(v.sides[0].lines[0].text,"base");assert_eq!(v.sides[1].lines[0].text,"target");assert_eq!(v.sides[2].lines[0].text,"source");
+        let Reply::IndexConflict(v)=c.call(Action::IndexConflict(IndexConflictQuery{check_draft:true,draft:b"manual\n".to_vec(),..q.clone()}))else{panic!("candidate")};
+        assert_eq!(v.candidate_oid.len(),if format=="sha1"{40}else{64});assert!(!p.join(".git/objects").join(&v.candidate_oid[..2]).join(&v.candidate_oid[2..]).exists());
+        assert!(matches!(c.call(Action::IndexConflict(IndexConflictQuery{check_draft:true,draft:b"<<<<<<< target\n".to_vec(),..q.clone()})),Reply::Failure(_)));assert_unchanged(&before,p);
+        // External resolution in disposable fixture must retire old observation.
+        std::fs::write(p.join("f"),"external resolution\n").unwrap();git(p,&["add","f"]);let before=snapshot(p);
+        assert!(matches!(c.call(Action::IndexConflict(q)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&before,p);
+    }
+}
+
+#[test]
+fn private_strategies_keep_tree_order_sources_stop_conflict_and_explicit_subtree(){
+    use gitdock_core::pb::{MergeStrategyQuery,MergeStrategyMode as M};
+    for format in ["sha1","sha256"]{
+        let r=workspace_fixture(format);let p=r.path();
+        std::fs::write(p.join("f"),"base\n").unwrap();git(p,&["add","f"]);git(p,&["commit","-qm","base"]);let base=oid(p);
+        git(p,&["branch","one"]);git(p,&["branch","two"]);git(p,&["branch","conflict"]);git(p,&["branch","subtree"]);
+        std::fs::write(p.join("f"),"target\n").unwrap();git(p,&["commit","-qam","target"]);let target=oid(p);let target_tree=String::from_utf8(git(p,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_string();
+        git(p,&["switch","-q","one"]);std::fs::write(p.join("one"),"one\n").unwrap();git(p,&["add","one"]);git(p,&["commit","-qm","one"]);let one=oid(p);
+        git(p,&["switch","-q","two"]);std::fs::write(p.join("two"),"two\n").unwrap();git(p,&["add","two"]);git(p,&["commit","-qm","two"]);let two=oid(p);
+        git(p,&["switch","-q","conflict"]);std::fs::write(p.join("f"),"other\n").unwrap();git(p,&["commit","-qam","conflict"]);let conflict=oid(p);
+        git(p,&["switch","-q","subtree"]);std::fs::create_dir(p.join("sub")).unwrap();git(p,&["mv","f","sub/f"]);git(p,&["commit","-qm","subtree"]);let subtree=oid(p);git(p,&["switch","-q","main"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let q=MergeStrategyQuery{tree_id:repo.tree_id,target_oid:target.clone(),source_oids:vec![one.clone()],mode:M::MergeStrategyKeepTargetTree as i32,subtree_prefix:String::new()};
+        let Reply::MergeStrategy(v)=c.call(Action::MergeStrategy(q.clone()))else{panic!("keep tree")};
+        assert!(v.complete);assert_eq!(v.steps[0].result_tree_oid,target_tree);assert_eq!(v.steps[0].parents,vec![target.clone(),one.clone()]);assert_eq!(v.steps[0].total,0);
+        let Reply::MergeStrategy(v)=c.call(Action::MergeStrategy(MergeStrategyQuery{mode:M::MergeStrategyOrt as i32,..q.clone()}))else{panic!("ort")};assert!(v.complete);assert_eq!(v.steps[0].entries[0].path_key,b"one");
+        let Reply::MergeStrategy(v)=c.call(Action::MergeStrategy(MergeStrategyQuery{mode:M::MergeStrategyOrderedTwoHead as i32,source_oids:vec![one.clone(),two.clone()],..q.clone()}))else{panic!("ordered")};
+        assert!(v.complete);assert_eq!(v.steps.len(),2);assert_eq!(v.steps[1].parents,vec![v.steps[0].private_commit_oid.clone(),two.clone()]);let order_tree=v.steps[1].result_tree_oid.clone();
+        let Reply::MergeStrategy(v)=c.call(Action::MergeStrategy(MergeStrategyQuery{mode:M::MergeStrategyOrderedTwoHead as i32,source_oids:vec![conflict,two.clone()],..q.clone()}))else{panic!("pause")};assert!(!v.complete);assert_eq!(v.steps.len(),1);assert_eq!(v.steps[0].status,"conflict_stop");assert!(v.steps[0].private_commit_oid.is_empty());
+        let Reply::MergeStrategy(v)=c.call(Action::MergeStrategy(MergeStrategyQuery{mode:M::MergeStrategyRecursiveCompatibility as i32,..q.clone()}))else{panic!("recursive")};assert!(!v.complete);assert!(v.steps.is_empty());assert!(v.policy.starts_with("recursive_name_"));
+        let Reply::MergeStrategy(v)=c.call(Action::MergeStrategy(MergeStrategyQuery{target_oid:subtree.clone(),source_oids:vec![target.clone()],mode:M::MergeStrategySubtreeExplicit as i32,subtree_prefix:"sub".into(),..q.clone()}))else{panic!("subtree")};assert!(v.complete);assert_eq!(v.steps[0].entries[0].path_key,b"sub/f");assert_eq!(v.steps[0].base_oid,base);
+        assert!(matches!(c.call(Action::MergeStrategy(MergeStrategyQuery{target_oid:subtree,source_oids:vec![target],mode:M::MergeStrategySubtreeExplicit as i32,subtree_prefix:"absent".into(),..q.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::MergeStrategy(MergeStrategyQuery{tree_id:"stale-fixture".into(),..q.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(Action::MergeStrategy(MergeStrategyQuery{source_oids:vec![one,two],..q})),Reply::Failure(_)));
+        assert_unchanged(&before,p);
+        // Actual test-only native merges in disposable fixture verify ordered tree.
+        git(p,&["merge","--no-ff","--no-edit","one"]);git(p,&["merge","--no-ff","--no-edit","two"]);assert_eq!(String::from_utf8(git(p,&["rev-parse","HEAD^{tree}"])).unwrap().trim(),order_tree);
+    }
 }

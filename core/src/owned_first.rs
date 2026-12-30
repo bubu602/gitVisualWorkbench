@@ -18,6 +18,7 @@ impl Session{
 #[cfg(unix)]
 mod unix{
     use super::*;
+    pub(super) mod stage { include!("owned_stage.rs"); }
     use crate::{backup_archive::{Archive,write_archive},backup_manifest::{self as bm,Manifest,ContentRef,IndexEntry,WorktreeEntry,EntryKind,ObjectFormat,Platform,UNBORN_VERSION},
         first_commit::{self as fc,CommitStamp,Image},first_commit_cli::{IndexLease,AbsentCreate},index_transaction::{Error,Publication,Result as TxResult},
         task_ledger::{Key,Ledger,State,Task},task_store::{Store,RecordSpec,Kind},unborn_restore::{UnbornImage,UnbornRestoreTarget,restore_unborn},process_isolation};
@@ -434,3 +435,14 @@ mod unix{
 }
 #[cfg(unix)]
 pub use unix::Session;
+
+#[cfg(unix)]
+pub use unix::stage::ChangeSession as StageSession;
+#[cfg(not(unix))]
+pub struct StageSession;
+#[cfg(not(unix))]
+impl StageSession{
+    pub async fn prepare(_:pb::OwnedChangePlanRequest,_:u64,_:Cancel)->Result<(pb::OwnedChangePlan,Option<Self>)>{Err(denied())}
+    pub async fn confirm(self,_:pb::OwnedChangeConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedChangeStatus>,Self){(Err(denied()),self)}
+    pub async fn recover(_:pb::OwnedChangeConfirmRequest,_:Cancel)->Result<pb::OwnedChangeStatus>{Err(denied())}
+}

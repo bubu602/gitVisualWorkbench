@@ -112,4 +112,60 @@ mod unix{
         }
     }
 
+    #[test]
+    fn real_owned_selected_content_stage_and_recovery(){
+        let exe=exe();let actual=hash(&exe);if option_env!("GITDOCK_OWNED_GIT_SHA256")!=Some(actual.as_str()){return;}
+        for format in ["sha1","sha256"]{
+            let mut c=Client::new(&exe);
+            let Reply::OwnedFirstPlan(first)=c.call(7,Action::OwnedFirstPlan(pb::OwnedFirstPlanRequest{draft_text:"one\ntwo\nthree\n".into(),message:"first".into(),object_format:format.into(),explicitly_create_owned:true}))else{panic!("first plan")};
+            let root=Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-owned-first-{}",first.workspace_id));
+            let _cleanup=Cleanup(root.clone());let src=root.join("source");
+            let Reply::OwnedFirstConfirm(done)=c.call(7,Action::OwnedFirstConfirm(pb::OwnedFirstConfirmRequest{workspace_id:first.workspace_id.clone(),plan_id:first.plan_id,receipt_digest:first.receipt_digest,challenge:first.challenge,explicitly_confirmed:true}))else{panic!("first commit")};
+            assert_eq!(done.state,pb::FirstCommitTaskState::Completed as i32);
+            let head=done.verified_commit_oid;let id=first.workspace_id;let first_index=fs::read(src.join(".git/index")).unwrap();
+            let mut q=pb::OwnedChangePlanRequest{workspace_id:id.clone(),proposed_text:"ONE\ntwo\nTHREE\n".into(),preview_only:true,..Default::default()};
+            let Reply::OwnedChangePlan(preview)=c.call(8,Action::OwnedChangePlan(q.clone()))else{panic!("stage preview")};
+            assert_eq!(preview.edits.len(),4);assert!(preview.preview_only&&preview.worktree_unchanged);
+            q.preview_only=false;q.explicitly_stage_selected=true;q.preview_seal=preview.preview_seal;q.selected=preview.edits.into_iter().take(2).collect();
+            let mut invalid_preview=q.clone();invalid_preview.proposed_text.push_str("extra\n");assert!(matches!(c.call(8,Action::OwnedChangePlan(invalid_preview)),Reply::Failure(_)));
+            let reply=c.call(8,Action::OwnedChangePlan(q));let Reply::OwnedChangePlan(plan)=reply else{panic!("stage plan {reply:?}")};
+            assert!(plan.independently_restored&&plan.worktree_unchanged);assert_eq!(plan.selected_edits,2);
+            assert_eq!(git(&exe,&src,&["show",":draft.txt"]),b"one\ntwo\nthree\n");
+            let confirm=pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),plan_id:plan.plan_id,receipt_digest:plan.receipt_digest,challenge:plan.challenge,explicitly_confirmed:true,..Default::default()};
+            let mut wrong=confirm.clone();wrong.challenge[0]^=1;assert!(matches!(c.call(8,Action::OwnedChangeConfirm(wrong)),Reply::Failure(_)));assert!(matches!(c.call(9,Action::OwnedChangeConfirm(confirm.clone())),Reply::Failure(_)));
+            let reply=c.call(8,Action::OwnedChangeConfirm(confirm.clone()));let Reply::OwnedChangeConfirm(staged)=reply else{panic!("stage confirm {reply:?}")};
+            assert_eq!(staged.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(staged.verified_staged_oid,plan.candidate_oid);
+            let exact_raw=fs::read_dir(root.join("stage-vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with("backup-")).map(|e|fs::read(e.path()).unwrap()).any(|b|b==first_index);assert!(exact_raw);
+            assert_eq!(git(&exe,&src,&["show",":draft.txt"]),b"ONE\ntwo\nthree\n");assert_eq!(fs::read(src.join("draft.txt")).unwrap(),b"one\ntwo\nthree\n");
+            assert_eq!(git(&exe,&src,&["rev-parse","HEAD"]),format!("{head}\n").as_bytes());
+            assert!(matches!(c.call(8,Action::OwnedChangeConfirm(confirm)),Reply::OwnedChangeConfirm(s) if s.task_id==staged.task_id));
+            drop(c);let mut c=Client::new(&exe);
+            let reply=c.call(9,Action::OwnedChangeConfirm(pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),recover_only:true,..Default::default()}));
+            let Reply::OwnedChangeConfirm(rec)=reply else{panic!("recovery {reply:?}")};assert_eq!(rec.task_id,staged.task_id);assert_eq!(rec.verified_staged_oid,staged.verified_staged_oid);
+            let index=fs::read(src.join(".git/index")).unwrap();
+            let reply=c.call(10,Action::OwnedChangePlan(pb::OwnedChangePlanRequest{workspace_id:id.clone(),commit_message:"second selected draft".into(),..Default::default()}));
+            let Reply::OwnedChangePlan(born)=reply else{panic!("born plan {reply:?}")};
+            assert!(born.commit&&born.independently_restored&&born.worktree_unchanged);assert_eq!(born.expected_old_oid,head);
+            let confirm=pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),plan_id:born.plan_id,receipt_digest:born.receipt_digest,challenge:born.challenge,explicitly_confirmed:true,commit:true,..Default::default()};
+            let reply=c.call(10,Action::OwnedChangeConfirm(confirm.clone()));let Reply::OwnedChangeConfirm(committed)=reply else{panic!("born confirm {reply:?}")};
+            assert_eq!(committed.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(committed.verified_commit_oid,born.candidate_oid);
+            let exact_raw=fs::read_dir(root.join("born-vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with("backup-")).map(|e|fs::read(e.path()).unwrap()).any(|b|b==index);assert!(exact_raw);
+            assert_eq!(git(&exe,&src,&["rev-parse","HEAD^"]),format!("{head}\n").as_bytes());assert_eq!(git(&exe,&src,&["show","HEAD:draft.txt"]),b"ONE\ntwo\nthree\n");
+            assert_eq!(git(&exe,&src,&["rev-list","--count","HEAD"]),b"2\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),b"one\ntwo\nthree\n");
+            assert!(matches!(c.call(10,Action::OwnedChangeConfirm(confirm)),Reply::OwnedChangeConfirm(s) if s.task_id==committed.task_id));
+            drop(c);let mut c=Client::new(&exe);
+            let reply=c.call(11,Action::OwnedChangeConfirm(pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),recover_only:true,commit:true,..Default::default()}));
+            let Reply::OwnedChangeConfirm(recovered)=reply else{panic!("born recovery {reply:?}")};assert_eq!(recovered.task_id,committed.task_id);assert_eq!(recovered.verified_commit_oid,born.candidate_oid);
+            // The earlier intermediate stage state must not be called current
+            // after a later exact commit. No attempt can replay publication.
+            assert!(matches!(c.call(11,Action::OwnedChangeConfirm(pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),recover_only:true,..Default::default()})),Reply::Failure(_)));
+            let raw=fs::read_dir(root.join("born-vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).find(|e|e.file_name().to_string_lossy().starts_with("backup-")&&fs::read(e.path()).unwrap()==index).unwrap().path();
+            use std::os::unix::fs::PermissionsExt;fs::set_permissions(&raw,fs::Permissions::from_mode(0o600)).unwrap();let mut damaged=index.clone();damaged[4]^=1;fs::write(&raw,damaged).unwrap();
+            assert!(matches!(c.call(11,Action::OwnedChangeConfirm(pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),recover_only:true,commit:true,..Default::default()})),Reply::Failure(_)));
+            assert_eq!(git(&exe,&src,&["rev-list","--count","HEAD"]),b"2\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);
+            assert!(matches!(c.call(12,Action::Open(pb::Open{directory:src.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+            assert!(matches!(c.call(13,Action::OwnedChangePlan(pb::OwnedChangePlanRequest{workspace_id:id,proposed_text:"blocked".into(),preview_only:true,..Default::default()})),Reply::Failure(_)));
+        }
+    }
+
 }

@@ -1,6 +1,7 @@
 //! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
 mod unstage;
 mod environment;
+mod connection_security;
 mod workspace;
 mod branch_draft;
 mod reset_draft;
@@ -15,6 +16,7 @@ mod ref_check;
 mod file_hash;
 mod maintenance;
 mod index_inspect;
+mod index_conflict;
 mod object_inspect;
 mod ref_diagnostics;
 mod maintenance_integrity;
@@ -28,12 +30,19 @@ mod maintenance_task;
 mod storage_pack;
 mod storage_diagnostics;
 mod storage_stream;
+mod private_index_ops;
+mod private_construction;
+mod private_diff_ops;
+mod migration_preflight;
+mod migration_quilt;
 mod replacements;
 mod bisect;
 mod fixed_graph;
 mod last_modified;
+mod mailmap;
 mod cherry_review;
 mod merge_preview;
+mod merge_strategy;
 mod local_inventory;
 mod repository_structure;
 mod commit_inventory;
@@ -93,6 +102,7 @@ pub struct Context {
     unstage: Option<unstage::Cursor>,
     rebase_plan: Option<Arc<crate::pb::RebasePlan>>,
     merge_preview: Option<Arc<crate::pb::MergePreview>>,
+    private_exports: Arc<std::sync::Mutex<Vec<cache_lease::Cache>>>,
 }
 // Short-lived, private index observation; never stored in Context.
 struct StagedCapture {
@@ -449,6 +459,12 @@ async fn collect<R: AsyncRead + Unpin>(mut r: R, cap: usize) -> Result<Vec<u8>> 
 }
 
 impl Git {
+    pub async fn owned_remote_plan(&self,q:crate::pb::OwnedRemotePrepare,generation:u64,cancel:Cancel)->Result<(crate::pb::OwnedRemotePlan,crate::owned_remote::Session)>{
+        crate::owned_remote::Session::prepare(self.exe.clone(),q,generation,cancel).await
+    }
+    pub async fn owned_remote_recover(&self,q:crate::pb::OwnedRemoteRecheck,cancel:Cancel)->Result<crate::pb::OwnedRemoteStatus>{
+        crate::owned_remote::Session::recover(self.exe.clone(),q,cancel).await
+    }
     pub async fn owned_first_plan(&self,q:crate::pb::OwnedFirstPlanRequest,generation:u64,cancel:Cancel)->Result<(crate::pb::OwnedFirstPlan,crate::owned_first::Session)>{
         crate::owned_first::Session::prepare(self.exe.clone(),q,generation,cancel).await
     }
@@ -649,7 +665,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None })
+        Ok(Context { opened_identity,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

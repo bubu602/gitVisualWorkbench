@@ -31,3 +31,24 @@ Duplicate PNG bytes fail the partial probe, and all records remain
 `result: partial`, `release_eligible: false`. Only independent installed-native
 runs may label `native_installed:true`. The formal gate still rejects these
 records; the original visual sources remain private and are not packaged.
+
+## GD-001 and GD-002 source and installed-preview partial observations
+
+The same explicit repository evidence probe now selects a real loaded history
+revision, verifies its full selected object identity, actual graph row, local
+branch-tip label from the opened repository snapshot and changed-file table.
+GD-001 PNG is the real main-window screen. The workspace path opens the actual
+staged summary, selects a real indexed path, checks the selected-file metadata,
+opens the existing guarded staged diff and verifies actual loaded lines and
+raw path identity. It then enters the real file inventory and, only when
+available, explicitly requests the selected worktree preview. GD-002 PNG is
+the actual side-by-side inventory/diff or the explicit unavailable state, not
+a simulated patch. The staged overview and actual guarded staged diff are also captured as
+`GD-002-overview.png` and `GD-002-staged-diff.png` in the probe directory and exported as separately hashed supplemental artifacts; only GD-002's main capture is entered in the partial manifest results. The original reference depicts actual
+index/worktree mutations, which remain unavailable and are not claimed.
+
+Canonical references GD-001 and GD-002 join the existing four partial IDs;
+each has separate observed assertions and scope. The disposable fixture byte
+snapshot is unchanged on return; the installed harness remains opt-in. Local
+source captures explicitly do not establish native installer evidence, design
+parity, full original A/B/C, or release eligibility.

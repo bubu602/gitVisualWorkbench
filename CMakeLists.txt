@@ -20,6 +20,7 @@ target_include_directories(gitdock_protocol PUBLIC "${CMAKE_CURRENT_BINARY_DIR}"
 add_library(gitdock_ui STATIC
     desktop/src/CoreClient.cpp desktop/src/CoreClient.h
     desktop/src/OwnedFirstDialog.cpp desktop/src/OwnedFirstDialog.h
+    desktop/src/OwnedRemoteDialog.cpp desktop/src/OwnedRemoteDialog.h
     desktop/src/TaskAudit.cpp desktop/src/TaskAudit.h
     desktop/src/HistoryModel.cpp desktop/src/HistoryModel.h
     desktop/src/FilePreviewModel.cpp desktop/src/FilePreviewModel.h
@@ -29,6 +30,7 @@ add_library(gitdock_ui STATIC
     desktop/src/WorkspaceInventory.cpp desktop/src/WorkspaceInventory.h
     desktop/src/Workspace.cpp
     desktop/src/RemoteReview.cpp
+    desktop/src/ConnectionSecurity.cpp
     desktop/src/StartupDiagnostics.cpp
     desktop/src/CommandCenter.cpp
     desktop/src/MainWindow.cpp desktop/src/MainWindow.h)

@@ -15,6 +15,8 @@
 #include <QSet>
 #include <QShortcut>
 #include <QSignalBlocker>
+#include <QSplitter>
+#include <QScrollArea>
 #include <QTableView>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -32,7 +34,10 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
       expiry_(new QTimer(this)), diff_(new QTableView(this)),
       openTracked_(new QPushButton(tr("预览所选文件"), this)), file_(new QLabel(this)), status_(new QLabel(this)), next_(new QPushButton(tr("加载下一批"), this)),
       stageRows_(new QPushButton(tr("复核选中行（不暂存）"),this)),stageHunk_(new QPushButton(tr("复核当前块（不暂存）"),this)),cancel_(new QPushButton(tr("取消预览"), this)) {
-    auto *layout = new QVBoxLayout(this);
+    auto *layout = new QVBoxLayout(this);layout->setContentsMargins(0,0,0,0);
+    auto *split=new QSplitter(Qt::Horizontal,this);split->setObjectName("worktreeVisualSplit");layout->addWidget(split,1);
+    auto *leftPane=new QWidget;auto *left=new QVBoxLayout(leftPane);left->setContentsMargins(8,8,8,8);left->setSpacing(8);
+    auto *rightPane=new QWidget;auto *right=new QVBoxLayout(rightPane);right->setContentsMargins(12,8,8,8);right->setSpacing(8);
     auto *tracked = new QHBoxLayout;
     trackedFiles_->setObjectName("worktreeTrackedFiles");
     trackedFiles_->setAccessibleName(tr("已跟踪文件"));
@@ -44,10 +49,12 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     trackedFiles_->verticalHeader()->hide();
     trackedFiles_->setShowGrid(false);
     trackedFiles_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    trackedFiles_->setColumnWidth(1, 138);
-    trackedFiles_->setColumnWidth(2, 146);
+    trackedFiles_->setColumnWidth(1, 102);
+    trackedFiles_->setColumnWidth(2, 118);
     trackedFiles_->setColumnWidth(3, 98);
-    trackedFiles_->setColumnWidth(4, 200);
+    trackedFiles_->setColumnWidth(4, 160);
+    trackedFiles_->verticalHeader()->setDefaultSectionSize(40);trackedFiles_->setMinimumHeight(132);
+    trackedFiles_->setColumnHidden(3,true);trackedFiles_->setColumnHidden(4,true);
     filter_->setObjectName("trackedFileFilter");
     filter_->setAccessibleName(tr("按路径筛选文件"));
     filter_->setAccessibleDescription(tr("按向下键或回车进入筛选结果，按 Esc 清空路径筛选。"));
@@ -64,28 +71,32 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
         {tr("冲突"), Group::Conflicts}, {tr("特殊索引项"), Group::Special},
         {tr("工作树未检查"), Group::Unchecked}})
         group_->addItem(text, int(group));
-    tracked->addWidget(filter_, 1);
-    tracked->addWidget(group_);
-    tracked->addWidget(untrackedOnly_);
-    tracked->addWidget(count_);
-    layout->addLayout(tracked);
+    auto *inventoryTitle=new QLabel(tr("文件状态（实际观察）"));inventoryTitle->setObjectName("section");left->addWidget(inventoryTitle);
+    tracked->addWidget(filter_,1);tracked->addWidget(count_);left->addLayout(tracked);
+    auto *filters=new QHBoxLayout;filters->addWidget(group_,1);filters->addWidget(untrackedOnly_);left->addLayout(filters);
+    auto *columns=new QCheckBox(tr("显示索引模式 / 对象"));columns->setObjectName("worktreeIndexColumns");
+    // Optional view setting must not interrupt the established inventory action tab cycle.
+    columns->setFocusPolicy(Qt::NoFocus);columns->setAccessibleName(columns->text());
+    auto *toggleColumns=new QShortcut(QKeySequence(Qt::CTRL|Qt::SHIFT|Qt::Key_I),this);
+    toggleColumns->setContext(Qt::WidgetWithChildrenShortcut);
+    columns->setToolTip(tr("切换索引模式 / 对象列（%1）").arg(toggleColumns->key().toString(QKeySequence::NativeText)));
+    connect(toggleColumns,&QShortcut::activated,columns,&QCheckBox::toggle);left->addWidget(columns);
+    connect(columns,&QCheckBox::toggled,this,[this](bool visible){trackedFiles_->setColumnHidden(3,!visible);trackedFiles_->setColumnHidden(4,!visible);});
     summary_->setObjectName("worktreeStateSummary");
-    summary_->setWordWrap(true);
-    summary_->setTextFormat(Qt::PlainText);
-    layout->addWidget(summary_);
-    layout->addWidget(trackedFiles_, 2);
-    auto *actions = new QHBoxLayout;
-    selectAll_->setObjectName("worktreeSelectAll");
-    clear_->setObjectName("worktreeClearSelection");
-    check_->setObjectName("worktreeCheckSelected");
-    openStaged_->setObjectName("worktreeOpenStaged");
-    actions->addWidget(selectAll_);
-    actions->addWidget(clear_);
-    actions->addStretch();
-    actions->addWidget(openStaged_);
-    actions->addWidget(check_);
-    actions->addWidget(openTracked_);
-    layout->addLayout(actions);
+    summary_->setWordWrap(true);summary_->setTextFormat(Qt::PlainText);left->addWidget(summary_);
+    left->addWidget(trackedFiles_,1);
+    auto *actions=new QHBoxLayout;
+    selectAll_->setObjectName("worktreeSelectAll");clear_->setObjectName("worktreeClearSelection");
+    check_->setObjectName("worktreeCheckSelected");openStaged_->setObjectName("worktreeOpenStaged");
+    actions->addWidget(selectAll_);actions->addWidget(clear_);actions->addWidget(check_);left->addLayout(actions);
+    auto *previewActions=new QHBoxLayout;previewActions->addWidget(openStaged_);previewActions->addWidget(openTracked_);left->addLayout(previewActions);
+    auto *inventoryScroll=new QScrollArea;inventoryScroll->setObjectName("worktreeInventoryScroll");inventoryScroll->setFrameShape(QFrame::NoFrame);
+    inventoryScroll->setWidget(leftPane);inventoryScroll->setWidgetResizable(true);inventoryScroll->setMinimumWidth(250);inventoryScroll->setMaximumWidth(560);
+    inventoryScroll->setFocusPolicy(Qt::NoFocus);split->addWidget(inventoryScroll);
+    auto *diffScroll=new QScrollArea;diffScroll->setObjectName("worktreeDiffScroll");diffScroll->setFrameShape(QFrame::NoFrame);
+    diffScroll->setWidget(rightPane);diffScroll->setWidgetResizable(true);diffScroll->setMinimumWidth(220);diffScroll->setFocusPolicy(Qt::NoFocus);
+    split->addWidget(diffScroll);split->setSizes({420,780});split->setStretchFactor(1,1);
+    auto *previewTitle=new QLabel(tr("所选文件 · 实际未暂存差异"));previewTitle->setObjectName("section");right->addWidget(previewTitle);
     const auto filter = [this] {
         filterTrackedFiles(selectedKeys_, trackedFiles_->currentIndex().data(Qt::UserRole).toByteArray());
     };
@@ -121,17 +132,17 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     file_->setTextFormat(Qt::PlainText);
     file_->setWordWrap(true);
     file_->hide();
-    layout->addWidget(file_);
+    right->addWidget(file_);
     details_->setObjectName("worktreeFileDetails");
     details_->setTextFormat(Qt::PlainText);
     details_->setWordWrap(true);
     details_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-    layout->addWidget(details_);
+    right->addWidget(details_);
     status_->setObjectName("worktreePreviewStatus");
     status_->setTextFormat(Qt::PlainText);
     status_->setWordWrap(true);
     status_->setText(tr("当前环境尚未启用未暂存预览。"));
-    layout->addWidget(status_);
+    right->addWidget(status_);
     diff_->setObjectName("worktreeDiff");
     diff_->setAccessibleName(tr("未暂存差异"));
     diff_->setModel(&model_);
@@ -145,7 +156,7 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     diff_->setColumnWidth(0, 45);
     diff_->setColumnWidth(1, 82);
     diff_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
-    layout->addWidget(diff_, 1);
+    diff_->verticalHeader()->setDefaultSectionSize(28);diff_->setMinimumHeight(120);right->addWidget(diff_,100);right->addStretch(1);
     clearTrackedFiles();
     diff_->hide();
     auto *paging = new QHBoxLayout;
@@ -153,13 +164,13 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     cancel_->setObjectName("worktreePreviewCancel");
     next_->setObjectName("worktreePreviewNext");
     stageRows_->setObjectName("stageCandidateRows");stageHunk_->setObjectName("stageCandidateHunk");
-    paging->addWidget(stageRows_);paging->addWidget(stageHunk_);
+    auto *candidateActions=new QHBoxLayout;candidateActions->addWidget(stageRows_);candidateActions->addWidget(stageHunk_);right->addLayout(candidateActions);
     stageRows_->hide();stageHunk_->hide();
     connect(stageRows_,&QPushButton::clicked,this,[this]{requestStage(false);});
     connect(stageHunk_,&QPushButton::clicked,this,[this]{requestStage(true);});
     paging->addWidget(cancel_);
     paging->addWidget(next_);
-    layout->addLayout(paging);
+    right->addLayout(paging);
     next_->setEnabled(false);
     cancel_->setEnabled(false);
     connect(next_, &QPushButton::clicked, this, [this] {

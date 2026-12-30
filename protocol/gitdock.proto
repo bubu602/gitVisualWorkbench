@@ -7,12 +7,15 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    ConnectionSecurityQuery connection_security = 179;
     EnvironmentQuery environment = 79;
     MaintenanceSpaceQuery maintenance_space = 101;
     MaintenancePackQuery maintenance_pack = 102;
     RepositoryStructureQuery repository_structure = 111;
     InitPreflightQuery init_preflight = 77;
     EnrollmentPreflightQuery enrollment_preflight = 170;
+    OwnedChangePlanRequest owned_change_plan = 171;
+    OwnedChangeConfirmRequest owned_change_confirm = 172;
     OwnedFirstPlanRequest owned_first_plan = 133;
     OwnedFirstConfirmRequest owned_first_confirm = 134;
     OwnedFirstRecoverRequest owned_first_recover = 139;
@@ -48,6 +51,11 @@ message Request {
     OwnedRemoteRecheck owned_remote_recheck = 167;
     StorageStreamQuery storage_stream = 157;
     StorageStreamInput storage_stream_import = 158;
+    MigrationBridgeQuery migration_bridge = 181;
+    MigrationQuiltQuery migration_quilt = 182;
+    MigrationCvsQuery migration_cvs = 183;
+    MigrationToolQuery migration_tool = 184;
+    MigrationWebQuery migration_web = 185;
     LocalConfigQuery local_config = 61;
     RemoteEndpointDraftQuery remote_endpoint_draft = 125;
     RemoteReviewQuery remote_review = 123;
@@ -95,6 +103,12 @@ message Request {
     FileHistoryQuery file_history = 37;
     LargeFilesQuery large_files = 59;
     CommitAttributesQuery commit_attributes = 49;
+    IndexObjectQuery index_object = 159;
+    PrivateExportQuery private_export = 160;
+    TreeConstructQuery tree_construct = 161;
+    CommitConstructQuery commit_construct = 162;
+    TreeIndexDiffQuery tree_index_diff = 163;
+    ObjectPairDiffQuery object_pair_diff = 164;
     RevisionFormatQuery revision_format = 143;
     IdentityVariableQuery identity_variable = 144;
     TextPresentationQuery text_presentation = 145;
@@ -116,6 +130,9 @@ message Request {
     PatchExportQuery patch_export = 147;
     PatchInputQuery patch_input = 149;
     MergeMessageQuery merge_message = 137;
+    MailmapQuery mailmap = 173;
+    IndexConflictQuery index_conflict = 175;
+    MergeStrategyQuery merge_strategy = 189;
     MergeConflictQuery three_way_file = 135;
     MergeConflictQuery merge_conflict = 38;
     ResetRiskQuery reset_risk = 47;
@@ -238,12 +255,15 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    ConnectionSecurity connection_security = 180;
     EnvironmentResult environment = 80;
     MaintenanceSpace maintenance_space = 101;
     MaintenancePack maintenance_pack = 102;
     RepositoryStructure repository_structure = 112;
     InitPreflight init_preflight = 78;
     EnrollmentPreflight enrollment_preflight = 170;
+    OwnedChangePlan owned_change_plan = 171;
+    OwnedChangeStatus owned_change_confirm = 172;
     OwnedFirstPlan owned_first_plan = 133;
     OwnedFirstStatus owned_first_confirm = 134;
     OwnedFirstStatus owned_first_recover = 139;
@@ -278,6 +298,11 @@ message Response {
     OwnedRemoteStatus owned_remote_status = 169;
     StorageStreamResult storage_stream = 157;
     StorageStreamImportResult storage_stream_import = 158;
+    MigrationBridge migration_bridge = 181;
+    MigrationQuilt migration_quilt = 182;
+    MigrationCvs migration_cvs = 183;
+    MigrationTool migration_tool = 184;
+    MigrationWeb migration_web = 185;
     LocalConfigOverview local_config = 62;
     RemoteEndpointDraft remote_endpoint_draft = 126;
     RemoteReview remote_review = 124;
@@ -325,6 +350,12 @@ message Response {
     FileHistoryResults file_history = 38;
     LargeFiles large_files = 60;
     CommitAttributes commit_attributes = 50;
+    IndexObjectResult index_object = 159;
+    PrivateExportResult private_export = 160;
+    TreeConstructResult tree_construct = 161;
+    CommitConstructResult commit_construct = 162;
+    TreeIndexDiffResult tree_index_diff = 163;
+    ObjectPairDiffResult object_pair_diff = 164;
     RevisionFormatResult revision_format = 143;
     IdentityVariableResult identity_variable = 144;
     TextPresentationResult text_presentation = 145;
@@ -346,6 +377,9 @@ message Response {
     PatchExportResult patch_export = 148;
     PatchInputResult patch_input = 150;
     MergeMessageDraft merge_message = 138;
+    MailmapResult mailmap = 174;
+    IndexConflictResult index_conflict = 176;
+    MergeStrategyResult merge_strategy = 190;
     ThreeWayFileResult three_way_file = 136;
     MergeConflictContext merge_conflict = 39;
     ResetRisk reset_risk = 48;
@@ -456,6 +490,23 @@ message LargeFiles { string tree_id = 1; string oid = 2; uint32 regular_count = 
 message CommitAttributesQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; }
 message CommitAttribute { string name = 1; string value = 2; bool masked = 3; }
 message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4; string blob_oid = 5; repeated CommitAttribute attributes = 6; }
+message IndexObjectQuery { string tree_id=1; string mode=2; string tree_oid=3; bytes path_key=4; bool executable=5; bool production_write=6; bool sync_worktree=7; string expected_snapshot=8; }
+message IndexObjectResult { IndexObjectQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string tree_oid=5; uint32 old_mode=6; uint32 new_mode=7; string content_oid=8; repeated IndexInspectRow rows=9; }
+message PrivateExportQuery { string tree_id=1; string mode=2; repeated bytes paths=3; bool all=4; string blob_oid=5; bool confirm_private=6; bool external_destination=7; bool auto_open=8; string expected_snapshot=9; }
+message PrivateExportResult { PrivateExportQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string output_path=5; repeated PrivateExportRow rows=6; repeated string conflicts=7; }
+message PrivateExportRow { string display_path=1; string oid=2; uint64 size=3; uint32 mode=4; }
+message TreeConstructQuery { string tree_id=1; repeated TreeMember members=2; bool production_write=3; bool allow_missing=4; }
+message TreeMember { string name=1; uint32 mode=2; string oid=3; }
+message TreeConstructResult { string tree_id=1; string tree_oid=2; repeated TreeMember members=3; bool private_only=4; }
+message CommitConstructQuery { string tree_id=1; string mode=2; string tree_oid=3; repeated string parents=4; bool allow_root=5; string target_oid=6; string tag_name=7; string message=8; bool sign=9; bool production_write=10; }
+message CommitConstructResult { string tree_id=1; string mode=2; string oid=3; bool private_only=4; string identity=5; string tree_oid=6; repeated string parents=7; string target_oid=8; string target_type=9; string tag_name=10; }
+message TreeIndexDiffQuery { string tree_id=1; string mode=2; string left_tree=3; string right_tree=4; bool ignore_space=5; bytes path_key=6; string expected_snapshot=7; }
+message TreeIndexDiffResult { TreeIndexDiffQuery selection=1; string status=2; string snapshot_id=3; string left_tree=4; string right_tree=5; repeated ObjectDiffRow rows=6; repeated string conflicts=7; string patch=8; }
+message ObjectDiffRow { StagedFile change=1; FileStat stat=2; }
+message ObjectPairDiffQuery { string tree_id=1; repeated ObjectPair pairs=2; string input_blob_oid=3; bool include_patch=4; }
+message ObjectPair { string old_oid=1; string new_oid=2; bytes path_key=3; }
+message ObjectPairDiffResult { string tree_id=1; string status=2; uint32 failed_pair=3; uint32 failed_offset=4; repeated ObjectPairRow rows=5; }
+message ObjectPairRow { ObjectPair pair=1; uint32 line=2; FileStat stat=3; string patch=4; string display_path=5; }
 message RevisionFormatQuery { string tree_id=1; repeated string revisions=2; string input_blob_oid=3; bool nul_input=4; bool full_oid=5; }
 message RevisionFormatResult { string tree_id=1; string status=2; uint32 total=3; uint32 failed_line=4; uint32 unprocessed=5; bool full_oid=6; repeated RevisionFormatRow rows=7; }
 message RevisionFormatRow { uint32 line=1; string oid=2; string display_oid=3; string subject=4; }
@@ -504,8 +555,9 @@ message BisectDraft { string tree_id = 1; string good_oid = 2; string bad_oid = 
 
 message MergeConflictQuery {
   string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
-  bytes path_key = 5; uint32 offset = 6; string expected_base_blob = 7; string expected_left_blob = 8; string expected_right_blob = 9; bool include_reuse = 10;
+  bytes path_key = 5; uint32 offset = 6; string expected_base_blob = 7; string expected_left_blob = 8; string expected_right_blob = 9; bool include_reuse = 10; ConflictPreference preference = 11;
 }
+enum ConflictPreference { CONFLICT_PREFERENCE_NONE = 0; CONFLICT_PREFERENCE_TARGET = 1; CONFLICT_PREFERENCE_SOURCE = 2; }
 enum MergeConflictSideState { CONFLICT_SIDE_UNSPECIFIED = 0; CONFLICT_SIDE_MISSING = 1; CONFLICT_SIDE_DIRECTORY = 2; CONFLICT_SIDE_TEXT = 3; CONFLICT_SIDE_METADATA_ONLY = 4; }
 message MergeConflictSide {
   string commit_oid = 1; string object_oid = 2; uint32 mode = 3; MergeConflictSideState state = 4;
@@ -1134,7 +1186,7 @@ message StageCandidate {
 message StageConfirmRequest { string tree_id = 1; bytes receipt_digest = 2; bytes challenge = 3; bool explicitly_confirmed = 4; }
 message StageConfirmation { int64 task_id = 1; uint32 state = 2; }
 
-message ThreeWayFileResult { MergeConflictQuery query = 1; string base_blob = 2; string left_blob = 3; string right_blob = 4; uint32 conflicts = 5; uint32 total_lines = 6; bool truncated = 7; repeated CommitSourceLine lines = 8; ReuseCandidate reuse = 9; }
+message ThreeWayFileResult { MergeConflictQuery query = 1; string base_blob = 2; string left_blob = 3; string right_blob = 4; uint32 conflicts = 5; uint32 total_lines = 6; bool truncated = 7; repeated CommitSourceLine lines = 8; ReuseCandidate reuse = 9; uint32 original_conflicts = 10; }
 
 message MergeMessageQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4; }
 message MergeMessageSource { string oid = 1; string subject = 2; }
@@ -1246,19 +1298,19 @@ message StorageCapability {
 
 // A bounded generated application-owned local transfer plan. No user path,
 // external remote, shell, arbitrary ref or command appears in these messages.
-message OwnedRemotePrepare { string object_format = 1; }
+message OwnedRemotePrepare { string object_format = 1; bool explicitly_create_owned = 2; }
 message OwnedRemoteConfirm {
- bytes plan_id = 1; bytes receipt_digest = 2; bytes challenge = 3; bool explicitly_confirmed = 4;
+ bytes plan_id = 1; bytes receipt_digest = 2; bytes challenge = 3; bool explicitly_confirmed = 4; string workspace_id = 5;
 }
-message OwnedRemoteRecheck { bytes plan_id = 1; }
+message OwnedRemoteRecheck { bytes plan_id = 1; string workspace_id = 2; }
 message OwnedRemotePlan {
  bytes plan_id = 1; bytes receipt_digest = 2; bytes challenge = 3; string candidate_oid = 4;
- uint64 pack_bytes = 5; bool independent_receiver_verified = 6; string object_format = 7;
+ uint64 pack_bytes = 5; bool independent_receiver_verified = 6; string object_format = 7; string workspace_id = 8;
 }
 message OwnedRemoteStatus {
  bytes plan_id = 1; int64 task_id = 2; string candidate_oid = 3; string observed_remote_oid = 4;
  bool verified_source_unchanged = 5; bool completed = 6; bool unknown = 7;
- bool upstream_configured = 8; bool remote_read_verified = 9;
+ bool upstream_configured = 8; bool remote_read_verified = 9; string workspace_id = 10; int64 sequence = 11;
 }
 
 message StorageStreamQuery { string tree_id = 1; string commit_oid = 2; bool anonymize = 3; }
@@ -1271,3 +1323,71 @@ message StorageStreamImportResult {
   string tree_id = 1; string sha256 = 2; string synthetic_ref = 3; string private_tip = 4;
   uint32 commits = 5; uint32 blobs = 6; bool verified = 7;
 }
+message MailmapQuery { string tree_id = 1; string oid = 2; string identity = 3; }
+message MailmapResult { MailmapQuery query = 1; string normalized = 2; string mailmap_blob = 3; bool mapped = 4; }
+
+message IndexConflictQuery { string tree_id = 1; string snapshot_id = 2; bytes path_key = 3; bool check_draft = 4; bytes draft = 5; }
+message IndexConflictSide { uint32 stage = 1; uint32 mode = 2; string oid = 3; string status = 4; uint64 byte_length = 5; uint32 total_lines = 6; repeated CommitSourceLine lines = 7; }
+message IndexConflictResult { IndexConflictQuery query = 1; string sequence = 2; repeated IndexConflictSide sides = 3; bool can_edit = 4; string candidate_oid = 5; }
+
+enum MigrationBridgeKind { MIGRATION_BRIDGE_KIND_UNSPECIFIED = 0; MIGRATION_BRIDGE_KIND_SVN = 1; MIGRATION_BRIDGE_KIND_P4 = 2; MIGRATION_BRIDGE_KIND_ARCH = 3; MIGRATION_BRIDGE_KIND_CVS = 4; }
+enum MigrationSourceKind { MIGRATION_SOURCE_KIND_UNSPECIFIED = 0; MIGRATION_SOURCE_KIND_NETWORK = 1; MIGRATION_SOURCE_KIND_LOCAL = 2; MIGRATION_SOURCE_KIND_DEPOT = 3; MIGRATION_SOURCE_KIND_ARCHIVE = 4; MIGRATION_SOURCE_KIND_MODULE = 5; }
+message MigrationBridgeQuery { string tree_id = 1; MigrationBridgeKind kind = 2; uint32 mode = 3; MigrationSourceKind source = 4; bytes authors = 5; }
+message MigrationBridge {
+  string tree_id = 1; MigrationBridgeKind kind = 2; uint32 mode = 3; MigrationSourceKind source = 4;
+  bool command_present = 5; string dependency = 6; bool dependency_present = 7; bool cvsps_present = 8;
+  uint32 author_rows = 9; repeated uint32 duplicate_lines = 10; repeated uint32 malformed_lines = 11; bool authors_supplied = 12;
+}
+message MigrationQuiltItem { string name = 1; bytes data = 2; }
+message MigrationQuiltQuery { string tree_id = 1; string base_oid = 2; bytes series = 3; repeated MigrationQuiltItem patches = 4; bool skip_empty = 5; }
+message MigrationQuiltRow { uint32 line = 1; string name = 2; bool subject_present = 3; bool author_present = 4; string subject = 5; bool checked = 6; bool skipped = 7; }
+message MigrationQuilt { string tree_id = 1; string base_oid = 2; bool skip_empty = 3; bool complete = 4; repeated MigrationQuiltRow rows = 5; string private_tree_oid = 6; uint32 failed_line = 7; }
+message MigrationCvsQuery { string tree_id = 1; string commit_oid = 2; }
+message MigrationCvsFile { string display_path = 1; uint64 added = 2; uint64 deleted = 3; bool binary = 4; }
+message MigrationCvs { string tree_id = 1; string commit_oid = 2; bool command_present = 3; bool cvs_present = 4; bool stats_available = 5; repeated MigrationCvsFile files = 6; }
+enum MigrationToolKind { MIGRATION_TOOL_KIND_UNSPECIFIED = 0; MIGRATION_TOOL_KIND_CVS_SERVER = 1; MIGRATION_TOOL_KIND_FILTER_BRANCH = 2; MIGRATION_TOOL_KIND_GUI = 3; MIGRATION_TOOL_KIND_GITK = 4; MIGRATION_TOOL_KIND_CITOOL = 5; MIGRATION_TOOL_KIND_GITWEB = 6; }
+message MigrationToolQuery { string tree_id = 1; MigrationToolKind kind = 2; }
+message MigrationTool { string tree_id = 1; MigrationToolKind kind = 2; string command = 3; bool command_present = 4; bool path_executable_visible = 5; bool history_collected = 6; string git_version = 7; }
+enum MigrationPortState { MIGRATION_PORT_STATE_UNKNOWN = 0; MIGRATION_PORT_STATE_AVAILABLE = 1; MIGRATION_PORT_STATE_OCCUPIED = 2; }
+message MigrationWebQuery { string tree_id = 1; uint32 port = 2; }
+message MigrationWeb { string tree_id = 1; uint32 port = 2; MigrationPortState port_state = 3; bool instaweb_present = 4; uint32 visible_server_candidates = 5; }
+// Exact selected proposed content, only within a completed application-owned
+// opaque enrollment. Preview emits edit IDs only, no content. Stage leaves
+// working file unchanged. Commit flag reserved until separate born gate.
+message OwnedChangePlanRequest {
+ string workspace_id = 1; string proposed_text = 2; repeated StageEdit selected = 3;
+ bool all_selected = 4; bool preview_only = 5; bool explicitly_stage_selected = 6; string commit_message = 7; bytes preview_seal = 8;
+}
+message OwnedChangePlan {
+ string workspace_id = 1; repeated StageEdit edits = 2; bool preview_only = 3; bool worktree_unchanged = 4;
+ bytes plan_id = 5; bytes receipt_digest = 6; bytes challenge = 7; string candidate_oid = 8;
+ uint32 selected_edits = 9; bool independently_restored = 10; bytes preview_seal = 11;
+ bool commit = 12; string expected_old_oid = 13; string tree_oid = 14; repeated OwnedChangeEdit edit_rows = 15;
+}
+message OwnedChangeConfirmRequest {
+ string workspace_id = 1; bytes plan_id = 2; bytes receipt_digest = 3; bytes challenge = 4;
+ bool explicitly_confirmed = 5; bool recover_only = 6; bool commit = 7;
+}
+message OwnedChangeStatus {
+ string workspace_id = 1; bytes plan_id = 2; int64 task_id = 3; int64 sequence = 4;
+ FirstCommitTaskState state = 5; string verified_staged_oid = 6; string verified_commit_oid = 7;
+}
+
+message OwnedChangeEdit { StageEdit id = 1; uint32 source_line = 2; string display_text = 3; bool masked = 4; }
+// Direct local settings and explicitly selected fixed standard hook metadata. No
+// credential files, helper execution, external URL launching or write permit.
+message ConnectionSecurityQuery { string tree_id = 1; uint32 kind = 2; uint32 cache_draft_seconds = 3; string hook_name = 4; bool explicitly_read_hook = 5; }
+message CredentialHelperObservation { string kind = 1; bool scoped = 2; bool plaintext_risk = 3; bool timeout_known = 4; uint32 timeout_seconds = 5; }
+message HookObservation { string name = 1; string state = 2; uint64 bytes = 3; bool executable_known = 4; bool executable = 5; }
+message ConnectionSecurity {
+  string tree_id = 1; uint32 kind = 2; uint32 includes = 3; repeated CredentialHelperObservation helpers = 4;
+  bool effective_unknown = 5; bool cache_builtin = 6; bool store_builtin = 7; uint32 cache_draft_seconds = 8;
+  uint32 use_http_path_count = 9; bool use_http_path_true = 10; uint32 custom_hooks_path_count = 11;
+  repeated HookObservation hooks = 12; string selected_hook_state = 13; repeated string script_lines = 14;
+  uint32 browser_config_count = 15; uint32 custom_browser_count = 16; string browser_choice = 17;
+  bool write_allowed = 18; bool capability_list_observed = 19;
+}
+enum MergeStrategyMode { MERGE_STRATEGY_UNSPECIFIED = 0; MERGE_STRATEGY_ORT = 1; MERGE_STRATEGY_KEEP_TARGET_TREE = 2; MERGE_STRATEGY_ORDERED_TWO_HEAD = 3; MERGE_STRATEGY_SUBTREE_EXPLICIT = 4; MERGE_STRATEGY_RECURSIVE_COMPATIBILITY = 5; }
+message MergeStrategyQuery { string tree_id = 1; string target_oid = 2; repeated string source_oids = 3; MergeStrategyMode mode = 4; string subtree_prefix = 5; }
+message MergeStrategyStep { string target_oid = 1; string source_oid = 2; string base_oid = 3; string result_tree_oid = 4; string private_commit_oid = 5; string status = 6; uint32 total = 7; repeated MergePreviewEntry entries = 8; repeated string parents = 9; }
+message MergeStrategyResult { MergeStrategyQuery query = 1; repeated MergeStrategyStep steps = 2; bool complete = 3; string policy = 4; }

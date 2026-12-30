@@ -1,7 +1,7 @@
 //! Read-only file-level diff3, only for the exact retained conflict path.
 //! Inputs and subprocess files are private leases; no source/index/ref writes.
 use super::*;
-use crate::pb::{MergeConflictQuery,ThreeWayFileResult,CommitSourceLine,MergeConflictSideState};
+use crate::pb::{MergeConflictQuery,ThreeWayFileResult,CommitSourceLine,MergeConflictSideState,ConflictPreference};
 use crate::commit_review::{self,ContentHint};
 const MAX:usize=128*1024;
 const MARKER:usize=32;
@@ -10,7 +10,8 @@ pub(super) fn marker(line:&[u8])->Option<u8>{
 }
 impl Git{
     pub async fn three_way_file(&self,ctx:&Context,q:&MergeConflictQuery,c:Cancel)->Result<ThreeWayFileResult>{
-        if q.offset!=0{return Err(invalid());}
+        let preference=ConflictPreference::try_from(q.preference).map_err(|_|invalid())?;
+        if q.offset!=0||(preference!=ConflictPreference::None&&q.include_reuse){return Err(invalid());}
         let sides=Box::pin(self.merge_conflict(ctx,q,c.clone())).await?;
         if sides.sides.len()!=3||sides.sides.iter().any(|v|v.state!=MergeConflictSideState::ConflictSideText as i32){
             return Err(failure(ErrorCode::Unsupported,"必须有三个可用的普通 UTF-8 历史文件，缺失基准、二进制或超预算无法执行文本合并"));
@@ -53,8 +54,22 @@ impl Git{
             }
         }}
         if count!=n||state!=0{return Err(failed());}
+        let original_conflicts=count;
+        if preference!=ConflictPreference::None {
+            let switch=if preference==ConflictPreference::Target{"--ours"}else{"--theirs"};
+            let args=["merge-file","--stdout",switch,"--marker-size=32","-L","TARGET","-L","BASE","-L","SOURCE","left.input","base.input","right.input"].map(str::to_owned);
+            let (code,favored)=Box::pin(self.run_child(self.command(Some(dir),&args),None,c.clone(),Duration::from_secs(8),true,None,512*1024)).await?;
+            if code!=Some(0)||favored.split(|b|*b==b'\n').any(|v|marker(v).is_some()){return Err(failed());}
+            suspect|=commit_review::content_hint(&favored)!=ContentHint::Clear;
+            let body=favored.strip_suffix(b"\n").unwrap_or(&favored);
+            count=0;lines.clear();total=0;
+            if !favored.is_empty(){for row in body.split(|b|*b==b'\n'){
+                total+=1;if total>65_536{return Err(limited());}
+                if lines.len()<400{let (text,masked)=if suspect{("[敏感内容已隐藏]".into(),true)}else{super::content_search::snippet(row)};lines.push(CommitSourceLine{line:total,text,masked});}
+            }}
+        }
         let reuse=if q.include_reuse&&count>0{let canonical=super::reuse_observation::canonical_diff3(&raw)?;let common=ctx.repo.common_dir.clone();let len=ctx.oid_len;let worker=c.clone();Some(tokio::task::spawn_blocking(move||super::reuse_observation::observe_reuse(&common,len,&canonical,&worker)).await.map_err(|_|failed())??)}else if q.include_reuse{Some(crate::pb::ReuseCandidate{status:"no_conflict".into(),..Default::default()})}else{None};
         self.graph_shallow_guard(ctx,&c).await?;self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;
-        Ok(ThreeWayFileResult{query:Some(q.clone()),base_blob:sides.sides[0].object_oid.clone(),left_blob:sides.sides[1].object_oid.clone(),right_blob:sides.sides[2].object_oid.clone(),conflicts:count,total_lines:total,truncated:total>400,lines,reuse})
+        Ok(ThreeWayFileResult{query:Some(q.clone()),base_blob:sides.sides[0].object_oid.clone(),left_blob:sides.sides[1].object_oid.clone(),right_blob:sides.sides[2].object_oid.clone(),conflicts:count,total_lines:total,truncated:total>400,lines,reuse,original_conflicts})
     }
 }

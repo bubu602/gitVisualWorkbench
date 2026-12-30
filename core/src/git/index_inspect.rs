@@ -7,7 +7,7 @@ use super::content_search::valid_path;
 use crate::pb::{IndexInspectQuery,IndexInspectResult,IndexInspectRow,IndexStage};
 use std::collections::BTreeMap;
 
-fn parse_rows(raw:&[u8],len:usize,prefix:&[u8],conflicts:bool)->Result<Vec<IndexInspectRow>>{
+pub(super) fn parse_rows(raw:&[u8],len:usize,prefix:&[u8],conflicts:bool)->Result<Vec<IndexInspectRow>>{
     if raw.is_empty(){return Ok(vec![]);}
     let body=raw.strip_suffix(b"\0").ok_or_else(failed)?;
     let mut entries=BTreeMap::<Vec<u8>,Vec<IndexStage>>::new();
