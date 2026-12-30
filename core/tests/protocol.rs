@@ -66,6 +66,8 @@ mod workspace;
 
 #[path = "protocol/ordinary_file.rs"]
 mod ordinary_file;
+#[path = "protocol/flow10_stash_preview.rs"]
+mod flow10_stash_preview;
 #[path = "protocol/flow08_review.rs"]
 mod flow08_review;
 #[path = "protocol/linked_stage_flow.rs"]
@@ -2520,6 +2522,7 @@ fn durable_restore_new_directory_is_independent_no_overwrite_and_rejects_changed
         assert!(!parent.join("archive-stale").exists());assert_eq!(std::fs::read(saved).unwrap(),archive_bytes);assert_unchanged(&original,p);
     }
 }
+#[cfg(target_os="linux")]
 #[path="protocol/ordinary_branch.rs"]
 mod ordinary_branch;
 
@@ -2543,3 +2546,16 @@ mod ordinary_delete;
 mod ordinary_detached;
 #[path="protocol/ordinary_file_delete.rs"]
 mod ordinary_file_delete;
+
+#[cfg(target_os="linux")]
+#[path="protocol/ordinary_same_tip_switch.rs"]
+mod ordinary_same_tip_switch;
+#[path="protocol/ordinary_batch_status.rs"]
+mod ordinary_batch_status;
+#[path="protocol/maintenance_registration.rs"]
+mod maintenance_registration;
+#[path="protocol/ordinary_two_layer.rs"]
+mod ordinary_two_layer;
+#[cfg(target_os="linux")]
+#[path="protocol/ordinary_ignore_create.rs"]
+mod ordinary_ignore_create;

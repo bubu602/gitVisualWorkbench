@@ -45,3 +45,16 @@ impl Git{
         }
     }
 }
+
+impl Git {
+    pub async fn ordinary_batch_status(&self,ctx:&Context,q:&crate::pb::OrdinaryBatchStatusQuery,cancel:Cancel)->Result<crate::pb::OrdinaryBatchStatus>{
+        #[cfg(not(target_os="linux"))]{let _=(ctx,q,cancel);Err(failure(ErrorCode::Unsupported,"当前平台不支持直接仓库原始工作区检查"))}
+        #[cfg(target_os="linux")]{
+            super::config_overview::direct_context(ctx,&q.tree_id)?;
+            let identity=preview_context_identity(ctx)?;
+            if ctx.opened_identity!=Some(identity)||q.head_oid!=ctx.repo.head_oid||!q.explicitly_read_selected_repository{return Err(stale());}
+            let repo=ctx.repo.clone();let head=ctx.head_ref_raw.clone();let exe=self.exe.clone();let q=q.clone();
+            tokio::task::spawn_blocking(move||linux::batch_status(repo,identity,head,exe,q,cancel)).await.map_err(|_|failed())?
+        }
+    }
+}

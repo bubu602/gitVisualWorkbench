@@ -2,6 +2,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QDialog>
 #include <QDir>
 #include <QElapsedTimer>
@@ -31,20 +32,91 @@ void MainWindow::showMaintenanceConfig(const gitdock::v1::MaintenanceConfigOverv
     QStringList labels={tr("maintenance.repo 记录"),tr("空记录"),tr("重复非空值（逐字节）"),tr("maintenance.auto"),tr("maintenance.strategy"),tr("其他 maintenance 设置"),tr("未展开 include")};
     QList<quint32> counts={c.registration_count(),c.empty_registration_count(),c.duplicate_registration_count(),c.auto_count(),c.strategy_count(),c.task_setting_count(),c.include_count()};
     for(int i=0;i<labels.size();++i){table->setItem(i,0,new QTableWidgetItem(labels[i]));table->setItem(i,1,new QTableWidgetItem(QString::number(counts[i])));}
-    v->addWidget(plain(tr("注册草案：需要另行核验全局注册信息、目标目录及后台维护授权；当前不提供注册或删除，也不会将示例值写入配置。")));
-    auto *close=new QPushButton(tr("关闭"));v->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.resize(680,500);dialog.exec();
+    v->addWidget(plain(tr("注册草案：仅当前已授权仓库的直接本地配置，其他登记目录只分类、不访问；全局注册与实际后台维护未知。")));
+    const auto tree=repo_.tree_id(),root=repo_.root();const auto generation=generation_;
+    auto *target=plain(tr("管理目录：%1\n作用域：本仓库直接本地配置（不展开 include）").arg(text(root)));target->setObjectName("maintenanceRegistrationTarget");v->addWidget(target);
+    auto *operation=new QComboBox;operation->setObjectName("maintenanceRegistrationOperation");
+    operation->addItem(tr("列出直接登记记录"),gitdock::v1::MAINT_REG_LIST);
+    operation->addItem(tr("注册本仓库（草案）"),gitdock::v1::MAINT_REG_REGISTER);
+    operation->addItem(tr("移除本仓库登记（草案）"),gitdock::v1::MAINT_REG_REMOVE);v->addWidget(operation);
+    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *preview=new QPushButton(tr("查看注册变更"));
+    preview->setObjectName("maintenanceRegistrationPreview");preview->setAutoDefault(false);actions->addWidget(preview);
+    auto *close=new QPushButton(tr("取消 / 关闭"));close->setAutoDefault(false);actions->addWidget(close);
+    bool selected=false;connect(preview,&QPushButton::clicked,&dialog,[&]{selected=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    dialog.resize(740,620);
+    if(dialog.exec()!=QDialog::Accepted||!selected||active_||!hasRepo_||repo_.tree_id()!=tree||repo_.root()!=root||generation_!=generation||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request req;auto *q=req.mutable_maintenance_registration();q->set_tree_id(tree);q->set_selected_root(root);
+    q->set_operation(static_cast<gitdock::v1::MaintenanceRegistrationOperation>(operation->currentData().toInt()));q->set_explicitly_read_local_scope(true);
+    queue({Kind::MaintenanceRegistration,std::move(req)});
+}
+
+void MainWindow::showMaintenanceRegistration(const gitdock::v1::MaintenanceRegistrationPreview &p){
+    using namespace gitdock::v1;
+    if(!p.has_query()||p.query().tree_id()!=repo_.tree_id()||p.query().selected_root()!=repo_.root()||!p.query().explicitly_read_local_scope()||
+        !p.rechecked()||p.execution_allowed()||p.rows_size()>1024||p.include_count()>1024)return;
+    const auto op=p.query().operation();if(op!=MAINT_REG_LIST&&op!=MAINT_REG_REGISTER&&op!=MAINT_REG_REMOVE)return;
+    quint32 exact=0;for(int i=0;i<p.rows_size();++i){
+        const auto &r=p.rows(i);
+        if(r.ordinal()!=quint32(i+1)||r.classification()<MAINT_REG_EXACT_SELECTED||r.classification()>MAINT_REG_EMPTY)return;
+        if(r.classification()==MAINT_REG_EXACT_SELECTED){if(r.repeated_exact_value()!=(exact!=0))return;++exact;}
+    }
+    if(exact!=p.exact_current_count())return;
+    std::string expected;quint32 planned=exact;
+    if(op==MAINT_REG_LIST)expected="list_only";
+    else if(p.include_count()!=0)expected="blocked_include";
+    else if(exact>1)expected="blocked_duplicate";
+    else if(op==MAINT_REG_REGISTER&&exact==0){expected="local_add_preview";planned=1;}
+    else if(op==MAINT_REG_REGISTER)expected="already_exact";
+    else if(exact==1){expected="local_remove_preview";planned=0;}
+    else expected="not_registered";
+    if(p.disposition()!=expected||p.exact_planned_count()!=planned)return;
+    const QMap<QString,QString> dispositions{
+        {"list_only",tr("仅列表")},{"blocked_include",tr("包含未展开配置，禁止形成变更草案")},
+        {"blocked_duplicate",tr("当前目录重复登记，禁止形成变更草案")},{"local_add_preview",tr("草案：新增此直接本地精确值")},
+        {"already_exact",tr("当前目录已有精确登记；不新增")},{"local_remove_preview",tr("草案：移除此唯一直接本地精确值")},
+        {"not_registered",tr("没有精确登记；不移除")}};
+    const auto disposition=dispositions.value(text(p.disposition()));
+    QDialog dialog(this);dialog.setWindowTitle(tr("本地注册变更复核"));auto *v=new QVBoxLayout(&dialog);
+    v->addWidget(plain(tr("管理目录：%1\n直接本地 maintenance.repo 精确字节计数：%2 → %3\n%4")
+        .arg(text(p.query().selected_root())).arg(exact).arg(planned).arg(disposition)));
+    auto *rows=new QTableWidget(p.rows_size(),3);rows->setObjectName("maintenanceRegistrationRows");
+    rows->setHorizontalHeaderLabels({tr("原记录顺序"),tr("值分类（脱敏）"),tr("重复")});rows->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    rows->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);v->addWidget(rows,1);
+    QString receipt=tr("本地 maintenance.repo；%1；精确记录 %2 → %3；未展开 include %4。")
+        .arg(disposition).arg(exact).arg(planned).arg(p.include_count());
+    for(int i=0;i<p.rows_size();++i){
+        const auto &r=p.rows(i);QString kind;
+        switch(r.classification()){
+            case MAINT_REG_EXACT_SELECTED:kind=tr("本仓库规范路径（精确值）");break;
+            case MAINT_REG_OTHER_ABSOLUTE:kind=tr("其他绝对路径形值（身份未探测）");break;
+            case MAINT_REG_RELATIVE_OR_INVALID:kind=tr("相对或无效形值（未探测）");break;
+            case MAINT_REG_EMPTY:kind=tr("空值");break;
+            default:return;
+        }
+        const auto repeated=r.repeated_exact_value()?tr("重复精确值"):tr("首个精确值");
+        rows->setItem(i,0,new QTableWidgetItem(QString::number(r.ordinal())));rows->setItem(i,1,new QTableWidgetItem(kind));rows->setItem(i,2,new QTableWidgetItem(repeated));
+        receipt+=tr("\n%1：%2；%3").arg(r.ordinal()).arg(kind,repeated);
+    }
+    v->addWidget(plain(tr("已复核当前直接本地记录。其他目录可能是别名或同一仓库，未解析、未扫描；Scalar 安装、全局登记与后台计划未知。草案不是授权，未启动 Scalar 或写入任何配置。")));
+    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *raw=new QPushButton(tr("原始输出（已脱敏记录）"));raw->setObjectName("maintenanceRegistrationRaw");actions->addWidget(raw);
+    connect(raw,&QPushButton::clicked,&dialog,[&]{QMessageBox box(QMessageBox::Information,tr("原任务脱敏记录"),receipt,QMessageBox::Close,&dialog);box.setTextFormat(Qt::PlainText);box.exec();});
+    auto *close=new QPushButton(tr("取消 / 关闭（不保存）"));close->setObjectName("maintenanceRegistrationClose");actions->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    dialog.resize(780,590);dialog.exec();
 }
 
 void MainWindow::showBatchCheck(){
     QDialog dialog(this);dialog.setWindowTitle(tr("批量检查仓库"));auto *v=new QVBoxLayout(&dialog);
-    v->addWidget(plain(tr("勾选您信任的最近仓库。每个仓库使用独立只读核心，读取分支和暂存摘要；不扫描实时工作树、未跟踪文件，不执行 for-each-repo、维护任务或读取全局注册配置。")));
+    v->addWidget(plain(tr("勾选您信任的最近仓库。每个仓库使用独立只读核心；受支持的直接仓库读取有界原始工作区、暂存与未跟踪计数。不读取全局注册配置，不执行 for-each-repo 或维护任务；其他安全条件显示未知。")));
     const QString executable=handshaken_?observedGitPath_:QString();
     auto *gitLabel=plain(executable.isEmpty()?tr("尚无通过握手的 Git。请先打开可信仓库。"):tr("使用已验证 Git：%1").arg(executable));v->addWidget(gitLabel);
-    auto *table=new QTableWidget(0,5);table->setObjectName("batchRepositoryResults");table->setHorizontalHeaderLabels({tr("选定目录"),tr("分支"),tr("暂存摘要"),tr("结果"),tr("耗时 ms")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);v->addWidget(table,1);
+    auto *table=new QTableWidget(0,5);table->setObjectName("batchRepositoryResults");table->setHorizontalHeaderLabels({tr("选定目录"),tr("分支"),tr("工作区 / 暂存摘要"),tr("结果"),tr("耗时 ms")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);v->addWidget(table,1);
     QStringList paths;for(int i=0;i<recents_->rowCount()&&paths.size()<20;++i){const auto path=recents_->item(i,0)->data(Qt::UserRole).toString();if(path.isEmpty()||paths.contains(path))continue;paths.append(path);const int row=table->rowCount();table->insertRow(row);auto *pick=new QTableWidgetItem(path);pick->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable|Qt::ItemIsUserCheckable);pick->setCheckState(Qt::Unchecked);table->setItem(row,0,pick);for(int col=1;col<5;++col)table->setItem(row,col,new QTableWidgetItem(tr("未检查")));}
     auto *keepGoing=new QCheckBox(tr("出错后继续"));v->addWidget(keepGoing);auto *actions=new QHBoxLayout;v->addLayout(actions);
     auto *run=new QPushButton(tr("确认信任并检查选定仓库"));run->setAutoDefault(false);auto *cancel=new QPushButton(tr("取消 / 关闭"));cancel->setAutoDefault(false);actions->addWidget(run);actions->addWidget(cancel);
     auto *status=plain(tr("请选择仓库。"));v->addWidget(status);
+    auto *raw=new QPushButton(tr("原始输出（已脱敏）"));raw->setObjectName("batchRepositoryRaw");raw->setEnabled(false);v->addWidget(raw);
+    connect(table,&QTableWidget::currentCellChanged,&dialog,[&](int row,int,int,int){raw->setEnabled(row>=0&&!table->item(row,3)->data(Qt::UserRole).toString().isEmpty());});
+    connect(raw,&QPushButton::clicked,&dialog,[&]{const int row=table->currentRow();if(row<0)return;const auto content=table->item(row,3)->data(Qt::UserRole).toString();if(content.isEmpty())return;QMessageBox receipt(QMessageBox::Information,tr("原任务脱敏输出"),content,QMessageBox::Close,&dialog);receipt.setTextFormat(Qt::PlainText);receipt.exec();});
     std::unique_ptr<CoreClient> client;QTimer deadline;deadline.setSingleShot(true);QElapsedTimer elapsed;
     QVector<int> rows;int position=0,current=-1;bool running=false;quint64 epoch=0,requestId=0;
     gitdock::v1::Repository observed;
@@ -54,14 +126,16 @@ void MainWindow::showBatchCheck(){
     finish=[&](bool ok,const QString &result){
         if(!running||current<0)return;
         deadline.stop();table->item(current,3)->setText(result);table->item(current,4)->setText(QString::number(elapsed.elapsed()));
+        table->item(current,3)->setData(Qt::UserRole,tr("结果：%1\n分支：%2\n观察：%3\n耗时 ms：%4").arg(result,table->item(current,1)->text(),table->item(current,2)->text(),table->item(current,4)->text()));
+        if(table->currentRow()==current)raw->setEnabled(true);
         current=-1;if(client)client->closeSession();
         if(!ok&&!keepGoing->isChecked())position=rows.size();
-        QTimer::singleShot(0,&dialog,[&]{if(running)next();});
+        const auto token=epoch;QTimer::singleShot(0,&dialog,[&,token]{if(running&&epoch==token)next();});
     };
     next=[&]{
         client.reset();
         if(position>=rows.size()){running=false;current=-1;table->setEnabled(true);keepGoing->setEnabled(true);status->setText(tr("检查结束。可重新选择失败项重试；未检查项保留原结果。"));updateRun();return;}
-        current=rows[position++];const auto path=paths[current];table->item(current,1)->setText(tr("未知"));table->item(current,2)->setText(tr("未知"));table->item(current,3)->setText(tr("检查中"));table->item(current,4)->setText("—");elapsed.restart();observed.Clear();requestId=0;++epoch;
+        current=rows[position++];const auto path=paths[current];table->item(current,1)->setText(tr("未知"));table->item(current,2)->setText(tr("未知"));table->item(current,3)->setText(tr("检查中"));table->item(current,3)->setData(Qt::UserRole,QVariant());if(table->currentRow()==current)raw->setEnabled(false);table->item(current,4)->setText("—");elapsed.restart();observed.Clear();requestId=0;++epoch;
         if(!QFileInfo(path).isDir()||!QFileInfo(path).isAbsolute()){finish(false,tr("目录不可达"));return;}
         const auto canonical=QFileInfo(path).canonicalFilePath();
         if(canonical.isEmpty()||canonical!=QDir::cleanPath(QDir::fromNativeSeparators(path))){finish(false,tr("目录身份已变化或不可达"));return;}
@@ -71,7 +145,12 @@ void MainWindow::showBatchCheck(){
         connect(client.get(),&CoreClient::response,&dialog,[&,token,canonical](const gitdock::v1::Response &r){
             if(!running||current<0||epoch!=token)return;
             if(r.generation()!=epoch||r.request_id()!=requestId){finish(false,tr("响应不匹配"));return;}
-            if(r.has_failure()){finish(false,tr("查询失败（代码 %1）").arg(r.failure().code()));return;}
+            if(r.has_failure()){
+                if(requestId==4&&(r.failure().code()==gitdock::v1::UNSUPPORTED||r.failure().code()==gitdock::v1::RESOURCE_LIMIT)){
+                    table->item(current,2)->setText(table->item(current,2)->text()+tr("（安全条件不支持 / 超限）"));finish(true,tr("索引摘要成功"));return;
+                }
+                finish(false,tr("查询失败（代码 %1）").arg(r.failure().code()));return;
+            }
             if(requestId==1&&r.has_hello()&&r.hello().major()==1&&r.hello().read_only()){
                 gitdock::v1::Request q;q.mutable_open()->set_directory(canonical.toStdString());q.mutable_open()->set_trusted(true);if(!transfer(q))finish(false,tr("打开请求失败"));return;
             }
@@ -82,17 +161,33 @@ void MainWindow::showBatchCheck(){
                 gitdock::v1::Request q;q.mutable_staged()->set_tree_id(observed.tree_id());if(!transfer(q))finish(false,tr("暂存请求失败"));return;
             }
             if(requestId==3&&r.has_staged()&&r.staged().tree_id()==observed.tree_id()&&r.staged().head_oid()==observed.head_oid()&&r.staged().snapshot_id().size()==64&&r.staged().files_size()<=1000){
-                table->item(current,2)->setText(tr("%1 条暂存变更；实时工作树未知").arg(r.staged().files_size()));finish(true,tr("索引摘要成功"));return;
+                table->item(current,2)->setText(tr("%1 条暂存变更；实时工作树未知").arg(r.staged().files_size()));
+                gitdock::v1::Request q;auto *check=q.mutable_ordinary_batch_status();check->set_tree_id(observed.tree_id());check->set_head_oid(observed.head_oid());check->set_explicitly_read_selected_repository(true);
+                if(!transfer(q))finish(false,tr("工作区请求失败"));return;
+            }
+            if(requestId==4&&r.has_ordinary_batch_status()){
+                const auto &v=r.ordinary_batch_status();
+                if(v.tree_id()==observed.tree_id()&&v.head_oid()==observed.head_oid()&&v.object_format()==observed.object_format()&&v.independently_rechecked()&&v.tracked_count()<=32&&v.staged_count()<=512&&v.modified_count()+quint64(v.missing_count())<=v.tracked_count()&&v.untracked_count()<=128){
+                    table->item(current,2)->setText(tr("暂存 %1；原始修改 %2；缺失 %3；未跟踪 %4").arg(v.staged_count()).arg(v.modified_count()).arg(v.missing_count()).arg(v.untracked_count()));finish(true,tr("有界原始状态成功"));return;
+                }
             }
             finish(false,tr("响应内容不匹配"));
         });
         deadline.start(30000);client->start();
     };
     connect(&deadline,&QTimer::timeout,&dialog,[&]{finish(false,tr("查询超时"));});
-    connect(table,&QTableWidget::itemChanged,&dialog,[&]{updateRun();});
+    connect(table,&QTableWidget::itemChanged,&dialog,[&](QTableWidgetItem *item){
+        if(item->column()==0&&running){
+            running=false;++epoch;deadline.stop();
+            if(current>=0){table->item(current,1)->setText(tr("未知"));table->item(current,2)->setText(tr("未知"));table->item(current,3)->setText(tr("选择变化，已取消"));table->item(current,4)->setText("—");current=-1;}
+            if(client)client->closeSession();keepGoing->setEnabled(true);
+            status->setText(tr("已更换选择；原查询失效，确认新选择后重新开始。已结算结果保留。"));
+        }
+        updateRun();
+    });
     connect(run,&QPushButton::clicked,&dialog,[&]{
         if(running||executable.isEmpty())return;rows.clear();for(int i=0;i<table->rowCount();++i)if(table->item(i,0)->checkState()==Qt::Checked)rows.append(i);
-        if(rows.isEmpty())return;position=0;running=true;table->setEnabled(false);keepGoing->setEnabled(false);run->setEnabled(false);status->setText(tr("仅查询选定目录。"));next();
+        if(rows.isEmpty())return;position=0;running=true;keepGoing->setEnabled(false);run->setEnabled(false);status->setText(tr("仅查询选定目录。"));next();
     });
     connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
     updateRun();dialog.resize(1060,530);dialog.exec();running=false;++epoch;deadline.stop();if(client)client->closeSession();client.reset();

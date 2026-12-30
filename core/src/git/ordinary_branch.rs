@@ -1,7 +1,7 @@
 //! Ordinary Open -> explicit create-only local branch. This intentionally does
 //! not enroll an app-owned workspace, switch HEAD, update index or publish.
 use super::*;
-use crate::pb::{OrdinaryBranchPrepare,OrdinaryBranchPlan,OrdinaryBranchConfirm,OrdinaryBranchResult,OrdinaryRenameBackupQuery,OrdinaryRenameBackupResult,OrdinaryRenamePrepare,OrdinaryRenamePlan,OrdinaryRenameConfirm,OrdinaryRenameResult,OrdinaryDeleteBackupQuery,OrdinaryDeleteBackupResult,OrdinaryDeletePrepare,OrdinaryDeletePlan,OrdinaryDeleteConfirm,OrdinaryDeleteResult,OrdinaryDetachedBackupQuery,OrdinaryDetachedBackupResult,OrdinaryDetachedPrepare,OrdinaryDetachedPlan,OrdinaryDetachedConfirm,OrdinaryDetachedResult};
+use crate::pb::{OrdinaryBranchPrepare,OrdinaryBranchPlan,OrdinaryBranchConfirm,OrdinaryBranchResult,OrdinaryRenameBackupQuery,OrdinaryRenameBackupResult,OrdinaryRenamePrepare,OrdinaryRenamePlan,OrdinaryRenameConfirm,OrdinaryRenameResult,OrdinaryDeleteBackupQuery,OrdinaryDeleteBackupResult,OrdinaryDeletePrepare,OrdinaryDeletePlan,OrdinaryDeleteConfirm,OrdinaryDeleteResult,OrdinaryDetachedBackupQuery,OrdinaryDetachedBackupResult,OrdinaryDetachedPrepare,OrdinaryDetachedPlan,OrdinaryDetachedConfirm,OrdinaryDetachedResult,OrdinarySameTipSwitchBackupQuery,OrdinarySameTipSwitchBackupResult,OrdinarySameTipSwitchPrepare,OrdinarySameTipSwitchPlan,OrdinarySameTipSwitchConfirm,OrdinarySameTipSwitchResult};
 #[cfg(target_os="linux")]
 mod linux;
 #[cfg(target_os="linux")]
@@ -12,6 +12,10 @@ pub(super) use linux::rename::RenamePlan;
 pub(super) use linux::delete::DeletePlan;
 #[cfg(target_os="linux")]
 pub(super) use linux::detached::DetachedPlan;
+#[cfg(target_os="linux")]
+pub(super) use linux::same_tip_switch::SameTipSwitchPlan;
+#[cfg(not(target_os="linux"))]
+pub(super) struct SameTipSwitchPlan;
 #[cfg(not(target_os="linux"))]
 pub(super) struct DetachedPlan;
 #[cfg(not(target_os="linux"))]
@@ -53,4 +57,29 @@ impl Git{
     pub async fn ordinary_detached_backup(&self,ctx:&Context,q:OrdinaryDetachedBackupQuery,c:Cancel)->Result<OrdinaryDetachedBackupResult>{#[cfg(target_os="linux")]{Box::pin(linux::detached::backup(self,ctx,q,c)).await}#[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(unsupported())}}
     pub async fn ordinary_detached_prepare(&self,ctx:&mut Context,q:OrdinaryDetachedPrepare,generation:u64,c:Cancel)->Result<OrdinaryDetachedPlan>{ctx.discard_ordinary_detached();#[cfg(target_os="linux")]{let p=Box::pin(linux::detached::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_detached=Some(Arc::new(p));Ok(report)}#[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}}
     pub async fn ordinary_detached_confirm(&self,ctx:&mut Context,q:OrdinaryDetachedConfirm,generation:u64,c:Cancel)->Result<OrdinaryDetachedResult>{let p=ctx.ordinary_detached.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性分离保留计划；不要重复执行"))?;#[cfg(target_os="linux")]{Box::pin(linux::detached::confirm(self,ctx,&p,q,generation,c)).await}#[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}}
+}
+
+impl Context{pub fn discard_ordinary_same_tip_switch(&mut self){self.ordinary_same_tip_switch=None;}}
+impl Git{
+    pub async fn ordinary_same_tip_switch_backup(&self,ctx:&Context,q:OrdinarySameTipSwitchBackupQuery,c:Cancel)->Result<OrdinarySameTipSwitchBackupResult>{#[cfg(target_os="linux")]{Box::pin(linux::same_tip_switch::backup(self,ctx,q,c)).await}#[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(unsupported())}}
+    pub async fn ordinary_same_tip_switch_prepare(&self,ctx:&mut Context,q:OrdinarySameTipSwitchPrepare,generation:u64,c:Cancel)->Result<OrdinarySameTipSwitchPlan>{ctx.discard_ordinary_same_tip_switch();#[cfg(target_os="linux")]{let p=Box::pin(linux::same_tip_switch::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_same_tip_switch=Some(Arc::new(p));Ok(report)}#[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}}
+    pub async fn ordinary_same_tip_switch_confirm(&self,ctx:&mut Context,q:OrdinarySameTipSwitchConfirm,generation:u64,c:Cancel)->Result<OrdinarySameTipSwitchResult>{let p=ctx.ordinary_same_tip_switch.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性同尖端切换计划；不要重复执行"))?;#[cfg(target_os="linux")]{Box::pin(linux::same_tip_switch::confirm(self,ctx,&p,q,generation,c)).await}#[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}}
+}
+
+#[cfg(target_os="linux")]
+pub(super) use linux::ignore_create::IgnoreCreatePlan;
+#[cfg(not(target_os="linux"))]
+pub(super) struct IgnoreCreatePlan;
+impl Context{pub fn discard_ordinary_ignore_create(&mut self){self.ordinary_ignore_create=None;}}
+impl Git{
+    pub async fn ordinary_ignore_create_prepare(&self,ctx:&mut Context,q:crate::pb::OrdinaryIgnoreCreatePrepare,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryIgnoreCreatePlan>{
+        ctx.discard_ordinary_ignore_create();
+        #[cfg(target_os="linux")]{let p=Box::pin(linux::ignore_create::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_ignore_create=Some(Arc::new(p));Ok(report)}
+        #[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}
+    }
+    pub async fn ordinary_ignore_create_confirm(&self,ctx:&mut Context,q:crate::pb::OrdinaryIgnoreCreateConfirm,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryIgnoreCreateResult>{
+        let p=ctx.ordinary_ignore_create.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性忽略规则计划；不要重复执行"))?;
+        #[cfg(target_os="linux")]{Box::pin(linux::ignore_create::confirm(self,ctx,&p,q,generation,c)).await}
+        #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
+    }
 }

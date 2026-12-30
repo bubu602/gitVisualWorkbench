@@ -40,6 +40,9 @@ public:
     using OpenStaged = std::function<void(const QByteArray &)>;
     using RawReadRequest = std::function<void(const Selection &)>;
     void setRawReadRequest(RawReadRequest);
+    void setTwoLayerReadRequest(RawReadRequest);
+    quint64 selectionEpoch() const {return selectionEpoch_;}
+    bool applyTwoLayerObservation(const Selection &,quint64,WorktreePreviewModel::Disposition);
     using StageRequest = std::function<void(const Selection &,quint64,int,const QVector<WorktreePreviewModel::Edit>&)>;
     void setStageRequest(StageRequest);
     bool stageGenerationMatches(const Selection&,quint64) const;
@@ -101,7 +104,7 @@ private:
     int excluded_ = 0;
     int untrackedCount_ = -1;
     QTableView *diff_;
-    QPushButton *openTracked_, *rawRead_;
+    QPushButton *openTracked_, *rawRead_, *twoLayerRead_;
     QLabel *file_;
     QLabel *status_;
     QPushButton *next_;
@@ -116,8 +119,9 @@ private:
     BatchRequest batchRequest_;
     QVector<QByteArray> selectedKeys_, batchKeys_;
     int batchLimit_ = 0, restrictedCount_ = 0;
-    bool selectedStaged_ = false;
-    RawReadRequest rawReadRequest_;
+    bool selectedStaged_ = false,selectedTwoLayerEligible_=false;
+    RawReadRequest rawReadRequest_,twoLayerReadRequest_;
+    quint64 selectionEpoch_=0;
     StageRequest stageRequest_;
     bool stagePending_=false,stageConsumed_=false;
     Request request_;

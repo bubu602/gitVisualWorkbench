@@ -359,6 +359,77 @@ mod linux {
             let Reply::OrdinaryTrackingPublication(v)=c.call(5,Action::OrdinaryTrackingRecheck(check))else{panic!("changed HEAD readback")};assert!(v.unknown&&!v.completed);assert_eq!(fs::read_to_string(dir.join(".git/refs/remotes/origin/main")).unwrap().trim(),advanced);c.finish();
         }
     }
+    #[test]
+    fn receipt_bound_actual_ls_remote_result_match_changed_absent_unknown_dual_format(){
+        let exe=exe();if !pin_matches(&exe){return;}
+        fn seal(root:&Path)->Vec<(PathBuf,Vec<u8>)>{
+            fn walk(root:&Path,path:&Path,out:&mut Vec<(PathBuf,Vec<u8>)>){
+                for e in fs::read_dir(path).unwrap(){let p=e.unwrap().path();if p.is_dir(){walk(root,&p,out);}else if p.is_file(){out.push((p.strip_prefix(root).unwrap().to_owned(),fs::read(p).unwrap()));}}
+            }let mut out=vec![];walk(root,root,&mut out);out.sort_by(|a,b|a.0.cmp(&b.0));out
+        }
+        for format in ["sha1","sha256"]{
+            let mut c=Client::new(&exe);let Reply::OwnedRemotePlan(base)=c.call(7,prepare(format))else{panic!("receiver")};let fixture=Fixture::new(&base);
+            let q=pb::OwnedRemoteResultQuery{workspace_id:base.workspace_id.clone(),plan_id:base.plan_id.clone(),explicitly_read:true};
+            assert!(matches!(c.call(7,Action::OwnedRemoteResultQuery(q.clone())),Reply::Failure(_))); // no durable sent task yet
+            let Reply::OwnedRemoteStatus(sent)=c.call(7,Action::OwnedRemoteConfirm(confirm(&base)))else{panic!("transfer")};assert!(sent.completed);
+            let receiver=fixture.receiver();let source=fixture.source();let src=seal(&source);let db=fs::read(fixture.0.join("tasks.sqlite")).unwrap();
+            let check=|c:&mut Client,expected:pb::OwnedRemoteResultState,observed:&str|{
+                let before=seal(&receiver);let result=c.call(8,Action::OwnedRemoteResultQuery(q.clone()));let Reply::OwnedRemoteResultObservation(v)=result else{panic!("actual ls-remote: {result:?}")};
+                assert_eq!(v.state,expected as i32,"unexpected remote state {v:?}");assert_eq!(v.observed_oid,observed);assert_eq!(v.expected_oid,base.candidate_oid);
+                assert_eq!(v.workspace_id,base.workspace_id);assert_eq!(v.plan_id,base.plan_id);assert_eq!((v.task_id,v.sequence),(sent.task_id,sent.sequence));assert_eq!(v.object_format,format);assert_eq!(v.target_ref,"refs/heads/main");
+                assert!(v.queried_unix_ms>0&&!v.network_used&&!v.remote_write_performed&&!v.replay_performed);
+                assert_eq!(v.native_read_verified,expected!=pb::OwnedRemoteResultState::Unknown);
+                assert_eq!(seal(&receiver),before);assert_eq!(seal(&source),src);assert_eq!(fs::read(fixture.0.join("tasks.sqlite")).unwrap(),db);
+            };
+            let mut no=q.clone();no.explicitly_read=false;assert!(matches!(c.call(8,Action::OwnedRemoteResultQuery(no)),Reply::Failure(_)));
+            let mut unrelated=q.clone();unrelated.plan_id=vec![42;32];assert!(matches!(c.call(8,Action::OwnedRemoteResultQuery(unrelated)),Reply::Failure(_)));
+            check(&mut c,pb::OwnedRemoteResultState::Match,&base.candidate_oid);c.finish();
+            let tree=String::from_utf8(git(&exe,&receiver,&["rev-parse",&format!("{}^{{tree}}",base.candidate_oid)])).unwrap().trim().to_owned();
+            let advanced=String::from_utf8(git(&exe,&receiver,&["-c","user.name=Generated advance","-c","user.email=advance@example.invalid","commit-tree",&tree,"-p",&base.candidate_oid,"-m","advance"])).unwrap().trim().to_owned();
+            git(&exe,&receiver,&["update-ref","refs/heads/main",&advanced,&base.candidate_oid]);
+            let mut c=Client::new(&exe);check(&mut c,pb::OwnedRemoteResultState::Changed,&advanced);
+            git(&exe,&receiver,&["update-ref","-d","refs/heads/main",&advanced]);check(&mut c,pb::OwnedRemoteResultState::Absent,"");
+            // Genuine changed receiver trust conditions; no fabricated timeout,
+            // a failed secure live observation is Unknown, never absent.
+            let config=receiver.join("config");let mut raw=fs::read(&config).unwrap();raw.extend(b"\n[include]\n\tpath = /nonexistent-gitdock-generated-fixture\n");fs::write(&config,&raw).unwrap();
+            check(&mut c,pb::OwnedRemoteResultState::Unknown,"");
+            c.finish();
+        }
+    }
+    #[test]
+    fn receipt_bound_actual_nonff_divergence_and_private_policy_rejection_dual_format(){
+        let exe=exe();if !pin_matches(&exe){return;}
+        fn seal(root:&Path)->Vec<(PathBuf,Vec<u8>)>{
+            fn walk(root:&Path,path:&Path,out:&mut Vec<(PathBuf,Vec<u8>)>){
+                for e in fs::read_dir(path).unwrap(){let p=e.unwrap().path();if p.is_dir(){walk(root,&p,out);}else if p.is_file(){out.push((p.strip_prefix(root).unwrap().to_owned(),fs::read(p).unwrap()));}}
+            }let mut out=vec![];walk(root,root,&mut out);out.sort_by(|a,b|a.0.cmp(&b.0));out
+        }
+        for format in ["sha1","sha256"]{
+            let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare(format))else{panic!("receiver")};let fixture=Fixture::new(&base);
+            let Reply::OwnedRemoteStatus(sent)=producer.call(7,Action::OwnedRemoteConfirm(confirm(&base)))else{panic!("transfer")};assert!(sent.completed);producer.finish();
+            let receiver=fixture.receiver();let source=fixture.source();let source_before=seal(&source);
+            let tree=String::from_utf8(git(&exe,&receiver,&["rev-parse",&format!("{}^{{tree}}",base.candidate_oid)])).unwrap().trim().to_owned();
+            let mut args=vec!["-c","user.name=Generated advance","-c","user.email=advance@example.invalid","commit-tree",&tree,"-m","advance"];
+            if format=="sha1"{args.extend(["-p",&base.candidate_oid]);}
+            let advanced=String::from_utf8(git(&exe,&receiver,&args)).unwrap().trim().to_owned();
+            git(&exe,&receiver,&["update-ref","refs/heads/main",&advanced,&base.candidate_oid]);
+            let before=seal(&receiver);let db=fs::read(fixture.0.join("tasks.sqlite")).unwrap();
+            let mut c=Client::new(&exe);
+            let q=pb::OwnedRemoteResultQuery{workspace_id:base.workspace_id.clone(),plan_id:base.plan_id.clone(),explicitly_read:true};
+            let Reply::OwnedRemoteResultObservation(live)=c.call(8,Action::OwnedRemoteResultQuery(q))else{panic!("actual target")};
+            assert_eq!(live.state,pb::OwnedRemoteResultState::Changed as i32);assert_eq!(live.observed_oid,advanced);
+            let q=pb::OwnedProtectedReviewQuery{workspace_id:base.workspace_id.clone(),plan_id:base.plan_id.clone(),reviewed_remote_oid:live.observed_oid.clone(),explicitly_review_private_policy:true};
+            let mut stale=q.clone();stale.reviewed_remote_oid=base.candidate_oid.clone();assert!(matches!(c.call(9,Action::OwnedProtectedReview(stale)),Reply::Failure(_)));
+            let mut denied=q.clone();denied.explicitly_review_private_policy=false;assert!(matches!(c.call(9,Action::OwnedProtectedReview(denied)),Reply::Failure(_)));
+            let result=c.call(9,Action::OwnedProtectedReview(q));let Reply::OwnedProtectedReviewObservation(v)=result else{panic!("actual protected review: {result:?}")};
+            assert_eq!((v.task_id,v.sequence),(sent.task_id,sent.sequence));assert_eq!(v.expected_oid,base.candidate_oid);assert_eq!(v.observed_remote_oid,advanced);
+            assert_eq!(v.remote_only_commits,1);assert_eq!(v.candidate_only_commits,if format=="sha1"{0}else{1});
+            assert!(v.actual_non_fast_forward_verified&&v.generated_policy_rejected&&v.new_branch_absent_verified&&v.enrolled_source_unchanged&&v.enrolled_receiver_unchanged&&v.task_unchanged);
+            assert!(!v.external_policy_verified&&!v.remote_write_performed&&!v.network_used);assert_eq!(v.sanitized_rejection,"non-fast-forward");assert_eq!(v.new_branch_preview,"refs/heads/gitdock-review");
+            assert_eq!(seal(&source),source_before);assert_eq!(seal(&receiver),before);assert_eq!(fs::read(fixture.0.join("tasks.sqlite")).unwrap(),db);
+            assert!(!receiver.join("refs/heads/gitdock-review").exists());c.finish();
+        }
+    }
     fn import_fixture_source(exe:&Path,dir:&Path,format:&str,fixture:&Fixture,base:&pb::OwnedRemotePlan,existing:bool)->(String,String){
         git(exe,dir,&["init","-q","-b","main",&format!("--object-format={format}")]);git(exe,dir,&["config","core.logAllRefUpdates","false"]);
         let candidate=if existing{

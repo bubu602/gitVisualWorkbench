@@ -138,6 +138,8 @@ pub struct Context {
     ordinary_rename:Option<Arc<ordinary_branch::RenamePlan>>,
     ordinary_delete:Option<Arc<ordinary_branch::DeletePlan>>,
     ordinary_detached:Option<Arc<ordinary_branch::DetachedPlan>>,
+    ordinary_ignore_create:Option<Arc<ordinary_branch::IgnoreCreatePlan>>,
+    ordinary_same_tip_switch:Option<Arc<ordinary_branch::SameTipSwitchPlan>>,
     pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String,
     index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>>,
     unstage: Option<unstage::Cursor>,
@@ -525,6 +527,12 @@ impl Git {
     pub async fn owned_remote_plan(&self,q:crate::pb::OwnedRemotePrepare,generation:u64,cancel:Cancel)->Result<(crate::pb::OwnedRemotePlan,crate::owned_remote::Session)>{
         crate::owned_remote::Session::prepare(self.exe.clone(),q,generation,cancel).await
     }
+    pub async fn owned_protected_review(&self,q:crate::pb::OwnedProtectedReviewQuery,cancel:Cancel)->Result<crate::pb::OwnedProtectedReviewObservation>{
+        crate::owned_remote::Session::protected_review_recover(self.exe.clone(),q,cancel).await
+    }
+    pub async fn owned_remote_result_query(&self,q:crate::pb::OwnedRemoteResultQuery,cancel:Cancel)->Result<crate::pb::OwnedRemoteResultObservation>{
+        crate::owned_remote::Session::result_query_recover(self.exe.clone(),q,cancel).await
+    }
     pub async fn owned_remote_recover(&self,q:crate::pb::OwnedRemoteRecheck,cancel:Cancel)->Result<crate::pb::OwnedRemoteStatus>{
         crate::owned_remote::Session::recover(self.exe.clone(),q,cancel).await
     }
@@ -735,7 +743,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
@@ -1089,6 +1097,11 @@ impl Git {
         if tree_id!=ctx.repo.tree_id||ctx.head_ref_raw!="refs/heads/main"{return Err(unsupported());}
         let identity=repository_identity(&ctx.repo)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库已变化，请重新打开"));}
         Ok((ctx.repo.clone(),identity))
+    }
+    pub async fn ordinary_amend_plan(&self,ctx:&Context,q:crate::pb::OrdinaryAmendPlanRequest,generation:u64,cancel:Cancel)->Result<(crate::pb::OrdinaryBornPlan,crate::owned_first::OrdinaryBornSession)>{
+        if q.tree_id!=ctx.repo.tree_id||ctx.head_ref_raw!="refs/heads/main"||ctx.repo.head_oid.is_empty()||q.expected_old_oid!=ctx.repo.head_oid{return Err(unsupported());}
+        let identity=repository_identity(&ctx.repo)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库已变化，请重新打开"));}
+        crate::owned_first::OrdinaryBornSession::prepare_amend(self.exe.clone(),ctx.repo.clone(),identity,q,generation,cancel).await
     }
     pub async fn ordinary_born_plan(&self,ctx:&Context,q:crate::pb::OrdinaryBornPlanRequest,generation:u64,cancel:Cancel)->Result<(crate::pb::OrdinaryBornPlan,crate::owned_first::OrdinaryBornSession)>{
         if q.tree_id!=ctx.repo.tree_id||ctx.head_ref_raw!="refs/heads/main"||ctx.repo.head_oid.is_empty()||q.expected_old_oid!=ctx.repo.head_oid{return Err(unsupported());}

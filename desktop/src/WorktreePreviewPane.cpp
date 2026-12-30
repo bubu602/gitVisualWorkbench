@@ -32,7 +32,7 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
       selectAll_(new QPushButton(tr("全选当前列表"), this)), clear_(new QPushButton(tr("清空选择"), this)),
       check_(new QPushButton(tr("检查所选文件"), this)), openStaged_(new QPushButton(tr("查看已暂存差异"), this)),
       expiry_(new QTimer(this)), diff_(new QTableView(this)),
-      openTracked_(new QPushButton(tr("预览所选文件"), this)), rawRead_(new QPushButton(tr("原始字节比较…"),this)), file_(new QLabel(this)), status_(new QLabel(this)), next_(new QPushButton(tr("加载下一批"), this)),
+      openTracked_(new QPushButton(tr("预览所选文件"), this)), rawRead_(new QPushButton(tr("原始字节比较…"),this)), twoLayerRead_(new QPushButton(tr("核对两层差异…"),this)), file_(new QLabel(this)), status_(new QLabel(this)), next_(new QPushButton(tr("加载下一批"), this)),
       stageRows_(new QPushButton(tr("复核选中行（不暂存）"),this)),stageHunk_(new QPushButton(tr("复核当前块（不暂存）"),this)),cancel_(new QPushButton(tr("取消预览"), this)) {
     auto *layout = new QVBoxLayout(this);layout->setContentsMargins(0,0,0,0);
     auto *split=new QSplitter(Qt::Horizontal,this);split->setObjectName("worktreeVisualSplit");layout->addWidget(split,1);
@@ -91,6 +91,9 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     actions->addWidget(selectAll_);actions->addWidget(clear_);actions->addWidget(check_);left->addLayout(actions);
     auto *previewActions=new QHBoxLayout;previewActions->addWidget(openStaged_);previewActions->addWidget(openTracked_);left->addLayout(previewActions);
     rawRead_->setObjectName("worktreeRawOnly");rawRead_->setToolTip(tr("只允许明确授权的单个已跟踪文件；须满足本地 core.autocrlf=false、无转换等受限条件，不自动修改配置。仅比较字节，不是 Git 状态。"));left->addWidget(rawRead_);
+    twoLayerRead_->setObjectName("worktreeTwoLayerRead");twoLayerRead_->setAccessibleName(twoLayerRead_->text());
+    twoLayerRead_->setToolTip(tr("明确授权读取已提交、同路径同模式普通文件；分别核对 HEAD 到索引及索引到工作树的原始字节。非 Git 状态，无写入。"));
+    left->addWidget(twoLayerRead_);
     auto *inventoryScroll=new QScrollArea;inventoryScroll->setObjectName("worktreeInventoryScroll");inventoryScroll->setFrameShape(QFrame::NoFrame);
     inventoryScroll->setWidget(leftPane);inventoryScroll->setWidgetResizable(true);inventoryScroll->setMinimumWidth(250);inventoryScroll->setMaximumWidth(560);
     inventoryScroll->setFocusPolicy(Qt::NoFocus);split->addWidget(inventoryScroll);
@@ -114,6 +117,10 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     connect(rawRead_,&QPushButton::clicked,this,[this]{
         if(composing_||!rawRead_->isEnabled()||!rawReadRequest_||!selection_||selectedKeys_.size()!=1)return;
         const auto request=rawReadRequest_;const auto selection=*selection_;request(selection);
+    });
+    connect(twoLayerRead_,&QPushButton::clicked,this,[this]{
+        if(composing_||!twoLayerRead_->isEnabled()||!twoLayerReadRequest_||!selection_||selectedKeys_.size()!=1)return;
+        const auto request=twoLayerReadRequest_;const auto selection=*selection_;request(selection);
     });
     connect(openTracked_, &QPushButton::clicked, this, [this] {
         if (!composing_ && openTracked_->isEnabled()) start(trackedRequest_, trackedCancel_);
@@ -188,7 +195,7 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     setFocusProxy(filter_);
     QWidget *previous = filter_;
     for (auto *widget : std::initializer_list<QWidget *>{group_, untrackedOnly_, trackedFiles_,
-             selectAll_, clear_, openStaged_, check_, openTracked_, details_, diff_, stageRows_,stageHunk_,cancel_, next_}) {
+             selectAll_, clear_, openStaged_, check_, openTracked_, details_, diff_, stageRows_,stageHunk_,cancel_, next_, twoLayerRead_}) {
         widget->setFocusPolicy(Qt::StrongFocus);
         setTabOrder(previous, widget);
         previous = widget;
@@ -270,7 +277,9 @@ bool validPathKey(const QByteArray &key) {
 }
 
 void WorktreePreviewPane::clearTrackedFiles() {
-    stageRequest_={};rawReadRequest_={};stagePending_=false;stageConsumed_=false;
+    stageRequest_={};rawReadRequest_={};twoLayerReadRequest_={};selectedTwoLayerEligible_=false;
+    if(selectionEpoch_!=std::numeric_limits<quint64>::max())++selectionEpoch_;
+    stagePending_=false;stageConsumed_=false;
     const QSignalBlocker blocker(trackedFiles_->selectionModel());
     const QSignalBlocker filterBlock(filter_), toggle(untrackedOnly_), groups(group_);
     expiry_->stop();
@@ -292,7 +301,7 @@ void WorktreePreviewPane::clearTrackedFiles() {
     details_->hide();
     next_->hide();
     cancel_->hide();
-    for (auto *button : {selectAll_, clear_, check_, openStaged_, openTracked_,rawRead_}) {
+    for (auto *button : {selectAll_, clear_, check_, openStaged_, openTracked_,rawRead_,twoLayerRead_}) {
         button->setEnabled(false);
         button->hide();
     }
@@ -411,7 +420,8 @@ void WorktreePreviewPane::refreshCounts() {
     else summary += tr(" · 未跟踪路径未检查");
     summary += tr(" · 普通文件未检查 %1").arg(totals.unchecked);
     if (trackedModel_->hasResults())
-        summary += tr("\n最近一次检查 · 内容修改 %1（两层都有 %2） · 字节一致 %3 · 需复核 %4")
+        summary += (trackedModel_->rawObservations()?tr("\n最近一次原始字节核对（非 Git 状态） · 内容差异 %1（两层都有 %2） · 字节一致 %3 · 需复核 %4"):
+            tr("\n最近一次检查 · 内容修改 %1（两层都有 %2） · 字节一致 %3 · 需复核 %4"))
             .arg(totals.changed).arg(totals.both).arg(totals.equal).arg(totals.review);
     summary_->setText(summary);
 }
@@ -425,6 +435,7 @@ void WorktreePreviewPane::refreshControls() {
     check_->setEnabled(batchRequest_ && idle && !selectedKeys_.isEmpty() &&
         selectedKeys_.size() <= batchLimit_ && !restrictedCount_);
     rawRead_->setVisible(bool(rawReadRequest_));rawRead_->setEnabled(rawReadRequest_&&selection_&&selectedKeys_.size()==1&&idle&&!request_&&!stagePending_);
+    twoLayerRead_->setVisible(bool(twoLayerReadRequest_));twoLayerRead_->setEnabled(twoLayerReadRequest_&&selection_&&selectedTwoLayerEligible_&&selectedKeys_.size()==1&&idle&&!request_&&!stagePending_&&selectionEpoch_!=std::numeric_limits<quint64>::max());
     stageRows_->setVisible(bool(stageRequest_));stageHunk_->setVisible(bool(stageRequest_));
     const bool stage=stageRequest_&&idle&&selection_&&model_.complete()&&!stagePending_&&!stageConsumed_;
     stageRows_->setEnabled(stage&&!stageEdits().isEmpty());
@@ -435,6 +446,17 @@ void WorktreePreviewPane::setRawReadRequest(RawReadRequest r){
     rawReadRequest_=std::move(r);if(rawReadRequest_&&!trackedRequest_&&selection_)
         status_->setText(tr("标准 Git 预览仍未通过安装检查；仅可单独授权所选普通文件的原始字节比较。"));
     refreshControls();
+}
+void WorktreePreviewPane::setTwoLayerReadRequest(RawReadRequest r){twoLayerReadRequest_=std::move(r);refreshControls();}
+bool WorktreePreviewPane::applyTwoLayerObservation(const Selection &selection,quint64 epoch,WorktreePreviewModel::Disposition value){
+    if(!twoLayerReadRequest_||!selection_||!selectedTwoLayerEligible_||epoch!=selectionEpoch_||!epoch||
+       selectionEpoch_==std::numeric_limits<quint64>::max()||selectedKeys_.size()!=1||
+       selection_->treeId!=selection.treeId||selection_->stagedSnapshotId!=selection.stagedSnapshotId||selection_->pathKey!=selection.pathKey)return false;
+    expiry_->stop();trackedModel_->observeRaw({{selection.pathKey,value}});expiry_->start();
+    refreshObservedRows();
+    if(selectionEpoch_==epoch&&selection_&&selection_->pathKey==selection.pathKey)
+        status_->setText(tr("仅核对所选文件两层原始字节；工作区列不是 Git 状态，其他文件未检查。"));
+    return true;
 }
 void WorktreePreviewPane::setStageRequest(StageRequest r){stageRequest_=std::move(r);refreshControls();}
 QVector<WorktreePreviewModel::Edit> WorktreePreviewPane::stageEdits() const{
@@ -487,6 +509,8 @@ void WorktreePreviewPane::chooseTrackedFile() {
     std::optional<TrackedFile> row;
     if (indices.size() == 1) row = *trackedModel_->file(indices.first().row());
     selectedStaged_ = row && row->stagedChange && !row->conflict;
+    selectedTwoLayerEligible_=row&&row->ordinary()&&!row->renamed&&!row->conflict&&row->headMode==row->mode&&
+        (row->headOid.size()==40||row->headOid.size()==64);
     const auto key = row ? row->pathKey : QByteArray{};
     const auto name = row ? row->displayPath : QString{};
     const bool ordinary = row && row->ordinary();
@@ -675,6 +699,7 @@ void WorktreePreviewPane::failStatus(quint64 generation, Error error) {
 }
 
 bool WorktreePreviewPane::select(Selection selection, const QString &displayPath) {
+    if(selectionEpoch_!=std::numeric_limits<quint64>::max())++selectionEpoch_;
     const bool visible = isVisible();
     const auto generation = generation_;
     selection_.reset();

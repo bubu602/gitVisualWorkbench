@@ -7,6 +7,7 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QDialog>
+#include <QDateTime>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
@@ -47,6 +48,8 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
     auto *planId=new QLineEdit(&dialog);planId->setObjectName("ownedRemotePlanId");planId->setMaxLength(64);planId->setPlaceholderText(tr("转移计划标识（64 位十六进制）"));layout->addWidget(planId);
     auto *recoveryRow=new QHBoxLayout;layout->addLayout(recoveryRow);
     auto *copy=new QPushButton(tr("复制核验标识"),&dialog);auto *recover=new QPushButton(tr("只读核验已有工作区"),&dialog);recover->setObjectName("ownedRemoteRecover");recoveryRow->addWidget(copy);recoveryRow->addWidget(recover);
+    auto *nativeResult=new QPushButton(tr("核对实时远程结果"),&dialog);nativeResult->setObjectName("ownedRemoteResultQuery");recoveryRow->addWidget(nativeResult);
+    auto *protectedReview=new QPushButton(tr("实际差异与本地保护规则复核…"),&dialog);protectedReview->setObjectName("ownedRemoteProtectedReview");layout->addWidget(protectedReview);
     auto *status=plain(QString(),&dialog);status->setObjectName("ownedRemoteStatus");layout->addWidget(status,1);
     auto *nextUpstream=new QPushButton(tr("另行核对本地跟踪配置…"),&dialog);nextUpstream->setObjectName("ownedRemoteNextUpstream");layout->addWidget(nextUpstream);
     auto *copySource=new QPushButton(tr("复制受控普通源路径，关闭本窗口后在仓库入口打开"),&dialog);copySource->setObjectName("ownedFetchProfileCopySource");layout->addWidget(copySource);
@@ -56,10 +59,10 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
         dialog.setWindowTitle(tr("只读核验选中自有远端任务"));
     }
     auto *close=new QPushButton(tr("关闭"),&dialog);close->setDefault(true);layout->addWidget(close);
-    for(auto *b:{choose,prepare,confirm,copy,recover,nextUpstream,copySource})b->setAutoDefault(false);
+    for(auto *b:{choose,prepare,confirm,copy,recover,nativeResult,protectedReview,nextUpstream,copySource})b->setAutoDefault(false);
     quint64 requestId=0,generation=0,pendingId=0,pendingGeneration=0,planGeneration=0;
-    enum Phase{Idle,HelloPrepare,HelloRecover,Prepare,Confirm,Recover};Phase phase=Idle;
-    bool handshaken=false,submitted=false,offline=false,verifiedTransfer=false,openUpstream=false,profileSelected=false;std::optional<OwnedRemotePlan> plan;OwnedRemotePrepare input;OwnedRemoteRecheck recovery;
+    enum Phase{Idle,HelloPrepare,HelloRecover,HelloResult,Prepare,Confirm,Recover,RemoteQuery,ProtectedReview};Phase phase=Idle;
+    bool handshaken=false,submitted=false,offline=false,verifiedTransfer=false,openUpstream=false,profileSelected=false;std::optional<OwnedRemotePlan> plan;OwnedRemotePrepare input;OwnedRemoteRecheck recovery;OwnedRemoteResultQuery resultQuery;OwnedProtectedReviewQuery protectedQuery;std::optional<OwnedRemoteResultObservation> lastResult;
     auto idsValid=[&]{return idValid(workspace->text().toStdString())&&hex(planId->text().toStdString(),64);};
     auto refresh=[&]{
         const bool idle=phase==Idle&&!offline;
@@ -67,7 +70,9 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
         prepare->setEnabled(!recoveryOnly&&idle&&!plan&&create->isChecked()&&!gitPath->text().isEmpty());
         consent->setEnabled(!recoveryOnly&&idle&&plan&&!submitted&&handshaken);confirm->setEnabled(!recoveryOnly&&idle&&plan&&!submitted&&handshaken&&consent->isChecked());
         workspace->setReadOnly(recoveryOnly||!idle||plan.has_value());planId->setReadOnly(recoveryOnly||!idle||plan.has_value());
-        copy->setEnabled(idsValid());recover->setEnabled(idle&&idsValid()&&!gitPath->text().isEmpty()&&(!plan||submitted));
+        copy->setEnabled(idsValid());recover->setEnabled(idle&&idsValid()&&!gitPath->text().isEmpty()&&(!plan||submitted));nativeResult->setEnabled(recover->isEnabled());
+        protectedReview->setEnabled(idle&&handshaken&&lastResult&&lastResult->state()==OWNED_REMOTE_RESULT_STATE_CHANGED&&
+            lastResult->workspace_id()==workspace->text().toStdString()&&lastResult->plan_id()==QByteArray::fromHex(planId->text().toLatin1()).toStdString());
         nextUpstream->setEnabled(!recoveryOnly&&idle&&verifiedTransfer&&idsValid()&&!profileSelected);copySource->setEnabled(!recoveryOnly&&idle&&verifiedTransfer&&idsValid()&&profileSelected);
     };
     auto send=[&](Request r,Phase p,quint64 gen){
@@ -77,19 +82,20 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
     };
     auto sendPrepare=[&]{Request r;if(profileSelected){auto *q=r.mutable_owned_fetch_profile();q->set_object_format(input.object_format());q->set_explicitly_create_owned(true);}else *r.mutable_owned_remote_prepare()=input;planGeneration=++generation;send(std::move(r),Prepare,planGeneration);};
     auto sendRecover=[&]{Request r;*r.mutable_owned_remote_recheck()=recovery;send(std::move(r),Recover,++generation);};
+    auto sendResult=[&]{Request r;*r.mutable_owned_remote_result_query()=resultQuery;send(std::move(r),RemoteQuery,++generation);};
     auto sendHello=[&](Phase p){Request r;auto *h=r.mutable_hello();h->set_major(1);h->set_git_executable(gitPath->text().toStdString());send(std::move(r),p,++generation);};
     auto hello=[&](Phase p){phase=p;refresh();if(!core.ready())core.start();else sendHello(p);};
-    QObject::connect(&core,&CoreClient::online,&dialog,[&]{if(phase==HelloPrepare||phase==HelloRecover)sendHello(phase);});
+    QObject::connect(&core,&CoreClient::online,&dialog,[&]{if(phase==HelloPrepare||phase==HelloRecover||phase==HelloResult)sendHello(phase);});
     QObject::connect(&core,&CoreClient::offline,&dialog,[&](const QString &message){
         phase=Idle;handshaken=false;offline=true;status->setText(message+tr("。不自动重放。若已确认，请保留标识并重新打开核验。"));refresh();
     });
     QObject::connect(&core,&CoreClient::response,&dialog,[&](const Response &r){
         if(phase==Idle||r.request_id()!=pendingId||r.generation()!=pendingGeneration)return;
         const auto finished=phase;phase=Idle;
-        if(r.has_failure()){status->setText(QString::fromStdString(r.failure().message())+tr("。未证明转移成功；不会自动重试。"));refresh();return;}
-        if(finished==HelloPrepare||finished==HelloRecover){
+        if(r.has_failure()){if(finished==RemoteQuery||finished==HelloResult||finished==ProtectedReview){verifiedTransfer=false;lastResult.reset();}status->setText(QString::fromStdString(r.failure().message())+tr("。未证明转移成功；不会自动重试。"));refresh();return;}
+        if(finished==HelloPrepare||finished==HelloRecover||finished==HelloResult){
             if(!r.has_hello()||r.hello().major()!=1||!r.hello().read_only()){status->setText(tr("核心握手无效。"));refresh();return;}
-            handshaken=true;if(finished==HelloPrepare)sendPrepare();else sendRecover();return;
+            handshaken=true;if(finished==HelloPrepare)sendPrepare();else if(finished==HelloResult)sendResult();else sendRecover();return;
         }
         if(finished==Prepare&&r.has_owned_remote_plan()){
             const auto &p=r.owned_remote_plan();const int len=input.object_format()=="sha256"?64:40;
@@ -101,6 +107,38 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
             review->setText(tr("工作区：%1\n计划：%2\n固定候选：%3\n对象包：%4 字节，独立接收与对象完整性核验通过。固定目标为生成裸库 main；目标初始不存在。")
                 .arg(workspace->text(),planId->text(),QString::fromStdString(p.candidate_oid())).arg(p.pack_bytes()));
             status->setText(tr("尚未向生成接收库转移；必须另行确认。"));
+        }else if(finished==RemoteQuery&&r.has_owned_remote_result_observation()){
+            const auto &v=r.owned_remote_result_observation();const auto len=v.object_format()=="sha256"?64:v.object_format()=="sha1"?40:0;
+            auto oid=[&](const std::string &id){return len>0&&hex(id,len)&&id.find_first_not_of('0')!=std::string::npos;};
+            const bool match=v.state()==OWNED_REMOTE_RESULT_STATE_MATCH,absent=v.state()==OWNED_REMOTE_RESULT_STATE_ABSENT,
+                changed=v.state()==OWNED_REMOTE_RESULT_STATE_CHANGED,unknown=v.state()==OWNED_REMOTE_RESULT_STATE_UNKNOWN;
+            const bool valid=v.workspace_id()==resultQuery.workspace_id()&&v.plan_id()==resultQuery.plan_id()&&idValid(v.workspace_id())&&v.plan_id().size()==32&&v.task_id()>0&&v.sequence()>0&&
+                v.target_ref()=="refs/heads/main"&&oid(v.expected_oid())&&(!plan||v.expected_oid()==plan->candidate_oid())&&v.queried_unix_ms()>0&&
+                !v.network_used()&&!v.remote_write_performed()&&!v.replay_performed()&&
+                ((match&&v.native_read_verified()&&v.observed_oid()==v.expected_oid())||
+                 (changed&&v.native_read_verified()&&oid(v.observed_oid())&&v.observed_oid()!=v.expected_oid())||
+                 (absent&&v.native_read_verified()&&v.observed_oid().empty())||
+                 (unknown&&!v.native_read_verified()&&v.observed_oid().empty()));
+            if(!valid){verifiedTransfer=false;status->setText(tr("远程查询证据不一致；保持未知，不重放。"));refresh();return;}
+            if(!match)verifiedTransfer=false;lastResult=v;
+            const auto decision=match?tr("目标实际指向期望提交。可另行核验已有任务收据，再进入上游核对；不再次发送。"):
+                changed?tr("目标实际已变化。请返回差异复核，不覆盖推送。"):
+                absent?tr("已明确核实目标引用不存在。返回发布复核，不自动重新发送。"):
+                tr("未取得可信远程结果，保持未知。可稍后再查询；不重放。");
+            status->setText(tr("实际只读远程查询 · %1 UTC\n任务 %2 · 序号 %3（未改变）\n目标 refs/heads/main（受控本地接收器）\n期望：%4\n观测：%5\n%6\n未联网、未写入远端、未重放。")
+                .arg(QDateTime::fromMSecsSinceEpoch(v.queried_unix_ms(),Qt::UTC).toString("yyyy-MM-dd HH:mm:ss")).arg(v.task_id()).arg(v.sequence())
+                .arg(QString::fromStdString(v.expected_oid()),v.observed_oid().empty()?absent?tr("明确不存在"):tr("未核实"):QString::fromStdString(v.observed_oid()),decision));
+        }else if(finished==ProtectedReview&&r.has_owned_protected_review_observation()){
+            const auto &v=r.owned_protected_review_observation();const auto len=v.object_format()=="sha256"?64:v.object_format()=="sha1"?40:0;
+            const bool valid=lastResult&&lastResult->state()==OWNED_REMOTE_RESULT_STATE_CHANGED&&v.plan_id()==protectedQuery.plan_id()&&v.workspace_id()==protectedQuery.workspace_id()&&
+                v.task_id()==lastResult->task_id()&&v.sequence()==lastResult->sequence()&&v.object_format()==lastResult->object_format()&&v.target_ref()=="refs/heads/main"&&
+                len>0&&hex(v.expected_oid(),len)&&hex(v.observed_remote_oid(),len)&&v.expected_oid()==lastResult->expected_oid()&&v.observed_remote_oid()==protectedQuery.reviewed_remote_oid()&&
+                v.remote_only_commits()>0&&v.remote_only_commits()<=100000&&v.candidate_only_commits()<=100000&&v.actual_non_fast_forward_verified()&&v.generated_policy_rejected()&&
+                v.sanitized_rejection()=="non-fast-forward"&&v.new_branch_preview()=="refs/heads/gitdock-review"&&v.new_branch_absent_verified()&&v.enrolled_source_unchanged()&&
+                v.enrolled_receiver_unchanged()&&v.task_unchanged()&&!v.external_policy_verified()&&!v.remote_write_performed()&&!v.network_used();
+            if(!valid){lastResult.reset();verifiedTransfer=false;status->setText(tr("差异及保护复核证据不一致；未授权任何写入。"));refresh();return;}
+            status->setText(tr("实际登记目标的历史差异：远端独有 %1，本地候选独有 %2。当前直接发布非快进。\n期望：%3\n观测：%4\n实际独立临时接收库的生成禁止非快进规则拒绝：non-fast-forward。\n这不是目标服务器的保护规则证明。原登记源、远端与任务均未变更。\n替代分支预览：refs/heads/gitdock-review（实际登记目标当前不存在）；未创建、未切换、未发送。")
+                .arg(v.remote_only_commits()).arg(v.candidate_only_commits()).arg(QString::fromStdString(v.expected_oid()),QString::fromStdString(v.observed_remote_oid())));
         }else if((finished==Confirm||finished==Recover)&&r.has_owned_remote_status()){
             const auto &v=r.owned_remote_status();
             const auto expectedId=finished==Confirm&&plan?plan->workspace_id():recovery.workspace_id();
@@ -122,7 +160,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
         refresh();
     });
     QObject::connect(choose,&QPushButton::clicked,&dialog,[&]{const auto p=QFileDialog::getOpenFileName(&dialog,tr("选择可信 Git 可执行文件"),gitPath->text());if(!p.isEmpty())gitPath->setText(QFileInfo(p).canonicalFilePath());refresh();});
-    QObject::connect(create,&QCheckBox::toggled,&dialog,refresh);QObject::connect(consent,&QCheckBox::toggled,&dialog,refresh);QObject::connect(workspace,&QLineEdit::textChanged,&dialog,refresh);QObject::connect(planId,&QLineEdit::textChanged,&dialog,refresh);
+    QObject::connect(create,&QCheckBox::toggled,&dialog,refresh);QObject::connect(consent,&QCheckBox::toggled,&dialog,refresh);QObject::connect(workspace,&QLineEdit::textChanged,&dialog,[&]{verifiedTransfer=false;lastResult.reset();refresh();});QObject::connect(planId,&QLineEdit::textChanged,&dialog,[&]{verifiedTransfer=false;lastResult.reset();refresh();});
     auto trust=[&]{QMessageBox c(QMessageBox::Question,tr("确认可信 Git"),tr("只使用所选 Git。核心将检查安装期 executable 摘要；不会打开普通仓库或联网。"),QMessageBox::Yes|QMessageBox::No,&dialog);c.setDefaultButton(QMessageBox::No);return c.exec()==QMessageBox::Yes;};
     QObject::connect(prepare,&QPushButton::clicked,&dialog,[&]{
         if(!prepare->isEnabled()||!trust())return;
@@ -143,6 +181,21 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
         if(!recover->isEnabled()||(!handshaken&&!trust()))return;
         recovery.set_workspace_id(workspace->text().toStdString());recovery.set_plan_id(QByteArray::fromHex(planId->text().toLatin1()).toStdString());
         if(handshaken)sendRecover();else hello(HelloRecover);
+    });
+    QObject::connect(nativeResult,&QPushButton::clicked,&dialog,[&]{
+        if(!nativeResult->isEnabled()||(!handshaken&&!trust()))return;
+        const auto consent=QMessageBox::question(&dialog,tr("确认实时只读查询"),tr("仅查询所选任务登记的本地接收器固定 main。不会写入、联网或重放转移。"),QMessageBox::Yes|QMessageBox::No,QMessageBox::No);
+        if(consent!=QMessageBox::Yes)return;
+        resultQuery.set_workspace_id(workspace->text().toStdString());resultQuery.set_plan_id(QByteArray::fromHex(planId->text().toLatin1()).toStdString());resultQuery.set_explicitly_read(true);
+        lastResult.reset();status->setText(tr("正在实际读取固定远端引用；不会重放。"));
+        if(handshaken)sendResult();else hello(HelloResult);
+    });
+    QObject::connect(protectedReview,&QPushButton::clicked,&dialog,[&]{
+        if(!protectedReview->isEnabled()||!lastResult)return;
+        const auto consent=QMessageBox::question(&dialog,tr("明确复核实际历史及临时保护规则"),tr("仅复制实际固定候选和当前目标对象到独立临时接收库，验证历史差异和生成禁止非快进规则。登记源、目标和任务不会更改，也不证明目标服务器实际规则。"),QMessageBox::Yes|QMessageBox::No,QMessageBox::No);
+        if(consent!=QMessageBox::Yes)return;
+        protectedQuery.set_workspace_id(lastResult->workspace_id());protectedQuery.set_plan_id(lastResult->plan_id());protectedQuery.set_reviewed_remote_oid(lastResult->observed_oid());protectedQuery.set_explicitly_review_private_policy(true);
+        Request r;*r.mutable_owned_protected_review()=protectedQuery;status->setText(tr("正在只读核对实际历史并验证独立临时保护规则。"));send(std::move(r),ProtectedReview,++generation);
     });
     QObject::connect(nextUpstream,&QPushButton::clicked,&dialog,[&]{if(nextUpstream->isEnabled()){openUpstream=true;dialog.accept();}});
     QObject::connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);refresh();dialog.exec();

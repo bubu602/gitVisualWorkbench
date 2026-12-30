@@ -90,6 +90,10 @@ impl Session {
     pub async fn confirm(self,_:pb::OwnedRemoteConfirm,_:u64,_:Cancel)->(Result<pb::OwnedRemoteStatus>,Self){(Err(denied()),self)}
     pub async fn recheck(self,_:pb::OwnedRemoteRecheck,_:u64,_:Cancel)->(Result<pb::OwnedRemoteStatus>,Self){(Err(denied()),self)}
     pub async fn recover(_:std::path::PathBuf,_:pb::OwnedRemoteRecheck,_:Cancel)->Result<pb::OwnedRemoteStatus>{Err(denied())}
+    pub async fn result_query(self,_:pb::OwnedRemoteResultQuery,_:Cancel)->(Result<pb::OwnedRemoteResultObservation>,Self){(Err(denied()),self)}
+    pub async fn result_query_recover(_:std::path::PathBuf,_:pb::OwnedRemoteResultQuery,_:Cancel)->Result<pb::OwnedRemoteResultObservation>{Err(denied())}
+    pub async fn protected_review(self,_:pb::OwnedProtectedReviewQuery,_:Cancel)->(Result<pb::OwnedProtectedReviewObservation>,Self){(Err(denied()),self)}
+    pub async fn protected_review_recover(_:std::path::PathBuf,_:pb::OwnedProtectedReviewQuery,_:Cancel)->Result<pb::OwnedProtectedReviewObservation>{Err(denied())}
     pub async fn upstream_prepare(self,_:pb::OwnedUpstreamPrepare,_:u64,_:Cancel)->(Result<pb::OwnedUpstreamPlan>,Self){(Err(denied()),self)}
     pub async fn upstream_prepare_recover(_:std::path::PathBuf,_:pb::OwnedUpstreamPrepare,_:u64,_:Cancel)->Result<(pb::OwnedUpstreamPlan,Self)>{Err(denied())}
     pub async fn upstream_confirm(self,_:pb::OwnedUpstreamConfirm,_:u64,_:Cancel)->(Result<pb::OwnedUpstreamStatus>,Self){(Err(denied()),self)}
@@ -330,6 +334,46 @@ impl Native{
         })?;
         self.attest()?;attest_policy()?;if private(&cwd)?!=id{return Err(stale());}self.safe_layout(repo,cancel)?;check(cancel)?;Ok(out)
     }
+    // Fixed actual git ls-remote over the enrolled receiver's own local file
+    // transport, no caller URL, no custom program, no network and no writes.
+    // Native Git's local upload-pack child can locate only two independently
+    // attested names for the same pinned executable in a private temp directory.
+    fn ls_remote_main(&self,format:&str,c:&Cancel)->Result<Option<String>>{
+        self.attest()?;check(c)?;self.safe_layout(Repo::Receiver,c)?;
+        let receiver=self.path(Repo::Receiver);let id=private(&receiver)?;
+        let bin=tempfile::Builder::new().prefix("gitdock-pinned-ls-remote-").permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root_parent()?).map_err(|_|stale())?;
+        let bytes=regular(&self.exe,MAX_EXE)?;if key(&bytes)!=self.pin{return Err(denied());}
+        for name in ["git","git-upload-pack"]{
+            let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(0o500).custom_flags(libc::O_NOFOLLOW).open(bin.path().join(name)).map_err(|_|stale())?;
+            f.write_all(&bytes).and_then(|_|f.sync_all()).map_err(|_|stale())?;
+        }
+        let attest=||->Result<()>{
+            private(bin.path())?;if fs::read_dir(bin.path()).map_err(|_|stale())?.count()!=2{return Err(stale());}
+            for name in ["git","git-upload-pack"]{let p=bin.path().join(name);
+                if fs::symlink_metadata(&p).map_err(|_|stale())?.mode()&0o777!=0o500||key(&regular(&p,MAX_EXE)?)!=self.pin{return Err(denied());}
+            }Ok(())
+        };
+        attest()?;
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|stale())?;
+        let (code,out)=rt.block_on(async{
+            let mut cmd=Command::new(&self.exe);
+            cmd.current_dir(&receiver).env_clear().env("HOME",&self.home).env("XDG_CONFIG_HOME",&self.home)
+                .env("PATH",bin.path()).env("GIT_EXEC_PATH",bin.path()).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
+                .env("GIT_ALLOW_PROTOCOL","file").env("GIT_TERMINAL_PROMPT","0").env("GIT_OPTIONAL_LOCKS","0").env("GIT_NO_LAZY_FETCH","1").env("LC_ALL","C")
+                .args(["--no-pager","--no-replace-objects","--git-dir=.","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",
+                    "-c","protocol.version=0","-c","protocol.file.allow=always","ls-remote","--exit-code","--refs",".",REF])
+                .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+            let (mut child,mut isolation)=process_isolation::spawn(cmd).await.map_err(|_|stale())?;
+            let mut stdout=child.stdout.take().ok_or_else(stale)?;let mut watch=c.clone();
+            let work=async{let mut out=Vec::new();(&mut stdout).take(129).read_to_end(&mut out).await.map_err(|_|stale())?;
+                if out.len()>128{return Err(stale());}
+                let status=isolation.wait(&mut child).await.map_err(|_|stale())?;Ok((status.code(),out))};
+            let result=tokio::select!{biased;_=watch.changed()=>Err(canceled()),v=tokio::time::timeout(Duration::from_secs(15),work)=>v.unwrap_or_else(|_|Err(stale()))};
+            if result.is_err(){let _=isolation.stop();let _=child.start_kill();let _=child.wait().await;}result
+        })?;
+        self.attest()?;attest()?;if private(&receiver)?!=id{return Err(stale());}self.safe_layout(Repo::Receiver,c)?;check(c)?;
+        parse_ls_remote_main(code,&out,format)
+    }
     fn init(&self,repo:Repo,format:&str,c:&Cancel)->Result<()>{
         let path=self.path(repo);create_private(&path)?;
         let f=format!("--object-format={format}");
@@ -346,6 +390,15 @@ impl Native{
         let value=line(regular(&path,256)?)?;
         if !oid(&value,format)||self.run(repo,&["cat-file","-t",&value],None,c)?!=b"commit\n"{return Err(stale());}Ok(Some(value))
     }
+}
+fn parse_ls_remote_main(code:Option<i32>,out:&[u8],format:&str)->Result<Option<String>>{
+    // Only explicit native exit 2 plus completely empty stdout is confirmed
+    // absence. Timeout, transport errors, duplicate or malformed refs are not.
+    if code==Some(2)&&out.is_empty(){return Ok(None);}
+    if code!=Some(0){return Err(stale());}
+    let row=std::str::from_utf8(out).map_err(|_|stale())?.strip_suffix('\n').ok_or_else(stale)?;
+    let (tip,reference)=row.split_once('\t').ok_or_else(stale)?;
+    if reference!=REF||!oid(tip,format){return Err(stale());}Ok(Some(tip.into()))
 }
 // A literal local receive-pack invocation has no transport helper or URL.
 // Only fixed generated commits and a fixed ref are accepted by this private function.
@@ -933,6 +986,136 @@ impl Session{
             let evidence=self.evidence(value);self.ledger.as_mut().ok_or_else(stale)?.reconcile_after_verification(task,Outcome::Completed(evidence)).map_err(ledger_err)?
         },_=>task};
         Ok(self.status(task,observed))
+    }
+    pub async fn result_query(self,q:pb::OwnedRemoteResultQuery,c:Cancel)->(Result<pb::OwnedRemoteResultObservation>,Self){
+        tokio::task::spawn_blocking(move||{let result=self.result_query_sync(q,&c);(result,self)}).await.expect("owned remote read worker stopped")
+    }
+    pub async fn result_query_recover(exe:PathBuf,q:pb::OwnedRemoteResultQuery,c:Cancel)->Result<pb::OwnedRemoteResultObservation>{
+        tokio::task::spawn_blocking(move||{
+            if !q.explicitly_read{return Err(invalid());}
+            let base=pb::OwnedRemoteRecheck{workspace_id:q.workspace_id.clone(),plan_id:q.plan_id.clone()};
+            Self::open_recovery(&exe,&base,&c)?.result_query_sync(q,&c)
+        }).await.map_err(|_|stale())?
+    }
+    fn result_query_sync(&self,q:pb::OwnedRemoteResultQuery,c:&Cancel)->Result<pb::OwnedRemoteResultObservation>{
+        if !q.explicitly_read||q.workspace_id!=self.id||q.plan_id!=self.receipt.plan().0{return Err(invalid());}
+        self.verify_receipt(c)?;
+        let task=self.ledger.as_ref().ok_or_else(stale)?.verify_identity(self.task.ok_or_else(stale)?,&self.receipt.confirmation()).map_err(ledger_err)?;
+        // Deliberately no task claim, outcome update or reconciliation. A
+        // separate existing task recheck may use fresh evidence for GD227.
+        let observe=||->Result<Option<String>>{
+            let n=Native{exe:self.native.exe.clone(),home:self.native.home.clone(),root:self.native.root.clone(),root_id:self.native.root_id,pin:self.native.pin,no_external:true,fetch_bin:None};
+            let receiver=n.path(Repo::Receiver);
+            let stable=||->Result<Key>{
+                n.attest()?;n.safe_layout(Repo::Receiver,c)?;
+                for p in ["objects/pack/multi-pack-index","objects/info/commit-graph","objects/info/commit-graphs"]{
+                    if !matches!(fs::symlink_metadata(receiver.join(p)),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(stale());}
+                }
+                if dir_id(&receiver)?!=self.receipt.receiver_id||dir_id(&receiver.join("objects"))?!=self.receipt.receiver_objects||
+                    dir_id(&receiver.join("refs/heads"))?!=self.receipt.receiver_heads||snapshot(&receiver,true,c)?!=self.receipt.receiver_meta{return Err(stale());}
+                snapshot(&receiver,false,c)
+            };
+            let before=stable()?;
+            let tip=n.ls_remote_main(&self.receipt.format,c)?;
+            // Independently verify server advertisement, actual ref and object
+            // integrity rather than a cached source tracking ref.
+            let ad=n.run(Repo::Receiver,&["upload-pack","--stateless-rpc","--advertise-refs","."],None,c)?;
+            if parse_live_advertisement(&ad,&self.receipt.format)?!=tip||n.read_ref(Repo::Receiver,&self.receipt.format,c)?!=tip{return Err(stale());}
+            if tip.is_some(){n.run(Repo::Receiver,&["fsck","--full","--strict"],None,c)?;}
+            if n.ls_remote_main(&self.receipt.format,c)?!=tip||n.run(Repo::Receiver,&["upload-pack","--stateless-rpc","--advertise-refs","."],None,c)?!=ad||stable()?!=before{return Err(stale());}
+            let enrollment=Enrollment::open(&self.root)?;
+            let registered=self.receipt.record();
+            if enrollment.root_id!=n.root_id||enrollment.registration!=self.registration||enrollment.record.id!=registered.id||
+                enrollment.record.digest!=registered.digest||enrollment.record.len!=registered.len||enrollment.record.kind!=registered.kind{return Err(stale());}
+            check(c)?;Ok(tip)
+        };
+        let observed=observe();
+        check(c)?;
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|stale())?.as_millis();
+        let queried_unix_ms=i64::try_from(now).map_err(|_|stale())?;
+        let (state,observed_oid,verified)=match observed{
+            Ok(Some(id)) if id==self.receipt.candidate=>(pb::OwnedRemoteResultState::Match,id,true),
+            Ok(Some(id))=>(pb::OwnedRemoteResultState::Changed,id,true),
+            Ok(None)=>(pb::OwnedRemoteResultState::Absent,String::new(),true),
+            Err(_)=>(pb::OwnedRemoteResultState::Unknown,String::new(),false),
+        };
+        Ok(pb::OwnedRemoteResultObservation{plan_id:self.receipt.plan().0.to_vec(),workspace_id:self.id.clone(),task_id:task.id,sequence:task.sequence,
+            object_format:self.receipt.format.clone(),target_ref:REF.into(),expected_oid:self.receipt.candidate.clone(),observed_oid,state:state as i32,queried_unix_ms,
+            native_read_verified:verified,network_used:false,remote_write_performed:false,replay_performed:false})
+    }
+    pub async fn protected_review(self,q:pb::OwnedProtectedReviewQuery,c:Cancel)->(Result<pb::OwnedProtectedReviewObservation>,Self){
+        tokio::task::spawn_blocking(move||{let result=self.protected_review_sync(q,&c);(result,self)}).await.expect("owned policy read worker stopped")
+    }
+    pub async fn protected_review_recover(exe:PathBuf,q:pb::OwnedProtectedReviewQuery,c:Cancel)->Result<pb::OwnedProtectedReviewObservation>{
+        tokio::task::spawn_blocking(move||{
+            if !q.explicitly_review_private_policy{return Err(invalid());}
+            let base=pb::OwnedRemoteRecheck{workspace_id:q.workspace_id.clone(),plan_id:q.plan_id.clone()};
+            Self::open_recovery(&exe,&base,&c)?.protected_review_sync(q,&c)
+        }).await.map_err(|_|stale())?
+    }
+    fn protected_review_sync(&self,q:pb::OwnedProtectedReviewQuery,c:&Cancel)->Result<pb::OwnedProtectedReviewObservation>{
+        if !q.explicitly_review_private_policy||q.workspace_id!=self.id||q.plan_id!=self.receipt.plan().0||!oid(&q.reviewed_remote_oid,&self.receipt.format){return Err(invalid());}
+        let live_query=pb::OwnedRemoteResultQuery{workspace_id:q.workspace_id.clone(),plan_id:q.plan_id.clone(),explicitly_read:true};
+        let live=self.result_query_sync(live_query.clone(),c)?;
+        if live.state!=pb::OwnedRemoteResultState::Changed as i32||!live.native_read_verified||live.observed_oid!=q.reviewed_remote_oid{return Err(stale());}
+        // Original source remains the exact generated plan source. Any changed
+        // source or missing candidate closure is not a policy rehearsal permit.
+        self.check_scene(c)?;
+        let source=self.native.path(Repo::Source);let receiver=self.native.path(Repo::Receiver);
+        let source_seal=snapshot(&source,false,c)?;let receiver_seal=snapshot(&receiver,false,c)?;
+        let db_path=self.root.join("tasks.sqlite");let db_seal=key(&regular(&db_path,16*1024*1024)?);
+        let n=Native{exe:self.native.exe.clone(),home:self.native.home.clone(),root:self.native.root.clone(),root_id:self.native.root_id,pin:self.native.pin,no_external:true,fetch_bin:None};
+        let format=self.receipt.format.as_str();let candidate=self.receipt.candidate.as_str();let remote=live.observed_oid.as_str();
+        if line(n.run(Repo::Source,&["rev-parse","--verify",REF],None,c)?)?!=candidate||n.read_ref(Repo::Receiver,format,c)?.as_deref()!=Some(remote){return Err(stale());}
+        let source_pack=n.run(Repo::Source,&["pack-objects","--stdout","--revs"],Some(format!("{candidate}\n").as_bytes()),c)?;
+        let remote_pack=n.run(Repo::Receiver,&["pack-objects","--stdout","--revs"],Some(format!("{remote}\n").as_bytes()),c)?;
+        for pack in [&source_pack,&remote_pack]{if !pack.starts_with(b"PACK")||pack.len()>MAX_PACK-512{return Err(stale());}}
+        if snapshot(&source,false,c)?!=source_seal||snapshot(&receiver,false,c)?!=receiver_seal{return Err(stale());}
+        let tmp=tempfile::Builder::new().prefix("gitdock-owned-policy-review-").permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root_parent()?).map_err(|_|stale())?;
+        let mut fresh=Native::install(tmp.path(),&n.exe,n.pin)?;fresh.no_external=true;
+        fresh.init(Repo::Independent,format,c)?;fresh.init(Repo::Receiver,format,c)?;
+        for pack in [&source_pack,&remote_pack]{fresh.run(Repo::Independent,&["-c","pack.writeReverseIndex=false","index-pack","--stdin","--strict"],Some(pack),c)?;}
+        let zero="0".repeat(candidate.len());
+        fresh.run(Repo::Independent,&["update-ref","--no-deref",REF,candidate,&zero],None,c)?;
+        fresh.run(Repo::Independent,&["fsck","--full","--strict"],None,c)?;
+        for id in [candidate,remote]{if fresh.run(Repo::Independent,&["cat-file","-t",id],None,c)?!=b"commit\n"{return Err(stale());}}
+        let range=format!("{remote}...{candidate}");
+        let counts=line(fresh.run(Repo::Independent,&["rev-list","--left-right","--count",&range,"--"],None,c)?)?;
+        let (left,right)=counts.split_once('\t').ok_or_else(stale)?;
+        let left=left.parse::<u32>().map_err(|_|stale())?;let right=right.parse::<u32>().map_err(|_|stale())?;
+        if left==0||left>100000||right>100000{return Err(failure(pb::ErrorCode::Unsupported,"实际目标尖端是候选的祖先或超出复核预算；没有非快进拒绝证据"));}
+        // Fresh receiver gets actual observed remote closure, never the
+        // enrolled target. Actual native receive-pack applies only the
+        // generated deny-non-fast-forward policy in this disposable copy.
+        fresh.run(Repo::Receiver,&["-c","pack.writeReverseIndex=false","index-pack","--stdin","--strict"],Some(&remote_pack),c)?;
+        fresh.run(Repo::Receiver,&["update-ref","--no-deref",REF,remote,&zero],None,c)?;
+        if fresh.read_ref(Repo::Receiver,format,c)?.as_deref()!=Some(remote){return Err(stale());}
+        fresh.run(Repo::Receiver,&["fsck","--full","--strict"],None,c)?;
+        let bin=fresh.root.join("policy-bin");create_private(&bin)?;
+        let bytes=regular(&fresh.exe,MAX_EXE)?;if key(&bytes)!=fresh.pin{return Err(denied());}
+        let mut child=fs::OpenOptions::new().create_new(true).write(true).mode(0o500).custom_flags(libc::O_NOFOLLOW).open(bin.join("git")).map_err(|_|stale())?;
+        child.write_all(&bytes).and_then(|_|child.sync_all()).map_err(|_|stale())?;drop(child);
+        // This is only the private generated receiver's fixed policy child;
+        // its pinned PATH is independently attested by Native::run.
+        fresh.no_external=false;
+        let rejected=receive(&fresh,format,remote,candidate,&source_pack,c)?;
+        fresh.no_external=true;
+        if rejected!=vec!["unpack ok\n".to_owned(),format!("ng {REF} non-fast-forward\n")]{return Err(stale());}
+        if fresh.read_ref(Repo::Receiver,format,c)?.as_deref()!=Some(remote){return Err(stale());}
+        fresh.run(Repo::Receiver,&["fsck","--full","--strict"],None,c)?;
+        let preview="refs/heads/gitdock-review";
+        if fresh.read_ref(Repo::Receiver,format,c)?.as_deref()!=Some(remote)||
+            !matches!(fs::symlink_metadata(receiver.join(preview)),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(stale());}
+        let final_live=self.result_query_sync(live_query,c)?;
+        self.check_scene(c)?;
+        if final_live.state!=pb::OwnedRemoteResultState::Changed as i32||final_live.observed_oid!=remote||
+            final_live.task_id!=live.task_id||final_live.sequence!=live.sequence||snapshot(&source,false,c)?!=source_seal||
+            snapshot(&receiver,false,c)?!=receiver_seal||key(&regular(&db_path,16*1024*1024)?)!=db_seal{return Err(stale());}
+        check(c)?;
+        Ok(pb::OwnedProtectedReviewObservation{plan_id:self.receipt.plan().0.to_vec(),workspace_id:self.id.clone(),task_id:live.task_id,sequence:live.sequence,
+            object_format:format.into(),target_ref:REF.into(),expected_oid:candidate.into(),observed_remote_oid:remote.into(),remote_only_commits:left,candidate_only_commits:right,
+            actual_non_fast_forward_verified:true,generated_policy_rejected:true,sanitized_rejection:"non-fast-forward".into(),new_branch_preview:preview.into(),new_branch_absent_verified:true,
+            enrolled_source_unchanged:true,enrolled_receiver_unchanged:true,task_unchanged:true,external_policy_verified:false,remote_write_performed:false,network_used:false})
     }
     pub async fn recover(exe:PathBuf,q:pb::OwnedRemoteRecheck,cancel:Cancel)->Result<pb::OwnedRemoteStatus>{
         tokio::task::spawn_blocking(move||Self::recover_sync(&exe,q,&cancel)).await.map_err(|_|stale())?

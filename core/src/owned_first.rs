@@ -521,6 +521,9 @@ pub use unix::ordinary::born::OrdinaryBornSession;
 pub struct OrdinaryBornSession;
 #[cfg(not(target_os="linux"))]
 impl OrdinaryBornSession{
+    pub fn is_amend(&self)->bool{false}
+    pub async fn prepare_amend(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryAmendPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{Err(denied())}
+    pub async fn recover_amend(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
     pub async fn prepare(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{Err(denied())}
     pub async fn confirm(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedFirstStatus>,Self){(Err(denied()),self)}
     pub async fn recover(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}

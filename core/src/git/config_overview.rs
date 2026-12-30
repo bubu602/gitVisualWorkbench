@@ -588,6 +588,45 @@ impl Git{
         }
         Ok(out)
     }
+    pub async fn maintenance_registration_preview(&self,ctx:&Context,q:&crate::pb::MaintenanceRegistrationQuery,cancel:Cancel)->Result<crate::pb::MaintenanceRegistrationPreview>{
+        use crate::pb::{MaintenanceRegistrationPreview,MaintenanceRegistrationRow,MaintenanceRegistrationClass as C,MaintenanceRegistrationOperation as O};
+        let op=O::try_from(q.operation).map_err(|_|invalid())?;
+        if !q.explicitly_read_local_scope||q.selected_root!=ctx.repo.root||q.selected_root.len()>8192||q.selected_root.chars().any(char::is_control)||op==O::MaintRegUnspecified{return Err(invalid());}
+        direct_context(ctx,&q.tree_id)?;
+        let identity=repository_identity(&ctx.repo)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库身份变化，请重新打开"));}
+        let local=LocalConfigQuery{tree_id:q.tree_id.clone()};
+        let raw=self.direct_config_records(ctx,&local,&cancel).await?;
+        let mut seen=std::collections::BTreeSet::new();
+        let mut out=MaintenanceRegistrationPreview{query:Some(q.clone()),..Default::default()};
+        for (key,value) in records(&raw)?{
+            if is_include(key){out.include_count+=1;}
+            if key!=b"maintenance.repo"{continue;}
+            let repeated=!seen.insert(value);
+            // Only the already authorized canonical root is identified. The
+            // other bytes never leave the parser, are never used as paths to
+            // open/canonicalize, and may not even be valid path values.
+            let class=if value.is_empty(){C::MaintRegEmpty}
+                else if value==q.selected_root.as_bytes(){out.exact_current_count+=1;C::MaintRegExactSelected}
+                else if std::str::from_utf8(value).ok().is_some_and(|s|!s.chars().any(char::is_control)&&Path::new(s).is_absolute()){C::MaintRegOtherAbsolute}
+                else{C::MaintRegRelativeOrInvalid};
+            out.rows.push(MaintenanceRegistrationRow{ordinal:out.rows.len() as u32+1,classification:class as i32,repeated_exact_value:repeated});
+        }
+        out.exact_planned_count=out.exact_current_count;
+        out.disposition=match op{
+            O::MaintRegList=>"list_only",
+            _ if out.include_count!=0=>"blocked_include",
+            _ if out.exact_current_count>1=>"blocked_duplicate",
+            O::MaintRegRegister if out.exact_current_count==0=>{out.exact_planned_count=1;"local_add_preview"},
+            O::MaintRegRegister=>"already_exact",
+            O::MaintRegRemove if out.exact_current_count==1=>{out.exact_planned_count=0;"local_remove_preview"},
+            O::MaintRegRemove=>"not_registered",
+            O::MaintRegUnspecified=>return Err(invalid()),
+        }.into();
+        let again=self.direct_config_records(ctx,&local,&cancel).await?;
+        if raw!=again||repository_identity(&ctx.repo)?!=identity||*cancel.borrow(){return Err(failure(ErrorCode::StaleContext,"配置记录或仓库身份变化，请重新复核"));}
+        out.rechecked=true;out.execution_allowed=false;Ok(out)
+    }
     pub async fn maintenance_config_overview(&self,ctx:&Context,q:&LocalConfigQuery,cancel:Cancel)->Result<crate::pb::MaintenanceConfigOverview>{
         let raw=self.direct_config_records(ctx,q,&cancel).await?;
         let mut result=crate::pb::MaintenanceConfigOverview{tree_id:q.tree_id.clone(),..Default::default()};

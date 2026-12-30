@@ -18,6 +18,8 @@
 #include <QLineEdit>
 #include <QCheckBox>
 #include <QFileDialog>
+#include <QTabWidget>
+#include <limits>
 #include <utility>
 
 namespace {
@@ -221,6 +223,15 @@ void MainWindow::showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 
             q->set_tree_id(selection.treeId.toStdString());q->set_staged_snapshot_id(selection.stagedSnapshotId.toStdString());q->set_path_key(selection.pathKey.toStdString());
             if(!rawSelectionMatches(*q)){setStatus(tr("所选索引路径已变化，未读取。"));return;}
             queue({Kind::RawWorktreePrepare,std::move(r)});
+        });
+        if(!repo_.head_oid().empty())worktreePane_->setTwoLayerReadRequest([this](const Pane::Selection &selection){
+            if(active_||!hasRepo_||pages_->currentWidget()!=worktreePage_)return;
+            ordinaryStageIntent_.reset();ordinaryTwoLayerIndexOid_.clear();
+            gitdock::v1::Request r;auto *q=r.mutable_raw_worktree_prepare();
+            q->set_tree_id(selection.treeId.toStdString());q->set_staged_snapshot_id(selection.stagedSnapshotId.toStdString());q->set_path_key(selection.pathKey.toStdString());
+            const auto epoch=worktreePane_->selectionEpoch();
+            if(!rawSelectionMatches(*q)||!epoch||epoch==std::numeric_limits<quint64>::max())return;
+            ordinaryTwoLayerEpoch_=epoch;queue({Kind::OrdinaryTwoLayerPrepare,std::move(r)});
         });
     }
     if(list.preview_available()){
@@ -645,4 +656,109 @@ void MainWindow::showOrdinaryStagePublicationStatus(const gitdock::v1::OrdinaryS
     }
     auto *close=new QPushButton(tr("关闭并刷新工作区"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);d.exec();
     if(hasRepo_&&!active_&&repo_.tree_id()==tree){ordinaryStagePublicationReview_.reset();leavePreview();pages_->setCurrentWidget(workspacePage_);loadStaged();}
+}
+
+// GD021: explicitly compare both layers from the same verified ordinary
+// selected-file observation; no stage/edit IDs or ambient status claim.
+void MainWindow::showOrdinaryTwoLayerPlan(const gitdock::v1::RawWorktreePlan &plan,const gitdock::v1::RawWorktreePrepareQuery &q,quint64 id){
+    const auto epoch=ordinaryTwoLayerEpoch_;
+    if(!plan.has_selection()||plan.selection().SerializeAsString()!=q.SerializeAsString()||plan.plan_id()!=id||!plan.raw_only()||plan.max_rows()!=200||
+       plan.index_oid().size()!=(repo_.object_format()=="sha256"?64u:40u)||plan.index_oid().find_first_not_of("0123456789abcdef")!=std::string::npos){
+        offline(tr("两层原始比较预检与选择不一致。"));return;
+    }
+    ordinaryTwoLayerIndexOid_=plan.index_oid();
+    const auto current=[&]{return epoch&&epoch!=std::numeric_limits<quint64>::max()&&epoch==ordinaryTwoLayerEpoch_&&
+        epoch==worktreePane_->selectionEpoch()&&rawSelectionMatches(q);};
+    auto reply=[&](bool consent){
+        if(active_)return;gitdock::v1::Request request;auto *read=request.mutable_ordinary_two_layer();
+        *read->mutable_selection()=q;read->set_plan_id(plan.plan_id());read->set_selection_epoch(epoch);read->set_confirm_raw_read(consent);
+        queue({Kind::OrdinaryTwoLayerRead,std::move(request)});
+    };
+    if(!current()){reply(false);return;}
+    QMessageBox prompt(QMessageBox::Question,tr("授权核对所选文件的两层差异"),
+        tr("仓库：%1\n精确路径：%2\n固定 HEAD：%3\n索引对象：%4\n\n只读取所选普通文件，分别比较 HEAD→索引和索引→工作树原始字节；每层最多展示 200 个脱敏差异行。不代表环境 Git 状态，不授权任何写入。")
+            .arg(QString::fromStdString(repo_.root()),QString::fromUtf8(QByteArray::fromStdString(q.path_key())),QString::fromStdString(repo_.head_oid()),QString::fromStdString(plan.index_oid())),
+        QMessageBox::Yes|QMessageBox::Cancel,this);
+    prompt.setObjectName("ordinaryTwoLayerConsent");prompt.setTextFormat(Qt::PlainText);prompt.setDefaultButton(QMessageBox::Cancel);
+    if(auto *yes=prompt.button(QMessageBox::Yes))yes->setText(tr("仅授权所选文件两层读取"));
+    const auto decision=prompt.exec();reply(decision==QMessageBox::Yes&&current());
+}
+void MainWindow::showOrdinaryTwoLayerRead(const gitdock::v1::OrdinaryTwoLayerResult &r,const gitdock::v1::OrdinaryTwoLayerQuery &q){
+    using namespace gitdock::v1;
+    if(q.selection_epoch()!=ordinaryTwoLayerEpoch_||q.selection_epoch()!=worktreePane_->selectionEpoch()||!q.has_selection()||!rawSelectionMatches(q.selection())){
+        setStatus(tr("两层比较结果属于旧选择，未应用。"));return;
+    }
+    const auto length=repo_.object_format()=="sha256"?64u:40u;
+    const auto oid=[&](const std::string &v){return v.size()==length&&v.find_first_not_of("0123456789abcdef")==std::string::npos&&v.find_first_not_of('0')!=std::string::npos;};
+    if(!q.confirm_raw_read()||!r.has_selection()||r.selection().SerializeAsString()!=q.selection().SerializeAsString()||r.plan_id()!=q.plan_id()||r.selection_epoch()!=q.selection_epoch()||!r.raw_only()||
+        !r.has_head_to_index()||!r.has_index_to_worktree()||r.head_oid()!=repo_.head_oid()||!oid(r.head_oid())||!oid(r.head_blob_oid())||!oid(r.index_blob_oid())||
+        r.index_blob_oid()!=ordinaryTwoLayerIndexOid_||(r.mode()!=0100644&&r.mode()!=0100755)){
+        offline(tr("两层原始比较响应不一致。"));return;
+    }
+    const auto &left=r.head_to_index();const auto &right=r.index_to_worktree();
+    const auto valid=[](const OrdinaryTwoLayerDiff &layer){
+        if(!disposition(layer.disposition())||layer.lines_size()>200||layer.total_rows()>20000||layer.total_rows()<uint32_t(layer.lines_size())||
+           layer.truncated()!=(layer.total_rows()>uint32_t(layer.lines_size()))||
+           (layer.disposition()==WORKTREE_TEXT)!=(layer.total_rows()>0)||
+           (layer.total_rows()>0&&layer.lines_size()==0))return false;
+        for(const auto &row:layer.lines()){
+            if(!row.source_line()||row.source_line()>100000||row.display_text().size()>1024||
+               (row.kind()!=PREVIEW_TEXT&&row.kind()!=PREVIEW_MASKED&&row.kind()!=PREVIEW_NON_UTF8)||
+               (row.kind()!=PREVIEW_TEXT&&(!row.display_text().empty()||row.truncated()||row.escaped_controls()))||
+               (row.ending()!=PREVIEW_LF&&row.ending()!=PREVIEW_CRLF&&row.ending()!=PREVIEW_NO_FINAL_NEWLINE))return false;
+        }return true;
+    };
+    if(!valid(left)||!valid(right)||(r.head_blob_oid()==r.index_blob_oid())!=(left.disposition()==WORKTREE_EQUAL_BYTES)){
+        offline(tr("两层比较行或已暂存对象关系不一致。"));return;
+    }
+    // The current staged summary must agree with the same exact path
+    // and both immutable IDs, not an old staged row or display name.
+    bool found=false;
+    for(const auto &row:stagedList_.files())if(row.path_key()==q.selection().path_key()){
+        found=true;if(row.kind()!=STAGED_MODIFIED||row.old_oid()!=r.head_blob_oid()||row.new_oid()!=r.index_blob_oid()||
+            row.old_mode()!=r.mode()||row.new_mode()!=r.mode()){offline(tr("两层比较与当前暂存摘要不一致。"));return;}
+    }
+    if(!found&&r.head_blob_oid()!=r.index_blob_oid()){offline(tr("两层比较缺少对应暂存记录。"));return;}
+    auto label=[&](const OrdinaryTwoLayerDiff &layer){
+        switch(layer.disposition()){
+        case WORKTREE_TEXT:return tr("原始字节差异 %1 行").arg(layer.total_rows())+(layer.truncated()?tr("（仅前 200 行）"):QString());
+        case WORKTREE_EQUAL_BYTES:return tr("原始字节一致（非 Git 干净状态）");
+        case WORKTREE_MISSING_OR_UNRESOLVED:return tr("路径缺失或无法解析");
+        case WORKTREE_MODE_UNVERIFIED:return tr("模式未能核对");
+        case WORKTREE_BINARY:return tr("二进制差异 · 隐藏内容");
+        case WORKTREE_LINE_LIMIT:return tr("差异超过行预算");
+        default:return tr("未知");
+        }
+    };
+    QDialog d(this);d.setWindowTitle(tr("所选文件两层原始差异（非 Git 状态）"));d.resize(1000,650);auto *layout=new QVBoxLayout(&d);
+    auto *summary=new QLabel(tr("路径：%1\nHEAD 提交：%2\nHEAD blob：%3\n索引 blob：%4\n两层绑定同一索引快照，仅原始字节证据，未核对环境转换，不产生写入选区。")
+        .arg(QString::fromUtf8(QByteArray::fromStdString(q.selection().path_key())),QString::fromStdString(r.head_oid()),QString::fromStdString(r.head_blob_oid()),QString::fromStdString(r.index_blob_oid())));
+    summary->setObjectName("ordinaryTwoLayerSummary");summary->setWordWrap(true);summary->setTextFormat(Qt::PlainText);layout->addWidget(summary);
+    auto *states=new QTableWidget(1,2);states->setObjectName("ordinaryTwoLayerStates");states->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    states->setHorizontalHeaderLabels({tr("索引 · HEAD→索引"),tr("工作区 · 索引→工作树")});states->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    states->setItem(0,0,new QTableWidgetItem(label(left)));states->setItem(0,1,new QTableWidgetItem(label(right)));
+    states->verticalHeader()->hide();states->setMaximumHeight(70);layout->addWidget(states);
+    auto *tabs=new QTabWidget;tabs->setObjectName("ordinaryTwoLayerTabs");layout->addWidget(tabs,1);
+    auto table=[&](const OrdinaryTwoLayerDiff &layer,const char *name,const QString &title){
+        auto *view=new QTableWidget(layer.lines_size(),4);view->setObjectName(name);view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        view->setHorizontalHeaderLabels({tr("侧"),tr("原行号"),tr("行尾"),tr("脱敏原始字节行")});view->horizontalHeader()->setSectionResizeMode(3,QHeaderView::Stretch);
+        for(int i=0;i<layer.lines_size();i++){
+            const auto &row=layer.lines(i);
+            QString text=row.kind()==PREVIEW_MASKED?tr("[敏感内容已隐藏]"):row.kind()==PREVIEW_NON_UTF8?tr("[非 UTF-8 内容未展示]"):QString::fromStdString(row.display_text());
+            if(row.truncated())text+=tr("（截断）");if(row.escaped_controls())text+=tr("（控制字符已转义）");
+            const auto ending=row.ending()==PREVIEW_LF?QStringLiteral("LF"):row.ending()==PREVIEW_CRLF?QStringLiteral("CRLF"):tr("无末尾换行");
+            view->setItem(i,0,new QTableWidgetItem(row.added()?"+":"−"));view->setItem(i,1,new QTableWidgetItem(QString::number(row.source_line())));
+            view->setItem(i,2,new QTableWidgetItem(ending));view->setItem(i,3,new QTableWidgetItem(text));
+        }
+        tabs->addTab(view,title);
+    };
+    table(left,"ordinaryTwoLayerHeadRows",tr("查看 HEAD→索引差异"));
+    table(right,"ordinaryTwoLayerLiveRows",tr("查看 索引→工作树差异"));
+    connect(states,&QTableWidget::cellDoubleClicked,&d,[&](int,int col){if(col==0||col==1)tabs->setCurrentIndex(col);});
+    auto *close=new QPushButton(tr("关闭"));layout->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);d.exec();
+    if(q.selection_epoch()==ordinaryTwoLayerEpoch_&&rawSelectionMatches(q.selection())){
+        if(auto mode=disposition(right.disposition()))worktreePane_->applyTwoLayerObservation(
+            {QByteArray::fromStdString(q.selection().tree_id()),QByteArray::fromStdString(q.selection().staged_snapshot_id()),QByteArray::fromStdString(q.selection().path_key())},q.selection_epoch(),*mode);
+    }
+    ordinaryTwoLayerEpoch_=0;ordinaryTwoLayerIndexOid_.clear();
 }

@@ -145,3 +145,7 @@ pub(in crate::git) mod rename;
 pub(in crate::git) mod delete;
 
 pub(in crate::git) mod detached;
+
+pub(in crate::git) mod same_tip_switch;
+
+pub(in crate::git) mod ignore_create;

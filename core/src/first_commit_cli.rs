@@ -484,10 +484,17 @@ impl<'a> BornUpdate<'a>{
     /// born DAG and all layers before pinning. No arbitrary ref target or
     /// detached HEAD. Payload must bind one exact parent and staged tree.
     pub(crate) fn pin(root:&Path,executable:&Path,branch:&str,old:&CommitStamp,candidate:&CommitStamp,raw_candidate:&[u8],lease:&'a IndexLease)->Result<Self>{
+        Self::pin_profile(root,executable,branch,old,candidate,raw_candidate,None,lease)
+    }
+    pub(crate) fn pin_amend(root:&Path,executable:&Path,branch:&str,old:&CommitStamp,candidate:&CommitStamp,raw_candidate:&[u8],raw_old:&[u8],lease:&'a IndexLease)->Result<Self>{
+        Self::pin_profile(root,executable,branch,old,candidate,raw_candidate,Some(raw_old),lease)
+    }
+    fn pin_profile(root:&Path,executable:&Path,branch:&str,old:&CommitStamp,candidate:&CommitStamp,raw_candidate:&[u8],raw_old:Option<&[u8]>,lease:&'a IndexLease)->Result<Self>{
         leaf(branch)?;
         if !root.is_absolute()||!executable.is_absolute()||fs::canonicalize(root).map_err(|_|Error::Unverified)?!=root{return Err(Error::Unsupported);}
         let fmt=match old.oid.len(){40=>crate::backup_manifest::ObjectFormat::Sha1,64=>crate::backup_manifest::ObjectFormat::Sha256,_=>return Err(Error::Invalid)};
         old.validate(fmt)?;candidate.validate(fmt)?;
+        if let Some(raw_old)=raw_old{crate::born_commit::verify_amend(raw_old,old,raw_candidate,candidate)?;}else{
         if candidate.parents!=1||candidate.oid==old.oid||raw_candidate.len()>LIMIT as usize||
             candidate.payload_digest.0!=<[u8;32]>::from(Sha256::digest(raw_candidate)){return Err(Error::Unverified);}
         let split=raw_candidate.windows(2).position(|b|b==b"\n\n").ok_or(Error::Unverified)?;
@@ -497,6 +504,7 @@ impl<'a> BornUpdate<'a>{
         if lines.next()!=Some(tree.as_slice()){return Err(Error::Unverified);}
         let mut parent=b"parent ".to_vec();parent.extend_from_slice(&old.oid);
         if lines.next()!=Some(parent.as_slice())||lines.any(|b|b.starts_with(b"parent ")||b.starts_with(b"tree ")){return Err(Error::Unverified);}
+        }
         let before=Snapshot::read(root)?;
         if before.head!=format!("ref: refs/heads/{branch}\n").as_bytes()||lease.root!=root{return Err(Error::Stale);}
         lease.verify()?;let g=root.join(".git");

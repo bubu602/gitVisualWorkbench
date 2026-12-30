@@ -22,23 +22,53 @@ fn parent(raw:&[u8],old:&CommitStamp,candidate:&CommitStamp)->Result<()>{
         lines.any(|l|l.starts_with(b"parent ")||l.starts_with(b"tree "))||
         candidate.message_digest!=Key(Sha256::digest(&raw[n+2..]).into()){return Err(Error::Unverified);}Ok(())
 }
-pub struct Review{initial:Manifest,old:CommitStamp,candidate:CommitStamp,repository:Key,tree:Key,before:Key,expected:Key,plan:Key,raw_index:Key}
+/// Strict amend profile: unsigned, direct root or one-parent commit, exact
+/// same tree and exact parent bytes. Explicit identity may replace old author.
+pub(crate) fn amend_parents(raw:&[u8],stamp:&CommitStamp)->Result<Vec<u8>>{
+    if raw.len()>16*1024*1024||stamp.parents>1||stamp.payload_digest!=Key(Sha256::digest(raw).into()){return Err(Error::Unverified);}
+    let n=raw.windows(2).position(|v|v==b"\n\n").ok_or(Error::Unverified)?;
+    if stamp.message_digest!=Key(Sha256::digest(&raw[n+2..]).into()){return Err(Error::Unverified);}
+    let mut lines=raw[..n].split(|b|*b==b'\n');
+    let mut tree=b"tree ".to_vec();tree.extend_from_slice(&stamp.tree_oid);
+    if lines.next()!=Some(tree.as_slice()){return Err(Error::Unverified);}
+    let mut parent=Vec::new();
+    if stamp.parents==1{
+        let v=lines.next().and_then(|l|l.strip_prefix(b"parent ")).ok_or(Error::Unverified)?;
+        if v.len()!=stamp.oid.len()||!v.iter().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(b))||v.iter().all(|b|*b==b'0'){return Err(Error::Unverified);}
+        parent.extend_from_slice(b"parent ");parent.extend_from_slice(v);parent.push(b'\n');
+    }
+    if !lines.next().is_some_and(|x|x.starts_with(b"author "))||!lines.next().is_some_and(|x|x.starts_with(b"committer "))||lines.next().is_some(){return Err(Error::Unsupported);}
+    Ok(parent)
+}
+pub(crate) fn verify_amend(old_raw:&[u8],old:&CommitStamp,candidate_raw:&[u8],candidate:&CommitStamp)->Result<()>{
+    if old.tree_oid!=candidate.tree_oid||old.parents!=candidate.parents||old.oid==candidate.oid||old.message_digest==candidate.message_digest||
+        amend_parents(old_raw,old)?!=amend_parents(candidate_raw,candidate)?{return Err(Error::Unverified);}
+    Ok(())
+}
+pub struct Review{initial:Manifest,old:CommitStamp,candidate:CommitStamp,repository:Key,tree:Key,before:Key,expected:Key,plan:Key,raw_index:Key,staged_tree:Vec<u8>}
 impl Review{
     pub fn prepare(source:&Image,message:&str,staged_tree:&[u8],candidate:CommitStamp,raw_candidate:&[u8])->Result<Self>{
+        Self::prepare_profile(source,message,staged_tree,candidate,raw_candidate,None)
+    }
+    pub(crate) fn prepare_amend(source:&Image,message:&str,staged_tree:&[u8],candidate:CommitStamp,raw_candidate:&[u8],raw_old:&[u8])->Result<Self>{
+        Self::prepare_profile(source,message,staged_tree,candidate,raw_candidate,Some(raw_old))
+    }
+    fn prepare_profile(source:&Image,message:&str,staged_tree:&[u8],candidate:CommitStamp,raw_candidate:&[u8],raw_old:Option<&[u8]>)->Result<Self>{
         crate::commit_review::validate_message(message).map_err(|_|Error::Invalid)?;
         if source.catalog.version!=1||source.catalog.index.is_empty(){return Err(Error::Unsupported);}
         let old=source.commit.clone().ok_or(Error::Unverified)?;
         old.validate(source.catalog.object_format())?;candidate.validate(source.catalog.object_format())?;
-        if candidate.tree_oid!=staged_tree||candidate.message_digest!=Key(Sha256::digest(message.as_bytes()).into()){return Err(Error::Unverified);}
-        parent(raw_candidate,&old,&candidate)?;
+        if candidate.message_digest!=Key(Sha256::digest(message.as_bytes()).into()){return Err(Error::Unverified);}
+        if let Some(raw_old)=raw_old{verify_amend(raw_old,&old,raw_candidate,&candidate)?;}
+        else{if candidate.tree_oid!=staged_tree{return Err(Error::Unverified);}parent(raw_candidate,&old,&candidate)?;}
         let before=source.fingerprint()?;let mut expected_catalog=source.catalog.clone();
         let target=expected_catalog.refs.iter_mut().find(|r|r.name==source.catalog.head_ref).ok_or(Error::Unverified)?;
         if target.oid!=old.oid{return Err(Error::Unverified);}
         target.oid=candidate.oid.clone();expected_catalog.head_oid=candidate.oid.clone();expected_catalog.target_oid=candidate.oid.clone();
         let expected=Image{repository:source.repository,tree:source.tree,safeguards:source.safeguards,index_image:source.index_image,
             catalog:expected_catalog,commit:Some(candidate.clone())}.fingerprint()?;
-        let plan=key(b"plan",&[&before.0,&expected.0,&old.binding().0,&candidate.binding().0]);
-        Ok(Self{initial:source.catalog.clone(),old,candidate,repository:source.repository,tree:source.tree,before,expected,plan,raw_index:source.index_image})
+        let plan=key(if raw_old.is_some(){b"amend-plan"}else{b"plan"},&[&before.0,&expected.0,&old.binding().0,&candidate.binding().0]);
+        Ok(Self{initial:source.catalog.clone(),old,candidate,repository:source.repository,tree:source.tree,before,expected,plan,raw_index:source.index_image,staged_tree:staged_tree.to_vec()})
     }
     pub fn plan_key(&self)->Key{self.plan}
     pub fn manifest(&self,source:&Image,bundle:ContentRef)->Result<Manifest>{
@@ -51,7 +81,7 @@ impl Review{
         archive:&mut Archive<R>,canceled:impl FnMut()->bool)->Result<Prepared>{
         let i=proof.image();let bundle=archive.manifest().bundle.clone().ok_or(Error::Unverified)?;
         if i.repository==source.repository||i.tree==source.tree||i.catalog()!=self.initial||restored_stamp!=&self.old||
-            restored_staged_tree!=self.candidate.tree_oid||proof.digest()!=archive.initial_report().manifest_digest||*archive.manifest()!=self.manifest(source,bundle)?{return Err(Error::Unverified);}
+            restored_staged_tree!=self.staged_tree||proof.digest()!=archive.initial_report().manifest_digest||*archive.manifest()!=self.manifest(source,bundle)?{return Err(Error::Unverified);}
         let archive=Key(archive.verify(canceled)?.manifest_digest);
         Ok(Prepared{receipt:Receipt{repository:self.repository,tree:self.tree,plan:self.plan,before:self.before,expected:self.expected,archive,raw_index:self.raw_index},old:self.old,candidate:self.candidate})
     }

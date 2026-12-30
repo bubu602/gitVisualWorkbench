@@ -3,6 +3,7 @@
 //! conversion equivalence is claimed, no Git child touches the live bytes,
 //! and no raw result authorizes a write or bulk/status operation.
 use super::*;
+mod two_layer;
 use crate::pb::{RawWorktreePrepareQuery,RawWorktreePlan,RawWorktreeReadQuery,RawWorktreeRead,RawWorktreeDisplayLine};
 use crate::worktree_capture::ObservationSeal;
 const FIRST_PAGE:usize=200;

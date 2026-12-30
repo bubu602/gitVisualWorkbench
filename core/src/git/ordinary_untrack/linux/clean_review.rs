@@ -226,3 +226,84 @@ impl CleanSession{
         Ok(OrdinaryCleanCanceled{tree_id:q.tree_id,plan_id:q.plan_id,backup_retained:true,cancel_relative_path:receipt_path(spec),execution_allowed:false})
     }
 }
+
+// GD020 bounded repository-level raw observation. No source write or
+// ambient Git status execution. Private native operations use fixed HEAD,
+// exact raw index, and read-only objects; no live working directory is given
+// to native Git. Unsupported/over-limit profiles produce no partial count.
+struct BatchTracked {
+    observations:Vec<(ObservationSeal,AttributeAbsence)>,
+    modified:u32,missing:u32,
+}
+fn batch_tracked(source:&Source,native:&Native,cand:&Path,records:&[Record],c:&Cancel)->Result<BatchTracked>{
+    let reader=Reader::open(source.root(),&source.git(),&source.git())?;
+    reader.require_bound_identity(source.identity)?;
+    let mut out=BatchTracked{observations:vec![],modified:0,missing:0};
+    let mut bytes=0usize;
+    for record in records {
+        canceled_check(c)?;
+        let mut selected=source.clone();selected.path=record.path.clone();selected.path_str=components_clean(&record.path)?.into();
+        let attrs=AttributeAbsence::capture(source.root(),&source.git(),&source.git(),&record.path,c)?;
+        Session::verify_no_attrs(native,cand,&selected,&attrs,c)?;
+        let blob=native.run(cand,&["cat-file","blob",&record.oid],None,c)?;
+        if blob.len()>FILE_CAP||line(&native.run(cand,&["hash-object","--stdin"],Some(&blob),c)?)?!=record.oid{return Err(conflict());}
+        bytes=bytes.checked_add(blob.len()).ok_or_else(limited)?;
+        let observed=reader.capture(&record.path,c)?;
+        match &observed.body{
+            Body::Missing=>out.missing+=1,
+            Body::Regular{bytes:live,mode:Some(mode),..}=>{
+                let(again,seal,actual_mode)=selected.live(&attrs,c)?;
+                if live!=&again||*mode!=actual_mode||seal!=observed.seal(){return Err(conflict());}
+                bytes=bytes.checked_add(live.len()).ok_or_else(limited)?;
+                if live!=&blob||*mode!=record.mode&0o777{out.modified+=1;}
+            },
+            _=>return Err(refuse()),
+        }
+        if bytes>MAX_BYTES{return Err(limited());}
+        attrs.recheck(c)?;
+        out.observations.push((observed.seal(),attrs));
+    }
+    Ok(out)
+}
+pub(in crate::git) fn batch_status(repo:Repository,identity:[Id;3],raw_head:String,exe:PathBuf,q:crate::pb::OrdinaryBatchStatusQuery,c:Cancel)->Result<crate::pb::OrdinaryBatchStatus>{
+    if !q.explicitly_read_selected_repository||q.head_oid!=repo.head_oid{return Err(invalid_clean());}
+    let source=Session::check_input(&repo,identity,&raw_head,&OrdinaryUntrackReviewQuery{tree_id:q.tree_id.clone(),path_key:b".gitdock-batch-observation".to_vec(),explicitly_read_selected:true},&c)?;
+    let temp=std::env::temp_dir().canonicalize().map_err(|_|refuse())?;
+    if temp.starts_with(source.root()){return Err(refuse());}
+    let mut b=tempfile::Builder::new();b.prefix("gitdock-batch-status-").rand_bytes(16).permissions(fs::Permissions::from_mode(0o700));
+    let scratch=b.tempdir_in(&temp).map_err(|_|failed())?;private_dir(scratch.path())?;
+    if scratch.path().starts_with(source.root())||source.root().starts_with(scratch.path()){return Err(refuse());}
+    let native=Native::install(&exe,scratch.path())?;
+    let structure=source.structural(false,&c)?;let raw=source.raw_index()?;
+    let records=parse_index(&raw,source.oid_len)?;
+    if records.len()>32{return Err(limited());}
+    let cand=scratch.path().join("candidate");Session::candidate_repo(&native,&cand,&source,&raw,&c)?;
+    Session::verify_catalog(&native,&cand,&records,&c)?;
+    let diff=native.run(&cand,&["-c","diff.autoRefreshIndex=false","diff-index","--cached","--name-only","--no-renames","--no-ext-diff","--no-textconv","-z",&source.head,"--"],None,&c)?;
+    let staged=if diff.is_empty(){0}else{
+        if diff.last()!=Some(&0){return Err(conflict());}
+        let paths=diff[..diff.len()-1].split(|b|*b==0).collect::<BTreeSet<_>>();
+        if paths.len()>MAX_RECORDS||paths.iter().any(|p|components_clean(p).is_err()){return Err(refuse());}
+        paths.len() as u32
+    };
+    let scope=OrdinaryCleanReviewQuery{tree_id:q.tree_id.clone(),scope_key:vec![],include_dirs:true,include_ignored:false,explicitly_scan_and_read:true};
+    let untracked=CleanSession::inventory(&source,&scope,&records,&c)?;
+    if untracked.nested!=0||untracked.unsafe_count!=0{return Err(refuse());}
+    let tracked=batch_tracked(&source,&native,&cand,&records,&c)?;
+    // Second entire bounded inventory; each tracked exact seal and
+    // attribute absence must survive independently fresh recapture.
+    if CleanSession::inventory(&source,&scope,&records,&c)?!=untracked{return Err(conflict());}
+    let again=batch_tracked(&source,&native,&cand,&records,&c)?;
+    if tracked.modified!=again.modified||tracked.missing!=again.missing||tracked.observations.len()!=again.observations.len(){return Err(conflict());}
+    for ((a,attrs),(b,_)) in tracked.observations.iter().zip(&again.observations){
+        if a!=b{return Err(conflict());}attrs.recheck(&c)?;
+    }
+    if source.structural(false,&c)?!=structure||source.raw_index()?!=raw||private_read(&cand.join(".git/index"),INDEX_CAP)?!=raw||
+        line(&native.run(&cand,&["rev-parse","HEAD"],None,&c)?)?!=source.head{return Err(conflict());}
+    Session::verify_catalog(&native,&cand,&records,&c)?;
+    if source.structural(false,&c)?!=structure||source.raw_index()?!=raw{return Err(conflict());}
+    canceled_check(&c)?;
+    Ok(crate::pb::OrdinaryBatchStatus{tree_id:q.tree_id,head_oid:source.head.clone(),tracked_count:records.len() as u32,staged_count:staged,
+        modified_count:tracked.modified,missing_count:tracked.missing,untracked_count:untracked.items.len() as u32,
+        independently_rechecked:true,object_format:source.format.clone()})
+}

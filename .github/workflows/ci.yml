@@ -280,6 +280,9 @@ jobs:
           VERIFIED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           SOURCE_TEST_STATUS: ${{ job.status }}
         run: |
+          # A failed earlier build must still produce an explicitly failing, empty source-only manifest.
+          # The manifest still refuses empty captures on success.
+          cmake -E make_directory acceptance/source-visual
           python tools/source_visual_manifest.py --directory acceptance/source-visual --candidate "$VERIFIED_COMMIT" --platform "${{ matrix.os }}" --run-id "$GITHUB_RUN_ID" --test-status "$SOURCE_TEST_STATUS"
       - name: Upload source-build visual evidence (not installed acceptance)
         if: always() && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))

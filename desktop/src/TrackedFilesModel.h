@@ -37,6 +37,8 @@ public:
     void filter(const QString &needle, Filter filter, bool untrackedOnly);
     void pending(const QVector<QByteArray> &keys);
     void observe(QHash<QByteArray, Disposition> results);
+    void observeRaw(QHash<QByteArray, Disposition> results);
+    bool rawObservations() const {return rawObservations_;}
     bool hasResults() const { return !observations_.isEmpty(); }
     static QString label(Disposition status);
 private:
@@ -46,5 +48,6 @@ private:
     QVector<File> files_;
     QVector<int> rows_;
     QHash<QByteArray, Disposition> observations_;
+    bool rawObservations_=false;
     QSet<QByteArray> pending_;
 };

@@ -11,7 +11,7 @@ void TrackedFilesModel::replace(QVector<File> files) {
     beginResetModel();
     rows_.clear();
     files_ = std::move(files);
-    observations_.clear();
+    observations_.clear();rawObservations_=false;
     pending_.clear();
     endResetModel();
 }
@@ -26,9 +26,13 @@ void TrackedFilesModel::pending(const QVector<QByteArray> &keys) {
 }
 
 void TrackedFilesModel::observe(QHash<QByteArray, Disposition> results) {
-    observations_ = std::move(results);
+    observations_ = std::move(results);rawObservations_=false;
     pending_.clear();
     statusChanged();
+}
+
+void TrackedFilesModel::observeRaw(QHash<QByteArray, Disposition> results) {
+    observations_=std::move(results);rawObservations_=!observations_.isEmpty();pending_.clear();statusChanged();
 }
 
 TrackedFilesModel::Filter TrackedFilesModel::state(const File &file) const {
@@ -121,7 +125,8 @@ QVariant TrackedFilesModel::data(const QModelIndex &i, int role) const {
         if (item->untracked) text = tr("未跟踪");
         else if (!item->ordinary()) text = item->category;
         else if (pending_.contains(item->pathKey)) text = tr("正在核对…");
-        else if (observations_.contains(item->pathKey)) text = label(observations_.value(item->pathKey));
+        else if (observations_.contains(item->pathKey)) text = rawObservations_ ?
+            tr("原始：%1").arg(label(observations_.value(item->pathKey))) : label(observations_.value(item->pathKey));
         else text = tr("未检查");
         break;
     case 3: text = item->mode; break;
