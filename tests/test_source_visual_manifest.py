@@ -33,6 +33,23 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.assertEqual(out["captures"][0]["sha256"], g.file_sha(p))
             self.assertEqual(out["captures"][0]["reference_sha256"], g.design(g.ROOT)["GD-044"]["reference_sha256"])
 
+    def test_bind_flow_capture_as_flow_not_page_or_release_acceptance(self):
+        with tempfile.TemporaryDirectory() as name:
+            d = Path(name)
+            p = d / "FLOW-09-sha1-preview--linkedStageFlow09ActualLockSwitchAndStaleAudit--sha1.png"
+            p.write_bytes(png())
+            result = v.manifest(d, g.BASE, "fixture", "fixture-run", "failure")
+            self.assertEqual(result["source_test_status"], "failure")
+            self.assertFalse(result["native_installed"])
+            self.assertFalse(result["release_eligible"])
+            self.assertEqual(result["captures"][0]["reference_kind"], "flow")
+            self.assertEqual(result["captures"][0]["id"], "FLOW-09")
+            self.assertEqual(result["captures"][0]["reference_sha256"], g.design(g.ROOT)["FLOW-09"]["reference_sha256"])
+            p.unlink()
+            (d / "FLOW-99--invalid.png").write_bytes(png())
+            with self.assertRaises(g.GateError):
+                v.manifest(d, g.BASE, "fixture", "fixture-run", "failure")
+
     def test_refuse_unknown_page_wrong_file_and_missing_success_capture(self):
         with tempfile.TemporaryDirectory() as name:
             d = Path(name)

@@ -54,7 +54,7 @@ private:
     void showOwnedDialog(QWidget *,const std::function<void(const QString &,const QString &)> &);
     QHash<quint64,QString> pending_;
     // Exact echoed selection binding; memory only, never included in a Record.
-    QHash<quint64,QString> sameTipQueryDigest_;
+    QHash<quint64,QString> sameTipQueryDigest_,conflictQueryDigest_;
     quint64 openRequest_=0,openGeneration_=0;
     qint64 openStarted_=0;
     bool relatedOpen_=false;

@@ -35,7 +35,7 @@ pub(super) fn conflicts(raw:&[u8],oid_len:usize)->Result<Vec<RecoveryConflict>>{
         group.push(RecoveryStage{oid:parts[1].into(),mode,stage});
         if groups.len()>200{return Err(limited());}
     }
-    Ok(groups.into_iter().map(|(path,stages)|RecoveryConflict{display_path:display(&String::from_utf8_lossy(&path),4096),stages}).collect())
+    Ok(groups.into_iter().map(|(path,stages)|RecoveryConflict{display_path:display(&String::from_utf8_lossy(&path),4096),stages,path_key:path}).collect())
 }
 impl Git{
     pub async fn recovery_live(&self,ctx:&Context,q:&RecoveryLiveQuery,cancel:Cancel)->Result<RecoveryLive>{
@@ -60,6 +60,7 @@ impl Git{
             let source=gd.to_path_buf();let target=cache.path().join("index");let token=cancel.clone();
             let original=tokio::task::spawn_blocking(move||staged_index::capture(&source,Some(&target),&token)).await.map_err(|_|failed())??;
             if original.is_none(){return Err(unsupported());}
+            result.index_snapshot_id=super::private_index_ops::digest_label(original);
             let raw=self.query(cache.path(),&["ls-files","--unmerged","-z"],&cancel).await?;
             result.conflicts=conflicts(&raw,ctx.oid_len)?;
             let source=gd.to_path_buf();let token=cancel.clone();

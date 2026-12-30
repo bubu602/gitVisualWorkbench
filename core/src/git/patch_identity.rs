@@ -179,21 +179,27 @@ impl Git {
             if !is_oid(oid,ctx.oid_len){return Err(invalid());}
         }
         let view=self.private_object_view(ctx,&cancel).await?;
+        let result=Box::pin(self.range_diff_private(ctx,view.path(),q,&cancel)).await?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(result)
+    }
+    // The GD209 adapter has already captured and independently copied the
+    // complete bounded object store; it must not reopen or run Git on source.
+    pub(super) async fn range_diff_private(&self,ctx:&Context,view:&Path,q:&PatchRangeQuery,cancel:&Cancel)->Result<PatchRangeComparison>{
         // Each child uses the remaining shared deadline so timeout/cancel
         // follows run_child's explicit stop-and-reap path, not future drop.
         let mut budget=PatchBudget::new();
-        let left=Box::pin(self.collect_range(ctx,view.path(),&q.left_base,&q.left_tip,&cancel,&mut budget)).await?;
-        let right=Box::pin(self.collect_range(ctx,view.path(),&q.right_base,&q.right_tip,&cancel,&mut budget)).await?;
+        let left=Box::pin(self.collect_range(ctx,view,&q.left_base,&q.left_tip,&cancel,&mut budget)).await?;
+        let right=Box::pin(self.collect_range(ctx,view,&q.right_base,&q.right_tip,&cancel,&mut budget)).await?;
         let pairs=if left.is_empty()||right.is_empty(){
             let left_pairs=left.iter().enumerate().map(|(i,p)|crate::pb::PatchRangePair{left_index:i as u32+1,left_oid:p.oid.clone(),relation:"<".into(),..Default::default()});
             let right_pairs=right.iter().enumerate().map(|(i,p)|crate::pb::PatchRangePair{right_index:i as u32+1,right_oid:p.oid.clone(),relation:">".into(),..Default::default()});
             left_pairs.chain(right_pairs).collect()
         }else{
             let l=format!("{}..{}",q.left_base,q.left_tip);let r=format!("{}..{}",q.right_base,q.right_tip);let abbr=format!("--abbrev={}",ctx.oid_len);
-            let raw=Box::pin(self.patch_step(view.path(),&["range-diff","--no-color","--no-dual-color","--no-notes","--no-ext-diff","--no-textconv",&abbr,&l,&r],None,&cancel,&budget)).await?;
+            let raw=Box::pin(self.patch_step(view,&["range-diff","--no-color","--no-dual-color","--no-notes","--no-ext-diff","--no-textconv",&abbr,&l,&r],None,&cancel,&budget)).await?;
             parse_range_diff(&raw,&left,&right,ctx.oid_len)?
         };
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(PatchRangeComparison{query:Some(q.clone()),left,right,pairs})
     }
 }

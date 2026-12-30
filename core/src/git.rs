@@ -72,6 +72,7 @@ mod patch_mail;
 mod reuse_observation;
 mod rebase_draft;
 mod recovery_live;
+mod rebase_completion;
 mod recovery_lab;
 mod file_operations;
 mod commit_ignore;
@@ -117,12 +118,14 @@ fn unsupported() -> Failure { failure(ErrorCode::Unsupported, "当前仓库格�
 pub struct Git {
     exe: PathBuf,
     pub version: String,
+    rebase_completion:Arc<std::sync::Mutex<Option<Arc<rebase_completion::Receipt>>>>,
     #[cfg(unix)]
     worktree_source: Option<Arc<workspace::ApprovedSource>>,
 }
 #[derive(Clone)]
 pub struct Context {
     opened_identity:Option<[(u64,u64);3]>,
+    reset_readback:Option<Arc<reset_rehearsal::readback::Plan>>,
     ordinary_preflight:Option<Arc<ordinary_file_preflight::PlanSeal>>,
     ordinary_raw_plan:Option<Arc<ordinary_raw::RawPlan>>,
     ordinary_stage_plan:Option<Arc<ordinary_raw::StagePlan>>,
@@ -550,7 +553,7 @@ impl Git {
         }
         let exe = path.canonicalize().map_err(|_| failure(ErrorCode::GitUnavailable, "无法定位 Git"))?;
         let mut git = Self {
-            exe, version: String::new(),
+            exe, version: String::new(),rebase_completion:Arc::new(std::sync::Mutex::new(None)),
             // Probing a user-selected executable never attests a Git install.
             #[cfg(unix)]
             worktree_source: None,
@@ -743,7 +746,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

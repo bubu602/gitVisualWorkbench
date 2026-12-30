@@ -2,7 +2,10 @@
 // staged edits, continue/skip/abort and backups here are generated fixtures.
 void MainWindow::queryRecoveryLive(){
     if(!hasRepo_||active_||repo_.bare())return;
-    recoveryAutoPending_=false;leavePreview();pages_->setCurrentWidget(historyPage_);
+    recoveryAutoPending_=false;const bool fromRecovery=pages_->currentWidget()==recoveryPage_;leavePreview();
+    // An automatic check started on the interrupted-operation landing page
+    // must not silently navigate away from that explicit read-only context.
+    if(!fromRecovery)pages_->setCurrentWidget(historyPage_);
     gitdock::v1::Request q;q.mutable_recovery_live()->set_tree_id(repo_.tree_id());queue({Kind::RecoveryLive,std::move(q)});
 }
 void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live){
@@ -13,7 +16,7 @@ void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live){
     l->addWidget(label(tr("只读检测当前实际序列及私有索引副本。没有自动继续、重启或修改真实仓库。")));
     auto *view=button(tr("查看冲突"));view->setObjectName("recoveryLiveView");view->setEnabled(live.active());l->addWidget(view);
     connect(view,&QPushButton::clicked,&dialog,&QDialog::accept);
-    auto *later=button(tr("稍后处理"));l->addWidget(later);connect(later,&QPushButton::clicked,&dialog,&QDialog::reject);
+    auto *later=button(tr("稍后处理"));later->setObjectName("recoveryLiveLater");l->addWidget(later);connect(later,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=live.tree_id())return;
     QDialog detail(this);detail.resize(900,500);detail.setWindowTitle(tr("未完成的变基 · 只读阶段"));auto *d=column(&detail);
     d->addWidget(label(tr("原尖端：%1\n目标基底：%2\n当前进度：%3").arg(qs(live.original_oid()),qs(live.onto_oid()),progress)));
@@ -24,10 +27,147 @@ void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live){
         for(int j=1;j<=3;++j)rows->setItem(i,j,new QTableWidgetItem(tr("缺失")));
         for(const auto &s:f.stages())if(s.stage()>=1&&s.stage()<=3)rows->item(i,s.stage())->setText(qs(s.oid()));
     }
-    d->addWidget(label(tr("关闭编辑器不会改变未解决路径数。真实现场仅支持重新核对，实际写入和文本/二进制识别未在此开放。")));
-    auto *refresh=button(tr("重新核对实际现场"));d->addWidget(refresh);connect(refresh,&QPushButton::clicked,&detail,&QDialog::accept);
-    auto *close=button(tr("返回仓库"));d->addWidget(close);connect(close,&QPushButton::clicked,&detail,&QDialog::reject);
-    if(detail.exec()==QDialog::Accepted&&!active_&&hasRepo_&&repo_.tree_id()==live.tree_id())queryRecoveryLive();
+    d->addWidget(label(tr("关闭编辑器不会改变未解决路径数。可复核所选真实冲突的整份版本，在独立私有索引预演；不暂存真实文件。")));
+    int action=0;QByteArray path;
+    auto *whole=button(tr("复核所选冲突整份版本"));whole->setObjectName("recoveryLiveWhole");whole->setEnabled(false);d->addWidget(whole);
+    auto *text=button(tr("复核实际文本冲突"));text->setObjectName("recoveryLiveText");text->setEnabled(false);d->addWidget(text);
+    rows->setSelectionBehavior(QAbstractItemView::SelectRows);rows->setSelectionMode(QAbstractItemView::SingleSelection);
+    connect(rows,&QTableWidget::currentCellChanged,&detail,[&](int row,int,int,int){const bool selected=row>=0&&row<live.conflicts_size()&&live.index_snapshot_id().size()==64&&!live.conflicts(row).path_key().empty();whole->setEnabled(selected);text->setEnabled(selected);});
+    connect(whole,&QPushButton::clicked,&detail,[&]{const int i=rows->currentRow();if(!whole->isEnabled()||i<0||i>=live.conflicts_size())return;const auto &key=live.conflicts(i).path_key();path=QByteArray(key.data(),qsizetype(key.size()));action=2;detail.accept();});
+    connect(text,&QPushButton::clicked,&detail,[&]{const int i=rows->currentRow();if(!text->isEnabled()||i<0||i>=live.conflicts_size())return;const auto &key=live.conflicts(i).path_key();path=QByteArray(key.data(),qsizetype(key.size()));action=3;detail.accept();});
+    auto *refresh=button(tr("重新核对实际现场"));d->addWidget(refresh);connect(refresh,&QPushButton::clicked,&detail,[&]{action=1;detail.accept();});
+    auto *close=button(tr("返回仓库"));close->setObjectName("recoveryLiveClose");d->addWidget(close);connect(close,&QPushButton::clicked,&detail,&QDialog::reject);
+    const auto generation=generation_;
+    if(detail.exec()==QDialog::Accepted&&!active_&&hasRepo_&&repo_.tree_id()==live.tree_id()&&generation_==generation&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
+        if(action==1)queryRecoveryLive();
+        else if(action==2&&!path.isEmpty()){gitdock::v1::Request req;auto *q=req.mutable_binary_conflict();q->set_tree_id(live.tree_id());q->set_snapshot_id(live.index_snapshot_id());q->set_path_key(path.constData(),path.size());q->set_explicit_review(true);queue({Kind::BinaryConflict,std::move(req)});}
+        else if(action==3&&!path.isEmpty()){gitdock::v1::Request req;auto *q=req.mutable_text_conflict();q->set_tree_id(live.tree_id());q->set_snapshot_id(live.index_snapshot_id());q->set_path_key(path.constData(),path.size());q->set_explicitly_read_selected(true);queue({Kind::TextConflict,std::move(req)});}
+    }
+}
+
+void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPreview &v){
+    using namespace gitdock::v1;const auto &q=v.query();const auto choice=q.choice();const size_t len=repo_.object_format()=="sha256"?64:40;
+    const auto validOid=[len](const std::string &oid){return oid.size()==len&&oid.find_first_not_of("0123456789abcdef")==std::string::npos;};
+    const auto bad=[&]{offline(tr("整份冲突复核响应不一致"));};
+    if(!v.has_query()||q.tree_id()!=repo_.tree_id()||q.path_key().empty()||q.snapshot_id().size()!=64||!q.explicit_review()||
+        v.head_oid()!=repo_.head_oid()||v.binding().size()!=32||v.sides_size()!=3||!v.source_index_head_rechecked()||v.execution_allowed()||
+        v.before_conflicts()==0||v.before_conflicts()>512||v.after_conflicts()>v.before_conflicts()||
+        (choice!=BINARY_CONFLICT_OBSERVE&&choice!=BINARY_CONFLICT_STAGE2&&choice!=BINARY_CONFLICT_STAGE3&&choice!=BINARY_CONFLICT_DELETE)){bad();return;}
+    QDialog dlg(this);dlg.resize(1030,560);dlg.setWindowTitle(tr("整份二进制 / 冲突版本 · 私有复核"));
+    auto *l=column(&dlg);auto *title=label(tr("文件：%1\n检测现场：%2；固定 HEAD：%3\n阶段 2 / 3 为原始 Git 来源，变基中目标 / 重放。").arg(qs(v.display_path()),v.sequence().empty()?tr("未检测到序列"):qs(v.sequence()),qs(v.head_oid())));title->setTextFormat(Qt::PlainText);l->addWidget(title);
+    auto *table=new QTableWidget(3,6);table->setObjectName("binaryConflictStages");table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setHorizontalHeaderLabels({tr("阶段"),tr("模式"),tr("对象"),tr("字节"),tr("原始摘要 SHA-256"),tr("状态")});table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);table->horizontalHeader()->setSectionResizeMode(4,QHeaderView::Stretch);l->addWidget(table);
+    auto verified=[](const BinaryConflictSide &s){return s.status()=="verified_binary"||s.status()=="verified_whole";};
+    auto *pick=new QComboBox;pick->setObjectName("binaryConflictChoice");pick->addItem(tr("请选择整份版本"),0);l->addWidget(pick);
+    for(int i=0;i<3;++i){const auto &s=v.sides(i);const bool missing=s.status()=="missing",good=verified(s);
+        if(s.stage()!=uint(i+1)||(missing&&(!s.oid().empty()||s.mode()!=0||s.byte_length()!=0))||(!missing&&!validOid(s.oid()))||
+            (good&&(s.sha256().size()!=32||s.byte_length()>4u*1024u*1024u||(s.mode()!=0100644&&s.mode()!=0100755)))||(!good&&!s.sha256().empty())||(!missing&&!good&&s.status()!="unsupported_type"&&s.status()!="over_limit")){bad();return;}
+        const auto digest=QByteArray(s.sha256().data(),qsizetype(s.sha256().size())).toHex();
+        const QString state=missing?tr("缺失（非空文件）"):s.status()=="verified_binary"?tr("整份二进制已核验"):s.status()=="verified_whole"?tr("整份对象已核验"):s.status()=="over_limit"?tr("超限，不读取内容"):tr("类型不支持");
+        const QStringList cols{QString::number(s.stage()),QString::number(s.mode(),8),qs(s.oid()),QString::number(qulonglong(s.byte_length())),QString::fromLatin1(digest),state};
+        for(int j=0;j<cols.size();++j)table->setItem(i,j,new QTableWidgetItem(cols[j]));
+        if(good&&i==1)pick->addItem(tr("整份 Stage 2（目标 / 我方）"),BINARY_CONFLICT_STAGE2);
+        if(good&&i==2)pick->addItem(tr("整份 Stage 3（重放 / 对方）"),BINARY_CONFLICT_STAGE3);
+    }
+    pick->addItem(tr("删除该路径（仅私有候选）"),BINARY_CONFLICT_DELETE);
+    const bool proof=choice!=BINARY_CONFLICT_OBSERVE;
+    if(proof){
+        if(!v.candidate_verified()||!v.other_paths_unchanged()||v.before_conflicts()!=v.after_conflicts()+1||
+            q.expected_binding()!=v.binding()||v.deletion()!=(choice==BINARY_CONFLICT_DELETE)){bad();return;}
+        if(v.deletion()){
+            if(!v.candidate_oid().empty()||!v.candidate_sha256().empty()||v.candidate_mode()!=0){bad();return;}
+        }else{
+            const auto &s=v.sides(choice==BINARY_CONFLICT_STAGE2?1:2);
+            if(!verified(s)||v.candidate_oid()!=s.oid()||v.candidate_mode()!=s.mode()||v.candidate_sha256()!=s.sha256()){bad();return;}
+        }
+    }else if(v.candidate_verified()||v.other_paths_unchanged()||v.before_conflicts()!=v.after_conflicts()||!q.expected_binding().empty()||
+        v.deletion()||!v.candidate_oid().empty()||!v.candidate_sha256().empty()||v.candidate_mode()!=0){bad();return;}
+    auto *status=label(proof?tr("私有原样候选已核验：未合并路径 %1 → %2；其他索引项保持一致。实际仓库仍未解决。").arg(v.before_conflicts()).arg(v.after_conflicts()):
+        tr("实际索引含 %1 个未合并路径。仅从固定对象读取大小、摘要、来源；不解析工作簿或显示未经验证的内容。").arg(v.before_conflicts()));
+    status->setObjectName("binaryConflictStatus");l->addWidget(status);
+    if(proof){
+        auto *selected=label(v.deletion()?tr("已验证：仅私有候选删除路径"):tr("已验证：整份 Stage %1；对象 %2").arg(int(choice)).arg(qs(v.candidate_oid())));
+        selected->setObjectName("binaryConflictSelected");l->addWidget(selected);
+    }
+    l->addWidget(label(tr("不从预览重建二进制，不调用外部转换或合并工具。未提供真实暂存、任意目录导出或外部文件导入权限。")));
+    auto *run=button(tr("验证所选整份版本（仅私有）"),true);run->setObjectName("binaryConflictRun");run->setEnabled(false);pick->setEnabled(!proof);l->addWidget(run);bool requested=false;
+    connect(pick,qOverload<int>(&QComboBox::currentIndexChanged),&dlg,[&]{run->setEnabled(!proof&&pick->currentData().toInt()!=0);});
+    connect(run,&QPushButton::clicked,&dlg,[&]{if(run->isEnabled()){requested=true;dlg.accept();}});
+    bool returnProgress=false;
+    auto *back=button(tr("返回变基进度"));back->setObjectName("binaryConflictBack");back->setEnabled(v.sequence().find("rebase")!=std::string::npos);l->addWidget(back);
+    connect(back,&QPushButton::clicked,&dlg,[&]{if(back->isEnabled()){returnProgress=true;dlg.accept();}});
+    auto *close=button(tr("关闭（不保存）"));close->setObjectName("binaryConflictClose");l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
+    const auto generation=generation_;
+    if(dlg.exec()==QDialog::Accepted&&!active_&&hasRepo_&&generation_==generation&&repo_.tree_id()==q.tree_id()&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
+        if(returnProgress)queryRecoveryLive();
+        else if(requested&&!proof){gitdock::v1::Request req;auto *next=req.mutable_binary_conflict();*next=q;next->set_choice(static_cast<BinaryConflictChoice>(pick->currentData().toInt()));next->set_expected_binding(v.binding());queue({Kind::BinaryConflict,std::move(req)});}
+    }
+}
+
+
+void MainWindow::showTextConflictFailure(const gitdock::v1::TextConflictQuery &q,const QString &message){
+    QDialog dlg(this);dlg.setWindowTitle(tr("文本草稿未应用"));dlg.resize(720,480);auto *l=column(&dlg);
+    l->addWidget(label(message+tr("\n原草稿保留在此，仅复制；不得自动重试或覆盖真实文件。")));
+    auto *edit=new QTextEdit;edit->setObjectName("textConflictRetainedDraft");edit->setReadOnly(true);edit->setPlainText(qs(q.draft()));l->addWidget(edit,1);
+    auto *copy=button(tr("复制原草稿"));l->addWidget(copy);connect(copy,&QPushButton::clicked,&dlg,[q]{QApplication::clipboard()->setText(qs(q.draft()));});
+    auto *close=button(tr("关闭，不保存"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);dlg.exec();
+}
+
+void MainWindow::showTextConflictPreview(const gitdock::v1::TextConflictPreview &v){
+    using namespace gitdock::v1;const auto &q=v.query();const auto &p=v.proof();const auto choice=q.choice();const bool built=choice!=TEXT_CONFLICT_OBSERVE;
+    auto bad=[&]{offline(tr("真实文本冲突复核响应不一致"));};const auto len=repo_.object_format()=="sha256"?64u:40u;
+    if(!v.has_query()||!v.has_proof()||!p.has_query()||q.tree_id()!=repo_.tree_id()||!q.explicitly_read_selected()||q.snapshot_id().size()!=64||q.path_key().empty()||
+        p.query().tree_id()!=q.tree_id()||p.query().snapshot_id()!=q.snapshot_id()||p.query().path_key()!=q.path_key()||!p.query().explicit_review()||
+        p.head_oid()!=repo_.head_oid()||p.binding().size()!=32||p.sides_size()!=3||v.text_sides_size()!=3||v.binding().size()!=32||!p.source_index_head_rechecked()||
+        !v.source_working_rechecked()||v.execution_allowed()||p.execution_allowed()||v.live_size()>65536||v.live_sha256().size()!=32||v.blocks_size()<1||v.blocks_size()>128||
+        v.live_lines_size()!=int(std::min(200u,v.live_total_lines()))||v.live_mode()!=0644&&v.live_mode()!=0755){bad();return;}
+    if(choice!=TEXT_CONFLICT_OBSERVE&&choice!=TEXT_CONFLICT_STAGE2&&choice!=TEXT_CONFLICT_STAGE3&&choice!=TEXT_CONFLICT_MANUAL){bad();return;}
+    if(built){const auto stage=choice==TEXT_CONFLICT_STAGE3?BINARY_CONFLICT_STAGE3:BINARY_CONFLICT_STAGE2;
+        if(q.expected_binding()!=v.binding()||p.query().choice()!=stage||p.query().expected_binding()!=p.binding()||
+            !p.candidate_verified()||!p.other_paths_unchanged()||p.deletion()||p.before_conflicts()==0||p.after_conflicts()!=p.before_conflicts()-1||p.candidate_oid().size()!=len||
+            p.candidate_oid().find_first_not_of("0123456789abcdef")!=std::string::npos||p.candidate_sha256().size()!=32||p.candidate_mode()!=(0100000u|v.live_mode())){bad();return;}
+        if(choice==TEXT_CONFLICT_MANUAL){
+            if(!v.manual_allowed()||QCryptographicHash::hash(QByteArray::fromStdString(q.draft()),QCryptographicHash::Sha256).toStdString()!=p.candidate_sha256()){bad();return;}
+        }else{const auto &s=p.sides(choice==TEXT_CONFLICT_STAGE2?1:2);if(!q.draft().empty()||p.candidate_oid()!=s.oid()||p.candidate_sha256()!=s.sha256()||p.candidate_mode()!=s.mode()){bad();return;}}
+    }else if(!q.expected_binding().empty()||!q.draft().empty()||p.query().choice()!=BINARY_CONFLICT_OBSERVE||p.candidate_verified()||p.other_paths_unchanged()||
+        p.before_conflicts()==0||p.before_conflicts()!=p.after_conflicts()||!p.candidate_oid().empty()){bad();return;}
+    QDialog dlg(this);dlg.setWindowTitle(tr("真实文本冲突 · 私有候选复核"));dlg.resize(1120,700);auto *l=column(&dlg);
+    l->addWidget(label(tr("文件：%1；固定 HEAD：%2；原始 UTF-8 LF 文本 %3 字节，%4 个完整冲突块。").arg(qs(p.display_path()),qs(p.head_oid())).arg(v.live_size()).arg(v.blocks_size())));
+    auto *markerRows=new QTableWidget(v.blocks_size(),4);markerRows->setObjectName("textConflictBlocks");markerRows->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    markerRows->setHorizontalHeaderLabels({tr("开始行"),tr("共同祖先行"),tr("分隔行"),tr("结束行")});markerRows->horizontalHeader()->setStretchLastSection(true);markerRows->setMaximumHeight(125);l->addWidget(markerRows);
+    quint32 previous=0;for(int i=0;i<v.blocks_size();++i){const auto &b=v.blocks(i);
+        if(b.start_line()<=previous||b.separator_line()<=b.start_line()||b.end_line()<=b.separator_line()||b.end_line()>v.live_total_lines()||(b.base_line()&&(b.base_line()<=b.start_line()||b.base_line()>=b.separator_line()))){bad();return;}
+        previous=b.end_line();const QList<quint32> fields{b.start_line(),b.base_line(),b.separator_line(),b.end_line()};for(int j=0;j<4;++j)markerRows->setItem(i,j,new QTableWidgetItem(fields[j]?QString::number(fields[j]):tr("无")));
+    }
+    int shown=v.live_lines_size();for(int i=0;i<3;++i){const auto &s=v.text_sides(i);
+        if(s.stage()!=uint(i+1)||s.lines_size()!=int(std::min(200u,s.total_lines()))||(!s.text_available()&&(s.lines_size()||s.total_lines()))){bad();return;}
+        shown=std::max(shown,s.lines_size());
+    }
+    auto *lines=new QTableWidget(shown,5);lines->setObjectName("textConflictSources");lines->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    lines->setHorizontalHeaderLabels({tr("原始行"),tr("共同祖先"),tr("目标 Stage2"),tr("重放 Stage3"),tr("实际工作文件（只读脱敏）")});for(int j=1;j<5;++j)lines->horizontalHeader()->setSectionResizeMode(j,QHeaderView::Stretch);l->addWidget(lines,1);
+    for(int i=0;i<shown;++i){
+        lines->setItem(i,0,new QTableWidgetItem(QString::number(i+1)));
+        for(int j=0;j<3;++j)if(i<v.text_sides(j).lines_size()){const auto &s=v.text_sides(j).lines(i);if(s.line()!=uint(i+1)){bad();return;}lines->setItem(i,j+1,new QTableWidgetItem(qs(s.text())));}
+        if(i<v.live_lines_size()){const auto &s=v.live_lines(i);if(s.line()!=uint(i+1)){bad();return;}lines->setItem(i,4,new QTableWidgetItem(qs(s.text())));}
+    }
+    auto *choiceBox=new QComboBox;choiceBox->setObjectName("textConflictChoice");choiceBox->addItem(tr("请选择候选方式"),0);
+    if(v.text_sides(1).text_available()&&p.sides(1).mode()==(0100000u|v.live_mode()))choiceBox->addItem(tr("采用 Stage 2 整份"),TEXT_CONFLICT_STAGE2);
+    if(v.text_sides(2).text_available()&&p.sides(2).mode()==(0100000u|v.live_mode()))choiceBox->addItem(tr("采用 Stage 3 整份"),TEXT_CONFLICT_STAGE3);
+    if(v.manual_allowed())choiceBox->addItem(tr("手工编辑完整结果"),TEXT_CONFLICT_MANUAL);l->addWidget(choiceBox);
+    auto *edit=new QTextEdit;edit->setObjectName("textConflictDraft");edit->setPlaceholderText(tr("输入完整候选文本，不从脱敏行重建；必须无冲突标记并保持 LF / 末尾换行。"));edit->setEnabled(false);if(built&&choice==TEXT_CONFLICT_MANUAL){edit->setPlainText(qs(q.draft()));edit->setReadOnly(true);edit->setEnabled(true);}l->addWidget(edit,1);
+    auto *status=label(built?tr("私有候选已核验：未解决路径 %1 → %2；实际仓库仍未解决。").arg(p.before_conflicts()).arg(p.after_conflicts()):tr("只读实际标记块；选定候选只在独立私有索引验证，不暂存真实文件。"));
+    status->setObjectName("textConflictStatus");l->addWidget(status);
+    auto *run=button(tr("验证候选（仅私有）"),true);run->setObjectName("textConflictRun");run->setEnabled(false);choiceBox->setEnabled(!built);l->addWidget(run);
+    connect(choiceBox,qOverload<int>(&QComboBox::currentIndexChanged),&dlg,[&]{edit->setEnabled(!built&&choiceBox->currentData().toInt()==TEXT_CONFLICT_MANUAL);run->setEnabled(!built&&choiceBox->currentData().toInt()!=0);});
+    bool requested=false,backToProgress=false;connect(run,&QPushButton::clicked,&dlg,[&]{if(run->isEnabled()){requested=true;dlg.accept();}});
+    auto *back=button(tr("返回变基进度"));back->setEnabled(p.sequence().find("rebase")!=std::string::npos);l->addWidget(back);connect(back,&QPushButton::clicked,&dlg,[&]{backToProgress=true;dlg.accept();});
+    auto *close=button(tr("关闭（不保存）"));close->setObjectName("textConflictClose");l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
+    const auto generation=generation_;if(dlg.exec()==QDialog::Accepted&&!active_&&hasRepo_&&generation_==generation&&repo_.tree_id()==q.tree_id()&&pages_->currentWidget()==historyPage_){
+        if(backToProgress)queryRecoveryLive();else if(requested&&!built){
+            Request req;auto *next=req.mutable_text_conflict();*next=q;next->set_choice(static_cast<TextConflictChoice>(choiceBox->currentData().toInt()));next->set_expected_binding(v.binding());
+            if(next->choice()==TEXT_CONFLICT_MANUAL)next->set_draft(utf8(edit->toPlainText()));queue({Kind::TextConflict,std::move(req)});
+        }
+    }
 }
 void MainWindow::queryRecoveryLab(bool newLab){
     if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();

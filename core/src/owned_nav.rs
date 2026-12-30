@@ -2,7 +2,7 @@
 // Tag creation does not modify HEAD/index/worktree. Switch and detach are
 // HEAD-only same-commit operations; no checkout worktree write or hook.
 use super::*;
-use crate::{first_commit_cli::PreparedNavigation,task_ledger::{Confirmation,Outcome,Intent as TaskIntent}};
+use crate::{first_commit_cli::{PreparedNavigation,RefLogSnapshot},task_ledger::{Confirmation,Outcome,Intent as TaskIntent}};
 use super::branch::{born_anchor,branch_anchor_for};
 use crate::branch_create as br;
 
@@ -25,10 +25,11 @@ fn locks(s:&Source)->Result<()>{
 fn tag_bytes(tags:&[Tag])->Vec<u8>{
     let mut b=Vec::new();b.push(tags.len() as u8);for t in tags{for s in [&t.name,&t.oid,&t.target]{b.push(s.len() as u8);b.extend(s.as_bytes());}b.push(t.annotated as u8);b.extend(t.payload.0);}b
 }
-struct NavImage{base:Image,tags:Vec<Tag>,other:String,raw_head:Vec<u8>}
+struct NavImage{base:Image,tags:Vec<Tag>,other:String,raw_head:Vec<u8>,logs:RefLogSnapshot,nav_scope:Key}
 impl NavImage{
-    fn copy(&self)->Self{let i=&self.base;Self{base:Image{repository:i.repository,tree:i.tree,safeguards:i.safeguards,index_image:i.index_image,catalog:i.catalog.clone(),commit:i.commit.clone()},tags:self.tags.clone(),other:self.other.clone(),raw_head:self.raw_head.clone()}}
-    fn fingerprint(&self)->TxResult<Key>{let mut d=Sha256::new();d.update(b"gitdock-owned-nav-image-v1");d.update(self.base.fingerprint()?.0);let t=tag_bytes(&self.tags);d.update((t.len() as u64).to_be_bytes());d.update(t);d.update((self.raw_head.len() as u64).to_be_bytes());d.update(&self.raw_head);Ok(Key(d.finalize().into()))}
+    fn copy(&self)->Self{let i=&self.base;Self{base:Image{repository:i.repository,tree:i.tree,safeguards:i.safeguards,index_image:i.index_image,catalog:i.catalog.clone(),commit:i.commit.clone()},tags:self.tags.clone(),other:self.other.clone(),raw_head:self.raw_head.clone(),logs:self.logs.clone(),nav_scope:self.nav_scope}}
+    fn fingerprint(&self)->TxResult<Key>{let mut d=Sha256::new();d.update(b"gitdock-owned-nav-image-v1");let i=&self.base;let scoped=Image{repository:i.repository,tree:i.tree,safeguards:self.nav_scope,index_image:i.index_image,catalog:i.catalog.clone(),commit:i.commit.clone()};
+        d.update(scoped.fingerprint()?.0);let t=tag_bytes(&self.tags);d.update((t.len() as u64).to_be_bytes());d.update(t);d.update((self.raw_head.len() as u64).to_be_bytes());d.update(&self.raw_head);Ok(Key(d.finalize().into()))}
     fn main_oid(&self)->Result<String>{String::from_utf8(self.base.catalog.head_oid.clone()).map_err(|_|unverified())}
 }
 fn observed_tag(n:&Native,s:&Source,c:&Cancel,name:&str,object:&str,target:&str)->Result<Tag>{
@@ -41,7 +42,7 @@ fn observed_tag(n:&Native,s:&Source,c:&Cancel,name:&str,object:&str,target:&str)
     Ok(Tag{name:name.into(),oid:object.into(),target:target.into(),annotated:true,payload:key(&b)})
 }
 fn observe(n:&Native,s:&Source,c:&Cancel)->Result<(NavImage,Contents)>{
-    s.check_structure()?;let g=s.root.join(".git");let raw_head=regular(&g.join("HEAD"),1024)?;s.check_at(&raw_head)?;
+    s.check_structure()?;let logs=RefLogSnapshot::read(&s.root).map_err(map)?;let g=s.root.join(".git");let raw_head=regular(&g.join("HEAD"),1024)?;s.check_at(&raw_head)?;
     let raw_index=regular(&g.join("index"),1024*1024)?;
     let row=n.run(&s.root,&["ls-files","--stage","-z"],None,c)?;
     let t=std::str::from_utf8(row.strip_suffix(b"\0").ok_or_else(unverified)?).map_err(|_|unverified())?;
@@ -66,15 +67,17 @@ fn observe(n:&Native,s:&Source,c:&Cancel)->Result<(NavImage,Contents)>{
     let head_ref=if raw_head==b"ref: refs/heads/main\n"{b"refs/heads/main".to_vec()}
         else if raw_head==format!("ref: refs/heads/{other}\n").as_bytes(){format!("refs/heads/{other}").into_bytes()}
         else if raw_head==[main.as_slice(),b"\n"].concat(){Vec::new()}else{return Err(unverified());};
-    let target=std::str::from_utf8(&main).map_err(|_|unverified())?;let commit=stamp(n,&s.root,target,c)?;
+    let target=std::str::from_utf8(&main).map_err(|_|unverified())?;if !logs.valid_tip(target){return Err(unverified());}let commit=stamp(n,&s.root,target,c)?;
     let mut tags=Vec::new();for (name,obj) in raw_tags{if tags.iter().any(|t:&Tag|t.name.eq_ignore_ascii_case(&name)){return Err(unverified());}tags.push(observed_tag(n,s,c,&name,&obj,target)?);}
     let catalog=Manifest{version:1,object_format:s.format as i32,platform:Platform::Unix as i32,head_oid:main.clone(),target_oid:main,head_ref,
         refs,index:vec![IndexEntry{path_key:FILE.as_bytes().to_vec(),mode:0o100644,oid:f[1].as_bytes().to_vec(),blob:Some(content(&staged))}],
         worktree:vec![WorktreeEntry{path_key:FILE.as_bytes().to_vec(),kind:EntryKind::Regular as i32,mode:0o644,content:Some(content(&live))}],..Default::default()};
     if fs::symlink_metadata(s.root.join(FILE)).map_err(|_|unverified())?.mode()&0o777!=0o644{return Err(unverified());}
-    s.check_at(&raw_head)?;if regular(&g.join("index"),1024*1024)?!=raw_index||regular(&s.root.join(FILE),MAX_TEXT as u64)?!=live{return Err(unverified());}
+    s.check_at(&raw_head)?;logs.same(&s.root).map_err(map)?;if regular(&g.join("index"),1024*1024)?!=raw_index||regular(&s.root.join(FILE),MAX_TEXT as u64)?!=live{return Err(unverified());}
     let contents=BTreeMap::from([(key(&staged).0.to_vec(),staged),(key(&live).0.to_vec(),live)]);
-    Ok((NavImage{base:Image{repository:s.repository,tree:s.tree,safeguards:s.config,index_image:key(&raw_index),catalog,commit:Some(commit)},tags,other,raw_head},contents))
+    let branch_scope=key(&[s.config.0,logs.seal()].concat());
+    let nav_scope=key(&[s.config.0.as_slice(),logs.main_binding().as_slice()].concat());
+    Ok((NavImage{base:Image{repository:s.repository,tree:s.tree,safeguards:branch_scope,index_image:key(&raw_index),catalog,commit:Some(commit)},tags,other,raw_head,logs,nav_scope},contents))
 }
 struct NavDestination<'a>{inner:Destination<'a>,bundle:fs::File,path:PathBuf,tags:Vec<Tag>}
 impl RestoreTarget for NavDestination<'_>{
@@ -122,15 +125,15 @@ impl Op{
         Self::Detach=>("detach-vault","detach-restored","detach-enrollment")}}
 }
 #[derive(Clone)]
-struct Receipt{op:Op,repo:Key,tree:Key,plan:Key,before:Key,expected:Key,archive:Key,raw:Key,tags_before:Vec<u8>}
-const MAGIC:&[u8]=b"GDON\x01";
+struct Receipt{op:Op,repo:Key,tree:Key,plan:Key,before:Key,expected:Key,archive:Key,raw:Key,tags_before:Vec<u8>,head_before:Vec<u8>}
+const MAGIC:&[u8]=b"GDON\x02";
 impl Receipt{
-    fn encode(&self)->Vec<u8>{let mut b=MAGIC.to_vec();b.push(self.op as u8);for k in [self.repo,self.tree,self.plan,self.before,self.expected,self.archive,self.raw]{b.extend(k.0);}b.extend((self.tags_before.len() as u32).to_be_bytes());b.extend(&self.tags_before);b}
+    fn encode(&self)->Vec<u8>{let mut b=MAGIC.to_vec();b.push(self.op as u8);for k in [self.repo,self.tree,self.plan,self.before,self.expected,self.archive,self.raw]{b.extend(k.0);}b.extend((self.tags_before.len() as u32).to_be_bytes());b.extend(&self.tags_before);b.extend(&self.head_before);b}
     fn decode(b:&[u8])->Result<Self>{
-        let b=b.strip_prefix(MAGIC).ok_or_else(unverified)?;if b.len()<1+7*32+4||b.len()>2048{return Err(unverified());}
+        let b=b.strip_prefix(MAGIC).ok_or_else(unverified)?;if b.len()<1+7*32+4+57||b.len()>2112{return Err(unverified());}
         let op=Op::from(b[0] as i32,b[0]<=2)?;let mut k=b[1..225].chunks_exact(32);let mut get=||k.next().and_then(|b|b.try_into().ok()).map(Key).ok_or_else(unverified);
-        let n=u32::from_be_bytes(b[225..229].try_into().map_err(|_|unverified())?) as usize;if b.len()!=229+n||n==0{return Err(unverified());}
-        Ok(Self{op,repo:get()?,tree:get()?,plan:get()?,before:get()?,expected:get()?,archive:get()?,raw:get()?,tags_before:b[229..].to_vec()})
+        let n=u32::from_be_bytes(b[225..229].try_into().map_err(|_|unverified())?) as usize;if n==0||b.len()!=229+n+57{return Err(unverified());}
+        Ok(Self{op,repo:get()?,tree:get()?,plan:get()?,before:get()?,expected:get()?,archive:get()?,raw:get()?,tags_before:b[229..229+n].to_vec(),head_before:b[229+n..].to_vec()})
     }
     fn confirmation(&self)->Confirmation{let (objects,index)=it::resource_keys(self.repo,self.tree);
         // Existing v1 ledger Intent::Branch means shared local ref mutation.
@@ -138,7 +141,11 @@ impl Receipt{
         // weakening or migration, and checkout uses its dedicated intent.
         Confirmation{plan:self.plan,dedup:key(&self.encode()),fingerprint:self.before,repository:self.repo,
             intent:if self.op.is_tag(){TaskIntent::Branch}else{TaskIntent::Checkout},resources:vec![objects,index,fc::reference_resource(self.repo)]}}
-    fn matches(&self,i:&NavImage)->Result<bool>{Ok(i.base.repository==self.repo&&i.base.tree==self.tree&&i.fingerprint().map_err(map)?==self.expected)}
+    fn before_matches(&self,i:&NavImage)->Result<bool>{Ok(i.base.repository==self.repo&&i.base.tree==self.tree&&i.fingerprint().map_err(map)?==self.before&&i.logs.head_binding()==self.head_before)}
+    fn matches(&self,i:&NavImage)->Result<bool>{
+        let logs=if self.op.is_tag(){i.logs.head_binding()==self.head_before}else{i.logs.head_matches_after(&self.head_before,&i.main_oid()?)};
+        Ok(i.base.repository==self.repo&&i.base.tree==self.tree&&i.fingerprint().map_err(map)?==self.expected&&logs)
+    }
     fn verify(&self,store:&Store,records:Records,raw:RecordSpec,c:&Cancel)->Result<()>{
         let b=read_raw(store,raw,c).map_err(map)?;if key(&b)!=self.raw||b.len()<12||!b.starts_with(b"DIRC"){return Err(unverified());}
         let mut bytes=Vec::new();store.read(records.receipt,||*c.borrow()).map_err(|_|unverified())?.read_to_end(&mut bytes).map_err(|_|unverified())?;
@@ -149,8 +156,8 @@ impl Receipt{
     }
     fn compare(&self,i:&NavImage,published:bool)->Result<Outcome>{
         if i.base.repository!=self.repo||i.base.tree!=self.tree{return Err(unverified());}
-        let seen=i.fingerprint().map_err(map)?;let mut b=self.encode();b.extend(seen.0);
-        if seen==self.expected{return Ok(Outcome::Completed(key(&b)));}if published||seen!=self.before{return Ok(Outcome::Partial(key(&b)));}Ok(Outcome::Unknown)
+        let seen=i.fingerprint().map_err(map)?;let mut b=self.encode();b.extend(seen.0);b.extend(i.logs.head_binding());b.extend(i.logs.main_binding());
+        if self.matches(i)?{return Ok(Outcome::Completed(key(&b)));}if published||!self.before_matches(i)?{return Ok(Outcome::Partial(key(&b)));}Ok(Outcome::Unknown)
     }
 }
 fn load(root:&Path,e:&Enrollment,op:Op,c:&Cancel)->Result<(Store,Ledger,StageRecords,Receipt,Task)>{
@@ -240,7 +247,7 @@ impl NavSession{
             expected.base.catalog.head_ref.clear();expected.raw_head=format!("{target}\n").into_bytes();
         }
         let before=initial.fingerprint().map_err(map)?;let after=expected.fingerprint().map_err(map)?;
-        let mut plan_data=b"gitdock-owned-nav-plan-v1".to_vec();plan_data.push(op as u8);plan_data.extend(before.0);plan_data.extend(after.0);let plan=key(&plan_data);
+        let head_before=initial.logs.head_binding();let mut plan_data=b"gitdock-owned-nav-plan-v2".to_vec();plan_data.push(op as u8);plan_data.extend(before.0);plan_data.extend(after.0);plan_data.extend(&head_before);let plan=key(&plan_data);
         let mut manifest=initial.base.catalog.clone();manifest.repository_key=initial.base.repository.0.to_vec();manifest.plan_key=plan.0.to_vec();manifest.fingerprint=before.0.to_vec();manifest.bundle=Some(content(&bundle));
         let mut a=Cursor::new(Vec::new());let report=write_archive(&mut a,&manifest,|r|contents.get(&r.digest).cloned().map(Cursor::new).ok_or_else(||std::io::Error::other("missing")),||*c.borrow()).map_err(|e|map(e.into()))?;
         let store=Store::create(&vault,&[&e.source.root]).map_err(|_|unverified())?;let a=a.into_inner();let backup=spec(Kind::Backup,plan,&a);store.publish(backup,Cursor::new(a),||*c.borrow()).map_err(|_|unverified())?;
@@ -255,12 +262,12 @@ impl NavSession{
         if proof.image().catalog()!=initial.base.catalog||observed.base.catalog!=initial.base.catalog||observed.tags!=initial.tags||
             observed.raw_head!=initial.raw_head||observed.base.commit!=initial.base.commit||observed.base.repository==initial.base.repository{return Err(unverified());}
         let archive=Key(a.verify(||*c.borrow()).map_err(|e|map(e.into()))?.manifest_digest);
-        let r=Receipt{op,repo:initial.base.repository,tree:initial.base.tree,plan,before,expected:after,archive,raw:initial.base.index_image,tags_before:tag_bytes(&initial.tags)};
+        let r=Receipt{op,repo:initial.base.repository,tree:initial.base.tree,plan,before,expected:after,archive,raw:initial.base.index_image,tags_before:tag_bytes(&initial.tags),head_before};
         let b=r.encode();let receipt=spec(Kind::Receipt,plan,&b);store.publish(receipt,Cursor::new(b),||*c.borrow()).map_err(|_|unverified())?;
         let ledger=Ledger::create_private(&vault.join("tasks.sqlite")).map_err(|_|unverified())?;let records=Records{backup,receipt};
         StageRecords{registration:store.registration(),records,raw:raw_record}.save(&root,&e,enroll)?;
         let mut challenge=[0;32];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut challenge)).map_err(|_|unverified())?;
-        if observe(&n,&e.source,&c)?.0.fingerprint().map_err(map)?!=before{return Err(unverified());}
+        if !r.before_matches(&observe(&n,&e.source,&c)?.0)?{return Err(unverified());}
         let response=pb::OwnedNavPlan{workspace_id:q.workspace_id.clone(),operation:op as i32,name:q.name.clone(),target_oid:target.clone(),object_oid:object.clone(),
             previous_head_ref:String::from_utf8(initial.base.catalog.head_ref.clone()).map_err(|_|unverified())?,plan_id:plan.0.to_vec(),receipt_digest:receipt.digest.0.to_vec(),
             challenge:challenge.to_vec(),independently_restored:true,same_commit_no_worktree_write:true,unsigned:true};
@@ -284,7 +291,7 @@ impl NavSession{
                     if *c.borrow()||l.current_claim(&running).map_err(|_|unverified())?.state!=State::Running{return Ok(Outcome::Canceled(key(b"owned-nav-canceled")));}
                     let lease=IndexLease::acquire(&self.source.root).map_err(map)?;
                     self.receipt.verify(&self.store,self.records,self.raw_record,&c)?;
-                    if observe(&self.native,&self.source,&c)?.0.fingerprint().map_err(map)?!=self.receipt.before{return Err(unverified());}
+                    if !self.receipt.before_matches(&observe(&self.native,&self.source,&c)?.0)?{return Err(unverified());}
                     if let Some(b)=&self.annotation{
                         if line(self.native.run(&self.source.root,&["mktag"],Some(b),&c)?)?!=self.object||
                             self.native.run(&self.source.root,&["cat-file","tag",&self.object],None,&c)?!=*b{return Ok(Outcome::Unknown);}
@@ -297,8 +304,9 @@ impl NavSession{
                             Op::Detach=>PreparedNavigation::detach(&self.source.root,&self.native.exe,&self.target,&self.other,&self.name,&self.object,&lease).await,
                         };
                         let Ok(p)=p else{return Publication::Unknown;};let n=self.native.clone();let src=self.source.clone();let cancel=c.clone();let before=self.receipt.before;
-                        let fresh=tokio::task::spawn_blocking(move||observe(&n,&src,&cancel).ok().and_then(|(i,_)|i.fingerprint().ok())).await.ok().flatten();
-                        if fresh!=Some(before)||*c.borrow(){p.abort().await;return Publication::Unknown;}p.commit().await
+                        let before_head=self.receipt.head_before.clone();
+                        let fresh=tokio::task::spawn_blocking(move||observe(&n,&src,&cancel).ok().and_then(|(i,_)|i.fingerprint().ok().map(|f|(f,i.logs.head_binding())))).await.ok().flatten();
+                        if fresh!=Some((before,before_head))||*c.borrow(){p.abort().await;return Publication::Unknown;}p.commit().await
                     });
                     drop(lease);if self.native.attest().is_err(){return Ok(Outcome::Unknown);}
                     match published{Publication::Published=>self.receipt.compare(&observe(&self.native,&self.source,&c)?.0,true),_=>Ok(Outcome::Unknown)}

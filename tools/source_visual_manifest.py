@@ -16,10 +16,11 @@ def manifest(directory, candidate, platform, run_id, test_status):
     captures = []
     gate.require(directory.is_dir(), "source visual directory missing")
     for file in sorted(directory.glob("*.png")):
-        match = re.fullmatch(r"(GD-\d{3})(?:-[A-Za-z0-9_-]+)?--([A-Za-z0-9_-]{1,100})(?:--([A-Za-z0-9_-]{1,100}))?\.png",
+        match = re.fullmatch(r"(GD-\d{3}|FLOW-\d{2})(?:-[A-Za-z0-9_-]+)?--([A-Za-z0-9_-]{1,100})(?:--([A-Za-z0-9_-]{1,100}))?\.png",
                              file.name)
-        gate.require(match and match.group(1) in refs and refs[match.group(1)]["kind"] == "page",
-                     "unknown source fixture image identity")
+        gate.require(match and match.group(1) in refs, "unknown source fixture image identity: " + file.name)
+        expected_kind = "flow" if match.group(1).startswith("FLOW-") else "page"
+        gate.require(refs[match.group(1)]["kind"] == expected_kind, "source fixture reference kind mismatch")
         gate.require(not file.is_symlink() and file.stat().st_size <= 32 * 1024 * 1024,
                      "invalid source image")
         with file.open("rb") as stream:
@@ -29,7 +30,7 @@ def manifest(directory, candidate, platform, run_id, test_status):
         width, height = struct.unpack(">II", header[16:24])
         gate.require(480 <= width <= 8192 and 260 <= height <= 8192, "invalid source screenshot dimensions")
         item = refs[match.group(1)]
-        captures.append({"id": match.group(1), "reference_sha256": item["reference_sha256"],
+        captures.append({"id": match.group(1), "reference_kind": expected_kind, "reference_sha256": item["reference_sha256"],
                          "test_fixture": file.stem, "path": file.name, "width": width, "height": height,
                          "sha256": gate.file_sha(file), "visual_review": "pending"})
     gate.require(captures or test_status != "success", "successful native source suite produced no expected capture")

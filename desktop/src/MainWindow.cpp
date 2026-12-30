@@ -274,6 +274,7 @@ void MainWindow::buildUi() {
     ordinaryRestore_=button(tr("恢复缺失文件 · 受限普通事务"));ordinaryRestore_->setObjectName("ordinaryRestoreButton");side->addWidget(ordinaryRestore_);connect(ordinaryRestore_,&QPushButton::clicked,this,[this]{queryOrdinaryRestore();});
     fileOperation_=button(tr("文件与贮藏 · 私有练习"));fileOperation_->setObjectName("fileOperationButton");side->addWidget(fileOperation_);connect(fileOperation_,&QPushButton::clicked,this,[this]{queryFileOperation();});
     commitIgnore_=button(tr("提交忽略规则检查"));commitIgnore_->setObjectName("commitIgnoreButton");side->addWidget(commitIgnore_);connect(commitIgnore_,&QPushButton::clicked,this,&MainWindow::queryCommitIgnore);
+    auto *completion=button(tr("变基完成核对 · 真实回执"));completion->setObjectName("rebaseCompletionButton");completion->setEnabled(false);side->addWidget(completion);connect(completion,&QPushButton::clicked,this,&MainWindow::queryRebaseCompletion);
     recoveryLive_=button(tr("未完成变基 · 现场核对"));recoveryLive_->setObjectName("recoveryLiveButton");side->addWidget(recoveryLive_);connect(recoveryLive_,&QPushButton::clicked,this,&MainWindow::queryRecoveryLive);
     recoveryLab_=button(tr("变基恢复 · 私有练习"));recoveryLab_->setObjectName("recoveryLabButton");side->addWidget(recoveryLab_);connect(recoveryLab_,&QPushButton::clicked,this,[this]{queryRecoveryLab();});
     ordinaryFile_=button(tr("普通文件操作 · 只读预检"));ordinaryFile_->setObjectName("ordinaryFileButton");side->addWidget(ordinaryFile_);connect(ordinaryFile_,&QPushButton::clicked,this,[this]{queryOrdinaryFileKeys();});
@@ -1747,11 +1748,16 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(kind==Kind::AdvancedLog&&hasRepo_&&finished.request.advanced_log().tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_&&!terminalDialogOpen_)
                 showTerminalSessions(finished.request.advanced_log().session_id());
             if(kind==Kind::LinkedStageGuard&&hasRepo_&&finished.request.linked_stage_guard().tree_id()==repo_.tree_id()){
-                QMessageBox::information(this,tr("关联工作树暂存请求已阻止"),
+                QDialog blocker(this);blocker.setWindowTitle(tr("关联工作树暂存请求已阻止"));blocker.resize(660,300);
+                auto *layout=column(&blocker);auto *text=label(
                     r.failure().code()==gitdock::v1::BUSY?tr("当前工作树索引占用，持有者无法核实。没有暂存，不自动删除锁。外部释放后重新读取并选择；不会重放。"):
                     r.failure().code()==gitdock::v1::STALE_CONTEXT?tr("选区已失效。重新读取索引和文件并选择；不会重放。"):
                     tr("关联工作树暂存写入尚不支持，未执行。这里只提供原始字节选区及占用核查。"));
+                text->setObjectName("linkedStageBlockerText");text->setWordWrap(true);layout->addWidget(text);layout->addStretch();
+                auto *close=button(tr("返回（需重新读取）"));close->setObjectName("linkedStageBlockerClose");layout->addWidget(close);connect(close,&QPushButton::clicked,&blocker,&QDialog::accept);blocker.exec();
             }
+            if(kind==Kind::TextConflict&&hasRepo_&&pages_->currentWidget()==historyPage_&&finished.request.text_conflict().tree_id()==repo_.tree_id()&&
+                finished.request.text_conflict().choice()==gitdock::v1::TEXT_CONFLICT_MANUAL)showTextConflictFailure(finished.request.text_conflict(),qs(r.failure().message()));
             if(kind==Kind::RawWorktreePrepare)ordinaryStageIntent_.reset();
             if(kind==Kind::OrdinaryTwoLayerPrepare||kind==Kind::OrdinaryTwoLayerRead){ordinaryTwoLayerEpoch_=0;ordinaryTwoLayerIndexOid_.clear();}
             if(kind==Kind::OrdinaryStagePublicationConfirm&&r.failure().code()==gitdock::v1::CANCELED&&hasRepo_&&!pending_&&ordinaryStagePublicationReview_&&ordinaryStagePublicationConfirmed_){
@@ -1983,8 +1989,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(pages_->currentWidget()==historyPage_)showFileOperationCleanRecheck(r.file_operation_clean_recheck());
         } else if(kind==Kind::CommitIgnore&&r.has_commit_ignore()&&r.commit_ignore().tree_id()==repo_.tree_id()&&r.commit_ignore().oid()==finished.request.commit_ignore().oid()&&r.commit_ignore().path()==finished.request.commit_ignore().path()){
             if(pages_->currentWidget()==historyPage_)showCommitIgnore(r.commit_ignore());
+        } else if(kind==Kind::RebaseCompletionCapture&&r.has_rebase_completion_capture()){showRebaseCompletionReceipt(finished.request.rebase_completion_capture(),r.rebase_completion_capture());
+        } else if(kind==Kind::RebaseCompletionReview&&r.has_rebase_completion_review()){showRebaseCompletionReview(finished.request.rebase_completion_review(),r.rebase_completion_review());
         } else if(kind==Kind::RecoveryLive&&r.has_recovery_live()&&r.recovery_live().tree_id()==repo_.tree_id()&&r.recovery_live().tree_id()==finished.request.recovery_live().tree_id()){
-            if(pages_->currentWidget()==historyPage_)showRecoveryLive(r.recovery_live());
+            if(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)showRecoveryLive(r.recovery_live());
         } else if((kind==Kind::RecoveryLabStart&&r.has_recovery_lab_start())||(kind==Kind::RecoveryLabQuery&&r.has_recovery_lab_query())||
                   (kind==Kind::RecoveryLabResolve&&r.has_recovery_lab_resolve())||(kind==Kind::RecoveryLabAction&&r.has_recovery_lab_action())){
             const auto &v=kind==Kind::RecoveryLabStart?r.recovery_lab_start():kind==Kind::RecoveryLabQuery?r.recovery_lab_query():kind==Kind::RecoveryLabResolve?r.recovery_lab_resolve():r.recovery_lab_action();
@@ -2369,6 +2377,11 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                     gitdock::v1::Request req;auto *q=req.mutable_index_conflict();q->set_tree_id(v.tree_id());q->set_snapshot_id(v.snapshot_id());q->set_path_key(chosen.constData(),chosen.size());queue({Kind::IndexConflict,std::move(req)});
                 }
             }
+        } else if(kind==Kind::TextConflict&&r.has_text_conflict()&&r.text_conflict().has_query()&&r.text_conflict().query().SerializeAsString()==finished.request.text_conflict().SerializeAsString()&&r.text_conflict().query().tree_id()==repo_.tree_id()){
+            if(pages_->currentWidget()==historyPage_)showTextConflictPreview(r.text_conflict());
+        } else if(kind==Kind::BinaryConflict&&r.has_binary_conflict()&&r.binary_conflict().has_query()&&
+                  r.binary_conflict().query().SerializeAsString()==finished.request.binary_conflict().SerializeAsString()&&r.binary_conflict().query().tree_id()==repo_.tree_id()){
+            if(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)showBinaryConflictPreview(r.binary_conflict());
         } else if(kind==Kind::IndexConflict&&r.has_index_conflict()){
             const auto &v=r.index_conflict();const auto &q=finished.request.index_conflict();const auto len=repo_.object_format()=="sha256"?64u:40u;
             auto valid=[len](const std::string &oid){return oid.size()==len&&oid.find_first_not_of("0123456789abcdef")==std::string::npos;};
@@ -2390,10 +2403,20 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                 auto *edit=new QTextEdit(&dlg);edit->setObjectName("indexConflictDraft");edit->setPlaceholderText(tr("手动输入候选内容；只验证快照并计算候选对象标识，不应用、不标记解决"));edit->setPlainText(qs(q.draft()));edit->setEnabled(v.can_edit());l->addWidget(edit,1);
                 if(q.check_draft())l->addWidget(label(tr("候选对象标识：%1。当前冲突仍未解决；未写对象、索引或文件。").arg(qs(v.candidate_oid()))));
                 auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&dlg);auto *check=b->addButton(tr("复核候选并计算对象标识"),QDialogButtonBox::ActionRole);check->setObjectName("indexConflictCheckRun");check->setEnabled(v.can_edit());
-                bool checkRequested=false;connect(check,&QPushButton::clicked,&dlg,[&]{if(check->isEnabled()){checkRequested=true;dlg.accept();}});
+                bool checkRequested=false,wholeRequested=false,textRequested=false;connect(check,&QPushButton::clicked,&dlg,[&]{if(check->isEnabled()){checkRequested=true;dlg.accept();}});
+                auto *whole=b->addButton(tr("整份版本 · 私有索引复核"),QDialogButtonBox::ActionRole);whole->setObjectName("indexConflictWholeRun");
+                connect(whole,&QPushButton::clicked,&dlg,[&]{wholeRequested=true;dlg.accept();});
+                auto *liveText=b->addButton(tr("实际文本冲突 · 私有候选"),QDialogButtonBox::ActionRole);liveText->setObjectName("indexConflictLiveTextRun");liveText->setEnabled(v.can_edit());
+                connect(liveText,&QPushButton::clicked,&dlg,[&]{if(liveText->isEnabled()){textRequested=true;dlg.accept();}});
                 connect(b,&QDialogButtonBox::rejected,&dlg,&QDialog::reject);l->addWidget(b);const auto gen=generation_;
-                if(dlg.exec()==QDialog::Accepted&&checkRequested&&v.can_edit()&&hasRepo_&&!active_&&gen==generation_&&q.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_){
-                    gitdock::v1::Request req;*req.mutable_index_conflict()=q;req.mutable_index_conflict()->set_check_draft(true);req.mutable_index_conflict()->set_draft(utf8(edit->toPlainText()));queue({Kind::IndexConflict,std::move(req)});
+                if(dlg.exec()==QDialog::Accepted&&hasRepo_&&!active_&&gen==generation_&&q.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_){
+                    if(checkRequested&&v.can_edit()){
+                        gitdock::v1::Request req;*req.mutable_index_conflict()=q;req.mutable_index_conflict()->set_check_draft(true);req.mutable_index_conflict()->set_draft(utf8(edit->toPlainText()));queue({Kind::IndexConflict,std::move(req)});
+                    }else if(textRequested){
+                        gitdock::v1::Request req;auto *next=req.mutable_text_conflict();next->set_tree_id(q.tree_id());next->set_snapshot_id(q.snapshot_id());next->set_path_key(q.path_key());next->set_explicitly_read_selected(true);queue({Kind::TextConflict,std::move(req)});
+                    }else if(wholeRequested){
+                        gitdock::v1::Request req;auto *next=req.mutable_binary_conflict();next->set_tree_id(q.tree_id());next->set_snapshot_id(q.snapshot_id());next->set_path_key(q.path_key());next->set_explicit_review(true);queue({Kind::BinaryConflict,std::move(req)});
+                    }
                 }
             }
         } else if(kind==Kind::FileHash&&r.has_file_hash()&&r.file_hash().tree_id()==repo_.tree_id()&&r.file_hash().tree_id()==finished.request.file_hash().tree_id()&&
@@ -2551,6 +2574,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         } else if(kind==Kind::DurableRestoreTarget&&r.has_durable_restore_target()){showDurableRestoreTarget(finished.request.durable_restore_target(),r.durable_restore_target());
         } else if(kind==Kind::DurableBackupExport&&r.has_durable_backup_export()){showDurableBackupExport(finished.request.durable_backup_export(),r.durable_backup_export());
         } else if(kind==Kind::DurableBackupRestore&&r.has_durable_backup_restore()){showDurableBackupRestore(finished.request.durable_backup_restore(),r.durable_backup_restore());
+        } else if(kind==Kind::ResetReadbackPrepare&&r.has_reset_readback_prepare()){showResetReadbackPrepared(finished.request.reset_readback_prepare(),r.reset_readback_prepare(),r.request_id());
+        } else if(kind==Kind::ResetReadback&&r.has_reset_readback()){showResetReadback(finished.request.reset_readback(),r.reset_readback());
         } else if(kind==Kind::ResetRehearsal&&r.has_reset_rehearsal()){showResetRehearsal(finished.request.reset_rehearsal(),r.reset_rehearsal());
         } else if(kind==Kind::ResetRisk && r.has_reset_risk()&&r.reset_risk().tree_id()==repo_.tree_id()&&
                   r.reset_risk().head_oid()==repo_.head_oid()&&r.reset_risk().target_oid()==finished.request.reset_risk().target_oid()){
@@ -4734,6 +4759,7 @@ void MainWindow::updateControls() {
     ordinaryUntrack_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     ordinaryRestore_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     ordinaryFileDelete_->setEnabled(hasRepo_&&!active_&&!repo_.bare());ordinaryClean_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
+    if(auto *completion=findChild<QPushButton*>("rebaseCompletionButton"))completion->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     recoveryLive_->setEnabled(hasRepo_&&!active_&&!repo_.bare());recoveryLab_->setEnabled(hasRepo_&&!active_);
     ordinaryFile_->setEnabled(hasRepo_&&!active_&&!repo_.bare());ordinaryStash_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     migrationBridge_->setEnabled(hasRepo_&&!active_);migrationQuilt_->setEnabled(hasRepo_&&!active_);migrationCvs_->setEnabled(hasRepo_&&!active_);migrationTool_->setEnabled(hasRepo_&&!active_);migrationWeb_->setEnabled(hasRepo_&&!active_);
@@ -5313,6 +5339,7 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
     }
 }
 #include "RecoveryLab.inc"
+#include "RebaseCompletion.inc"
 
 void MainWindow::prepareLocalCollaboration(int screen){
     if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);const auto tree=repo_.tree_id();

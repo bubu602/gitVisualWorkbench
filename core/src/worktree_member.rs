@@ -148,6 +148,25 @@ pub(crate) fn other_records(mut output:&[u8],key:&[u8],oid_len:usize)->Result<Ve
     Ok(others)
 }
 
+/// Only for a private whole-conflict candidate: exact native stat/debug
+/// records outside the selected path, plus a conservative ordinary index
+/// flag profile. Missing selected entries after explicit deletion are valid
+/// and the caller compares the complete stage catalog separately.
+pub(crate) fn conflict_other_records(mut output:&[u8],key:&[u8],oid_len:usize)->Result<Vec<Vec<u8>>,MemberError>{
+    if output.len()>MAX_INVENTORY_OUTPUT||key.is_empty(){return Err(MemberError::Limit);}
+    let mut others=Vec::new();let mut count=0;
+    while !output.is_empty(){
+        count+=1;if count>MAX_INVENTORY_RECORDS{return Err(MemberError::Limit);}
+        let(record,rest)=index_record(output,oid_len)?;
+        let size=output.len()-rest.len();
+        let flag=match record.stage{0=>b"0".as_slice(),1=>b"1000",2=>b"2000",3=>b"3000",_=>return Err(MemberError::Unsupported)};
+        if record.flags!=flag||record.mode==0o040000{return Err(MemberError::Unsupported);}
+        if record.key!=key{others.push(output[..size].to_vec());}
+        output=rest;
+    }
+    Ok(others)
+}
+
 /// A raw key and index header from a verified private index. The caller must
 /// still verify its exact membership, blob and worktree policy before use.
 pub(crate) struct TrackedCandidate {

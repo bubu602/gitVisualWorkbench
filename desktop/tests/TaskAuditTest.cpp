@@ -106,6 +106,24 @@ private slots:
         QSettings read;for(const auto &k:read.allKeys())for(const auto &v:read.value(k).toMap())
             QVERIFY(!v.toString().contains("SECRET")&&!v.toString().contains("fixture/private"));
     }
+    void externalResetReadbackRequiresExactEchoAndVerifiedEvidence(){
+        using namespace gitdock::v1;
+        QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        TaskAudit audit;Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);
+        Response opened;opened.set_request_id(1);opened.set_generation(1);opened.mutable_repository()->set_repo_id("repository");opened.mutable_repository()->set_tree_id("tree");audit.responded(opened);
+        quint64 id=2;
+        const auto send=[&](Request req,Response reply){const auto n=id++;req.set_request_id(n);req.set_generation(n);reply.set_request_id(n);reply.set_generation(n);audit.submitted(req);audit.responded(reply);for(const auto &r:audit.records())if(r.request==n)return r.state;return -1;};
+        Request prep;auto *p=prep.mutable_reset_readback_prepare();p->set_tree_id("tree");p->set_archive_path("SECRET_ARCHIVE");p->set_explicitly_observe(true);p->set_manifest_digest(std::string(64,'a'));p->set_expected_lease(std::string(64,'b'));
+        Response pr;auto *v=pr.mutable_reset_readback_prepare();*v->mutable_selection()=*p;v->set_plan_id(id);v->set_archive_independently_verified(true);
+        QCOMPARE(send(prep,pr),int(TaskAudit::Unknown));v->set_plan_id(id);v->set_source_before_verified(true);QCOMPARE(send(prep,pr),int(TaskAudit::Completed));
+        Request read;auto *q=read.mutable_reset_readback();q->set_tree_id("tree");q->set_plan_id(3);q->set_explicitly_observe(true);
+        Response rr;auto *r=rr.mutable_reset_readback();*r->mutable_query()=*q;r->set_status("unknown");r->set_head_before(std::string(40,'a'));r->set_actual_head(std::string(40,'b'));r->set_expected_head(r->actual_head());r->set_manifest_digest(std::string(64,'a'));
+        r->set_archive_unchanged(true);r->set_ref_log_matched(true);r->set_index_matches(true);r->set_worktree_matches(true);
+        QCOMPARE(send(read,rr),int(TaskAudit::Unknown));r->set_status("observed_matching_transition");QCOMPARE(send(read,rr),int(TaskAudit::Completed));
+        r->mutable_query()->set_plan_id(4);QCOMPARE(send(read,rr),int(TaskAudit::Unknown));*r->mutable_query()=*q;r->set_app_source_reset_executed(true);QCOMPARE(send(read,rr),int(TaskAudit::Unknown));
+        QVERIFY(audit.setRetention(true));for(const auto &record:audit.records())QVERIFY(!TaskAudit::redacted(record).contains("SECRET_ARCHIVE"));
+        QSettings settings;for(const auto &key:settings.allKeys())for(const auto &value:settings.value(key).toMap())QVERIFY(!value.toString().contains("SECRET_ARCHIVE"));
+    }
     void sameTipSwitchAuditRequiresExactEchoAndIndependentProof(){
         using namespace gitdock::v1;
         QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -159,6 +177,11 @@ private slots:
         v->mutable_query()->mutable_backup()->set_tree_id("SECRET_FOREIGN_TREE");
         QCOMPARE(send(restore,result,5),int(TaskAudit::Unknown));
         v->mutable_query()->mutable_backup()->set_tree_id(tree);
+        // A published result whose echoed request omits execute=true is
+        // contradictory, and therefore remains Unknown. Production always
+        // echoes the full submitted DurableRestoreTargetQuery.
+        QCOMPARE(send(restore,result,12),int(TaskAudit::Unknown));
+        *v->mutable_query()=restore.durable_restore_target();
         QCOMPARE(send(restore,result,6),int(TaskAudit::Completed));
         Request backup;backup.mutable_durable_backup_restore();
         Response checked;auto *b=checked.mutable_durable_backup_restore();b->mutable_query()->mutable_backup()->set_tree_id(tree);
@@ -303,6 +326,25 @@ private slots:
         linked.set_request_id(5);linked.set_generation(5);linked.mutable_worktree_open()->set_tree_id("B");audit.submitted(linked);
         Response failed;failed.set_request_id(5);failed.set_generation(5);failed.mutable_failure()->set_code(STALE_CONTEXT);audit.responded(failed);
         QCOMPARE(audit.currentTree(),b);audit.responded(switched);QCOMPARE(audit.currentTree(),b);
+    }
+    void conflictPreviewAuditRequiresExactBoundTypedReceipt(){
+        QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        using namespace gitdock::v1;TaskAudit audit;
+        Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);
+        Response opened;opened.set_request_id(1);opened.set_generation(1);opened.mutable_repository()->set_repo_id("fixture");opened.mutable_repository()->set_tree_id("tree");audit.responded(opened);
+        auto send=[&](Request req,Response reply,quint64 i){req.set_request_id(i);req.set_generation(i);reply.set_request_id(i);reply.set_generation(i);audit.submitted(req);audit.responded(reply);for(const auto &r:audit.records())if(r.request==i)return r.state;return -1;};
+        Request req;auto *b=req.mutable_binary_conflict();b->set_tree_id("tree");b->set_snapshot_id(std::string(64,'a'));b->set_path_key("PRIVATE_PATH");b->set_explicit_review(true);b->set_choice(BINARY_CONFLICT_STAGE3);b->set_expected_binding(std::string(32,'b'));
+        Response response;auto *v=response.mutable_binary_conflict();*v->mutable_query()=*b;v->set_binding(b->expected_binding());v->set_head_oid(std::string(40,'c'));v->set_source_index_head_rechecked(true);v->set_before_conflicts(2);v->set_after_conflicts(1);v->set_candidate_verified(true);v->set_other_paths_unchanged(true);
+        for(int i=1;i<=3;++i){auto *s=v->add_sides();s->set_stage(i);s->set_mode(0100644);s->set_oid(std::string(40,char('c'+i)));s->set_sha256(std::string(32,char('d'+i)));s->set_status("verified_whole");}
+        v->set_candidate_oid(v->sides(2).oid());v->set_candidate_mode(v->sides(2).mode());v->set_candidate_sha256(v->sides(2).sha256());
+        QCOMPARE(send(req,response,2),int(TaskAudit::Completed));
+        v->mutable_query()->set_path_key("OTHER_PATH");QCOMPARE(send(req,response,3),int(TaskAudit::Unknown));*v->mutable_query()=*b;
+        v->set_after_conflicts(2);QCOMPARE(send(req,response,4),int(TaskAudit::Unknown));v->set_after_conflicts(1);
+        v->set_execution_allowed(true);QCOMPARE(send(req,response,5),int(TaskAudit::Unknown));v->set_execution_allowed(false);
+        Request text;auto *t=text.mutable_text_conflict();t->set_tree_id("tree");t->set_snapshot_id(b->snapshot_id());t->set_path_key(b->path_key());t->set_explicitly_read_selected(true);t->set_choice(TEXT_CONFLICT_STAGE3);t->set_expected_binding(std::string(32,'z'));
+        Response tr;auto *tv=tr.mutable_text_conflict();*tv->mutable_query()=*t;*tv->mutable_proof()=*v;tv->set_binding(t->expected_binding());tv->set_live_sha256(std::string(32,'x'));tv->set_live_mode(0644);tv->set_source_working_rechecked(true);tv->set_live_total_lines(3);for(int i=1;i<=3;++i)tv->add_live_lines()->set_line(i);auto *block=tv->add_blocks();block->set_start_line(1);block->set_separator_line(2);block->set_end_line(3);for(int i=1;i<=3;++i){auto *s=tv->add_text_sides();s->set_stage(i);s->set_text_available(true);}
+        QCOMPARE(send(text,tr,6),int(TaskAudit::Completed));tv->set_source_working_rechecked(false);QCOMPARE(send(text,tr,7),int(TaskAudit::Unknown));
+        for(const auto &r:audit.records())QVERIFY(!TaskAudit::redacted(r).contains("PRIVATE_PATH"));
     }
     void ownedRemoteStatusUnknownUntilReadbackAndOptInSeparate(){
         QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());

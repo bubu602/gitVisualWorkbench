@@ -7,8 +7,12 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    RebaseCompletionCaptureQuery rebase_completion_capture = 495;
+    RebaseCompletionReviewQuery rebase_completion_review = 497;
     OrdinaryIgnoreCreatePrepare ordinary_ignore_create_prepare = 475;
     OrdinaryIgnoreCreateConfirm ordinary_ignore_create_confirm = 477;
+    TextConflictQuery text_conflict = 500;
+    BinaryConflictQuery binary_conflict = 490;
     OrdinarySameTipSwitchBackupQuery ordinary_same_tip_switch_backup = 440;
     OrdinarySameTipSwitchPrepare ordinary_same_tip_switch_prepare = 442;
     OrdinarySameTipSwitchConfirm ordinary_same_tip_switch_confirm = 443;
@@ -272,6 +276,8 @@ message Request {
     MergeStrategyQuery merge_strategy = 189;
     BranchProtectionQuery branch_protection = 214;
     ResetRehearsalQuery reset_rehearsal = 216;
+    ResetReadbackPrepare reset_readback_prepare = 515;
+    ResetReadbackQuery reset_readback = 517;
     DurableBackupExportQuery durable_backup_export = 276;
     DurableBackupRestoreQuery durable_backup_restore = 278;
     DurableRestoreTargetQuery durable_restore_target = 316;
@@ -397,8 +403,12 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    RebaseCompletionReceipt rebase_completion_capture = 496;
+    RebaseCompletionReview rebase_completion_review = 498;
     OrdinaryIgnoreCreatePlan ordinary_ignore_create_prepare = 476;
     OrdinaryIgnoreCreateResult ordinary_ignore_create_confirm = 478;
+    TextConflictPreview text_conflict = 500;
+    BinaryConflictPreview binary_conflict = 490;
     OrdinarySameTipSwitchBackupResult ordinary_same_tip_switch_backup = 441;
     OrdinarySameTipSwitchPlan ordinary_same_tip_switch_prepare = 442;
     OrdinarySameTipSwitchResult ordinary_same_tip_switch_confirm = 444;
@@ -651,6 +661,8 @@ message Response {
     MergeStrategyResult merge_strategy = 190;
     BranchProtectionResult branch_protection = 215;
     ResetRehearsalResult reset_rehearsal = 217;
+    ResetReadbackPrepared reset_readback_prepare = 516;
+    ResetReadbackResult reset_readback = 518;
     DurableBackupExportResult durable_backup_export = 277;
     DurableBackupRestoreResult durable_backup_restore = 279;
     DurableRestoreTargetResult durable_restore_target = 317;
@@ -1725,11 +1737,11 @@ message ComponentDiagnosticResult {
 // disposable repository, never on the selected user repository.
 message RecoveryLiveQuery { string tree_id = 1; }
 message RecoveryStage { string oid = 1; uint32 mode = 2; uint32 stage = 3; }
-message RecoveryConflict { string display_path = 1; repeated RecoveryStage stages = 2; }
+message RecoveryConflict { string display_path = 1; repeated RecoveryStage stages = 2; bytes path_key = 3; }
 message RecoveryLive {
   string tree_id = 1; bool active = 2; string backend = 3; uint32 step = 4; uint32 total = 5;
   string current_oid = 6; string original_oid = 7; string onto_oid = 8; repeated RecoveryConflict conflicts = 9;
-  bool progress_known = 10; bool current_known = 11;
+  bool progress_known = 10; bool current_known = 11; string index_snapshot_id = 12;
 }
 message RecoveryLabStart { string tree_id = 1; }
 message RecoveryLabQuery { string tree_id = 1; string session_id = 2; }
@@ -1829,6 +1841,12 @@ message CommitIgnore { string tree_id = 1; string oid = 2; string path = 3; bool
 message BranchProtectionQuery { string tree_id = 1; string branch_name = 2; string expected_head_oid = 3; string expected_tip_oid = 4; bool preserve_detached = 5; bool rehearse = 6; string expected_lease = 7; }
 message BranchProtectionResult { BranchProtectionQuery query = 1; string lease = 2; string status = 3; bool merged = 4; repeated string occupied_paths = 5; bool private_ref_readback = 6; uint32 remote_refs_preserved = 7; string observed_tip_oid = 8; }
 
+// GD212 external result evidence; neither request executes a source reset.
+message ResetReadbackPrepare { string tree_id=1; string head_oid=2; string target_oid=3; string archive_path=4; string manifest_digest=5; string expected_lease=6; bool explicitly_observe=7; }
+message ResetReadbackPrepared { ResetReadbackPrepare selection=1; uint64 plan_id=2; bool archive_independently_verified=3; bool source_before_verified=4; bool app_source_reset_executed=5; }
+message ResetReadbackQuery { string tree_id=1; uint64 plan_id=2; bool explicitly_observe=3; }
+message ResetReadbackPath { bytes path_key=1; string before_index_oid=2; string before_worktree_digest=3; string expected_index_oid=4; string expected_worktree_digest=5; uint32 expected_mode=6; string actual_index_oid=7; string actual_worktree_digest=8; }
+message ResetReadbackResult { ResetReadbackQuery query=1; string status=2; string head_before=3; string expected_head=4; string actual_head=5; string manifest_digest=6; bool archive_unchanged=7; bool ref_log_matched=8; bool index_matches=9; bool worktree_matches=10; bool app_source_reset_executed=11; repeated ResetReadbackPath paths=12; }
 message ResetRehearsalQuery { string tree_id = 1; string head_oid = 2; string target_oid = 3; bool rehearse = 4; string expected_lease = 5; }
 message ResetRehearsalPath { bytes path_key = 1; string before_index_oid = 2; string before_worktree_digest = 3; string target_index_oid = 4; string after_worktree_digest = 5; }
 message ResetRehearsalResult { ResetRehearsalQuery query = 1; string lease = 2; string manifest_digest = 3; bool archive_verified = 4; bool independent_restore_verified = 5; bool private_reset_verified = 6; bool second_restore_verified = 7; uint32 index_entries = 8; uint32 worktree_entries = 9; repeated ResetRehearsalPath paths = 10; }
@@ -2208,3 +2226,22 @@ message OrdinaryIgnoreCreatePrepare { string tree_id=1; string literal_path=2; s
 message OrdinaryIgnoreCreatePlan { OrdinaryIgnoreCreatePrepare query=1; bytes plan_id=2; bytes receipt_digest=3; bytes challenge=4; bytes backup_digest=5; string exact_rule=6; bool selected_tracked=7; bool independent_absence_restore=8; bool private_match_verified=9; bool index_unchanged=10; }
 message OrdinaryIgnoreCreateConfirm { string tree_id=1; bytes plan_id=2; bytes receipt_digest=3; bytes challenge=4; bool explicitly_confirmed=5; bool missing_shared_only=6; }
 message OrdinaryIgnoreCreateResult { OrdinaryIgnoreCreateConfirm query=1; string status=2; bool confirmed_created=3; bool only_shared_rule_added=4; bool real_match_verified=5; bool selected_tracked=6; bool backup_retained=7; bytes result_digest=8; }
+
+// GD205 exact stage metadata + private copy-only whole-object resolution.
+enum BinaryConflictChoice { BINARY_CONFLICT_OBSERVE=0; BINARY_CONFLICT_STAGE2=2; BINARY_CONFLICT_STAGE3=3; BINARY_CONFLICT_DELETE=4; }
+message BinaryConflictQuery { string tree_id=1; string snapshot_id=2; bytes path_key=3; BinaryConflictChoice choice=4; bool explicit_review=5; bytes expected_binding=6; }
+message BinaryConflictSide { uint32 stage=1; uint32 mode=2; string oid=3; uint64 byte_length=4; bytes sha256=5; string status=6; }
+message BinaryConflictPreview { BinaryConflictQuery query=1; bytes binding=2; string sequence=3; string head_oid=4; repeated BinaryConflictSide sides=5; uint32 before_conflicts=6; uint32 after_conflicts=7; bool candidate_verified=8; string candidate_oid=9; uint32 candidate_mode=10; bytes candidate_sha256=11; bool deletion=12; bool other_paths_unchanged=13; bool source_index_head_rechecked=14; bool execution_allowed=15; string display_path=16; }
+
+// GD204 exact explicitly selected live text and immutable conflict stages.
+enum TextConflictChoice { TEXT_CONFLICT_OBSERVE=0; TEXT_CONFLICT_STAGE2=2; TEXT_CONFLICT_STAGE3=3; TEXT_CONFLICT_MANUAL=4; }
+message TextConflictQuery { string tree_id=1; string snapshot_id=2; bytes path_key=3; TextConflictChoice choice=4; bool explicitly_read_selected=5; bytes expected_binding=6; bytes draft=7; }
+message TextConflictBlock { uint32 start_line=1; uint32 base_line=2; uint32 separator_line=3; uint32 end_line=4; }
+message TextConflictSide { uint32 stage=1; repeated CommitSourceLine lines=2; uint32 total_lines=3; bool text_available=4; }
+message TextConflictPreview { TextConflictQuery query=1; bytes binding=2; BinaryConflictPreview proof=3; uint64 live_size=4; bytes live_sha256=5; uint32 live_mode=6; bool final_newline=7; repeated TextConflictBlock blocks=8; repeated CommitSourceLine live_lines=9; uint32 live_total_lines=10; repeated TextConflictSide text_sides=11; bool source_working_rechecked=12; bool manual_allowed=13; bool execution_allowed=14; }
+// GD209 read-only same-core receipt for an externally completed rebase.
+message RebaseCompletionCaptureQuery { string tree_id=1; }
+message RebaseCompletionReceipt { RebaseCompletionCaptureQuery query=1; bytes receipt_id=2; string branch=3; string original_oid=4; string onto_oid=5; string old_base_oid=6; string observed_detached_oid=7; bool active_merge_backend=8; bool private_graph_verified=9; bool write_allowed=10; }
+message RebaseCompletionReviewQuery { string tree_id=1; bytes receipt_id=2; }
+message RebaseCompletionPairFiles { string old_oid=1; string new_oid=2; repeated string old_paths=3; repeated string new_paths=4; }
+message RebaseCompletionReview { RebaseCompletionReviewQuery query=1; string status=2; string branch=3; string original_oid=4; string new_oid=5; string onto_oid=6; string old_base_oid=7; bool terminal_verified=8; bool other_refs_unchanged=9; bool index_matches_new_tip=10; bool comparison_available=11; PatchRangeComparison comparison=12; repeated RebaseCompletionPairFiles files=13; bool write_allowed=14; string comparison_reason=15; bool retained_stopped_oid_marker=16; }

@@ -2,6 +2,7 @@
 //! stream is independently reopened and reconstructed; all writes target fresh
 //! private leases. Not durable production backup or write authorization.
 use super::*;
+pub(super) mod readback;
 use crate::{backup_archive::{Archive,write_archive},backup_manifest::{Manifest,ContentRef,EntryKind,IndexEntry,WorktreeEntry,RefState,ObjectFormat,Platform},worktree_capture::{Reader,Body,Observation},backup_destination::{Destination,Selected},backup_restore_destination::{DirectoryDestination,catalog as restore_catalog},pb::{ResetRehearsalQuery,ResetRehearsalResult,ResetRehearsalPath,DurableBackupExportQuery,DurableBackupExportResult,DurableBackupRestoreQuery,DurableBackupRestoreResult,DurableRestoreTargetQuery,DurableRestoreTargetResult,BackupRestorePrecheckQuery,BackupTargetState}};
 use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,BTreeSet},io::Cursor};

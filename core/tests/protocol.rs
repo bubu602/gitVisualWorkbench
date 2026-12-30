@@ -2525,6 +2525,23 @@ fn durable_restore_new_directory_is_independent_no_overwrite_and_rejects_changed
 #[cfg(target_os="linux")]
 #[path="protocol/ordinary_branch.rs"]
 mod ordinary_branch;
+// Preserve actual normal IPC denial on platforms that do not implement the
+// build-pinned direct Linux native branch transaction. Never pretend a
+// portable positive test or remove the platform's refusal coverage.
+#[cfg(not(target_os="linux"))]
+#[test]
+fn ordinary_branch_unsupported_platform_preserves_source_both_formats(){
+    for format in ["sha1","sha256"]{
+        let repo=workspace_fixture(format);let root=repo.path();
+        std::fs::write(root.join("file.txt"),b"base\n").unwrap();git(root,&["add","file.txt"]);git(root,&["commit","-qm","base"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(v)=c.open(root,true)else{panic!("ordinary open")};
+        let before=snapshot(root);let vault=TempDir::new().unwrap();
+        let q=gitdock_core::pb::OrdinaryBranchPrepare{tree_id:v.tree_id.clone(),name:"topic".into(),target_oid:v.head_oid.clone(),backup_path:vault.path().join("absent.gda").to_string_lossy().into_owned(),vault_path:vault.path().to_string_lossy().into_owned(),explicit_backup_and_vault:true,create_only:true,..Default::default()};
+        let Reply::Failure(f)=c.call(Action::OrdinaryBranchPrepare(q))else{panic!("unsupported platform must refuse")};
+        assert_eq!(f.code,ErrorCode::Unsupported as i32);assert_unchanged(&before,root);assert_eq!(std::fs::read_dir(vault.path()).unwrap().count(),0);
+    }
+}
+
 
 #[path = "protocol/ordinary_restore.rs"]
 mod ordinary_restore;
@@ -2559,3 +2576,14 @@ mod ordinary_two_layer;
 #[cfg(target_os="linux")]
 #[path="protocol/ordinary_ignore_create.rs"]
 mod ordinary_ignore_create;
+
+#[path="protocol/binary_conflict_preview.rs"]
+mod binary_conflict_preview;
+
+#[path="protocol/text_conflict_preview.rs"]
+mod text_conflict_preview;
+#[path="protocol/reset_readback.rs"]
+mod reset_readback;
+#[cfg(unix)]
+#[path="protocol/rebase_completion.rs"]
+mod rebase_completion;

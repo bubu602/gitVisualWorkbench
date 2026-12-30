@@ -2,7 +2,7 @@
 // may create and subsequently move one non-current local ref. No tracking,
 // reflog history, checkout, ordinary Open path or arbitrary target.
 use super::*;
-use crate::{branch_create as br,first_commit_cli::PreparedBranchRefs};
+use crate::{branch_create as br,first_commit_cli::{PreparedBranchRefs,RefLogSnapshot}};
 fn leaf_name(s:&str)->bool{s.len()<=80&&!s.is_empty()&&!s.eq_ignore_ascii_case("main")&&!s.eq_ignore_ascii_case("HEAD")&&
     !s.starts_with('.')&&!s.starts_with('-')&&!s.ends_with('.')&&!s.contains("..")&&!s.to_ascii_lowercase().ends_with(".lock")&&
     s.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.".contains(&b))}
@@ -14,7 +14,7 @@ fn no_branch_locks(s:&Source)->Result<()>{
     }Ok(())
 }
 fn observe_branches(n:&Native,s:&Source,c:&Cancel)->Result<(Image,Contents)>{
-    s.check()?;let g=s.root.join(".git");let index_before=regular(&g.join("index"),1024*1024)?;
+    s.check()?;let logs=RefLogSnapshot::read(&s.root).map_err(map)?;let g=s.root.join(".git");let index_before=regular(&g.join("index"),1024*1024)?;
     let row=n.run(&s.root,&["ls-files","--stage","-z"],None,c)?;let text=std::str::from_utf8(row.strip_suffix(b"\0").ok_or_else(unverified)?).map_err(|_|unverified())?;
     let fields=text.split_whitespace().collect::<Vec<_>>();if fields.len()!=4||fields[0]!="100644"||fields[2]!="0"||fields[3]!=FILE{return Err(unverified());}
     let index_oid=fields[1];let len=if s.format==ObjectFormat::Sha1{40}else{64};
@@ -31,14 +31,14 @@ fn observe_branches(n:&Native,s:&Source,c:&Cancel)->Result<(Image,Contents)>{
     if !(1..=2).contains(&rows.len()){return Err(unverified());}
     let head=rows.iter().find(|r|r.name==b"refs/heads/main").ok_or_else(unverified)?.oid.clone();
     if rows.iter().any(|r|r.oid!=head){return Err(unverified());}
-    let oid=std::str::from_utf8(&head).map_err(|_|unverified())?;let commit=stamp(n,&s.root,oid,c)?;
+    let oid=std::str::from_utf8(&head).map_err(|_|unverified())?;if !logs.valid_tip(oid){return Err(unverified());}let commit=stamp(n,&s.root,oid,c)?;
     let catalog=Manifest{version:1,object_format:s.format as i32,platform:Platform::Unix as i32,head_oid:head.clone(),target_oid:head,
         head_ref:b"refs/heads/main".to_vec(),refs:rows,index:vec![IndexEntry{path_key:FILE.as_bytes().to_vec(),mode:0o100644,oid:index_oid.as_bytes().to_vec(),blob:Some(content(&staged))}],
         worktree:vec![WorktreeEntry{path_key:FILE.as_bytes().to_vec(),kind:EntryKind::Regular as i32,mode:0o644,content:Some(content(&live))}],..Default::default()};
     if fs::symlink_metadata(s.root.join(FILE)).map_err(|_|unverified())?.mode()&0o777!=0o644{return Err(unverified());}
-    s.check()?;if regular(&g.join("index"),1024*1024)?!=index_before||regular(&s.root.join(FILE),MAX_TEXT as u64)?!=live{return Err(unverified());}
+    s.check()?;logs.same(&s.root).map_err(map)?;if regular(&g.join("index"),1024*1024)?!=index_before||regular(&s.root.join(FILE),MAX_TEXT as u64)?!=live{return Err(unverified());}
     let contents=BTreeMap::from([(key(&staged).0.to_vec(),staged),(key(&live).0.to_vec(),live)]);
-    Ok((Image{repository:s.repository,tree:s.tree,safeguards:s.config,index_image:key(&index_before),catalog,commit:Some(commit)},contents))
+    Ok((Image{repository:s.repository,tree:s.tree,safeguards:key(&[s.config.0,logs.seal()].concat()),index_image:key(&index_before),catalog,commit:Some(commit)},contents))
 }
 fn observation(n:&Native,s:&Source,c:&Cancel)->Result<br::Observation>{let i=observe_branches(n,s,c)?.0;let target=i.commit.clone().ok_or_else(unverified)?;Ok(br::Observation{image:i,target})}
 struct BranchDestination<'a>{inner:Destination<'a>,bundle:fs::File,path:PathBuf}
@@ -153,7 +153,13 @@ impl BranchSession{
         if q.rename{
             let (created,receipt)=branch_anchor(&root,&e,&c)?;let o=observation(&n,&e.source,&c)?;
             if !receipt.matches_completed(&o).map_err(map)?||initial.catalog.refs.len()!=2{return Err(unverified());}anchors.push(created);
-        }else if !born_receipt.matches_completed(&initial).map_err(map)?||initial.catalog.refs.len()!=1{return Err(unverified());}
+        }else{
+            // Previous owned born receipt predates this branch-only log seal.
+            // Check its exact original image, then use the new separately
+            // observed HEAD/main log binding for all branch transactions.
+            let born_image=Image{repository:initial.repository,tree:initial.tree,safeguards:e.source.config,index_image:initial.index_image,catalog:initial.catalog.clone(),commit:initial.commit.clone()};
+            if !born_receipt.matches_completed(&born_image).map_err(map)?||initial.catalog.refs.len()!=1{return Err(unverified());}
+        }
         let review=if q.rename{br::Review::prepare_rename(&initial,&q.old_name,&q.new_name,target.clone())}else{br::Review::prepare(&initial,&q.new_name,target.clone())}.map_err(map)?;
         let plan=review.receipt().plan_key();let (v,d,enroll)=names(q.rename);let vault=root.join(v);make_dir(&vault)?;let dest=root.join(d);
         let path=vault.join("source.bundle");let p=path.to_str().ok_or_else(unverified)?;
