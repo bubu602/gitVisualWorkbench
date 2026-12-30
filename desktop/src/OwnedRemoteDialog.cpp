@@ -120,7 +120,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
                  (absent&&v.native_read_verified()&&v.observed_oid().empty())||
                  (unknown&&!v.native_read_verified()&&v.observed_oid().empty()));
             if(!valid){verifiedTransfer=false;status->setText(tr("远程查询证据不一致；保持未知，不重放。"));refresh();return;}
-            if(!match)verifiedTransfer=false;lastResult=v;
+            if(!match)verifiedTransfer=false;lastResult=v;if(audit)audit->ownedRemoteResultObserved(v);
             const auto decision=match?tr("目标实际指向期望提交。可另行核验已有任务收据，再进入上游核对；不再次发送。"):
                 changed?tr("目标实际已变化。请返回差异复核，不覆盖推送。"):
                 absent?tr("已明确核实目标引用不存在。返回发布复核，不自动重新发送。"):
@@ -137,6 +137,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
                 v.sanitized_rejection()=="non-fast-forward"&&v.new_branch_preview()=="refs/heads/gitdock-review"&&v.new_branch_absent_verified()&&v.enrolled_source_unchanged()&&
                 v.enrolled_receiver_unchanged()&&v.task_unchanged()&&!v.external_policy_verified()&&!v.remote_write_performed()&&!v.network_used();
             if(!valid){lastResult.reset();verifiedTransfer=false;status->setText(tr("差异及保护复核证据不一致；未授权任何写入。"));refresh();return;}
+            if(audit)audit->ownedRemotePolicyObserved(v);
             status->setText(tr("实际登记目标的历史差异：远端独有 %1，本地候选独有 %2。当前直接发布非快进。\n期望：%3\n观测：%4\n实际独立临时接收库的生成禁止非快进规则拒绝：non-fast-forward。\n这不是目标服务器的保护规则证明。原登记源、远端与任务均未变更。\n替代分支预览：refs/heads/gitdock-review（实际登记目标当前不存在）；未创建、未切换、未发送。")
                 .arg(v.remote_only_commits()).arg(v.candidate_only_commits()).arg(QString::fromStdString(v.expected_oid()),QString::fromStdString(v.observed_remote_oid())));
         }else if((finished==Confirm||finished==Recover)&&r.has_owned_remote_status()){

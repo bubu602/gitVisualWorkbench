@@ -58,13 +58,13 @@ QString storageComponentRelation(int kind){
 }
 }
 void MainWindow::queryStorageCapability(){
-    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();bool ok=false;const auto names=storageComponentNames();
+    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();const auto gen=generation_;bool ok=false;const auto names=storageComponentNames();
     const auto selected=QInputDialog::getItem(this,tr("选择传输组件诊断"),tr("前四项及 HTTP/受限登录仅展开既有任务；服务状态可观察选定本机 TCP 端口，不识别服务归属。不启动服务、连接远端或推断服务器历史。"),names,0,false,&ok);
     const int i=names.indexOf(selected);
-    if(!ok||i<0||!hasRepo_||active_||repo_.tree_id()!=tree)return;
-    if(i<4||i==6||i==7){const auto gen=generation_;core_.taskAudit().showTransferDiagnostic(this,i+1,[this](const QString &workspace,const QString &plan){
+    if(!ok||i<0||!hasRepo_||active_||repo_.tree_id()!=tree||generation_!=gen)return;
+    if(i<4||i==6||i==7){core_.taskAudit().showTransferDiagnostic(this,i+1,[this](const QString &workspace,const QString &plan){
         showOwnedRemoteDialog(this,gitPath_,&core_.taskAudit(),workspace,plan,true);
-    },[this,tree,gen]{if(hasRepo_&&!active_&&repo_.tree_id()==tree&&generation_==gen)openConnectionSecurity();});return;}
+    },[this,tree,gen]{if(hasRepo_&&!active_&&repo_.tree_id()==tree&&generation_==gen)openConnectionSecurity();},[this,tree,gen]{return hasRepo_&&!active_&&repo_.tree_id()==tree&&generation_==gen;});return;}
     uint port=0;if(i==5){
         // A named native widget form exposes the same actual integer control
         // and explicit OK on all platforms; do not rely on QInputDialog's
@@ -86,14 +86,14 @@ void MainWindow::queryStorageCapability(){
 }
 // GD-142–146/148–150: only observed local support; no invented runtime.
 void MainWindow::showStorageCapability(const gitdock::v1::StorageCapability &cap){
-    const int kind=int(cap.kind());const auto names=storageComponentNames();if(kind<1||kind>names.size())return;
+    const int kind=int(cap.kind());const auto gen=generation_;const auto names=storageComponentNames();if(kind<1||kind>names.size())return;
     QDialog dialog(this);dialog.setWindowTitle(names[kind-1]+tr("（组件诊断）"));dialog.resize(860,460);
-    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("存储与传输 / 只读组件诊断"),"section"));
+    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(names[kind-1]+tr(" / 只读组件诊断"),"section"));
     auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,3);auto *l=column(left);
     l->addWidget(label(tr("调用记录"),"section"));auto *history=label(cap.history_collected()?tr("已采集记录"):tr("未采集上层传输/服务器/登录会话记录；不能判断远端运行、停止、身份、监听端口或真实阶段。"));
     history->setObjectName("storageCapabilityHistory");l->addWidget(history);
     l->addWidget(label(tr("组件关系（说明，不执行）：%1").arg(storageComponentRelation(kind))));
-    l->addWidget(label(tr("不执行内部传输工具，不重新连接或改变远端，不启动进程，不开放服务端口。")));l->addStretch();
+    l->addWidget(label(tr("不执行内部传输工具，不重新连接或改变远端，不启动进程，不开放服务端口。")));auto *nonBusiness=label(tr("此记录仅表示本机组件能力观察（非业务任务），不表示远程服务已执行。"));nonBusiness->setObjectName("storageCapabilityNonBusiness");l->addWidget(nonBusiness);l->addStretch();
     auto *right=new QWidget;body->addWidget(right,2);auto *r=column(right);r->addWidget(label(tr("本机观察"),"section"));
     r->addWidget(label(tr("Git：%1").arg(qs(cap.git_version()))));
     auto *status=label(tr("组件：%1\n%2").arg(qs(cap.command()),!cap.checked()?tr("未检测"):cap.command_present()?tr("已在本机 Git 命令清单中检测到；不等于服务已部署"):tr("未在本机 Git 命令清单中检测到；服务状态未知")));
@@ -112,7 +112,7 @@ void MainWindow::showStorageCapability(const gitdock::v1::StorageCapability &cap
     enum Next{None,Again,Local,Archive};Next next=None;
     connect(archive,&QPushButton::clicked,&dialog,[&]{next=Archive;dialog.accept();});
     connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(again,&QPushButton::clicked,&dialog,[&]{next=Again;dialog.accept();});connect(local,&QPushButton::clicked,&dialog,[&]{next=Local;dialog.accept();});
-    dialog.exec();if(!hasRepo_||active_||repo_.tree_id()!=cap.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    dialog.exec();if(!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=cap.tree_id()||pages_->currentWidget()!=historyPage_)return;
     if(next==Again)queryStorageCapability();
     if(next==Archive)prepareSnapshotExport(false);
     if(next==Local){gitdock::v1::Request q;q.mutable_remote_config()->set_tree_id(cap.tree_id());queue({Kind::RemoteConfig,std::move(q)});}

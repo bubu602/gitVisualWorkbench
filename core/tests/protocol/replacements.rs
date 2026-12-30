@@ -42,22 +42,46 @@ fn actual_first_replacement_private_ref_readback_raw_objects_source_unchanged_bo
         let blob=String::from_utf8(git(dir,&["rev-parse","HEAD:a"])).unwrap().trim().to_owned();
         std::fs::write(dir.join("a"),b"live distinct\n").unwrap();
         let mut c=Client::in_temp(cache.path());c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
-        let request=|a:&str,b:&str,approve|Action::ReplacementPrivate(ReplacementPrivateQuery{tree_id:repo.tree_id.clone(),original_oid:a.into(),replacement_oid:b.into(),explicitly_private_only:approve});
+        let request=|a:&str,b:&str,approve|Action::ReplacementPrivate(ReplacementPrivateQuery{tree_id:repo.tree_id.clone(),original_oid:a.into(),replacement_oid:b.into(),explicitly_private_only:approve,prepare_only:true,expected_plan_id:vec![]});
         let before=snapshot(dir);
         assert!(matches!(c.call(request(&old,&new,false)),Reply::Failure(_)));assert_eq!(before,snapshot(dir));
         assert!(matches!(c.call(request(&old[..7],&new,true)),Reply::Failure(_)));assert_eq!(before,snapshot(dir));
         let reply=c.call(request(&old,&new,true));
         if !pinned{assert!(matches!(reply,Reply::Failure(_)));assert_eq!(before,snapshot(dir));continue;}
-        let Reply::ReplacementPrivate(v)=reply else{panic!("native private replacement {reply:?}")};
+        let Reply::ReplacementPrivate(plan)=reply else{panic!("native private replacement prepare {reply:?}")};
+        assert_eq!(plan.status,"private_ready");assert!(plan.plan_id.len()==32&&!plan.one_shot_consumed&&!plan.private_native_ref_verified&&plan.source_unchanged);assert_eq!(before,snapshot(dir));
+        let confirm=|plan:&gitdock_core::pb::ReplacementPrivateResult|Action::ReplacementPrivate(ReplacementPrivateQuery{prepare_only:false,expected_plan_id:plan.plan_id.clone(),..plan.selection.clone().unwrap()});
+        // Submit two physical frames immediately; exactly one native private
+        // result, second must be BUSY/stale and cannot launch another replace.
+        let first=c.send(confirm(&plan));let second=c.send(confirm(&plan));
+        let mut v=None;let mut rejected=0;
+        for _ in 0..2{let response=c.receive();match (response.request_id,response.result.unwrap()){
+            (id,Reply::ReplacementPrivate(value)) if id==first=>v=Some(value),
+            (id,Reply::Failure(f)) if id==second&&matches!(ErrorCode::try_from(f.code).ok(),Some(ErrorCode::Busy|ErrorCode::StaleContext))=>rejected+=1,
+            other=>panic!("rapid duplicate outcome {other:?}"),
+        }}
+        assert_eq!(rejected,1);let v=v.expect("one actual native private receipt");
+        assert_eq!(v.plan_id,plan.plan_id);assert!(v.one_shot_consumed);
         assert_eq!(v.status,"private_only");assert!(v.source_unchanged&&v.original_objects_verified&&v.private_native_ref_verified&&!v.source_execution_allowed&&!v.cycle_risk);
         assert_eq!((&*v.original_type,&*v.replacement_type),("commit","commit"));assert_eq!(v.private_ref,format!("refs/replace/{old}"));assert_eq!(v.private_ref_target,new);
         for (id,digest,size) in [(&old,&v.original_raw_sha256,v.original_bytes),(&new,&v.replacement_raw_sha256,v.replacement_bytes)]{
             let bytes=git(dir,&["--no-replace-objects","cat-file","commit",id]);assert_eq!(*digest,format!("{:x}",Sha256::digest(&bytes)));assert_eq!(size,bytes.len() as u64);
         }
         assert_eq!(before,snapshot(dir));assert_eq!(v.source_snapshot_sha256.len(),64);
-        // Duplicate preview can safely allocate an independent private cache;
-        // neither repetition ever publishes a source task or reference.
-        let Reply::ReplacementPrivate(repeat)=c.call(request(&old,&new,true))else{panic!("repeat private")};assert_eq!(repeat,v);assert_eq!(before,snapshot(dir));
+        assert!(matches!(c.call(confirm(&plan)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_eq!(before,snapshot(dir));
+        let Reply::ReplacementPrivate(forged)=c.call(request(&old,&new,true))else{panic!("fresh prep")};
+        assert_ne!(forged.plan_id,plan.plan_id);
+        let Action::ReplacementPrivate(mut bad)=confirm(&forged)else{unreachable!()};bad.expected_plan_id=vec![0;32];
+        assert!(matches!(c.call(Action::ReplacementPrivate(bad)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(confirm(&forged)),Reply::Failure(_)));
+        let Reply::ReplacementPrivate(cancel)=c.call(request(&old,&new,true))else{panic!("cancel prep")};let id=c.id;
+        assert!(matches!(c.call(Action::Cancel(Cancel{target_request_id:id})),Reply::Cancel(v) if v.accepted));
+        assert!(matches!(c.call(confirm(&cancel)),Reply::Failure(_)));
+        let Reply::ReplacementPrivate(stale)=c.call(request(&old,&new,true))else{panic!("stale prep")};
+        std::fs::write(dir.join("a"),b"external fixture edit\n").unwrap();let changed=snapshot(dir);
+        assert!(matches!(c.call(confirm(&stale)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_eq!(changed,snapshot(dir));
+        assert!(matches!(c.call(confirm(&stale)),Reply::Failure(_)));
+        std::fs::write(dir.join("a"),b"live distinct\n").unwrap();assert_eq!(before,snapshot(dir));
         let Reply::ReplacementPrivate(mismatch)=c.call(request(&old,&blob,true))else{panic!("type mismatch")};
         assert_eq!(mismatch.status,"type_mismatch");assert_eq!((&*mismatch.original_type,&*mismatch.replacement_type),("commit","blob"));assert!(mismatch.original_objects_verified&&!mismatch.private_native_ref_verified&&!mismatch.source_execution_allowed);assert_eq!(before,snapshot(dir));
         let Reply::ReplacementPrivate(missing)=c.call(request(&old,&"1".repeat(old.len()),true))else{panic!("missing")};assert_eq!(missing.status,"missing");assert!(!missing.original_objects_verified&&!missing.private_native_ref_verified);assert_eq!(before,snapshot(dir));

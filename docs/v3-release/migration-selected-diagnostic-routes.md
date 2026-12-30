@@ -10,3 +10,25 @@ Reference: original acceptance.csv and atlas physical pages 195, 196, 198, 199, 
 - GD163: no verified existing project address is available, external server config not queried or guessed. Explicit GD162 route retains actual project and HEAD through existing loopback-only momentary port preflight.
 
 Source tests exercise actual two branches with different OIDs, direct CVS settings and local module mapping, explicit invalid/equal and valid rebase selection, actual current history and fixed file route, cancel from original page, and same-project loopback result. Existing CVS bridge duplicate/malformed and other migration tests are preserved. All are source-only until exact linked native execution; no installed evidence, production migration, external tool invocation, server/remote reachability or original full-case promotion.
+
+### GD163 direct configured local browsing address
+
+The explicit GitDock-specific repository configuration key is
+`gitdock.webViewUrl`. It is a browsing-address observation only, not Gitweb's
+server configuration and not a remote clone URL. GitDock does not set this
+key in this workflow. The selected GD163 diagnostic reads only that fixed
+direct local key, checks the same bounded source observation twice, and
+shows a simple credential-free HTTP(S) address with normalized scheme, host
+and optional port. Query strings, user information, fragments, encoded or
+unsupported path syntax and suspected credentials are not displayed. Multiple
+values are ambiguous; no value in the verified direct config is explicitly
+unconfigured; inaccessible/locked/changed direct config remains unknown.
+Included and server configuration are never expanded or queried. No address
+is derived from remotes, the project name or a guessed public host.
+
+The only next actions are the existing same-project GD162 explicit loopback
+port preflight and the existing repository-filtered task/audit list. Closing
+the diagnostic or opening the log performs no business operation, tool launch,
+browser navigation, service startup or remote transfer. Observation records
+are labeled non-business diagnostics. Native availability and complete formal
+screen acceptance still require actual CI and installed-product evidence.

@@ -45,6 +45,9 @@ fn private_bundle_zip_and_worktree_registration_actual_both_formats(){
         assert_eq!(v.status,"private_registered_no_checkout");assert_eq!(v.oid,head);assert!(v.locked&&v.private_only);
         let Reply::WorktreeAddReview(v)=c.call(wt("main",false))else{panic!("occupied")};assert_eq!(v.status,"current_branch_occupied");
         let Reply::WorktreeAddReview(v)=c.call(wt("other",true))else{panic!("exists")};assert_eq!(v.status,"branch_exists");
+        let cap=c.call(Action::StorageCapability(gitdock_core::pb::StorageCapabilityQuery{tree_id:repo.tree_id.clone(),kind:gitdock_core::pb::StorageComponentKind::UploadArchive as i32,listener_port:0}));
+        let Reply::StorageCapability(cap)=cap else{panic!("actual local-only archive capability diagnostic")};
+        assert_eq!(cap.tree_id,repo.tree_id);assert_eq!(cap.command,"upload-archive");assert!(cap.checked&&!cap.history_collected);assert_eq!(cap.listener_port,0);assert!(!cap.ipv4_observed&&!cap.ipv6_observed);assert_eq!((cap.ipv4_listening,cap.ipv6_listening),(0,0));assert_eq!(before,snapshot(root));
         let export=|mode:&str,name:&str|SnapshotExportQuery{tree_id:repo.tree_id.clone(),mode:mode.into(),file_name:name.into(),confirm_private:true,..Default::default()};
         let Reply::SnapshotExport(v)=c.call(Action::SnapshotExport(SnapshotExportQuery{revision:"refs/tags/v1".into(),prefix:"export/".into(),..export("zip","out.zip")}))else{panic!("private ZIP")};
         assert!(v.verified&&v.private_only);assert_eq!(v.resolved_oid,head);assert_eq!(v.archive_paths,["export/","export/a"]);

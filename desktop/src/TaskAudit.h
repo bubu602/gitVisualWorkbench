@@ -28,6 +28,8 @@ public:
     // validated native status arrives; no raw outputs or replay credentials.
     void ownedRemoteSubmitted(const QString &workspace,const QString &plan,const QString &candidate);
     void ownedRemoteObserved(const gitdock::v1::OwnedRemoteStatus &);
+    void ownedRemoteResultObserved(const gitdock::v1::OwnedRemoteResultObservation &);
+    void ownedRemotePolicyObserved(const gitdock::v1::OwnedProtectedReviewObservation &);
     QVector<OwnedRemoteRecord> ownedRemoteRecords() const;
     bool ownedRetentionEnabled() const;
     bool setOwnedRetention(bool);
@@ -43,29 +45,34 @@ public:
     QString currentRepository() const{return repository_;}
     QString currentTree() const{return tree_;}
     void showDialog(QWidget *parent,const std::function<void()> &recheck,
-                    const std::function<void(const QString &,const QString &)> &ownedRecheck={});
+                    const std::function<void(const QString &,const QString &)> &ownedRecheck={},const Record *selectedTask=nullptr,const std::function<bool()> &currentScope={});
     // GD142–145: retained exact task records only. These views never submit IPC;
     // a separately chosen owned recovery route remains read-only.
     void showTransferDiagnostic(QWidget *parent,int kind,
                     const std::function<void(const QString &,const QString &)> &ownedRecheck={},
-                    const std::function<void()> &authSettings={});
+                    const std::function<void()> &authSettings={},const std::function<bool()> &currentScope={},const QString &selectedTaskId={});
     static QString actionName(int);
     static QString stateName(int);
     static QString redacted(const Record &);
 private:
     QVector<Record> current_;
     QVector<OwnedRemoteRecord> ownedCurrent_;
+    // Session-only independently validated evidence for an existing task.
+    // These are never stored in QSettings or treated as transport authority.
+    struct OwnedDiagnosticEvidence {qint64 task=0,sequence=0,queried=0;int state=0;QString observed;bool privateRejected=false;quint32 remoteOnly=0,candidateOnly=0;};
+    QHash<QString,OwnedDiagnosticEvidence> ownedDiagnostics_;
     void persistOwned(const OwnedRemoteRecord &);
     void showOwnedDialog(QWidget *,const std::function<void(const QString &,const QString &)> &,int component=0);
     QHash<quint64,QString> pending_;
     // Fetch result bytes are bounded verified observation metadata, current
     // session only. Never retain the request, challenge, remote name or OIDs.
-    QHash<QString,quint64> verifiedFetchBytes_;
+    struct FetchObservation { quint64 packBytes=0; quint32 added=0,removed=0,modified=0,unchanged=0; QString format; };
+    QHash<QString,FetchObservation> verifiedFetchObservations_;
     QHash<quint64,QString> fetchSelectionDigest_;
-    struct AuthObservation { int direction=0,exitCode=0; quint32 httpStatus=0,requests=0; QString transport; };
+    struct AuthObservation { int direction=0,exitCode=0; quint32 httpStatus=0,requests=0; QString transport,repository,tree; quint64 request=0,generation=0; };
     QHash<quint64,QString> authSelectionDigest_;
     QHash<QString,AuthObservation> authObservations_;
-    void showAuthTransferDiagnostic(QWidget *,int,const std::function<void()> &);
+    void showAuthTransferDiagnostic(QWidget *,int,const std::function<void()> &,const std::function<bool()> &);
     // Exact echoed selection binding; memory only, never included in a Record.
     QHash<quint64,QString> sameTipQueryDigest_,conflictQueryDigest_;
     QHash<quint64,int> auditedUnbornPhase_; // exact phase only, never request contents

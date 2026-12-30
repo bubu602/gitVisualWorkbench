@@ -668,7 +668,7 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
             Box::pin(git.unwrap().ref_name_check(&ctx.unwrap(), &q, cancel)).await.map(Reply::RefNameCheck)
         }
         Some(Action::ReplacementPrivate(q)) if git.is_some() && ctx.is_some() => {
-            Box::pin(git.unwrap().replacement_private(&ctx.unwrap(),&q,cancel)).await.map(Reply::ReplacementPrivate)
+            let mut c=ctx.unwrap();Box::pin(git.unwrap().replacement_private(&mut c,&q,r.generation,cancel)).await.map(|v|{update=Update::Repository(c);Reply::ReplacementPrivate(v)})
         }
         Some(Action::Replacements(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().replacements(&ctx.unwrap(), &q, cancel)).await.map(Reply::Replacements)
@@ -1204,7 +1204,7 @@ async fn main() -> std::io::Result<()> {
                     let retired=scoped_receipt_request_id==Some(c.target_request_id);
                     if retired{
                         scoped_receipt_request_id=None;
-                        if let Some(ctx)=ctx.as_mut(){ctx.discard_static_export();ctx.discard_storage_pack_export();ctx.discard_storage_stream_export();ctx.discard_ordinary_receiver_import();ctx.discard_ordinary_local_publish();ctx.discard_ordinary_association();ctx.discard_selected_live_hash();ctx.discard_ordinary_upstream();}
+                        if let Some(ctx)=ctx.as_mut(){ctx.discard_replacement_offer();ctx.discard_static_export();ctx.discard_storage_pack_export();ctx.discard_storage_stream_export();ctx.discard_ordinary_receiver_import();ctx.discard_ordinary_local_publish();ctx.discard_ordinary_association();ctx.discard_selected_live_hash();ctx.discard_ordinary_upstream();}
                     }
                     let accepted = retired||active.as_ref().is_some_and(|a| {
                         a.id == c.target_request_id && a.cancel.send(true).is_ok()
@@ -1289,7 +1289,11 @@ async fn main() -> std::io::Result<()> {
                 if !matches!(&r.action,Some(Action::OrdinaryTagDetachConfirm(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_tag_detach();}}
                 if !matches!(&r.action,Some(Action::OrdinarySameTipSwitchConfirm(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_same_tip_switch();}}
                 if !matches!(&r.action,Some(Action::OrdinaryIgnoreCreateConfirm(_)))&&!matches!(audited_unborn_action(r.action.as_ref()),Some(AuditedUnbornAction::IgnoreConfirm(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_ignore_create();}}
+                if !matches!(&r.action,Some(Action::ReplacementPrivate(q)) if !q.prepare_only){if let Some(c)=ctx.as_mut(){c.discard_replacement_offer();}}
                 let mut worker_ctx = ctx.clone();
+                // Retire one-shot private replacement consent before worker
+                // launch, even if confirmation fails or is canceled.
+                if let Some(c)=ctx.as_mut(){c.discard_replacement_offer();}
                 if matches!(&r.action,Some(Action::OrdinaryMoveRecheck(_))){if let Some(c)=ctx.as_mut(){c.discard_ordinary_move();}}
                 // One-shot static ZIP offer; any subsequent query or failed
                 // confirmation retires the original before dispatch.
@@ -1364,7 +1368,7 @@ async fn main() -> std::io::Result<()> {
                 let retire_conflict_index_on_cancel=matches!(&r.action,Some(Action::OrdinaryConflictIndexBackup(_)|Action::OrdinaryManualConflictBackup(_)));
                 let retire_file_delete_on_cancel=matches!(&r.action,Some(Action::OrdinaryFileDeleteBackup(_)));
                 let retire_lines_on_cancel=matches!(&r.action,Some(Action::OrdinaryUnstageLinesBackup(_)));
-                let scoped_read_selection=matches!(&r.action,Some(Action::StorageStream(_)|Action::StoragePack(_)|Action::StorageIndex(_)|Action::StorageStaticInfo(_)|Action::OrdinaryReceiverImportPrepare(_)|Action::OrdinaryLocalPublishPrepare(_)|Action::OrdinaryAssociationPrepare(_)|Action::OrdinaryAssociationRead(_)|Action::OrdinaryUpstreamPrepare(_)|Action::OrdinaryUpstreamRead(_)|Action::SelectedLiveHashPrepare(_)|Action::SelectedLiveHashRead(_)));
+                let scoped_read_selection=matches!(&r.action,Some(Action::ReplacementPrivate(q)) if q.prepare_only)||matches!(&r.action,Some(Action::StorageStream(_)|Action::StoragePack(_)|Action::StorageIndex(_)|Action::StorageStaticInfo(_)|Action::OrdinaryReceiverImportPrepare(_)|Action::OrdinaryLocalPublishPrepare(_)|Action::OrdinaryAssociationPrepare(_)|Action::OrdinaryAssociationRead(_)|Action::OrdinaryUpstreamPrepare(_)|Action::OrdinaryUpstreamRead(_)|Action::SelectedLiveHashPrepare(_)|Action::SelectedLiveHashRead(_)));
                 let worker = tokio::spawn(Box::pin(execute(r, git.clone(), worker_ctx, worker_workspace,worker_owned,worker_stage,worker_remote,worker_branch,worker_nav,worker_revert,worker_replay,worker_ordinary_first,worker_ordinary_born, receiver)));
                 active = Some(Active { id, mutation, scoped_read_selection, retire_untrack_on_cancel, retire_restore_on_cancel, retire_unstage_on_cancel, retire_stage_on_cancel, retire_clean_on_cancel, retire_file_delete_on_cancel, retire_conflict_index_on_cancel, retire_lines_on_cancel, cancel, worker });
             },
@@ -1396,6 +1400,7 @@ async fn main() -> std::io::Result<()> {
                 // Remember the exact completed prepare for explicit idle
                 // cancellation. Refused/unsupported plans have no receipt.
                 scoped_receipt_request_id=match completion.response.result.as_ref(){
+                    Some(Reply::ReplacementPrivate(p)) if p.status=="private_ready"&&p.plan_id.len()==32=>Some(a.id),
                     Some(Reply::StorageStaticInfo(p)) if p.export_plan_id.len()==32=>Some(a.id),
                     Some(Reply::StoragePack(p)) if p.export_plan_id.len()==32=>Some(a.id),
                     Some(Reply::StorageStream(p)) if p.export_plan_id.len()==32=>Some(a.id),

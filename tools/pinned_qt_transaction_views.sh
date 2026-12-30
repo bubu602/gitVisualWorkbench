@@ -75,7 +75,8 @@ timeout 1200 "$work/workspace_flow_test" \
   ordinaryUnstageLinesPinnedOrRefusedActualDialog ordinaryConflictIndexActualReadyStageOrRefusedDialog \
   ordinaryUnstagePinnedOrRefusedActualDialog ordinaryStagePublicationPinnedOrRefused \
   ordinaryFileDeletePrivateProofBackupRecheckCancel ordinaryCleanRealReviewChangedAndCancel \
-  ordinaryUntrackPinnedOrRefusedActualDialog ordinaryRestorePinnedOrRefusedActualDialog -o -,txt 2>&1 | tee "$out/qt-transaction-views.log"
+  ordinaryUntrackPinnedOrRefusedActualDialog ordinaryRestorePinnedOrRefusedActualDialog \
+  selectedLiveRemoteFetchPreviewRequiresSeparateConsentAndRealPack -o -,txt 2>&1 | tee "$out/qt-transaction-views.log"
 rc=${PIPESTATUS[0]}
 set -e
 # A skip or a zero-test false green is not a valid pinned source check.
@@ -85,7 +86,9 @@ if (( rc == 0 )); then
              'ordinaryStagePublicationPinnedOrRefused(sha1-new)' 'ordinaryStagePublicationPinnedOrRefused(sha256)' \
              'ordinaryStagePublicationPinnedOrRefused(sha256-new)' 'ordinaryFileDeletePrivateProofBackupRecheckCancel()' \
              'ordinaryCleanRealReviewChangedAndCancel()' 'ordinaryUntrackPinnedOrRefusedActualDialog()' \
-             'ordinaryRestorePinnedOrRefusedActualDialog()'; do
+             'ordinaryRestorePinnedOrRefusedActualDialog()' \
+             'selectedLiveRemoteFetchPreviewRequiresSeparateConsentAndRealPack(sha1)' \
+             'selectedLiveRemoteFetchPreviewRequiresSeparateConsentAndRealPack(sha256)'; do
     if ! grep -F "PASS   : WorkspaceFlowTest::$row" "$out/qt-transaction-views.log" >/dev/null; then rc=1; fi
   done
   if grep -E '^SKIP +:' "$out/qt-transaction-views.log" >/dev/null; then rc=1; fi
@@ -101,6 +104,11 @@ if (( rc == 0 )); then
       'GD-205-pinned-actual-whole-version-candidate--ordinaryConflictIndexActualReadyStageOrRefusedDialog' \
       'GD-205-pinned-actual-binary-index-readback--ordinaryConflictIndexActualReadyStageOrRefusedDialog'; do
     if ! test -s "$out/visual/$pair.png"; then rc=1; fi
+  done
+  for format in sha1 sha256; do
+    for name in GD-142-local-verified-pack GD-143-local-verified-receipt GD-144-server-unobservable GD-142-selected-task-existing-receipt GD-144-selected-task-server-unobservable; do
+      if ! test -s "$out/visual/$name--selectedLiveRemoteFetchPreviewRequiresSeparateConsentAndRealPack--$format.png"; then rc=1; fi
+    done
   done
   for format in sha1 sha1-new sha256 sha256-new; do
     for name in GD-022-pinned-actual-committed-row-selection GD-022-pinned-actual-committed-index-readback; do

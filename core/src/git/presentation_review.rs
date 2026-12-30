@@ -22,7 +22,7 @@ fn split_records(raw:&[u8],nul:bool)->Result<Vec<String>>{
 }
 #[derive(Default)]
 struct UrlParts{scheme:String,host:String,port:String,path:String,local:bool,hidden:bool}
-fn parse_host(authority:&str,allow_port:bool)->Result<(String,String,bool)>{
+pub(super) fn parse_host(authority:&str,allow_port:bool)->Result<(String,String,bool)>{
     let (hostport,hidden)=if let Some((_,host))=authority.rsplit_once('@'){(host,true)}else{(authority,false)};
     if hostport.is_empty(){return Err(invalid());}
     let (host,port)=if let Some(rest)=hostport.strip_prefix('['){

@@ -66,3 +66,31 @@ fn selected_remote_auth_one_shot_stale_config_head_and_redaction_both_formats(){
   c.close_cleanly();
  }
 }
+
+#[cfg(target_os="linux")]
+#[test]
+fn gd149_gd150_distinct_actual_local_client_tasks_without_external_session_both_formats(){
+    use gitdock_core::pb::{SelectedAuthPrepare,SelectedAuthRun,SelectedAuthDirection};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let p=d.path();git(p,&["commit","--allow-empty","-qm","base"]);
+        git(p,&["config","remote.origin.url","https://fetch-user:fixture-fetch-secret@fetch.invalid/private"]);
+        git(p,&["config","remote.origin.pushurl","http://push-user:fixture-push-secret@push.invalid/private?token=fixture-query-secret"]);
+        git(p,&["config","credential.helper","!echo forbidden > selected-helper-forbidden"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let mut observed=Vec::new();
+        for (direction,transport) in [(SelectedAuthDirection::Push as i32,"http"),(SelectedAuthDirection::Fetch as i32,"https")]{
+            let Reply::SelectedAuthPlan(plan)=c.call(Action::SelectedAuthPrepare(SelectedAuthPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),direction}))else{panic!("prepare")};
+            assert!(plan.local_diagnostic_eligible&&plan.production_auth_unknown);assert_eq!(plan.direct_transport,transport);
+            let run=SelectedAuthRun{tree_id:plan.tree_id.clone(),remote_name:plan.remote_name.clone(),direction,receipt_id:plan.receipt_id.clone(),explicitly_confirm_local:true};
+            let Reply::SelectedAuthObservation(v)=c.call(Action::SelectedAuthRun(run.clone()))else{panic!("actual observation")};
+            assert_eq!(v.tree_id,repo.tree_id);assert_eq!(v.direction,direction);assert_eq!(v.direct_transport,transport);assert_eq!(v.receipt_id,plan.receipt_id);assert_eq!(v.local_head_oid,repo.head_oid);
+            assert_eq!(v.http_status,401);assert_eq!(v.requests,1);assert_ne!(v.exit_code,0);
+            assert!(v.loopback_only&&v.production_auth_unknown&&v.source_identity_config_head_verified&&v.receipt_consumed);
+            assert!(!v.credentials_sent&&!v.automatic_retry&&!v.remote_write_performed);
+            let wire=v.encode_to_vec();for secret in ["fixture-fetch-secret","fixture-push-secret","fixture-query-secret","fetch.invalid","push.invalid","selected-helper-forbidden"]{assert!(!wire.windows(secret.len()).any(|w|w==secret.as_bytes()));}
+            assert!(matches!(c.call(Action::SelectedAuthRun(run)),Reply::Failure(_)));observed.push(v);
+        }
+        assert_ne!(observed[0].receipt_id,observed[1].receipt_id);assert_ne!(observed[0].direction,observed[1].direction);assert_ne!(observed[0].direct_transport,observed[1].direct_transport);
+        assert_unchanged(&before,p);assert!(!p.join("selected-helper-forbidden").exists());c.close_cleanly();
+    }
+}

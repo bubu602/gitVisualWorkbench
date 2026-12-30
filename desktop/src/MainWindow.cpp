@@ -2,6 +2,7 @@
 #include <QCryptographicHash>
 #include <QRegularExpression>
 #include <QFile>
+#include <QUrl>
 #include <QLocale>
 #include <QTextEdit>
 #include <QPlainTextEdit>
@@ -3630,31 +3631,40 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                 cl->addWidget(label(tr("首次映射 · 私有原生预演"),"section"));
                 auto *from=new QLineEdit(checks);from->setObjectName("replacementOriginalOid");from->setPlaceholderText(tr("原对象完整 ID"));from->setText(detailOid_);cl->addWidget(from);
                 auto *to=new QLineEdit(checks);to->setObjectName("replacementTargetOid");to->setPlaceholderText(tr("替代对象完整 ID"));cl->addWidget(to);
-                auto *privateOnly=new QCheckBox(tr("仅预演：复制对象到独立私有仓库，不创建来源引用"),checks);cl->addWidget(privateOnly);
-                auto *review=button(tr("核验类型并实际预演私有映射"));review->setObjectName("replacementPrivatePreview");cl->addWidget(review);
+                auto *privateOnly=new QCheckBox(tr("仅预演：复制对象到独立私有仓库，不创建来源引用"),checks);privateOnly->setObjectName("replacementPrivateConsent");cl->addWidget(privateOnly);
+                auto *review=button(tr("核验类型并准备私有映射"));review->setObjectName("replacementPrivatePreview");cl->addWidget(review);
                 const auto width=int(repo_.head_oid().size());const auto validId=[width](const QString &s){return (width==40||width==64)&&s.size()==width&&QRegularExpression(QStringLiteral("^[0-9a-f]+$")).match(s).hasMatch()&&s!=QString(width,'0');};
-                auto refresh=[&]{review->setEnabled(validId(from->text())&&validId(to->text())&&privateOnly->isChecked());};
+                bool submitted=false;auto refresh=[&]{review->setEnabled(!submitted&&validId(from->text())&&validId(to->text())&&privateOnly->isChecked());};
                 connect(from,&QLineEdit::textChanged,&dialog,[&]{refresh();});connect(to,&QLineEdit::textChanged,&dialog,[&]{refresh();});connect(privateOnly,&QCheckBox::toggled,&dialog,[&]{refresh();});refresh();
                 gitdock::v1::Request privateRequest;
-                connect(review,&QPushButton::clicked,&dialog,[&]{if(!review->isEnabled())return;auto *q=privateRequest.mutable_replacement_private();q->set_tree_id(repo_.tree_id());q->set_original_oid(from->text().toStdString());q->set_replacement_oid(to->text().toStdString());q->set_explicitly_private_only(true);dialog.accept();});
+                connect(review,&QPushButton::clicked,&dialog,[&]{if(submitted||!review->isEnabled())return;submitted=true;review->setEnabled(false);auto *q=privateRequest.mutable_replacement_private();q->set_tree_id(repo_.tree_id());q->set_original_oid(from->text().toStdString());q->set_replacement_oid(to->text().toStdString());q->set_explicitly_private_only(true);q->set_prepare_only(true);dialog.accept();});
                 cl->addStretch();split->addWidget(checks);split->setSizes({760,370});split->setStretchFactor(0,1);l->addWidget(split,1);
                 connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{const int i=table->currentRow();if(i<0||i>=v.rows_size()||table->selectedItems().isEmpty()){original->setText(tr("尚未选择映射"));replacement->setText(tr("尚未选择映射"));status->setText(tr("选择实际观察行后检查类型。"));return;}const auto &row=v.rows(i);original->setText(tr("原始对象：%1\n类型：%2").arg(qs(row.original()),qs(row.original_type())));replacement->setText(tr("替代对象：%1\n类型：%2").arg(qs(row.replacement()),qs(row.replacement_type())));status->setText(row.original_type().empty()||row.replacement_type().empty()?tr("对象缺失；不可写入。"):row.original_type()!=row.replacement_type()?tr("类型不匹配；不能默认应用。此处未验证循环风险。") :tr("已观察类型一致；已有映射，未验证覆盖、循环与引用影响。"));});
-                auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
-                if(privateRequest.has_replacement_private()&&privateRequest.replacement_private().tree_id()==repo_.tree_id())queue({Kind::ReplacementPrivate,std::move(privateRequest)});
+                auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);const auto selectionGeneration=generation_;dialog.exec();
+                if(hasRepo_&&!active_&&generation_==selectionGeneration&&pages_->currentWidget()==historyPage_&&privateRequest.has_replacement_private()&&privateRequest.replacement_private().tree_id()==repo_.tree_id())queue({Kind::ReplacementPrivate,std::move(privateRequest)});
             }
         }
         if(!responseMatched&&kind==Kind::ReplacementPrivate&&r.has_replacement_private()){
             const auto &v=r.replacement_private();const auto &q=finished.request.replacement_private();
-            if(v.has_selection()&&v.selection().tree_id()==repo_.tree_id()&&v.selection().tree_id()==q.tree_id()&&v.selection().original_oid()==q.original_oid()&&v.selection().replacement_oid()==q.replacement_oid()&&v.selection().explicitly_private_only()&&v.source_unchanged()&&!v.source_execution_allowed()&&v.source_snapshot_sha256().size()==64){
-                const bool positive=v.status()=="private_only"&&v.private_native_ref_verified()&&v.original_objects_verified()&&v.existing_mapping_count()==0&&!v.cycle_risk()&&v.original_type()==v.replacement_type()&&v.private_ref()=="refs/replace/"+q.original_oid()&&v.private_ref_target()==q.replacement_oid();
-                const bool refusal=(v.status()=="occupied"||v.status()=="cycle"||v.status()=="missing"||v.status()=="type_mismatch"||v.status()=="existing_mappings")&&!v.private_native_ref_verified()&&v.private_ref().empty()&&v.private_ref_target().empty();
-                if(positive||refusal){responseMatched=true;QDialog dialog(this);dialog.setWindowTitle(tr("对象替换 · 私有原生复核"));dialog.resize(820,520);auto *l=column(&dialog);
-                    const QString status=positive?tr("私有映射已实际创建并回读；来源仓库完全未变。"):v.status()=="occupied"?tr("已有选定映射；禁止覆盖。"):v.status()=="cycle"?tr("检测到循环风险；未创建映射。"):v.status()=="missing"?tr("对象缺失；未创建映射。"):v.status()=="type_mismatch"?tr("类型不一致；未创建映射。"):tr("已存在其他映射；仅支持首次私有预演。");
-                    l->addWidget(label(status,"title"));auto *proof=label(tr("原对象：%1\n原类型：%2 / %3 字节\n原始内容 SHA-256：%4\n替代对象：%5\n替代类型：%6 / %7 字节\n替代内容 SHA-256：%8\n现有映射：%9")
+            if(v.has_selection()&&v.selection().SerializeAsString()==q.SerializeAsString()&&q.tree_id()==repo_.tree_id()&&q.explicitly_private_only()&&v.source_unchanged()&&!v.source_execution_allowed()&&v.source_snapshot_sha256().size()==64){
+                const bool ready=q.prepare_only()&&q.expected_plan_id().empty()&&v.status()=="private_ready"&&v.plan_id().size()==32&&!v.one_shot_consumed()&&!v.private_native_ref_verified()&&v.private_ref().empty()&&v.private_ref_target().empty()&&v.original_objects_verified()&&v.existing_mapping_count()==0&&v.occupied_target_oid().empty()&&!v.cycle_risk()&&v.original_type()==v.replacement_type();
+                const bool positive=!q.prepare_only()&&q.expected_plan_id().size()==32&&v.plan_id()==q.expected_plan_id()&&v.one_shot_consumed()&&v.status()=="private_only"&&v.private_native_ref_verified()&&v.original_objects_verified()&&v.existing_mapping_count()==0&&!v.cycle_risk()&&v.original_type()==v.replacement_type()&&v.private_ref()=="refs/replace/"+q.original_oid()&&v.private_ref_target()==q.replacement_oid();
+                const bool refusal=q.prepare_only()&&v.plan_id().empty()&&!v.one_shot_consumed()&&(v.status()=="occupied"||v.status()=="cycle"||v.status()=="missing"||v.status()=="type_mismatch"||v.status()=="existing_mappings")&&!v.private_native_ref_verified()&&v.private_ref().empty()&&v.private_ref_target().empty();
+                if(ready||positive||refusal){responseMatched=true;if(cancellationRequested||pages_->currentWidget()!=historyPage_){if(ready)retireScopedReadReceipt(r.request_id());}else{QDialog dialog(this);dialog.setWindowTitle(tr("对象替换 · 私有原生复核"));dialog.resize(820,520);auto *l=column(&dialog);
+                    const QString status=ready?tr("来源范围与原始对象已核验；尚未创建私有映射。"):positive?tr("私有映射已实际创建并回读；来源仓库完全未变。"):v.status()=="occupied"?tr("已有选定映射；禁止覆盖。"):v.status()=="cycle"?tr("检测到循环风险；未创建映射。"):v.status()=="missing"?tr("对象缺失；未创建映射。"):v.status()=="type_mismatch"?tr("类型不一致；未创建映射。"):tr("已存在其他映射；仅支持首次私有预演。");
+                    auto *finding=label(status,"title");finding->setObjectName("replacementPrivateFinding");l->addWidget(finding);auto *proof=label(tr("原对象：%1\n原类型：%2 / %3 字节\n原始内容 SHA-256：%4\n替代对象：%5\n替代类型：%6 / %7 字节\n替代内容 SHA-256：%8\n现有映射：%9")
                         .arg(qs(q.original_oid()),qs(v.original_type())).arg(v.original_bytes()).arg(qs(v.original_raw_sha256()),qs(q.replacement_oid()),qs(v.replacement_type())).arg(v.replacement_bytes()).arg(qs(v.replacement_raw_sha256())).arg(v.existing_mapping_count()),"info");proof->setTextFormat(Qt::PlainText);proof->setWordWrap(true);l->addWidget(proof);
-                    auto *mapping=label(positive?tr("私有引用：%1\n目标：%2").arg(qs(v.private_ref()),qs(v.private_ref_target())):tr("已有目标：%1").arg(qs(v.occupied_target_oid())),"info");mapping->setTextFormat(Qt::PlainText);mapping->setWordWrap(true);l->addWidget(mapping);
-                    l->addWidget(label(tr("不会在来源仓库创建、覆盖或应用映射。私有仓库已释放；不能作为持久化执行计划。"),"info"));
-                    auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
+                    auto *mapping=label(ready?tr("待创建私有引用：%1\n目标：%2").arg(qs("refs/replace/"+q.original_oid()),qs(q.replacement_oid())):positive?tr("私有引用：%1\n目标：%2").arg(qs(v.private_ref()),qs(v.private_ref_target())):tr("已有目标：%1").arg(qs(v.occupied_target_oid())),"info");mapping->setTextFormat(Qt::PlainText);mapping->setWordWrap(true);l->addWidget(mapping);
+                    l->addWidget(label(ready?tr("仅一次确认；先核对相同来源快照，再在独立私有仓库创建。不会创建来源引用。"):tr("不会在来源仓库创建、覆盖或应用映射。私有仓库已释放；不能作为持久化执行计划。"),"info"));
+                    const auto gen=generation_;bool requested=false;
+                    if(ready){auto *go=button(tr("确认仅创建一次私有映射"));go->setObjectName("replacementPrivateConfirm");l->addWidget(go);connect(go,&QPushButton::clicked,&dialog,[&]{if(requested||!go->isEnabled())return;requested=true;go->setEnabled(false);dialog.accept();});}
+                    auto *close=button(ready?tr("取消"):tr("关闭"));close->setObjectName("replacementPrivateClose");l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
+                    if(ready){
+                        if(requested&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==q.tree_id()&&pages_->currentWidget()==historyPage_){gitdock::v1::Request req;auto *next=req.mutable_replacement_private();*next=q;next->set_prepare_only(false);next->set_expected_plan_id(v.plan_id());queue({Kind::ReplacementPrivate,std::move(req)});}
+                        else retireScopedReadReceipt(r.request_id());
+                    }
+                    }
+
                 }
             }
         }
@@ -7579,7 +7589,7 @@ void MainWindow::showLocalCollaboration(const gitdock::v1::CollaborationLocalRes
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);d.exec();
 }
 void MainWindow::prepareSnapshotExport(bool bundle){
-    if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);const auto tree=repo_.tree_id();QDialog d(this);
+    if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);const auto tree=repo_.tree_id();const auto gen=generation_;QDialog d(this);
     d.setWindowTitle(bundle?tr("离线仓库包"):tr("导出版本快照"));auto *l=column(&d);
     auto *revision=new QLineEdit(bundle?QStringLiteral("refs/heads/main"):QStringLiteral("HEAD"));revision->setObjectName("snapshotExportRevision");l->addWidget(revision);
     auto *all=new QCheckBox(tr("所有直接引用"));all->setVisible(bundle);all->setChecked(bundle);l->addWidget(all);revision->setEnabled(!bundle);connect(all,&QCheckBox::toggled,revision,[revision](bool v){revision->setEnabled(!v);});
@@ -7588,9 +7598,9 @@ void MainWindow::prepareSnapshotExport(bool bundle){
     auto *name=new QLineEdit(bundle?QStringLiteral("export.bundle"):QStringLiteral("export.zip"));name->setObjectName("snapshotExportName");l->addWidget(name);
     auto *confirm=new QCheckBox(tr("确认创建私有临时候选；不写用户路径、不覆盖文件、不包含本地额外文件"));confirm->setObjectName("snapshotExportConfirm");l->addWidget(confirm);
     l->addWidget(label(tr("实际原生 Git 输出，最多 4 MiB，独立回读校验。候选仅保留至关闭仓库。普通安装未开放向用户目录发布。")));
-    auto *run=button(tr("创建并校验私有候选"));run->setEnabled(false);l->addWidget(run);connect(confirm,&QCheckBox::toggled,run,&QPushButton::setEnabled);connect(run,&QPushButton::clicked,&d,&QDialog::accept);
+    auto *run=button(tr("创建并校验私有候选"));run->setObjectName("snapshotExportRun");run->setEnabled(false);l->addWidget(run);connect(confirm,&QCheckBox::toggled,run,&QPushButton::setEnabled);for(auto *field:{revision,from,prefix,name})connect(field,&QLineEdit::textChanged,&d,[confirm]{confirm->setChecked(false);});connect(all,&QCheckBox::toggled,&d,[confirm]{confirm->setChecked(false);});connect(run,&QPushButton::clicked,&d,&QDialog::accept);
     auto *cancel=button(tr("取消"));l->addWidget(cancel);connect(cancel,&QPushButton::clicked,&d,&QDialog::reject);cancel->setFocus();
-    if(d.exec()!=QDialog::Accepted||!confirm->isChecked()||!hasRepo_||active_||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
+    if(d.exec()!=QDialog::Accepted||!confirm->isChecked()||!hasRepo_||active_||repo_.tree_id()!=tree||generation_!=gen||pages_->currentWidget()!=historyPage_)return;
     gitdock::v1::Request r;auto *q=r.mutable_snapshot_export();q->set_tree_id(tree);q->set_mode(bundle?"bundle":"zip");q->set_file_name(utf8(name->text()));q->set_confirm_private(true);
     if(bundle&&all->isChecked())q->set_all_refs(true);else{q->set_revision(utf8(revision->text()));if(bundle)q->set_from_revision(utf8(from->text()));}
     if(!bundle)q->set_prefix(utf8(prefix->text()));queue({Kind::SnapshotExport,std::move(r)});

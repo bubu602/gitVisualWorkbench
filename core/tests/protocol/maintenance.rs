@@ -725,6 +725,29 @@ fn gd141_selected_real_stream_and_empty_target_identity_both_formats(){
     }
 }
 #[test]
+fn gd163_actual_direct_web_address_states_and_no_inferred_remote_both_formats(){
+    use gitdock_core::pb::{MigrationToolQuery,MigrationToolKind as T};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","fixture"]);
+        git(dir,&["config","--local","remote.origin.url","https://private-user:private-secret@example.invalid/clone"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=||Action::MigrationTool(MigrationToolQuery{tree_id:repo.tree_id.clone(),kind:T::Gitweb as i32});
+        let before=snapshot(dir);let Reply::MigrationTool(missing)=c.call(q())else{panic!("not configured")};
+        assert!(missing.web_config_observed);assert_eq!(missing.web_address_state,"not_configured");assert!(missing.web_address.is_empty()&&missing.web_host.is_empty());assert_unchanged(&before,dir);
+        git(dir,&["config","--local","gitdock.webViewUrl","https://EXAMPLE.invalid:8443/project/summary"]);
+        let configured=snapshot(dir);let Reply::MigrationTool(v)=c.call(q())else{panic!("explicit web address")};
+        assert!(v.web_config_observed&&!v.history_collected);assert_eq!(v.web_address_state,"configured");assert_eq!(v.web_address,"https://example.invalid:8443/project/summary");assert_eq!(v.web_scheme,"https");assert_eq!(v.web_host,"example.invalid");assert_eq!(v.web_port,"8443");assert_unchanged(&configured,dir);
+        git(dir,&["config","--local","gitdock.webViewUrl","https://private-user:private-secret@example.invalid/project?token=do-not-return"]);
+        let hidden_before=snapshot(dir);let Reply::MigrationTool(hidden)=c.call(q())else{panic!("hidden address")};
+        assert!(hidden.web_config_observed);assert_eq!(hidden.web_address_state,"hidden_or_invalid");assert!(hidden.web_address.is_empty()&&hidden.web_host.is_empty()&&hidden.web_scheme.is_empty()&&hidden.web_port.is_empty());
+        let raw=hidden.encode_to_vec();for secret in [b"private-secret".as_slice(),b"do-not-return".as_slice(),b"private-user".as_slice()]{assert!(!raw.windows(secret.len()).any(|w|w==secret));}assert_unchanged(&hidden_before,dir);
+        git(dir,&["config","--local","--add","gitdock.webViewUrl","https://another.invalid/project"]);
+        let duplicate_before=snapshot(dir);let Reply::MigrationTool(duplicate)=c.call(q())else{panic!("duplicate")};assert!(duplicate.web_config_observed);assert_eq!(duplicate.web_address_state,"ambiguous");assert!(duplicate.web_address.is_empty()&&duplicate.web_host.is_empty());assert_unchanged(&duplicate_before,dir);
+        let lock=dir.join(".git/config.lock");std::fs::write(&lock,b"external fixture lock").unwrap();let locked=snapshot(dir);let Reply::MigrationTool(unknown)=c.call(q())else{panic!("unknown locked config")};assert!(!unknown.web_config_observed);assert_eq!(unknown.web_address_state,"unknown");assert!(unknown.web_address.is_empty()&&unknown.web_host.is_empty());assert_unchanged(&locked,dir);
+    }
+}
+
+#[test]
 fn migration_bridge_and_tools_actual_capability_both_formats(){
     use gitdock_core::pb::{MigrationBridgeQuery,MigrationBridgeKind as B,MigrationSourceKind as S,MigrationToolQuery,MigrationToolKind as T};
     for fmt in ["sha1","sha256"]{

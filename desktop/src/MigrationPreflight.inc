@@ -253,6 +253,18 @@ void MainWindow::queryMigrationTool(){
 void MainWindow::showMigrationTool(const gitdock::v1::MigrationTool &tool){
     using namespace gitdock::v1;
     if(tool.history_collected()||tool.kind()<MIGRATION_TOOL_KIND_CVS_SERVER||tool.kind()>MIGRATION_TOOL_KIND_GITWEB)return;
+    const bool web=tool.kind()==MIGRATION_TOOL_KIND_GITWEB;
+    if(web){
+        const auto state=tool.web_address_state();const bool configured=state=="configured";
+        if((state!="unknown"&&state!="not_configured"&&state!="hidden_or_invalid"&&state!="ambiguous"&&!configured)||tool.web_config_observed()!=(state!="unknown")||
+            (!tool.web_config_observed()&&tool.web_include_count())||
+            (!configured&&(!tool.web_address().empty()||!tool.web_scheme().empty()||!tool.web_host().empty()||!tool.web_port().empty())))return;
+        if(configured){
+            const auto literal=qs(tool.web_address());const QUrl parsed(literal,QUrl::StrictMode);const auto host=qs(tool.web_host()),port=qs(tool.web_port());
+            if(literal.size()>512||!parsed.isValid()||(parsed.scheme()!="http"&&parsed.scheme()!="https")||parsed.scheme()!=qs(tool.web_scheme())||parsed.host()!=host||
+                (port.isEmpty()?parsed.port()!=-1:parsed.port()!=port.toInt())||!parsed.userInfo().isEmpty()||parsed.hasQuery()||parsed.hasFragment())return;
+        }
+    }else if(tool.web_config_observed()||!tool.web_address_state().empty()||!tool.web_address().empty()||!tool.web_scheme().empty()||!tool.web_host().empty()||!tool.web_port().empty()||tool.web_include_count())return;
     if(tool.cvs_local_modules_size()>100||(!tool.cvs_ref_mapping_observed()&&tool.cvs_local_modules_size())||
        (tool.cvs_ref_mapping_observed()&&!tool.cvs_config_observed()))return;
     QSet<QString> cvsNames;for(const auto &row:tool.cvs_local_modules()){
@@ -347,9 +359,21 @@ void MainWindow::showMigrationTool(const gitdock::v1::MigrationTool &tool){
         }
         fallback=button(tr("打开同一范围的内置历史"));break;
       }
-      case MIGRATION_TOOL_KIND_GITWEB:
-        l->addWidget(label(tr("当前项目没有已验证的网页浏览地址：未配置可用入口；未查询服务器配置，不猜测公网地址。")));
-        fallback=button(tr("设置本地预览（进入 GD-162）"));break;
+      case MIGRATION_TOOL_KIND_GITWEB:{
+        dialog.setWindowTitle(tr("仓库网页视图 · 只读入口诊断"));
+        const auto state=tool.web_address_state();
+        auto *addressState=label(state=="configured"?tr("已观察本仓库直接配置的浏览地址；协议及主机仅语法核对，未访问。"):
+          state=="not_configured"?tr("本仓库直接配置未配置可用入口；未查询服务器配置，不猜测公网地址。"):
+          state=="ambiguous"?tr("直接浏览地址重复；不选择或披露任一地址。"):
+          state=="hidden_or_invalid"?tr("直接浏览地址格式不支持或包含敏感成分，未披露。"):
+          tr("直接浏览地址无法核验；状态未知，不推断未配置。"),"info");addressState->setObjectName("migrationWebAddressState");l->addWidget(addressState);
+        auto *address=new QLineEdit(qs(tool.web_address()));address->setObjectName("migrationWebConfiguredAddress");address->setReadOnly(true);address->setAccessibleName(tr("直接配置的项目浏览地址"));address->setPlaceholderText(tr("没有可显示的已核验地址"));l->addWidget(address);
+        auto *host=label(state=="configured"?tr("协议：%1；主机：%2；显式端口：%3").arg(qs(tool.web_scheme()),qs(tool.web_host()),tool.web_port().empty()?tr("未指定"):qs(tool.web_port())):tr("协议、主机和端口：未知。"));host->setObjectName("migrationWebConfiguredHost");l->addWidget(host);
+        l->addWidget(label(tr("范围仅本仓库直接 gitdock.webViewUrl；外部配置引用 %1 条未展开。不是远程克隆地址或真实服务器状态。不会打开浏览器或启动服务。").arg(tool.web_include_count()),"info"));
+        auto *logs=button(tr("操作日志（只读）"));logs->setObjectName("migrationWebTaskAudit");l->addWidget(logs);
+        connect(logs,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
+        fallback=button(tr("设置本地预览（进入 GD-162）"));break;}
+
       case MIGRATION_TOOL_KIND_GUI:
       case MIGRATION_TOOL_KIND_CITOOL:
         fallback=button(tr("打开本机工作区（不启动外部窗口）"));break;
@@ -360,7 +384,9 @@ void MainWindow::showMigrationTool(const gitdock::v1::MigrationTool &tool){
         connect(fallback,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
     }
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()!=QDialog::Accepted||action!=1||!same())return;
+    if(dialog.exec()!=QDialog::Accepted||!same())return;
+    if(action==2&&tool.kind()==MIGRATION_TOOL_KIND_GITWEB){if(auto *audit=findChild<QPushButton*>("taskAuditButton"))audit->click();return;}
+    if(action!=1)return;
     switch(tool.kind()){
       case MIGRATION_TOOL_KIND_FILTER_BRANCH:{
         if(!from||!onto||!fallback->isEnabled())return;
@@ -384,7 +410,7 @@ void MainWindow::showMigrationTool(const gitdock::v1::MigrationTool &tool){
 void MainWindow::prepareMigrationWeb(){
     if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();const auto gen=generation_;auto *origin=pages_->currentWidget();
     QDialog dialog(this);dialog.setWindowTitle(tr("本地网页预览预检"));auto *l=column(&dialog);
-    auto *project=label(tr("项目：%1\n打开时 HEAD：%2").arg(visiblePath(qs(repo_.root())),qs(repo_.head_oid())));project->setObjectName("migrationWebProject");l->addWidget(project);
+    auto *project=label(tr("项目：%1\n打开时 HEAD：%2").arg(visiblePath(normalizedMaintenancePath(qs(repo_.root()))),qs(repo_.head_oid())));project->setObjectName("migrationWebProject");project->setAccessibleDescription(qs(repo_.root()));project->setToolTip(QStringLiteral("<qt>%1</qt>").arg(visiblePath(qs(repo_.root())).toHtmlEscaped()));l->addWidget(project);
     l->addWidget(label(tr("仅 IPv4 回环地址 127.0.0.1；不启动服务，不监听 LAN，不打开浏览器。")));
     auto *port=new QSpinBox;port->setRange(1,65535);port->setValue(1234);port->setObjectName("migrationWebPort");l->addWidget(port);
     auto *run=button(tr("瞬时端口预检"));run->setObjectName("migrationWebRun");l->addWidget(run);
@@ -396,7 +422,7 @@ void MainWindow::prepareMigrationWeb(){
 void MainWindow::showMigrationWeb(const gitdock::v1::MigrationWeb &web){
     QDialog dialog(this);dialog.setWindowTitle(tr("本地网页预览预检结果"));dialog.resize(760,440);auto *l=column(&dialog);
     const auto gen=generation_;const auto tree=web.tree_id();auto current=[&]{return hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==tree&&pages_->currentWidget()==historyPage_;};
-    auto *project=label(tr("项目：%1\n打开时 HEAD：%2").arg(visiblePath(qs(repo_.root())),qs(repo_.head_oid())));project->setObjectName("migrationWebProject");l->addWidget(project);
+    auto *project=label(tr("项目：%1\n打开时 HEAD：%2").arg(visiblePath(normalizedMaintenancePath(qs(repo_.root()))),qs(repo_.head_oid())));project->setObjectName("migrationWebProject");project->setAccessibleDescription(qs(repo_.root()));project->setToolTip(QStringLiteral("<qt>%1</qt>").arg(visiblePath(qs(repo_.root())).toHtmlEscaped()));l->addWidget(project);
     const auto state=web.port_state()==gitdock::v1::MIGRATION_PORT_STATE_AVAILABLE?tr("瞬时可用"):
         web.port_state()==gitdock::v1::MIGRATION_PORT_STATE_OCCUPIED?tr("占用"):tr("未知（权限或其他错误）");
     auto *status=label(tr("127.0.0.1:%1：%2\ninstaweb 命令：%3；可见 HTTP 服务程序候选：%4")

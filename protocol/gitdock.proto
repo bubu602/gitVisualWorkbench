@@ -1087,8 +1087,8 @@ message RefNameCheck { string tree_id=1; string name=2; bool branch=3; bool vali
 message ReplacementQuery { string tree_id = 1; }
 message ReplacementRow { string original = 1; string replacement = 2; string original_type = 3; string replacement_type = 4; }
 message ReplacementOverview { string tree_id = 1; uint32 total = 2; repeated ReplacementRow rows = 3; }
-message ReplacementPrivateQuery { string tree_id=1; string original_oid=2; string replacement_oid=3; bool explicitly_private_only=4; }
-message ReplacementPrivateResult { ReplacementPrivateQuery selection=1; string original_type=2; string replacement_type=3; string original_raw_sha256=4; string replacement_raw_sha256=5; uint64 original_bytes=6; uint64 replacement_bytes=7; uint32 existing_mapping_count=8; string occupied_target_oid=9; bool cycle_risk=10; string status=11; string private_ref=12; string private_ref_target=13; string source_snapshot_sha256=14; bool source_unchanged=15; bool original_objects_verified=16; bool private_native_ref_verified=17; bool source_execution_allowed=18; }
+message ReplacementPrivateQuery { string tree_id=1; string original_oid=2; string replacement_oid=3; bool explicitly_private_only=4; bool prepare_only=5; bytes expected_plan_id=6; }
+message ReplacementPrivateResult { ReplacementPrivateQuery selection=1; string original_type=2; string replacement_type=3; string original_raw_sha256=4; string replacement_raw_sha256=5; uint64 original_bytes=6; uint64 replacement_bytes=7; uint32 existing_mapping_count=8; string occupied_target_oid=9; bool cycle_risk=10; string status=11; string private_ref=12; string private_ref_target=13; string source_snapshot_sha256=14; bool source_unchanged=15; bool original_objects_verified=16; bool private_native_ref_verified=17; bool source_execution_allowed=18; bytes plan_id=19; bool one_shot_consumed=20; }
 message CommitNoteQuery { string tree_id = 1; string oid = 2; }
 message CommitNote { string tree_id = 1; string oid = 2; string notes_tip = 3; string blob_oid = 4; string text = 5; bool masked = 6; }
 // Optional exact metadata-only GD025 comparison side. Other object metadata
@@ -2187,6 +2187,15 @@ message MigrationTool {
   bool cvs_ref_mapping_observed = 12;
   repeated Branch cvs_local_modules = 13;
   uint32 cvs_include_count = 14;
+  // GD163 only: explicit GitDock direct repository browsing address.
+  // No clone URL inference, server inspection, connection or service.
+  bool web_config_observed = 15;
+  string web_address_state = 16;
+  string web_address = 17;
+  string web_scheme = 18;
+  string web_host = 19;
+  string web_port = 20;
+  uint32 web_include_count = 21;
 }
 enum MigrationCvsEnableState {
   MIGRATION_CVS_ENABLE_STATE_UNKNOWN = 0;

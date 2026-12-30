@@ -190,6 +190,9 @@ impl Git{
 }
 
 
+pub(super) struct ReplacementOffer { generation:u64,report:crate::pb::ReplacementPrivateResult }
+impl Context { pub fn discard_replacement_offer(&mut self){self.replacement_offer=None;} }
+
 // GD046: actual create-only replacement reference in the independently copied
 // private store. Never apply a replacement to general native reads, and never
 // authorize the source ref: a live refs/replace namespace would invalidate
@@ -208,9 +211,16 @@ impl Git{
         if code!=Some(0)||line(&hash)?!=oid{return Err(failed());}
         Ok((kind,raw))
     }
-    pub async fn replacement_private(&self,ctx:&Context,q:&crate::pb::ReplacementPrivateQuery,c:Cancel)->Result<crate::pb::ReplacementPrivateResult>{
+    pub async fn replacement_private(&self,ctx:&mut Context,q:&crate::pb::ReplacementPrivateQuery,generation:u64,c:Cancel)->Result<crate::pb::ReplacementPrivateResult>{
         let len=ctx.oid_len;
-        if !q.explicitly_private_only{return Err(invalid());}
+        let offer=ctx.replacement_offer.take();
+        if !q.explicitly_private_only||generation==0||q.prepare_only!=q.expected_plan_id.is_empty()||(!q.prepare_only&&q.expected_plan_id.len()!=32){return Err(invalid());}
+        let prior=if q.prepare_only{None}else{
+            let plan=offer.as_ref().ok_or_else(stale_source)?;
+            let selected=plan.report.selection.as_ref().ok_or_else(failed)?;
+            if plan.generation.checked_add(1)!=Some(generation)||plan.report.plan_id!=q.expected_plan_id||selected.tree_id!=q.tree_id||selected.original_oid!=q.original_oid||selected.replacement_oid!=q.replacement_oid||plan.report.status!="private_ready"||!plan.report.source_unchanged{return Err(stale_source());}
+            Some(&plan.report)
+        };
         strict_oid(q.original_oid.as_bytes(),len)?;strict_oid(q.replacement_oid.as_bytes(),len)?;
         let config=Box::pin(self.draft_config(ctx,&c)).await?;
         if !config.files_backend{return Err(no_native());}
@@ -230,7 +240,18 @@ impl Git{
         if let Some((kind,raw))=&b{result.replacement_type=kind.clone();result.replacement_raw_sha256=format!("{:x}",Sha256::digest(raw));result.replacement_bytes=raw.len() as u64;}
         result.original_objects_verified=a.is_some()&&b.is_some();
         result.status=if a.is_none()||b.is_none(){"missing"}else if result.original_type!=result.replacement_type{"type_mismatch"}else if !result.occupied_target_oid.is_empty(){"occupied"}else if cycle{"cycle"}else if !maps.is_empty(){"existing_mappings"}else{"private_only"}.into();
-        if result.status=="private_only"{
+        if let Some(previous)=prior{
+            if result.status!="private_only"||previous.source_snapshot_sha256!=seal(&view.source)||previous.original_type!=result.original_type||previous.replacement_type!=result.replacement_type||
+                previous.original_raw_sha256!=result.original_raw_sha256||previous.replacement_raw_sha256!=result.replacement_raw_sha256||previous.original_bytes!=result.original_bytes||previous.replacement_bytes!=result.replacement_bytes||previous.existing_mapping_count!=result.existing_mapping_count{return Err(stale_source());}
+            result.plan_id=previous.plan_id.clone();result.one_shot_consumed=true;
+        }
+        if result.status=="private_only"&&q.prepare_only{
+            // Preflight is read-only with respect to the intended mapping.
+            // A random token identifies this exact one-shot session offer.
+            result.status="private_ready".into();let mut token=[0u8;32];
+            std::fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut token)).map_err(|_|failed())?;
+            result.plan_id=token.to_vec();
+        }else if result.status=="private_only"{
             // Even the private action is first-mapping only. Git's replace
             // builtin is invoked without --force; no executable command is
             // returned and the global --no-replace-objects flag stays on.
@@ -251,10 +272,13 @@ impl Git{
         if maps!=super::replacements::mappings(&again,len,&c)?{return Err(stale_source());}
         config.recheck(&c).await?;
         result.source_unchanged=true;
+        if result.status=="private_ready"{
+            ctx.replacement_offer=Some(Arc::new(ReplacementOffer{generation,report:result.clone()}));
+        }
         Ok(result)
     }
 }
 #[cfg(not(target_os="linux"))]
 impl Git{
-    pub async fn replacement_private(&self,_:&Context,_:&crate::pb::ReplacementPrivateQuery,_:Cancel)->Result<crate::pb::ReplacementPrivateResult>{Err(no_native())}
+    pub async fn replacement_private(&self,_:&mut Context,_:&crate::pb::ReplacementPrivateQuery,_:u64,_:Cancel)->Result<crate::pb::ReplacementPrivateResult>{Err(no_native())}
 }

@@ -22,6 +22,21 @@ fn visible_executable(name:&str)->bool{
     }
     false
 }
+// GitDock's explicitly configured project browsing address, not Gitweb's
+// clone URL list, remote URL, or external server configuration. Only a
+// simple credential-free HTTP(S) literal is displayable; never launch it.
+fn project_web_address(raw:&[u8])->Option<(String,String,String,String)>{
+    let text=std::str::from_utf8(raw).ok()?;
+    if text.is_empty()||text.len()>512||text.trim()!=text||text.chars().any(|c|c.is_control()||c.is_whitespace())||text.contains(['?','#','@','%','\\']){return None;}
+    let (scheme,rest)=text.split_once("://")?;let scheme=scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(),"http"|"https"){return None;}
+    let (authority,path)=rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (host,port,hidden)=super::presentation_review::parse_host(authority,true).ok()?;
+    if hidden||super::commit_note::sensitive_note(path)||path.contains("//")||path.split('/').any(|part|matches!(part,"."|"..")||part.len()>96)||!path.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'.'|b'_'|b'-')){return None;}
+    let host_display=if host.contains(':'){format!("[{host}]")}else{host.clone()};let authority=if port.is_empty(){host_display}else{format!("{host_display}:{port}")};
+    let address=format!("{scheme}://{authority}{path}");
+    Some((address,scheme,host,port))
+}
 fn author_map(raw:&[u8])->Result<(u32,Vec<u32>,Vec<u32>)>{
     if raw.len()>64*1024{return Err(limited());}
     let text=std::str::from_utf8(raw).map_err(|_|unsupported())?;
@@ -83,6 +98,23 @@ impl Git{
         let mut result=MigrationTool{tree_id:q.tree_id.clone(),kind:q.kind,command:name.into(),command_present:text.split_ascii_whitespace().any(|v|v==name),
             path_executable_visible:visible_executable(if matches!(kind,T::Gitk|T::Gitweb){name}else{match name{"cvsserver"=>"git-cvsserver","filter-branch"=>"git-filter-branch","gui"=>"git-gui","citool"=>"git-citool",_=>return Err(invalid())}}),
             history_collected:false,git_version:self.version.clone(),..Default::default()};
+        if kind==T::Gitweb{
+            result.web_address_state="unknown".into();
+            let local=crate::pb::LocalConfigQuery{tree_id:q.tree_id.clone()};
+            if let Ok((raw,seal))=Box::pin(self.direct_config_records_observed(ctx,&local,&cancel)).await{
+                if let Ok(rows)=super::config_overview::records(&raw){
+                    let values=rows.iter().filter_map(|(k,v)|(*k==b"gitdock.webviewurl").then_some(*v)).collect::<Vec<_>>();
+                    let includes=rows.iter().filter(|(k,_)|super::config_overview::is_include(k)).count() as u32;
+                    let address=if values.len()==1{project_web_address(values[0])}else{None};
+                    if Box::pin(self.direct_config_records_observed(ctx,&local,&cancel)).await.is_ok_and(|(again,next)|again==raw&&next==seal){
+                        result.web_config_observed=true;result.web_include_count=includes;
+                        result.web_address_state=match values.len(){0=>"not_configured",1 if address.is_some()=>"configured",1=>"hidden_or_invalid",_=>"ambiguous"}.into();
+                        if let Some((url,scheme,host,port))=address{result.web_address=url;result.web_scheme=scheme;result.web_host=host;result.web_port=port;}
+                    }
+                }
+            }
+            if *cancel.borrow(){return Err(canceled());}
+        }
         if kind==T::CvsServer{
             // Direct local Git config only, never read a service config or
             // expose arbitrary gitcvs values, database credentials or paths.
