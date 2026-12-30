@@ -83,6 +83,18 @@ fn ordered_cherry_private_pair_clean_second_conflict_and_stale_both_formats(){
         git(root,&["switch","-q","main"]);std::fs::write(root.join("keep.txt"),b"target kept\n").unwrap();git(root,&["add","keep.txt"]);git(root,&["commit","-qm","clean target"]);let head=oid(root);
         git(root,&["switch","-qc","conflict-target"]);std::fs::write(root.join("focus.txt"),b"target conflict\n").unwrap();git(root,&["commit","-qam","conflict target"]);let conflict=oid(root);
         git(root,&["switch","-q","main"]);
+        // The no-template selected Git may legitimately omit .git/info.
+        // The disposable fixture explicitly exercises its actual absence;
+        // never remove a nonempty, linked or unverified directory.
+        let info=root.join(".git/info");
+        #[cfg(target_os="linux")]{
+            if let Ok(meta)=std::fs::symlink_metadata(&info){
+                assert!(meta.is_dir()&&!meta.file_type().is_symlink());
+                assert!(std::fs::read_dir(&info).unwrap().next().is_none());
+                std::fs::remove_dir(&info).unwrap();
+            }
+            assert_eq!(std::fs::symlink_metadata(&info).unwrap_err().kind(),std::io::ErrorKind::NotFound);
+        }
         let before=snapshot(root);
         let mut c=Client::in_temp(cache.path());c.hello();
         let Reply::Repository(repo)=c.open(root,true)else{panic!("open ordered source")};
@@ -145,6 +157,44 @@ fn ordered_cherry_private_pair_clean_second_conflict_and_stale_both_formats(){
             assert!(!root.join(".git/objects").join(&step.private_commit_oid[..2]).join(&step.private_commit_oid[2..]).exists());
         }
         assert_unchanged(&before,root);
+        assert_eq!(std::fs::symlink_metadata(&info).unwrap_err().kind(),std::io::ErrorKind::NotFound,"private review must not create optional info directory");
+        #[cfg(target_os="linux")]{
+            // Same native ordered pair with an actual empty ordinary info
+            // directory still follows the present-directory identity check.
+            std::fs::create_dir(&info).unwrap();let with_info=snapshot(root);
+            let actual=c.call(Action::CherryPickPreview(q.clone()));
+            let Reply::CherryPickPreview(with_info_result)=actual else{panic!("ordered clean pair with present info: {actual:?}")};
+            assert_eq!(with_info_result,v,"optional empty info must not change the independently verified private pair");
+            assert_unchanged(&with_info,root);
+            let grafts=info.join("grafts");std::fs::write(&grafts,b"fixture graft marker, must not read or use\n").unwrap();
+            let with_grafts=snapshot(root);
+            assert!(matches!(c.call(Action::CherryPickPreview(q.clone())),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+            assert_unchanged(&with_grafts,root);std::fs::remove_file(&grafts).unwrap();std::fs::remove_dir(&info).unwrap();assert_unchanged(&before,root);
+            std::fs::write(&info,b"foreign ordinary info file").unwrap();let wrong_type=snapshot(root);
+            assert!(matches!(c.call(Action::CherryPickPreview(q.clone())),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+            assert_unchanged(&wrong_type,root);std::fs::remove_file(&info).unwrap();
+            let outside=TempDir::new().unwrap();let sentinel=outside.path().join("foreign-info");
+            std::fs::write(&sentinel,b"foreign linked file").unwrap();std::os::unix::fs::symlink(&sentinel,&info).unwrap();
+            let linked=snapshot(root);
+            assert!(matches!(c.call(Action::CherryPickPreview(q.clone())),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+            assert_unchanged(&linked,root);assert!(std::fs::symlink_metadata(&info).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_link(&info).unwrap(),sentinel);assert_eq!(std::fs::read(&sentinel).unwrap(),b"foreign linked file");
+            std::fs::remove_file(&info).unwrap();assert_unchanged(&before,root);
+            // A directory symlink cannot be safely walked by the fixture's
+            // file-byte snapshot; verify the actual link and external byte
+            // seal independently, then compare all original source paths.
+            let outside_before=snapshot(outside.path());
+            std::os::unix::fs::symlink(outside.path(),&info).unwrap();
+            let meta=std::fs::symlink_metadata(&info).unwrap();
+            use std::os::unix::fs::MetadataExt;
+            let exact_link=(meta.dev(),meta.ino());
+            assert!(matches!(c.call(Action::CherryPickPreview(q.clone())),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+            let after=std::fs::symlink_metadata(&info).unwrap();
+            assert!(after.file_type().is_symlink());assert_eq!((after.dev(),after.ino()),exact_link);
+            assert_eq!(std::fs::read_link(&info).unwrap(),outside.path());
+            assert_unchanged(&outside_before,outside.path());
+            std::fs::remove_file(&info).unwrap();assert_unchanged(&before,root);
+        }
         git(root,&["switch","-q","conflict-target"]);let before=snapshot(root);
         assert!(matches!(c.call(Action::CherryPickPreview(q.clone())),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         let Reply::Repository(repo)=c.open(root,true)else{panic!("open conflict target")};

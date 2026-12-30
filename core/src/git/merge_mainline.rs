@@ -18,6 +18,12 @@ mod linux {
     const MAX_EXE:u64=64*1024*1024;
     fn denied()->Failure{failure(ErrorCode::Unsupported,"合并还原仅支持固定 Git、普通根文件和完整独立对象副本；未写入源仓库")}
     fn stale()->Failure{failure(ErrorCode::StaleContext,"合并还原的源仓库身份或对象已变化；请刷新")}
+    // A fixed phase label is useful for strict refusal without exposing any
+    // path, config value, executable bytes or raw command output. Preserve
+    // the original typed error code and its existing safe diagnostic.
+    fn ordered_stage(mut error:Failure,phase:&'static str)->Failure{
+        error.message.push_str("（双项预演：");error.message.push_str(phase);error.message.push('）');error
+    }
     fn digest(b:&[u8])->String{Sha256::digest(b).iter().map(|n|format!("{n:02x}")).collect()}
     fn executable_bytes(p:&Path,private:bool)->Result<Vec<u8>>{
         let mut f=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(p).map_err(|_|denied())?;
@@ -112,14 +118,14 @@ mod linux {
         if q.tree_id!=ctx.repo.tree_id||q.head_oid!=ctx.repo.head_oid{return Err(stale());}
         // No original/native Git call in the source directory: physical raw
         // metadata/objects capture and exact pin precede any private command.
-        let image=SourceImage::capture(ctx,&c)?;
+        let image=SourceImage::capture(ctx,&c).map_err(|e|ordered_stage(e,"源快照"))?;
         let binary=Git::private_git_cache(ctx,None)?;
         let original=g.exe.canonicalize().map_err(|_|denied())?;
         let path=binary.path().join("pinned-git");let bytes=executable_bytes(&original,false)?;
         let mut f=std::fs::OpenOptions::new().create_new(true).write(true).mode(0o500).open(&path).map_err(|_|failed())?;
         f.write_all(&bytes).and_then(|_|f.sync_all()).map_err(|_|failed())?;drop(f);drop(bytes);
         let mut native=g.clone();native.exe=path;executable_bytes(&native.exe,true)?;
-        let pin=PinSeal::capture(&native.exe)?;
+        let pin=PinSeal::capture(&native.exe).map_err(|e|ordered_stage(e,"固定程序身份"))?;
         let scratch=Git::private_git_cache(ctx,None)?;let dir=scratch.path();
         if fs2::available_space(dir).map_err(|_|failed())?<DISK_MIN{return Err(limited());}
         // Parse only the physically sealed raw bytes, in private cwd, with
@@ -128,20 +134,20 @@ mod linux {
         let mut cmd=native.command(Some(dir),&args);cmd.env("GIT_DIR",dir);
         pin.check(&native.exe)?;
         let(code,records)=native.run_child(cmd,Some(image.config()?.to_vec()),c.clone(),Duration::from_secs(8),true,None,65536).await?;
-        if code!=Some(0){return Err(denied());}strict_config(&records,&ctx.repo.object_format)?;
+        if code!=Some(0){return Err(denied());}strict_config(&records,&ctx.repo.object_format).map_err(|e|ordered_stage(e,"源配置"))?;
         let fmt=format!("--object-format={}",ctx.repo.object_format);
         let args=["init","--quiet","--bare","--template=","--ref-format=files","--initial-branch=main",&fmt,"."].map(str::to_owned);
         pin.check(&native.exe)?;executable_bytes(&native.exe,true)?;
         let(code,out)=native.run_child(native.command(Some(dir),&args),None,c.clone(),Duration::from_secs(8),true,Some(dir),1024).await?;
         if code!=Some(0)||!out.is_empty(){return Err(denied());}
-        let seal=PrivateSeal::capture(dir,&c)?;
+        let seal=PrivateSeal::capture(dir,&c).map_err(|e|ordered_stage(e,"私有配置身份"))?;
         let args=["config","--file","-","--no-includes","--null","--list"].map(str::to_owned);
         let mut cmd=native.command(Some(dir),&args);cmd.env("GIT_DIR",dir);
         pin.check(&native.exe)?;executable_bytes(&native.exe,true)?;seal.check(dir,false,&c)?;
         let(code,records)=native.run_child(cmd,Some(seal.config()?.to_vec()),c.clone(),Duration::from_secs(8),true,Some(dir),65536).await?;
-        if code!=Some(0){return Err(denied());}strict_private_config(&records,&ctx.repo.object_format)?;
-        seal.check(dir,false,&c)?;image.copy_loose(dir,&c)?;
-        if SourceImage::capture(ctx,&c)?!=image{return Err(stale());}
+        if code!=Some(0){return Err(denied());}strict_private_config(&records,&ctx.repo.object_format).map_err(|e|ordered_stage(e,"私有配置"))?;
+        seal.check(dir,false,&c)?;image.copy_loose(dir,&c).map_err(|e|ordered_stage(e,"松散对象独立副本"))?;
+        if SourceImage::capture(ctx,&c).map_err(|e|ordered_stage(e,"源快照复核"))?!=image{return Err(stale());}
         let guarded=OrderedNative{g:&native,dir,pin:&pin,seal:&seal,c:&c};
         let selected=&q.ordered_commit_oids;
         let mut parents=Vec::with_capacity(2);
@@ -237,7 +243,7 @@ mod linux {
             rows[1].input_commit_oid!=rows[0].private_commit_oid||
             line(&guarded.ok(&["rev-parse","HEAD"],false).await?)?!=input{return Err(denied());}
         pin.check(&native.exe)?;executable_bytes(&native.exe,true)?;seal.check(dir,true,&c)?;
-        if SourceImage::capture(ctx,&c)?!=image{return Err(stale());}
+        if SourceImage::capture(ctx,&c).map_err(|e|ordered_stage(e,"源快照复核"))?!=image{return Err(stale());}
         Ok(CommitReplayPreview{tree_id:q.tree_id.clone(),head_oid:q.head_oid.clone(),ordered_steps:rows,ordered_private_preview_verified:true,..Default::default()})
     }
     pub(super) async fn run(g:&Git,ctx:&Context,q:&CommitReplayQuery,c:Cancel)->Result<CommitReplayPreview>{

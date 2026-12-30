@@ -85,12 +85,24 @@ impl SourceImage{
         if raw(&files,"config")?.len()>65536{return Err(limited());}
         let head_key=direct_ref(raw(&files,"HEAD")?,ctx)?;
         absent(&reader,&mut absences,&format!("{head_key}.lock"),c)?;
-        let refs=child(&meta,"refs",c)?;let heads=child(&refs,"heads",c)?;let info=child(&meta,"info",c)?;
+        let refs=child(&meta,"refs",c)?;let heads=child(&refs,"heads",c)?;
+        // Git with an explicitly empty template may omit .git/info entirely.
+        // Only an independently observed Missing directory is supported:
+        // seal its absence in addition to info/grafts, never create it.
+        // A present directory retains every original owner/mount/physical
+        // child check; any other type is unsupported.
+        let info=reader.observe_entry_metadata(b"info",c)?;
+        let info_id=match info.kind{
+            EntryKind::Missing=>{absences.insert("info".into(),info);None},
+            EntryKind::Directory=>Some(identity(&child(&meta,"info",c)?)?),
+            _=>return Err(denied()),
+        };
         capture(&reader,&mut files,&head_key,&mut budget,c)?;
         let head=raw(&files,&head_key)?.strip_suffix(b"\n").ok_or_else(denied)?;
         if head!=ctx.repo.head_oid.as_bytes()||!is_oid(&ctx.repo.head_oid,ctx.oid_len){return Err(stale());}
         let objects=child(&meta,"objects",c)?;
-        let mut dirs=BTreeMap::from([("refs".into(),identity(&refs)?),("refs/heads".into(),identity(&heads)?),("info".into(),identity(&info)?),("objects".into(),identity(&objects)?)]);
+        let mut dirs=BTreeMap::from([("refs".into(),identity(&refs)?),("refs/heads".into(),identity(&heads)?),("objects".into(),identity(&objects)?)]);
+        if let Some(info_id)=info_id{dirs.insert("info".into(),info_id);}
         let mut loose=Vec::new();let mut decoded=0usize;
         for name in names(&objects,c,128)?{
             let fanout=child(&objects,&name,c)?;dirs.insert(format!("objects/{name}"),identity(&fanout)?);

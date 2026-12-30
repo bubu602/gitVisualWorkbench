@@ -243,7 +243,8 @@ void MainWindow::showSelectedPackUnpackStale(const gitdock::v1::SelectedPackUnpa
     warning->setObjectName("storageUnpackStaleStatus");warning->setWordWrap(true);warning->setTextFormat(Qt::PlainText);l->addWidget(warning);
     auto *note=label(tr("请重新选择要检查的当前输入并单独授权读取。如果目标仓库 HEAD 已变化，请先重新打开仓库。本次旧结果不能使用。"));note->setWordWrap(true);l->addWidget(note);l->addStretch();
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&d);auto *fresh=buttons->addButton(tr("重新选择并独立检查"),QDialogButtonBox::ActionRole);
-    fresh->setObjectName("storageUnpackFreshCheck");auto *close=buttons->button(QDialogButtonBox::Close);close->setObjectName("storageUnpackStaleClose");close->setDefault(true);l->addWidget(buttons);
+    fresh->setObjectName("storageUnpackFreshCheck");fresh->setAutoDefault(false);fresh->setDefault(false);
+    auto *close=buttons->button(QDialogButtonBox::Close);close->setObjectName("storageUnpackStaleClose");close->setAutoDefault(true);close->setDefault(true);l->addWidget(buttons);close->setFocus(Qt::OtherFocusReason);
     connect(fresh,&QPushButton::clicked,&d,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||gen!=generation_||tree!=repo_.tree_id()||head!=repo_.head_oid()||pages_->currentWidget()!=historyPage_)return;
     prepareStorageInput(true);
