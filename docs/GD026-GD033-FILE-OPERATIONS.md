@@ -1,0 +1,17 @@
+# GD026–031 and GD033: generated private file workflows, committed ignore rules
+
+The file-operation entry explicitly creates a protected, generated disposable Git repository, with actual Git operations and state observation. It does **not** read or modify the selected project's files, index, refs or stash. The selected project is used to bind the session and object format. This is partial scope, not normal production write support.
+
+| Screen | Actual behavior | Limits |
+|---|---|---|
+| GD026 | Single fixed synthetic path restored from actual index using Git restore --worktree; verifies restored bytes, unchanged index and unrelated paths. An explicit absent-source fixture really deletes only the synthetic working path, preserving index, after separately confirmed backup. | No production-file restore or overwrite. |
+| GD027 | Real Git mv -n checks target; normal fixed-path Git mv uses actual index state and post-observation, source disappears/new exists; collision fixture dry-run prevents writes. | No arbitrary path, force or live project rename. |
+| GD028 | Real Git rm --cached -n checks divergence, actual normal rm --cached preserves full synthetic file and index deletion; divergent fixture denied without force. | No ordinary index update or force. |
+| GD029 | Actual clean -n, optional directories and ignored entries, exact synthetic candidates. Explicit new-candidate fixture creates a real private file after initial plan, second read reports added path and invalidates prior confirmation. | No delete at all; not live project candidate inventory. |
+| GD030 | Actual generated stash push then stash apply by exact OID; retain stash ref, real path/hash and conflict stage inventory, no fabricated rebase continuation. Reopen dialog reads current private session instead of applying again. | Synthetic Git data only; no live stash action, drop, branch creation or conflict resolution. |
+| GD031 | Actual stash push with keep-index/include-untracked choices, readback new record and remaining index/worktree. Explicit clean fixture with one previous stash observes no new record. | No live project stash creation. |
+| GD033 | Actual immutable selected commit: exact committed path membership, bounded copy of only applicable ancestor .gitignore files into an independent worktree, real Git check-ignore verbose and quiet status; tracked/ignored/negative match/no rule separate, actual rule path and line displayed. | Safe ASCII relative-path profile; no directory/submodule, unusual path, live/uncommitted rule, local info/exclude, system or global ignore claims. |
+
+Typed requests 234–239. All mutating synthetic operations require a current snapshot and a separately created, read-back SHA-bound backup of fixed fixture files/index/HEAD/stash metadata; no existing backup overwrite. Explicit final confirmation defaults cancel. A duplicate request, stale snapshot, missing backup, invalid deletion scope or blocked plan fails closed. Private cancellation or unexpected outcome never automatically retries. Backup records are synthetic and temporary for the current core context, not durable full project restoration data. No network, hooks, external editor, connector or user-source write.
+
+The real IPC suite covers both SHA-1/SHA-256 and asserts original repository byte snapshots unchanged. Native dialog tests use actual subprocess and source fixtures. Native runtime and cross-platform acceptance are recorded separately; this is not complete original A/B/C or release coverage.

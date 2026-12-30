@@ -5,12 +5,12 @@ use gitdock_core::{framing, git::{self, Context, Git, WorkspaceRead}, pb::{
 use prost::Message;
 use tokio::{io, sync::{mpsc, watch}, task::JoinHandle};
 
-use gitdock_core::owned_first::{Session as OwnedSession,StageSession};
+use gitdock_core::owned_first::{Session as OwnedSession,StageSession,BranchSession};
 
 use gitdock_core::owned_remote::Session as OwnedRemoteSession;
 
 const MAJOR: u32 = 1;
-enum Update { None, Git(Git), Repository(Context), Workspace(Option<WorkspaceRead>), Owned(Option<OwnedSession>), Stage(Option<StageSession>), OwnedRemote(Option<OwnedRemoteSession>) }
+enum Update { None, Git(Git), Repository(Context), Workspace(Option<WorkspaceRead>), Owned(Option<OwnedSession>), Stage(Option<StageSession>), OwnedRemote(Option<OwnedRemoteSession>), OwnedBranch(Option<BranchSession>) }
 struct Completion { response: Response, update: Update }
 struct Active { id: u64, cancel: watch::Sender<bool>, worker: JoinHandle<Completion> }
 
@@ -37,7 +37,7 @@ async fn execute_private_objects(action:Action,git:Git,ctx:Context,cancel:git::C
 }
 
 async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
-    workspace: Option<WorkspaceRead>, owned:Option<OwnedSession>,stage:Option<StageSession>,owned_remote:Option<OwnedRemoteSession>,cancel: git::Cancel) -> Completion {
+    workspace: Option<WorkspaceRead>, owned:Option<OwnedSession>,stage:Option<StageSession>,owned_remote:Option<OwnedRemoteSession>,branch:Option<BranchSession>,cancel: git::Cancel) -> Completion {
     // Each composed query future lives on the heap, rather than making
     // the dispatcher state inherit the largest Git worker future on its
     // thread stack. This matters most in debug and Windows builds.
@@ -54,6 +54,8 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
                 })
             }
         },
+        Some(Action::TransportSecurity(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().transport_security(&ctx.unwrap(),&q,cancel)).await.map(Reply::TransportSecurity),
         Some(Action::ConnectionSecurity(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().connection_security(&ctx.unwrap(),&q,cancel)).await.map(Reply::ConnectionSecurity),
         Some(Action::Environment(q)) if git.is_some() && ctx.is_none() =>
@@ -67,6 +69,40 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         }),
         Some(Action::MaintenanceSpace(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().maintenance_space(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceSpace),
+        Some(Action::FileOperationPlan(q)) if git.is_some() && ctx.is_some() => {
+            let mut c=ctx.unwrap();
+            Box::pin(git.unwrap().file_operation_plan(&mut c,&q,cancel)).await.map(|v|{
+                update=Update::Repository(c);Reply::FileOperationPlan(v)
+            })
+        },
+        Some(Action::FileOperationRead(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().file_operation_read(&ctx.unwrap(),&q,cancel)).await.map(Reply::FileOperationRead),
+        Some(Action::FileOperationBackup(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().file_operation_backup(&ctx.unwrap(),&q,cancel)).await.map(Reply::FileOperationBackup),
+        Some(Action::FileOperationExecute(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().file_operation_execute(&ctx.unwrap(),&q,cancel)).await.map(Reply::FileOperationExecute),
+        Some(Action::FileOperationCleanRecheck(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().file_operation_clean_recheck(&ctx.unwrap(),&q,cancel)).await.map(Reply::FileOperationCleanRecheck),
+        Some(Action::CommitIgnore(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().commit_ignore(&ctx.unwrap(),&q,cancel)).await.map(Reply::CommitIgnore),
+        Some(Action::RecoveryLive(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().recovery_live(&ctx.unwrap(), &q, cancel)).await.map(Reply::RecoveryLive),
+        Some(Action::RecoveryLabStart(q)) if git.is_some() && ctx.is_some() => {
+            let mut c=ctx.unwrap();
+            Box::pin(git.unwrap().recovery_lab_start(&mut c,&q,cancel)).await.map(|v|{
+                update=Update::Repository(c);Reply::RecoveryLabStart(v)
+            })
+        },
+        Some(Action::RecoveryLabQuery(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().recovery_lab_query(&ctx.unwrap(), &q, cancel)).await.map(Reply::RecoveryLabQuery),
+        Some(Action::RecoveryLabResolve(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().recovery_lab_resolve(&ctx.unwrap(), &q, cancel)).await.map(Reply::RecoveryLabResolve),
+        Some(Action::RecoveryLabBackup(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().recovery_lab_backup(&ctx.unwrap(), &q, cancel)).await.map(Reply::RecoveryLabBackup),
+        Some(Action::RecoveryLabAction(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().recovery_lab_action(&ctx.unwrap(), &q, cancel)).await.map(Reply::RecoveryLabAction),
+        Some(Action::RecoveryLabOutcome(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().recovery_lab_outcome(&ctx.unwrap(), &q, cancel)).await.map(Reply::RecoveryLabOutcome),
         Some(Action::MigrationBridge(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().migration_bridge(&ctx.unwrap(), &q, cancel)).await.map(Reply::MigrationBridge),
         Some(Action::MigrationQuilt(q)) if git.is_some() && ctx.is_some() =>
@@ -182,6 +218,8 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::RebaseReview(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().rebase_review(&ctx.unwrap(),&q,cancel)).await.map(Reply::RebaseReview)
         },
+        Some(Action::ResetRehearsal(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().reset_rehearsal(&ctx.unwrap(),&q,cancel)).await.map(Reply::ResetRehearsal),
+        Some(Action::BranchProtection(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().branch_protection(&ctx.unwrap(),&q,cancel)).await.map(Reply::BranchProtection),
         Some(Action::BranchDraft(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().branch_draft(&ctx.unwrap(), &q, cancel)).await.map(Reply::BranchDraft)
         },
@@ -206,6 +244,21 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::CommitAttributes(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().commit_attributes(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitAttributes)
         }
+        Some(Action::CollaborationLocal(q)) if git.is_some()&&ctx.is_some()=>{
+            Box::pin(git.unwrap().collaboration_local(&ctx.unwrap(),&q,cancel)).await.map(Reply::CollaborationLocal)
+        },
+        Some(Action::SnapshotExport(q)) if git.is_some()&&ctx.is_some()=>{
+            Box::pin(git.unwrap().snapshot_export(&ctx.unwrap(),&q,cancel)).await.map(Reply::SnapshotExport)
+        },
+        Some(Action::WorktreeOpen(q)) if git.is_some()&&ctx.is_some()=>{
+            Box::pin(git.unwrap().open_registered_worktree(&ctx.unwrap(),&q,cancel)).await.map(|c|{let repo=c.repo.clone();update=Update::Repository(c);Reply::Repository(repo)})
+        },
+        Some(Action::WorktreeAddReview(q)) if git.is_some()&&ctx.is_some()=>{
+            Box::pin(git.unwrap().worktree_add_review(&ctx.unwrap(),&q,cancel)).await.map(Reply::WorktreeAddReview)
+        },
+        Some(Action::ComponentDiagnostic(q)) if git.is_some()=> {
+            Box::pin(git.unwrap().component_diagnostic(ctx.as_ref(),&q,cancel)).await.map(Reply::ComponentDiagnostic)
+        },
         Some(action @ (Action::IndexObject(_)|Action::PrivateExport(_)|Action::TreeConstruct(_)|Action::CommitConstruct(_)|Action::TreeIndexDiff(_)|Action::ObjectPairDiff(_))) if git.is_some() && ctx.is_some() => {
             Box::pin(execute_private_objects(action,git.unwrap(),ctx.unwrap(),cancel)).await
         }
@@ -335,6 +388,18 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         },
         Some(Action::EnrollmentPreflight(q)) if git.is_some() && ctx.is_some()=>Box::pin(git.unwrap().enrollment_preflight(&ctx.unwrap(),q,cancel)).await.map(Reply::EnrollmentPreflight),
         Some(Action::StageCandidate(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().stage_candidate(&ctx.unwrap(),workspace,q,cancel)).await.map(Reply::StageCandidate),
+        Some(Action::OwnedBranchPlan(q)) if git.is_some()&&ctx.is_none()=>{
+            drop(owned);drop(stage);drop(branch);
+            Box::pin(BranchSession::prepare(q,r.generation,cancel)).await.map(|(plan,s)|{update=Update::OwnedBranch(Some(s));Reply::OwnedBranchPlan(plan)})
+        },
+        Some(Action::OwnedBranchRecover(q)) if git.is_some()&&ctx.is_none()=>{
+            drop(owned);drop(stage);drop(branch);Box::pin(BranchSession::recover(q,cancel)).await.map(Reply::OwnedBranchRecover)
+        },
+        Some(Action::OwnedBranchConfirm(q)) if git.is_some()&&ctx.is_none()&&branch.is_some()=>{
+            let (status,s)=Box::pin(branch.unwrap().confirm(q,r.generation,cancel)).await;update=Update::OwnedBranch(Some(s));status.map(Reply::OwnedBranchConfirm)
+        },
+        Some(Action::OwnedBranchPlan(_)|Action::OwnedBranchConfirm(_)|Action::OwnedBranchRecover(_))=>
+            Err(git::failure(ErrorCode::Unsupported,"普通仓库仍为只读；需要应用自有工作区能力")),
         Some(Action::OwnedChangePlan(q)) if git.is_some()&&ctx.is_none()=>{
             drop(owned);drop(stage);
             Box::pin(StageSession::prepare(q,r.generation,cancel)).await.map(|(plan,s)|{update=Update::Stage(s);Reply::OwnedChangePlan(plan)})
@@ -347,6 +412,28 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         },
         Some(Action::OwnedChangePlan(_)|Action::OwnedChangeConfirm(_))=>
             Err(git::failure(ErrorCode::Unsupported,"普通仓库仍为只读；需要应用自有工作区能力")),
+        Some(Action::OwnedRemoteExternalCapability(q)) if git.is_some()=>{
+            if (1..=3).contains(&q.kind){
+                Err(git::failure(ErrorCode::Unsupported,"自有本地能力不联网；无法核实外部认证或服务器保护规则，不开放强制更新"))
+            }else{Err(git::failure(ErrorCode::InvalidRequest,"未知外部能力"))}
+        },
+        Some(Action::OwnedUpstreamPrepare(q)) if git.is_some()&&ctx.is_none()&&owned.is_none()=>{
+            if let Some(session)=owned_remote{
+                let (plan,session)=Box::pin(session.upstream_prepare(q,r.generation,cancel)).await;
+                update=Update::OwnedRemote(Some(session));plan.map(Reply::OwnedUpstreamPlan)
+            }else{Box::pin(git.unwrap().owned_upstream_prepare_recover(q,r.generation,cancel)).await.map(|(plan,session)|{update=Update::OwnedRemote(Some(session));Reply::OwnedUpstreamPlan(plan)})}
+        },
+        Some(Action::OwnedUpstreamConfirm(q)) if git.is_some()&&ctx.is_none()&&owned_remote.is_some()=>{
+            let (status,session)=Box::pin(owned_remote.unwrap().upstream_confirm(q,r.generation,cancel)).await;
+            update=Update::OwnedRemote(Some(session));status.map(Reply::OwnedUpstreamStatus)
+        },
+        Some(Action::OwnedUpstreamRecheck(q)) if git.is_some()&&ctx.is_none()=>{
+            if let Some(session)=owned_remote{
+                let (status,session)=Box::pin(session.upstream_recheck(q,cancel)).await;update=Update::OwnedRemote(Some(session));status.map(Reply::OwnedUpstreamStatus)
+            }else{Box::pin(git.unwrap().owned_upstream_recover(q,cancel)).await.map(Reply::OwnedUpstreamStatus)}
+        },
+        Some(Action::OwnedUpstreamPrepare(_)|Action::OwnedUpstreamConfirm(_)|Action::OwnedUpstreamRecheck(_))=>
+            Err(git::failure(ErrorCode::Unsupported,"普通仓库没有应用自有本地上游配置能力")),
         Some(Action::OwnedRemotePrepare(q)) if git.is_some()&&ctx.is_none()&&owned.is_none()&&stage.is_none()=>
             Box::pin(git.unwrap().owned_remote_plan(q,r.generation,cancel)).await.map(|(plan,session)|{update=Update::OwnedRemote(Some(session));Reply::OwnedRemotePlan(plan)}),
         Some(Action::OwnedRemoteConfirm(q)) if git.is_some()&&ctx.is_none()&&owned_remote.is_some()=>{
@@ -451,6 +538,7 @@ async fn main() -> std::io::Result<()> {
     let mut owned:Option<OwnedSession>=None;
     let mut stage:Option<StageSession>=None;
     let mut owned_remote:Option<OwnedRemoteSession>=None;
+    let mut branch:Option<BranchSession>=None;
     let mut active: Option<Active> = None;
     let mut last_id = 0;
     let mut idle_pending = false;
@@ -498,9 +586,9 @@ async fn main() -> std::io::Result<()> {
                     continue;
                 }
                 // A new open attempt invalidates the previous context, even if opening fails.
-                if matches!(&r.action, Some(Action::Open(_))) { ctx = None;owned=None;stage=None;owned_remote=None; }
+                if matches!(&r.action, Some(Action::Open(_))) { ctx = None;owned=None;stage=None;owned_remote=None;branch=None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::MergeStrategy(_)|Action::ConnectionSecurity(_)|Action::MigrationBridge(_)|Action::MigrationQuilt(_)|Action::MigrationCvs(_)|Action::MigrationTool(_)|Action::MigrationWeb(_)|Action::IndexConflict(_)|Action::Mailmap(_)|Action::StorageStream(_)|Action::StorageStreamImport(_)|Action::StorageStaticInfo(_)|Action::StorageCapability(_)|Action::StoragePack(_)|Action::StorageIndex(_)|Action::StorageUnpack(_)|Action::IndexObject(_)|Action::PrivateExport(_)|Action::TreeConstruct(_)|Action::CommitConstruct(_)|Action::TreeIndexDiff(_)|Action::ObjectPairDiff(_)|Action::PatchExport(_)|Action::PatchInput(_)|Action::RevisionFormat(_)|Action::IdentityVariable(_)|Action::TextPresentation(_)|Action::ArchiveOrigin(_)|Action::ThreeWayFile(_)|Action::MergeMessage(_)|Action::RefUpdateReview(_)|Action::SymbolicQuery(_)|Action::RevisionRange(_)|Action::RevisionResolve(_)|Action::RefStorage(_)|Action::RefLookup(_)|Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::MaintenanceRepackPreview(_)|Action::MaintenancePackRefsPreview(_)|Action::MaintenanceExpiry(_)|Action::MaintenanceTask(_)|Action::EnrollmentPreflight(_)|Action::MaintenanceDiagnosticArchive(_)|Action::MaintenanceIssueDraft(_)|Action::MaintenanceGcPlan(_)|Action::MaintenanceRedundant(_)|Action::MaintenanceGraph(_)|Action::MaintenanceMidx(_)|Action::MaintenanceIntegrity(_)|Action::RepositoryStructure(_)|Action::BackupInspect(_)|Action::BackupRestorePrecheck(_)|Action::WriteOccupancy(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::RemoteEndpointDraft(_)|Action::RemoteReview(_)|Action::ConfigDraft(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                    matches!(&r.action,Some(Action::TransportSecurity(_)|Action::ResetRehearsal(_)|Action::BranchProtection(_)|Action::FileOperationPlan(_)|Action::FileOperationRead(_)|Action::FileOperationBackup(_)|Action::FileOperationExecute(_)|Action::FileOperationCleanRecheck(_)|Action::CommitIgnore(_)|Action::CollaborationLocal(_)|Action::SnapshotExport(_)|Action::WorktreeAddReview(_)|Action::WorktreeOpen(_)|Action::RecoveryLive(_)|Action::RecoveryLabStart(_)|Action::RecoveryLabQuery(_)|Action::RecoveryLabResolve(_)|Action::RecoveryLabBackup(_)|Action::RecoveryLabAction(_)|Action::RecoveryLabOutcome(_)|Action::ComponentDiagnostic(_)|Action::MergeStrategy(_)|Action::ConnectionSecurity(_)|Action::MigrationBridge(_)|Action::MigrationQuilt(_)|Action::MigrationCvs(_)|Action::MigrationTool(_)|Action::MigrationWeb(_)|Action::IndexConflict(_)|Action::Mailmap(_)|Action::StorageStream(_)|Action::StorageStreamImport(_)|Action::StorageStaticInfo(_)|Action::StorageCapability(_)|Action::StoragePack(_)|Action::StorageIndex(_)|Action::StorageUnpack(_)|Action::IndexObject(_)|Action::PrivateExport(_)|Action::TreeConstruct(_)|Action::CommitConstruct(_)|Action::TreeIndexDiff(_)|Action::ObjectPairDiff(_)|Action::PatchExport(_)|Action::PatchInput(_)|Action::RevisionFormat(_)|Action::IdentityVariable(_)|Action::TextPresentation(_)|Action::ArchiveOrigin(_)|Action::ThreeWayFile(_)|Action::MergeMessage(_)|Action::RefUpdateReview(_)|Action::SymbolicQuery(_)|Action::RevisionRange(_)|Action::RevisionResolve(_)|Action::RefStorage(_)|Action::RefLookup(_)|Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::MaintenanceRepackPreview(_)|Action::MaintenancePackRefsPreview(_)|Action::MaintenanceExpiry(_)|Action::MaintenanceTask(_)|Action::EnrollmentPreflight(_)|Action::MaintenanceDiagnosticArchive(_)|Action::MaintenanceIssueDraft(_)|Action::MaintenanceGcPlan(_)|Action::MaintenanceRedundant(_)|Action::MaintenanceGraph(_)|Action::MaintenanceMidx(_)|Action::MaintenanceIntegrity(_)|Action::RepositoryStructure(_)|Action::BackupInspect(_)|Action::BackupRestorePrecheck(_)|Action::WriteOccupancy(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::RemoteEndpointDraft(_)|Action::RemoteReview(_)|Action::ConfigDraft(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
                         Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
                         Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}
@@ -533,17 +621,19 @@ async fn main() -> std::io::Result<()> {
                 let worker_workspace = workspace.take().filter(|_| selection_id.is_some());
                 workspace = worker_workspace.as_ref().zip(selection_id)
                     .map(|(state, generation)| state.retire_page(generation));
-                let remote_request=matches!(&r.action,Some(Action::OwnedRemotePrepare(_)|Action::OwnedRemoteConfirm(_)|Action::OwnedRemoteRecheck(_)));
-                let first_request=matches!(&r.action,Some(Action::OwnedFirstPlan(_)|Action::OwnedFirstConfirm(_)|Action::OwnedFirstRecover(_)|Action::OwnedChangePlan(_)|Action::OwnedChangeConfirm(_)));
+                let remote_request=matches!(&r.action,Some(Action::OwnedRemotePrepare(_)|Action::OwnedRemoteConfirm(_)|Action::OwnedRemoteRecheck(_)|Action::OwnedUpstreamPrepare(_)|Action::OwnedUpstreamConfirm(_)|Action::OwnedUpstreamRecheck(_)));
+                let first_request=matches!(&r.action,Some(Action::OwnedFirstPlan(_)|Action::OwnedFirstConfirm(_)|Action::OwnedFirstRecover(_)|Action::OwnedChangePlan(_)|Action::OwnedChangeConfirm(_)|Action::OwnedBranchPlan(_)|Action::OwnedBranchConfirm(_)|Action::OwnedBranchRecover(_)));
+                let branch_request=matches!(&r.action,Some(Action::OwnedBranchPlan(_)|Action::OwnedBranchConfirm(_)|Action::OwnedBranchRecover(_)));
                 // Each rehearsal owns a distinct core session; neither can
                 // consume another capability or an ordinarily opened repo.
-                if (remote_request&&(owned.is_some()||stage.is_some()))||(first_request&&owned_remote.is_some()){
+                if (remote_request&&(owned.is_some()||stage.is_some()||branch.is_some()))||(first_request&&owned_remote.is_some())||(first_request&&!branch_request&&branch.is_some()){
                     send(&mut out,error(&r,ErrorCode::Unsupported,"请在独立应用自有会话中操作")).await?;continue;
                 }
-                let worker_owned=if matches!(&r.action,Some(Action::OwnedFirstConfirm(_)|Action::OwnedFirstPlan(_)|Action::OwnedChangePlan(_)|Action::OwnedChangeConfirm(_))){owned.take()}else{None};
-                let worker_stage=if matches!(&r.action,Some(Action::OwnedChangePlan(_)|Action::OwnedChangeConfirm(_))){stage.take()}else{None};
+                let worker_owned=if matches!(&r.action,Some(Action::OwnedFirstConfirm(_)|Action::OwnedFirstPlan(_)|Action::OwnedChangePlan(_)|Action::OwnedChangeConfirm(_)|Action::OwnedBranchPlan(_)|Action::OwnedBranchConfirm(_)|Action::OwnedBranchRecover(_))){owned.take()}else{None};
+                let worker_stage=if matches!(&r.action,Some(Action::OwnedChangePlan(_)|Action::OwnedChangeConfirm(_)|Action::OwnedBranchPlan(_)|Action::OwnedBranchConfirm(_)|Action::OwnedBranchRecover(_))){stage.take()}else{None};
+                let worker_branch=if matches!(&r.action,Some(Action::OwnedBranchPlan(_)|Action::OwnedBranchConfirm(_)|Action::OwnedBranchRecover(_))){branch.take()}else{None};
                 let worker_remote=if remote_request{owned_remote.take()}else{None};
-                let worker = tokio::spawn(Box::pin(execute(r, git.clone(), worker_ctx, worker_workspace,worker_owned,worker_stage,worker_remote, receiver)));
+                let worker = tokio::spawn(Box::pin(execute(r, git.clone(), worker_ctx, worker_workspace,worker_owned,worker_stage,worker_remote,worker_branch, receiver)));
                 active = Some(Active { id, cancel, worker });
             },
             Event::Complete(result) => {
@@ -571,6 +661,7 @@ async fn main() -> std::io::Result<()> {
                     Update::Owned(state)=>owned=state,
                     Update::Stage(value)=>stage=value,
                     Update::OwnedRemote(state)=>owned_remote=state,
+                    Update::OwnedBranch(value)=>branch=value,
                 }
                 send(&mut out, completion.response).await?;
             }
@@ -585,7 +676,7 @@ mod dispatch_tests {
     #[test]
     fn request_dispatch_future_stays_small_enough_for_worker_stack() {
         let (_sender, receiver) = watch::channel(false);
-        let future = execute(Request::default(), None, None, None, None, None, None, receiver);
+        let future = execute(Request::default(), None, None, None, None, None, None, None, receiver);
         let size = std::mem::size_of_val(&future);
         assert!(size <= 64 * 1024, "dispatcher future occupies {size} bytes; box composed query futures");
     }

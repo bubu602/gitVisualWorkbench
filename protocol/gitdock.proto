@@ -8,12 +8,20 @@ message Request {
   uint64 generation = 2;
   oneof action {
     ConnectionSecurityQuery connection_security = 179;
+    OwnedUpstreamPrepare owned_upstream_prepare = 228;
+    OwnedUpstreamConfirm owned_upstream_confirm = 229;
+    OwnedUpstreamRecheck owned_upstream_recheck = 230;
+    OwnedRemoteExternalCapability owned_remote_external_capability = 233;
+    TransportSecurityQuery transport_security = 205;
     EnvironmentQuery environment = 79;
     MaintenanceSpaceQuery maintenance_space = 101;
     MaintenancePackQuery maintenance_pack = 102;
     RepositoryStructureQuery repository_structure = 111;
     InitPreflightQuery init_preflight = 77;
     EnrollmentPreflightQuery enrollment_preflight = 170;
+    OwnedBranchPlanRequest owned_branch_plan = 200;
+    OwnedBranchConfirmRequest owned_branch_confirm = 201;
+    OwnedBranchRecoverRequest owned_branch_recover = 202;
     OwnedChangePlanRequest owned_change_plan = 171;
     OwnedChangeConfirmRequest owned_change_confirm = 172;
     OwnedFirstPlanRequest owned_first_plan = 133;
@@ -51,6 +59,19 @@ message Request {
     OwnedRemoteRecheck owned_remote_recheck = 167;
     StorageStreamQuery storage_stream = 157;
     StorageStreamInput storage_stream_import = 158;
+    FileOperationPlanQuery file_operation_plan = 234;
+    FileOperationReadQuery file_operation_read = 235;
+    FileOperationBackupQuery file_operation_backup = 236;
+    FileOperationExecuteQuery file_operation_execute = 237;
+    FileOperationCleanRecheckQuery file_operation_clean_recheck = 238;
+    CommitIgnoreQuery commit_ignore = 239;
+    RecoveryLiveQuery recovery_live = 207;
+    RecoveryLabStart recovery_lab_start = 208;
+    RecoveryLabQuery recovery_lab_query = 209;
+    RecoveryLabResolve recovery_lab_resolve = 210;
+    RecoveryLabBackup recovery_lab_backup = 211;
+    RecoveryLabAction recovery_lab_action = 212;
+    RecoveryLabOutcomeQuery recovery_lab_outcome = 213;
     MigrationBridgeQuery migration_bridge = 181;
     MigrationQuiltQuery migration_quilt = 182;
     MigrationCvsQuery migration_cvs = 183;
@@ -103,6 +124,11 @@ message Request {
     FileHistoryQuery file_history = 37;
     LargeFilesQuery large_files = 59;
     CommitAttributesQuery commit_attributes = 49;
+    CollaborationLocalQuery collaboration_local = 221;
+    SnapshotExportQuery snapshot_export = 223;
+    WorktreeAddReviewQuery worktree_add_review = 225;
+    WorktreeOpenQuery worktree_open = 227;
+    ComponentDiagnosticQuery component_diagnostic = 193;
     IndexObjectQuery index_object = 159;
     PrivateExportQuery private_export = 160;
     TreeConstructQuery tree_construct = 161;
@@ -133,6 +159,8 @@ message Request {
     MailmapQuery mailmap = 173;
     IndexConflictQuery index_conflict = 175;
     MergeStrategyQuery merge_strategy = 189;
+    BranchProtectionQuery branch_protection = 214;
+    ResetRehearsalQuery reset_rehearsal = 216;
     MergeConflictQuery three_way_file = 135;
     MergeConflictQuery merge_conflict = 38;
     ResetRiskQuery reset_risk = 47;
@@ -256,12 +284,18 @@ message Response {
   uint64 generation = 2;
   oneof result {
     ConnectionSecurity connection_security = 180;
+    OwnedUpstreamPlan owned_upstream_plan = 231;
+    OwnedUpstreamStatus owned_upstream_status = 232;
+    TransportSecurity transport_security = 206;
     EnvironmentResult environment = 80;
     MaintenanceSpace maintenance_space = 101;
     MaintenancePack maintenance_pack = 102;
     RepositoryStructure repository_structure = 112;
     InitPreflight init_preflight = 78;
     EnrollmentPreflight enrollment_preflight = 170;
+    OwnedBranchPlan owned_branch_plan = 200;
+    OwnedBranchStatus owned_branch_confirm = 201;
+    OwnedBranchStatus owned_branch_recover = 202;
     OwnedChangePlan owned_change_plan = 171;
     OwnedChangeStatus owned_change_confirm = 172;
     OwnedFirstPlan owned_first_plan = 133;
@@ -298,6 +332,19 @@ message Response {
     OwnedRemoteStatus owned_remote_status = 169;
     StorageStreamResult storage_stream = 157;
     StorageStreamImportResult storage_stream_import = 158;
+    FileOperationState file_operation_plan = 234;
+    FileOperationState file_operation_read = 235;
+    FileOperationBackup file_operation_backup = 236;
+    FileOperationState file_operation_execute = 237;
+    FileOperationCleanRecheck file_operation_clean_recheck = 238;
+    CommitIgnore commit_ignore = 239;
+    RecoveryLive recovery_live = 207;
+    RecoveryLabState recovery_lab_start = 208;
+    RecoveryLabState recovery_lab_query = 209;
+    RecoveryLabState recovery_lab_resolve = 210;
+    RecoveryLabBackupResult recovery_lab_backup = 211;
+    RecoveryLabState recovery_lab_action = 212;
+    RecoveryLabOutcome recovery_lab_outcome = 213;
     MigrationBridge migration_bridge = 181;
     MigrationQuilt migration_quilt = 182;
     MigrationCvs migration_cvs = 183;
@@ -350,6 +397,10 @@ message Response {
     FileHistoryResults file_history = 38;
     LargeFiles large_files = 60;
     CommitAttributes commit_attributes = 50;
+    CollaborationLocalResult collaboration_local = 222;
+    SnapshotExportResult snapshot_export = 224;
+    WorktreeAddReviewResult worktree_add_review = 226;
+    ComponentDiagnosticResult component_diagnostic = 194;
     IndexObjectResult index_object = 159;
     PrivateExportResult private_export = 160;
     TreeConstructResult tree_construct = 161;
@@ -380,6 +431,8 @@ message Response {
     MailmapResult mailmap = 174;
     IndexConflictResult index_conflict = 176;
     MergeStrategyResult merge_strategy = 190;
+    BranchProtectionResult branch_protection = 215;
+    ResetRehearsalResult reset_rehearsal = 217;
     ThreeWayFileResult three_way_file = 136;
     MergeConflictContext merge_conflict = 39;
     ResetRisk reset_risk = 48;
@@ -1391,3 +1444,160 @@ enum MergeStrategyMode { MERGE_STRATEGY_UNSPECIFIED = 0; MERGE_STRATEGY_ORT = 1;
 message MergeStrategyQuery { string tree_id = 1; string target_oid = 2; repeated string source_oids = 3; MergeStrategyMode mode = 4; string subtree_prefix = 5; }
 message MergeStrategyStep { string target_oid = 1; string source_oid = 2; string base_oid = 3; string result_tree_oid = 4; string private_commit_oid = 5; string status = 6; uint32 total = 7; repeated MergePreviewEntry entries = 8; repeated string parents = 9; }
 message MergeStrategyResult { MergeStrategyQuery query = 1; repeated MergeStrategyStep steps = 2; bool complete = 3; string policy = 4; }
+// GD188–201: fixed diagnostic selection, never an executable command,
+// service control, task replay or arbitrary ambient environment read.
+message ComponentDiagnosticQuery {
+  uint32 screen = 1;
+  string tree_id = 2;
+  string message_template = 3; // GD200 only, literal user-provided display text
+}
+message ComponentDiagnosticResult {
+  uint32 screen = 1;
+  string tree_id = 2;
+  string catalog_state = 3;
+  string config_state = 4;
+  uint32 cache_timeout_seconds = 5;
+  bool cache_timeout_known = 6;
+  bool context_verified = 7;
+  string display_branch = 8;
+  string message_preview = 9;
+  bool missing_placeholder = 10;
+  bool source_hidden = 11;
+  bool detached = 12;
+  bool unborn = 13;
+}
+
+// Recovery observation is read-only. Lab messages operate only on a generated
+// disposable repository, never on the selected user repository.
+message RecoveryLiveQuery { string tree_id = 1; }
+message RecoveryStage { string oid = 1; uint32 mode = 2; uint32 stage = 3; }
+message RecoveryConflict { string display_path = 1; repeated RecoveryStage stages = 2; }
+message RecoveryLive {
+  string tree_id = 1; bool active = 2; string backend = 3; uint32 step = 4; uint32 total = 5;
+  string current_oid = 6; string original_oid = 7; string onto_oid = 8; repeated RecoveryConflict conflicts = 9;
+  bool progress_known = 10; bool current_known = 11;
+}
+message RecoveryLabStart { string tree_id = 1; }
+message RecoveryLabQuery { string tree_id = 1; string session_id = 2; }
+enum RecoveryLabFile { RECOVERY_LAB_FILE_UNSPECIFIED = 0; RECOVERY_LAB_FILE_TEXT = 1; RECOVERY_LAB_FILE_BINARY = 2; RECOVERY_LAB_FILE_SECOND = 3; }
+enum RecoveryLabChoice { RECOVERY_LAB_CHOICE_UNSPECIFIED = 0; RECOVERY_LAB_CHOICE_BASE = 1; RECOVERY_LAB_CHOICE_REPLAY = 2; RECOVERY_LAB_CHOICE_MANUAL_TEXT = 3; }
+enum RecoveryLabOperation { RECOVERY_LAB_OPERATION_UNSPECIFIED = 0; RECOVERY_LAB_OPERATION_CONTINUE = 1; RECOVERY_LAB_OPERATION_SKIP = 2; RECOVERY_LAB_OPERATION_ABORT = 3; }
+message RecoveryLabResolve { string tree_id = 1; string session_id = 2; string snapshot = 3; RecoveryLabFile file = 4; RecoveryLabChoice choice = 5; bytes manual_text = 6; }
+message RecoveryLabBackup { string tree_id = 1; string session_id = 2; string snapshot = 3; }
+message RecoveryLabAction { string tree_id = 1; string session_id = 2; string snapshot = 3; RecoveryLabOperation operation = 4; string backup_id = 5; }
+message RecoveryLabSide { uint32 stage = 1; string oid = 2; uint32 size = 3; string sha256 = 4; bytes text = 5; }
+message RecoveryLabConflict { RecoveryLabFile file = 1; string display_path = 2; bool binary = 3; repeated RecoveryLabSide sides = 4; }
+message RecoveryLabState {
+  string tree_id = 1; string session_id = 2; string snapshot = 3; string head = 4; string original = 5; string onto = 6;
+  bool active = 7; uint32 step = 8; uint32 total = 9; string current_oid = 10; repeated RecoveryLabConflict conflicts = 11;
+  bool clean = 12; bool completed = 13; bool aborted = 14; string branch = 15; uint32 backup_count = 16;
+}
+message RecoveryLabBackupResult { string tree_id = 1; string session_id = 2; string snapshot = 3; string backup_id = 4; string sha256 = 5; uint32 files = 6; bool verified = 7; }
+message RecoveryLabOutcomeQuery { string tree_id = 1; string session_id = 2; string snapshot = 3; }
+message RecoveryLabOutcome { string tree_id = 1; string session_id = 2; string snapshot = 3; string original = 4; string new_tip = 5;
+  bool completed = 6; bool aborted = 7; bool comparison_available = 8; string range_diff = 9; uint32 backup_count = 10; }
+
+// A ref-only app-owned non-current branch operation, no tracking or reflog
+// migration; never ordinary repository branch mutation.
+message OwnedBranchPlanRequest { string workspace_id=1; bool rename=2; string old_name=3; string new_name=4; bool explicit_ref_only=5; }
+message OwnedBranchPlan { string workspace_id=1; bool rename=2; string old_name=3; string new_name=4; string target_oid=5; bytes plan_id=6; bytes receipt_digest=7; bytes challenge=8; bool independently_restored=9; bool ref_only_no_reflog=10; }
+message OwnedBranchConfirmRequest { string workspace_id=1; bool rename=2; bytes plan_id=3; bytes receipt_digest=4; bytes challenge=5; bool explicitly_confirmed=6; }
+message OwnedBranchRecoverRequest { string workspace_id=1; bool rename=2; }
+message OwnedBranchStatus { string workspace_id=1; bool rename=2; bytes plan_id=3; int64 task_id=4; int64 sequence=5; FirstCommitTaskState state=6; string verified_branch=7; string verified_target_oid=8; }
+// GD054–057: fixed local objects only, no remote, no live worktree read.
+message CollaborationLocalQuery {
+  string tree_id = 1; uint32 screen = 2; string revision = 3;
+  bytes path_key = 4; repeated string rules = 5; bool cone = 6;
+  string from_revision = 7; uint32 batch_size = 8; bool sparse_only = 9;
+  bool boundary = 10; bool initialize = 11; bool recursive = 12;
+}
+message CollaborationLocalRow {
+  bytes path_key = 1; string display_path = 2; string oid = 3;
+  uint64 size = 4; string state = 5;
+}
+message CollaborationLocalResult {
+  string tree_id = 1; uint32 screen = 2; string status = 3; string resolved_oid = 4;
+  repeated CollaborationLocalRow rows = 5; uint32 total = 6; bool truncated = 7;
+  bool local_promisor_configured = 8; bool lfs_catalog_listed = 9;
+  string transport = 10; string pointer_hash = 11; uint64 pointer_size = 12;
+  string local_object_state = 13;
+  string committed_filter = 14; // lfs, unspecified, unset, set, other_hidden, unavailable
+}
+// GD058/059: private bounded output only. Never accepts a destination path.
+message SnapshotExportQuery {
+  string tree_id = 1; string mode = 2; string revision = 3;
+  string from_revision = 4; string prefix = 5; string file_name = 6;
+  bool all_refs = 7; bool confirm_private = 8; bool include_worktree = 9;
+  bool external_destination = 10;
+}
+message SnapshotExportResult {
+  string tree_id = 1; string status = 2; string resolved_oid = 3;
+  string output_path = 4; uint64 size = 5; string sha256 = 6;
+  repeated string refs = 7; repeated string prerequisites = 8;
+  repeated string archive_paths = 9; bool verified = 10; bool private_only = 11;
+}
+// GD053: native operation in new private scratch only; no source user writes.
+message WorktreeAddReviewQuery {
+  string tree_id = 1; string revision = 2; string branch = 3;
+  bool new_branch = 4; bool lock_after = 5; bool confirm_private = 6;
+  string target_directory = 7; bool inspect_target = 8;
+}
+message WorktreeAddReviewResult {
+  string tree_id = 1; string status = 2; string oid = 3; string branch = 4;
+  bool private_only = 5; bool locked = 6;
+  string target_state = 7; // absent or empty, blocked, unobserved; never write permission
+}
+
+// GD052: requires exact fresh registered path + explicit trust. Returns Repository.
+message WorktreeOpenQuery { string tree_id = 1; bytes path_key = 2; bool trusted = 3; }
+// File-operation practice uses generated disposable data only. Ignore query
+// uses an immutable selected commit and its committed ignore rules only.
+enum FileOperationKind { FILE_OPERATION_KIND_UNSPECIFIED = 0; FILE_OPERATION_KIND_RESTORE = 1; FILE_OPERATION_KIND_MOVE = 2; FILE_OPERATION_KIND_UNTRACK = 3; FILE_OPERATION_KIND_CLEAN = 4; FILE_OPERATION_KIND_STASH_CREATE = 5; FILE_OPERATION_KIND_STASH_APPLY = 6; }
+enum FileOperationPhase { FILE_OPERATION_PHASE_PREPARED = 0; FILE_OPERATION_PHASE_EXECUTING = 1; FILE_OPERATION_PHASE_VERIFIED = 2; FILE_OPERATION_PHASE_REFUSED = 3; FILE_OPERATION_PHASE_UNKNOWN = 4; }
+message FileOperationPlanQuery { string tree_id = 1; FileOperationKind kind = 2; bool hazard_fixture = 3; bool keep_index = 4; bool include_untracked = 5; bool include_dirs = 6; bool include_ignored = 7; }
+message FileOperationReadQuery { string tree_id = 1; string session_id = 2; }
+message FileOperationBackupQuery { string tree_id = 1; string session_id = 2; string snapshot = 3; }
+message FileOperationExecuteQuery { string tree_id = 1; string session_id = 2; string snapshot = 3; string backup_id = 4; bool confirm_missing_deletion = 5; }
+message FileOperationCleanRecheckQuery { string tree_id = 1; string session_id = 2; string snapshot = 3; }
+message FileOperationPath { string path = 1; bool exists = 2; string sha256 = 3; bool tracked = 4; string index_oid = 5; }
+message FileOperationState {
+  string tree_id = 1; string session_id = 2; string snapshot = 3; FileOperationKind kind = 4; FileOperationPhase phase = 5;
+  bool hazard_fixture = 6; bool blocked = 7; bool missing_deletion = 8; string reason = 9;
+  repeated FileOperationPath paths = 10; string head = 11; string index_digest = 12; string stash_oid = 13;
+  repeated string clean_candidates = 14; repeated string conflicts = 15; uint32 backup_count = 16;
+  string original_stash = 17; bool new_stash = 18; bool keep_index = 19; bool include_untracked = 20;
+}
+message FileOperationBackup { string tree_id = 1; string session_id = 2; string snapshot = 3; string backup_id = 4; string sha256 = 5; uint32 files = 6; bool verified = 7; }
+message FileOperationCleanRecheck { string tree_id = 1; string session_id = 2; string snapshot = 3; bool unchanged = 4; repeated string candidates = 5; repeated string added = 6; repeated string removed = 7; }
+message CommitIgnoreQuery { string tree_id = 1; string oid = 2; string path = 3; }
+message CommitIgnore { string tree_id = 1; string oid = 2; string path = 3; bool tracked = 4; bool ignored = 5; bool matched_rule = 6; string rule_file = 7; uint32 rule_line = 8; string pattern = 9; bool masked = 10; }
+
+message BranchProtectionQuery { string tree_id = 1; string branch_name = 2; string expected_head_oid = 3; string expected_tip_oid = 4; bool preserve_detached = 5; bool rehearse = 6; string expected_lease = 7; }
+message BranchProtectionResult { BranchProtectionQuery query = 1; string lease = 2; string status = 3; bool merged = 4; repeated string occupied_paths = 5; bool private_ref_readback = 6; uint32 remote_refs_preserved = 7; string observed_tip_oid = 8; }
+
+message ResetRehearsalQuery { string tree_id = 1; string head_oid = 2; string target_oid = 3; bool rehearse = 4; string expected_lease = 5; }
+message ResetRehearsalPath { bytes path_key = 1; string before_index_oid = 2; string before_worktree_digest = 3; string target_index_oid = 4; string after_worktree_digest = 5; }
+message ResetRehearsalResult { ResetRehearsalQuery query = 1; string lease = 2; string manifest_digest = 3; bool archive_verified = 4; bool independent_restore_verified = 5; bool private_reset_verified = 6; bool second_restore_verified = 7; uint32 index_entries = 8; uint32 worktree_entries = 9; repeated ResetRehearsalPath paths = 10; }
+
+// Fixed local tracking configuration only after verified owned local transfer.
+message OwnedUpstreamPrepare { string workspace_id = 1; bytes remote_plan_id = 2; bool explicitly_review = 3; }
+message OwnedUpstreamConfirm { string workspace_id = 1; bytes remote_plan_id = 2; bytes plan_id = 3; bytes receipt_digest = 4; bytes challenge = 5; bool explicitly_confirmed = 6; }
+message OwnedUpstreamRecheck { string workspace_id = 1; bytes remote_plan_id = 2; bytes plan_id = 3; }
+message OwnedUpstreamPlan { string workspace_id = 1; bytes remote_plan_id = 2; bytes plan_id = 3; bytes receipt_digest = 4; bytes challenge = 5; string candidate_oid = 6; string tracking_ref = 7; bool exact_old_config_backed_up = 8; }
+message OwnedUpstreamStatus { string workspace_id = 1; bytes remote_plan_id = 2; bytes plan_id = 3; int64 task_id = 4; int64 sequence = 5; string candidate_oid = 6; string observed_receiver_oid = 7; string observed_tracking_oid = 8; bool config_verified = 9; bool binding_verified = 10; bool completed = 11; bool unknown = 12; bool source_other_bytes_unchanged = 13; bool counts_verified = 14; uint32 ahead = 15; uint32 behind = 16; }
+
+// Explicit refusal surface: this local-only capability never performs outside
+// authentication, queries server branch protection, or forces remote updates.
+enum OwnedRemoteExternalKind { OWNED_REMOTE_EXTERNAL_UNSPECIFIED = 0; OWNED_REMOTE_EXTERNAL_AUTHENTICATE = 1; OWNED_REMOTE_EXTERNAL_PROTECTION = 2; OWNED_REMOTE_EXTERNAL_FORCE_UPDATE = 3; }
+message OwnedRemoteExternalCapability { OwnedRemoteExternalKind kind = 1; }
+
+message TransportSecurityQuery { string tree_id = 1; string remote_name = 2; uint32 kind = 3; }
+message TransportEndpoint { bool push = 1; string protocol = 2; string host = 3; bool redacted = 4; }
+message TransportSecurity {
+ string tree_id = 1; string remote_name = 2; uint32 kind = 3; string component = 4;
+ repeated TransportEndpoint endpoints = 5; uint32 includes = 6; bool rewrites = 7;
+ string global_policy = 8; string protocol_policy = 9; uint32 global_policy_count = 10; uint32 protocol_policy_count = 11;
+ string tls_verify = 12; uint32 tls_verify_count = 13; uint32 scoped_tls_count = 14;
+ bool catalog_observed = 15; bool component_listed = 16; bool policy_blocked = 17;
+ bool session_verified = 18; bool write_allowed = 19;
+}

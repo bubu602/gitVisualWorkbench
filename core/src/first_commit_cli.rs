@@ -674,3 +674,94 @@ impl<'a> PreparedStage<'a>{
         if ok&&regular(&g.join("index")).ok().is_some_and(|(id,b)|id==self.lease.identity&&b==bytes){Publication::Published}else{Publication::Unknown}
     }
 }
+
+// App-owned ref-only create/rename gate. Current main stays verified and
+// pinned. No reflog/tracking migration is attempted; refuse existing logs,
+// do not create new logs, and never accept current branch or arbitrary ref.
+pub(crate) struct PreparedBranchRefs<'a>{
+    root:PathBuf,main_ref:(Identity,Vec<u8>),old_ref:Option<(String,Identity,Vec<u8>)>,new:String,
+    before:Snapshot,lease:&'a IndexLease,child:Child,isolation:Isolation,locks:Vec<(PathBuf,Identity)>,
+}
+impl<'a> PreparedBranchRefs<'a>{
+    pub(crate) async fn pin(root:&Path,executable:&Path,main:&str,old:Option<&str>,new:&str,target:&str,lease:&'a IndexLease)->Result<Self>{
+        leaf(new)?;if new.eq_ignore_ascii_case("main"){return Err(Error::Unsupported);}
+        if let Some(o)=old{leaf(o)?;if o.eq_ignore_ascii_case("main")||o.eq_ignore_ascii_case(new){return Err(Error::Unsupported);}}
+        if !root.is_absolute()||!executable.is_absolute()||lease.root!=root||fs::canonicalize(root).map_err(|_|Error::Unverified)?!=root||
+            main!=target||!matches!(main.len(),40|64)||!main.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Unsupported);}
+        let before=Snapshot::read(root)?;if before.head!=b"ref: refs/heads/main\n"{return Err(Error::Stale);}lease.verify()?;
+        let g=root.join(".git");let main_ref=regular(&g.join("refs/heads/main"))?;
+        if main_ref.1!=format!("{main}\n").as_bytes(){return Err(Error::Stale);}
+        absent(&g.join("packed-refs.lock"))?;absent(&g.join("HEAD.lock"))?;absent(&g.join("refs/heads/main.lock"))?;absent(&g.join("refs/heads").join(new))?;
+        absent(&g.join("refs/heads").join(format!("{new}.lock")))?;absent(&g.join("logs/refs/heads").join(new))?;
+        let old_ref=if let Some(o)=old{
+            absent(&g.join("refs/heads").join(format!("{o}.lock")))?;absent(&g.join("logs/refs/heads").join(o))?;
+            let (id,b)=regular(&g.join("refs/heads").join(o))?;if b!=format!("{target}\n").as_bytes(){return Err(Error::Stale);}
+            Some((o.to_owned(),id,b))}else{None};
+        let mut cmd=Command::new(executable);
+        cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
+            .env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root)
+            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","update-ref","--stdin"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
+        let mut t=Self{root:root.into(),main_ref,old_ref,new:new.into(),before,lease,child,isolation,locks:Vec::new()};
+        let mut q=format!("start\noption no-deref\nverify refs/heads/main {main}\noption no-deref\ncreate refs/heads/{new} {target}\n");
+        if let Some(o)=old{q.push_str(&format!("option no-deref\ndelete refs/heads/{o} {target}\n"));}
+        q.push_str("prepare\n");
+        if t.exchange(&q,b"start: ok\nprepare: ok\n").await.is_err(){t.abort().await;return Err(Error::Unverified);}
+        let checks=(||{
+            let mut paths=vec![g.join("HEAD.lock"),g.join("refs/heads/main.lock"),g.join("refs/heads").join(format!("{new}.lock"))];
+            if let Some(o)=old{paths.push(g.join("refs/heads").join(format!("{o}.lock")));paths.push(g.join("packed-refs.lock"));}
+            for p in paths{let id=regular(&p)?.0;t.locks.push((p,id));}t.verify()?;Ok(())
+        })();
+        if let Err(e)=checks{t.abort().await;Err(e)}else{Ok(t)}
+    }
+    fn verify(&self)->Result<()>{
+        self.lease.verify()?;let g=self.root.join(".git");
+        if Snapshot::read(&self.root)?!=self.before||regular(&g.join("refs/heads/main"))?!=self.main_ref{return Err(Error::Stale);}
+        absent(&g.join("refs/heads").join(&self.new))?;absent(&g.join("logs/refs/heads").join(&self.new))?;
+        if let Some((o,id,b))=&self.old_ref{let expected=regular(&g.join("refs/heads").join(o))?;if expected.0!=*id||expected.1!=*b{return Err(Error::Stale);}
+            absent(&g.join("logs/refs/heads").join(o))?;}
+        if self.locks.len()!=if self.old_ref.is_some(){5}else{3}{return Err(Error::Unverified);}
+        for (p,id) in &self.locks{if regular(p)?.0!=*id{return Err(Error::Stale);}}Ok(())
+    }
+    async fn exchange(&mut self,command:&str,expected:&[u8])->Result<()>{
+        timeout(WAIT,async{
+            self.child.stdin.as_mut().ok_or(Error::Unverified)?.write_all(command.as_bytes()).await.map_err(|_|Error::Unverified)?;
+            let mut out=vec![0;expected.len()];self.child.stdout.as_mut().ok_or(Error::Unverified)?.read_exact(&mut out).await.map_err(|_|Error::Unverified)?;
+            if out!=expected{return Err(Error::Unverified);}Ok(())}).await.map_err(|_|Error::Unverified)?
+    }
+    async fn stop(&mut self)->bool{self.child.stdin.take();match timeout(WAIT,self.isolation.wait(&mut self.child)).await{Ok(Ok(s))=>s.success(),_=>{let _=self.isolation.stop();false}}}
+    pub(crate) async fn abort(mut self){let _=self.exchange("abort\n",b"abort: ok\n").await;self.stop().await;}
+    pub(crate) async fn commit(mut self)->Publication{
+        if self.verify().is_err(){self.abort().await;return Publication::Unknown;}
+        let result=self.exchange("commit\n",b"commit: ok\n").await;let stopped=self.stop().await;
+        if result.is_ok()&&stopped{Publication::Published}else{Publication::Unknown}
+    }
+}
+#[cfg(test)]
+mod branch_gate_tests{
+    use super::*;
+    #[tokio::test]
+    async fn noncurrent_ref_create_and_rename_native_dual_format_lock_gate(){
+        let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p|p.join("git")).find(|p|p.is_absolute()&&p.is_file()).unwrap().canonicalize().unwrap();
+        for fmt in ["sha1","sha256"]{
+            let temp=tempfile::tempdir().unwrap();let root=temp.path();
+            let git=|a:&[&str]|{let o=std::process::Command::new(&exe).current_dir(root).env_clear().env("HOME",root).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(a).output().unwrap();assert!(o.status.success(),"{a:?}: {}",String::from_utf8_lossy(&o.stderr));o.stdout};
+            git(&["init","-q","--template=","-b","main",&format!("--object-format={fmt}")]);fs::write(root.join("draft"),b"content\n").unwrap();git(&["add","draft"]);
+            git(&["-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","first"]);
+            let oid=String::from_utf8(git(&["rev-parse","HEAD"])).unwrap().trim_end().to_owned();let raw=fs::read(root.join(".git/index")).unwrap();
+            let lease=IndexLease::acquire(root).unwrap();
+            assert!(PreparedBranchRefs::pin(root,&exe,&oid,None,"main",&oid,&lease).await.is_err());
+            let p=PreparedBranchRefs::pin(root,&exe,&oid,None,"topic",&oid,&lease).await.unwrap();
+            for f in ["HEAD.lock","refs/heads/main.lock","refs/heads/topic.lock"]{assert!(root.join(".git").join(f).is_file());}
+            assert!(matches!(p.commit().await,Publication::Published));
+            assert!(!root.join(".git/logs/refs/heads/topic").exists());
+            let p=PreparedBranchRefs::pin(root,&exe,&oid,Some("topic"),"new-topic",&oid,&lease).await.unwrap();
+            for f in ["HEAD.lock","refs/heads/main.lock","refs/heads/topic.lock","refs/heads/new-topic.lock","packed-refs.lock"]{assert!(root.join(".git").join(f).is_file());}
+            assert!(matches!(p.commit().await,Publication::Published));drop(lease);
+            assert!(!root.join(".git/refs/heads/topic").exists());assert!(!root.join(".git/logs/refs/heads/new-topic").exists());
+            assert_eq!(git(&["rev-parse","new-topic"]),format!("{oid}\n").as_bytes());assert_eq!(git(&["symbolic-ref","HEAD"]),b"refs/heads/main\n");
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(),raw);
+        }
+    }
+}

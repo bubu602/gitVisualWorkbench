@@ -1,5 +1,7 @@
 #include "OwnedRemoteDialog.h"
+#include "OwnedUpstreamDialog.h"
 #include "CoreClient.h"
+#include "TaskAudit.h"
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
@@ -12,6 +14,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <optional>
 #include <algorithm>
@@ -25,6 +28,9 @@ QByteArray toHex(const std::string &s){return QByteArray(s.data(),qsizetype(s.si
 QLabel *plain(const QString &s,QWidget *p){auto *l=new QLabel(s,p);l->setWordWrap(true);l->setTextFormat(Qt::PlainText);l->setTextInteractionFlags(Qt::TextSelectableByMouse);return l;}
 }
 void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint){
+    showOwnedRemoteDialog(parent,gitExecutableHint,nullptr,QString(),QString(),false);
+}
+void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,TaskAudit *audit,const QString &prefillWorkspace,const QString &prefillPlan,bool recoveryOnly){
     QDialog dialog(parent);dialog.setWindowTitle(tr("应用自有本地远端 · 转移与核验"));dialog.resize(800,620);
     CoreClient core(&dialog);auto *layout=new QVBoxLayout(&dialog);
     layout->addWidget(plain(tr("只创建 GitDock 自有的全新临时源仓库、独立校验库和本地裸接收库。不会访问现有仓库或网络，不执行普通 Git 推送，也不会设置上游。仅支持有安装期 Git 摘要校验的 Linux 环境；普通安装可能拒绝。临时目录可能被系统清理。"),&dialog));
@@ -41,19 +47,26 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint){
     auto *recoveryRow=new QHBoxLayout;layout->addLayout(recoveryRow);
     auto *copy=new QPushButton(tr("复制核验标识"),&dialog);auto *recover=new QPushButton(tr("只读核验已有工作区"),&dialog);recover->setObjectName("ownedRemoteRecover");recoveryRow->addWidget(copy);recoveryRow->addWidget(recover);
     auto *status=plain(QString(),&dialog);status->setObjectName("ownedRemoteStatus");layout->addWidget(status,1);
+    auto *nextUpstream=new QPushButton(tr("另行核对本地跟踪配置…"),&dialog);nextUpstream->setObjectName("ownedRemoteNextUpstream");layout->addWidget(nextUpstream);
+    if(recoveryOnly){
+        nextUpstream->hide();create->hide();format->hide();prepare->hide();review->hide();consent->hide();confirm->hide();
+        workspace->setText(prefillWorkspace);planId->setText(prefillPlan);
+        dialog.setWindowTitle(tr("只读核验选中自有远端任务"));
+    }
     auto *close=new QPushButton(tr("关闭"),&dialog);close->setDefault(true);layout->addWidget(close);
-    for(auto *b:{choose,prepare,confirm,copy,recover})b->setAutoDefault(false);
+    for(auto *b:{choose,prepare,confirm,copy,recover,nextUpstream})b->setAutoDefault(false);
     quint64 requestId=0,generation=0,pendingId=0,pendingGeneration=0,planGeneration=0;
     enum Phase{Idle,HelloPrepare,HelloRecover,Prepare,Confirm,Recover};Phase phase=Idle;
-    bool handshaken=false,submitted=false,offline=false;std::optional<OwnedRemotePlan> plan;OwnedRemotePrepare input;OwnedRemoteRecheck recovery;
+    bool handshaken=false,submitted=false,offline=false,verifiedTransfer=false,openUpstream=false;std::optional<OwnedRemotePlan> plan;OwnedRemotePrepare input;OwnedRemoteRecheck recovery;
     auto idsValid=[&]{return idValid(workspace->text().toStdString())&&hex(planId->text().toStdString(),64);};
     auto refresh=[&]{
         const bool idle=phase==Idle&&!offline;
         choose->setEnabled(idle&&!handshaken&&!plan);format->setEnabled(idle&&!plan);create->setEnabled(idle&&!plan);
-        prepare->setEnabled(idle&&!plan&&create->isChecked()&&!gitPath->text().isEmpty());
-        consent->setEnabled(idle&&plan&&!submitted&&handshaken);confirm->setEnabled(idle&&plan&&!submitted&&handshaken&&consent->isChecked());
-        workspace->setReadOnly(!idle||plan.has_value());planId->setReadOnly(!idle||plan.has_value());
+        prepare->setEnabled(!recoveryOnly&&idle&&!plan&&create->isChecked()&&!gitPath->text().isEmpty());
+        consent->setEnabled(!recoveryOnly&&idle&&plan&&!submitted&&handshaken);confirm->setEnabled(!recoveryOnly&&idle&&plan&&!submitted&&handshaken&&consent->isChecked());
+        workspace->setReadOnly(recoveryOnly||!idle||plan.has_value());planId->setReadOnly(recoveryOnly||!idle||plan.has_value());
         copy->setEnabled(idsValid());recover->setEnabled(idle&&idsValid()&&!gitPath->text().isEmpty()&&(!plan||submitted));
+        nextUpstream->setEnabled(!recoveryOnly&&idle&&verifiedTransfer&&idsValid());
     };
     auto send=[&](Request r,Phase p,quint64 gen){
         r.set_request_id(++requestId);r.set_generation(gen);pendingId=requestId;pendingGeneration=gen;phase=p;
@@ -96,6 +109,8 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint){
                 (v.observed_remote_oid().empty()||hex(v.observed_remote_oid(),len))&&v.completed()!=v.unknown()&&!v.upstream_configured()&&
                 (!v.completed()||(v.remote_read_verified()&&v.verified_source_unchanged()&&v.observed_remote_oid()==v.candidate_oid()));
             if(!valid){status->setText(tr("回执未核实；请保留工作区和计划标识，不重试。"));refresh();return;}
+            if(audit)audit->ownedRemoteObserved(v);
+            verifiedTransfer=v.completed();
             status->setText(tr("任务 %1 · 记录序号 %2\n%3\n%4\n%5")
                 .arg(v.task_id()).arg(v.sequence())
                 .arg(v.completed()?tr("实际生成裸库对象与目标引用已核验，源仓库未变更。"):tr("结果未知或目标已变化；不会重放转移。"))
@@ -117,6 +132,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint){
         QMessageBox c(QMessageBox::Question,tr("最终确认自有本地转移"),tr("只转移已独立核验的对象包到本次生成的裸仓库，且仅在目标引用不存在时建立它。不会联网或修改普通仓库。"),QMessageBox::Yes|QMessageBox::No,&dialog);
         c.setDefaultButton(QMessageBox::No);if(c.exec()!=QMessageBox::Yes)return;
         Request r;auto *q=r.mutable_owned_remote_confirm();q->set_workspace_id(plan->workspace_id());q->set_plan_id(plan->plan_id());q->set_receipt_digest(plan->receipt_digest());q->set_challenge(plan->challenge());q->set_explicitly_confirmed(true);submitted=true;
+        if(audit)audit->ownedRemoteSubmitted(workspace->text(),planId->text(),QString::fromStdString(plan->candidate_oid()));
         status->setText(tr("确认已发送。关闭窗口不代表回滚；请保留核验标识。"));send(std::move(r),Confirm,planGeneration);
     });
     QObject::connect(copy,&QPushButton::clicked,&dialog,[&]{if(idsValid())QApplication::clipboard()->setText(workspace->text()+"\n"+planId->text());});
@@ -125,6 +141,13 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint){
         recovery.set_workspace_id(workspace->text().toStdString());recovery.set_plan_id(QByteArray::fromHex(planId->text().toLatin1()).toStdString());
         if(handshaken)sendRecover();else hello(HelloRecover);
     });
+    QObject::connect(nextUpstream,&QPushButton::clicked,&dialog,[&]{if(nextUpstream->isEnabled()){openUpstream=true;dialog.accept();}});
     QObject::connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);refresh();dialog.exec();
     QObject::disconnect(&core,nullptr,&dialog,nullptr);core.closeSession();
+    if(openUpstream&&parent){
+        const auto exe=gitPath->text(),id=workspace->text(),base=planId->text();
+        // The callback runs only after this dialog/core destructor releases
+        // the durable Store lock. No implicit configure action is issued.
+        QTimer::singleShot(0,parent,[parent,exe,id,base]{showOwnedUpstreamDialog(parent,exe,id,base);});
+    }
 }

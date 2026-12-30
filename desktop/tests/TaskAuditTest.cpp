@@ -44,6 +44,30 @@ private slots:
         // Clearing persisted history doesn't erase currently visible session rows.
         QCOMPARE(audit.records().size(),4);
     }
+    void ownedRemoteStatusUnknownUntilReadbackAndOptInSeparate(){
+        QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        using namespace gitdock::v1;
+        TaskAudit audit;QVERIFY(!audit.ownedRetentionEnabled());const QString w="A0123456789BCDEF",plan=QString(64,'a'),oid=QString(40,'b');
+        audit.ownedRemoteSubmitted("../bad",plan,oid);QVERIFY(audit.ownedRemoteRecords().isEmpty());
+        audit.ownedRemoteSubmitted(w,plan,oid);audit.ownedRemoteSubmitted(w,plan,oid);
+        QCOMPARE(audit.ownedRemoteRecords().size(),1);QVERIFY(!audit.ownedRemoteRecords()[0].verified);QCOMPARE(audit.ownedRemoteRecords()[0].sequence,0);
+        QVERIFY(audit.setRetention(true));TaskAudit noOwned;QVERIFY(noOwned.ownedRemoteRecords().isEmpty());
+        QVERIFY(audit.setOwnedRetention(true));
+        {TaskAudit restarted;QCOMPARE(restarted.ownedRemoteRecords().size(),1);QVERIFY(!restarted.ownedRemoteRecords()[0].verified);}
+        OwnedRemoteStatus v;v.set_workspace_id(w.toStdString());v.set_plan_id(QByteArray::fromHex(plan.toLatin1()).toStdString());v.set_candidate_oid(oid.toStdString());v.set_observed_remote_oid(oid.toStdString());v.set_task_id(7);v.set_sequence(3);v.set_completed(true);
+        audit.ownedRemoteObserved(v);QVERIFY(!audit.ownedRemoteRecords()[0].verified);
+        v.set_remote_read_verified(true);v.set_verified_source_unchanged(true);audit.ownedRemoteObserved(v);QVERIFY(audit.ownedRemoteRecords()[0].verified);
+        // Late older readback and unrelated generation cannot overwrite selected task.
+        v.set_sequence(2);v.set_completed(false);v.set_unknown(true);audit.ownedRemoteObserved(v);QVERIFY(audit.ownedRemoteRecords()[0].verified);
+        v.set_sequence(4);v.set_observed_remote_oid(std::string(40,'c'));audit.ownedRemoteObserved(v);QVERIFY(!audit.ownedRemoteRecords()[0].verified);
+        QCOMPARE(audit.ownedRemoteRecords()[0].sequence,4);QCOMPARE(audit.ownedRemoteRecords()[0].observed,QString(40,'c'));
+        {TaskAudit restarted;QCOMPARE(restarted.ownedRemoteRecords().size(),1);QCOMPARE(restarted.ownedRemoteRecords()[0].sequence,4);QVERIFY(!restarted.ownedRemoteRecords()[0].verified);}
+        {TaskAudit other;v.set_sequence(5);other.ownedRemoteObserved(v);}
+        QCOMPARE(audit.ownedRemoteRecords()[0].sequence,5);
+        v.set_sequence(4);audit.ownedRemoteObserved(v);QCOMPARE(audit.ownedRemoteRecords()[0].sequence,5);
+        QVERIFY(audit.setOwnedRetention(false));TaskAudit cleared;QVERIFY(cleared.ownedRemoteRecords().isEmpty());QCOMPARE(audit.ownedRemoteRecords().size(),1);
+    }
+
 };
 QTEST_GUILESS_MAIN(TaskAuditTest)
 #include "TaskAuditTest.moc"

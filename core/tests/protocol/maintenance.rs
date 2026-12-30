@@ -458,3 +458,143 @@ fn migration_quilt_cvs_web_actual_preflight_both_formats(){
         assert_eq!(before,snapshot(dir));assert_eq!(std::fs::read(dir.join("focus.txt")).unwrap(),b"c\n");
     }
 }
+#[test]
+fn recovery_live_actual_interrupted_source_both_formats(){
+    use gitdock_core::pb::RecoveryLiveQuery;
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::write(dir.join("focus.txt"),b"base\n").unwrap();
+        git(dir,&["add","focus.txt"]);git(dir,&["commit","-qm","base"]);git(dir,&["switch","-c","replay"]);
+        std::fs::write(dir.join("focus.txt"),b"replay\n").unwrap();git(dir,&["commit","-qam","replay"]);let original=oid(dir);
+        git(dir,&["switch","main"]);std::fs::write(dir.join("focus.txt"),b"target\n").unwrap();git(dir,&["commit","-qam","target"]);let onto=oid(dir);
+        git(dir,&["switch","replay"]);
+        let mut cmd=Command::new(executable());
+        for (key,_) in std::env::vars_os(){if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(key);}}
+        cmd.current_dir(dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).env("GIT_OPTIONAL_LOCKS","0").args(["-c","maintenance.auto=false","-c","gc.auto=0","-c","user.name=Fixture","-c","user.email=fixture@example.invalid","rebase","--merge","main"]);
+        let status=cmd.output().unwrap();assert!(!status.status.success());
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let before=snapshot(dir);let query=||Action::RecoveryLive(RecoveryLiveQuery{tree_id:repo.tree_id.clone()});
+        let Reply::RecoveryLive(v)=c.call(query())else{panic!("live state")};
+        assert!(v.active&&v.progress_known&&v.step==1&&v.total==1&&v.current_oid==original&&v.original_oid==original&&v.onto_oid==onto);
+        assert_eq!(v.conflicts.len(),1);assert_eq!(v.conflicts[0].display_path,"focus.txt");assert_eq!(v.conflicts[0].stages.len(),3);
+        assert_eq!(before,snapshot(dir));
+        git(dir,&["rebase","--abort"]);let after=snapshot(dir);
+        let Reply::RecoveryLive(v)=c.call(query())else{panic!("external completion")};
+        assert!(!v.active&&v.conflicts.is_empty());assert_eq!(after,snapshot(dir));
+    }
+}
+#[test]
+fn recovery_lab_staged_continue_skip_abort_actual_both_formats(){
+    use gitdock_core::pb::{RecoveryLabStart,RecoveryLabQuery,RecoveryLabResolve,RecoveryLabBackup,RecoveryLabAction,RecoveryLabOutcomeQuery,
+        RecoveryLabFile as F,RecoveryLabChoice as C,RecoveryLabOperation as O};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","unrelated source"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};let before=snapshot(dir);
+        let start=||Action::RecoveryLabStart(RecoveryLabStart{tree_id:repo.tree_id.clone()});
+        let query=|v:&gitdock_core::pb::RecoveryLabState|Action::RecoveryLabQuery(RecoveryLabQuery{tree_id:repo.tree_id.clone(),session_id:v.session_id.clone()});
+        let resolve=|v:&gitdock_core::pb::RecoveryLabState,file:F,choice:C,manual_text:Vec<u8>|Action::RecoveryLabResolve(RecoveryLabResolve{tree_id:repo.tree_id.clone(),session_id:v.session_id.clone(),snapshot:v.snapshot.clone(),file:file as i32,choice:choice as i32,manual_text});
+        let backup=|v:&gitdock_core::pb::RecoveryLabState|Action::RecoveryLabBackup(RecoveryLabBackup{tree_id:repo.tree_id.clone(),session_id:v.session_id.clone(),snapshot:v.snapshot.clone()});
+        let action=|v:&gitdock_core::pb::RecoveryLabState,operation:O,backup_id:String|Action::RecoveryLabAction(RecoveryLabAction{tree_id:repo.tree_id.clone(),session_id:v.session_id.clone(),snapshot:v.snapshot.clone(),operation:operation as i32,backup_id});
+        let outcome=|v:&gitdock_core::pb::RecoveryLabState|Action::RecoveryLabOutcome(RecoveryLabOutcomeQuery{tree_id:repo.tree_id.clone(),session_id:v.session_id.clone(),snapshot:v.snapshot.clone()});
+        let Reply::RecoveryLabStart(first)=c.call(start())else{panic!("lab start")};
+        assert!(first.active&&first.step==1&&first.total==2&&first.conflicts.len()==2);
+        assert!(first.conflicts.iter().any(|f|f.file==F::Text as i32&&f.sides.len()==3&&f.sides.iter().all(|s|!s.text.is_empty())));
+        assert!(first.conflicts.iter().any(|f|f.file==F::Binary as i32&&f.sides.len()==3&&f.sides.iter().all(|s|s.text.is_empty()&&s.sha256.len()==64)));
+        let Reply::RecoveryLabStart(same)=c.call(start())else{panic!("lab reopen")};assert_eq!((same.session_id,same.snapshot),(first.session_id.clone(),first.snapshot.clone()));
+        assert!(matches!(c.call(action(&first,O::Continue,String::new())),Reply::Failure(_)));
+        assert!(matches!(c.call(action(&first,O::Skip,String::new())),Reply::Failure(_)));
+        assert!(matches!(c.call(resolve(&first,F::Text,C::ManualText,b"<<<<<<< fixture\n".to_vec())),Reply::Failure(_)));
+        let Reply::RecoveryLabResolve(text)=c.call(resolve(&first,F::Text,C::ManualText,b"manual fixture\n".to_vec()))else{panic!("resolve text")};assert_eq!(text.conflicts.len(),1);
+        assert!(matches!(c.call(resolve(&first,F::Binary,C::Replay,Vec::new())),Reply::Failure(_)));
+        let Reply::RecoveryLabResolve(binary)=c.call(resolve(&text,F::Binary,C::Replay,Vec::new()))else{panic!("resolve binary")};assert!(binary.active&&binary.conflicts.is_empty());
+        let Reply::RecoveryLabAction(continued)=c.call(action(&binary,O::Continue,String::new()))else{panic!("continue")};
+        assert!(continued.active&&continued.step==2&&continued.conflicts.len()==1&&continued.conflicts[0].file==F::Second as i32);
+        let Reply::RecoveryLabBackup(saved)=c.call(backup(&continued))else{panic!("backup")};
+        assert!(saved.verified&&saved.files>=8&&saved.sha256.len()==64&&saved.backup_id.len()==64);
+        let Reply::RecoveryLabQuery(reopened)=c.call(query(&continued))else{panic!("reopen")};assert_eq!(reopened.backup_count,1);assert_eq!(reopened.snapshot,continued.snapshot);
+        let Reply::RecoveryLabAction(skipped)=c.call(action(&continued,O::Skip,saved.backup_id))else{panic!("skip")};
+        assert!(!skipped.active&&skipped.completed&&!skipped.aborted&&skipped.clean&&skipped.backup_count==1);
+        let Reply::RecoveryLabOutcome(v)=c.call(outcome(&skipped))else{panic!("outcome")};
+        assert!(v.completed&&v.comparison_available&&!v.range_diff.is_empty()&&v.original==first.original&&v.new_tip==skipped.head);
+        let Reply::RecoveryLabStart(new)=c.call(start())else{panic!("new lab")};assert_ne!(new.session_id,first.session_id);
+        let Reply::RecoveryLabBackup(saved)=c.call(backup(&new))else{panic!("backup before abort")};
+        let Reply::RecoveryLabAction(aborted)=c.call(action(&new,O::Abort,saved.backup_id))else{panic!("abort")};
+        assert!(!aborted.active&&aborted.aborted&&aborted.clean&&aborted.head==new.original&&aborted.backup_count==1);
+        let Reply::RecoveryLabOutcome(v)=c.call(outcome(&aborted))else{panic!("abort outcome")};assert!(v.aborted&&!v.comparison_available&&v.new_tip==new.original);
+        assert_eq!(before,snapshot(dir));
+    }
+}
+#[test]
+fn file_operation_lab_real_private_restore_move_untrack_both_formats(){
+    use gitdock_core::pb::{FileOperationPlanQuery,FileOperationBackupQuery,FileOperationExecuteQuery,FileOperationKind as K,FileOperationPhase as P};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","source"]);let before=snapshot(dir);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let plan=|kind:K,hazard_fixture|Action::FileOperationPlan(FileOperationPlanQuery{tree_id:repo.tree_id.clone(),kind:kind as i32,hazard_fixture,..Default::default()});
+        let backup=|v:&gitdock_core::pb::FileOperationState|Action::FileOperationBackup(FileOperationBackupQuery{tree_id:repo.tree_id.clone(),session_id:v.session_id.clone(),snapshot:v.snapshot.clone()});
+        let execute=|v:&gitdock_core::pb::FileOperationState,backup_id:String,confirm_missing_deletion|Action::FileOperationExecute(FileOperationExecuteQuery{tree_id:repo.tree_id.clone(),session_id:v.session_id.clone(),snapshot:v.snapshot.clone(),backup_id,confirm_missing_deletion});
+        for (kind,hazard) in [(K::Restore,false),(K::Restore,true),(K::Move,false),(K::Move,true),(K::Untrack,false),(K::Untrack,true)]{
+            let Reply::FileOperationPlan(v)=c.call(plan(kind,hazard))else{panic!("plan {kind:?} {hazard}")};
+            assert!(v.phase==P::Prepared as i32&&!v.snapshot.is_empty()&&v.paths.len()==10);
+            if hazard&&matches!(kind,K::Move|K::Untrack){assert!(v.blocked);assert!(matches!(c.call(backup(&v)),Reply::Failure(_)));continue;}
+            assert!(!v.blocked);assert!(matches!(c.call(execute(&v,String::new(),hazard)),Reply::Failure(_)));
+            let Reply::FileOperationBackup(b)=c.call(backup(&v))else{panic!("backup")};assert!(b.verified&&b.files>=5&&b.sha256.len()==64);
+            if hazard{assert!(matches!(c.call(execute(&v,b.backup_id.clone(),false)),Reply::Failure(_)));}
+            let Reply::FileOperationExecute(after)=c.call(execute(&v,b.backup_id.clone(),hazard))else{panic!("execute {kind:?} {hazard}")};
+            assert!(after.phase==P::Verified as i32&&after.backup_count==1&&after.head==v.head);
+            let path=|n:&str|after.paths.iter().find(|p|p.path==n).unwrap();
+            match kind{
+                K::Restore if hazard=>assert!(!path("new.txt").exists&&path("new.txt").tracked&&after.index_digest==v.index_digest),
+                K::Restore=>assert!(path("fixture.txt").exists&&path("fixture.txt").tracked&&after.index_digest==v.index_digest),
+                K::Move=>assert!(!path("fixture.txt").exists&&path("renamed/fixture.txt").exists&&path("renamed/fixture.txt").tracked),
+                K::Untrack=>assert!(path("fixture.txt").exists&&!path("fixture.txt").tracked),_=>unreachable!()
+            }
+            assert!(matches!(c.call(execute(&v,b.backup_id,hazard)),Reply::Failure(_)));
+            assert_eq!(before,snapshot(dir));
+        }
+    }
+}
+#[test]
+fn file_operation_lab_clean_and_stash_real_protocol_both_formats(){
+    use gitdock_core::pb::{FileOperationPlanQuery,FileOperationBackupQuery,FileOperationExecuteQuery,FileOperationCleanRecheckQuery,FileOperationKind as K,FileOperationPhase as P};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","source"]);let before=snapshot(dir);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        for hazard in [false,true]{
+            let q=FileOperationPlanQuery{tree_id:repo.tree_id.clone(),kind:K::Clean as i32,hazard_fixture:hazard,include_dirs:true,include_ignored:true,..Default::default()};
+            let Reply::FileOperationPlan(v)=c.call(Action::FileOperationPlan(q))else{panic!("clean plan")};
+            assert_eq!(v.clean_candidates,["ignored.tmp","scratch/","untracked.txt"]);
+            let Reply::FileOperationCleanRecheck(r)=c.call(Action::FileOperationCleanRecheck(FileOperationCleanRecheckQuery{tree_id:repo.tree_id.clone(),session_id:v.session_id,snapshot:v.snapshot}))else{panic!("recheck")};
+            assert_eq!(r.unchanged,!hazard);if hazard{assert_eq!(r.added,["late.txt"]);}else{assert!(r.added.is_empty());}
+        }
+        for (kind,hazard,keep_index,include_untracked) in [(K::StashCreate,false,true,true),(K::StashCreate,false,false,false),(K::StashCreate,true,true,false),(K::StashApply,false,false,false),(K::StashApply,true,false,false)]{
+            let q=FileOperationPlanQuery{tree_id:repo.tree_id.clone(),kind:kind as i32,hazard_fixture:hazard,keep_index,include_untracked,..Default::default()};
+            let Reply::FileOperationPlan(v)=c.call(Action::FileOperationPlan(q))else{panic!("stash plan")};
+            let Reply::FileOperationBackup(b)=c.call(Action::FileOperationBackup(FileOperationBackupQuery{tree_id:repo.tree_id.clone(),session_id:v.session_id.clone(),snapshot:v.snapshot.clone()}))else{panic!("stash backup")};
+            let Reply::FileOperationExecute(after)=c.call(Action::FileOperationExecute(FileOperationExecuteQuery{tree_id:repo.tree_id.clone(),session_id:v.session_id,snapshot:v.snapshot,backup_id:b.backup_id,confirm_missing_deletion:false}))else{panic!("stash execute {kind:?} {hazard} {keep_index} {include_untracked}")};
+            assert_eq!(after.phase,P::Verified as i32);assert_eq!(after.backup_count,1);
+            if kind==K::StashCreate{assert_eq!(after.new_stash,!hazard);}else{assert_eq!(after.stash_oid,v.stash_oid);assert_eq!(!after.conflicts.is_empty(),hazard);}
+            assert_eq!(before,snapshot(dir));
+        }
+    }
+}
+#[test]
+fn commit_ignore_actual_rules_tracked_and_negation_both_formats(){
+    use gitdock_core::pb::CommitIgnoreQuery;
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::create_dir(dir.join("nested")).unwrap();
+        std::fs::write(dir.join(".gitignore"),b"*.tmp\n!keep.tmp\n").unwrap();std::fs::write(dir.join("nested/.gitignore"),b"*.cache\n").unwrap();
+        std::fs::write(dir.join("tracked.tmp"),b"tracked ignored fixture").unwrap();
+        git(dir,&["add","-f",".gitignore","nested/.gitignore","tracked.tmp"]);git(dir,&["commit","-qm","ignore fixture"]);let head=oid(dir);
+        // Changed live rules are intentionally outside immutable query scope.
+        std::fs::write(dir.join(".gitignore"),b"*.txt\n").unwrap();
+        let before=snapshot(dir);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let query=|path:&str|Action::CommitIgnore(CommitIgnoreQuery{tree_id:repo.tree_id.clone(),oid:head.clone(),path:path.into()});
+        for (path,tracked,ignored,matched,rule,line) in [("tracked.tmp",true,false,false,"",0),("ignored.tmp",false,true,true,".gitignore",1),
+            ("keep.tmp",false,false,true,".gitignore",2),("nested/item.cache",false,true,true,"nested/.gitignore",1),("plain.txt",false,false,false,"",0)]{
+            let Reply::CommitIgnore(v)=c.call(query(path))else{panic!("ignore {path}")};
+            assert_eq!((v.tracked,v.ignored,v.matched_rule,v.rule_file.as_str(),v.rule_line),(tracked,ignored,matched,rule,line));
+        }
+        assert!(matches!(c.call(query("../unsafe")),Reply::Failure(_)));assert!(matches!(c.call(query(".git/config")),Reply::Failure(_)));
+        assert_eq!(before,snapshot(dir));
+    }
+}

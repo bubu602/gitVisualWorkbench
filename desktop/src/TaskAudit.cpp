@@ -173,7 +173,7 @@ QString TaskAudit::redacted(const Record &r){
     return tr("任务 %1\n仓库 %2 · 工作树 %3\n操作 %4\n状态 %5 · 错误码 %6\n耗时 %7\n本记录仅为核心查询元数据；未记录参数或输出，不证明写入或远程状态。")
         .arg(r.id,shortScope(r.repository),shortScope(r.tree),actionName(r.action),stateName(r.state),QString::number(r.error),elapsed(r));
 }
-void TaskAudit::showDialog(QWidget *parent,const std::function<void()> &recheck){
+void TaskAudit::showDialog(QWidget *parent,const std::function<void()> &recheck,const std::function<void(const QString &,const QString &)> &ownedRecheck){
     QDialog dialog(parent);dialog.setWindowTitle(tr("任务与操作日志"));dialog.resize(960,600);
     auto *l=new QVBoxLayout(&dialog);auto *note=new QLabel(tr("真实核心查询记录。仅保留操作类型、范围标识、时间及状态；不会记录路径、参数或 Git 输出。"),&dialog);
     note->setWordWrap(true);l->addWidget(note);
@@ -187,8 +187,9 @@ void TaskAudit::showDialog(QWidget *parent,const std::function<void()> &recheck)
     table->horizontalHeader()->setStretchLastSection(true);l->addWidget(table,1);
     auto *detail=new QLabel(&dialog);detail->setWordWrap(true);detail->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(detail);
     auto *actions=new QHBoxLayout;auto *copy=new QPushButton(tr("复制脱敏记录"),&dialog);auto *undo=new QPushButton(tr("撤销策略"),&dialog);
+    auto *owned=new QPushButton(tr("应用自有转移记录"),&dialog);owned->setObjectName("ownedRemoteAuditEntry");
     auto *lock=new QPushButton(tr("检查当前工作树写入占用"),&dialog);auto *retention=new QPushButton(&dialog);auto *close=new QPushButton(tr("关闭"),&dialog);
-    for(auto *b:{copy,undo,lock,retention,close})actions->addWidget(b);l->addLayout(actions);
+    for(auto *b:{copy,undo,lock,owned,retention,close})actions->addWidget(b);l->addLayout(actions);
     QVector<Record> shown;
     auto selection=[&]()->const Record*{const int row=table->currentRow();return row>=0&&row<shown.size()?&shown[row]:nullptr;};
     auto refreshDetail=[&]{auto r=selection();detail->setText(r?redacted(*r):tr("没有匹配的真实任务记录。"));copy->setEnabled(r);undo->setEnabled(r);
@@ -213,7 +214,120 @@ void TaskAudit::showDialog(QWidget *parent,const std::function<void()> &recheck)
     QObject::connect(retention,&QPushButton::clicked,&dialog,[&]{const bool enabled=retentionEnabled();
         if(QMessageBox::question(&dialog,tr("本地日志保存"),enabled?tr("停止持久化并清除此前保存的脱敏历史？当前会话记录仍在内存中。"):
             tr("仅在此设备保存最多 256 条脱敏查询记录（包括当前会话）；不保存参数、路径、分支名称或输出。是否启用？"))==QMessageBox::Yes){setRetention(!enabled);refresh();}});
+    QObject::connect(owned,&QPushButton::clicked,&dialog,[&]{showOwnedDialog(&dialog,ownedRecheck);});
     QObject::connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     QTimer timer;QObject::connect(&timer,&QTimer::timeout,&dialog,refresh);timer.start(500);refresh();dialog.exec();
     if(check&&recheck)recheck();
+}
+
+namespace {
+const auto OwnedGroup=QStringLiteral("ownedRemoteAuditV1");
+bool workspaceId(const QString &s){
+    return s.size()==16&&std::all_of(s.begin(),s.end(),[](QChar c){return (c>='0'&&c<='9')||(c>='a'&&c<='z')||(c>='A'&&c<='Z');});
+}
+bool oid(const QString &s){
+    return (s.size()==40||s.size()==64)&&std::all_of(s.begin(),s.end(),[](QChar c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});
+}
+QString ownedKey(const TaskAudit::OwnedRemoteRecord &r){return r.workspace+"-"+r.plan;}
+bool ownedValid(const TaskAudit::OwnedRemoteRecord &r){
+    return workspaceId(r.workspace)&&digest(r.plan)&&oid(r.candidate)&&(r.observed.isEmpty()||(oid(r.observed)&&r.observed.size()==r.candidate.size()))&&
+        r.started>0&&r.checked>=0&&r.task>=0&&r.sequence>=0&&((r.task==0)==(r.sequence==0))&&
+        (!r.verified||(r.task>0&&r.sequence>0&&r.observed==r.candidate&&r.checked>0));
+}
+QVariantMap ownedEncode(const TaskAudit::OwnedRemoteRecord &r){
+    return {{"workspace",r.workspace},{"plan",r.plan},{"candidate",r.candidate},{"observed",r.observed},
+        {"task",r.task},{"sequence",r.sequence},{"started",r.started},{"checked",r.checked},{"verified",r.verified}};
+}
+std::optional<TaskAudit::OwnedRemoteRecord> ownedDecode(const QString &key,const QVariantMap &m){
+    TaskAudit::OwnedRemoteRecord r;
+    r.workspace=m.value("workspace").toString();r.plan=m.value("plan").toString();r.candidate=m.value("candidate").toString();r.observed=m.value("observed").toString();
+    r.task=m.value("task").toLongLong();r.sequence=m.value("sequence").toLongLong();r.started=m.value("started").toLongLong();r.checked=m.value("checked").toLongLong();
+    // Persisted display is only prior observation; no fresh claim is restored.
+    r.verified=m.value("verified").toBool();
+    if(!ownedValid(r)||ownedKey(r)!=key)return std::nullopt;
+    return r;
+}
+}
+bool TaskAudit::ownedRetentionEnabled()const{QSettings s;s.sync();return s.value(OwnedGroup+"/enabled",false).toBool();}
+bool TaskAudit::setOwnedRetention(bool enabled){
+    QSettings s;s.setValue(OwnedGroup+"/enabled",enabled);if(!enabled)s.remove(OwnedGroup+"/records");s.sync();
+    if(s.status()!=QSettings::NoError)return false;
+    if(enabled)for(const auto &row:ownedCurrent_)persistOwned(row);
+    return !storageError_;
+}
+void TaskAudit::persistOwned(const OwnedRemoteRecord &r){
+    if(!ownedValid(r)||!ownedRetentionEnabled())return;
+    QSettings s;s.beginGroup(OwnedGroup+"/records");s.sync();
+    auto value=r;if(auto previous=ownedDecode(ownedKey(r),s.value(ownedKey(r)).toMap())){
+        if(previous->candidate!=r.candidate||(previous->task&&r.task&&previous->task!=r.task)||previous->sequence>r.sequence){s.endGroup();return;}
+        if(previous->sequence==r.sequence&&previous->verified!=r.verified)value.verified=false;
+    }
+    s.setValue(ownedKey(value),ownedEncode(value));
+    auto keys=s.childKeys();if(keys.size()>Limit){QVector<QPair<qint64,QString>> ages;
+        for(const auto &key:keys)ages.push_back({s.value(key).toMap().value("started").toLongLong(),key});
+        std::sort(ages.begin(),ages.end(),[](const auto &a,const auto &b){return a.first<b.first;});
+        for(qsizetype i=0;i<ages.size()-Limit;++i)s.remove(ages[i].second);}
+    s.endGroup();s.sync();storageError_=s.status()!=QSettings::NoError;
+}
+QVector<TaskAudit::OwnedRemoteRecord> TaskAudit::ownedRemoteRecords()const{
+    QHash<QString,OwnedRemoteRecord> rows;
+    if(ownedRetentionEnabled()){QSettings s;s.beginGroup(OwnedGroup+"/records");for(const auto &key:s.childKeys()){
+        if(auto row=ownedDecode(key,s.value(key).toMap()))rows.insert(key,*row);
+    }s.endGroup();}
+    for(const auto &row:ownedCurrent_)if(ownedValid(row)){
+        const auto key=ownedKey(row);auto prior=rows.find(key);
+        if(prior==rows.end()){rows.insert(key,row);continue;}
+        if(prior->candidate!=row.candidate||(prior->task&&row.task&&prior->task!=row.task)){
+            prior->verified=false;continue;
+        }
+        if(prior->sequence>row.sequence)continue;
+        if(prior->sequence<row.sequence){*prior=row;continue;}
+        // A same-sequence discrepancy may not be converted into a pass by
+        // a stale in-memory or persisted view.
+        const bool agreed=prior->verified&&row.verified&&prior->observed==row.observed;
+        if(row.checked>prior->checked)*prior=row;
+        prior->verified=agreed;
+    }
+    QVector<OwnedRemoteRecord> result=rows.values();std::sort(result.begin(),result.end(),[](const auto &a,const auto &b){return a.started>b.started;});
+    if(result.size()>Limit)result.resize(Limit);return result;
+}
+void TaskAudit::ownedRemoteSubmitted(const QString &workspace,const QString &plan,const QString &candidate){
+    OwnedRemoteRecord r;r.workspace=workspace;r.plan=plan;r.candidate=candidate;r.started=now();
+    if(!ownedValid(r))return;
+    const auto rows=ownedRemoteRecords();if(std::any_of(rows.begin(),rows.end(),[&](const auto &v){return ownedKey(v)==ownedKey(r);}))return;
+    if(ownedCurrent_.size()>=Limit)ownedCurrent_.removeFirst();
+    ownedCurrent_.push_back(r);persistOwned(r);
+}
+void TaskAudit::ownedRemoteObserved(const gitdock::v1::OwnedRemoteStatus &v){
+    OwnedRemoteRecord r;r.workspace=QString::fromStdString(v.workspace_id());r.plan=QString::fromLatin1(QByteArray(v.plan_id().data(),qsizetype(v.plan_id().size())).toHex());
+    r.candidate=QString::fromStdString(v.candidate_oid());r.observed=QString::fromStdString(v.observed_remote_oid());r.task=v.task_id();r.sequence=v.sequence();r.started=now();r.checked=r.started;
+    r.verified=v.completed()&&v.remote_read_verified()&&v.verified_source_unchanged()&&!v.unknown()&&!v.upstream_configured()&&r.observed==r.candidate;
+    if(!ownedValid(r)||r.task<=0||r.sequence<=0||v.completed()==v.unknown()||v.upstream_configured()||(v.completed()&&!r.verified))return;
+    auto rows=ownedRemoteRecords();for(const auto &prev:rows)if(ownedKey(prev)==ownedKey(r)){
+        if(prev.candidate!=r.candidate||prev.sequence>r.sequence||(prev.task&&prev.task!=r.task))return;
+        // Equal-sequence contradictory evidence cannot silently supersede a
+        // previous observation. Retain unknown until a new readback.
+        if(prev.sequence==r.sequence&&prev.verified!=r.verified){r.verified=false;}
+        r.started=prev.started;break;
+    }
+    for(auto &row:ownedCurrent_)if(ownedKey(row)==ownedKey(r)){row=r;persistOwned(r);return;}
+    if(ownedCurrent_.size()>=Limit)ownedCurrent_.removeFirst();ownedCurrent_.push_back(r);persistOwned(r);
+}
+void TaskAudit::showOwnedDialog(QWidget *parent,const std::function<void(const QString &,const QString &)> &recheck){
+    QDialog d(parent);d.setWindowTitle(tr("应用自有本地远端任务记录"));d.resize(1040,540);auto *l=new QVBoxLayout(&d);
+    auto *note=new QLabel(tr("真实确认与核验记录；只含显式生成工作区/计划标识、固定对象标识、已观察的回执和时间。没有网络传输、凭据或原始输出。上次记录不是当前远端证明。"),&d);note->setWordWrap(true);l->addWidget(note);
+    auto *table=new QTableWidget(0,5,&d);table->setObjectName("ownedRemoteAuditTable");table->setHorizontalHeaderLabels({tr("生成工作区"),tr("任务"),tr("上次观察"),tr("序号"),tr("开始时间")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);l->addWidget(table);
+    auto *detail=new QLabel(&d);detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);detail->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(detail);
+    auto *go=new QPushButton(tr("只读核验选中任务"),&d);go->setObjectName("ownedRemoteAuditRecheck");auto *retain=new QPushButton(&d);auto *close=new QPushButton(tr("关闭"),&d);
+    auto *row=new QHBoxLayout;for(auto *b:{go,retain,close})row->addWidget(b);l->addLayout(row);
+    QVector<OwnedRemoteRecord> shown;QString selectedWorkspace,selectedPlan;
+    auto selected=[&]()->const OwnedRemoteRecord*{int i=table->currentRow();return i>=0&&i<shown.size()?&shown[i]:nullptr;};
+    auto detailUpdate=[&]{const auto *r=selected();go->setEnabled(r&&bool(recheck));detail->setText(r?tr("计划 %1\n固定对象 %2\n上次实际观测 %3\n%4").arg(r->plan,r->candidate,r->observed.isEmpty()?tr("尚未确认"):r->observed,r->verified?tr("上次读回通过；再次核验才能确认当前结果。"):tr("确认结果未知；绝不自动重发。")):tr("没有已记录的真实生成转移。"));
+        retain->setText(ownedRetentionEnabled()?tr("停止保存并清除核验标识"):tr("启用本地保存核验标识"));};
+    auto refresh=[&]{shown=ownedRemoteRecords();table->setRowCount(shown.size());int i=0;for(const auto &r:shown){
+        const QStringList cells{r.workspace,r.task?QString::number(r.task):tr("未返回回执"),r.verified?tr("上次读回通过"):tr("待只读核验"),r.sequence?QString::number(r.sequence):tr("未核实"),QDateTime::fromMSecsSinceEpoch(r.started).toString(Qt::ISODate)};
+        for(int j=0;j<cells.size();++j)table->setItem(i,j,new QTableWidgetItem(cells[j]));++i;}if(!shown.isEmpty())table->selectRow(0);detailUpdate();};
+    QObject::connect(table,&QTableWidget::itemSelectionChanged,&d,detailUpdate);QObject::connect(go,&QPushButton::clicked,&d,[&]{if(auto r=selected()){selectedWorkspace=r->workspace;selectedPlan=r->plan;d.accept();}});
+    QObject::connect(retain,&QPushButton::clicked,&d,[&]{const bool enabled=ownedRetentionEnabled();if(QMessageBox::question(&d,tr("核验标识本地保存"),enabled?tr("关闭保存并清除持久标识？本次会话仍可见。"):tr("是否仅在本机保存生成工作区和计划的只读核验标识及脱敏回执（最多256条）？不保存确认挑战或源文件。"))==QMessageBox::Yes){setOwnedRetention(!enabled);refresh();}});
+    QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);refresh();if(d.exec()==QDialog::Accepted&&!selectedWorkspace.isEmpty()&&recheck)recheck(selectedWorkspace,selectedPlan);
 }

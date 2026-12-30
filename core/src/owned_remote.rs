@@ -14,6 +14,11 @@ impl Session {
     pub async fn confirm(self,_:pb::OwnedRemoteConfirm,_:u64,_:Cancel)->(Result<pb::OwnedRemoteStatus>,Self){(Err(denied()),self)}
     pub async fn recheck(self,_:pb::OwnedRemoteRecheck,_:u64,_:Cancel)->(Result<pb::OwnedRemoteStatus>,Self){(Err(denied()),self)}
     pub async fn recover(_:std::path::PathBuf,_:pb::OwnedRemoteRecheck,_:Cancel)->Result<pb::OwnedRemoteStatus>{Err(denied())}
+    pub async fn upstream_prepare(self,_:pb::OwnedUpstreamPrepare,_:u64,_:Cancel)->(Result<pb::OwnedUpstreamPlan>,Self){(Err(denied()),self)}
+    pub async fn upstream_prepare_recover(_:std::path::PathBuf,_:pb::OwnedUpstreamPrepare,_:u64,_:Cancel)->Result<(pb::OwnedUpstreamPlan,Self)>{Err(denied())}
+    pub async fn upstream_confirm(self,_:pb::OwnedUpstreamConfirm,_:u64,_:Cancel)->(Result<pb::OwnedUpstreamStatus>,Self){(Err(denied()),self)}
+    pub async fn upstream_recheck(self,_:pb::OwnedUpstreamRecheck,_:Cancel)->(Result<pb::OwnedUpstreamStatus>,Self){(Err(denied()),self)}
+    pub async fn upstream_recover(_:std::path::PathBuf,_:pb::OwnedUpstreamRecheck,_:Cancel)->Result<pb::OwnedUpstreamStatus>{Err(denied())}
 }
 #[cfg(target_os="linux")]
 mod linux {
@@ -25,6 +30,8 @@ use std::{fs,io::{Read,Write,Cursor},os::unix::fs::{MetadataExt,OpenOptionsExt,P
     path::{Path,PathBuf},process::Stdio,time::Duration};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},process::Command};
 const REF:&str="refs/heads/main";
+const TRACKING:&str="refs/remotes/owned/main";
+const UPSTREAM_SUFFIX:&[u8]=b"[remote \"owned\"]\n\turl = ../receiver.git\n\tfetch = +refs/heads/main:refs/remotes/owned/main\n[branch \"main\"]\n\tremote = owned\n\tmerge = refs/heads/main\n";
 const MAX_PACK:usize=4*1024*1024;
 const MAX_EXE:usize=64*1024*1024;
 const MAX_TREE:usize=16*1024*1024;
@@ -79,8 +86,10 @@ fn regular(path:&Path,max:usize)->Result<Vec<u8>>{
         (a.dev(),a.ino(),a.len(),a.mtime(),a.mtime_nsec(),a.ctime(),a.ctime_nsec())!=(b.dev(),b.ino(),b.len(),b.mtime(),b.mtime_nsec(),b.ctime(),b.ctime_nsec()){return Err(stale());}
     Ok(out)
 }
-fn snapshot(root:&Path,receiver_metadata_only:bool,c:&Cancel)->Result<Key>{
-    fn scan(path:&Path,root:&Path,meta_only:bool,device:u64,depth:u32,budget:&mut(usize,usize),h:&mut Sha256,c:&Cancel)->Result<()>{
+fn snapshot(root:&Path,receiver_metadata_only:bool,c:&Cancel)->Result<Key>{snapshot_mode(root,u8::from(receiver_metadata_only),c)}
+fn source_unaffected(root:&Path,c:&Cancel)->Result<Key>{snapshot_mode(root,2,c)}
+fn snapshot_mode(root:&Path,mode:u8,c:&Cancel)->Result<Key>{
+    fn scan(path:&Path,root:&Path,mode:u8,device:u64,depth:u32,budget:&mut(usize,usize),h:&mut Sha256,c:&Cancel)->Result<()>{
         check(c)?;if depth>20{return Err(stale());}
         let m=fs::symlink_metadata(path).map_err(|_|stale())?;
         if !m.is_dir()||!owner_md(&m)||m.dev()!=device{return Err(stale());}
@@ -91,19 +100,19 @@ fn snapshot(root:&Path,receiver_metadata_only:bool,c:&Cancel)->Result<Key>{
             let p=e.path();let rel=p.strip_prefix(root).map_err(|_|stale())?;let name=rel.to_str().ok_or_else(stale)?;
             let basename=e.file_name();let basename=basename.to_str().ok_or_else(stale)?;
             if basename.ends_with(".lock")||basename.starts_with("tmp_pack_")||basename.starts_with("tmp_idx_"){return Err(busy());}
-            if meta_only&&(name=="objects"||name==REF){continue;}
+            if mode==1&&(name=="objects"||name==REF)||mode==2&&(name==".git/config"||name==".git/refs/remotes"){continue;}
             // Git may never operate on symlinked, hard-linked or foreign files.
             let m=fs::symlink_metadata(&p).map_err(|_|stale())?;
             if !owner_md(&m)||m.dev()!=device{return Err(stale());}
             field(h,name.as_bytes());h.update((m.mode()&0o777).to_be_bytes());h.update(m.ino().to_be_bytes());
-            if m.is_dir(){field(h,b"dir");scan(&p,root,meta_only,device,depth+1,budget,h,c)?;}
+            if m.is_dir(){field(h,b"dir");scan(&p,root,mode,device,depth+1,budget,h,c)?;}
             else if m.is_file(){field(h,b"file");let data=regular(&p,MAX_PACK)?;budget.1+=data.len();if budget.1>MAX_TREE{return Err(stale());}field(h,&data);}
             else{return Err(stale());}
         }Ok(())
     }
     let mut h=Sha256::new();field(&mut h,b"gitdock/owned-remote-snapshot/v1");
     let device=fs::symlink_metadata(root).map_err(|_|stale())?.dev();
-    scan(root,root,receiver_metadata_only,device,0,&mut(0,0),&mut h,c)?;Ok(Key(h.finalize().into()))
+    scan(root,root,mode,device,0,&mut(0,0),&mut h,c)?;Ok(Key(h.finalize().into()))
 }
 fn oid(value:&str,format:&str)->bool{
     value.len()==if format=="sha256"{64}else{40}&&value.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))&&value.bytes().any(|b|b!=b'0')
@@ -142,7 +151,8 @@ impl Native{
         // Git 2.56 emits the same SHA-256 init fields in extensions-first
         // order; accept only these exact generated forms, no extra keys.
         let extensions_first=format!("[extensions]\n\tobjectformat = sha256\n[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = {bare}\n");
-        if cfg!=simple.as_bytes()&&cfg!=extended.as_bytes()&&cfg!=extensions_first.as_bytes(){return Err(stale());}
+        let core_cfg=if matches!(repo,Repo::Source){cfg.strip_suffix(UPSTREAM_SUFFIX).unwrap_or(&cfg)}else{&cfg};
+        if core_cfg!=simple.as_bytes()&&core_cfg!=extended.as_bytes()&&core_cfg!=extensions_first.as_bytes(){return Err(stale());}
         if regular(&gitdir.join("HEAD"),128)?!=b"ref: refs/heads/main\n"{return Err(stale());}
         for p in ["commondir","worktrees","packed-refs","shallow","config.worktree","objects/info/alternates","objects/info/http-alternates","info/grafts","info/attributes","refs/replace","reftable","MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer","rebase-merge","rebase-apply"]{
             if !matches!(fs::symlink_metadata(gitdir.join(p)),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(stale());}
@@ -155,9 +165,18 @@ impl Native{
             }
         }
         for e in fs::read_dir(gitdir.join("refs")).map_err(|_|stale())?{
-            let name=e.map_err(|_|stale())?.file_name();if name!="heads"&&name!="tags"{return Err(stale());}
+            let name=e.map_err(|_|stale())?.file_name();if name!="heads"&&name!="tags"&&!(matches!(repo,Repo::Source)&&name=="remotes"){return Err(stale());}
         }
         for e in fs::read_dir(gitdir.join("refs/heads")).map_err(|_|stale())?{if e.map_err(|_|stale())?.file_name()!="main"{return Err(stale());}}
+        if matches!(repo,Repo::Source) {
+            let remotes=gitdir.join("refs/remotes");let owned=remotes.join("owned");
+            for (dir,expected) in [(&remotes,"owned"),(&owned,"main")] {
+                match fs::symlink_metadata(dir){
+                    Ok(m) if m.is_dir()=>{for e in fs::read_dir(dir).map_err(|_|stale())?{if e.map_err(|_|stale())?.file_name()!=expected{return Err(stale());}}},
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(stale()),
+                }
+            }
+        }
         if matches!(repo,Repo::Source){for e in fs::read_dir(&cwd).map_err(|_|stale())?{let n=e.map_err(|_|stale())?.file_name();if n!=".git"&&n!="draft.txt"&&n!="loose.txt"{return Err(stale());}}}
         Ok(())
     }
@@ -266,9 +285,80 @@ impl Enrollment {
         Ok(Self{root_id,registration:k(32)?,record:RecordSpec{kind:Kind::Receipt,id:k(64)?,digest:k(96)?,len}})
     }
 }
+const UP_ENROLL:&[u8]=b"GITDOCK-OWNED-UPSTREAM-ENROLLMENT-V1\0";
+const UP_RECEIPT:&[u8]=b"GITDOCK-OWNED-UPSTREAM-RECEIPT-V1\0";
+#[derive(Clone)]
+struct UpstreamReceipt{base:Key,other:Key,before:Key,after:Key,config_len:u64,candidate:String}
+impl UpstreamReceipt{
+    fn encode(&self)->Vec<u8>{
+        let mut out=UP_RECEIPT.to_vec();for k in [self.base,self.other,self.before,self.after]{out.extend(k.0);}
+        out.extend(self.config_len.to_be_bytes());out.extend(self.candidate.as_bytes());out
+    }
+    fn decode(bytes:&[u8],base:&Receipt)->Result<Self>{
+        let data=bytes.strip_prefix(UP_RECEIPT).ok_or_else(stale)?;
+        if data.len()!=136+base.candidate.len(){return Err(stale());}
+        let read=|i:usize|data[i..i+32].try_into().map(Key).map_err(|_|stale());
+        let config_len=u64::from_be_bytes(data[128..136].try_into().map_err(|_|stale())?);
+        let candidate=std::str::from_utf8(&data[136..]).map_err(|_|stale())?.to_owned();
+        let r=Self{base:read(0)?,other:read(32)?,before:read(64)?,after:read(96)?,config_len,candidate};
+        if r.base!=base.plan()||r.candidate!=base.candidate||config_len==0||config_len>1024||r.encode()!=bytes{return Err(stale());}Ok(r)
+    }
+    fn plan(&self)->Key{domain(b"gitdock/owned-upstream-plan/v1",&self.encode())}
+    fn record(&self)->RecordSpec{let data=self.encode();RecordSpec{kind:Kind::Receipt,id:self.plan(),len:data.len() as u64,digest:key(&data)}}
+    fn backup(&self)->RecordSpec{RecordSpec{kind:Kind::Backup,id:self.plan(),len:self.config_len,digest:self.before}}
+    fn confirmation(&self,base:&Receipt)->Confirmation{
+        Confirmation{plan:self.plan(),dedup:domain(b"gitdock/owned-upstream-once/v1",&self.plan().0),fingerprint:key(&self.encode()),repository:base.source_id,
+            intent:Intent::Branch,resources:vec![base.source_id,base.receiver_id]}
+    }
+    fn publish_enrollment(&self,root:&Path)->Result<()>{
+        let spec=self.record();let mut data=UP_ENROLL.to_vec();for k in [self.base,spec.id,spec.digest]{data.extend(k.0);}
+        data.extend(spec.len.to_be_bytes());let mut file=fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(root.join("upstream-enrollment")).map_err(|_|stale())?;
+        file.write_all(&data).and_then(|_|file.sync_all()).map_err(|_|stale())?;fs::File::open(root).and_then(|f|f.sync_all()).map_err(|_|stale())
+    }
+    fn enrollment(root:&Path,base:&Receipt,expected:&[u8])->Result<RecordSpec>{
+        let path=root.join("upstream-enrollment");if fs::symlink_metadata(&path).map_err(|_|stale())?.mode()&0o777!=0o600{return Err(stale());}
+        let data=regular(&path,512)?;let b=data.strip_prefix(UP_ENROLL).ok_or_else(stale)?;
+        if b.len()!=104||b[..32]!=base.plan().0||b[32..64]!=*expected{return Err(stale());}
+        let id=Key(b[32..64].try_into().map_err(|_|stale())?);let digest=Key(b[64..96].try_into().map_err(|_|stale())?);
+        let len=u64::from_be_bytes(b[96..].try_into().map_err(|_|stale())?);if len==0||len>512{return Err(stale());}
+        Ok(RecordSpec{kind:Kind::Receipt,id,digest,len})
+    }
+}
+struct UpstreamDraft{receipt:UpstreamReceipt,challenge:[u8;32],generation:u64,task:Option<i64>}
+struct ConfigurationLock{path:PathBuf,id:(u64,u64),published:bool}
+impl Drop for ConfigurationLock{
+    fn drop(&mut self){
+        if !self.published&&fs::symlink_metadata(&self.path).is_ok_and(|m|m.is_file()&&owner_md(&m)&&m.nlink()==1&&(m.dev(),m.ino())==self.id){
+            let _=fs::remove_file(&self.path);
+        }
+    }
+}
+fn config_cas(gitdir:&Path,before:&[u8],after:&[u8],c:&Cancel)->Result<()>{
+    check(c)?;let git_id=dir_id(gitdir)?;let config=gitdir.join("config");let path=gitdir.join("config.lock");
+    let old=fs::symlink_metadata(&config).map_err(|_|stale())?;
+    if regular(&config,1024)?!=before{return Err(stale());}
+    let mut file=fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&path)
+        .map_err(|e|if e.kind()==std::io::ErrorKind::AlreadyExists{busy()}else{stale()})?;
+    let md=file.metadata().map_err(|_|stale())?;
+    if !md.is_file()||!owner_md(&md)||md.nlink()!=1{return Err(stale());}
+    let mut lock=ConfigurationLock{path,id:(md.dev(),md.ino()),published:false};
+    let current=||->Result<()>{
+        let now=fs::symlink_metadata(&config).map_err(|_|stale())?;
+        let own=fs::symlink_metadata(&lock.path).map_err(|_|stale())?;
+        if dir_id(gitdir)?!=git_id||!own.is_file()||own.nlink()!=1||(own.dev(),own.ino())!=lock.id||(now.dev(),now.ino(),now.mode())!=(old.dev(),old.ino(),old.mode())||regular(&config,1024)?!=before{return Err(stale());}Ok(())
+    };
+    current()?;file.write_all(after).map_err(|_|stale())?;
+    file.set_permissions(fs::Permissions::from_mode(old.mode()&0o777)).and_then(|_|file.sync_all()).map_err(|_|stale())?;
+    check(c)?;current()?;
+    fs::rename(&lock.path,&config).map_err(|_|stale())?;lock.published=true;
+    fs::File::open(gitdir).and_then(|f|f.sync_all()).map_err(|_|stale())?;
+    if regular(&config,2048)?!=after{return Err(stale());}Ok(())
+}
+#[derive(Default)]
+struct UpstreamObservation{receiver:String,tracking:String,config_verified:bool,binding:bool,other_unchanged:bool}
 pub struct Session{
     _temp:Option<tempfile::TempDir>,root:PathBuf,id:String,native:Native,receipt:Receipt,pack:Option<Vec<u8>>,challenge:[u8;32],generation:u64,last_request:u64,
-    store:Option<Store>,registration:Key,ledger:Option<Ledger>,task:Option<i64>,
+    store:Option<Store>,registration:Key,ledger:Option<Ledger>,task:Option<i64>,upstream:Option<UpstreamDraft>,
 }
 impl Session{
     pub async fn prepare(exe:PathBuf,q:pb::OwnedRemotePrepare,generation:u64,cancel:Cancel)->Result<(pb::OwnedRemotePlan,Self)>{
@@ -319,7 +409,7 @@ impl Session{
         Enrollment{root_id:native.root_id,registration,record:receipt.record()}.save(&root)?;
         check(c)?;
         let keep=if persist{let kept=temp.into_path();if kept!=root{return Err(stale());}None}else{Some(temp)};
-        Ok(Self{_temp:keep,root,id,native,receipt,pack:Some(pack),challenge,generation,last_request:0,store:Some(store),registration,ledger:Some(ledger),task:None})
+        Ok(Self{_temp:keep,root,id,native,receipt,pack:Some(pack),challenge,generation,last_request:0,store:Some(store),registration,ledger:Some(ledger),task:None,upstream:None})
     }
     fn verify_receipt(&self,c:&Cancel)->Result<()>{
         let mut bytes=Vec::new();self.store.as_ref().ok_or_else(stale)?.read(self.receipt.record(),||*c.borrow()).map_err(store_err)?.read_to_end(&mut bytes).map_err(|_|stale())?;
@@ -400,6 +490,9 @@ impl Session{
         tokio::task::spawn_blocking(move||Self::recover_sync(&exe,q,&cancel)).await.map_err(|_|stale())?
     }
     fn recover_sync(exe:&Path,q:pb::OwnedRemoteRecheck,c:&Cancel)->Result<pb::OwnedRemoteStatus>{
+        let mut session=Self::open_recovery(exe,&q,c)?;session.recheck_sync(q,c)
+    }
+    fn open_recovery(exe:&Path,q:&pb::OwnedRemoteRecheck,c:&Cancel)->Result<Self>{
         let pin=build_pin()?;if digest_executable(exe)?!=pin{return Err(denied());}
         if !valid_id(&q.workspace_id)||q.plan_id.len()!=32{return Err(invalid());}
         let root=root_parent()?.join(format!("{PREFIX}{}",q.workspace_id));
@@ -418,8 +511,157 @@ impl Session{
         let ledger=Ledger::open_private(&root.join("tasks.sqlite")).map_err(ledger_err)?;
         let task=ledger.lookup_plan(receipt.source_id,receipt.plan()).map_err(ledger_err)?.ok_or_else(stale)?;
         ledger.verify_identity(task.id,&receipt.confirmation()).map_err(ledger_err)?;
-        let mut session=Self{_temp:None,root,id:q.workspace_id.clone(),native,receipt,pack:None,challenge:[0;32],generation:0,last_request:0,store:Some(store),registration:enrollment.registration,ledger:Some(ledger),task:Some(task.id)};
-        session.recheck_sync(q,c)
+        Ok(Self{_temp:None,root,id:q.workspace_id.clone(),native,receipt,pack:None,challenge:[0;32],generation:0,last_request:0,store:Some(store),registration:enrollment.registration,ledger:Some(ledger),task:Some(task.id),upstream:None})
+    }
+    fn config_bytes(&self)->Result<Vec<u8>>{regular(&self.native.path(Repo::Source).join(".git/config"),2048)}
+    fn tracking(&self,c:&Cancel)->Result<Option<String>>{
+        check(c)?;let path=self.native.path(Repo::Source).join(".git").join(TRACKING);
+        match fs::symlink_metadata(&path){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(_)=>Err(stale()),Ok(_)=>{
+            let value=line(regular(&path,256)?)?;if !oid(&value,&self.receipt.format){return Err(stale());}Ok(Some(value))
+        }}
+    }
+    fn upstream_material(&self,r:&UpstreamReceipt,c:&Cancel)->Result<(Vec<u8>,Vec<u8>)>{
+        check(c)?;let store=self.store.as_ref().ok_or_else(stale)?;
+        let mut receipt=Vec::new();store.read(r.record(),||*c.borrow()).map_err(store_err)?.read_to_end(&mut receipt).map_err(|_|stale())?;
+        if receipt!=r.encode()||UpstreamReceipt::decode(&receipt,&self.receipt)?.plan()!=r.plan(){return Err(stale());}
+        let mut before=Vec::new();store.read(r.backup(),||*c.borrow()).map_err(store_err)?.read_to_end(&mut before).map_err(|_|stale())?;
+        let mut after=before.clone();after.extend(UPSTREAM_SUFFIX);
+        if before.len() as u64!=r.config_len||key(&before)!=r.before||key(&after)!=r.after||before.ends_with(UPSTREAM_SUFFIX){return Err(stale());}Ok((before,after))
+    }
+    fn upstream_scene(&self,r:&UpstreamReceipt,c:&Cancel)->Result<UpstreamObservation>{
+        self.native.attest()?;let source=self.native.path(Repo::Source);let receiver=self.native.path(Repo::Receiver);
+        if dir_id(&source)?!=self.receipt.source_id||dir_id(&receiver)?!=self.receipt.receiver_id||
+            dir_id(&receiver.join("objects"))?!=self.receipt.receiver_objects||dir_id(&receiver.join("refs/heads"))?!=self.receipt.receiver_heads||
+            source_unaffected(&source,c)?!=r.other||snapshot(&receiver,true,c)?!=self.receipt.receiver_meta{return Err(stale());}
+        // Full structural/no-link validation, including the excluded subtree.
+        self.native.safe_layout(Repo::Source,c)?;self.native.safe_layout(Repo::Receiver,c)?;
+        let receiver_oid=self.native.read_ref(Repo::Receiver,&self.receipt.format,c)?.unwrap_or_default();
+        let tracking=self.tracking(c)?.unwrap_or_default();
+        let (before,after)=self.upstream_material(r,c)?;
+        let config=self.config_bytes()?;
+        if config!=before&&config!=after{return Err(stale());}
+        let config_verified=config==after;
+        let mut observation=UpstreamObservation{receiver:receiver_oid,tracking,config_verified,binding:false,other_unchanged:true};
+        if observation.config_verified&&observation.tracking==r.candidate&&observation.receiver==r.candidate{
+            // Independent actual interpretation by Git, never by assuming the
+            // planned config text or local tracking tip proves the upstream.
+            let a=self.native.run(Repo::Source,&["rev-parse","--symbolic-full-name","@{u}"],None,c)?;
+            let b=line(self.native.run(Repo::Source,&["rev-parse","--verify","@{u}"],None,c)?)?;
+            let counts=self.native.run(Repo::Source,&["rev-list","--left-right","--count","HEAD...@{u}","--"],None,c)?;
+            self.native.run(Repo::Receiver,&["fsck","--full","--strict"],None,c)?;
+            if a==format!("{TRACKING}\n").as_bytes()&&b==r.candidate&&counts==b"0\t0\n"{
+                observation.binding=true;
+            }
+        }
+        if source_unaffected(&source,c)?!=r.other||snapshot(&receiver,true,c)?!=self.receipt.receiver_meta||
+            self.config_bytes()?!=config||self.tracking(c)?.unwrap_or_default()!=observation.tracking||
+            self.native.read_ref(Repo::Receiver,&self.receipt.format,c)?.unwrap_or_default()!=observation.receiver{return Err(stale());}
+        Ok(observation)
+    }
+    pub async fn upstream_prepare(self,q:pb::OwnedUpstreamPrepare,generation:u64,cancel:Cancel)->(Result<pb::OwnedUpstreamPlan>,Self){
+        tokio::task::spawn_blocking(move||{let mut s=self;let result=s.upstream_prepare_sync(q,generation,&cancel);(result,s)}).await.expect("owned upstream worker stopped; no replay")
+    }
+    pub async fn upstream_prepare_recover(exe:PathBuf,q:pb::OwnedUpstreamPrepare,generation:u64,cancel:Cancel)->Result<(pb::OwnedUpstreamPlan,Self)>{
+        tokio::task::spawn_blocking(move||{
+            let base=pb::OwnedRemoteRecheck{workspace_id:q.workspace_id.clone(),plan_id:q.remote_plan_id.clone()};
+            let mut s=Self::open_recovery(&exe,&base,&cancel)?;
+            let plan=s.upstream_prepare_sync(q,generation,&cancel)?;Ok((plan,s))
+        }).await.map_err(|_|stale())?
+    }
+    fn upstream_prepare_sync(&mut self,q:pb::OwnedUpstreamPrepare,generation:u64,c:&Cancel)->Result<pb::OwnedUpstreamPlan>{
+        if !q.explicitly_review||generation==0||q.workspace_id!=self.id||q.remote_plan_id!=self.receipt.plan().0{return Err(invalid());}
+        if self.upstream.is_some()||!matches!(fs::symlink_metadata(self.root.join("upstream-enrollment")),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(stale());}
+        self.verify_receipt(c)?;
+        let task=self.ledger.as_ref().ok_or_else(stale)?.verify_identity(self.task.ok_or_else(stale)?,&self.receipt.confirmation()).map_err(ledger_err)?;
+        if task.state!=State::Completed||self.observe(c)?.as_deref()!=Some(self.receipt.candidate.as_str())||self.tracking(c)?.is_some(){return Err(stale());}
+        let config=self.config_bytes()?;if config.ends_with(UPSTREAM_SUFFIX)||config.len()>1024{return Err(stale());}
+        let mut after=config.clone();after.extend(UPSTREAM_SUFFIX);
+        let receipt=UpstreamReceipt{base:self.receipt.plan(),other:source_unaffected(&self.native.path(Repo::Source),c)?,before:key(&config),after:key(&after),config_len:config.len() as u64,candidate:self.receipt.candidate.clone()};
+        let store=self.store.as_ref().ok_or_else(stale)?;
+        store.publish(receipt.backup(),Cursor::new(config),||*c.borrow()).map_err(store_err)?;
+        store.publish(receipt.record(),Cursor::new(receipt.encode()),||*c.borrow()).map_err(store_err)?;
+        receipt.publish_enrollment(&self.root)?;
+        let mut challenge=[0;32];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut challenge)).map_err(|_|denied())?;
+        check(c)?;
+        let plan=pb::OwnedUpstreamPlan{workspace_id:self.id.clone(),remote_plan_id:receipt.base.0.to_vec(),plan_id:receipt.plan().0.to_vec(),
+            receipt_digest:receipt.record().digest.0.to_vec(),challenge:challenge.to_vec(),candidate_oid:receipt.candidate.clone(),tracking_ref:TRACKING.into(),exact_old_config_backed_up:true};
+        self.upstream=Some(UpstreamDraft{receipt,challenge,generation,task:None});Ok(plan)
+    }
+    fn upstream_status(&self,r:&UpstreamReceipt,task:Task,obs:Result<UpstreamObservation>)->pb::OwnedUpstreamStatus{
+        let obs=obs.unwrap_or_default();let complete=task.state==State::Completed&&obs.binding;
+        pb::OwnedUpstreamStatus{workspace_id:self.id.clone(),remote_plan_id:r.base.0.to_vec(),plan_id:r.plan().0.to_vec(),task_id:task.id,sequence:task.sequence,
+            candidate_oid:r.candidate.clone(),observed_receiver_oid:obs.receiver,observed_tracking_oid:obs.tracking,config_verified:obs.config_verified,binding_verified:obs.binding,
+            completed:complete,unknown:!complete,source_other_bytes_unchanged:obs.other_unchanged,counts_verified:obs.binding,ahead:0,behind:0}
+    }
+    fn upstream_evidence(r:&UpstreamReceipt)->Key{domain(b"gitdock/owned-upstream-observed/v1",&r.encode())}
+    pub async fn upstream_confirm(self,q:pb::OwnedUpstreamConfirm,generation:u64,cancel:Cancel)->(Result<pb::OwnedUpstreamStatus>,Self){
+        tokio::task::spawn_blocking(move||{let mut s=self;let result=s.upstream_confirm_sync(q,generation,&cancel);(result,s)}).await.expect("owned upstream worker stopped; no replay")
+    }
+    fn upstream_confirm_sync(&mut self,q:pb::OwnedUpstreamConfirm,generation:u64,c:&Cancel)->Result<pb::OwnedUpstreamStatus>{
+        let draft=self.upstream.as_ref().ok_or_else(stale)?;
+        if !q.explicitly_confirmed||generation!=draft.generation||q.workspace_id!=self.id||q.remote_plan_id!=draft.receipt.base.0||q.plan_id!=draft.receipt.plan().0||
+            q.receipt_digest!=draft.receipt.record().digest.0||q.challenge!=draft.challenge{return Err(invalid());}
+        let r=draft.receipt.clone();
+        let (before,after)=self.upstream_material(&r,c)?;
+        if let Some(id)=draft.task{
+            let task=self.ledger.as_ref().ok_or_else(stale)?.verify_identity(id,&r.confirmation(&self.receipt)).map_err(ledger_err)?;
+            return Ok(self.upstream_status(&r,task,self.upstream_scene(&r,c)));
+        }
+        let base=self.ledger.as_ref().ok_or_else(stale)?.verify_identity(self.task.ok_or_else(stale)?,&self.receipt.confirmation()).map_err(ledger_err)?;
+        if base.state!=State::Completed||self.observe(c)?.as_deref()!=Some(r.candidate.as_str())||self.tracking(c)?.is_some()||self.config_bytes()?!=before{return Err(stale());}
+        let ledger=self.ledger.as_mut().ok_or_else(stale)?;let submitted=ledger.submit(&r.confirmation(&self.receipt)).map_err(ledger_err)?;
+        self.upstream.as_mut().ok_or_else(stale)?.task=Some(submitted.task.id);
+        let Some(ticket)=submitted.ticket else{return Ok(self.upstream_status(&r,submitted.task,self.upstream_scene(&r,c)));};
+        let running=ledger.claim(ticket).map_err(ledger_err)?;
+        let execute=(||{
+            check(c)?;
+            let zero="0".repeat(r.candidate.len());
+            // First bind only the fixed local tracking ref. If later local
+            // config CAS cannot complete, retain the partial observation and
+            // never replay or roll back a possibly changed ref.
+            self.native.run(Repo::Source,&["update-ref","--no-deref",TRACKING,&r.candidate,&zero],None,c)?;
+            let partial=self.upstream_scene(&r,c)?;
+            if partial.receiver!=r.candidate||partial.tracking!=r.candidate||partial.config_verified{return Err(stale());}
+            config_cas(&self.native.path(Repo::Source).join(".git"),&before,&after,c)?;
+            self.upstream_scene(&r,c)
+        })();
+        let (observed,finished)=match execute{Ok(v)=>(Ok(v),true),Err(_)=>(self.upstream_scene(&r,c),false)};
+        let outcome=if finished&&observed.as_ref().is_ok_and(|v|v.binding){Outcome::Completed(Self::upstream_evidence(&r))}else{Outcome::Unknown};
+        let task=self.ledger.as_mut().ok_or_else(stale)?.record_outcome(running,outcome).map_err(ledger_err)?;
+        Ok(self.upstream_status(&r,task,observed))
+    }
+    fn load_upstream(&mut self,q:&pb::OwnedUpstreamRecheck,c:&Cancel)->Result<()>{
+        if q.workspace_id!=self.id||q.remote_plan_id!=self.receipt.plan().0||q.plan_id.len()!=32{return Err(invalid());}
+        if self.upstream.is_some(){return Ok(());}
+        let spec=UpstreamReceipt::enrollment(&self.root,&self.receipt,&q.plan_id)?;
+        let mut bytes=Vec::new();self.store.as_ref().ok_or_else(stale)?.read(spec,||*c.borrow()).map_err(store_err)?.read_to_end(&mut bytes).map_err(|_|stale())?;
+        let receipt=UpstreamReceipt::decode(&bytes,&self.receipt)?;let found=receipt.record();
+        if found.id!=spec.id||found.digest!=spec.digest||found.len!=spec.len{return Err(stale());}
+        let ledger=self.ledger.as_ref().ok_or_else(stale)?;
+        let task=ledger.lookup_plan(self.receipt.source_id,receipt.plan()).map_err(ledger_err)?.ok_or_else(stale)?;
+        ledger.verify_identity(task.id,&receipt.confirmation(&self.receipt)).map_err(ledger_err)?;
+        self.upstream=Some(UpstreamDraft{receipt,challenge:[0;32],generation:0,task:Some(task.id)});
+        Ok(())
+    }
+    pub async fn upstream_recheck(self,q:pb::OwnedUpstreamRecheck,cancel:Cancel)->(Result<pb::OwnedUpstreamStatus>,Self){
+        tokio::task::spawn_blocking(move||{let mut s=self;let result=s.upstream_recheck_sync(q,&cancel);(result,s)}).await.expect("owned upstream worker stopped; no replay")
+    }
+    fn upstream_recheck_sync(&mut self,q:pb::OwnedUpstreamRecheck,c:&Cancel)->Result<pb::OwnedUpstreamStatus>{
+        self.load_upstream(&q,c)?;
+        let d=self.upstream.as_ref().ok_or_else(stale)?;let r=d.receipt.clone();
+        if q.plan_id!=r.plan().0{return Err(invalid());}
+        let task=self.ledger.as_ref().ok_or_else(stale)?.verify_identity(d.task.ok_or_else(stale)?,&r.confirmation(&self.receipt)).map_err(ledger_err)?;
+        let observed=self.upstream_scene(&r,c);
+        let task=if observed.as_ref().is_ok_and(|o|o.binding)&&matches!(task.state,State::Running|State::CancelRequested|State::Unknown|State::Partial|State::Paused){
+            self.ledger.as_mut().ok_or_else(stale)?.reconcile_after_verification(task,Outcome::Completed(Self::upstream_evidence(&r))).map_err(ledger_err)?
+        }else{task};
+        Ok(self.upstream_status(&r,task,observed))
+    }
+    pub async fn upstream_recover(exe:PathBuf,q:pb::OwnedUpstreamRecheck,cancel:Cancel)->Result<pb::OwnedUpstreamStatus>{
+        tokio::task::spawn_blocking(move||{
+            let base=pb::OwnedRemoteRecheck{workspace_id:q.workspace_id.clone(),plan_id:q.remote_plan_id.clone()};
+            let mut s=Self::open_recovery(&exe,&base,&cancel)?;s.upstream_recheck_sync(q,&cancel)
+        }).await.map_err(|_|stale())?
     }
     #[cfg(test)]
     fn dispatch(&mut self,r:pb::Request,c:&Cancel,lose_receipt:bool)->pb::Response{
@@ -467,6 +709,16 @@ mod tests{
     }
     fn confirm(p:&pb::OwnedRemotePlan)->Action{Action::OwnedRemoteConfirm(pb::OwnedRemoteConfirm{plan_id:p.plan_id.clone(),receipt_digest:p.receipt_digest.clone(),challenge:p.challenge.clone(),explicitly_confirmed:true,workspace_id:p.workspace_id.clone()})}
     fn recheck(p:&pb::OwnedRemotePlan)->Action{Action::OwnedRemoteRecheck(pb::OwnedRemoteRecheck{plan_id:p.plan_id.clone(),workspace_id:p.workspace_id.clone()})}
+    #[test]fn real_config_cas_preserves_other_lock_and_rejects_changed_old_value(){
+        let root=tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let config=root.path().join("config");let lock=root.path().join("config.lock");fs::write(&config,b"old").unwrap();
+        let (_tx,c)=tokio::sync::watch::channel(false);
+        fs::write(&lock,b"another writer").unwrap();
+        assert!(matches!(config_cas(root.path(),b"old",b"planned",&c),Err(e) if e.code==pb::ErrorCode::Busy as i32));
+        assert_eq!(fs::read(&lock).unwrap(),b"another writer");assert_eq!(fs::read(&config).unwrap(),b"old");fs::remove_file(&lock).unwrap();
+        fs::write(&config,b"changed").unwrap();assert!(config_cas(root.path(),b"old",b"planned",&c).is_err());assert!(!lock.exists());assert_eq!(fs::read(&config).unwrap(),b"changed");
+        config_cas(root.path(),b"changed",b"planned",&c).unwrap();assert_eq!(fs::read(&config).unwrap(),b"planned");assert!(!lock.exists());
+    }
     #[test]fn real_generated_owned_remote_transfer_one_shot_and_readback(){
         for format in ["sha1","sha256"]{
             let (mut s,c,_tx)=fixture(format);let p=plan(&mut s,&c,format);

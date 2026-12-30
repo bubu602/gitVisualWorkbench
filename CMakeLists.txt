@@ -21,6 +21,7 @@ add_library(gitdock_ui STATIC
     desktop/src/CoreClient.cpp desktop/src/CoreClient.h
     desktop/src/OwnedFirstDialog.cpp desktop/src/OwnedFirstDialog.h
     desktop/src/OwnedRemoteDialog.cpp desktop/src/OwnedRemoteDialog.h
+    desktop/src/OwnedUpstreamDialog.cpp desktop/src/OwnedUpstreamDialog.h
     desktop/src/TaskAudit.cpp desktop/src/TaskAudit.h
     desktop/src/HistoryModel.cpp desktop/src/HistoryModel.h
     desktop/src/FilePreviewModel.cpp desktop/src/FilePreviewModel.h

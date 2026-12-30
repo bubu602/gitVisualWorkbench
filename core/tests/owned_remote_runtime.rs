@@ -101,4 +101,56 @@ mod linux {
         let Reply::OwnedRemoteStatus(b)=c.call(10,recheck(&p))else{panic!("second readback")};assert_eq!((a.task_id,a.sequence),(b.task_id,b.sequence));
         assert_eq!(fs::read(source.join(".git/index")).unwrap(),before);assert_eq!(fixture.tip().as_deref(),Some(p.candidate_oid.as_str()));c.finish();
     }
+    #[test]fn owned_upstream_is_separately_confirmed_backed_up_and_read_back_in_both_formats(){
+        let exe=exe();if !pin_matches(&exe){return;}
+        for format in ["sha1","sha256"]{
+            let mut c=Client::new(&exe);
+            let Reply::OwnedRemotePlan(p)=c.call(7,prepare(format))else{panic!("base plan")};
+            let fixture=Fixture::new(&p);let source=fixture.source();let gitdir=source.join(".git");
+            let old_config=fs::read(gitdir.join("config")).unwrap();let index=fs::read(gitdir.join("index")).unwrap();let loose=fs::read(source.join("loose.txt")).unwrap();
+            let request=pb::OwnedUpstreamPrepare{workspace_id:p.workspace_id.clone(),remote_plan_id:p.plan_id.clone(),explicitly_review:true};
+            assert!(matches!(c.call(8,Action::OwnedUpstreamPrepare(request.clone())),Reply::Failure(_)));
+            let Reply::OwnedRemoteStatus(base)=c.call(7,Action::OwnedRemoteConfirm(confirm(&p)))else{panic!("base transfer")};assert!(base.completed);
+            let mut no=request.clone();no.explicitly_review=false;assert!(matches!(c.call(9,Action::OwnedUpstreamPrepare(no)),Reply::Failure(_)));
+            let Reply::OwnedUpstreamPlan(u)=c.call(10,Action::OwnedUpstreamPrepare(request))else{panic!("upstream plan")};
+            assert_eq!(u.candidate_oid,p.candidate_oid);assert!(u.exact_old_config_backed_up);assert_eq!(u.tracking_ref,"refs/remotes/owned/main");
+            assert_eq!(fs::read(gitdir.join("config")).unwrap(),old_config);assert!(!gitdir.join("refs/remotes/owned/main").exists());
+            let q=pb::OwnedUpstreamConfirm{workspace_id:u.workspace_id.clone(),remote_plan_id:u.remote_plan_id.clone(),plan_id:u.plan_id.clone(),receipt_digest:u.receipt_digest.clone(),challenge:u.challenge.clone(),explicitly_confirmed:true};
+            let mut bad=q.clone();bad.challenge[0]^=1;assert!(matches!(c.call(10,Action::OwnedUpstreamConfirm(bad)),Reply::Failure(_)));
+            assert!(matches!(c.call(11,Action::OwnedUpstreamConfirm(q.clone())),Reply::Failure(_)));
+            // Another writer's exact fixture lock must remain untouched.
+            let lock=gitdir.join("config.lock");fs::write(&lock,b"fixture-held-lock").unwrap();
+            assert!(matches!(c.call(10,Action::OwnedUpstreamConfirm(q.clone())),Reply::Failure(_)));
+            assert_eq!(fs::read(&lock).unwrap(),b"fixture-held-lock");assert_eq!(fs::read(gitdir.join("config")).unwrap(),old_config);assert!(!gitdir.join("refs/remotes/owned/main").exists());
+            fs::remove_file(lock).unwrap();
+            let Reply::OwnedUpstreamStatus(done)=c.call(10,Action::OwnedUpstreamConfirm(q.clone()))else{panic!("upstream confirm")};
+            assert!(done.completed&&done.config_verified&&done.binding_verified&&done.source_other_bytes_unchanged&&done.counts_verified);
+            assert_eq!((done.ahead,done.behind),(0,0));assert_eq!(done.observed_tracking_oid,p.candidate_oid);assert_eq!(done.observed_receiver_oid,p.candidate_oid);
+            assert_eq!(git(&exe,&source,&["rev-parse","--symbolic-full-name","@{u}"]),b"refs/remotes/owned/main\n");
+            assert_eq!(String::from_utf8(git(&exe,&source,&["rev-parse","--verify","@{u}"])).unwrap().trim(),p.candidate_oid);
+            assert_eq!(git(&exe,&source,&["rev-list","--left-right","--count","HEAD...@{u}"]),b"0\t0\n");
+            let changed=fs::read(gitdir.join("config")).unwrap();assert!(changed.starts_with(&old_config));assert_ne!(old_config,changed);
+            let meta=fs::metadata(gitdir.join("config")).unwrap();
+            assert!(matches!(c.call(10,Action::OwnedUpstreamConfirm(q.clone())),Reply::OwnedUpstreamStatus(s) if s.task_id==done.task_id&&s.sequence==done.sequence&&s.completed));
+            assert_eq!(fs::metadata(gitdir.join("config")).unwrap().ino(),meta.ino());
+            assert_eq!(fs::read(gitdir.join("index")).unwrap(),index);assert_eq!(fs::read(source.join("loose.txt")).unwrap(),loose);
+            c.finish();let mut c=Client::new(&exe);
+            assert!(matches!(c.call(12,Action::OwnedUpstreamConfirm(q)),Reply::Failure(_)));
+            let query=pb::OwnedUpstreamRecheck{workspace_id:u.workspace_id.clone(),remote_plan_id:u.remote_plan_id.clone(),plan_id:u.plan_id.clone()};
+            let Reply::OwnedUpstreamStatus(recovered)=c.call(13,Action::OwnedUpstreamRecheck(query.clone()))else{panic!("restart")};
+            assert!(recovered.completed&&recovered.binding_verified);assert_eq!((recovered.task_id,recovered.sequence),(done.task_id,done.sequence));
+            assert_eq!(fs::read(gitdir.join("config")).unwrap(),changed);assert_eq!(fixture.tip().as_deref(),Some(p.candidate_oid.as_str()));
+            assert!(matches!(c.call(14,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+            assert!(matches!(c.call(15,Action::OwnedUpstreamRecheck(query)),Reply::Failure(_)));c.finish();
+        }
+    }
+
+    #[test]fn owned_local_capability_explicitly_refuses_external_auth_protection_and_force(){
+        let exe=exe();let mut c=Client::new(&exe);
+        for kind in [1,2,3]{
+            assert!(matches!(c.call(3,Action::OwnedRemoteExternalCapability(pb::OwnedRemoteExternalCapability{kind})),Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32));
+        }
+        c.finish();
+    }
+
 }

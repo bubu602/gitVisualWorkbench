@@ -76,7 +76,7 @@ void MainWindow::showCommandCenter(bool helpMode) {
         if(!e.target->isEnabled())return tr("需要有效的仓库、选择或能力");
         return {};
     };
-    QDialog dialog(this);dialog.setWindowTitle(helpMode?tr("Git 帮助"):tr("命令中心"));dialog.resize(1000,580);
+    QDialog dialog(this);dialog.setWindowTitle(helpMode?tr("Git 帮助"):tr("命令中心"));dialog.resize(1220,650);
     auto *layout=new QVBoxLayout(&dialog);
     auto *title=new QLabel(helpMode?tr("Git 帮助 · git help"):tr("命令中心 · 安全业务入口"));layout->addWidget(title);
     auto *context=new QLabel(tr("来源：%1 · %2").arg(source==historyPage_?tr("提交历史"):source==workspacePage_?tr("工作区"):source==worktreePage_?tr("文件清单"):source==previewPage_?tr("差异预览"):tr("最近仓库"),hasRepo_?repoName_->text():tr("未打开仓库")));
@@ -90,10 +90,11 @@ void MainWindow::showCommandCenter(bool helpMode) {
     auto *installed=new QCheckBox(tr("仅显示已安装手册"));installed->setObjectName("installedHelpOnly");filters->addWidget(installed);
     auto *sourceInfo=new QLabel(handshaken_?tr("Git 已握手：%1。手册安装状态未知，未调用本机查看器。").arg(gitVersion_->text()):tr("尚未检测 Git；提供内置简要帮助。"));
     sourceInfo->setTextFormat(Qt::PlainText);sourceInfo->setWordWrap(true);filters->addWidget(sourceInfo);filters->addStretch();
-    auto *results=new QVBoxLayout;columns->addLayout(results,3);
+    auto *results=new QVBoxLayout;columns->addLayout(results,4);results->addWidget(new QLabel(tr("已识别业务入口")));
     auto *table=new QTableWidget(0,3);table->setObjectName("commandResults");table->setHorizontalHeaderLabels({tr("主题"),tr("操作"),tr("能力")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);results->addWidget(table,1);
-    auto *detail=new QLabel;detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);results->addWidget(detail);
-    auto *preview=new QLabel;preview->setTextFormat(Qt::PlainText);preview->setWordWrap(true);layout->addWidget(preview);
+    auto *selectedPane=new QVBoxLayout;columns->addLayout(selectedPane,3);auto *selectedTitle=new QLabel(tr("选择业务入口"));selectedTitle->setObjectName("commandSelectedTitle");selectedTitle->setTextFormat(Qt::PlainText);selectedTitle->setWordWrap(true);selectedPane->addWidget(selectedTitle);
+    auto *detail=new QLabel;detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);selectedPane->addWidget(detail);
+    auto *preview=new QLabel;preview->setTextFormat(Qt::PlainText);preview->setWordWrap(true);selectedPane->addWidget(preview);selectedPane->addStretch();
     auto *buttons=new QHBoxLayout;layout->addLayout(buttons);
     auto *help=new QPushButton(tr("打开帮助"));auto *params=new QPushButton(tr("结构化入口 / 参数"));auto *go=new QPushButton(tr("打开业务入口"));auto *close=new QPushButton(tr("返回来源"));
     for(auto *b:{help,params,go,close}){b->setAutoDefault(false);buttons->addWidget(b);}
@@ -102,8 +103,8 @@ void MainWindow::showCommandCenter(bool helpMode) {
     auto refresh=[&]{
         const auto i=selected();help->setEnabled(i>=0);params->setEnabled(i>=0);
         go->setEnabled(i>=0&&availability(entries[i]).isEmpty());
-        if(i<0){detail->setText(installed->isChecked()?tr("未验证本机手册安装状态；清除此筛选可阅读内置资料。"):tr("无匹配项。未知命令或自由参数不享受只读保证；不会执行或转终端。"));preview->clear();return;}
-        const auto &e=entries[i];detail->setText(e.summary);preview->setText(tr("帮助主题：%1 · 内置资料；原命令名：%2").arg(e.topic,e.guide?e.topic:"git "+e.topic));
+        if(i<0){selectedTitle->setText(tr("未选中业务入口"));detail->setText(installed->isChecked()?tr("未验证本机手册安装状态；清除此筛选可阅读内置资料。"):tr("无匹配项。未知命令或自由参数不享受只读保证；不会执行或转终端。"));preview->clear();return;}
+        const auto &e=entries[i];selectedTitle->setText(e.title);detail->setText(e.summary);preview->setText(tr("帮助主题：%1 · 内置资料；原命令名：%2").arg(e.topic,e.guide?e.topic:"git "+e.topic));
         for(int r=0;r<shown.size();++r){const auto reason=availability(entries[shown[r]]);const auto value=reason.isEmpty()?tr("可打开"):reason;if(table->item(r,2)->text()!=value)table->item(r,2)->setText(value);}
     };
     auto rebuild=[&]{

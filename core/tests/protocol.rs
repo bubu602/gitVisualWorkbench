@@ -28,6 +28,10 @@ mod ref_diagnostics;
 mod revision_review;
 #[path = "protocol/presentation_review.rs"]
 mod presentation_review;
+#[path = "protocol/collaboration_local.rs"]
+mod collaboration_local;
+#[path = "protocol/internal_components.rs"]
+mod internal_components;
 #[path = "protocol/private_objects.rs"]
 mod private_objects;
 #[path = "protocol/replacements.rs"]
@@ -2308,5 +2312,62 @@ fn private_strategies_keep_tree_order_sources_stop_conflict_and_explicit_subtree
         assert_unchanged(&before,p);
         // Actual test-only native merges in disposable fixture verify ordered tree.
         git(p,&["merge","--no-ff","--no-edit","one"]);git(p,&["merge","--no-ff","--no-edit","two"]);assert_eq!(String::from_utf8(git(p,&["rev-parse","HEAD^{tree}"])).unwrap().trim(),order_tree);
+    }
+}
+
+#[test]
+fn branch_protection_private_rehearsal_blocks_occupied_unmerged_and_changed_lease(){
+    use gitdock_core::pb::BranchProtectionQuery;
+    for format in ["sha1","sha256"]{
+        let r=workspace_fixture(format);let p=r.path();git(p,&["commit","--allow-empty","-qm","initial"]);let base=oid(p);
+        git(p,&["branch","merged"]);git(p,&["branch","occupied"]);git(p,&["branch","unmerged"]);
+        std::fs::write(p.join("f"),"main\n").unwrap();git(p,&["add","f"]);git(p,&["commit","-qm","main"]);let main=oid(p);
+        git(p,&["switch","-q","unmerged"]);std::fs::write(p.join("other"),"branch\n").unwrap();git(p,&["add","other"]);git(p,&["commit","-qm","branch"]);let unmerged=oid(p);git(p,&["switch","-q","main"]);
+        git(p,&["update-ref","refs/remotes/origin/main",&main]);git(p,&["symbolic-ref","refs/remotes/origin/HEAD","refs/remotes/origin/main"]);
+        let linked=tempfile::tempdir().unwrap();let work=linked.path().join("occupied");
+        git(p,&["worktree","add","-q",work.to_str().unwrap(),"occupied"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let q=BranchProtectionQuery{tree_id:repo.tree_id.clone(),branch_name:"merged".into(),expected_head_oid:main.clone(),expected_tip_oid:base.clone(),..Default::default()};
+        let Reply::BranchProtection(v)=c.call(Action::BranchProtection(q.clone()))else{panic!("ready")};assert!(v.merged);assert_eq!(v.status,"ready");
+        let lease=v.lease;let Reply::BranchProtection(v)=c.call(Action::BranchProtection(BranchProtectionQuery{rehearse:true,expected_lease:lease.clone(),..q.clone()}))else{panic!("private delete")};
+        assert!(v.private_ref_readback);assert_eq!(v.remote_refs_preserved,2);assert_eq!(v.status,"rehearsed");
+        let Reply::BranchProtection(v)=c.call(Action::BranchProtection(BranchProtectionQuery{branch_name:"occupied".into(),..q.clone()}))else{panic!("occupied")};assert_eq!(v.status,"occupied");assert_eq!(v.occupied_paths.len(),1);
+        let Reply::BranchProtection(v)=c.call(Action::BranchProtection(BranchProtectionQuery{branch_name:"unmerged".into(),expected_tip_oid:unmerged,..q.clone()}))else{panic!("unmerged")};assert_eq!(v.status,"unmerged");assert!(!v.merged);
+        assert_unchanged(&before,p);git(p,&["branch","external"]);
+        let before=snapshot(p);assert!(matches!(c.call(Action::BranchProtection(BranchProtectionQuery{rehearse:true,expected_lease:lease,..q})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&before,p);
+        git(p,&["switch","--detach","-q",&main]);let Reply::Repository(repo)=c.open(p,true)else{panic!("detached open")};
+        let q=BranchProtectionQuery{tree_id:repo.tree_id,branch_name:"preserved".into(),expected_head_oid:main.clone(),expected_tip_oid:main.clone(),preserve_detached:true,..Default::default()};let before=snapshot(p);
+        let Reply::BranchProtection(v)=c.call(Action::BranchProtection(q.clone()))else{panic!("detached")};assert_eq!(v.status,"ready");
+        let Reply::BranchProtection(v)=c.call(Action::BranchProtection(BranchProtectionQuery{rehearse:true,expected_lease:v.lease,..q.clone()}))else{panic!("private preserve")};assert!(v.private_ref_readback);assert_eq!(v.observed_tip_oid,main);
+        let Reply::BranchProtection(v)=c.call(Action::BranchProtection(BranchProtectionQuery{branch_name:"external".into(),..q}))else{panic!("collision")};assert_eq!(v.status,"name_collision");assert_unchanged(&before,p);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_reset_backup_restores_staged_live_and_untracked_collision_and_rejects_stale(){
+    use gitdock_core::pb::ResetRehearsalQuery;
+    use sha2::{Digest,Sha256};
+    for format in ["sha1","sha256"]{
+        let r=workspace_fixture(format);let p=r.path();
+        std::fs::write(p.join("focus.txt"),"target\n").unwrap();std::fs::write(p.join("cover.txt"),"covered target\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","target"]);let target=oid(p);
+        git(p,&["rm","cover.txt"]);std::fs::write(p.join("focus.txt"),"head\n").unwrap();git(p,&["add","focus.txt"]);git(p,&["commit","-qm","head"]);let head=oid(p);
+        std::fs::write(p.join("focus.txt"),"staged\n").unwrap();git(p,&["add","focus.txt"]);std::fs::write(p.join("focus.txt"),"live\n").unwrap();
+        std::fs::write(p.join("cover.txt"),"untracked collision\n").unwrap();std::fs::write(p.join("loose"),"untracked unrelated\n").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let q=ResetRehearsalQuery{tree_id:repo.tree_id,head_oid:head,target_oid:target,..Default::default()};
+        let Reply::ResetRehearsal(v)=c.call(Action::ResetRehearsal(q.clone()))else{panic!("backup rehearsal")};
+        assert!(v.archive_verified&&v.independent_restore_verified&&!v.private_reset_verified);assert_eq!(v.paths.len(),3);assert_eq!(v.index_entries,1);assert_eq!(v.worktree_entries,3);
+        let lease=v.lease;let Reply::ResetRehearsal(v)=c.call(Action::ResetRehearsal(ResetRehearsalQuery{rehearse:true,expected_lease:lease.clone(),..q.clone()}))else{panic!("private reset and restore")};
+        assert!(v.archive_verified&&v.independent_restore_verified&&v.private_reset_verified&&v.second_restore_verified);
+        let cover=v.paths.iter().find(|r|r.path_key==b"cover.txt").unwrap();assert!(cover.before_index_oid.is_empty());assert_eq!(cover.before_worktree_digest,format!("{:x}",Sha256::digest(b"untracked collision\n")));assert_eq!(cover.after_worktree_digest,format!("{:x}",Sha256::digest(b"covered target\n")));
+        let focus=v.paths.iter().find(|r|r.path_key==b"focus.txt").unwrap();assert_ne!(focus.before_index_oid,focus.target_index_oid);assert_eq!(focus.before_worktree_digest,format!("{:x}",Sha256::digest(b"live\n")));assert_eq!(focus.after_worktree_digest,format!("{:x}",Sha256::digest(b"target\n")));
+        let loose=v.paths.iter().find(|r|r.path_key==b"loose").unwrap();assert_eq!(loose.before_worktree_digest,loose.after_worktree_digest);
+        assert_unchanged(&before,p);std::fs::write(p.join("cover.txt"),"externally changed\n").unwrap();let before=snapshot(p);
+        assert!(matches!(c.call(Action::ResetRehearsal(ResetRehearsalQuery{rehearse:true,expected_lease:lease,..q.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&before,p);
+        std::fs::write(p.join("ita"),"intent to add").unwrap();git(p,&["add","-N","ita"]);let before=snapshot(p);
+        assert!(matches!(c.call(Action::ResetRehearsal(q.clone())),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));assert_unchanged(&before,p);git(p,&["reset","--","ita"]);
+        std::fs::create_dir(p.join("nested")).unwrap();std::fs::write(p.join("nested/x"),"nested unsupported profile").unwrap();let before=snapshot(p);
+        assert!(matches!(c.call(Action::ResetRehearsal(q)),Reply::Failure(_)));assert_unchanged(&before,p);
     }
 }

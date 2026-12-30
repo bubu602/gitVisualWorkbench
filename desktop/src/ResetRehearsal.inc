@@ -1,0 +1,16 @@
+void MainWindow::showResetRehearsal(const gitdock::v1::ResetRehearsalQuery &q,const gitdock::v1::ResetRehearsalResult &r){
+    const auto width=repo_.object_format()=="sha256"?64u:40u;auto hex=[](const std::string &id,unsigned len){return id.size()==len&&id.find_first_not_of("0123456789abcdef")==std::string::npos;};
+    if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||q.head_oid()!=repo_.head_oid()||!hex(r.lease(),64)||!hex(r.manifest_digest(),64)||!r.archive_verified()||!r.independent_restore_verified()||r.private_reset_verified()!=q.rehearse()||r.second_restore_verified()!=q.rehearse()||r.paths_size()>64||r.index_entries()>64||r.worktree_entries()>64||(q.rehearse()&&r.lease()!=q.expected_lease())){offline(tr("备份预演结果与固定请求不一致"));return;}
+    QSet<QString> seen;for(const auto &p:r.paths()){
+        if(p.path_key().empty()||p.path_key().size()>100||seen.contains(qs(p.path_key()))||(!p.before_index_oid().empty()&&!hex(p.before_index_oid(),width))||(!p.target_index_oid().empty()&&!hex(p.target_index_oid(),width))||(!p.before_worktree_digest().empty()&&!hex(p.before_worktree_digest(),64))||(!p.after_worktree_digest().empty()&&!hex(p.after_worktree_digest(),64))){offline(tr("备份路径或摘要响应不一致"));return;}seen.insert(qs(p.path_key()));
+    }
+    if(pages_->currentWidget()!=historyPage_||detailOid_!=qs(q.target_oid()))return;const auto gen=generation_;
+    QDialog d(this);d.resize(1040,660);d.setWindowTitle(q.rehearse()?tr("私有重置与再次恢复核对"):tr("私有备份独立核验"));auto *l=column(&d);
+    l->addWidget(label(tr("源 HEAD：%1\n目标：%2\n备份清单：%3\n校验：归档内容与独立恢复通过；%4。").arg(qs(q.head_oid()),qs(q.target_oid()),qs(r.manifest_digest()),q.rehearse()?tr("私有硬重置和再次独立恢复通过"):tr("尚未执行硬重置预演"))));
+    l->addWidget(label(tr("仅支持有限的普通 Unix 根目录文件，不覆盖复杂目录、链接、Windows 模式或应用过滤器。归档和两份恢复目录均为临时私有副本，退出后不保留，不是生产可恢复凭据或写入授权。")));
+    auto *t=new QTableWidget(r.paths_size(),5,&d);t->setObjectName("resetRehearsalRows");t->setHorizontalHeaderLabels({tr("文件"),tr("旧暂存对象"),tr("旧工作区 SHA256"),tr("目标暂存对象"),tr("预演后工作区 SHA256")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);l->addWidget(t,1);
+    for(int i=0;i<r.paths_size();++i){const auto &p=r.paths(i);const QStringList row={qs(p.path_key()),qs(p.before_index_oid()),qs(p.before_worktree_digest()),qs(p.target_index_oid()),qs(p.after_worktree_digest())};for(int j=0;j<5;++j)t->setItem(i,j,new QTableWidgetItem(row[j]));}
+    auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *run=b->addButton(tr("确认在私有副本硬重置并再次恢复"),QDialogButtonBox::AcceptRole);run->setEnabled(!q.rehearse());b->button(QDialogButtonBox::Cancel)->setDefault(true);l->addWidget(b);connect(run,&QPushButton::clicked,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
+    if(d.exec()!=QDialog::Accepted||q.rehearse()||!hasRepo_||active_||gen!=generation_||q.tree_id()!=repo_.tree_id()||detailOid_!=qs(q.target_oid())||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request req;*req.mutable_reset_rehearsal()=q;req.mutable_reset_rehearsal()->set_rehearse(true);req.mutable_reset_rehearsal()->set_expected_lease(r.lease());queue({Kind::ResetRehearsal,std::move(req)});
+}

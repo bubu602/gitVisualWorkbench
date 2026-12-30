@@ -173,6 +173,10 @@ impl Reader {
         }
         Ok(Self{root:root.to_path_buf(),root_id,mount,protected})
     }
+    pub(crate) fn fixed_metadata_root(path:&Path)->Result<Self>{
+        let dir=open_root(path)?;let root_id=id(&dir.dir_metadata().map_err(|_|failed())?);
+        Ok(Self{root:path.to_path_buf(),root_id,mount:dir_mount(&dir)?,protected:Vec::new()})
+    }
     fn root_checked(&self)->Result<Dir>{
         let dir=open_root(&self.root)?;
         if id(&dir.dir_metadata().map_err(|_|failed())?)!=self.root_id||dir_mount(&dir)?!=self.mount{return Err(stale());}

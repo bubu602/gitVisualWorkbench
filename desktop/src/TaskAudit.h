@@ -18,7 +18,20 @@ public:
         int action=0,state=Submitted,error=0;
         qint64 started=0,finished=0;
     };
+    struct OwnedRemoteRecord {
+        QString workspace,plan,candidate,observed;
+        qint64 task=0,sequence=0,started=0,checked=0;
+        bool verified=false;
+    };
     TaskAudit();
+    // An explicitly confirmed generated-local transfer is unresolved until a
+    // validated native status arrives; no raw outputs or replay credentials.
+    void ownedRemoteSubmitted(const QString &workspace,const QString &plan,const QString &candidate);
+    void ownedRemoteObserved(const gitdock::v1::OwnedRemoteStatus &);
+    QVector<OwnedRemoteRecord> ownedRemoteRecords() const;
+    bool ownedRetentionEnabled() const;
+    bool setOwnedRetention(bool);
+
     void startSession();
     void endSession();
     void submitted(const gitdock::v1::Request &);
@@ -29,12 +42,16 @@ public:
     bool storageError() const {return storageError_;}
     QString currentRepository() const{return repository_;}
     QString currentTree() const{return tree_;}
-    void showDialog(QWidget *parent,const std::function<void()> &recheck);
+    void showDialog(QWidget *parent,const std::function<void()> &recheck,
+                    const std::function<void(const QString &,const QString &)> &ownedRecheck={});
     static QString actionName(int);
     static QString stateName(int);
     static QString redacted(const Record &);
 private:
     QVector<Record> current_;
+    QVector<OwnedRemoteRecord> ownedCurrent_;
+    void persistOwned(const OwnedRemoteRecord &);
+    void showOwnedDialog(QWidget *,const std::function<void(const QString &,const QString &)> &);
     QHash<quint64,QString> pending_;
     quint64 openRequest_=0,openGeneration_=0;
     qint64 openStarted_=0;

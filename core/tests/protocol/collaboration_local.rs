@@ -1,0 +1,142 @@
+use super::*;
+use gitdock_core::pb::{CollaborationLocalQuery,SnapshotExportQuery,WorktreeAddReviewQuery,WorktreeOpenQuery,WorktreeListQuery};
+fn input_git(dir:&Path,args:&[&str],input:&[u8])->Vec<u8>{
+    let mut cmd=Command::new(executable());for(k,_)in std::env::vars_os(){if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}}
+    let mut p=cmd.current_dir(dir).args(args).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    p.stdin.take().unwrap().write_all(input).unwrap();let out=p.wait_with_output().unwrap();assert!(out.status.success());out.stdout
+}
+#[test]
+fn private_bundle_zip_and_worktree_registration_actual_both_formats(){
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let root=d.path();
+        std::fs::write(root.join("a"),b"committed").unwrap();git(root,&["add","a"]);git(root,&["commit","-qm","base"]);
+        let initial=oid(root);std::fs::write(root.join("a"),b"second").unwrap();git(root,&["add","a"]);git(root,&["commit","-qm","second"]);let head=oid(root);
+        git(root,&["tag","v1"]);git(root,&["branch","other"]);std::fs::write(root.join("a"),b"live unrelated").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open")};
+        let before=snapshot(root);
+        let target=TempDir::new().unwrap();let absent=target.path().join("new-worktree");
+        let request=|path:&Path|Action::WorktreeAddReview(WorktreeAddReviewQuery{tree_id:repo.tree_id.clone(),revision:"HEAD".into(),branch:"candidate/preflight".into(),new_branch:true,confirm_private:true,target_directory:path.to_str().unwrap().into(),inspect_target:true,..Default::default()});
+        let Reply::WorktreeAddReview(v)=c.call(request(&absent))else{panic!("target absent")};assert_eq!(v.target_state,"absent");assert_eq!(v.status,"private_registered_no_checkout");assert!(!absent.exists());
+        let empty=target.path().join("empty");std::fs::create_dir(&empty).unwrap();
+        let Reply::WorktreeAddReview(v)=c.call(request(&empty))else{panic!("target empty")};assert_eq!(v.target_state,"empty");assert_eq!(v.status,"private_registered_no_checkout");assert!(std::fs::read_dir(&empty).unwrap().next().is_none());
+        std::fs::write(empty.join("do-not-touch"),b"keep").unwrap();let Reply::WorktreeAddReview(v)=c.call(request(&empty))else{panic!("target occupied")};assert_eq!(v.target_state,"blocked_nonempty");assert_eq!(v.status,"target_blocked");assert_eq!(std::fs::read(empty.join("do-not-touch")).unwrap(),b"keep");
+        let file=target.path().join("file");std::fs::write(&file,b"unchanged").unwrap();let Reply::WorktreeAddReview(v)=c.call(request(&file))else{panic!("target file")};assert_eq!(v.target_state,"blocked_not_plain_directory");assert_eq!(std::fs::read(&file).unwrap(),b"unchanged");
+        assert!(matches!(c.call(request(&root.join("overlap"))),Reply::Failure(_)));
+        #[cfg(unix)] {let link=target.path().join("alias");std::os::unix::fs::symlink(&empty,&link).unwrap();let Reply::WorktreeAddReview(v)=c.call(request(&link))else{panic!("target symlink")};assert_eq!(v.status,"target_blocked");}
+        let wt=|branch:&str,new_branch|Action::WorktreeAddReview(WorktreeAddReviewQuery{tree_id:repo.tree_id.clone(),revision:if new_branch{"HEAD".into()}else{String::new()},branch:branch.into(),new_branch,lock_after:true,confirm_private:true,..Default::default()});
+        let Reply::WorktreeAddReview(v)=c.call(wt("candidate/new",true))else{panic!("private worktree")};
+        assert_eq!(v.status,"private_registered_no_checkout");assert_eq!(v.oid,head);assert!(v.locked&&v.private_only);
+        let Reply::WorktreeAddReview(v)=c.call(wt("main",false))else{panic!("occupied")};assert_eq!(v.status,"current_branch_occupied");
+        let Reply::WorktreeAddReview(v)=c.call(wt("other",true))else{panic!("exists")};assert_eq!(v.status,"branch_exists");
+        let export=|mode:&str,name:&str|SnapshotExportQuery{tree_id:repo.tree_id.clone(),mode:mode.into(),file_name:name.into(),confirm_private:true,..Default::default()};
+        let Reply::SnapshotExport(v)=c.call(Action::SnapshotExport(SnapshotExportQuery{revision:"refs/tags/v1".into(),prefix:"export/".into(),..export("zip","out.zip")}))else{panic!("private ZIP")};
+        assert!(v.verified&&v.private_only);assert_eq!(v.resolved_oid,head);assert_eq!(v.archive_paths,["export/","export/a"]);
+        let zip=PathBuf::from(v.output_path);let data=std::fs::read(&zip).unwrap();assert!(data.windows(6).any(|w|w==b"second"));assert!(!data.windows(14).any(|w|w==b"live unrelated"));
+        let Reply::SnapshotExport(v)=c.call(Action::SnapshotExport(SnapshotExportQuery{all_refs:true,..export("bundle","all.bundle")}))else{panic!("full bundle")};
+        assert!(v.verified);assert!(v.refs.contains(&"refs/heads/main".into())&&v.refs.contains(&"refs/tags/v1".into()));
+        let bundle=PathBuf::from(v.output_path);
+        let verify=git(root,&["bundle","list-heads",bundle.to_str().unwrap()]);assert!(String::from_utf8(verify).unwrap().contains(&head));
+        let Reply::SnapshotExport(v)=c.call(Action::SnapshotExport(SnapshotExportQuery{revision:"refs/heads/main".into(),from_revision:initial.clone(),..export("bundle","incremental.bundle")}))else{panic!("incremental bundle")};
+        assert!(v.verified);assert!(v.prerequisites.contains(&initial));let inc=PathBuf::from(v.output_path);
+        assert!(matches!(c.call(Action::SnapshotExport(SnapshotExportQuery{external_destination:true,all_refs:true,..export("bundle","all.bundle")})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::SnapshotExport(SnapshotExportQuery{revision:"HEAD".into(),prefix:"../".into(),..export("zip","bad.zip")})),Reply::Failure(_)));
+        assert_eq!(before,snapshot(root));c.close_cleanly();assert!(!zip.exists()&&!bundle.exists()&&!inc.exists());
+    }
+}
+#[test]
+fn local_sparse_gitlink_lfs_and_missing_estimate_actual_both_formats(){
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let root=d.path();
+        for dir in ["src","docs","other"]{std::fs::create_dir(root.join(dir)).unwrap();std::fs::write(root.join(dir).join("f"),dir.as_bytes()).unwrap();}
+        std::fs::write(root.join("root.txt"),b"root").unwrap();git(root,&["add","."]);git(root,&["commit","-qm","base"]);let prior=oid(root);
+        let hash="a".repeat(64);std::fs::write(root.join("pointer"),format!("version https://git-lfs.github.com/spec/v1\noid sha256:{hash}\nsize 6\n")).unwrap();
+        std::fs::write(root.join(".gitmodules"),b"[submodule \"focus\"]\n path = libs/focus\n url = https://user:secret@example.invalid/proj\n").unwrap();
+        std::fs::write(root.join(".gitattributes"),b"pointer filter=lfs
+root.txt filter=private-hidden-value
+").unwrap();
+        git(root,&["add","pointer",".gitmodules",".gitattributes"]);input_git(root,&["update-index","--index-info"],format!("160000 {prior}\tlibs/focus\n").as_bytes());git(root,&["commit","-qm","pointers"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open")};
+        let q=|screen|CollaborationLocalQuery{tree_id:repo.tree_id.clone(),screen,revision:"HEAD".into(),..Default::default()};
+        // A working copy attribute override must not affect fixed commit.
+        std::fs::write(root.join(".gitattributes"),b"pointer -filter
+").unwrap();
+        let before=snapshot(root);
+        let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"libs/focus".to_vec(),recursive:true,initialize:true,..q(54)}))else{panic!("module")};
+        assert_eq!(v.status,"recorded_gitlink_only");assert_eq!(v.rows[0].oid,prior);assert_eq!(v.transport,"https");
+        let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{rules:vec!["src".into(),"docs".into()],cone:true,..q(55)}))else{panic!("sparse")};
+        assert_eq!(v.status,"immutable_rule_preview");assert_eq!(v.rows.iter().find(|r|r.path_key==b"src/f").unwrap().state,"included");assert_eq!(v.rows.iter().find(|r|r.path_key==b"root.txt").unwrap().state,"included");assert_eq!(v.rows.iter().find(|r|r.path_key==b"other/f").unwrap().state,"excluded_not_deleted");
+        let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"pointer".to_vec(),..q(57)}))else{panic!("pointer")};
+        assert_eq!(v.status,"pointer");assert_eq!(v.pointer_hash,hash);assert_eq!(v.pointer_size,6);assert_eq!(v.local_object_state,"missing");assert_eq!(v.committed_filter,"lfs");
+        let Reply::CollaborationLocal(other)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"root.txt".to_vec(),..q(57)}))else{panic!("other attr")};assert_eq!(other.committed_filter,"other_hidden");assert!(!format!("{other:?}").contains("private-hidden-value"));
+        let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{batch_size:500,..q(56)}))else{panic!("missing estimate")};
+        assert_eq!(v.status,"not_confirmed_partial_clone");assert_eq!(v.total,0);
+        assert!(matches!(c.call(Action::CollaborationLocal(CollaborationLocalQuery{rules:vec!["../bad".into()],cone:true,..q(55)})),Reply::Failure(_)));
+        assert_eq!(before,snapshot(root));
+        let lfs=root.join(".git/lfs/objects/aa/aa");std::fs::create_dir_all(&lfs).unwrap();std::fs::write(lfs.join(&hash),b"abcdef").unwrap();
+        let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"pointer".to_vec(),..q(57)}))else{panic!("pointer available")};assert_eq!(v.local_object_state,"present_size_only");
+        let object=String::from_utf8(git(root,&["rev-parse","HEAD:other/f"])).unwrap().trim().to_owned();
+        let loose=root.join(".git/objects").join(&object[..2]).join(&object[2..]);std::fs::remove_file(loose).unwrap();
+        git(root,&["config","remote.origin.promisor","true"]);
+        let before=snapshot(root);let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{batch_size:500,..q(56)}))else{panic!("missing object")};
+        assert_eq!(v.status,"local_missing_estimate");assert_eq!(v.total,1);assert_eq!(v.rows[0].oid,object);assert_eq!(before,snapshot(root));
+    }
+}
+#[test]
+fn exact_registered_worktree_switch_preserves_independent_indexes_both_formats(){
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let root=d.path();let other=TempDir::new().unwrap();let path=other.path().join("linked");
+        std::fs::write(root.join("f"),b"base").unwrap();git(root,&["add","f"]);git(root,&["commit","-qm","base"]);
+        git(root,&["worktree","add","-b","linked",path.to_str().unwrap(),"HEAD"]);
+        std::fs::write(root.join("f"),b"main index").unwrap();git(root,&["add","f"]);
+        std::fs::write(path.join("f"),b"linked index").unwrap();git(&path,&["add","f"]);
+        let main_index=std::fs::read(root.join(".git/index")).unwrap();let linked_snapshot=snapshot(&path);let before=snapshot(root);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open")};
+        let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:repo.tree_id.clone()}))else{panic!("list")};
+        let linked=list.entries.iter().find(|e|!e.current_path).unwrap();
+        let mut q=WorktreeOpenQuery{tree_id:repo.tree_id.clone(),path_key:linked.path_key.clone(),trusted:false};
+        assert!(matches!(c.call(Action::WorktreeOpen(q.clone())),Reply::Failure(_)));q.trusted=true;
+        git(root,&["worktree","lock",path.to_str().unwrap()]);
+        assert!(matches!(c.call(Action::WorktreeOpen(q.clone())),Reply::Failure(_)));
+        git(root,&["worktree","unlock",path.to_str().unwrap()]);
+        let Reply::Repository(new)=c.call(Action::WorktreeOpen(q))else{panic!("linked switch")};
+        assert_ne!(new.tree_id,repo.tree_id);assert_eq!(new.common_dir,repo.common_dir);assert_eq!(new.head_ref,"refs/heads/linked");
+        assert_eq!(main_index,std::fs::read(root.join(".git/index")).unwrap());assert_eq!(linked_snapshot,snapshot(&path));assert_eq!(before,snapshot(root));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn target_occupancy_change_during_actual_private_worktree_is_rejected(){
+    use std::os::unix::fs::PermissionsExt;
+    let source=workspace_fixture("sha256");let root=source.path();
+    std::fs::write(root.join("f"),b"base").unwrap();git(root,&["add","f"]);git(root,&["commit","-qm","base"]);
+    let controls=TempDir::new().unwrap();let marker=controls.path().join("started");let resume=controls.path().join("resume");
+    let target=controls.path().join("target");std::fs::create_dir(&target).unwrap();
+    let wrapper=controls.path().join("git-fixture");
+    let script=format!(r#"#!/bin/sh
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "worktree" ] && [ "$arg" = "add" ]; then
+    : > '{}'
+    n=0
+    while [ ! -f '{}' ]; do
+      n=$((n+1)); [ "$n" -lt 1000 ] || exit 77
+      sleep 0.01
+    done
+    break
+  fi
+  prev="$arg"
+done
+exec "$DOCK_TEST_REAL_GIT" "$@"
+"#,marker.display(),resume.display());
+    std::fs::write(&wrapper,script).unwrap();std::fs::set_permissions(&wrapper,std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cache=TempDir::new().unwrap();let mut c=Client::in_temp(cache.path());
+    assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:wrapper.to_str().unwrap().into()})),Reply::Hello(_)));
+    let Reply::Repository(repo)=c.open(root,true)else{panic!("open")};let before=snapshot(root);
+    let id=c.send(Action::WorktreeAddReview(WorktreeAddReviewQuery{tree_id:repo.tree_id,revision:"HEAD".into(),branch:"new-worktree".into(),new_branch:true,confirm_private:true,target_directory:target.to_str().unwrap().into(),inspect_target:true,..Default::default()}));
+    let start=std::time::Instant::now();while !marker.exists(){assert!(start.elapsed()<std::time::Duration::from_secs(10),"private native add not reached");std::thread::sleep(std::time::Duration::from_millis(10));}
+    std::fs::write(target.join("external-file"),b"retain").unwrap();std::fs::write(&resume,b"go").unwrap();
+    let response=c.receive();assert_eq!(response.request_id,id);
+    assert!(matches!(response.result,Some(Reply::Failure(f))if f.code==ErrorCode::StaleContext as i32));
+    assert_eq!(std::fs::read(target.join("external-file")).unwrap(),b"retain");assert_eq!(before,snapshot(root));
+}

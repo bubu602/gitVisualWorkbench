@@ -10,6 +10,7 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QTabWidget>
+#include <QCheckBox>
 #include <QSet>
 
 namespace {
@@ -18,6 +19,7 @@ QLabel *plain(const QString &s){auto *l=new QLabel(s);l->setTextFormat(Qt::Plain
 }
 void MainWindow::requestRemoteConfiguration(){
     if(!hasRepo_||active_)return;
+    remoteReviewTab_=sender()==fetchReview_?1:sender()==pullReview_?2:sender()==pushReview_?3:0;
     leavePreview();pages_->setCurrentWidget(historyPage_);
     gitdock::v1::Request r;r.mutable_remote_config()->set_tree_id(repo_.tree_id());queue({Kind::RemoteConfig,std::move(r)});
 }
@@ -50,7 +52,7 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     QDialog dialog(this);dialog.setWindowTitle(tr("离线远端安全复核"));auto *v=new QVBoxLayout(&dialog);
     v->addWidget(plain(tr("远端：%1 · 仅直接本地配置与本地跟踪快照，不代表服务器现状。不会联网、写入引用、合并、变基、自动重放推送或清理标签。").arg(text(p.remote_name()))));
     if(p.snapshot_changed())v->addWidget(plain(tr("本地跟踪版本已变化或无法重新观测；旧复核结果失效。请审阅当前快照。")));
-    auto *tabs=new QTabWidget;v->addWidget(tabs,1);
+    auto *tabs=new QTabWidget;tabs->setObjectName("remoteReviewTabs");v->addWidget(tabs,1);
     auto addTab=[&](const QString &name){auto *page=new QWidget;auto *l=new QVBoxLayout(page);tabs->addTab(page,name);return l;};
     auto *config=addTab(tr("远端配置与依赖"));
     config->addWidget(plain(tr("抓取 URL %1 条；独立推送 URL %2 条；抓取映射 %3 条，推送规则 %4 条。地址和凭据未披露；没有独立推送地址不等于实际目标已验证。")
@@ -71,11 +73,21 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     pull->addWidget(plain(p.graph_known()?(p.ahead()&&p.behind()?tr("存在分叉：仅快进不可行；合并或变基须独立核对工作区、冲突和授权。"):p.behind()?tr("就此本地快照，存在快进关系；不代表工作区可安全整合。"):tr("就此本地快照，本地没有需要拉取的独有上游提交。")):tr("仅快进、合并、变基均没有已验证的执行方案。")));
     pull->addStretch();
     auto *push=addTab(tr("推送风险"));
+    auto *sourceTarget=new QHBoxLayout;auto *source=new QVBoxLayout;source->addWidget(plain(tr("本地分支（打开时固定）")));
+    auto *local=plain(repo_.head_ref().empty()?tr("分离 HEAD"):text(repo_.head_ref())+"\n"+text(p.head_oid()));local->setObjectName("pushReviewLocal");source->addWidget(local);sourceTarget->addLayout(source,1);sourceTarget->addWidget(plain(tr("→")));
+    auto *target=new QVBoxLayout;target->addWidget(plain(tr("本地跟踪引用（不是服务端）")));auto *remote=plain(p.observed_upstream_oid().empty()?tr("未确认上游尖端"):text(p.upstream_ref())+"\n"+text(p.observed_upstream_oid()));remote->setObjectName("pushReviewObservedTarget");target->addWidget(remote);sourceTarget->addLayout(target,1);push->addLayout(sourceTarget);
+    auto *snapshot=plain(p.graph_known()?tr("固定本地快照 · 领先 %1 / 落后 %2；%3").arg(p.ahead()).arg(p.behind()).arg(p.behind()?tr("观测尖端不允许普通快进推送"):tr("就该观测尖端，历史可快进或相同")):tr("本地跟踪与完整祖先范围未知，不推断推送数量或快进关系。"));snapshot->setObjectName("pushReviewSnapshot");snapshot->setStyleSheet("background:#eef3fa;padding:10px;border-radius:6px;");push->addWidget(snapshot);
+    auto *pending=plain(p.graph_known()?tr("本地领先 %1 个提交；尚未核实实际目标引用、服务端尖端或逐提交发送清单。").arg(p.ahead()):tr("待发送提交未知，未生成清单。"));pending->setObjectName("pushReviewPending");push->addWidget(pending);
+    auto *tags=new QCheckBox(tr("同时推送相关附注标签（未核对，未开放）"));tags->setEnabled(false);push->addWidget(tags);
+    push->addWidget(plain(tr("参数预览未生成：本地跟踪映射不等于推送 refspec；未验证推送 URL 与实际目标身份。不会复制可执行的推送命令。")));
+    auto *send=new QPushButton(tr("推送（尚未开放写入）"));send->setObjectName("pushReviewExecuteBlocked");send->setEnabled(false);push->addWidget(send);
     push->addWidget(plain(p.graph_known()&&p.behind()?tr("观测到本地上游存在本地没有的提交，目标若仍是该尖端，普通推送可能非快进被拒绝。"):tr("服务器尖端、保护规则、租约和认证状态未知；没有观察到实际服务器拒绝结果。")));
     push->addWidget(plain(tr("不会自动强推、使用租约、重放旧请求或把局部快照称为实际发布成功。独立推送 URL 与抓取 URL 可能不同。")));push->addStretch();
     auto *actions=new QHBoxLayout;v->addLayout(actions);auto *edit=new QPushButton(tr("编辑选中远端（草稿）"));actions->addWidget(edit);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
     bool retry=false,editing=false;connect(edit,&QPushButton::clicked,&dialog,[&]{editing=true;dialog.accept();});connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
-    dialog.resize(950,570);dialog.exec();
+    tabs->setCurrentIndex(qBound(0,remoteReviewTab_,tabs->count()-1));
+    dialog.resize(1050,620);dialog.exec();
+    remoteReviewTab_=tabs->currentIndex();
     if(editing&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openRemoteEndpointDraft(p.remote_name(),p.tree_id());
     if(retry&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request r;auto *next=r.mutable_remote_review();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());next->set_previously_observed_oid(p.observed_upstream_oid());queue({Kind::RemoteReview,std::move(r)});

@@ -446,3 +446,14 @@ impl StageSession{
     pub async fn confirm(self,_:pb::OwnedChangeConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedChangeStatus>,Self){(Err(denied()),self)}
     pub async fn recover(_:pb::OwnedChangeConfirmRequest,_:Cancel)->Result<pb::OwnedChangeStatus>{Err(denied())}
 }
+
+#[cfg(unix)]
+pub use unix::stage::branch::BranchSession;
+#[cfg(not(unix))]
+pub struct BranchSession;
+#[cfg(not(unix))]
+impl BranchSession{
+    pub async fn prepare(_:pb::OwnedBranchPlanRequest,_:u64,_:Cancel)->Result<(pb::OwnedBranchPlan,Self)>{Err(denied())}
+    pub async fn confirm(self,_:pb::OwnedBranchConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedBranchStatus>,Self){(Err(denied()),self)}
+    pub async fn recover(_:pb::OwnedBranchRecoverRequest,_:Cancel)->Result<pb::OwnedBranchStatus>{Err(denied())}
+}

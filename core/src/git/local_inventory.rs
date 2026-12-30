@@ -63,6 +63,44 @@ fn parse_worktrees(raw:&[u8],oid_len:usize,root:&str)->Result<(Vec<WorktreeInfo>
     Ok((result,seen.len() as u32))
 }
 impl Git{
+    pub async fn open_registered_worktree(&self,ctx:&Context,q:&crate::pb::WorktreeOpenQuery,cancel:Cancel)->Result<Context>{
+        if !q.trusted{return Err(failure(ErrorCode::TrustRequired,"打开关联工作树前须确认可信来源"));}
+        let list=self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone()},cancel.clone()).await?;
+        let entry=list.entries.iter().find(|e|e.path_key==q.path_key).ok_or_else(||failure(ErrorCode::StaleContext,"工作树登记已变化，请刷新"))?;
+        if entry.prunable||entry.locked||entry.bare{return Err(failure(ErrorCode::Unsupported,"工作树可能失效、已锁定或为裸库，不能直接切换"));}
+        let path=std::str::from_utf8(&entry.path_key).map_err(|_|unsupported())?;
+        // Before Git discovery, verify a normal linked worktree's .git
+        // pointer is confined to this already-approved common worktrees dir,
+        // and its registration backlink is the exact chosen path.
+        let stale=||failure(ErrorCode::StaleContext,"工作树链接或目录已变化，请刷新");
+        let requested=Path::new(path);let root=requested.canonicalize().map_err(|_|stale())?;
+        if !same_path(path.as_bytes(),&path_string(&root)?)||!root.is_dir(){return Err(stale());}
+        if !entry.current_path{
+            use cap_std::{ambient_authority,fs::Dir};
+            use cap_fs_ext::DirExt;
+            let root_dir=Dir::open_ambient_dir(&root,ambient_authority()).map_err(|_|stale())?;
+            let link=super::commit_note::read_plain(&root_dir,".git",8192)?.ok_or_else(stale)?;
+            let link=link.strip_suffix(b"\n").unwrap_or(&link);
+            let raw=std::str::from_utf8(link.strip_prefix(b"gitdir: ").ok_or_else(stale)?).map_err(|_|stale())?;
+            let target=root.join(raw);let actual=target.canonicalize().map_err(|_|stale())?;
+            let common=Path::new(&ctx.repo.common_dir);let registered=common.join("worktrees");
+            if actual.parent()!=Some(registered.as_path())||!actual.is_dir()||registered.canonicalize().map_err(|_|stale())?!=registered{return Err(stale());}
+            let parent=Dir::open_ambient_dir(&registered,ambient_authority()).map_err(|_|stale())?;
+            let dir=parent.open_dir_nofollow(actual.file_name().ok_or_else(stale)?).map_err(|_|stale())?;
+            let back=super::commit_note::read_plain(&dir,"gitdir",8192)?.ok_or_else(stale)?;
+            let back=std::str::from_utf8(back.strip_suffix(b"\n").unwrap_or(&back)).map_err(|_|stale())?;
+            if actual.join(back).canonicalize().map_err(|_|stale())?!=root.join(".git"){return Err(stale());}
+            let commondir=super::commit_note::read_plain(&dir,"commondir",8192)?.ok_or_else(stale)?;
+            let commondir=std::str::from_utf8(commondir.strip_suffix(b"\n").unwrap_or(&commondir)).map_err(|_|stale())?;
+            if actual.join(commondir).canonicalize().map_err(|_|stale())?!=common{return Err(stale());}
+        }
+        let candidate=self.open(path,true,cancel.clone()).await?;
+        if candidate.repo.common_dir!=ctx.repo.common_dir||candidate.repo.head_oid!=entry.head_oid||
+            candidate.repo.head_ref!=entry.branch||candidate.repo.bare!=entry.bare{
+            return Err(failure(ErrorCode::StaleContext,"关联工作树位置、引用或公共库已变化，请刷新"));
+        }
+        Ok(candidate)
+    }
     pub async fn worktree_list(&self,ctx:&Context,q:&WorktreeListQuery,cancel:Cancel)->Result<WorktreeList>{
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         let args=["worktree","list","--porcelain","-z"].iter().map(|s|s.to_string()).collect::<Vec<_>>();

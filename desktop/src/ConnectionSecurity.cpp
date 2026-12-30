@@ -5,6 +5,8 @@
 #include <QDialogButtonBox>
 #include <QLabel>
 #include <QMessageBox>
+#include <QLineEdit>
+#include <QRegularExpression>
 #include <QHeaderView>
 #include <QPushButton>
 #include <QSpinBox>
@@ -69,4 +71,37 @@ void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v
     }
     auto *close=new QPushButton(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
     if(d.exec()==QDialog::Accepted&&v.kind()==4&&hasRepo_&&!active_&&repo_.tree_id()==v.tree_id())showCommandCenter(true);
+}
+
+void MainWindow::openTransportSecurity(){
+    if(!hasRepo_||active_)return;
+    leavePreview();pages_->setCurrentWidget(historyPage_);const auto tree=repo_.tree_id();const auto gen=generation_;
+    QDialog d(this);d.setWindowTitle(tr("传输组件安全诊断"));d.resize(680,280);auto *l=new QVBoxLayout(&d);
+    l->addWidget(text(tr("只观察选定直接远端的脱敏配置和本地 Git 组件清单；不连接，不运行助手，不读取凭据或旧文件描述符。")));
+    auto *kind=new QComboBox;kind->setObjectName("transportSecurityKind");
+    kind->addItems({tr("GD-169 旧式 HTTP 获取"),tr("GD-170 旧式 HTTP 推送"),tr("GD-171 HTTP 远程助手"),tr("GD-172 HTTPS 远程助手"),tr("GD-173 FTP 兼容助手"),tr("GD-174 FTPS 兼容助手"),tr("GD-175 外部传输程序"),tr("GD-176 文件描述符传输")});l->addWidget(kind);
+    l->addWidget(text(tr("明确选择直接远端名称（不是地址）")));auto *remote=new QLineEdit("origin");remote->setMaxLength(64);remote->setObjectName("transportRemoteName");l->addWidget(remote);
+    auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *go=b->addButton(tr("只读检测"),QDialogButtonBox::AcceptRole);l->addWidget(b);
+    connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
+    if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
+    const auto name=remote->text();
+    if(!QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").match(name).hasMatch()||name.contains("..")||name.endsWith('.')||name.endsWith(".lock")){setStatus(tr("输入有效的直接远端名称。"));return;}
+    gitdock::v1::Request req;auto *q=req.mutable_transport_security();q->set_tree_id(tree);q->set_remote_name(name.toStdString());q->set_kind(kind->currentIndex()+1);queue({Kind::TransportSecurity,std::move(req)});
+}
+void MainWindow::showTransportSecurity(const gitdock::v1::TransportSecurity &v){
+    if(v.kind()<1||v.kind()>8||v.write_allowed()||v.session_verified())return;
+    QDialog d(this);d.resize(900,540);const QStringList titles{tr("旧式 HTTP 获取"),tr("旧式 HTTP 推送"),tr("HTTP 远程助手"),tr("HTTPS 远程助手"),tr("FTP 兼容助手"),tr("FTPS 兼容助手"),tr("外部传输程序"),tr("文件描述符传输")};
+    d.setWindowTitle(titles.at(v.kind()-1));auto *l=new QVBoxLayout(&d);
+    l->addWidget(text(tr("远端：%1；组件：%2；来源：本仓库直接配置，不含全局或系统配置。").arg(cs(v.remote_name()),cs(v.component()))));
+    auto *catalog=text(v.catalog_observed()?(v.component_listed()?tr("本地 Git 命令清单包含该组件（运行能力未检测）"):tr("本地 Git 命令清单未发现该组件（不会以其他协议重试）")):tr("本地组件清单未知。"));catalog->setObjectName("transportCatalogState");l->addWidget(catalog);
+    auto *table=new QTableWidget(v.endpoints_size(),3,&d);table->setObjectName("transportEndpointRows");table->setHorizontalHeaderLabels({tr("方向"),tr("协议"),tr("脱敏主机")});table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    int i=0;for(const auto &row:v.endpoints()){table->setItem(i,0,new QTableWidgetItem(row.push()?tr("独立推送"):tr("抓取")));table->setItem(i,1,new QTableWidgetItem(cs(row.protocol())));table->setItem(i,2,new QTableWidgetItem(cs(row.host())));++i;}l->addWidget(table);
+    l->addWidget(text(tr("直接策略：全局协议项 %1（%2 条），所选协议项 %3（%4 条）。TLS 校验 %5；限定地址的 TLS 项 %6 条。include %7，重写规则 %8。禁止自动降级。").arg(cs(v.global_policy())).arg(v.global_policy_count()).arg(cs(v.protocol_policy())).arg(v.protocol_policy_count()).arg(cs(v.tls_verify())).arg(v.scoped_tls_count()).arg(v.includes()).arg(v.rewrites()?tr("存在"):tr("未观察到"))));
+    auto *status=text(v.policy_blocked()?tr("当前观察到阻止条件或高风险组件；不运行，不开放写入。"):tr("服务端能力、认证、证书、历史会话和写入能力均未核实。"));status->setObjectName("transportPolicyState");l->addWidget(status);
+    auto *review=new QPushButton(v.kind()==1?tr("打开抓取页（本地复核，不连接）"):v.kind()==4?tr("查看本地远程引用（不连接）"):tr("核对所选远端配置（只读）"));review->setObjectName("transportReview");l->addWidget(review);connect(review,&QPushButton::clicked,&d,&QDialog::accept);
+    if(v.kind()==8){auto *task=new QPushButton(tr("原始任务日志（未收集）"));task->setEnabled(false);l->addWidget(task);}
+    auto *log=new QPushButton(tr("历史操作日志（未收集）"));log->setEnabled(false);l->addWidget(log);auto *close=new QPushButton(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    const auto gen=generation_;if(d.exec()==QDialog::Accepted&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request req;auto *q=req.mutable_remote_review();q->set_tree_id(v.tree_id());q->set_remote_name(v.remote_name());queue({Kind::RemoteReview,std::move(req)});
+    }
 }
