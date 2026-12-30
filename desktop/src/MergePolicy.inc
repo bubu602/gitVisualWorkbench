@@ -90,7 +90,7 @@ void MainWindow::showExternalDiffConfig(const gitdock::v1::LocalConfigOverview &
     }
     showExternalToolPolicy(false,tr("基准：%1\n目标：%2\n所选路径：%3").arg(baseOid_.isEmpty()?tr("空树"):baseOid_,detailOid_,visiblePath(QString::fromUtf8(previewPath_))),&config);
 }
-void MainWindow::showExternalToolPolicy(bool merge,const QString &context,const gitdock::v1::LocalConfigOverview *config){
+void MainWindow::showExternalToolPolicy(bool merge,const QString &context,const gitdock::v1::LocalConfigOverview *config,const std::optional<TaskAudit::Record> &mergeRecord){
     QDialog d(this);d.resize(900,500);d.setObjectName(merge?"externalMergePolicyDialog":"externalDiffPolicyDialog");d.setWindowTitle(merge?tr("外部合并工具"):tr("外部差异工具"));auto *l=column(&d);
     auto *scope=label(context);scope->setTextFormat(Qt::PlainText);scope->setObjectName("externalToolExactScope");l->addWidget(scope);
     const auto generation=generation_;const auto tree=repo_.tree_id();const auto preview=merge?std::optional<gitdock::v1::PreviewObjectScope>{}:externalDiffScope();
@@ -117,6 +117,31 @@ void MainWindow::showExternalToolPolicy(bool merge,const QString &context,const 
     auto *observed=label(direct,"info");observed->setTextFormat(Qt::PlainText);observed->setObjectName("externalToolConfiguredObservation");l->addWidget(observed);
     l->addWidget(label(tr("尚未独立授权外部程序，也没有经过验证的沙箱输入/输出闭环。不会启动程序、修改文件或仅凭进程退出标记冲突已解决。返回可继续使用内置只读预览。")));
     auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *open=b->addButton(tr("启动外部工具（未授权）"),QDialogButtonBox::ActionRole);open->setObjectName("externalToolExecuteBlocked");open->setEnabled(false);
+    if(merge){
+        // GD186 diagnostic reads only an already observed upper request.
+        // Keep the same exact selected task and repository, never the
+        // general log dialog's business/replay or retention controls.
+        auto selected=[this,&mergeRecord,tree,generation]()->std::optional<TaskAudit::Record>{
+            if(!mergeRecord||!hasRepo_||active_||pending_||!core_.ready()||generation_!=generation||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return {};
+            const auto &old=*mergeRecord;auto &audit=core_.taskAudit();
+            if(!old.request||old.generation!=generation||old.action!=gitdock::v1::Request::kMergeConflict||old.id.isEmpty()||!audit.fetchScopeMatches(tree)||old.repository!=audit.currentRepository()||old.tree!=audit.currentTree())return {};
+            std::optional<TaskAudit::Record> found;int matches=0;
+            for(const auto &r:audit.records())if(r.id==old.id&&r.request==old.request&&r.generation==old.generation&&r.action==old.action&&r.repository==old.repository&&r.tree==old.tree&&r.started==old.started&&r.finished==old.finished&&r.state==TaskAudit::Completed&&r.error==old.error){++matches;found=r;}
+            return matches==1?found:std::nullopt;
+        };
+        auto *log=b->addButton(tr("操作日志（所关联只读查询）"),QDialogButtonBox::ActionRole);log->setObjectName("externalMergeSelectedLog");log->setEnabled(selected().has_value());
+        auto *logStatus=label(log->isEnabled()?tr("此处关联的是原三方文件只读查询记录，不是已启动的合并工具任务。"):tr("没有当前可核验的关联记录；未构造业务任务。"));logStatus->setObjectName("externalMergeLogStatus");l->addWidget(logStatus);
+        auto retire=[selected,log,logStatus]{if(log->isEnabled()&&!selected()){log->setEnabled(false);logStatus->setText(tr("原查询范围或记录已失效；不打开其他任务。"));}};
+        // Retire visible authority on a scope/record change while the
+        // diagnostic is open; this timer only reads local in-memory state.
+        auto *watch=new QTimer(&d);watch->setInterval(100);connect(watch,&QTimer::timeout,&d,retire);watch->start();
+        connect(log,&QPushButton::clicked,&d,[this,&d,selected,log,retire]{
+            const auto exact=selected();
+            if(!exact){retire();return;}
+            core_.taskAudit().showDialog(&d,{}, {},&*exact,[selected]{return selected().has_value();});
+            retire();
+        });
+    }
     auto *fallback=b->addButton(tr("返回内置预览"),QDialogButtonBox::AcceptRole);fallback->setObjectName("externalToolBuiltinFallback");
     b->button(QDialogButtonBox::Cancel)->setObjectName("externalToolCancel");b->button(QDialogButtonBox::Cancel)->setDefault(true);
     connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);

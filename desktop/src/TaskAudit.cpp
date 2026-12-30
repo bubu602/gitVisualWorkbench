@@ -1043,7 +1043,7 @@ QString TaskAudit::actionName(int n){
         case R::kStaged:return tr("读取暂存区");case R::kCommitReview:return tr("提交复核（只读）");case R::kUnstageRecheck:return tr("索引重新检查");
         case R::kBackupInspect:return tr("本地备份内容核验");case R::kBackupRestorePrecheck:return tr("恢复目录预检查");
         case R::kOrdinaryTwoLayer:return tr("所选文件两层原始差异复核");
-        case R::kBinaryConflict:return tr("真实冲突整份版本私有复核");case R::kTextConflict:return tr("真实文本冲突私有复核");
+        case R::kMergeConflict:return tr("三方历史对象只读复核（非业务任务）");case R::kBinaryConflict:return tr("真实冲突整份版本私有复核");case R::kTextConflict:return tr("真实文本冲突私有复核");
         case R::kMaintenancePack:return tr("选定对象包联合只读校验");case R::kMaintenanceIndex:return tr("选定包索引只读校验");case R::kMaintenanceRedundant:return tr("旧组件能力探测（非业务任务）");case R::kMaintenanceTask:return tr("维护任务独立副本模拟");case R::kMaintenanceGcPlan:return tr("垃圾回收只读预检");
         case R::kMaintenanceSpace:return tr("对象空间只读统计");case R::kMaintenanceExpiry:return tr("不可达对象候选预演");case R::kMaintenanceRepackPreview:return tr("独立副本重新打包模拟");
         case R::kMaintenanceDiagnosticArchive:return tr("统计诊断包内容准备（非文件输出）");case R::kMaintenanceIssueDraft:return tr("本地问题草稿内容准备（非文件输出）");

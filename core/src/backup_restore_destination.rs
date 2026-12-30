@@ -3,7 +3,7 @@
 //! a fresh owner-only sibling via anchored capabilities. Linux renameat2
 //! RENAME_NOREPLACE is the only publication primitive. Never overwrite,
 //! delete partial output, or run Git in a user-selected destination.
-use crate::{git::{Cancel,failure},pb::ErrorCode};
+use crate::{git::{Cancel,failure},pb::{ErrorCode,DurableRestoreFailurePhase as Phase}};
 use sha2::{Digest,Sha256};
 use std::{path::{Path,PathBuf},collections::BTreeMap};
 type Result<T>=std::result::Result<T,crate::pb::Failure>;
@@ -15,7 +15,7 @@ fn hex(bytes:&[u8])->String{bytes.iter().map(|x|format!("{x:02x}")).collect()}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub(crate) enum Entry{Directory,File{size:u64,mode:u32,digest:[u8;32]}}
 pub(crate) type Catalog=BTreeMap<String,Entry>;
-pub(crate) struct Publication{pub(crate) created:bool,pub(crate) verified:bool,pub(crate) staging_path:String}
+pub(crate) struct Publication{pub(crate) created:bool,pub(crate) verified:bool,pub(crate) staging_path:String,pub(crate) staging_identity_verified:bool,pub(crate) failure_phase:Phase,pub(crate) failure_relative_path:String}
 #[cfg(target_os="linux")]
 mod native{
     use super::*;
@@ -29,6 +29,12 @@ mod native{
     fn cap_id(m:&Metadata)->Id{(CapExt::dev(m),CapExt::ino(m))}
     fn std_id(m:&std::fs::Metadata)->Id{(StdExt::dev(m),StdExt::ino(m))}
     fn component(s:&str)->bool{!s.is_empty()&&s.len()<=120&&s!="."&&s!=".."&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))}
+    fn known_mismatch(expected:&Catalog,observed:&Catalog)->String{
+        if observed.keys().any(|k|!expected.contains_key(k)){return String::new();}
+        let mut differences=expected.iter().filter(|(k,v)|observed.get(*k)!=Some(*v));
+        let Some((key,_))=differences.next() else{return String::new();};
+        if differences.next().is_some()||key.len()>512||!key.split('/').all(component){return String::new();}key.clone()
+    }
     fn leaf_ok(s:&str)->bool{
         let lower=s.to_ascii_lowercase();let stem=lower.split('.').next().unwrap_or("");
         component(s)&&s.len()<=80&&!s.starts_with(['.','-'])&&!s.ends_with('.')&&!s.contains("..")&&!matches!(stem,"con"|"prn"|"aux"|"nul")&&
@@ -178,6 +184,7 @@ mod native{
             let stage_path=self.parent.join(&stage).to_string_lossy().into_owned();
             // From this point, all failures preserve the allocated staging
             // directory. Report it explicitly; never recursively delete it.
+            let mut stage_identity=None;let mut phase=Phase::StagingIdentity;let mut failure_path=String::new();
             let prepared=(||{
                 // Copying nested entries changes the staging tree, not its
                 // parent. Reject any later unrelated parent changes as well
@@ -185,25 +192,25 @@ mod native{
                 // the final guard against a concurrent target creator.
                 let stage_parent_stamp=self.current_stamp()?;
                 let md=self.dir.symlink_metadata(&stage).map_err(|_|changed())?;if !md.is_dir(){return Err(changed());}
-                let stage_id=cap_id(&md);let dst=safe_dir(&self.dir,&stage,stage_id,self.mount)?;owner_safe(&dst)?;
-                let src=crate::worktree_capture::open_root(private)?;let src_mount=crate::worktree_capture::dir_mount(&src)?;
+                let stage_id=cap_id(&md);let dst=safe_dir(&self.dir,&stage,stage_id,self.mount)?;owner_safe(&dst)?;stage_identity=Some((stage_id,dst.try_clone().map_err(|_|changed())?));
+                phase=Phase::Copy;let src=crate::worktree_capture::open_root(private)?;let src_mount=crate::worktree_capture::dir_mount(&src)?;
                 let mut copied=Catalog::new();let mut total=0;walk(&src,Some(&dst),"",0,src_mount,self.mount,&mut copied,&mut total,c)?;
-                if &copied!=expected{return Err(changed());}
-                sync_dir(&dst,stage_id)?;sync_dir(&self.dir,self.id)?;
-                let mut observed=Catalog::new();let mut total=0;walk(&dst,None,"",0,self.mount,0,&mut observed,&mut total,c)?;
-                if &observed!=expected{return Err(changed());}
-                before_publish()?;self.recheck(c,true)?;
+                phase=Phase::CopiedCatalog;if &copied!=expected{failure_path=known_mismatch(expected,&copied);return Err(changed());}
+                phase=Phase::StagingSync;sync_dir(&dst,stage_id)?;sync_dir(&self.dir,self.id)?;
+                phase=Phase::StagingReadback;let mut observed=Catalog::new();let mut total=0;walk(&dst,None,"",0,self.mount,0,&mut observed,&mut total,c)?;
+                if &observed!=expected{failure_path=known_mismatch(expected,&observed);return Err(changed());}
+                phase=Phase::Prepublication;before_publish()?;self.recheck(c,true)?;
                 check_final_name(&self.dir,&stage,stage_id)?;
                 self.require_stamp(stage_parent_stamp)?;
                 check_cancel(c)?;
                 let old=CString::new(stage.as_bytes()).map_err(|_|invalid())?;let new=CString::new(self.leaf.as_bytes()).map_err(|_|invalid())?;
-                let rc=unsafe{libc::syscall(libc::SYS_renameat2,self.dir.as_raw_fd(),old.as_ptr(),self.dir.as_raw_fd(),new.as_ptr(),libc::RENAME_NOREPLACE)};
+                phase=Phase::Publication;let rc=unsafe{libc::syscall(libc::SYS_renameat2,self.dir.as_raw_fd(),old.as_ptr(),self.dir.as_raw_fd(),new.as_ptr(),libc::RENAME_NOREPLACE)};
                 if rc!=0{
                     // A filesystem error can leave publication uncertain.
                     // If the final name already identifies our stage, report
                     // created-but-unverified rather than claiming no output.
                     match self.dir.symlink_metadata(&self.leaf){
-                        Ok(m) if m.is_dir()&&cap_id(&m)==stage_id=>return Ok(Publication{created:true,verified:false,staging_path:String::new()}),
+                        Ok(m) if m.is_dir()&&cap_id(&m)==stage_id=>return Ok(Publication{created:true,verified:false,staging_path:String::new(),staging_identity_verified:false,failure_phase:Phase::Publication,failure_relative_path:String::new()}),
                         _=>return Err(failed()),
                     }
                 }
@@ -217,9 +224,20 @@ mod native{
                     if &actual!=expected{return Err(changed());}
                     check_final_name(&self.dir,&self.leaf,stage_id)?;self.recheck(c,false)?;Ok(())
                 })().is_ok();
-                Ok(Publication{created:true,verified,staging_path:String::new()})
+                Ok(Publication{created:true,verified,staging_path:String::new(),staging_identity_verified:false,failure_phase:if verified{Phase::Unspecified}else{Phase::FinalReadback},failure_relative_path:String::new()})
             })();
-            match prepared{Ok(v)=>Ok(v),Err(_)=>Ok(Publication{created:false,verified:false,staging_path:stage_path})}
+            match prepared{Ok(v)=>Ok(v),Err(_)=>{
+                let (_tx,never)=tokio::sync::watch::channel(false);
+                let retained=stage_identity.as_ref().is_some_and(|(id,held)|(||{
+                    let id=*id;if dir_id(held)?!=id||crate::worktree_capture::dir_mount(held)?!=self.mount{return Err(changed());}
+                    self.recheck(&never,false)?;
+                    check_final_name(&self.dir,&stage,id)?;
+                    let d=safe_dir(&self.dir,&stage,id,self.mount)?;owner_safe(&d)?;
+                    check_final_name(&self.dir,&stage,id)?;self.recheck(&never,false)?;Ok::<(),crate::pb::Failure>(())
+                })().is_ok());
+                Ok(Publication{created:false,verified:false,staging_path:if retained{stage_path}else{String::new()},
+                    staging_identity_verified:retained,failure_phase:phase,failure_relative_path:if retained{failure_path}else{String::new()}})
+            }}
         }
     }
 }
@@ -246,7 +264,7 @@ mod tests{
         let dest=DirectoryDestination::prepare(parent.to_str().unwrap(),"restored",&[source.path().to_path_buf()],arc.to_str().unwrap(),&c).unwrap();
         let cat=catalog(private.path(),&c).unwrap();
         let p=dest.publish(private.path(),&cat,&c,||{std::fs::create_dir(&final_path).unwrap();std::fs::write(final_path.join("sentinel"),b"external").unwrap();Ok(())}).unwrap();
-        assert!(!p.created&&!p.verified);assert_eq!(std::fs::read(final_path.join("sentinel")).unwrap(),b"external");
+        assert!(!p.created&&!p.verified&&p.staging_identity_verified);assert_eq!(p.failure_phase,Phase::Prepublication);assert!(p.failure_relative_path.is_empty());assert_eq!(std::fs::read(final_path.join("sentinel")).unwrap(),b"external");
         assert_eq!(std::fs::read(Path::new(&p.staging_path).join("data")).unwrap(),b"verified content");
     }
     #[test]
@@ -287,6 +305,29 @@ mod tests{
         let p=dest.publish(private.path(),&cat,&c,||{tx.send(true).unwrap();Ok(())}).unwrap();
         assert!(!p.created&&!p.verified&&!parent.join("restored").exists());
         assert_eq!(std::fs::read(Path::new(&p.staging_path).join("data")).unwrap(),b"verified content");
+    }
+
+    #[test]
+    fn replaced_stage_name_never_reported_as_retained_identity(){
+        let source=tempfile::tempdir().unwrap();let private=tempfile::tempdir().unwrap();let out=tempfile::tempdir().unwrap();
+        let arc=source.path().join("backup.gda");std::fs::write(&arc,b"fixture").unwrap();std::fs::write(private.path().join("data"),b"verified content").unwrap();
+        let parent=out.path().canonicalize().unwrap();let (_tx,c)=tokio::sync::watch::channel(false);
+        let dest=DirectoryDestination::prepare(parent.to_str().unwrap(),"restored",&[source.path().to_path_buf()],arc.to_str().unwrap(),&c).unwrap();
+        let cat=catalog(private.path(),&c).unwrap();
+        let p=dest.publish(private.path(),&cat,&c,||{
+            let original=std::fs::read_dir(&parent).unwrap().next().unwrap().unwrap().path();
+            assert!(original.file_name().unwrap().to_str().unwrap().starts_with(".gitdock-restore-"));
+            // Independent disposable fixture actor only: keep original
+            // directory and replace its name with a different inode.
+            std::fs::rename(&original,parent.join("fixture-retained-original")).unwrap();
+            std::fs::create_dir(&original).unwrap();
+            std::fs::write(original.join("external"),b"not our stage").unwrap();Ok(())
+        }).unwrap();
+        assert!(!p.created&&!p.verified&&!p.staging_identity_verified);
+        assert!(p.staging_path.is_empty()&&p.failure_relative_path.is_empty());
+        assert_eq!(p.failure_phase,Phase::Prepublication);assert!(!parent.join("restored").exists());
+        assert_eq!(std::fs::read(parent.join("fixture-retained-original/data")).unwrap(),b"verified content");
+        assert_eq!(std::fs::read(&arc).unwrap(),b"fixture");
     }
 
 }

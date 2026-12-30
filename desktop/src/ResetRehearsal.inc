@@ -65,20 +65,31 @@ void MainWindow::showDurableBackupRestore(const gitdock::v1::DurableBackupRestor
 }
 
 void MainWindow::showDurableRestoreTarget(const gitdock::v1::DurableRestoreTargetQuery &q,const gitdock::v1::DurableRestoreTargetResult &r){
-    const bool ready=r.status()=="ready",verified=r.status()=="published_verified",partial=r.status()=="partial_staging_retained",uncertain=r.status()=="published_unverified";
+    using namespace gitdock::v1;
+    const bool ready=r.status()=="ready",verified=r.status()=="published_verified",partial=r.status()=="partial_staging_retained",partialUnknown=r.status()=="partial_staging_unverified",uncertain=r.status()=="published_unverified";
+    const auto phase=r.failure_phase();
+    const bool noStage=!r.staging_identity_verified()&&r.staging_path().empty()&&r.failure_relative_path().empty();
+    const bool partialPhase=validRestorePartialPhase(r);
     auto valid=[](const std::string &v){return v.size()==64&&v.find_first_not_of("0123456789abcdef")==std::string::npos;};
     const auto expectedPath=QDir(qs(q.target_parent())).filePath(qs(q.target_leaf()));
     if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||!q.has_backup()||q.backup().tree_id()!=repo_.tree_id()||!valid(r.lease())||!valid(r.raw_index_digest())||
        QByteArray::fromStdString(r.manifest_digest())!=QByteArray::fromStdString(q.expected_manifest_digest()).toHex()||qs(r.target_path())!=expectedPath||!r.logical_verified()||!r.raw_index_verified()||
-       (!ready&&!verified&&!partial&&!uncertain)||ready==q.execute()||(q.execute()&&r.lease()!=q.expected_lease())||
+       (!ready&&!verified&&!partial&&!partialUnknown&&!uncertain)||ready==q.execute()||(q.execute()&&r.lease()!=q.expected_lease())||
        (ready&&(r.destination_created()||r.destination_verified()||!r.archive_unchanged()))||
        (verified&&(!r.destination_created()||!r.destination_verified()||!r.archive_unchanged()))||
-       (partial&&(r.destination_created()||r.destination_verified()||r.staging_path().empty()))||(uncertain&&!r.destination_created())){
+       ((ready||verified)&&(!noStage||phase!=DURABLE_RESTORE_FAILURE_PHASE_UNSPECIFIED))||
+       (partial&&(!verifiedRestoreStage(q,r)||!partialPhase||!exactRestoreFailurePath(r)))||
+       (partialUnknown&&(!noStage||!partialPhase||r.destination_created()||r.destination_verified()))||
+       (uncertain&&(!r.destination_created()||!noStage||(phase!=DURABLE_RESTORE_FAILURE_PHASE_PUBLICATION&&phase!=DURABLE_RESTORE_FAILURE_PHASE_FINAL_READBACK&&phase!=DURABLE_RESTORE_FAILURE_PHASE_ARCHIVE_RECHECK)))){
         offline(tr("新目录恢复响应不一致；检查选定路径，不自动重试"));return;
     }
     auto details=tr("目标：%1\n新分支：%2\nHEAD：%3\n备份清单：%4\n原始索引 SHA-256：%5").arg(visiblePath(qs(r.target_path())),qs(q.branch_name()),qs(r.head_oid()),qs(r.manifest_digest()),qs(r.raw_index_digest()));
     if(!ready){
-        auto status=verified?tr("新独立仓库已不可覆盖发布并逐文件回读；工作树、逻辑索引、原始索引副本及分支已验证。新分支指向原备份 HEAD，原归档分支引用保留。真实源仓库未改变。"):partial?tr("恢复未发布到最终目录。保留新建的部分暂存目录：%1。不要自动清理或重试。").arg(visiblePath(qs(r.staging_path()))):tr("最终目录可能已创建，但最终目录或原备份回读没有全部通过；保持所有副本，不自动覆盖或重试。");
+        auto status=verified?tr("新独立仓库已不可覆盖发布并逐文件回读；工作树、逻辑索引、原始索引副本及分支已验证。新分支指向原备份 HEAD，原归档分支引用保留。真实源仓库未改变。"):partial?tr("恢复未确认发布到最终目录。已复核新建部分暂存目录身份：%1。不要自动清理或重试。").arg(visiblePath(qs(r.staging_path()))):partialUnknown?tr("恢复未确认发布；暂存目录身份未核验，无法提供可靠路径。不要自动清理或重试。"):tr("最终目录可能已创建，但最终目录或原备份回读没有全部通过；保持所有副本，不自动覆盖或重试。");
+        if(partial||partialUnknown){
+            status+=r.failure_relative_path().empty()?tr("\n未能唯一核验失败项路径。"):tr("\n验证阶段观察到的失败项：%1").arg(qs(r.failure_relative_path()));
+            status+=r.archive_unchanged()?tr("\n已复核原备份未改变。"):tr("\n未核验原备份最终状态；本操作未自动删除备份。");
+        }
         QMessageBox box(verified?QMessageBox::Information:QMessageBox::Warning,tr("新目录恢复结果"),status+"\n"+details,QMessageBox::Close,this);box.setTextFormat(Qt::PlainText);box.exec();return;
     }
     const auto gen=generation_;

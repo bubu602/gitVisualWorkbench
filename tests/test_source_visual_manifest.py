@@ -431,6 +431,35 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-197--internalAskpassDiagnosticActualCredentialConfigAndAudit--sha1.png","modal_dialog","component_askpass_diagnostic_modal")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_contributor_verified_group_only_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-065-verified-contributor-{variant}--contributorWorkbenchActualFixedRangeAndStaleScope--sha1.png",kind,"contributor_verified_group_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-065"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","arch_dependencies_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            for wrong in ("GD-065-fixed-range-verified-group--contributorFixedRangeIndependentSelectedCount--sha1.png","GD-065-verified-contributor-full-workbench--contributorWorkbenchActualFixedRangeAndStaleScope--sha256.png"):
+                p,q,data=self.scope_fixture(d,wrong,"workbench_wide","contributor_verified_group_page")
+                with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                q.unlink();p.unlink()
+    def test_integrity_dangling_live_only_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-124-dangling-{variant}--integrityWorkbenchActualDanglingAndLateScope--sha1.png",kind,"integrity_dangling_local_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-124"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","checkout_current_state_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-124--maintenanceIntegrityFiltersActualDanglingAndMissing--default.png","workbench_wide","integrity_dangling_local_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_checkout_current_state_only_workbench_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]

@@ -138,6 +138,12 @@ for _mode,_surface in (("unconfigured","daemon_unconfigured_page"),("listener","
 # GD154 actual local architectural dependency observation only.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-154-dependencies-{_variant}--archWorkbenchActualMaskedSourceAndLateScope--sha1.png"]=(_scope,"arch_dependencies_page",_size)
+# GD065 genuine fixed-range author sample after independent selected group requery.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-065-verified-contributor-{_variant}--contributorWorkbenchActualFixedRangeAndStaleScope--sha1.png"]=(_scope,"contributor_verified_group_page",_size)
+# GD124 real selected dangling commit from bounded integrity read, not full health.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-124-dangling-{_variant}--integrityWorkbenchActualDanglingAndLateScope--sha1.png"]=(_scope,"integrity_dangling_local_page",_size)
 # GD193 strict current-state readback, never historical worker or checkout receipt.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-193-current-state-{_variant}--checkoutStateWorkbenchActualCurrentOnly--sha1.png"]=(_scope,"checkout_current_state_page",_size)

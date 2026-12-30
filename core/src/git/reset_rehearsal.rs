@@ -245,8 +245,11 @@ impl Git{
             })?;
             result.destination_created=publication.created;result.destination_verified=publication.verified;
             result.staging_path=publication.staging_path;
+            result.staging_identity_verified=publication.staging_identity_verified;
+            result.failure_phase=publication.failure_phase as i32;result.failure_relative_path=publication.failure_relative_path;
             result.archive_unchanged=selected.recheck(&c).is_ok_and(|v|v==report);
-            result.status=if !publication.created{"partial_staging_retained"}else if publication.verified&&result.archive_unchanged{"published_verified"}else{"published_unverified"}.into();
+            if publication.created&&publication.verified&&!result.archive_unchanged{result.failure_phase=crate::pb::DurableRestoreFailurePhase::ArchiveRecheck as i32;}
+            result.status=if !publication.created{if publication.staging_identity_verified{"partial_staging_retained"}else{"partial_staging_unverified"}}else if publication.verified&&result.archive_unchanged{"published_verified"}else{"published_unverified"}.into();
         }
         Ok(result)
     }
@@ -375,5 +378,63 @@ impl Git{
             Some(DurableBackupExportResult{query:Some(request.clone()),status:if p.verified{"published_verified"}else{"published_unverified"}.into(),manifest_digest:hex(&report.manifest_digest),archive_sha256:p.sha256,archive_bytes:p.bytes,raw_index_digest:hex(&raw.digest),raw_index_verified:raw_verified&&p.verified,logical_restore_verified:p.verified,source_match_at_readback:p.verified&&source_match})
         }else{None};
         Ok((result,published))
+    }
+}
+
+#[cfg(all(test,target_os="linux"))]
+mod partial_restore_tests{
+    use super::*;
+    #[tokio::test]
+    async fn actual_gda_partial_restore_catalog_failure_retains_stage_and_archive_both_formats(){
+        use std::{fs,process::Command};
+        use crate::pb::{BackupInspectQuery,DurableRestoreFailurePhase as Phase};
+        let exe=std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d|d.join("git")).find(|p|p.is_file()).unwrap().canonicalize().unwrap();
+        let fixture=|dir:&Path,args:&[&str]|{
+            let mut command=Command::new(&exe);
+            for (k,_) in std::env::vars_os(){if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){command.env_remove(k);}}
+            let out=command.current_dir(dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_ATTR_NOSYSTEM","1").env("GIT_OPTIONAL_LOCKS","0").args(["-c","maintenance.auto=false","-c","gc.auto=0","-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false"]).args(args).output().unwrap();
+            assert!(out.status.success(),"native fixture command failed");out.stdout
+        };
+        let (_tx,c)=tokio::sync::watch::channel(false);let g=Git::probe(exe.to_str().unwrap(),c.clone()).await.unwrap();
+        for format in ["sha1","sha256"]{
+            let source=crate::test_repository::TempDir::new().unwrap();let dir=source.path();
+            fixture(dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
+            for (key,value) in [("core.ignorecase","false"),("core.autocrlf","false"),("core.filemode","true")]{fixture(dir,&["config",key,value]);}
+            fs::write(dir.join("changed"),b"target\n").unwrap();fixture(dir,&["add","changed"]);fixture(dir,&["commit","-qm","target"]);
+            let target=String::from_utf8(fixture(dir,&["rev-parse","HEAD"])).unwrap().trim().to_owned();
+            fs::write(dir.join("changed"),b"head\n").unwrap();fs::write(dir.join("other"),b"retained source\n").unwrap();
+            fixture(dir,&["add","changed","other"]);fixture(dir,&["commit","-qm","head"]);
+            fs::write(dir.join("changed"),b"staged\n").unwrap();fixture(dir,&["add","changed"]);
+            fs::write(dir.join("changed"),b"live archive bytes\n").unwrap();fs::write(dir.join("untracked"),b"untracked archive bytes\n").unwrap();
+            let ctx=g.open(dir.to_str().unwrap(),true,c.clone()).await.unwrap();
+            let before=restore_catalog(dir,&c).unwrap();
+            let q=ResetRehearsalQuery{tree_id:ctx.repo.tree_id.clone(),head_oid:ctx.repo.head_oid.clone(),target_oid:target.clone(),..Default::default()};
+            let preview=g.reset_rehearsal(&ctx,&q,c.clone()).await.unwrap();assert!(preview.archive_verified&&preview.independent_restore_verified);
+            let archive_parent=crate::test_repository::TempDir::new().unwrap();let arc=archive_parent.path().join("backup.gda");
+            let exported=g.durable_backup_export(&ctx,&DurableBackupExportQuery{tree_id:q.tree_id.clone(),head_oid:q.head_oid.clone(),target_oid:target,expected_lease:preview.lease,destination_path:arc.to_str().unwrap().into(),explicitly_selected:true},c.clone()).await.unwrap();
+            assert_eq!(exported.status,"published_verified");assert!(exported.raw_index_verified&&exported.logical_restore_verified&&exported.source_match_at_readback);
+            let archive_bytes=fs::read(&arc).unwrap();assert!(archive_bytes.starts_with(b"GDBA"));
+            let mut selected=Selected::open(arc.to_str().unwrap(),&c).unwrap();let report=selected.recheck(&c).unwrap();
+            let scratch=Git::private_git_cache(&ctx,None).unwrap();let private=scratch.path().join("verified-partial-input");
+            assert!(g.restore_rehearsal(&private,&mut selected.archive,&c).await.unwrap());
+            assert_eq!(fs::read(private.join("changed")).unwrap(),b"live archive bytes\n");assert_eq!(fs::read(private.join("untracked")).unwrap(),b"untracked archive bytes\n");
+            let expected=restore_catalog(&private,&c).unwrap();
+            let out=crate::test_repository::TempDir::new().unwrap();let parent=out.path().canonicalize().unwrap();
+            let roots=vec![ctx.cwd.clone(),PathBuf::from(&ctx.repo.git_dir),PathBuf::from(&ctx.repo.common_dir),PathBuf::from(&ctx.repo.common_dir).join("objects")];
+            let dest=DirectoryDestination::prepare(parent.to_str().unwrap(),"new-restored",&roots,arc.to_str().unwrap(),&c).unwrap();
+            // Independent fixture actor only: alter one verified private input
+            // after capture, then exercise the real production copy/readback gate.
+            fs::write(private.join("changed"),b"fixture changed after independent capture\n").unwrap();
+            let called=std::cell::Cell::new(false);
+            let result=dest.publish(&private,&expected,&c,||{called.set(true);Ok(())}).unwrap();
+            assert!(!called.get()&&!result.created&&!result.verified&&result.staging_identity_verified);
+            assert_eq!(result.failure_phase,Phase::CopiedCatalog);assert_eq!(result.failure_relative_path,"changed");
+            let stage=PathBuf::from(result.staging_path);assert_eq!(stage.parent(),Some(parent.as_path()));assert!(!parent.join("new-restored").exists());
+            assert_eq!(fs::read(stage.join("changed")).unwrap(),b"fixture changed after independent capture\n");assert_eq!(fs::read(stage.join("untracked")).unwrap(),b"untracked archive bytes\n");
+            assert_eq!(fs::read(&arc).unwrap(),archive_bytes);assert_eq!(restore_catalog(dir,&c).unwrap(),before);
+            let restored=g.durable_backup_restore(&ctx,&DurableBackupRestoreQuery{backup:Some(BackupInspectQuery{tree_id:q.tree_id.clone(),archive_path:arc.to_str().unwrap().into(),explicitly_selected:true}),expected_manifest_digest:report.manifest_digest.to_vec()},c.clone()).await.unwrap();
+            assert!(restored.raw_index_verified&&restored.logical_restore_verified);assert_eq!(restored.head_oid,q.head_oid);assert_eq!(restored.manifest_digest,exported.manifest_digest);
+            assert_eq!(fs::read(&arc).unwrap(),archive_bytes);assert_eq!(restore_catalog(dir,&c).unwrap(),before);assert!(stage.is_dir()&&!parent.join("new-restored").exists());
+        }
     }
 }

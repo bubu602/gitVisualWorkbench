@@ -115,7 +115,7 @@ jobs:
     # fixtures. Each fixture retains its own timeout and failure status.
     # Reserve the additional W46–W48 independently bounded 45-minute step
     # only on the formal Linux job, plus 40 minutes for W49–W51, 55 for W52–W54, 35 for W55–W57, and 35 for W58–W61; Windows and macOS ceilings are unchanged.
-    timeout-minutes: ${{ matrix.os == 'windows-2025' && 75 || (matrix.os == 'ubuntu-24.04' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))) && 310 || 60 }}
+    timeout-minutes: ${{ matrix.os == 'windows-2025' && 75 || (matrix.os == 'ubuntu-24.04' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))) && 360 || 60 }}
     steps:
       - name: Detect repository object format
         id: object_format
@@ -232,7 +232,7 @@ jobs:
           python tests/verify_smoke_diagnostics.py
           python -m unittest discover -s tests -p test_acceptance_report.py
           PYTHONPATH=tests python -m unittest test_v3_release_gate
-          PYTHONPATH=tests python -m unittest test_formal_candidate_packaging test_native_candidate_signature test_source_visual_manifest test_pinned_qt_upload_gate test_pinned_qt_w46_w47_gate test_pinned_qt_w49_w51_gate test_pinned_qt_w52_w54_gate test_pinned_qt_w55_w57_gate test_pinned_qt_w58_w61_gate
+          PYTHONPATH=tests python -m unittest test_formal_candidate_packaging test_native_candidate_signature test_source_visual_manifest test_pinned_qt_upload_gate test_pinned_qt_w46_w47_gate test_pinned_qt_w49_w51_gate test_pinned_qt_w52_w54_gate test_pinned_qt_w55_w57_gate test_pinned_qt_w58_w61_gate test_pinned_qt_w62_w65_gate test_pinned_qt_w66_w67_gate
           python tools/v3_release_gate.py --check-ledger
           PYTHONPATH=tests python -m unittest test_package_smoke.ArtifactIdentityTest
           python tests/verify_worktree_attributes.py
@@ -451,6 +451,8 @@ jobs:
           # Move the previously mandatory GD139 filter into the exact runner;
           # it must execute once, with no zero matching test acceptance.
           run_native_exact maintenance::gd139_selected_pack_damage_ranges_and_stale_recheck_both_formats --test protocol
+          run_native_exact git::reset_rehearsal::partial_restore_tests::actual_gda_partial_restore_catalog_failure_retains_stage_and_archive_both_formats --lib
+          run_native_exact backup_restore_destination::tests::replaced_stage_name_never_reported_as_retained_identity --lib
           if (( failures != 0 )); then
             echo "::error::Pinned native groups failed: $failures"
             exit 1
@@ -868,6 +870,49 @@ jobs:
             acceptance/pinned-qt-workbench-w58-w61/manifest.json
             acceptance/pinned-qt-workbench-w58-w61/qt-workbench-w58-w61.log
             ${{ steps.pinned_qt_workbench_w58_w61.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w58-w61/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+      # Dedicated 8 × 180s actual rows (plus kill margin, setup and hashes)
+      # add at most 30 minutes to the existing formal Linux job ceiling.
+      - name: Isolated build-pinned native Qt W62–W65 source fixtures
+        id: pinned_qt_workbench_w62_w65
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        timeout-minutes: 30
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+          EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: bash tools/pinned_qt_workbench_w62_w65.sh
+      - name: Upload pinned Qt W62–W65 source fixture diagnostics (no visual or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_workbench_w62_w65.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-workbench-w62-w65-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-workbench-w62-w65/manifest.json
+            acceptance/pinned-qt-workbench-w62-w65/qt-workbench-w62-w65.log
+          if-no-files-found: error
+          retention-days: 30
+      # Four × 180s source rows plus kill margin, setup and verification:
+      # only the formal Linux job ceiling adds this bounded 20-minute step.
+      - name: Isolated build-pinned native Qt W66–W67 workbench source fixtures
+        id: pinned_qt_workbench_w66_w67
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        timeout-minutes: 20
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+          EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: bash tools/pinned_qt_workbench_w66_w67.sh
+      - name: Upload pinned Qt W66–W67 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_workbench_w66_w67.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-workbench-w66-w67-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-workbench-w66-w67/manifest.json
+            acceptance/pinned-qt-workbench-w66-w67/qt-workbench-w66-w67.log
+            ${{ steps.pinned_qt_workbench_w66_w67.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w66-w67/visual/' || '' }}
           if-no-files-found: error
           retention-days: 30
       - name: Prepare optional source-build visual evidence directory
