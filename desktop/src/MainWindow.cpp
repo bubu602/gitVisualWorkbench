@@ -1812,6 +1812,7 @@ void MainWindow::authorizeOpen(const QString &path,const QString &replaceRecent)
     auto prompt=tr("仓库：%1\nGit：%2\n\n仅在信任这两个来源时继续。Git 会读取本地仓库配置；P0 禁止写入、外部差异工具和联网。").arg(visiblePath(selectedPath),visiblePath(git));
     if(!replaceRecent.isEmpty())prompt+=tr("\n\n旧最近记录：%1\n新规范目录：%2\n只在所选目录本身成功验证为仓库根目录后替换这条记录，并迁移其收藏设置。尚未证明新旧为同一仓库，取消或不匹配均保留旧记录，不删除磁盘文件。").arg(visiblePath(replaceRecent),visiblePath(selectedPath));
     QMessageBox box(QMessageBox::Warning,tr("确认可信仓库与程序"),prompt,QMessageBox::Yes|QMessageBox::Cancel,this);
+    box.setObjectName("trustedRepositoryProgramNotice");
     box.setTextFormat(Qt::PlainText);box.setDefaultButton(QMessageBox::Cancel);
     if(box.exec()!=QMessageBox::Yes) return;
     if(!replaceRecent.isEmpty()&&(!QSettings().value("recents").toStringList().contains(replaceRecent)||

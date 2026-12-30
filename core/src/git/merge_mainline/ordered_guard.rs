@@ -152,8 +152,8 @@ impl PinSeal{
         let parent=open_root(path.parent().ok_or_else(denied)?)?;owned(&parent)?;
         let f=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path).map_err(|_|denied())?;
         let m=f.metadata().map_err(|_|denied())?;let mount=dir_mount(&parent)?;
-        if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o500||m.nlink()!=1||crate::worktree_capture::mount_id(&f)?!=mount{return Err(denied());}
-        Ok(Self{parent:identity(&parent)?,mount,file:(m.dev(),m.ino(),m.len())})
+        if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o777!=0o500||std::os::unix::fs::MetadataExt::nlink(&m)!=1||crate::worktree_capture::mount_id(&f)?!=mount{return Err(denied());}
+        Ok(Self{parent:identity(&parent)?,mount,file:(std::os::unix::fs::MetadataExt::dev(&m),std::os::unix::fs::MetadataExt::ino(&m),m.len())})
     }
     pub(super) fn check(&self,path:&Path)->Result<()>{
         let fresh=Self::capture(path)?;if fresh.parent!=self.parent||fresh.mount!=self.mount||fresh.file!=self.file{return Err(stale());}Ok(())

@@ -7445,7 +7445,35 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(frameReady(),30000);QVERIFY(actual.request_id()==aRequest&&actual.generation()==aGeneration&&actual.has_history_search()&&actual.history_search().tree_id()==aRawTree&&actual.history_search().revisions_size()==1&&actual.history_search().revisions(0).oid()==aTip.toStdString());QVERIFY(equalRecord(record(aRequest),submitted));
         // Actual trusted B selection. While A's terminal frame is queued,
         // B is the intended target and A's view is already retired.
-        bool trusted=false;QTimer consent;consent.setInterval(10);connect(&consent,&QTimer::timeout,&w,[&]{if(auto *box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());box&&box->windowTitle()==QStringLiteral("确认可信仓库与程序")){trusted=true;consent.stop();if(auto *yes=box->button(QMessageBox::Yes))yes->click();}});QTimer watchdog;watchdog.setSingleShot(true);connect(&watchdog,&QTimer::timeout,&w,[&]{if(auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget()))d->reject();});consent.start();watchdog.start(10000);w.authorizeOpen(bPath);consent.stop();watchdog.stop();QVERIFY(trusted&&w.pending_&&w.pending_->kind==MainWindow::Kind::Open&&w.pending_->request.open().trusted()&&w.pending_->request.open().directory()==bPath.toStdString()&&w.authorizedPath_==bPath&&w.active_&&w.active_->request.request_id()==aRequest&&w.cancelSent_&&w.generation_>aGeneration&&!w.hasRepo_&&w.repo_.tree_id().empty()&&w.pages_->currentWidget()==w.recentPage_&&w.model_.rowCount()==0);
+        // A native message box can have no window title on macOS. Match
+        // the semantic production ID and exact visible selected sources,
+        // verify the default stays Cancel, then activate the actual Yes.
+        const auto canonicalGit=QFileInfo(w.gitPath_).canonicalFilePath();QVERIFY(!canonicalGit.isEmpty()&&QFileInfo(canonicalGit).isFile());
+        auto visible=[](QString path){return path.replace("\r","\\r").replace("\n","\\n").replace("\t","\\t");};
+        const auto expectedPrompt=QStringLiteral("仓库：%1\nGit：%2\n\n仅在信任这两个来源时继续。Git 会读取本地仓库配置；P0 禁止写入、外部差异工具和联网。").arg(visible(bPath),visible(canonicalGit));
+        bool trusted=false,trustQueued=false,trustActivated=false;QString trustIssue;QTimer consent;consent.setInterval(10);
+        auto exactPrompt=[&](QMessageBox *box){return box&&identifiedMessage(box,"trustedRepositoryProgramNotice",QStringLiteral("确认可信仓库与程序"))==box&&box->parentWidget()==&w&&box->isVisible()&&box->icon()==QMessageBox::Warning&&box->textFormat()==Qt::PlainText&&box->text()==expectedPrompt&&box->standardButtons()==(QMessageBox::Yes|QMessageBox::Cancel);};
+        auto buttonsReady=[](QMessageBox *box){auto *yes=box?box->button(QMessageBox::Yes):nullptr;auto *cancel=box?box->button(QMessageBox::Cancel):nullptr;return yes&&cancel&&yes->isVisible()&&yes->isEnabled()&&cancel->isVisible()&&cancel->isEnabled()&&box->defaultButton()==cancel;};
+        connect(&consent,&QTimer::timeout,&w,[&]{
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *box=identifiedMessage(dialog,"trustedRepositoryProgramNotice",QStringLiteral("确认可信仓库与程序"));
+            if(!exactPrompt(box)||!buttonsReady(box)){trustIssue=QStringLiteral("exact trust dialog rejected: semantic=%1 prompt=%2 controls=%3").arg(bool(box)).arg(exactPrompt(box)).arg(buttonsReady(box));consent.stop();dialog->reject();return;}
+            consent.stop();QPointer<QMessageBox> guardedBox(box);QPointer<QAbstractButton> yes(box->button(QMessageBox::Yes));
+            connect(box,&QDialog::finished,&w,[&](int code){trusted=trustActivated&&code==QMessageBox::Yes;});
+            trustQueued=true;QTimer::singleShot(0,box,[&,guardedBox,yes]{
+                if(!guardedBox||!yes||QApplication::activeModalWidget()!=guardedBox.data()||!exactPrompt(guardedBox.data())||!buttonsReady(guardedBox.data())||guardedBox->button(QMessageBox::Yes)!=yes.data()){trustIssue=QStringLiteral("exact trust prompt changed before single queued activation");if(guardedBox)guardedBox->reject();return;}
+                trustActivated=true;yes->click();
+            });
+        });
+        QTimer watchdog;watchdog.setSingleShot(true);connect(&watchdog,&QTimer::timeout,&w,[&]{trustIssue=QStringLiteral("exact trust prompt watchdog");if(auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget()))d->reject();});
+        consent.start();watchdog.start(10000);w.authorizeOpen(bPath);consent.stop();watchdog.stop();
+        const bool pendingOpen=w.pending_&&w.pending_->kind==MainWindow::Kind::Open;
+        const bool pendingTrusted=pendingOpen&&w.pending_->request.open().trusted();
+        const bool pendingExact=pendingOpen&&w.pending_->request.open().directory()==bPath.toStdString();
+        const bool authorizedExact=w.authorizedPath_==bPath,oldActive=w.active_&&w.active_->request.request_id()==aRequest;
+        const bool cancelSent=w.cancelSent_,generationAdvanced=w.generation_>aGeneration,oldCleared=!w.hasRepo_&&w.repo_.tree_id().empty(),recent=w.pages_->currentWidget()==w.recentPage_,emptyHistory=w.model_.rowCount()==0;
+        QVERIFY2(trustIssue.isEmpty()&&trusted&&trustQueued&&trustActivated&&pendingOpen&&pendingTrusted&&pendingExact&&authorizedExact&&oldActive&&cancelSent&&generationAdvanced&&oldCleared&&recent&&emptyHistory,
+            qPrintable(QStringLiteral("actual B consent/retirement: issue=%1 trusted=%2 queued=%3 activated=%4 pendingOpen=%5 pendingTrusted=%6 exactTarget=%7 authorized=%8 oldActive=%9 cancel=%10 generation=%11 oldCleared=%12 recent=%13 emptyHistory=%14").arg(trustIssue).arg(trusted).arg(trustQueued).arg(trustActivated).arg(pendingOpen).arg(pendingTrusted).arg(pendingExact).arg(authorizedExact).arg(oldActive).arg(cancelSent).arg(generationAdvanced).arg(oldCleared).arg(recent).arg(emptyHistory)));
         const auto canceled=record(aRequest);QVERIFY(canceled.id==submitted.id&&canceled.state==TaskAudit::CancelRequested&&canceled.tree==aTree&&canceled.repository==aRepo);const auto beforeDrain=audit.records();
         int delivered=0;bool exactArchive=false;connect(&w.core_,&CoreClient::response,&w,[&](const Response &r){if(r.request_id()!=aRequest)return;++delivered;const auto old=record(aRequest);exactArchive=r.SerializeAsString()==actual.SerializeAsString()&&old.id==submitted.id&&old.request==aRequest&&old.generation==aGeneration&&old.action==Request::kHistorySearch&&old.repository==aRepo&&old.tree==aTree&&old.state==TaskAudit::Completed&&old.finished>=old.started&&w.authorizedPath_==bPath&&!w.hasRepo_&&w.active_&&w.active_->kind==MainWindow::Kind::Open&&!QApplication::activeModalWidget();for(const auto &prior:beforeDrain)if(prior.request!=aRequest)exactArchive &= equalRecord(record(prior.request),prior);});
         connect(&w.core_.process_,&QProcess::readyReadStandardOutput,&w.core_,&CoreClient::readOutput);w.core_.readOutput();QVERIFY(delivered==1&&exactArchive);
