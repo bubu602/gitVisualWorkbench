@@ -21,6 +21,47 @@ fn armor(raw:&[u8])->&'static str{
     else if raw==b"-----BEGIN SIGNED MESSAGE-----"{ "x509" }
     else {"unknown"}
 }
+// Read only the verified annotated object's display body, never its
+// header/tagger, signature armor or raw bytes. Unknown/non-UTF8 material and
+// suspected credentials are withheld as a whole; this is a bounded preview,
+// not a claim that all sensitive material can be detected.
+fn annotation_excerpt(raw:&[u8])->Result<(String,bool,bool)>{
+    let split=raw.windows(2).position(|w|w==b"\n\n").ok_or_else(failed)?;
+    let body=&raw[split+2..];let mut offset=0usize;let mut end=body.len();
+    for line in body.split_inclusive(|b|*b==b'\n'){
+        let text=line.strip_suffix(b"\n").unwrap_or(line);
+        let trimmed=&text[text.iter().position(|b|!b.is_ascii_whitespace()).unwrap_or(text.len())..];
+        // Even malformed or unfamiliar armor is not annotation display.
+        let marker=trimmed.to_ascii_uppercase();if marker.windows(8).any(|w|w==b"-----END"){return Ok((String::new(),true,false));}if marker.windows(10).any(|w|w==b"-----BEGIN"){end=offset;break;}offset+=line.len();
+    }
+    let body=&body[..end];let body=body.strip_suffix(b"\n").unwrap_or(body);
+    let Ok(text)=std::str::from_utf8(body)else{return Ok((String::new(),true,false));};
+    if crate::commit_review::content_hint(body)!=crate::commit_review::ContentHint::Clear||body.contains(&b'@')||display(text,512)=="[敏感内容已隐藏]"{return Ok((String::new(),true,false));}
+    let mut result=String::new();let mut remaining=512usize;let mut truncated=false;
+    for (i,line) in text.split('\n').enumerate(){
+        if i==8||remaining==0{truncated=true;break;}
+        if i>0{result.push('\n');remaining-=1;}
+        let shown=display(line,remaining);if line.chars().count()>remaining{
+            // display's ellipsis is a display marker, not proof of raw length.
+            result.extend(shown.chars().take(remaining));truncated=true;break;
+        }
+        remaining=remaining.saturating_sub(shown.chars().count());result.push_str(&shown);
+    }
+    Ok((result,false,truncated))
+}
+#[cfg(test)]
+mod annotation_tests{
+    use super::*;
+    #[test]
+    fn bounded_annotation_never_includes_armor_or_suspect_body(){
+        let valid=b"object fixture\n\npublic note\n-----BEGIN PGP SIGNATURE-----\nfixture-payload\n-----END PGP SIGNATURE-----\n";
+        assert_eq!(annotation_excerpt(valid).unwrap(),("public note".into(),false,false));
+        let malformed=b"object fixture\n\nunknown payload\n-----END SSH SIGNATURE-----\n";
+        assert_eq!(annotation_excerpt(malformed).unwrap(),(String::new(),true,false));
+        assert_eq!(annotation_excerpt(b"object fixture\n\nordinary\ntoken=fixture-secret\n").unwrap(),(String::new(),true,false));
+        let long=format!("object fixture\n\n{}\n","x".repeat(700));assert_eq!(annotation_excerpt(long.as_bytes()).unwrap(),("x".repeat(512),false,true));
+    }
+}
 impl Git{
     pub async fn exact_refs(&self,ctx:&Context,q:&ExactRefQuery,cancel:Cancel)->Result<ExactRefResults>{
         if q.inputs.is_empty()||q.inputs.len()>10||q.tags_only&&!q.reachable{return Err(invalid());}
@@ -221,24 +262,27 @@ impl Git{
         if peeled.is_empty()!=peeled_kind.is_empty()||(!peeled.is_empty()&&(!is_oid(peeled,ctx.oid_len)||!valid_kind(peeled_kind))){return Err(stale());}
         let commit=if q.expected_type=="commit"{q.expected_oid.as_str()}else if q.expected_type=="tag"&&peeled_kind=="commit"{peeled}else{""};
         if commit!=q.expected_commit_oid{return Err(stale());}
-        let (target,kind,metadata)=if q.expected_type=="tag"{
+        let (target,kind,metadata,annotation)=if q.expected_type=="tag"{
             let signed=Box::pin(self.signature_metadata(ctx,&SignatureMetadataQuery{tree_id:q.tree_id.clone(),oid:q.expected_oid.clone()},cancel.clone())).await?;
             if signed.object_type!="tag"||signed.target_oid!=peeled||signed.target_type!=peeled_kind||signed.helper_executed||!signed.object_hash_verified{return Err(stale());}
             let (kind,_)=Box::pin(self.signature_verified_object(private,&signed.target_oid,&cancel)).await?;
             if kind!=signed.target_type{return Err(stale());}
-            (signed.target_oid.clone(),kind,Some(signed))
+            let (tag_type,raw)=Box::pin(self.signature_verified_object(private,&q.expected_oid,&cancel)).await?;if tag_type!="tag"{return Err(stale());}
+            let excerpt=annotation_excerpt(&raw)?;
+            (signed.target_oid.clone(),kind,Some(signed),Some(excerpt))
         }else{
             if !peeled.is_empty(){return Err(stale());}
             // A lightweight tag directly points to an object. Hash that
             // object but do NOT parse or attribute its commit signature.
             let (kind,_)=Box::pin(self.signature_verified_object(private,&q.expected_oid,&cancel)).await?;
             if kind!=q.expected_type{return Err(stale());}
-            (q.expected_oid.clone(),kind,None)
+            (q.expected_oid.clone(),kind,None,None)
         };
         self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
         if self.query(&ctx.cwd,&args,&cancel).await?!=initial||preview_context_identity(ctx)?!=identity{return Err(stale());}
         if *cancel.borrow(){return Err(canceled());}
+        let annotation_observed=annotation.is_some();let (annotation_excerpt,annotation_redacted,annotation_truncated)=annotation.unwrap_or_default();
         Ok(TagSignatureReview{query:Some(q.clone()),has_tag_object:metadata.is_some(),target_oid:target,target_type:kind,
-            target_hash_verified:true,tag_metadata:metadata,verifier_executed:false})
+            target_hash_verified:true,tag_metadata:metadata,verifier_executed:false,annotation_observed,annotation_excerpt,annotation_redacted,annotation_truncated})
     }
 }

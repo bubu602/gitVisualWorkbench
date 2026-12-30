@@ -163,11 +163,59 @@ def run(report):
         pair["all_installed_links_frozen"]=False
         pair["production_authority"]=False
 
+        # CI70 proved sharing exclusions for both *existing* known names
+        # and an independent one-link copy. It did not test whether a new
+        # hardlink can be created while that sole pathname is leased. Use a
+        # different newly created inert object in the same private directory.
+        # This intentionally attempts only synthetic link creation; no installed
+        # executable, source repository, deletion, rename or content write.
+        topology=report["supplemental_one_link_topology"]
+        topology_file=root/"topology-fresh.dat"
+        topology_alias=root/"topology-late-alias.dat"
+        with n.create(topology_file) as file:
+            n.write(file,payload)
+        with n.open(topology_file,GENERIC_READ|READ_CONTROL,SHARE_READ) as topology_held:
+            prior=identity(n,topology_held,volume)
+            require(prior[3]==1 and prior[1] not in (first[1],distinct[1]),
+                    "topology object not distinct single link")
+            read(n,topology_held,payload)
+            topology["initial_single_link_verified"]=True
+            topology["synthetic_hardlink_creation_requested"]=True
+            try:
+                n.check(n.k.CreateHardLinkW(str(topology_alias),str(topology_file),None))
+            except OSError as exc:
+                topology["late_link_creation_accepted"]=False
+                topology["late_link_creation_denial"]=getattr(exc,"winerror",None)
+            else:
+                topology["late_link_creation_accepted"]=True
+                topology["late_link_creation_denial"]=None
+            final=identity(n,topology_held,volume)
+            accepted=topology["late_link_creation_accepted"]
+            topology["held_link_count_after"]=final[3]
+            require(final[:3]==prior[:3] and final[3]==(2 if accepted else 1),
+                    "topology held identity or link count changed unexpectedly")
+            expected_topology_names={"topology-fresh.dat"}
+            if accepted:
+                expected_topology_names.add("topology-late-alias.dat")
+                with n.open(topology_alias,GENERIC_READ|READ_CONTROL,SHARE_READ) as reopened:
+                    require(identity(n,reopened,volume)==final,"late alias identity mismatch")
+                    read(n,reopened,payload)
+                topology["late_alias_same_file_verified"]=True
+            with n.open(topology_file,GENERIC_READ|READ_CONTROL,SHARE_READ) as reopened:
+                require(identity(n,reopened,volume)==final,"fresh topology readback differs")
+                read(n,reopened,payload)
+            topology["identity_and_bytes_rechecked"]=True
+        # Even a denied attempt proves only this tested call under this fixture
+        # ACL and sharing profile, not inability of another principal/loader/
+        # namespace operation to create aliases. No production gate follows.
+        topology["installed_one_link_topology_verified"]=False
+        topology["production_authority"]=False
+
         # Positive control: same inert file is write-openable after lease close;
         # no write is actually issued. Distinguish sharing violation from ACL.
         open_and_close(alias,GENERIC_WRITE,SHARE_READ|SHARE_WRITE|SHARE_DELETE)
         require(n.verify(rh,True,volume)[:2]==root_id,"protected parent identity changed")
-        require(set(os.listdir(root))=={"runtime.dat","runtime-alias.dat","private-copy.dat"},
+        require(set(os.listdir(root))=={"runtime.dat","runtime-alias.dat","private-copy.dat"}|expected_topology_names,
                 "synthetic namespace changed")
         report["fixture_hardlink_count"]=first[3]
         report["independent_copy_single_link"]=True
@@ -192,6 +240,10 @@ def main():
             "primitive_observations_passed":False,"dependency_trust_closure_verified":False,
             "loader_containment_verified":False,"namespace_crash_durability_verified":False,
             "production_writes_authorized":False,"installed_package_verified":False,
+            "supplemental_one_link_topology":{"initial_single_link_verified":False,
+                "synthetic_hardlink_creation_requested":False,"late_alias_same_file_verified":False,
+                "identity_and_bytes_rechecked":False,"installed_one_link_topology_verified":False,
+                "production_authority":False},
             "supplemental_name_lease_observations":{"attempted":False,
                 "dual_name_all_sharing_exclusions_verified":False,
                 "single_copy_all_sharing_exclusions_verified":False,

@@ -59,18 +59,29 @@ impl Git {
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(CommitAttributes{tree_id:q.tree_id.clone(),oid:q.oid.clone(),path_key:q.path_key.clone(),display_path:path_display(&q.path_key),blob_oid,attributes})
     }
+    fn check_preview_metadata_scope(ctx:&Context,q:&ObjectMetadataQuery)->Result<()>{
+        let Some(scope)=q.preview.as_ref()else{return Ok(());};
+        let stale=||failure(ErrorCode::StaleContext,"原文件差异或所选对象已失效，请重新读取");
+        let cached=ctx.preview.as_ref().ok_or_else(stale)?;let h=&cached.header;let change=h.change.as_ref().ok_or_else(stale)?;
+        if !h.metadata_only||!cached.rows.is_empty()||h.tree_id!=q.tree_id||h.snapshot_id!=scope.snapshot_id||
+            h.oid!=scope.target_oid||h.base_oid!=scope.base_oid||change.path_key!=scope.path_key||
+            preview_context_identity(ctx)?!=cached.identity{return Err(stale());}
+        let (mode,oid)=if scope.newer{(change.new_mode,&change.new_oid)}else{(change.old_mode,&change.old_oid)};
+        if !matches!(mode,0o100644|0o100755)||oid!=&q.oid{return Err(stale());}Ok(())
+    }
     pub async fn object_metadata(&self,ctx:&Context,q:&ObjectMetadataQuery,cancel:Cancel)->Result<ObjectMetadata>{
         if !is_oid(&q.oid,ctx.oid_len)||q.oid.bytes().all(|b|b==b'0'){return Err(invalid());}
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;Self::check_preview_metadata_scope(ctx,q)?;
         let view=self.private_object_view(ctx,&cancel).await?;let dir=view.path();
         let args=["cat-file","--batch-check=%(objectname) %(objecttype) %(objectsize)"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
         let (code,raw)=self.run_child(self.command(Some(dir),&args),Some(format!("{}\n",q.oid).into_bytes()),cancel.clone(),Duration::from_secs(15),true,None,1024).await?;
         if code!=Some(0){return Err(failed());}
         let row=line(&raw)?;let f=row.split_ascii_whitespace().collect::<Vec<_>>();
         if f.len()!=3||f[0]!=q.oid||!matches!(f[1],"commit"|"tree"|"blob"|"tag")||!f[2].bytes().all(|b|b.is_ascii_digit()){return Err(invalid());}
+        if q.preview.is_some()&&f[1]!="blob"{return Err(failed());}
         let size=f[2].parse().map_err(|_|failed())?;
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
-        Ok(ObjectMetadata{tree_id:q.tree_id.clone(),oid:q.oid.clone(),object_type:f[1].into(),size})
+        self.check_context(ctx,&q.tree_id,&cancel).await?;Self::check_preview_metadata_scope(ctx,q)?;
+        Ok(ObjectMetadata{tree_id:q.tree_id.clone(),oid:q.oid.clone(),object_type:f[1].into(),size,preview:q.preview.clone()})
     }
 }
 

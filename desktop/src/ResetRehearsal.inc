@@ -29,18 +29,33 @@ void MainWindow::showDurableBackupExport(const gitdock::v1::DurableBackupExportQ
     if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||(!verified&&r.status()!="published_unverified")||!valid(r.manifest_digest())||!valid(r.archive_sha256())||!valid(r.raw_index_digest())||r.raw_index_verified()!=verified||r.logical_restore_verified()!=verified||(!verified&&r.source_match_at_readback())||r.archive_bytes()==0){offline(tr("持久备份响应与固定输入不一致；检查已选目录，不要自动重试"));return;}
     const auto text=verified?(r.source_match_at_readback()?tr("新备份已原子发布、同步并回读；独立逻辑恢复及原始索引核验通过。"):tr("新备份已发布并回读，但源状态在最终复核时无法确认。保留旧快照，不能作为当前状态凭据。")):tr("文件发布步骤可能已完成，但最终持久性或回读未确认。请核查目标文件，不要覆盖或自动重试。");
     QMessageBox box(verified?QMessageBox::Information:QMessageBox::Warning,tr("持久备份结果"),text+tr("\n路径：%1\n清单：%2\n归档 SHA-256：%3\n原始索引 SHA-256：%4\n真实源仓库未执行重置。").arg(visiblePath(qs(q.destination_path())),qs(r.manifest_digest()),qs(r.archive_sha256()),qs(r.raw_index_digest())),QMessageBox::Close,this);box.setObjectName("durableBackupExportReceipt");box.setTextFormat(Qt::PlainText);
+    const auto gen=generation_;
+    QPushButton *rehearse=nullptr;
+    if(verified&&r.source_match_at_readback()&&q.head_oid()!=q.target_oid()&&valid(q.expected_lease())&&pages_->currentWidget()==historyPage_&&detailOid_==qs(q.target_oid())){
+        rehearse=box.addButton(tr("复核私有硬重置预演"),QMessageBox::ActionRole);
+        rehearse->setObjectName("durableBackupReviewPrivateReset");
+    }
 #if defined(Q_OS_LINUX)
     QPushButton *prepare=nullptr;
     if(verified&&r.source_match_at_readback()&&q.head_oid()!=q.target_oid())prepare=box.addButton(tr("登记既有外部重置结果复核"),QMessageBox::ActionRole);
-    const auto gen=generation_;box.exec();
+#endif
+    box.setDefaultButton(QMessageBox::Close);box.exec();
+    if(rehearse&&box.clickedButton()==rehearse){
+        auto current=[&]{return hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==q.tree_id()&&repo_.head_oid()==q.head_oid()&&pages_->currentWidget()==historyPage_&&detailOid_==qs(q.target_oid());};
+        if(!current()){setStatus(tr("原重置目标已变化；保留已发布备份，重新复核。"));return;}
+        QMessageBox final(QMessageBox::Question,tr("确认仅私有副本硬重置预演"),tr("已发布的备份是独立保留的新文件，不会删除或覆盖。取消后不会提交私有硬重置预演，也不会执行源仓库重置。确认仅重新核对固定源状态并在临时私有副本验证硬重置和再次恢复，不授权生产重置。\n源 HEAD：%1\n目标：%2\n已发布备份：%3\n归档 SHA-256：%4").arg(qs(q.head_oid()),qs(q.target_oid()),visiblePath(qs(q.destination_path())),qs(r.archive_sha256())),QMessageBox::Yes|QMessageBox::Cancel,this);
+        final.setObjectName("durableBackupFinalPrivateResetConfirm");final.setTextFormat(Qt::PlainText);final.setDefaultButton(QMessageBox::Cancel);
+        if(final.exec()!=QMessageBox::Yes){setStatus(tr("已取消私有硬重置预演；已发布的备份保留在原选定路径，源仓库未执行重置。"));return;}
+        if(!current()){setStatus(tr("原重置目标已变化；保留已发布备份，重新复核。"));return;}
+        gitdock::v1::Request req;auto *p=req.mutable_reset_rehearsal();p->set_tree_id(q.tree_id());p->set_head_oid(q.head_oid());p->set_target_oid(q.target_oid());p->set_rehearse(true);p->set_expected_lease(q.expected_lease());queue({Kind::ResetRehearsal,std::move(req)});return;
+    }
+#if defined(Q_OS_LINUX)
     if(prepare&&box.clickedButton()==prepare&&hasRepo_&&!active_&&gen==generation_&&q.tree_id()==repo_.tree_id()&&q.head_oid()==repo_.head_oid()){
         QMessageBox consent(QMessageBox::Question,tr("确认读取当前备份及源状态"),tr("独立核对已发布备份、当前分支及其引用记录、全部受限根目录路径的暂存和工作区状态；随后可在此会话只读复核独立发生的外部变化。不会执行真实重置，也不授权其他修改。\n备份：%1").arg(visiblePath(qs(q.destination_path()))),QMessageBox::Yes|QMessageBox::Cancel,this);
         consent.setObjectName("resetReadbackConsent");consent.setTextFormat(Qt::PlainText);consent.setDefaultButton(QMessageBox::Cancel);
         if(consent.exec()!=QMessageBox::Yes||active_||gen!=generation_||q.tree_id()!=repo_.tree_id())return;
         gitdock::v1::Request req;auto *p=req.mutable_reset_readback_prepare();p->set_tree_id(q.tree_id());p->set_head_oid(q.head_oid());p->set_target_oid(q.target_oid());p->set_archive_path(q.destination_path());p->set_manifest_digest(r.manifest_digest());p->set_expected_lease(q.expected_lease());p->set_explicitly_observe(true);queue({Kind::ResetReadbackPrepare,std::move(req)});
     }
-#else
-    box.exec();
 #endif
 }
 void MainWindow::showDurableBackupRestore(const gitdock::v1::DurableBackupRestoreQuery &q,const gitdock::v1::DurableBackupRestoreResult &r){

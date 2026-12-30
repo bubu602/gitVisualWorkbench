@@ -20,6 +20,8 @@ fn tag_signature_scope_gd081_actual_lightweight_annotation_target_and_stale_both
         git(p,&["tag","light-blob",&blob]);
         git(p,&["tag","-a","annotated",&tip,"-m","unsigned annotation"]);
         let annotated=text_git(p,&["rev-parse","refs/tags/annotated"]);
+        git(p,&["tag","-a","redacted",&tip,"-m","token=fixture-secret-body"]);
+        git(p,&["tag","-a","long-annotation",&tip,"-m",&"x".repeat(700)]);
         // Actual stored objects with synthetic armor, not valid signatures.
         // A lightweight reference to a signed-looking commit must never
         // promote that commit's envelope into a tag signature.
@@ -55,6 +57,7 @@ fn tag_signature_scope_gd081_actual_lightweight_annotation_target_and_stale_both
             assert_eq!(v.query.as_ref(),Some(&q));
             assert_eq!((v.target_oid.as_str(),v.target_type.as_str()),(expected,kind));
             assert!(v.target_hash_verified&&!v.has_tag_object&&v.tag_metadata.is_none()&&!v.verifier_executed);
+            assert!(!v.annotation_observed&&v.annotation_excerpt.is_empty()&&!v.annotation_redacted&&!v.annotation_truncated);
         }
         for (name,tag,target,state) in [("annotated",annotated.as_str(),tip.as_str(),"unsigned"),("annotated-signed",signed_tag.as_str(),base.as_str(),"unverified")]{
             let q=select(name);
@@ -65,8 +68,13 @@ fn tag_signature_scope_gd081_actual_lightweight_annotation_target_and_stale_both
             assert_eq!(v.target_oid,target);assert_eq!(v.target_type,"commit");
             let meta=v.tag_metadata.as_ref().unwrap();assert_eq!(meta.oid,tag);assert_eq!(meta.target_oid,target);
             assert_eq!(meta.verification_state,state);assert!(meta.object_hash_verified&&!meta.helper_executed);
+            assert!(v.annotation_observed&&!v.annotation_redacted&&!v.annotation_truncated);assert_eq!(v.annotation_excerpt,if name=="annotated"{"unsigned annotation"}else{"fixture"});
             assert!(!v.encode_to_vec().windows(b"synthetic-only".len()).any(|w|w==b"synthetic-only"));
         }
+        let Reply::TagSignatureReview(redacted)=c.call(Action::TagSignatureReview(select("redacted")))else{panic!("redacted annotation")};
+        assert!(redacted.annotation_observed&&redacted.annotation_redacted&&!redacted.annotation_truncated&&redacted.annotation_excerpt.is_empty());assert!(!redacted.encode_to_vec().windows(b"fixture-secret-body".len()).any(|w|w==b"fixture-secret-body"));
+        let Reply::TagSignatureReview(long)=c.call(Action::TagSignatureReview(select("long-annotation")))else{panic!("long annotation")};
+        assert!(long.annotation_observed&&!long.annotation_redacted&&long.annotation_truncated);assert_eq!(long.annotation_excerpt,"x".repeat(512));
         let original=select("light");
         let mut edited=original.clone();edited.expected_type="tag".into();
         assert!(matches!(c.call(Action::TagSignatureReview(edited)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));

@@ -17,7 +17,7 @@ fn fixed_attributes_and_object_metadata_dual_format(){
         let tag=String::from_utf8(git(dir,&["rev-parse","refs/tags/v1"])).unwrap().trim().to_owned();
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
         let a=|path:&str|Action::CommitAttributes(CommitAttributesQuery{tree_id:repo.tree_id.clone(),oid:head.clone(),path_key:path.as_bytes().to_vec()});
-        let o=|id:&str|Action::ObjectMetadata(ObjectMetadataQuery{tree_id:repo.tree_id.clone(),oid:id.into()});
+        let o=|id:&str|Action::ObjectMetadata(ObjectMetadataQuery{tree_id:repo.tree_id.clone(),oid:id.into(),..Default::default()});
         let Reply::CommitAttributes(found)=c.call(a(file)) else{panic!("attributes")};
         assert_eq!(found.blob_oid,blob);assert!(found.attributes.iter().any(|r|r.name=="diff"&&r.value=="fixture"));
         assert!(found.attributes.iter().any(|r|r.name=="text"&&r.value=="set"));assert!(found.attributes.iter().any(|r|r.name=="secret"&&r.masked&&!r.value.contains("hidden")));

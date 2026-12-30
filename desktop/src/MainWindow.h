@@ -175,6 +175,7 @@ private:
     QPushButton *structureRetry_=nullptr;
     void requestRepositoryStructure(bool include,const QByteArray &key = {},bool trusted = false);
     void showRepositoryStructure(const gitdock::v1::RepositoryStructure &,const gitdock::v1::RepositoryStructureQuery &);
+    void showReferenceLookupResult(const gitdock::v1::RefLookupResult &);
     void buildObjectQueryPage();
     void openObjectQueryPage();
     void clearObjectQueryPage();
@@ -598,6 +599,7 @@ private:
     std::optional<FilePreviewModel::Anchor> previewAnchor_;
     bool previewRelayout_=false;
     std::optional<gitdock::v1::StagedFile> previewMetadataChange_;
+    std::optional<gitdock::v1::PreviewObjectScope> previewMetadataScope_;
     QWidget *previewMetadataPanel_=nullptr;
     QLabel *previewFileStats_=nullptr,*previewListSummary_=nullptr,*previewAnchorNotice_=nullptr;
     QLabel *previewOldMetadata_=nullptr,*previewNewMetadata_=nullptr;
@@ -607,6 +609,17 @@ private:
     QStackedWidget *pages_ = nullptr;
     QWidget *recentPage_ = nullptr, *historyPage_ = nullptr, *workspacePage_ = nullptr, *previewPage_ = nullptr;
     QWidget *worktreePage_ = nullptr, *recoveryPage_ = nullptr;
+    void buildUnbornGuidePage();
+    bool unbornGuideEligible() const;
+    void showUnbornGuide();
+    void updateUnbornGuide();
+    QWidget *unbornGuidePage_=nullptr;
+    QLabel *unbornGuideContext_=nullptr,*unbornGuideSummary_=nullptr;
+    QTableWidget *unbornGuideRows_=nullptr;
+    QPushButton *historyUnbornGuide_=nullptr,*unbornGuideRead_=nullptr,*unbornGuideRefresh_=nullptr,*unbornGuideIgnore_=nullptr,*unbornGuideWorkspace_=nullptr;
+    bool unbornGuideObserved_=false,unbornGuideAutoPending_=false;
+    std::string unbornGuideShownSnapshot_;
+
     WorktreePreviewPane *worktreePane_ = nullptr;
     QPushButton *worktreeOpen_ = nullptr, *worktreeBack_ = nullptr, *inventoryRefresh_ = nullptr;
     QPushButton *untrackedOpen_ = nullptr;

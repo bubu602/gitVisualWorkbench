@@ -843,6 +843,39 @@ fn history_detail_and_stale_context_preserve_repo() {
 }
 
 #[test]
+fn ordinary_unborn_guide_inputs_and_external_first_commit_orphan_both_formats(){
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        std::fs::write(dir.join("README.md"),b"actual documentation\n").unwrap();
+        std::fs::write(dir.join("application.yml"),b"number: 17\n").unwrap();
+        std::fs::write(dir.join("local.properties"),b"untracked fixture\n").unwrap();
+        git(dir,&["add","--","README.md","application.yml"]);
+        let before=snapshot(dir);let mut c=Client::new();c.hello();
+        let Reply::Repository(unborn)=c.open(dir,true)else{panic!("ordinary unborn Open")};
+        assert!(!unborn.bare&&!unborn.shallow&&!unborn.branches_truncated&&unborn.sequence.is_empty());
+        assert_eq!(unborn.head_ref,"refs/heads/main");assert!(unborn.head_oid.is_empty()&&unborn.branches.is_empty());assert_eq!(unborn.git_dir,unborn.common_dir);assert_eq!(unborn.object_format,format);
+        let history=|tree:&str,scope:&str|Action::History(History{tree_id:tree.into(),scope:scope.into(),offset:0,limit:30,index_id:0});
+        let staged=|tree:&str|Action::Staged(StagedQuery{tree_id:tree.into()});
+        let Reply::History(h)=c.call(history(&unborn.tree_id,""))else{panic!("actual unborn history")};assert!(h.revisions.is_empty()&&!h.has_more);assert_eq!(h.next_offset,0);assert_eq!(h.tree_id,unborn.tree_id);
+        let Reply::Staged(v)=c.call(staged(&unborn.tree_id))else{panic!("actual unborn staged")};
+        assert!(v.head_oid.is_empty()&&v.snapshot_id.len()==64);assert_eq!(v.files.len(),2);assert!(v.files.iter().any(|f|f.path_key==b"README.md")&&v.files.iter().any(|f|f.path_key==b"application.yml"));assert_unchanged(&before,dir);
+        // External fixture first commit, old selected staged scope must
+        // reject rather than present another unborn proof.
+        git(dir,&["commit","-qm","external first"]);let tip=oid(dir);let external=snapshot(dir);
+        assert!(matches!(c.call(staged(&unborn.tree_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let Reply::Repository(born)=c.open(dir,true)else{panic!("fresh actual born Open")};assert_eq!(born.head_oid,tip);
+        let Reply::History(h)=c.call(history(&born.tree_id,""))else{panic!("actual born history")};assert_eq!(h.revisions.len(),1);assert_eq!(h.revisions[0].oid,tip);assert_unchanged(&external,dir);
+        // HEAD may instead be unborn while another local branch already
+        // retains history. Actual Open exposes the distinction explicitly.
+        git(dir,&["switch","--orphan","fresh"]);let orphan_source=snapshot(dir);
+        let Reply::Repository(orphan)=c.open(dir,true)else{panic!("actual orphan Open")};
+        assert!(orphan.head_oid.is_empty()&&!orphan.branches.is_empty());assert_eq!(orphan.head_ref,"refs/heads/fresh");assert!(orphan.branches.iter().any(|b|b.name=="refs/heads/main"&&b.oid==tip));
+        let Reply::History(current)=c.call(history(&orphan.tree_id,""))else{panic!("orphan HEAD history")};assert!(current.revisions.is_empty()&&!current.has_more);
+        let Reply::History(all)=c.call(history(&orphan.tree_id,"*"))else{panic!("actual other branch history")};assert_eq!(all.revisions.len(),1);assert_eq!(all.revisions[0].oid,tip);assert_unchanged(&orphan_source,dir);c.close_cleanly();
+    }
+}
+
+#[test]
 fn unborn_and_large_blob_degrade() {
     let d=fixture();let dir=d.path();let mut c=Client::new();c.hello();
     let Reply::Repository(empty)=c.open(dir,true) else {panic!("open unborn failed")};
@@ -2943,12 +2976,17 @@ fn explicit_selected_direct_identity_pair_and_separate_native_author_committer_b
         assert_eq!(v.tree_id,repo.tree_id);assert!(v.direct_scope_observed&&!v.effective_available);
         assert_eq!(v.name_state,DirectIdentityField::DirectIdentityValid as i32);assert_eq!(v.email_state,DirectIdentityField::DirectIdentityValid as i32);
         assert_eq!((v.name_count,v.email_count),(1,1));assert_eq!(v.local_name,"Fixture Original");assert_eq!(v.local_email,"fixture-original@example.invalid");
-        assert_eq!(v.signing_state,DirectIdentitySigning::False as i32);assert!(v.native_check_attempted&&v.native_author_verified&&v.native_committer_verified);
+        assert_eq!(v.signing_state,DirectIdentitySigning::False as i32);
+        assert!(v.native_check_attempted&&v.native_author_verified&&v.native_committer_verified,
+            "isolated literal identity native stages ({format}): {:?}",v.native_observations);
+        assert_eq!(v.native_observations.iter().map(|o|o.stage.as_str()).collect::<Vec<_>>(),["init","author","committer"]);
+        assert!(v.native_observations.iter().all(|o|o.exit_observed&&o.exit_status==0&&o.stderr_bytes==0));
+        assert_eq!(v.native_observations[0].stdout_bytes,0);assert!(v.native_observations[1..].iter().all(|o|o.stdout_bytes>0));
         assert_unchanged(&before,dir);
         let Reply::IdentityLocalDraftRead(again)=c.call(q())else{panic!("fresh actual direct pair")};assert_eq!(again,v);assert_unchanged(&before,dir);
         git(dir,&["config","--local","--add","user.email","private-duplicate@example.invalid"]);
         let duplicate=snapshot(dir);let Reply::IdentityLocalDraftRead(ambiguous)=c.call(q())else{panic!("ambiguous actual direct email")};
-        assert_eq!(ambiguous.email_state,DirectIdentityField::DirectIdentityAmbiguous as i32);assert_eq!(ambiguous.email_count,2);assert!(ambiguous.local_email.is_empty()&&!ambiguous.native_check_attempted&&!ambiguous.native_author_verified&&!ambiguous.native_committer_verified);
+        assert_eq!(ambiguous.email_state,DirectIdentityField::DirectIdentityAmbiguous as i32);assert_eq!(ambiguous.email_count,2);assert!(ambiguous.local_email.is_empty()&&!ambiguous.native_check_attempted&&!ambiguous.native_author_verified&&!ambiguous.native_committer_verified&&ambiguous.native_observations.is_empty());
         assert!(!ambiguous.encode_to_vec().windows(b"private-duplicate@example.invalid".len()).any(|v|v==b"private-duplicate@example.invalid"));assert_unchanged(&duplicate,dir);
         git(dir,&["config","--local","--unset-all","user.email"]);
         let missing_before=snapshot(dir);let Reply::IdentityLocalDraftRead(missing)=c.call(q())else{panic!("actual missing email")};
@@ -2961,3 +2999,6 @@ fn explicit_selected_direct_identity_pair_and_separate_native_author_committer_b
         c.close_cleanly();
     }
 }
+
+#[path = "protocol/preview_metadata_scope.rs"]
+mod preview_metadata_scope;

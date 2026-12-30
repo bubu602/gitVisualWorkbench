@@ -67,3 +67,35 @@ fn external_reset_readback_unknown_on_unverified_and_retires_plan(){
         assert_eq!(after,snapshot(p));assert!(file.exists());c.close_cleanly();
     }
 }
+
+// The UI cancellation intentionally submits no new IPC. Exercise the exact
+// positive/negative private-only action exposed after a durable receipt, and
+// prove its archive remains independently readable even if confirmation is
+// withheld or a later submitted lease is invalid.
+#[test]
+fn durable_backup_retained_across_private_rehearsal_confirmation_both_formats(){
+    use gitdock_core::pb::{BackupInspectQuery,DurableBackupRestoreQuery};
+    for fmt in ["sha1","sha256"]{
+        let (source,head,target)=fixture_data(fmt);let p=source.path();let before=snapshot(p);
+        let backup=TempDir::new().unwrap();let file=backup.path().join("before.gda");
+        let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:executable().to_str().unwrap().into()})),Reply::Hello(_)));
+        let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
+        let q=prior(&mut c,&repo,&head,&target,&file);
+        let archive=std::fs::read(&file).unwrap();assert!(archive.starts_with(b"GDBA"));assert_eq!(before,snapshot(p));
+        let inspect=BackupInspectQuery{tree_id:repo.tree_id.clone(),archive_path:file.to_str().unwrap().into(),explicitly_selected:true};
+        let Reply::BackupInspect(checked)=c.call(Action::BackupInspect(inspect.clone()))else{panic!("retained archive inspect")};
+        let restore=DurableBackupRestoreQuery{backup:Some(inspect),expected_manifest_digest:checked.manifest_digest};
+        let Reply::DurableBackupRestore(reopened)=c.call(Action::DurableBackupRestore(restore.clone()))else{panic!("archive independent reopen")};
+        assert!(reopened.raw_index_verified&&reopened.logical_restore_verified);assert_eq!(reopened.head_oid,head);assert_eq!(reopened.manifest_digest,q.manifest_digest);
+        let rehearsal=ResetRehearsalQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),target_oid:target.clone(),rehearse:true,expected_lease:q.expected_lease.clone()};
+        assert!(matches!(c.call(Action::ResetRehearsal(ResetRehearsalQuery{expected_lease:"0".repeat(64),..rehearsal.clone()})),Reply::Failure(_)));
+        assert_eq!(before,snapshot(p));assert_eq!(archive,std::fs::read(&file).unwrap());
+        let reply=c.call(Action::ResetRehearsal(rehearsal));
+        let Reply::ResetRehearsal(confirmed)=reply else{panic!("explicit private rehearsal refused: {reply:?}")};
+        assert!(confirmed.archive_verified&&confirmed.independent_restore_verified&&confirmed.private_reset_verified&&confirmed.second_restore_verified);
+        assert_eq!(confirmed.lease,q.expected_lease);assert_eq!(before,snapshot(p));assert_eq!(archive,std::fs::read(&file).unwrap());
+        let Reply::DurableBackupRestore(reopened)=c.call(Action::DurableBackupRestore(restore))else{panic!("archive retained after rehearsal")};
+        assert!(reopened.raw_index_verified&&reopened.logical_restore_verified);assert_eq!(reopened.manifest_digest,q.manifest_digest);assert_eq!(before,snapshot(p));assert_eq!(archive,std::fs::read(&file).unwrap());
+        c.close_cleanly();
+    }
+}

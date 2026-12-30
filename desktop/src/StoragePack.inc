@@ -144,27 +144,37 @@ void MainWindow::showStorageIndex(const gitdock::v1::StorageIndexResult &index,c
         auto *close=button(tr("关闭并重新选择输入"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);d.exec();return;
     }
     const bool valid=bound&&verified&&!data.isEmpty()&&data.size()<=storageIndexLimit&&maintenanceDigest(data)==qs(index.index_sha256())&&maintenanceDigest(pack)==qs(index.pack_sha256())&&fullStorageOid(qs(index.pack_id()),repo_.object_format()=="sha256"?64:40);
-    QDialog dialog(this);dialog.setWindowTitle(tr("创建包索引（本地）"));dialog.resize(870,460);auto *l=column(&dialog);
-    l->addWidget(label(tr("存储与传输 / GD-138"),"section"));l->addWidget(label(tr("包标识：%1；校验对象：%2").arg(qs(index.pack_id())).arg(index.objects())));
-    l->addWidget(label(tr("输入包 SHA-256：%1").arg(qs(index.pack_sha256()))));l->addWidget(label(tr("严格校验并在私有目标建立索引；未导入当前对象库。")));
+    QDialog dialog(this);dialog.setWindowTitle(tr("创建包索引（本地）"));dialog.resize(1020,650);auto *outer=column(&dialog,14);
+    outer->addWidget(label(tr("存储与传输 / GD-138"),"section"));auto *body=new QHBoxLayout;outer->addLayout(body,1);
+    auto *left=new QWidget;left->setMinimumWidth(335);left->setMaximumWidth(420);body->addWidget(left,2);auto *l=column(left,10);l->setSpacing(8);
+    l->addWidget(label(tr("操作设置"),"section"));l->addWidget(label(tr("已读取的输入包快照 SHA-256")));
+    auto *inputDigest=new QPlainTextEdit(qs(index.pack_sha256()));inputDigest->setObjectName("storageIndexExactInputSha");inputDigest->setReadOnly(true);inputDigest->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);inputDigest->setToolTip(inputDigest->toPlainText());inputDigest->setAccessibleName(tr("输入包字节快照完整 SHA-256（可复制）"));inputDigest->setFixedHeight(inputDigest->fontMetrics().lineSpacing()*3+16);l->addWidget(inputDigest);
+    l->addWidget(label(tr("严格校验并在私有目标建立索引；未导入当前对象库。")));
+    auto *right=new QWidget;right->setMinimumWidth(460);body->addWidget(right,3);auto *r=column(right,10);r->setSpacing(8);r->addWidget(label(tr("索引计划"),"section"));
+    r->addWidget(label(tr("实际包标识")));auto *identity=new QPlainTextEdit(valid?qs(index.pack_id()):QString());identity->setObjectName("storageIndexExactPackId");identity->setReadOnly(true);identity->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);identity->setToolTip(identity->toPlainText());identity->setFixedHeight(identity->fontMetrics().lineSpacing()*3+16);r->addWidget(identity);
+    auto *preview=new QTableWidget(3,3);preview->setObjectName("storageIndexVerifiedPreview");preview->setEditTriggers(QAbstractItemView::NoEditTriggers);preview->setHorizontalHeaderLabels({tr("项目"),tr("实际值"),tr("状态")});reviewPathTable(preview);preview->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);preview->setSelectionBehavior(QAbstractItemView::SelectRows);r->addWidget(preview,1);
+    const QStringList items{tr("输入包快照"),tr("索引候选"),tr("严格校验对象")};const QStringList values{QString::number(pack.size())+" B",QString::number(data.size())+" B",QString::number(index.objects())};const QStringList details{qs(index.pack_sha256()),qs(index.index_sha256()),qs(index.pack_id())};
+    for(int row=0;row<3;++row){preview->setItem(row,0,new QTableWidgetItem(items[row]));preview->setItem(row,1,new QTableWidgetItem(valid?values[row]:QString("—")));auto *state=new QTableWidgetItem(valid?tr("已核验"):tr("未核实"));state->setToolTip(valid?details[row]:tr("不可依赖"));preview->setItem(row,2,state);}
+    preview->ensurePolished();preview->setMinimumHeight(preview->horizontalHeader()->sizeHint().height()+3*preview->verticalHeader()->defaultSectionSize()+2*preview->frameWidth()+8);
+    auto *copy=button(tr("复制完整所选校验标识"));copy->setObjectName("storageIndexCopyEvidence");copy->setEnabled(false);r->addWidget(copy);connect(preview,&QTableWidget::itemSelectionChanged,&dialog,[&]{copy->setEnabled(valid&&preview->currentRow()>=0);});connect(copy,&QPushButton::clicked,&dialog,[&]{if(valid&&preview->currentRow()>=0)QApplication::clipboard()->setText(details.at(preview->currentRow()));});
     auto *dir=new QLineEdit;dir->setObjectName("storageIndexDirectory");l->addWidget(label(tr("输出目录")));l->addWidget(dir);
     auto *browse=button(tr("选择目录…"));l->addWidget(browse);connect(browse,&QPushButton::clicked,&dialog,[&]{auto s=QFileDialog::getExistingDirectory(&dialog,tr("选择本机索引输出目录"));if(!s.isEmpty())dir->setText(s);});
     auto *id=new QLineEdit("export");id->setObjectName("storageIndexId");l->addWidget(label(tr("文件前缀")));l->addWidget(id);
-    auto *status=label(valid?tr("索引及输入摘要已校验；尚未输出。"):tr("索引摘要不一致，禁止输出。"));status->setObjectName("storageIndexStatus");l->addWidget(status);
-    auto *write=button(tr("保存 .idx（新文件）"));write->setObjectName("storageIndexWrite");write->setEnabled(valid);l->addWidget(write);
+    auto *status=label(valid?tr("索引及输入摘要已校验；尚未输出。"):tr("索引摘要不一致，禁止输出。"));status->setObjectName("storageIndexStatus");r->addWidget(status);
+    auto *actions=new QHBoxLayout;actions->addStretch();outer->addLayout(actions);auto *write=button(tr("保存 .idx（新文件）"),true);write->setObjectName("storageIndexWrite");write->setEnabled(valid);
 #ifdef Q_OS_LINUX
     const bool ready=valid&&index.export_plan_id().size()==32;const auto gen=generation_;
-    auto *consent=new QCheckBox(tr("明确同意仅保存与已核验输入包快照匹配的新索引；不导入、不覆盖"));consent->setObjectName("storageIndexConsent");l->addWidget(consent);
+    auto *consent=new QCheckBox(tr("明确同意保存匹配的新索引"));consent->setObjectName("storageIndexConsent");l->addWidget(consent);l->addWidget(label(tr("仅匹配已核验输入包快照；不导入、不覆盖。")));l->addStretch();
     auto update=[&]{write->setEnabled(ready&&consent->isChecked()&&!dir->text().isEmpty()&&QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$").match(id->text()).hasMatch());};connect(dir,&QLineEdit::textChanged,&dialog,[&]{consent->setChecked(false);update();});connect(id,&QLineEdit::textChanged,&dialog,[&]{consent->setChecked(false);update();});connect(consent,&QCheckBox::toggled,&dialog,[&]{update();});update();
     status->setText(ready?tr("严格输入快照及索引摘要已核验；另行授权本机持久化输出，不导入当前对象库。") : tr("无法取得安全新文件输出计划；不公布索引。"));
-    connect(write,&QPushButton::clicked,&dialog,[&]{if(write->isEnabled())dialog.accept();});auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    connect(write,&QPushButton::clicked,&dialog,[&]{if(write->isEnabled())dialog.accept();});auto *close=button(tr("关闭"));actions->addWidget(close);actions->addWidget(write);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()==QDialog::Accepted&&ready&&consent->isChecked()&&write->isEnabled()&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==index.tree_id()&&pages_->currentWidget()==historyPage_){gitdock::v1::Request q;auto *v=q.mutable_storage_pack_publish();v->set_tree_id(index.tree_id());v->set_export_plan_id(index.export_plan_id());v->set_pack_id(index.pack_id());v->set_destination_directory(utf8(dir->text()));v->set_file_id(utf8(id->text()));v->set_explicitly_publish_local(true);v->set_publish_index(true);v->set_expected_pack_sha256(index.pack_sha256());v->set_expected_index_sha256(index.index_sha256());v->set_expected_pack_bytes(0);v->set_expected_index_bytes(data.size());queue({Kind::StoragePackPublish,std::move(q)});}
     else if(ready&&!active_&&generation_==gen)retireScopedReadReceipt(requestId);
 #else
     Q_UNUSED(requestId);
     connect(write,&QPushButton::clicked,&dialog,[&]{if(!valid||!hasRepo_||repo_.tree_id()!=index.tree_id())return;
         status->setText(publishMaintenanceFile(dir->text(),id->text(),"gitdock-pack-","-"+qs(index.pack_id())+".idx",data,{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())},storageIndexLimit).message);});
-    auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
+    auto *close=button(tr("关闭"));actions->addWidget(close);actions->addWidget(write);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
 #endif
 }
 void MainWindow::showStorageUnpack(const gitdock::v1::StorageUnpackResult &preview,const gitdock::v1::StoragePackInput &input){

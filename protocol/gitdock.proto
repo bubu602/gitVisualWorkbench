@@ -482,6 +482,10 @@ message TagSignatureReview {
   TagSignatureReviewQuery query = 1; bool has_tag_object = 2;
   string target_oid = 3; string target_type = 4; bool target_hash_verified = 5;
   SignatureMetadata tag_metadata = 6; bool verifier_executed = 7;
+  // Bounded redacted display excerpt from the independently hash-verified tag
+  // object body only. Never returns signature armor, tagger address or raw bytes.
+  bool annotation_observed = 8; string annotation_excerpt = 9;
+  bool annotation_redacted = 10; bool annotation_truncated = 11;
 }
 message VersionQuery { string tree_id = 1; string oid = 2; bool annotated_only = 3; bool force_long = 4; }
 message VersionDescription { string tree_id = 1; string oid = 2; string description = 3; string abbreviation = 4; string tag = 5; uint32 distance = 6; bool annotated_only = 7; bool force_long = 8; }
@@ -1015,6 +1019,11 @@ message IdentityLocalDraftReadResult {
  string local_name=5; string local_email=6; uint32 name_count=7; uint32 email_count=8;
  DirectIdentitySigning signing_state=9; uint32 include_count=10; bool native_check_attempted=11;
  bool native_author_verified=12; bool native_committer_verified=13; bool effective_available=14;
+ // Bounded native process observations only; never output bytes, paths or identities.
+ repeated IdentityNativeObservation native_observations=15;
+}
+message IdentityNativeObservation {
+ string stage=1; bool exit_observed=2; int32 exit_status=3; uint32 stdout_bytes=4; uint32 stderr_bytes=5;
 }
 message IdentityVariableQuery { string tree_id=1; }
 message IdentityVariableResult { string tree_id=1; string status=2; uint32 name_count=3; uint32 email_count=4; bool include_present=5; bool effective_available=6; string display_name=7; bool email_configured=8; bool native_local_check=9; }
@@ -1060,8 +1069,13 @@ message ReplacementPrivateQuery { string tree_id=1; string original_oid=2; strin
 message ReplacementPrivateResult { ReplacementPrivateQuery selection=1; string original_type=2; string replacement_type=3; string original_raw_sha256=4; string replacement_raw_sha256=5; uint64 original_bytes=6; uint64 replacement_bytes=7; uint32 existing_mapping_count=8; string occupied_target_oid=9; bool cycle_risk=10; string status=11; string private_ref=12; string private_ref_target=13; string source_snapshot_sha256=14; bool source_unchanged=15; bool original_objects_verified=16; bool private_native_ref_verified=17; bool source_execution_allowed=18; }
 message CommitNoteQuery { string tree_id = 1; string oid = 2; }
 message CommitNote { string tree_id = 1; string oid = 2; string notes_tip = 3; string blob_oid = 4; string text = 5; bool masked = 6; }
-message ObjectMetadataQuery { string tree_id = 1; string oid = 2; }
-message ObjectMetadata { string tree_id = 1; string oid = 2; string object_type = 3; uint64 size = 4; }
+// Optional exact metadata-only GD025 comparison side. Other object metadata
+// requests retain their existing generic immutable-object scope.
+message PreviewObjectScope {
+  string snapshot_id=1; string target_oid=2; string base_oid=3; bytes path_key=4; bool newer=5;
+}
+message ObjectMetadataQuery { string tree_id = 1; string oid = 2; PreviewObjectScope preview=3; }
+message ObjectMetadata { string tree_id = 1; string oid = 2; string object_type = 3; uint64 size = 4; PreviewObjectScope preview=5; }
 
 message BisectDraftQuery { string tree_id = 1; string good_oid = 2; string bad_oid = 3; repeated string skipped_oids = 4; bool explicitly_review_save_scope = 5; }
 message BisectDraft { string tree_id = 1; string good_oid = 2; string bad_oid = 3; string candidate_oid = 4; uint32 count = 5; bool linear = 6; repeated string range_oids = 7; repeated string skipped_oids = 8; repeated string possible_oids = 9; bool ambiguous = 10;

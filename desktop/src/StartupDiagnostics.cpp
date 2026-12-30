@@ -1,4 +1,9 @@
 #include "MainWindow.h"
+#include <QApplication>
+#include <QClipboard>
+#include <QPlainTextEdit>
+#include <QColor>
+#include <QTextOption>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLineEdit>
@@ -160,29 +165,73 @@ void MainWindow::showMaintenanceRegistration(const gitdock::v1::MaintenanceRegis
 }
 
 void MainWindow::showBatchCheck(){
-    QDialog dialog(this);dialog.setWindowTitle(tr("批量检查仓库"));auto *v=new QVBoxLayout(&dialog);
-    v->addWidget(plain(tr("勾选您信任的最近仓库。每个仓库使用独立只读核心；受支持的直接仓库读取有界原始工作区、暂存与未跟踪计数。不读取全局注册配置，不执行 for-each-repo 或维护任务；其他安全条件显示未知。")));
+    QDialog dialog(this);dialog.setObjectName("batchRepositoryDialog");dialog.setWindowTitle(tr("批量检查仓库"));auto *v=new QVBoxLayout(&dialog);v->setContentsMargins(16,16,16,16);v->setSpacing(10);
+    auto *heading=plain(tr("批量检查 · 仅选定仓库"));heading->setObjectName("title");v->addWidget(heading);
+    auto *split=new QSplitter(Qt::Horizontal,&dialog);split->setObjectName("batchRepositorySplit");split->setChildrenCollapsible(false);v->addWidget(split,1);
+    auto *left=new QWidget(split);auto *conditions=new QVBoxLayout(left);conditions->setContentsMargins(8,6,8,6);conditions->setSpacing(8);left->setMinimumWidth(250);
+    auto *conditionTitle=plain(tr("查询条件"));conditionTitle->setObjectName("section");conditions->addWidget(conditionTitle);
+    conditions->addWidget(plain(tr("目录来源：最近仓库（显式勾选）")));
     const QString executable=handshaken_?observedGitPath_:QString();
-    auto *gitLabel=plain(executable.isEmpty()?tr("尚无通过握手的 Git。请先打开可信仓库。"):tr("使用已验证 Git：%1").arg(executable));v->addWidget(gitLabel);
-    auto *table=new QTableWidget(0,5);table->setObjectName("batchRepositoryResults");table->setHorizontalHeaderLabels({tr("选定目录"),tr("分支"),tr("工作区 / 暂存摘要"),tr("结果"),tr("耗时 ms")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);v->addWidget(table,1);
-    QStringList paths;for(int i=0;i<recents_->rowCount()&&paths.size()<20;++i){const auto path=recents_->item(i,0)->data(Qt::UserRole).toString();if(path.isEmpty()||paths.contains(path))continue;paths.append(path);const int row=table->rowCount();table->insertRow(row);auto *pick=new QTableWidgetItem(path);pick->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable|Qt::ItemIsUserCheckable);pick->setCheckState(Qt::Unchecked);table->setItem(row,0,pick);for(int col=1;col<5;++col)table->setItem(row,col,new QTableWidgetItem(tr("未检查")));}
-    auto *keepGoing=new QCheckBox(tr("出错后继续"));v->addWidget(keepGoing);auto *actions=new QHBoxLayout;v->addLayout(actions);
-    auto *run=new QPushButton(tr("确认信任并检查选定仓库"));run->setAutoDefault(false);auto *cancel=new QPushButton(tr("取消 / 关闭"));cancel->setAutoDefault(false);actions->addWidget(run);actions->addWidget(cancel);
-    auto *status=plain(tr("请选择仓库。"));v->addWidget(status);
-    auto *raw=new QPushButton(tr("原始输出（已脱敏）"));raw->setObjectName("batchRepositoryRaw");raw->setEnabled(false);v->addWidget(raw);
-    connect(table,&QTableWidget::currentCellChanged,&dialog,[&](int row,int,int,int){raw->setEnabled(row>=0&&!table->item(row,3)->data(Qt::UserRole).toString().isEmpty());});
-    connect(raw,&QPushButton::clicked,&dialog,[&]{const int row=table->currentRow();if(row<0)return;const auto content=table->item(row,3)->data(Qt::UserRole).toString();if(content.isEmpty())return;QMessageBox receipt(QMessageBox::Information,tr("原任务脱敏输出"),content,QMessageBox::Close,&dialog);receipt.setTextFormat(Qt::PlainText);receipt.exec();});
+    conditions->addWidget(plain(executable.isEmpty()?tr("尚无通过握手的 Git。请先打开可信仓库。"):tr("使用已验证 Git")));
+    auto *gitField=new QLineEdit(left);gitField->setObjectName("batchRepositoryExecutable");gitField->setReadOnly(true);gitField->setText(executable);gitField->setAccessibleDescription(executable);gitField->setToolTip(executable.toHtmlEscaped());gitField->setCursorPosition(0);gitField->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);conditions->addWidget(gitField);
+    auto *keepGoing=new QCheckBox(tr("出错后继续"));keepGoing->setObjectName("batchRepositoryContinue");conditions->addWidget(keepGoing);
+    auto *checkedCount=plain(tr("已勾选 0 个仓库"));checkedCount->setObjectName("batchRepositoryCheckedCount");conditions->addWidget(checkedCount);
+    auto *hint=plain(tr("每个目录使用独立只读核心；支持时读取有界原始状态。未读取全局注册配置，不运行 for-each-repo 或维护任务。"));hint->setObjectName("info");conditions->addWidget(hint);
+    auto *selectedTitle=plain(tr("高亮目录 · 精确路径"));selectedTitle->setObjectName("section");conditions->addWidget(selectedTitle);
+    // Highlighting is inspection only and never checks the row. Native Open
+    // still consumes the original exact path held in the immutable path list.
+    auto *selectedPath=new QPlainTextEdit(left);selectedPath->setObjectName("batchRepositorySelectedPath");selectedPath->setReadOnly(true);selectedPath->setMaximumHeight(92);selectedPath->setMinimumHeight(72);selectedPath->setPlaceholderText(tr("选择结果行查看完整目录"));selectedPath->setWordWrapMode(QTextOption::WrapAnywhere);conditions->addWidget(selectedPath);
+    auto *copyPath=new QPushButton(tr("复制完整目录"));copyPath->setObjectName("batchRepositoryCopyPath");copyPath->setAutoDefault(false);copyPath->setEnabled(false);conditions->addWidget(copyPath);conditions->addStretch();
+    split->addWidget(left);
+    auto *right=new QWidget(split);auto *results=new QVBoxLayout(right);results->setContentsMargins(8,6,8,6);results->setSpacing(8);right->setMinimumWidth(620);
+    auto *resultTitle=plain(tr("检查结果"));resultTitle->setObjectName("section");results->addWidget(resultTitle);
+    auto *table=new QTableWidget(0,5,right);table->setObjectName("batchRepositoryResults");table->setHorizontalHeaderLabels({tr("仓库 / 选定目录"),tr("分支"),tr("工作区 / 暂存摘要"),tr("结果"),tr("耗时 ms")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->setTextElideMode(Qt::ElideMiddle);table->setWordWrap(true);table->setShowGrid(false);table->verticalHeader()->hide();table->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    auto *header=table->horizontalHeader();header->setSectionResizeMode(0,QHeaderView::Interactive);header->setSectionResizeMode(1,QHeaderView::Interactive);header->setSectionResizeMode(2,QHeaderView::Stretch);header->setSectionResizeMode(3,QHeaderView::ResizeToContents);header->setSectionResizeMode(4,QHeaderView::ResizeToContents);table->setColumnWidth(0,190);table->setColumnWidth(1,135);
+    results->addWidget(table,1);
+    QStringList paths;for(int i=0;i<recents_->rowCount()&&paths.size()<20;++i){const auto path=recents_->item(i,0)->data(Qt::UserRole).toString();if(path.isEmpty()||paths.contains(path))continue;paths.append(path);}
+    QStringList displayNames;QList<QStringList> parts;for(const auto &path:paths)parts.append(QDir::fromNativeSeparators(path).split('/',Qt::SkipEmptyParts));
+    for(int i=0;i<paths.size();++i){
+        const auto &segments=parts[i];QString display=segments.isEmpty()?paths[i]:segments.last();
+        // A basename is concise; same-basename rows receive the shortest
+        // distinguishing parent suffix. Display is never a path authority.
+        for(int n=1;n<=segments.size();++n){
+            const auto suffix=segments.mid(segments.size()-n).join('/');bool unique=true;
+            for(int j=0;j<parts.size();++j)if(i!=j&&parts[j].size()>=n&&parts[j].mid(parts[j].size()-n).join('/')==suffix){unique=false;break;}
+            if(unique){if(n>1)display=segments.last()+tr(" · %1").arg(segments.mid(segments.size()-n,n-1).join('/'));break;}
+            if(n==segments.size())display+=tr(" · 目录 %1").arg(i+1);
+        }
+        display.replace('\r',QStringLiteral("\\r")).replace('\n',QStringLiteral("\\n")).replace('\t',QStringLiteral("\\t"));
+        // Keep even unusual normalized display collisions distinguishable.
+        while(displayNames.contains(display))display+=tr(" · 目录 %1").arg(i+1);
+        displayNames.append(display);
+        const int row=table->rowCount();table->insertRow(row);auto *pick=new QTableWidgetItem(display);pick->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable|Qt::ItemIsUserCheckable);pick->setCheckState(Qt::Unchecked);pick->setData(Qt::UserRole,paths[i]);pick->setData(Qt::AccessibleTextRole,paths[i]);pick->setToolTip(paths[i].toHtmlEscaped());table->setItem(row,0,pick);
+        for(int col=1;col<5;++col)table->setItem(row,col,new QTableWidgetItem(tr("未检查")));
+    }
+    auto *selectedSummary=plain(tr("尚未高亮结果行。"));selectedSummary->setObjectName("batchRepositorySelectedSummary");selectedSummary->setProperty("semanticInfo",true);results->addWidget(selectedSummary);
+    split->addWidget(right);split->setStretchFactor(0,0);split->setStretchFactor(1,1);split->setSizes({290,840});
+    auto *status=plain(tr("请选择仓库。"));status->setObjectName("batchRepositoryStatus");v->addWidget(status);
+    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *raw=new QPushButton(tr("原始输出（已脱敏）"));raw->setObjectName("batchRepositoryRaw");raw->setAutoDefault(false);raw->setEnabled(false);actions->addWidget(raw);actions->addStretch();
+    auto *cancel=new QPushButton(tr("取消 / 关闭"));cancel->setAutoDefault(false);actions->addWidget(cancel);
+    auto *run=new QPushButton(tr("确认信任并检查选定仓库"));run->setObjectName("batchRepositoryRun");run->setProperty("primary",true);run->setAutoDefault(false);actions->addWidget(run);
+    auto refreshSelected=[&]{const int row=table->currentRow();const bool valid=row>=0&&row<paths.size()&&table->item(row,0)&&table->item(row,0)->data(Qt::UserRole).toString()==paths[row];
+        selectedPath->setPlainText(valid?paths[row]:QString{});selectedPath->setAccessibleDescription(valid?paths[row]:QString{});copyPath->setEnabled(valid);raw->setEnabled(valid&&!table->item(row,3)->data(Qt::UserRole).toString().isEmpty());
+        selectedSummary->setText(valid?tr("分支：%1\n工作区 / 暂存：%2\n结果：%3 · 耗时 ms：%4").arg(table->item(row,1)->text(),table->item(row,2)->text(),table->item(row,3)->text(),table->item(row,4)->text()):tr("尚未高亮结果行。"));
+    };
+    connect(table,&QTableWidget::currentCellChanged,&dialog,[&](int,int,int,int){refreshSelected();});
+    connect(copyPath,&QPushButton::clicked,&dialog,[&]{const int row=table->currentRow();if(row>=0&&row<paths.size()&&table->item(row,0)->data(Qt::UserRole).toString()==paths[row])QApplication::clipboard()->setText(paths[row]);});
+    connect(raw,&QPushButton::clicked,&dialog,[&]{const int row=table->currentRow();if(row<0||row>=paths.size())return;const auto content=table->item(row,3)->data(Qt::UserRole).toString();if(content.isEmpty())return;QMessageBox receipt(QMessageBox::Information,tr("原任务脱敏输出"),content,QMessageBox::Close,&dialog);receipt.setTextFormat(Qt::PlainText);receipt.exec();});
     std::unique_ptr<CoreClient> client;QTimer deadline;deadline.setSingleShot(true);QElapsedTimer elapsed;
     QVector<int> rows;int position=0,current=-1;bool running=false;quint64 epoch=0,requestId=0;
     gitdock::v1::Repository observed;
-    auto updateRun=[&]{bool checked=false;for(int i=0;i<table->rowCount();++i)checked|=table->item(i,0)->checkState()==Qt::Checked;run->setEnabled(!running&&!executable.isEmpty()&&checked);};
+    auto updateRun=[&]{int checked=0;for(int i=0;i<table->rowCount();++i)if(table->item(i,0)->checkState()==Qt::Checked)++checked;checkedCount->setText(tr("已勾选 %1 / %2 个仓库").arg(checked).arg(paths.size()));run->setEnabled(!running&&!executable.isEmpty()&&checked>0);};
     auto transfer=[&](gitdock::v1::Request &r){r.set_request_id(++requestId);r.set_generation(epoch);return client&&client->send(r);};
     std::function<void()> next;std::function<void(bool,const QString&)> finish;
     finish=[&](bool ok,const QString &result){
         if(!running||current<0)return;
         deadline.stop();table->item(current,3)->setText(result);table->item(current,4)->setText(QString::number(elapsed.elapsed()));
         table->item(current,3)->setData(Qt::UserRole,tr("结果：%1\n分支：%2\n观察：%3\n耗时 ms：%4").arg(result,table->item(current,1)->text(),table->item(current,2)->text(),table->item(current,4)->text()));
-        if(table->currentRow()==current)raw->setEnabled(true);
+        table->item(current,3)->setForeground(QColor(ok?"#164FEB":"#B54708"));
+        if(table->currentRow()==current)refreshSelected();
         current=-1;if(client)client->closeSession();
         if(!ok&&!keepGoing->isChecked())position=rows.size();
         const auto token=epoch;QTimer::singleShot(0,&dialog,[&,token]{if(running&&epoch==token)next();});
@@ -190,7 +239,7 @@ void MainWindow::showBatchCheck(){
     next=[&]{
         client.reset();
         if(position>=rows.size()){running=false;current=-1;table->setEnabled(true);keepGoing->setEnabled(true);status->setText(tr("检查结束。可重新选择失败项重试；未检查项保留原结果。"));updateRun();return;}
-        current=rows[position++];const auto path=paths[current];table->item(current,1)->setText(tr("未知"));table->item(current,2)->setText(tr("未知"));table->item(current,3)->setText(tr("检查中"));table->item(current,3)->setData(Qt::UserRole,QVariant());if(table->currentRow()==current)raw->setEnabled(false);table->item(current,4)->setText("—");elapsed.restart();observed.Clear();requestId=0;++epoch;
+        current=rows[position++];const auto path=paths[current];table->item(current,1)->setText(tr("未知"));table->item(current,2)->setText(tr("未知"));table->item(current,3)->setText(tr("检查中"));table->item(current,3)->setForeground(QColor("#53637F"));table->item(current,3)->setData(Qt::UserRole,QVariant());if(table->currentRow()==current)raw->setEnabled(false);table->item(current,4)->setText("—");elapsed.restart();observed.Clear();requestId=0;++epoch;
         if(!QFileInfo(path).isDir()||!QFileInfo(path).isAbsolute()){finish(false,tr("目录不可达"));return;}
         const auto canonical=batchCanonicalPath(path);
         if(canonical.isEmpty()){finish(false,tr("目录身份已变化或不可达"));return;}
@@ -238,6 +287,7 @@ void MainWindow::showBatchCheck(){
             if(client)client->closeSession();keepGoing->setEnabled(true);
             status->setText(tr("已更换选择；原查询失效，确认新选择后重新开始。已结算结果保留。"));
         }
+        if(item->row()==table->currentRow())refreshSelected();
         updateRun();
     });
     connect(run,&QPushButton::clicked,&dialog,[&]{
@@ -245,7 +295,7 @@ void MainWindow::showBatchCheck(){
         if(rows.isEmpty())return;position=0;running=true;keepGoing->setEnabled(false);run->setEnabled(false);status->setText(tr("仅查询选定目录。"));next();
     });
     connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
-    updateRun();dialog.resize(1060,530);dialog.exec();running=false;++epoch;deadline.stop();if(client)client->closeSession();client.reset();
+    updateRun();dialog.resize(1180,650);dialog.exec();running=false;++epoch;deadline.stop();table->disconnect(&dialog);copyPath->disconnect(&dialog);raw->disconnect(&dialog);if(client)client->closeSession();client.reset();
 }
 
 void MainWindow::openConfigDraft(){

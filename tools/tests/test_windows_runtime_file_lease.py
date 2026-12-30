@@ -45,6 +45,8 @@ class RuntimeFileLease(unittest.TestCase):
             report=Path(p)/"report.json"; self.assertNotEqual(self.invoke(report).returncode,0)
             observed=json.loads(report.read_text()); self.assertFalse(observed["primitive_observations_passed"])
             self.check_never_authorized(observed)
+            topology=observed["supplemental_one_link_topology"]
+            for value in topology.values():self.assertIs(value,False)
             pair=observed["supplemental_name_lease_observations"]
             self.assertIs(pair["attempted"],False);self.assertIs(pair["all_installed_links_frozen"],False);self.assertIs(pair["production_authority"],False)
     @unittest.skipUnless(os.name=="nt","native Windows evidence only")
@@ -69,6 +71,18 @@ class RuntimeFileLease(unittest.TestCase):
             single=[observed_denial("single_copy_"+operation) for operation in ("write","delete")]
             self.assertEqual(pair["dual_name_all_sharing_exclusions_verified"],all(dual))
             self.assertEqual(pair["single_copy_all_sharing_exclusions_verified"],all(single))
+            topology=observed["supplemental_one_link_topology"]
+            self.assertIs(topology["initial_single_link_verified"],True)
+            self.assertIs(topology["synthetic_hardlink_creation_requested"],True)
+            self.assertIs(topology["installed_one_link_topology_verified"],False)
+            self.assertIs(topology["production_authority"],False)
+            accepted=topology["late_link_creation_accepted"]
+            self.assertIsInstance(accepted,bool)
+            self.assertEqual(topology["held_link_count_after"],2 if accepted else 1)
+            self.assertIs(topology["late_alias_same_file_verified"],accepted)
+            self.assertIs(topology["identity_and_bytes_rechecked"],True)
+            if accepted:self.assertIsNone(topology["late_link_creation_denial"])
+            else:self.assertIsInstance(topology["late_link_creation_denial"],int)
             # Diagnostic artifact retains unexpected open success; native test
             # MUST still fail until all sharing exclusions are actually proven.
             self.assertEqual(r.returncode,0,(observed,r.stderr))

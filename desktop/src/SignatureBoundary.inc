@@ -60,20 +60,32 @@ void MainWindow::showTagSignatureReview(const gitdock::v1::TagSignatureReviewQue
     const bool shape=annotated?(state&&r.tag_metadata().tree_id()==q.tree_id()&&r.tag_metadata().object_type()=="tag"&&
         r.tag_metadata().oid()==q.expected_oid()&&r.tag_metadata().target_oid()==r.target_oid()&&r.tag_metadata().target_type()==r.target_type()):
         (r.target_oid()==q.expected_oid()&&r.target_type()==q.expected_type()&&r.target_type()!="tag");
-    if(!binding||!shape){offline(tr("所选标签签名核验响应不一致"));return;}
-    QDialog dialog(this);dialog.setWindowTitle(annotated?tr("附注标签 · 签名元数据"):tr("轻量标签 · 无标签签名对象"));dialog.resize(1000,620);auto *layout=column(&dialog,16);
+    const auto &excerpt=r.annotation_excerpt();const bool annotationShape=r.annotation_observed()==annotated&&excerpt.size()<=2048&&
+        (annotated?(!r.annotation_redacted()||excerpt.empty()&&!r.annotation_truncated()):excerpt.empty()&&!r.annotation_redacted()&&!r.annotation_truncated());
+    if(!binding||!shape||!annotationShape){offline(tr("所选标签签名核验响应不一致"));return;}
+    QDialog dialog(this);dialog.setWindowTitle(annotated?tr("附注标签 · 签名元数据"):tr("轻量标签 · 无标签签名对象"));dialog.resize(1260,730);auto *layout=column(&dialog,16);
     auto *scope=label(tr("真实选择：%1\n引用对象：%2").arg(qs(q.exact_ref()),qs(q.expected_oid())));scope->setObjectName("tagSignatureScope");layout->addWidget(scope);
     auto *targetInfo=label(tr("独立目标：%1 (%2)\n目标对象内容哈希与标识吻合；没有执行目标提交签名验证。").arg(qs(r.target_oid()),qs(r.target_type())));targetInfo->setObjectName("tagSignatureTarget");layout->addWidget(targetInfo);
     auto *status=label(annotated?tr("附注标签有独立对象；已核对标签对象与目标，但未验证密码学签名。"):
         tr("这是轻量标签。没有独立可验证的标签对象，所以标签签名核验不适用。即使目标是有签名提交，也不能把提交签名当作标签签名。"));status->setObjectName("tagSignatureState");layout->addWidget(status);
-    if(annotated)addSignaturePrerequisiteRows(layout,&dialog,r.tag_metadata(),*state);
-    else layout->addStretch(1);
-    int action=0;auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
+    if(annotated){
+        auto *split=new QSplitter(Qt::Horizontal,&dialog);split->setChildrenCollapsible(false);layout->addWidget(split,1);
+        auto *annotationPane=new QWidget(split);auto *al=column(annotationPane,8);al->addWidget(label(tr("附注说明 · 已核对标签对象"),"title"));
+        auto *annotation=new QPlainTextEdit(annotationPane);annotation->setObjectName("tagAnnotationExcerpt");annotation->setReadOnly(true);annotation->setPlainText(r.annotation_redacted()?tr("附注说明因敏感或无法安全显示而隐藏。"):excerpt.empty()?tr("附注说明为空。"):qs(excerpt));al->addWidget(annotation,1);
+        al->addWidget(label(r.annotation_truncated()?tr("有界脱敏摘录（已截断），不展示标签头部或签名封装。"):tr("有界显示；不展示标签头部、签名封装或原始字节。"),"info"));split->addWidget(annotationPane);
+        auto *verificationPane=new QWidget(split);auto *vl=column(verificationPane,8);vl->addWidget(label(tr("签名核验依据（未执行）"),"title"));addSignaturePrerequisiteRows(vl,&dialog,r.tag_metadata(),*state);split->addWidget(verificationPane);split->setSizes({510,690});
+    }else layout->addStretch(1);
+    const auto comparisonHead=repo_.head_oid();int action=0;auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);buttons->button(QDialogButtonBox::Close)->setText(tr("关闭"));
     auto *open=buttons->addButton(tr("查看目标详情"),QDialogButtonBox::ActionRole);open->setObjectName("tagSignatureTargetButton");open->setEnabled(r.target_type()=="commit"&&r.target_hash_verified());
     connect(open,&QPushButton::clicked,&dialog,[&]{if(open->isEnabled()){action=1;dialog.accept();}});
+    auto *compare=buttons->addButton(tr("与打开时 HEAD 比较版本"),QDialogButtonBox::ActionRole);compare->setObjectName("tagCompareOpenedHead");compare->setEnabled(r.target_type()=="commit"&&r.target_hash_verified()&&valid(comparisonHead)&&r.target_oid()!=comparisonHead);compare->setToolTip(tr("只读比较固定打开时 HEAD 到已验证标签目标；不移动引用，不切换工作树。"));
+    connect(compare,&QPushButton::clicked,&dialog,[&]{if(compare->isEnabled()){action=3;dialog.accept();}});
     auto *again=buttons->addButton(tr("重新核对所选标签"),QDialogButtonBox::ActionRole);connect(again,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
     connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||q.tree_id()!=repo_.tree_id()||pages_->currentWidget()!=historyPage_)return;
     if(action==1&&r.target_type()=="commit")openListedDetail(qs(r.target_oid()));
     else if(action==2){gitdock::v1::Request req;*req.mutable_tag_signature_review()=q;queue({Kind::TagSignatureReview,std::move(req)});}
+    else if(action==3&&compare->isEnabled()&&repo_.head_oid()==comparisonHead){
+        {QSignalBlocker block(history_->selectionModel());history_->clearSelection();}swap_=false;listedDetailOid_=qs(r.target_oid());requestDetail(qs(comparisonHead));
+    }
 }

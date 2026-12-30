@@ -386,6 +386,9 @@ jobs:
                       remote_endpoint_drafts_validate_direction_and_never_echo_or_change_addresses \
                       environment::environment_isolated_diagnostics_bind_hello_without_repository \
                       maintenance::gd141_selected_real_stream_and_empty_target_identity_both_formats \
+                      preview_metadata_scope::preview_metadata_scope_gd025_actual_sides_and_replaced_selection_both_formats \
+                      tag_signature_scope:: \
+                      reset_readback::durable_backup_retained_across_private_rehearsal_confirmation_both_formats \
                       ordinary_file::actual_move_target_compare_retires_old_plan_without_overwrite_both_formats; do
             run_native "$case" --test protocol "$case"
           done
@@ -395,6 +398,8 @@ jobs:
           run_native native-concise-help-boundaries --lib concise_usage_requires_exact_topic_and_rejects_diagnostics
           run_native guarded-tag-no-hooks --lib same_tip_navigation_never_invokes_reference_transaction_hook_both_formats
           run_native guarded-tag-terminal-unknown --lib outcome_storage_loss_is_typed_unknown_without_false_persistence
+          run_native selected-native-identity-literal --lib native_identity_requires_exact_single_line_and_clean_success
+          run_native selected-tag-annotation-boundary --lib bounded_annotation_never_includes_armor_or_suspect_body
           if (( failures != 0 )); then
             echo "::error::Pinned native groups failed: $failures"
             exit 1
@@ -628,6 +633,21 @@ jobs:
         with:
           name: GitDock-pinned-qt-flow14-source-${{ matrix.os }}-${{ github.run_attempt }}
           path: acceptance/pinned-qt-flow14/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Isolated build-pinned native Qt FLOW15 source fixture
+        id: pinned_qt_flow15
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+        run: bash tools/pinned_qt_flow15.sh
+      - name: Upload pinned Qt FLOW15 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_flow15.outcome != 'skipped' && steps.pinned_qt_flow15.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-flow15-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/pinned-qt-flow15/
           if-no-files-found: error
           retention-days: 30
       - name: Prepare optional source-build visual evidence directory

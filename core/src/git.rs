@@ -484,6 +484,7 @@ enum DiffAttributes<'a> {
 struct PreviewCache { header:FilePreview, requested_base:String, rows:Vec<FilePreviewLine>, identity:[(u64,u64);3] }
 impl PreviewCache {
     fn page(&self,q:&FilePreviewQuery,cached:bool)->Result<FilePreview>{
+        if self.header.metadata_only{return Err(failure(ErrorCode::StaleContext,"元数据预览没有可分页的正文"));}
         let change=self.header.change.as_ref().ok_or_else(failed)?;
         if q.tree_id!=self.header.tree_id||q.oid!=self.header.oid||
             (q.base_oid!=self.requested_base&&q.base_oid!=self.header.base_oid)||
@@ -2243,7 +2244,11 @@ impl Git {
         let rows=match content{
             PreviewContent::Metadata(notice)=>{
                 if q.offset!=0{return Err(failure(ErrorCode::StaleContext,"无法继续原差异，请重新读取"));}
-                page.metadata_only=true;page.notice=notice.into();return Ok(page);
+                page.metadata_only=true;page.notice=notice.into();
+                // Retain only the exact metadata header; no raw blob bytes or
+                // body/paging rows are retained or authorized by this receipt.
+                ctx.preview=Some(Arc::new(PreviewCache{header:page.clone(),requested_base:q.base_oid.clone(),rows:vec![],identity}));
+                return Ok(page);
             },
             PreviewContent::Rows(rows)=>rows,
         };
