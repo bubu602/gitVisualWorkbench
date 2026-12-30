@@ -394,6 +394,11 @@ jobs:
                       private_objects::gd100_fresh_private_read_tree_and_independent_real_staged_both_formats \
                       collaboration_local::local_sparse_gitlink_lfs_and_missing_estimate_actual_both_formats \
                       commit_line_scope::commit_line_scope_gd061_gd062_actual_binary_empty_range_and_missing_object_both_formats \
+                      binary_conflict_preview::binary_conflict_preview_actual_merge_binary_delete_modify_whole_choices_both_formats \
+                      commit_tree_gd009_selected_missing_directory_is_not_empty_both_formats \
+                      direct_external_diff_tool_metadata_is_bounded_and_never_executes \
+                      merge_message_actual_source_changed_missing_and_fresh_readback_both_formats \
+                      revision_review::revision_gd115_gd116_old_and_new_exact_selected_receipts_both_formats \
                       ordinary_file::actual_move_target_compare_retires_old_plan_without_overwrite_both_formats; do
             run_native "$case" --test protocol "$case"
           done
