@@ -228,6 +228,11 @@ void MainWindow::buildUi() {
         if(!hasRepo_||active_||repo_.bare()){setStatus(tr("请先打开同一可信仓库并等待查询结束。"));return;}
         const auto root=qs(repo_.root());if(showOrdinaryFirstMultiDialog(this,gitPath_,root,std::vector<std::string>{},QString{}))openTrusted(root);
     });
+    auto *ordinaryBornReceipt=button(tr("普通后续提交回执核验"));side->addWidget(ordinaryBornReceipt);
+    connect(ordinaryBornReceipt,&QPushButton::clicked,this,[this]{
+        if(!hasRepo_||active_||repo_.bare()||repo_.head_oid().empty()){setStatus(tr("请先打开同一可信已提交仓库。"));return;}
+        const auto root=qs(repo_.root());if(showOrdinaryBornDialog(this,gitPath_,root,std::vector<std::string>{},qs(repo_.head_oid()),QString{}))openTrusted(root);
+    });
     auto *ownedRemote=button(tr("应用自有本地远端演练"));ownedRemote->setObjectName("ownedRemoteEntry");side->addWidget(ownedRemote);
     connect(ownedRemote,&QPushButton::clicked,this,[this]{showOwnedRemoteDialog(this,gitPath_,&core_.taskAudit(),QString(),QString(),false);});
     auto *ownedPolicy=button(tr("本地接收策略与版本变化"));ownedPolicy->setObjectName("ownedPolicyEntry");side->addWidget(ownedPolicy);
@@ -251,9 +256,11 @@ void MainWindow::buildUi() {
     side->addWidget(label(tr("迁移与集成"),"section"));
     ignoreEditor_=button(tr("编辑忽略规则 · 私有练习"));ignoreEditor_->setObjectName("ignoreEditorButton");side->addWidget(ignoreEditor_);connect(ignoreEditor_,&QPushButton::clicked,this,&MainWindow::queryIgnoreEditor);
     undoPreflight_=button(tr("撤销操作 · 证据预检"));undoPreflight_->setObjectName("undoPreflightButton");side->addWidget(undoPreflight_);connect(undoPreflight_,&QPushButton::clicked,this,&MainWindow::queryUndoPreflight);
+    flow08Review_=button(tr("分离提交与分支占用复核"));flow08Review_->setObjectName("flow08ReviewButton");side->addWidget(flow08Review_);connect(flow08Review_,&QPushButton::clicked,this,&MainWindow::requestFlow08Review);
     linkedStageGuard_=button(tr("关联工作树 · 暂存占用核查"));linkedStageGuard_->setObjectName("linkedStageGuardButton");side->addWidget(linkedStageGuard_);connect(linkedStageGuard_,&QPushButton::clicked,this,&MainWindow::requestLinkedStagePreview);
     ordinaryUnstageLines_=button(tr("选行取消暂存 · 普通文件"));ordinaryUnstageLines_->setObjectName("ordinaryUnstageLinesButton");side->addWidget(ordinaryUnstageLines_);connect(ordinaryUnstageLines_,&QPushButton::clicked,this,[this]{queryOrdinaryUnstageLines();});
     ordinaryUnstage_=button(tr("取消暂存 · 单个普通文件"));ordinaryUnstage_->setObjectName("ordinaryUnstageButton");side->addWidget(ordinaryUnstage_);connect(ordinaryUnstage_,&QPushButton::clicked,this,[this]{queryOrdinaryUnstage();});
+    ordinaryFileDelete_=button(tr("删除已跟踪工作文件 · 私有预演"));ordinaryFileDelete_->setObjectName("ordinaryFileDeleteButton");side->addWidget(ordinaryFileDelete_);connect(ordinaryFileDelete_,&QPushButton::clicked,this,[this]{queryOrdinaryFileDelete();});
     ordinaryClean_=button(tr("清理未跟踪文件 · 仅复核与备份"));ordinaryClean_->setObjectName("ordinaryCleanButton");side->addWidget(ordinaryClean_);connect(ordinaryClean_,&QPushButton::clicked,this,[this]{queryOrdinaryClean();});
     ordinaryUntrack_=button(tr("停止跟踪 · 受限普通事务"));ordinaryUntrack_->setObjectName("ordinaryUntrackButton");side->addWidget(ordinaryUntrack_);connect(ordinaryUntrack_,&QPushButton::clicked,this,[this]{queryOrdinaryUntrack();});
     ordinaryRestore_=button(tr("恢复缺失文件 · 受限普通事务"));ordinaryRestore_->setObjectName("ordinaryRestoreButton");side->addWidget(ordinaryRestore_);connect(ordinaryRestore_,&QPushButton::clicked,this,[this]{queryOrdinaryRestore();});
@@ -575,6 +582,7 @@ void MainWindow::buildUi() {
 #ifdef Q_OS_LINUX
     auto *ordinaryRename=button(tr("重命名所选本地分支 · 仅引用"));ordinaryRename->setObjectName("ordinaryRenameSelected");ordinaryRename->setEnabled(false);side->addWidget(ordinaryRename);connect(ordinaryRename,&QPushButton::clicked,this,&MainWindow::openOrdinaryRenameSelected);connect(branches_,&QListWidget::itemSelectionChanged,this,[this]{updateControls();});
     auto *ordinaryDelete=button(tr("删除已合并所选本地分支"));ordinaryDelete->setObjectName("ordinaryDeleteSelected");ordinaryDelete->setEnabled(false);side->addWidget(ordinaryDelete);connect(ordinaryDelete,&QPushButton::clicked,this,&MainWindow::openOrdinaryDeleteSelected);
+    auto *ordinaryDetached=button(tr("保留分离提交 · 创建并附接"));ordinaryDetached->setObjectName("ordinaryDetachedPreserve");ordinaryDetached->setVisible(false);side->addWidget(ordinaryDetached);connect(ordinaryDetached,&QPushButton::clicked,this,&MainWindow::openOrdinaryDetachedPreserve);
 #endif
     bisectDraft_=button(tr("二分定位（只读）"));side->addWidget(bisectDraft_);
     connect(bisectDraft_,&QPushButton::clicked,this,&MainWindow::startBisectDraft);
@@ -1285,8 +1293,9 @@ void MainWindow::openTrusted(const QString &path) {
     ordinaryUnstageLinesReview_.Clear();ordinaryUnstageLinesBackup_.Clear();ordinaryUnstageLinesConfirmed_=false;
     ordinaryUnstageReview_.Clear();ordinaryUnstageBackup_.Clear();ordinaryUnstageConfirmed_=false;
     ordinaryRestoreReview_.Clear();ordinaryRestoreBackup_.Clear();ordinaryRestoreConfirmed_=false;
-    ordinaryCleanReview_.Clear();ordinaryCleanBackup_.Clear();
+    ordinaryFileDeleteReview_.Clear();ordinaryFileDeleteBackup_.Clear();ordinaryCleanReview_.Clear();ordinaryCleanBackup_.Clear();
     ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;ordinaryStageIntent_.reset();
+    ordinaryStagePublicationReview_.reset();ordinaryStagePublicationConfirmed_=false;
     ordinaryFileInput_.Clear();ordinaryStashOid_.clear();ordinaryApplySelected_=false;
     ignoreEditorState_.Clear();ignoreEditorDraft_.Clear();fileOperationState_.Clear();fileOperationOriginal_.Clear();recoveryLabSnapshot_.Clear();recoveryAutoPending_=false;recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;
     replaySelection_.reset();rememberedSearch_.reset();if(path!=authorizedPath_){commitMessageDraft_.clear();mergeMessageDraft_.clear();mergeMessageTree_.clear();mergeMessageLeft_.clear();mergeMessageRight_.clear();}
@@ -1329,6 +1338,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
     const auto kind=finished.kind;active_.reset();cancelSent_=false;
     const auto &completedRequest=finished.request;
     const bool explicitMutation=
+        (kind==Kind::OrdinaryFileDeleteBackup&&completedRequest.ordinary_file_delete_backup().explicitly_create_backup())||
+        (kind==Kind::OrdinaryFileDeleteCancel&&completedRequest.ordinary_file_delete_cancel().explicitly_cancel())||
         (kind==Kind::OrdinaryCleanBackup&&completedRequest.ordinary_clean_backup().explicitly_create_backup())||
         (kind==Kind::OrdinaryCleanCancel&&completedRequest.ordinary_clean_cancel().explicitly_cancel())||
         (kind==Kind::DurableRestoreTarget&&completedRequest.durable_restore_target().execute()&&completedRequest.durable_restore_target().explicitly_selected())||
@@ -1351,6 +1362,9 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         (kind==Kind::OrdinaryDeleteBackup&&completedRequest.ordinary_delete_backup().explicitly_selected()&&completedRequest.ordinary_delete_backup().local_only())||
         (kind==Kind::OrdinaryDeletePrepare&&completedRequest.ordinary_delete_prepare().explicit_backup_and_vault()&&completedRequest.ordinary_delete_prepare().local_only())||
         (kind==Kind::OrdinaryDeleteConfirm&&completedRequest.ordinary_delete_confirm().explicitly_confirmed()&&completedRequest.ordinary_delete_confirm().local_only())||
+        (kind==Kind::OrdinaryDetachedBackup&&completedRequest.ordinary_detached_backup().explicitly_selected())||
+        (kind==Kind::OrdinaryDetachedPrepare&&completedRequest.ordinary_detached_prepare().explicit_backup_and_vault()&&completedRequest.ordinary_detached_prepare().attach_only())||
+        (kind==Kind::OrdinaryDetachedConfirm&&completedRequest.ordinary_detached_confirm().explicitly_confirmed())||
         (kind==Kind::OrdinaryBranchPrepare&&completedRequest.ordinary_branch_prepare().explicit_backup_and_vault()&&completedRequest.ordinary_branch_prepare().create_only())||
         (kind==Kind::OrdinaryBranchConfirm&&completedRequest.ordinary_branch_confirm().explicitly_confirmed())||
 
@@ -1377,7 +1391,16 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         const auto &q=finished.request;
         const bool boundGeneration=requestBound;
         const auto uncertain=tr("原操作已结束，但实际写入状态未完整核验。请检查原目标和持久收据，不要自动重试。");
-        if(kind==Kind::OrdinaryCleanBackup&&q.ordinary_clean_backup().explicitly_create_backup()){
+        if(kind==Kind::OrdinaryFileDeleteBackup&&q.ordinary_file_delete_backup().explicitly_create_backup()){
+            const auto &input=q.ordinary_file_delete_backup();ordinaryFileDeleteReview_.Clear();ordinaryFileDeleteBackup_.Clear();
+            staleMutationNotice=uncertain+tr("\n原文件删除预演备份目录：%1").arg(visiblePath(qs(input.vault_directory())));
+            if(boundGeneration&&r.has_ordinary_file_delete_backup()){
+                const auto &v=r.ordinary_file_delete_backup();if(v.tree_id()==input.tree_id()&&v.plan_id()==input.plan_id()&&v.vault_directory()==input.vault_directory()&&v.independently_verified()&&v.private_delete_verified())
+                    staleMutationNotice=tr("原文件删除预演备份已独立核验并保留；真实工作文件未删除。\n备份目录：%1").arg(visiblePath(qs(input.vault_directory())));
+            }
+        }else if(kind==Kind::OrdinaryFileDeleteCancel&&q.ordinary_file_delete_cancel().explicitly_cancel()){
+            ordinaryFileDeleteReview_.Clear();ordinaryFileDeleteBackup_.Clear();staleMutationNotice=tr("原删除预演已取消；没有真实删除入口，请核查所选备份目录。");
+        }else if(kind==Kind::OrdinaryCleanBackup&&q.ordinary_clean_backup().explicitly_create_backup()){
             const auto &input=q.ordinary_clean_backup();ordinaryCleanReview_.Clear();ordinaryCleanBackup_.Clear();
             staleMutationNotice=uncertain+tr("\n原清理备份目录：%1").arg(visiblePath(qs(input.vault_directory())));
             if(boundGeneration&&r.has_ordinary_clean_backup()){
@@ -1509,8 +1532,12 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(boundGeneration&&r.has_ordinary_stage_publication_confirm()){
                 const auto &v=r.ordinary_stage_publication_confirm();
                 if(v.tree_id()==input.tree_id()&&v.plan_id()==input.plan_id()&&v.phase()==gitdock::v1::ORDINARY_STAGE_PUBLICATION_PHASE_COMPLETED&&v.durable_backup_verified()&&
-                   v.readback_verified()&&v.working_file_retained()&&v.index_only()&&!v.verified_candidate_oid().empty())
+                   v.readback_verified()&&v.working_file_retained()&&(input.explicitly_publish_new_blob()==!v.index_only())&&
+                   (v.index_only()?(!v.new_blob_may_exist()&&!v.new_blob_verified()):(v.new_blob_may_exist()&&v.new_blob_verified()))&&
+                   (v.verified_candidate_oid().size()==40||v.verified_candidate_oid().size()==64)&&v.verified_candidate_oid().find_first_not_of("0123456789abcdef")==std::string::npos)
                     staleMutationNotice=tr("原选行暂存事务已实际完成并核验；工作文件保持原样，不会重放。");
+                else if(v.tree_id()==input.tree_id()&&v.plan_id()==input.plan_id()&&v.new_blob_may_exist())
+                    staleMutationNotice=uncertain+tr(" 原源对象可能已保留；不得自动清理或重放。");
             }
         }else if(kind==Kind::OrdinaryStagePublicationBackup&&q.ordinary_stage_publication_backup().explicitly_create_backup()){
             const auto &input=q.ordinary_stage_publication_backup();
@@ -1519,6 +1546,24 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                 const auto &v=r.ordinary_stage_publication_backup();
                 if(v.tree_id()==input.tree_id()&&v.plan_id()==input.plan_id()&&v.vault_directory()==input.vault_directory()&&v.independently_verified())
                     staleMutationNotice=tr("原选行暂存持久备份已创建并独立核验；没有重新授权索引写入。\n目录：%1").arg(visiblePath(qs(input.vault_directory())));
+            }
+        }else if(kind==Kind::OrdinaryDetachedBackup&&q.ordinary_detached_backup().explicitly_selected()){
+            const auto &input=q.ordinary_detached_backup();staleMutationNotice=uncertain+tr("\n原分离提交备份文件：%1").arg(visiblePath(qs(input.destination_path())));
+            if(boundGeneration&&r.has_ordinary_detached_backup()){
+                const auto &v=r.ordinary_detached_backup();if(v.has_query()&&v.query().SerializeAsString()==input.SerializeAsString()&&v.status()=="published_verified"&&v.independent_restore_verified()&&v.source_match_verified())
+                    staleMutationNotice=tr("原分离提交独立备份已完成；旧确认授权不会恢复。");
+            }
+        }else if(kind==Kind::OrdinaryDetachedPrepare&&q.ordinary_detached_prepare().explicit_backup_and_vault()&&q.ordinary_detached_prepare().attach_only()){
+            const auto &input=q.ordinary_detached_prepare();staleMutationNotice=uncertain+tr("\n原批准的 vault：%1").arg(visiblePath(qs(input.vault_path())));
+            if(boundGeneration&&r.has_ordinary_detached_prepare()){
+                const auto &v=r.ordinary_detached_prepare();if(v.has_query()&&v.query().SerializeAsString()==input.SerializeAsString()&&v.independent_restore_verified()&&v.source_match_verified()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)
+                    staleMutationNotice=tr("原分离提交持久备份和收据已核验；旧确认授权不会恢复。");
+            }
+        }else if(kind==Kind::OrdinaryDetachedConfirm&&q.ordinary_detached_confirm().explicitly_confirmed()){
+            const auto &input=q.ordinary_detached_confirm();staleMutationNotice=uncertain;
+            if(boundGeneration&&r.has_ordinary_detached_confirm()){
+                const auto &v=r.ordinary_detached_confirm();if(v.has_query()&&v.query().SerializeAsString()==input.SerializeAsString()&&v.state()=="completed"&&v.confirmed_attached()&&v.index_worktree_objects_unchanged()&&v.verified_oid()==input.detached_oid()&&v.verified_head_ref()=="refs/heads/"+input.new_name())
+                    staleMutationNotice=tr("原分离提交已实际创建保留分支并附接 HEAD；不会重放。");
             }
         }else if(kind==Kind::OrdinaryDeleteBackup&&q.ordinary_delete_backup().explicitly_selected()&&q.ordinary_delete_backup().local_only()){
             const auto &input=q.ordinary_delete_backup();staleMutationNotice=uncertain+tr("\n原备份文件：%1").arg(visiblePath(qs(input.destination_path())));
@@ -1647,6 +1692,15 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                     tr("关联工作树暂存写入尚不支持，未执行。这里只提供原始字节选区及占用核查。"));
             }
             if(kind==Kind::RawWorktreePrepare)ordinaryStageIntent_.reset();
+            if(kind==Kind::OrdinaryStagePublicationConfirm&&r.failure().code()==gitdock::v1::CANCELED&&hasRepo_&&!pending_&&ordinaryStagePublicationReview_&&ordinaryStagePublicationConfirmed_){
+                const auto &q=finished.request.ordinary_stage_publication_confirm();
+                if(q.tree_id()==repo_.tree_id()&&q.plan_id()==ordinaryStagePublicationReview_->plan_id()){
+                    // Same-generation canceled actual write: independently
+                    // read its durable terminal outcome, never reopen consent.
+                    gitdock::v1::Request status;auto *v=status.mutable_ordinary_stage_publication_status();v->set_tree_id(q.tree_id());v->set_plan_id(q.plan_id());
+                    queue({Kind::OrdinaryStagePublicationStatus,std::move(status)});
+                }
+            }
             if(kind==Kind::RepositoryStructure&&pages_->currentWidget()==structurePage_)structureStatus_->setText(qs(r.failure().message()));
             if(kind==Kind::Hello) {handshaken_=false;pendingOpen_.clear();pendingInit_.reset();relocateFrom_.clear();}
             if(kind==Kind::Open) {relocateFrom_.clear();hasRepo_=false;repoName_->setText(tr("未打开仓库"));}
@@ -1757,6 +1811,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                 else if(v.digest()==q.expected_digest()&&v.preview_available()&&v.has_preview()&&v.preview().head_oid()==repo_.head_oid())showCommitReplayPreview(v.preview(),true);}
         } else if(kind==Kind::UndoBackup&&r.has_undo_backup()&&r.undo_backup().tree_id()==repo_.tree_id()&&r.undo_backup().tree_id()==finished.request.undo_backup().tree_id()){
             if(pages_->currentWidget()==historyPage_)showUndoBackup(r.undo_backup());
+        } else if(kind==Kind::Flow08Review&&r.has_flow08_review()){
+            showFlow08Review(finished.request.flow08_review(),r.flow08_review());
         } else if(kind==Kind::LinkedStagePreview&&r.has_linked_stage_preview()&&r.linked_stage_preview().tree_id()==repo_.tree_id()&&r.linked_stage_preview().path_key()==finished.request.linked_stage_preview().path_key()){
             const auto &v=r.linked_stage_preview();
             if(v.preview_id()==r.request_id()&&v.raw_only()&&!v.execution_allowed()&&v.total_rows()>0&&v.total_rows()<=200&&v.lines_size()==int(v.total_rows())&&pages_->currentWidget()==historyPage_)showLinkedStagePreview(v);
@@ -1789,6 +1845,22 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             const auto &v=kind==Kind::OrdinaryUnstageConfirm?r.ordinary_unstage_confirm():r.ordinary_unstage_status();
             const auto &id=kind==Kind::OrdinaryUnstageConfirm?finished.request.ordinary_unstage_confirm().plan_id():finished.request.ordinary_unstage_status().plan_id();
             if(v.tree_id()==repo_.tree_id()&&v.plan_id()==id&&v.plan_id()==ordinaryUnstageReview_.plan_id()&&pages_->currentWidget()==historyPage_)showOrdinaryUnstageStatus(v);
+        } else if(kind==Kind::OrdinaryFileDeleteReview&&r.has_ordinary_file_delete_review()){
+            const auto &v=r.ordinary_file_delete_review();const auto &q=finished.request.ordinary_file_delete_review();
+            if(v.has_query()&&v.query().SerializeAsString()==q.SerializeAsString()&&q.tree_id()==repo_.tree_id()&&v.plan_id().size()==32&&v.index_live_equal()&&v.private_delete_verified()&&v.raw_index_unchanged()&&!v.execution_allowed()){
+                ordinaryFileDeleteReview_=v;ordinaryFileDeleteBackup_.Clear();if(pages_->currentWidget()==historyPage_)showOrdinaryFileDeleteReview(v);
+            }
+        } else if(kind==Kind::OrdinaryFileDeleteBackup&&r.has_ordinary_file_delete_backup()){
+            const auto &v=r.ordinary_file_delete_backup();const auto &q=finished.request.ordinary_file_delete_backup();
+            if(v.tree_id()==repo_.tree_id()&&v.tree_id()==q.tree_id()&&v.plan_id()==q.plan_id()&&v.plan_id()==ordinaryFileDeleteReview_.plan_id()&&v.vault_directory()==q.vault_directory()&&v.independently_verified()&&v.private_delete_verified()&&v.receipt_digest().size()==32&&v.backup_digest().size()==32){
+                ordinaryFileDeleteBackup_=v;if(pages_->currentWidget()==historyPage_)showOrdinaryFileDeleteBackup(v);
+            }
+        } else if(kind==Kind::OrdinaryFileDeleteRecheck&&r.has_ordinary_file_delete_recheck()){
+            const auto &v=r.ordinary_file_delete_recheck();const auto &q=finished.request.ordinary_file_delete_recheck();
+            if(v.tree_id()==repo_.tree_id()&&v.tree_id()==q.tree_id()&&v.plan_id()==q.plan_id()&&v.plan_id()==ordinaryFileDeleteBackup_.plan_id()&&v.backup_verified()&&!v.execution_allowed()&&pages_->currentWidget()==historyPage_)showOrdinaryFileDeleteRecheck(v);
+        } else if(kind==Kind::OrdinaryFileDeleteCancel&&r.has_ordinary_file_delete_cancel()){
+            const auto &v=r.ordinary_file_delete_cancel();const auto &q=finished.request.ordinary_file_delete_cancel();
+            if(v.tree_id()==q.tree_id()&&v.plan_id()==q.plan_id()&&v.backup_retained()&&!v.execution_allowed()&&!v.cancel_relative_path().empty())showOrdinaryFileDeleteCanceled(v);
         } else if(kind==Kind::OrdinaryCleanReview&&r.has_ordinary_clean_review()){
             const auto &v=r.ordinary_clean_review();if(v.has_query()&&v.query().SerializeAsString()==finished.request.ordinary_clean_review().SerializeAsString()&&v.query().tree_id()==repo_.tree_id()&&!v.execution_allowed()&&v.plan_id().size()==32&&v.rows_size()<=128){
                 ordinaryCleanReview_=v;ordinaryCleanBackup_.Clear();if(pages_->currentWidget()==historyPage_)showOrdinaryCleanReview(v);
@@ -2032,7 +2104,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             // Do not carry a previous ordinary authorization/selection back
             // if the user switches away and later returns to the same tree.
             ordinaryUnstageLinesReview_.Clear();ordinaryUnstageLinesBackup_.Clear();ordinaryUnstageLinesConfirmed_=false;
-            ordinaryCleanReview_.Clear();ordinaryCleanBackup_.Clear();
+            ordinaryFileDeleteReview_.Clear();ordinaryFileDeleteBackup_.Clear();ordinaryCleanReview_.Clear();ordinaryCleanBackup_.Clear();
             ordinaryUnstageReview_.Clear();ordinaryUnstageBackup_.Clear();ordinaryUnstageConfirmed_=false;
             ordinaryRestoreReview_.Clear();ordinaryRestoreBackup_.Clear();ordinaryRestoreConfirmed_=false;
             ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;ordinaryStageIntent_.reset();
@@ -2411,6 +2483,9 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(pages_->currentWidget()==historyPage_)QMessageBox::information(this,tr("变基草稿复核"),
                 tr("保留 %1 组，丢弃 %2 项。\n草稿摘要：%3\n仅复核步骤；未预测冲突，未执行变基。").arg(review.groups()).arg(review.dropped()).arg(qs(review.digest())));
         } else if(kind==Kind::BranchProtection&&r.has_branch_protection()){showBranchProtection(finished.request.branch_protection(),r.branch_protection());
+        } else if(kind==Kind::OrdinaryDetachedBackup&&r.has_ordinary_detached_backup()){showOrdinaryDetachedBackup(finished.request.ordinary_detached_backup(),r.ordinary_detached_backup());
+        } else if(kind==Kind::OrdinaryDetachedPrepare&&r.has_ordinary_detached_prepare()){showOrdinaryDetachedPlan(finished.request.ordinary_detached_prepare(),r.ordinary_detached_prepare());
+        } else if(kind==Kind::OrdinaryDetachedConfirm&&r.has_ordinary_detached_confirm()){showOrdinaryDetachedResult(finished.request.ordinary_detached_confirm(),r.ordinary_detached_confirm());
         } else if(kind==Kind::OrdinaryDeleteBackup&&r.has_ordinary_delete_backup()){showOrdinaryDeleteBackup(finished.request.ordinary_delete_backup(),r.ordinary_delete_backup());
         } else if(kind==Kind::OrdinaryDeletePrepare&&r.has_ordinary_delete_prepare()){showOrdinaryDeletePlan(finished.request.ordinary_delete_prepare(),r.ordinary_delete_prepare());
         } else if(kind==Kind::OrdinaryDeleteConfirm&&r.has_ordinary_delete_confirm()){showOrdinaryDeleteResult(finished.request.ordinary_delete_confirm(),r.ordinary_delete_confirm());
@@ -2565,7 +2640,7 @@ void MainWindow::offline(const QString &message) {
     ordinaryUnstageLinesReview_.Clear();ordinaryUnstageLinesBackup_.Clear();ordinaryUnstageLinesConfirmed_=false;
     ordinaryUnstageReview_.Clear();ordinaryUnstageBackup_.Clear();ordinaryUnstageConfirmed_=false;
     ordinaryRestoreReview_.Clear();ordinaryRestoreBackup_.Clear();ordinaryRestoreConfirmed_=false;
-    ordinaryCleanReview_.Clear();ordinaryCleanBackup_.Clear();
+    ordinaryFileDeleteReview_.Clear();ordinaryFileDeleteBackup_.Clear();ordinaryCleanReview_.Clear();ordinaryCleanBackup_.Clear();
     ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;ordinaryStageIntent_.reset();
     ordinaryFileInput_.Clear();ordinaryStashOid_.clear();ordinaryApplySelected_=false;
     for(auto &session:querySessions_)if(!session.finished){session.finished=true;session.error=tr("核心离线，未收到进程退出结果。");}
@@ -3159,7 +3234,7 @@ void MainWindow::showCommitReview(const gitdock::v1::CommitReview &review,bool a
     layout->addWidget(label(tr("抽查 %1 个小文本，%2 个新内容未检查。最多尝试 32 个文件、单个 128 KiB、合计 1 MiB；仅识别少量常见标记，不能证明内容安全。有效提交者身份、钩子、签名、完整索引及真实写入门禁仍未核对。").arg(review.content_scanned()).arg(review.content_unchecked())));
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
     connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
-    bool ordinary=false,multiOrdinary=false;
+    bool ordinary=false,multiOrdinary=false,bornOrdinary=false;
     if(!amend&&review.first_commit()&&stagedList_.files_size()==1&&
         (stagedList_.files(0).new_mode()==0100644||stagedList_.files(0).new_mode()==0100755)){
         auto *next=buttons->addButton(tr("进一步复核严格首次提交"),QDialogButtonBox::ActionRole);
@@ -3174,10 +3249,20 @@ void MainWindow::showCommitReview(const gitdock::v1::CommitReview &review,bool a
         if(regular){auto *multi=buttons->addButton(tr("复核全部暂存文件（保留未暂存内容）"),QDialogButtonBox::ActionRole);
             connect(multi,&QPushButton::clicked,&dialog,[&]{multiOrdinary=true;dialog.accept();});}
     }
+    std::vector<std::string> bornPaths;
+    if(!amend&&!review.first_commit()&&repo_.head_ref()=="refs/heads/main"&&stagedList_.files_size()>=1&&stagedList_.files_size()<=4){
+        bool regular=true;for(const auto &file:stagedList_.files()){
+            if((file.new_mode()!=0100644&&file.new_mode()!=0100755)||file.old_mode()!=file.new_mode()){regular=false;break;}
+            bornPaths.push_back(file.path_key());
+        }
+        if(regular){auto *born=buttons->addButton(tr("复核严格普通后续提交"),QDialogButtonBox::ActionRole);
+            connect(born,&QPushButton::clicked,&dialog,[&]{bornOrdinary=true;dialog.accept();});}
+    }
     setStatus(tr("已核对提交草稿（只读）；未进行任何写入。"));dialog.exec();
     if(ordinary&&hasRepo_&&!active_){const auto root=qs(repo_.root());const auto path=stagedList_.files(0).path_key();
         if(showOrdinaryFirstDialog(this,gitPath_,root,path,commitMessageDraft_))openTrusted(root);
     }else if(multiOrdinary&&hasRepo_&&!active_){const auto root=qs(repo_.root());if(showOrdinaryFirstMultiDialog(this,gitPath_,root,ordinaryPaths,commitMessageDraft_))openTrusted(root);}
+    else if(bornOrdinary&&hasRepo_&&!active_){const auto root=qs(repo_.root());if(showOrdinaryBornDialog(this,gitPath_,root,bornPaths,qs(repo_.head_oid()),commitMessageDraft_))openTrusted(root);}
 }
 void MainWindow::search() {
     if(!hasRepo_) return;
@@ -4492,6 +4577,8 @@ void MainWindow::showCommitBlame(const gitdock::v1::CommitBlame &blame){
 void MainWindow::setStatus(const QString &text) {status_->setText(text);}
 void MainWindow::updateControls() {
 #ifdef Q_OS_LINUX
+    if(auto *b=findChild<QPushButton*>("ordinaryDetachedPreserve")){const bool detached=hasRepo_&&repo_.head_ref().empty()&&!repo_.head_oid().empty();b->setVisible(detached);b->setEnabled(detached&&!active_&&!repo_.bare()&&!repo_.shallow()&&repo_.sequence().empty()&&!repo_.branches_truncated()&&(repo_.branches_size()==0||(repo_.branches_size()==1&&repo_.branches(0).name()=="refs/heads/main"&&repo_.branches(0).oid()!=repo_.head_oid())));}
+
     if(auto *b=findChild<QPushButton*>("ordinaryRenameSelected")){const auto *item=branches_->currentItem();const auto ref=item?item->data(Qt::UserRole+1).toString():QString();const auto oid=item?item->data(Qt::UserRole).toString():QString();const bool eligible=hasRepo_&&!active_&&item&&ref.startsWith("refs/heads/")&&ref!="refs/heads/main"&&!ref.mid(11).contains('/')&&oid==qs(repo_.head_oid())&&repo_.head_ref()=="refs/heads/main"&&repo_.branches_size()==2&&!repo_.branches_truncated()&&!repo_.bare()&&!repo_.shallow()&&repo_.sequence().empty();b->setEnabled(eligible);if(auto *del=findChild<QPushButton*>("ordinaryDeleteSelected"))del->setEnabled(eligible);}
 #endif
 
@@ -4540,12 +4627,13 @@ void MainWindow::updateControls() {
     trackingGraph_->setEnabled(hasRepo_&&!active_);ancestorGraph_->setEnabled(hasRepo_&&!active_);
     ignoreEditor_->setEnabled(hasRepo_&&!active_);undoPreflight_->setEnabled(hasRepo_&&!active_);
     fileOperation_->setEnabled(hasRepo_&&!active_);commitIgnore_->setEnabled(hasRepo_&&!active_);
+    flow08Review_->setEnabled(hasRepo_&&!active_&&!repo_.bare()&&!repo_.shallow()&&!repo_.head_oid().empty());
     linkedStageGuard_->setEnabled(hasRepo_&&!active_&&!repo_.bare()&&repo_.git_dir()!=repo_.common_dir());
     ordinaryUnstageLines_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     ordinaryUnstage_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     ordinaryUntrack_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     ordinaryRestore_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
-    ordinaryClean_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
+    ordinaryFileDelete_->setEnabled(hasRepo_&&!active_&&!repo_.bare());ordinaryClean_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     recoveryLive_->setEnabled(hasRepo_&&!active_&&!repo_.bare());recoveryLab_->setEnabled(hasRepo_&&!active_);
     ordinaryFile_->setEnabled(hasRepo_&&!active_&&!repo_.bare());ordinaryStash_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     migrationBridge_->setEnabled(hasRepo_&&!active_);migrationQuilt_->setEnabled(hasRepo_&&!active_);migrationCvs_->setEnabled(hasRepo_&&!active_);migrationTool_->setEnabled(hasRepo_&&!active_);migrationWeb_->setEnabled(hasRepo_&&!active_);
@@ -4928,6 +5016,7 @@ void MainWindow::presentPatchRange(const gitdock::v1::PatchRangeComparison &resu
 #include "OrdinaryBranch.inc"
 #include "OrdinaryRename.inc"
 #include "OrdinaryDelete.inc"
+#include "OrdinaryDetached.inc"
 #include "MaintenanceExport.inc"
 
 void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight &v){
@@ -5338,6 +5427,7 @@ void MainWindow::showTerminalSessions(quint64 preferred){
 #include "HistoryEditReplay.inc"
 #include "PrivateAuth.inc"
 #include "OrdinaryFilePreflight.inc"
+#include "Flow08Review.inc"
 #include "LinkedStageGuard.inc"
 #include "OrdinaryUnstageLines.inc"
 #include "OrdinaryUnstage.inc"
@@ -5345,3 +5435,5 @@ void MainWindow::showTerminalSessions(quint64 preferred){
 
 #include "OrdinaryRestore.inc"
 #include "OrdinaryClean.inc"
+
+#include "OrdinaryFileDelete.inc"

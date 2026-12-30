@@ -5,6 +5,16 @@ fn input_git(dir:&Path,args:&[&str],input:&[u8])->Vec<u8>{
     let mut p=cmd.current_dir(dir).args(args).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     p.stdin.take().unwrap().write_all(input).unwrap();let out=p.wait_with_output().unwrap();assert!(out.status.success());out.stdout
 }
+// The app returns a native filesystem path for file reads; an independent
+// Git CLI assertion uses Git for Windows' conventional path spelling.
+fn fixture_git_path(path:&Path)->String{
+    let text=path.to_str().unwrap();
+    #[cfg(windows)]
+    {if let Some(rest)=text.strip_prefix(r"\\?\UNC\"){return format!("//{}",rest.replace('\\',"/"));}
+     return text.strip_prefix(r"\\?\").unwrap_or(text).replace('\\',"/");}
+    #[cfg(not(windows))]
+    text.to_owned()
+}
 #[test]
 fn private_bundle_zip_and_worktree_registration_actual_both_formats(){
     for fmt in ["sha1","sha256"]{
@@ -42,7 +52,7 @@ fn private_bundle_zip_and_worktree_registration_actual_both_formats(){
         let Reply::SnapshotExport(v)=c.call(Action::SnapshotExport(SnapshotExportQuery{all_refs:true,..export("bundle","all.bundle")}))else{panic!("full bundle")};
         assert!(v.verified);assert!(v.refs.contains(&"refs/heads/main".into())&&v.refs.contains(&"refs/tags/v1".into()));
         let bundle=PathBuf::from(v.output_path);
-        let verify=git(root,&["bundle","list-heads",bundle.to_str().unwrap()]);assert!(String::from_utf8(verify).unwrap().contains(&head));
+        let arg=fixture_git_path(&bundle);let verify=git(root,&["bundle","list-heads",&arg]);assert!(String::from_utf8(verify).unwrap().contains(&head));
         let Reply::SnapshotExport(v)=c.call(Action::SnapshotExport(SnapshotExportQuery{revision:"refs/heads/main".into(),from_revision:initial.clone(),..export("bundle","incremental.bundle")}))else{panic!("incremental bundle")};
         assert!(v.verified);assert!(v.prerequisites.contains(&initial));let inc=PathBuf::from(v.output_path);
         assert!(matches!(c.call(Action::SnapshotExport(SnapshotExportQuery{external_destination:true,all_refs:true,..export("bundle","all.bundle")})),Reply::Failure(_)));
@@ -117,9 +127,15 @@ fn target_occupancy_change_during_actual_private_worktree_is_rejected(){
     use std::os::unix::fs::PermissionsExt;
     let source=workspace_fixture("sha256");let root=source.path();
     std::fs::write(root.join("f"),b"base").unwrap();git(root,&["add","f"]);git(root,&["commit","-qm","base"]);
-    let controls=TempDir::new().unwrap();let marker=controls.path().join("started");let resume=controls.path().join("resume");
-    let target=controls.path().join("target");std::fs::create_dir(&target).unwrap();
-    let wrapper=controls.path().join("git-fixture");
+    let controls=TempDir::new().unwrap();
+    // The actual target proof rejects alias parents (macOS temp_dir may
+    // spell /var/... although the physical directory is /private/var/...).
+    // Pick the canonical generated fixture, as normal UI directory selection
+    // does, so the test reaches the real native worktree-add race window.
+    let controls_root=controls.path().canonicalize().unwrap();
+    let marker=controls_root.join("started");let resume=controls_root.join("resume");
+    let target=controls_root.join("target");std::fs::create_dir(&target).unwrap();
+    let wrapper=controls_root.join("git-fixture");
     let script=format!(r#"#!/bin/sh
 prev=""
 for arg in "$@"; do

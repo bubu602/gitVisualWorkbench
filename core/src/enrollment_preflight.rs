@@ -21,6 +21,14 @@ pub fn preflight(q:pb::EnrollmentPreflightQuery,repo:pb::Repository,identity:[(u
     #[cfg(not(target_os="linux"))]
     {Ok(report(q,&repo,"unsupported_platform",0,false))}
 }
+// Separate internal detached-preservation structural observation. The public
+// enrollment_preflight still explicitly refuses detached HEAD and grants no write.
+#[cfg(target_os="linux")]
+pub(crate) fn preflight_detached(repo:pb::Repository,identity:[(u64,u64);3],cancel:&Cancel)->R<pb::EnrollmentPreflight>{
+    let q=pb::EnrollmentPreflightQuery{tree_id:repo.tree_id.clone()};if *cancel.borrow(){return Err(canceled());}
+    if repo.bare||repo.shallow||!repo.sequence.is_empty()||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||!repo.head_ref.is_empty()||!crate::git::is_oid(&repo.head_oid,if repo.object_format=="sha1"{40}else if repo.object_format=="sha256"{64}else{0})||repo.head_oid.is_empty(){return Ok(report(q,&repo,"unsupported_detached_topology",0,false));}
+    linux::run(q,repo,identity,String::new(),cancel)
+}
 #[cfg(target_os="linux")]
 mod linux{
     use super::*;
@@ -105,20 +113,20 @@ mod linux{
             if present(&git,p)?{return Err("unsupported_metadata_feature");}}
         if present(&git,"hooks")?{let h=dir(&git,Path::new("hooks"),dev,mnt)?;
             if h.entries().map_err(|_|"metadata_unverified")?.next().is_some(){return Err("hooks_present");}}
-        if !head.starts_with("refs/heads/")||head.split('/').any(|p|p.is_empty()||p=="."||p==".."||!p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))){return Err("unsupported_head_name");}
+        let detached=head.is_empty();if !detached&&(!head.starts_with("refs/heads/")||head.split('/').any(|p|p.is_empty()||p=="."||p==".."||!p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.')))){return Err("unsupported_head_name");}
         let actual=read(&git,Path::new("HEAD"),dev,mnt,1024)?.ok_or("metadata_unverified")?;
-        if actual!=format!("ref: {head}\n").as_bytes(){return Err("metadata_changed");}add(&mut d,&actual);
+        let expected=if detached{format!("{}\n",repo.head_oid)}else{format!("ref: {head}\n")};if actual!=expected.as_bytes(){return Err("metadata_changed");}add(&mut d,&actual);
         let cfg=read(&git,Path::new("config"),dev,mnt,64*1024)?.ok_or("metadata_unverified")?;
         if !minimal_config(&cfg,&repo.object_format){return Err("unsupported_local_configuration");}add(&mut d,&cfg);
         let index=read(&git,Path::new("index"),dev,mnt,32*1024*1024)?;
         if let Some(i)=&index{if i.len()<12||!i.starts_with(b"DIRC"){return Err("unsupported_index_or_object_store");}add(&mut d,i);}
         else{add(&mut d,b"absent index");}
-        let mut reference=git.try_clone().map_err(|_|"metadata_unverified")?;let parts=head.split('/').collect::<Vec<_>>();
+        if !detached{let mut reference=git.try_clone().map_err(|_|"metadata_unverified")?;let parts=head.split('/').collect::<Vec<_>>();
         for p in &parts[..parts.len()-1]{if !present(&reference,p)?{return Err("unsupported_metadata_feature");} reference=dir(&reference,Path::new(p),dev,mnt)?;}
         let oid=read(&reference,Path::new(parts.last().unwrap()),dev,mnt,128)?;
         if repo.head_oid.is_empty(){if oid.is_some(){return Err("metadata_changed");}}
         else if oid.as_deref()!=Some(format!("{}\n",repo.head_oid).as_bytes()){return Err("metadata_changed");}
-        add(&mut d,&oid.unwrap_or_default());Ok((d.finalize().into(),count as u32,index.is_some()))
+        add(&mut d,&oid.unwrap_or_default());}Ok((d.finalize().into(),count as u32,index.is_some()))
     }
     pub(super) fn run(q:pb::EnrollmentPreflightQuery,repo:pb::Repository,identity:[(u64,u64);3],head:String,cancel:&Cancel)->R<pb::EnrollmentPreflight>{
         let a=observe(&repo,identity,&head,cancel);if *cancel.borrow(){return Err(canceled());}

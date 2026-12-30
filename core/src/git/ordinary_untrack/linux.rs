@@ -139,12 +139,19 @@ impl Source{
         if m.mode()&0o777!=0o644{return Err(denied());}Ok(b)
     }
     fn structural(&self,allow_owned_locks:bool,c:&Cancel)->Result<Key>{
+        self.structural_loose(allow_owned_locks,None,c)
+    }
+    // No exclusion for any existing caller. Only an actual anchored loose
+    // publication can supply this private typed proof of one exact addition.
+    fn structural_loose(&self,allow_owned_locks:bool,delta:Option<&stage_publish::loose::PublishedLoose>,c:&Cancel)->Result<Key>{
         let (root,g,dev,mnt)=self.ensure_open()?;let md=root.dir_metadata().map_err(|_|stale())?;
         let mut d=Sha256::new();d.update(b"gitdock-ordinary-untrack-structure");d.update(dev.to_be_bytes());d.update(mnt.to_be_bytes());
         for v in [md.dev(),md.ino(),md.mode() as u64,md.uid() as u64]{d.update(v.to_be_bytes());}
         let branch_lock=format!("refs/heads/{}.lock",self.branch);
         let mut count=0usize;
-        self.walk(&g,"",dev,mnt,0,&mut count,&mut d,allow_owned_locks,&branch_lock,c)?;
+        let mut found_delta=false;
+        self.walk(&g,"",dev,mnt,0,&mut count,&mut d,allow_owned_locks,&branch_lock,delta,&mut found_delta,c)?;
+        if delta.is_some()!=found_delta{return Err(stale());}
         for forbidden in ["commondir","worktrees","reftable","objects/info/alternates","info/attributes","config.worktree","packed-refs","shallow",
             "MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer","rebase-merge","rebase-apply","modules","refs/replace","info/grafts","info/sparse-checkout","BISECT_LOG"]{
             match g.symlink_metadata(forbidden){Err(e) if e.kind()==ErrorKind::NotFound=>{},_=>return Err(denied())}
@@ -174,7 +181,7 @@ impl Source{
     }
     #[allow(clippy::too_many_arguments)]
     fn walk(&self,dir:&Dir,prefix:&str,dev:u64,mnt:u64,depth:usize,count:&mut usize,d:&mut Sha256,
-        allow:bool,branch_lock:&str,c:&Cancel)->Result<()>{
+        allow:bool,branch_lock:&str,delta:Option<&stage_publish::loose::PublishedLoose>,found_delta:&mut bool,c:&Cancel)->Result<()>{
         if depth>16{return Err(limited());}
         let md=dir.dir_metadata().map_err(|_|stale())?;
         for v in [md.dev(),md.ino(),md.mode() as u64,md.uid() as u64]{d.update(v.to_be_bytes());}
@@ -191,10 +198,15 @@ impl Source{
                 }return Err(failure(ErrorCode::Busy,"仓库存在外部锁；不会删除"));
             }
             if s.starts_with("sharedindex.")||s.ends_with(".promisor"){return Err(denied());}
+            if let Some(delta)=delta{
+                if delta.skip(dir,&path,&name,dev,mnt)?{
+                    if *found_delta{return Err(stale());}*found_delta=true;continue;
+                }
+            }
             d.update((path.len() as u64).to_be_bytes());d.update(path.as_bytes());
             let m=dir.symlink_metadata(&name).map_err(|_|stale())?;
             if !owner(&m,dev){return Err(denied());}
-            if m.is_dir(){self.walk(&open_child(dir,Path::new(&name),dev,mnt)?,&path,dev,mnt,depth+1,count,d,allow,branch_lock,c)?;}
+            if m.is_dir(){self.walk(&open_child(dir,Path::new(&name),dev,mnt)?,&path,dev,mnt,depth+1,count,d,allow,branch_lock,delta,found_delta,c)?;}
             else{
                 let _=open_file(dir,Path::new(&name),&m,dev,mnt)?;
                 if path=="index"{d.update(m.mode().to_be_bytes());d.update(m.uid().to_be_bytes());}
@@ -534,3 +546,5 @@ pub(in crate::git) use stage_publish::StageSession;
 pub(in crate::git) mod clean_review;
 
 pub(in crate::git) use unstage_publish::LineSession;
+
+pub(in crate::git) mod file_delete_review;

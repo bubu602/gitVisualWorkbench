@@ -66,6 +66,8 @@ mod workspace;
 
 #[path = "protocol/ordinary_file.rs"]
 mod ordinary_file;
+#[path = "protocol/flow08_review.rs"]
+mod flow08_review;
 #[path = "protocol/linked_stage_flow.rs"]
 mod linked_stage_flow;
 #[path = "protocol/ordinary_unstage_lines.rs"]
@@ -1992,10 +1994,17 @@ fn range_diff_returns_changed_pair_and_bounded_interdiff(){
 #[test]
 fn config_draft_validates_local_scope_metadata_without_writes_or_alias_execution(){
     use gitdock_core::pb::ConfigDraftQuery;
+    // Test actual fixture values; the permitted tree_id can contain /private
+    // on macOS, so generic path words are not secret sentinels.
+    const EMAIL_MARKER:&str="gdprivacy-config-email-x7m4";
+    const COMMAND_MARKER:&str="gdprivacy-config-command-x7m4";
+    let assert_redacted=|m:&gitdock_core::pb::ConfigDraftPreview,marker:&str|{
+        assert!(!m.encode_to_vec().windows(marker.len()).any(|b|b==marker.as_bytes()),"config draft echoed sensitive fixture marker");
+    };
     for format in ["sha1","sha256"]{
         let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);
         git(dir,&["config","--add","pull.rebase","false"]);git(dir,&["config","--add","pull.rebase","true"]);
-        git(dir,&["config","alias.loop","future"]);git(dir,&["config","alias.external","!echo forbidden > forbidden-config-ran"]);
+        git(dir,&["config","alias.loop","future"]);git(dir,&["config","alias.external",&format!("!echo {COMMAND_MARKER} > forbidden-config-ran")]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
         let q=|target,alias:&str,candidate:&str,remove|Action::ConfigDraft(ConfigDraftQuery{tree_id:repo.tree_id.clone(),target,alias_name:alias.into(),candidate:candidate.into(),remove});
         let before=snapshot(dir);
@@ -2005,12 +2014,12 @@ fn config_draft_validates_local_scope_metadata_without_writes_or_alias_execution
         for action in [q(1,"","not-bool",false),q(2,"","bad\nname",false),q(3,"","no-email",false),q(5,"bad.key","status",false),q(1,"","false",true)]{
             assert!(matches!(c.call(action),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
         }
-        let Reply::ConfigDraft(m)=c.call(q(3,"","private@example.invalid",false))else{panic!("email draft")};
-        assert!(!m.encode_to_vec().windows(7).any(|b|b==b"private"));
+        let Reply::ConfigDraft(m)=c.call(q(3,"",&format!("{EMAIL_MARKER}@example.invalid"),false))else{panic!("email draft")};
+        assert_redacted(&m,EMAIL_MARKER);
         let Reply::ConfigDraft(m)=c.call(q(5,"future","loop --oneline",false))else{panic!("cycle")};assert!(m.alias_cycle_possible);
-        let Reply::ConfigDraft(m)=c.call(q(5,"newalias","external",false))else{panic!("shell")};assert!(m.alias_shell_like);
-        let Reply::ConfigDraft(m)=c.call(q(5,"newalias","!echo private-command",false))else{panic!("shell")};assert!(m.alias_shell_like);
-        assert!(!m.encode_to_vec().windows(7).any(|b|b==b"private"));assert!(!dir.join("forbidden-config-ran").exists());
+        let Reply::ConfigDraft(m)=c.call(q(5,"newalias","external",false))else{panic!("shell")};assert!(m.alias_shell_like);assert_redacted(&m,COMMAND_MARKER);
+        let Reply::ConfigDraft(m)=c.call(q(5,"newalias",&format!("!echo {COMMAND_MARKER}"),false))else{panic!("shell")};assert!(m.alias_shell_like);
+        assert_redacted(&m,COMMAND_MARKER);assert!(!dir.join("forbidden-config-ran").exists());
         assert_eq!(snapshot(dir),before);
         git(dir,&["config","--unset-all","pull.rebase"]);
         let changed=snapshot(dir);let Reply::ConfigDraft(m)=c.call(q(1,"","true",false))else{panic!("changed count")};assert_eq!(m.current_count,0);assert_eq!(snapshot(dir),changed);
@@ -2062,12 +2071,16 @@ fn repository_structure_real_dispatch_keeps_worker_alive_and_context_unchanged()
 #[test]
 fn remote_review_observes_real_local_remote_fetch_prune_divergence_and_staleness(){
     use gitdock_core::pb::RemoteReviewQuery;
+    const REMOTE_MARKER:&str="gdprivacy-local-remote-v6k9";
+    let assert_redacted=|m:&gitdock_core::pb::RemoteReview|{
+        assert!(!m.encode_to_vec().windows(REMOTE_MARKER.len()).any(|b|b==REMOTE_MARKER.as_bytes()),"remote review echoed private fixture address");
+    };
     for format in ["sha1","sha256"]{
         // Network-free integration fixture: all mutation is confined to these
         // independently created disposable repositories; product IPC only reads.
         let source=workspace_fixture(format);let dir=source.path();
         let peer=workspace_fixture(format);let p=peer.path();
-        let bare_home=TempDir::new().unwrap();let bare=bare_home.path().join("private local remote.git");
+        let bare_home=TempDir::new().unwrap();let bare=bare_home.path().join(format!("{REMOTE_MARKER} local remote.git"));
         std::fs::create_dir(&bare).unwrap();
         git(&bare,&["init","-q","--template=","--bare","-b","main",&format!("--object-format={format}")]);
         git(&bare,&["config","maintenance.auto","false"]);git(&bare,&["config","gc.auto","0"]);git(&bare,&["config","receive.autogc","false"]);
@@ -2097,13 +2110,13 @@ fn remote_review_observes_real_local_remote_fetch_prune_divergence_and_staleness
         assert_eq!((first.ahead,first.behind),(2,3));assert_eq!(first.configured_dependency_count,1);
         assert_eq!(first.local_branch_dependencies,["refs/heads/main"]);assert_eq!(first.upstream_ref,"refs/remotes/origin/main");
         assert!(first.tips.iter().any(|t|t.display_ref=="refs/remotes/origin/temporary"));
-        assert!(!first.encode_to_vec().windows(7).any(|w|w==b"private"));
+        assert_redacted(&first);
         assert_eq!(snapshot(dir),before);assert_eq!(snapshot(&bare),remote_before);
         git(p,&["commit","--allow-empty","-qm","peer advanced"]);
         git(p,&["-c","protocol.file.allow=always","push","origin","main",":refs/heads/temporary"]);
         let remote_before=snapshot(&bare);let before=snapshot(dir);
         let Reply::RemoteReview(still_local)=c.call(query(&first.observed_upstream_oid))else{panic!("still local")};
-        assert!(!still_local.snapshot_changed);assert_eq!(still_local.observed_upstream_oid,first.observed_upstream_oid);
+        assert_redacted(&still_local);assert!(!still_local.snapshot_changed);assert_eq!(still_local.observed_upstream_oid,first.observed_upstream_oid);
         assert_eq!(snapshot(dir),before);assert_eq!(snapshot(&bare),remote_before);
         // A test-authorized local fetch updates only local tracking refs; the
         // existing IPC context must detect the new snapshot without rewriting it.
@@ -2111,12 +2124,12 @@ fn remote_review_observes_real_local_remote_fetch_prune_divergence_and_staleness
         assert_eq!(std::fs::read(dir.join("untracked-local.txt")).unwrap(),b"do not touch");
         let before=snapshot(dir);let remote_before=snapshot(&bare);
         let Reply::RemoteReview(next)=c.call(query(&first.observed_upstream_oid))else{panic!("next review")};
-        assert!(next.graph_known&&next.snapshot_changed);assert_eq!((next.ahead,next.behind),(2,4));
+        assert_redacted(&next);assert!(next.graph_known&&next.snapshot_changed);assert_eq!((next.ahead,next.behind),(2,4));
         assert!(!next.tips.iter().any(|t|t.display_ref=="refs/remotes/origin/temporary"));
         assert_eq!(next.head_oid,first.head_oid);assert_eq!(snapshot(dir),before);assert_eq!(snapshot(&bare),remote_before);
         git(dir,&["config","--add","remote.origin.fetch","+refs/tags/*:refs/tags/*"]);
         let before=snapshot(dir);let Reply::RemoteReview(ambiguous)=c.call(query(&next.observed_upstream_oid))else{panic!("mapping review")};
-        assert!(!ambiguous.conventional_fetch_mapping&&!ambiguous.graph_known&&ambiguous.snapshot_changed);
+        assert_redacted(&ambiguous);assert!(!ambiguous.conventional_fetch_mapping&&!ambiguous.graph_known&&ambiguous.snapshot_changed);
         assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
 }
@@ -2159,23 +2172,27 @@ fn private_diff3_reuses_only_exact_observed_record_and_generates_merge_draft(){
 #[test]
 fn remote_endpoint_drafts_validate_direction_and_never_echo_or_change_addresses(){
     use gitdock_core::pb::RemoteEndpointDraftQuery;
+    const ENDPOINT_MARKER:&str="gdprivacy-endpoint-y8n5";
+    let assert_redacted=|m:&gitdock_core::pb::RemoteEndpointDraft|{
+        assert!(!m.encode_to_vec().windows(ENDPOINT_MARKER.len()).any(|b|b==ENDPOINT_MARKER.as_bytes()),"remote endpoint draft echoed private fixture address");
+    };
     for format in ["sha1","sha256"]{
         let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);
-        git(dir,&["remote","add","origin","https://private-existing.example.invalid/repo"]);
-        git(dir,&["config","--add","remote.origin.url","https://private-second.example.invalid/repo"]);
+        git(dir,&["remote","add","origin",&format!("https://{ENDPOINT_MARKER}-existing.example.invalid/repo")]);
+        git(dir,&["config","--add","remote.origin.url",&format!("https://{ENDPOINT_MARKER}-second.example.invalid/repo")]);
         git(dir,&["config","branch.main.remote","origin"]);git(dir,&["config","branch.main.merge","refs/heads/main"]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
         let q=|remote:&str,operation,candidate:&str|Action::RemoteEndpointDraft(RemoteEndpointDraftQuery{tree_id:repo.tree_id.clone(),remote_name:remote.into(),operation,candidate:candidate.into()});
         let before=snapshot(dir);
-        let Reply::RemoteEndpointDraft(push)=c.call(q("origin",2,"https://private-proposed.example.invalid/repo"))else{panic!("push draft")};
+        let Reply::RemoteEndpointDraft(push)=c.call(q("origin",2,&format!("https://{ENDPOINT_MARKER}-proposed.example.invalid/repo")))else{panic!("push draft")};
         assert_eq!((push.direct_fetch_count,push.direct_push_count,push.planned_fetch_count,push.planned_push_count),(2,0,2,1));
         assert_eq!(push.candidate_transport,"https");assert_eq!(push.configured_branch_dependencies,1);
-        assert!(!push.encode_to_vec().windows(7).any(|b|b==b"private"));
-        let proposed=dir.join("path with spaces");
+        assert_redacted(&push);
+        let proposed=dir.join(format!("{ENDPOINT_MARKER} path with spaces"));
         let Reply::RemoteEndpointDraft(fetch)=c.call(q("origin",1,proposed.to_str().unwrap()))else{panic!("fetch draft")};
-        assert_eq!((fetch.planned_fetch_count,fetch.planned_push_count),(1,0));assert_eq!(fetch.candidate_transport,"local");
+        assert_redacted(&fetch);assert_eq!((fetch.planned_fetch_count,fetch.planned_push_count),(1,0));assert_eq!(fetch.candidate_transport,"local");
         let Reply::RemoteEndpointDraft(remove)=c.call(q("origin",4,""))else{panic!("remote removal draft")};
-        assert_eq!((remove.planned_fetch_count,remove.planned_push_count,remove.configured_branch_dependencies),(0,0,1));
+        assert_redacted(&remove);assert_eq!((remove.planned_fetch_count,remove.planned_push_count,remove.configured_branch_dependencies),(0,0,1));
         assert_eq!(remove.direct_remote_keys,3);
         for candidate in ["https://user:secret@example.invalid/repo","https://example.invalid/repo?secret=private","ext::echo forbidden","file://remotehost/repo","https://-invalid.example/repo","https://example.invalid:0/repo","https://example.invalid/repo\nmore","../relative-repo"]{
             assert!(matches!(c.call(q("origin",2,candidate)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
@@ -2183,9 +2200,9 @@ fn remote_endpoint_drafts_validate_direction_and_never_echo_or_change_addresses(
         assert!(matches!(c.call(q("origin",3,"https://example.invalid/repo")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
         assert!(matches!(c.call(q("missing",4,"")),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         assert_eq!(snapshot(dir),before);
-        git(dir,&["config","--add","remote.origin.pushurl","https://private-push.example.invalid/repo"]);
+        git(dir,&["config","--add","remote.origin.pushurl",&format!("https://{ENDPOINT_MARKER}-push.example.invalid/repo")]);
         let before=snapshot(dir);let Reply::RemoteEndpointDraft(remove_push)=c.call(q("origin",3,""))else{panic!("push override removal")};
-        assert_eq!((remove_push.direct_push_count,remove_push.planned_fetch_count,remove_push.planned_push_count),(1,2,0));assert_eq!(snapshot(dir),before);
+        assert_redacted(&remove_push);assert_eq!((remove_push.direct_push_count,remove_push.planned_fetch_count,remove_push.planned_push_count),(1,2,0));assert_eq!(snapshot(dir),before);
         std::fs::write(dir.join(".git/config.lock"),b"fixture").unwrap();let before=snapshot(dir);
         assert!(matches!(c.call(q("origin",4,"")),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
@@ -2417,8 +2434,13 @@ fn durable_backup_new_only_raw_index_publication_and_independent_reopen(){
         let overlap=p.join("forbidden.gda");assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{destination_path:overlap.to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));assert!(!overlap.exists());
         assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{destination_path:occupied.to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));assert_eq!(std::fs::read(&occupied).unwrap(),b"never overwrite");
         std::fs::write(parent.join("Copy.GDA"),b"case sentinel").unwrap();
+        let names=||std::fs::read_dir(&parent).unwrap().map(|e|e.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+        let before_case=names();
         assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{destination_path:parent.join("copy.gda").to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));
-        assert!(!parent.join("copy.gda").exists());
+        // Case-insensitive APFS/HFS may resolve copy.gda to the existing
+        // Copy.GDA; actual entry spelling and contents must stay intact.
+        assert_eq!(names(),before_case);
+        assert_eq!(std::fs::read(parent.join("Copy.GDA")).unwrap(),b"case sentinel");
         std::os::unix::fs::symlink(&occupied,parent.join("linked.gda")).unwrap();
         assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{destination_path:parent.join("linked.gda").to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));
         let Reply::DurableBackupExport(result)=c.call(Action::DurableBackupExport(q.clone()))else{panic!("publish")};
@@ -2515,3 +2537,9 @@ mod ordinary_clean;
 #[cfg(target_os="linux")]
 #[path="protocol/ordinary_delete.rs"]
 mod ordinary_delete;
+
+#[cfg(target_os="linux")]
+#[path="protocol/ordinary_detached.rs"]
+mod ordinary_detached;
+#[path="protocol/ordinary_file_delete.rs"]
+mod ordinary_file_delete;

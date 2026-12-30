@@ -105,8 +105,11 @@ impl OrdinaryAnchor{
         expected_ref(&d,format)
     }
     fn tip(&self,format:&str)->Result<Option<String>>{Ok(self.old_ref(format)?.map(|p|p.oid))}
-    fn publish_expected(&self,r:&OrdinaryReceipt,format:&str,c:&Cancel)->Result<()>{self.publish_expected_head(r,&r.candidate,format,c)}
+    fn publish_expected(&self,r:&OrdinaryReceipt,format:&str,c:&Cancel)->Result<()>{self.publish_expected_head(r,r.head(),format,c)}
     fn publish_expected_head(&self,r:&OrdinaryReceipt,expected_head:&str,format:&str,c:&Cancel)->Result<()>{
+        self.publish_expected_head_checked(r,expected_head,format,c,||Ok(()))
+    }
+    fn publish_expected_head_checked(&self,r:&OrdinaryReceipt,expected_head:&str,format:&str,c:&Cancel,validate:impl FnOnce()->Result<()>)->Result<()>{
         self.check(c)?;if self.id!=r.source||key(&self.config()?)!=r.config||self.head(format)?!=expected_head||self.namespace()?!=r.namespace||self.old_ref(format)?!=r.old{return Err(stale());}
         let dir=self.tracking(r.old.is_none())?.ok_or_else(stale)?;
         let dir_key=dkey(&dir)?;
@@ -126,6 +129,15 @@ impl OrdinaryAnchor{
         // While holding the exact native Git lock, re-read old bytes, inode,
         // mode and timestamps. No force and no deletion operation exists.
         if expected_ref(&dir,format)?!=r.old{return Err(stale());}
+        if let Some((_,seal))=&r.present{if ordinary_object_seal(self,format,c)?!=*seal{return Err(stale());}}
+        validate()?;
+        // The checked import callback may read the exact material. Repeat
+        // cancellation, source anchors, HEAD/config/old ref and lock identity
+        // immediately before the irreversible native lockfile publication.
+        self.check(c)?;
+        if self.id!=r.source||key(&self.config()?)!=r.config||self.head(format)?!=expected_head||dkey(&self.tracking(false)?.ok_or_else(stale)?)?!=dir_key||expected_ref(&dir,format)?!=r.old{return Err(stale());}
+        let lock=dir.symlink_metadata("main.lock").map_err(|_|stale())?;
+        if !lock.is_file()||cnlink(&lock)!=1||cid(&lock)!=guard.id{return Err(stale());}
         if r.old.is_some(){
             // Same atomic lockfile replacement used by a cooperative native
             // Git ref writer. Existing value is eligible only after independent
@@ -146,28 +158,39 @@ impl OrdinaryAnchor{
 }
 const ORD_MAGIC:&[u8]=b"GITDOCK-ORDINARY-TRACKING-RECEIPT-V1\0";
 const ORD_FF_MAGIC:&[u8]=b"GITDOCK-ORDINARY-TRACKING-RECEIPT-V2\0";
+const ORD_V3_MAGIC:&[u8]=b"GITDOCK-ORDINARY-TRACKING-RECEIPT-V3\0";
 const ORD_ENROLL:&[u8]=b"GITDOCK-ORDINARY-TRACKING-ENROLLMENT-V1\0";
 #[derive(Clone)]
-struct OrdinaryReceipt{base:Key,source:Key,config:Key,namespace:Key,receiver:Key,remote:String,candidate:String,old:Option<OldRef>}
+struct OrdinaryReceipt{base:Key,source:Key,config:Key,namespace:Key,receiver:Key,remote:String,candidate:String,old:Option<OldRef>,present:Option<(String,Key)>}
 impl OrdinaryReceipt{
+    fn head(&self)->&str{self.present.as_ref().map(|p|p.0.as_str()).unwrap_or(&self.candidate)}
     fn encode(&self)->Vec<u8>{
-        let mut b=if self.old.is_some(){ORD_FF_MAGIC.to_vec()}else{ORD_MAGIC.to_vec()};for k in [self.base,self.source,self.config,self.namespace,self.receiver]{b.extend(k.0);}
+        let mut b=if self.present.is_some(){ORD_V3_MAGIC.to_vec()}else if self.old.is_some(){ORD_FF_MAGIC.to_vec()}else{ORD_MAGIC.to_vec()};for k in [self.base,self.source,self.config,self.namespace,self.receiver]{b.extend(k.0);}
         b.push(self.remote.len() as u8);b.extend(self.remote.as_bytes());b.extend(self.candidate.as_bytes());
+        if let Some((head,seal))=&self.present{b.push(u8::from(self.old.is_some()));b.extend(head.as_bytes());b.extend(seal.0);}
         if let Some(old)=&self.old{b.extend(old.oid.as_bytes());b.extend(old.seal.0);b.extend(old.mode.to_be_bytes());}b
     }
     fn decode(b:&[u8],base:&Receipt)->Result<Self>{
-        let (raw,ff)=if let Some(x)=b.strip_prefix(ORD_FF_MAGIC){(x,true)}else{(b.strip_prefix(ORD_MAGIC).ok_or_else(stale)?,false)};
+        let (raw,mut ff,v3)=if let Some(x)=b.strip_prefix(ORD_V3_MAGIC){(x,false,true)}else if let Some(x)=b.strip_prefix(ORD_FF_MAGIC){(x,true,false)}else{(b.strip_prefix(ORD_MAGIC).ok_or_else(stale)?,false,false)};
         let oid_len=base.candidate.len();if raw.len()<162+oid_len{return Err(stale());}
         let k=|i:usize|raw[i..i+32].try_into().map(Key).map_err(|_|stale());
-        let n=raw[160] as usize;let end=161+n+oid_len;
-        if n==0||n>64||raw.len()!=end+if ff{oid_len+36}else{0}{return Err(stale());}
+        let n=raw[160] as usize;let candidate_end=161+n+oid_len;
+        if n==0||n>64||raw.len()<candidate_end{return Err(stale());}
+        let (end,present)=if v3{
+            let end=candidate_end+1+oid_len+32;if raw.len()<end||raw[candidate_end]>1{return Err(stale());}
+            ff=raw[candidate_end]==1;
+            let head=std::str::from_utf8(&raw[candidate_end+1..candidate_end+1+oid_len]).map_err(|_|stale())?.to_owned();
+            if !oid(&head,&base.format){return Err(stale());}
+            (end,Some((head,k(candidate_end+1+oid_len)?)))
+        }else{(candidate_end,None)};
+        if raw.len()!=end+if ff{oid_len+36}else{0}{return Err(stale());}
         let old=if ff{
             let value=std::str::from_utf8(&raw[end..end+oid_len]).map_err(|_|stale())?.to_owned();
             let seal=k(end+oid_len)?;let mode=u32::from_be_bytes(raw[end+oid_len+32..].try_into().map_err(|_|stale())?);
             if !oid(&value,&base.format)||mode>0o777||mode&0o022!=0{return Err(stale());}Some(OldRef{oid:value,seal,mode})
         }else{None};
-        let r=Self{base:k(0)?,source:k(32)?,config:k(64)?,namespace:k(96)?,receiver:k(128)?,remote:std::str::from_utf8(&raw[161..161+n]).map_err(|_|stale())?.into(),candidate:std::str::from_utf8(&raw[161+n..end]).map_err(|_|stale())?.into(),old};
-        if !ordinary_remote_name(&r.remote)||r.base!=base.plan()||!oid(&r.candidate,&base.format)||!ff&&r.candidate!=base.candidate||r.old.as_ref().is_some_and(|p|p.oid==r.candidate)||r.encode()!=b{return Err(stale());}Ok(r)
+        let r=Self{base:k(0)?,source:k(32)?,config:k(64)?,namespace:k(96)?,receiver:k(128)?,remote:std::str::from_utf8(&raw[161..161+n]).map_err(|_|stale())?.into(),candidate:std::str::from_utf8(&raw[161+n..candidate_end]).map_err(|_|stale())?.into(),old,present};
+        if !ordinary_remote_name(&r.remote)||r.base!=base.plan()||!oid(&r.candidate,&base.format)||!v3&&!ff&&r.candidate!=base.candidate||r.present.as_ref().is_some_and(|p|p.0==r.candidate)||r.old.as_ref().is_some_and(|p|p.oid==r.candidate)||r.encode()!=b{return Err(stale());}Ok(r)
     }
     fn plan(&self)->Key{domain(b"gitdock/ordinary-tracking-plan/v1",&self.encode())}
     fn record(&self)->RecordSpec{let b=self.encode();RecordSpec{kind:Kind::Receipt,id:self.plan(),len:b.len() as u64,digest:key(&b)}}
@@ -188,7 +211,7 @@ impl OrdinaryReceipt{
         let bytes=regular(&path,512)?;let b=bytes.strip_prefix(ORD_ENROLL).ok_or_else(stale)?;
         if b.len()!=72||b[..32]!=*plan{return Err(stale());}
         let spec=RecordSpec{kind:Kind::Receipt,id:Key(b[..32].try_into().map_err(|_|stale())?),digest:Key(b[32..64].try_into().map_err(|_|stale())?),len:u64::from_be_bytes(b[64..].try_into().map_err(|_|stale())?)};
-        if spec.len==0||spec.len>512{return Err(stale());}
+        if spec.len==0||spec.len>640{return Err(stale());}
         let store=s.store.as_ref().ok_or_else(stale)?;let mut raw=Vec::new();store.read(spec,||*c.borrow()).map_err(store_err)?.read_to_end(&mut raw).map_err(|_|stale())?;
         let r=Self::decode(&raw,&s.receipt)?;if r.plan()!=spec.id||r.record().digest!=spec.digest{return Err(stale());}
         let mut backup=Vec::new();store.read(r.backup(),||*c.borrow()).map_err(store_err)?.read_to_end(&mut backup).map_err(|_|stale())?;
@@ -229,15 +252,32 @@ fn verify_ordinary_pack(exe:&Path,format:&str,candidate:&str,old:Option<&OldRef>
 }
 fn ordinary_scene(s:&Session,a:&OrdinaryAnchor,r:&OrdinaryReceipt,c:&Cancel)->Result<Option<String>>{
     a.check(c)?;
-    if a.id!=r.source||a.remote!=r.remote||key(&a.config()?)!=r.config||a.head(&s.receipt.format)?!=r.candidate{return Err(stale());}
+    if a.id!=r.source||a.remote!=r.remote||key(&a.config()?)!=r.config||a.head(&s.receipt.format)?!=r.head(){return Err(stale());}
     let receiver=s.native.path(Repo::Receiver);s.native.safe_layout(Repo::Receiver,c)?;
     if dir_id(&receiver)?!=s.receipt.receiver_id||snapshot(&receiver,false,c)?!=r.receiver||snapshot(&receiver,true,c)?!=s.receipt.receiver_meta||s.native.read_ref(Repo::Receiver,&s.receipt.format,c)?.as_deref()!=Some(r.candidate.as_str()){return Err(stale());}
     s.native.run(Repo::Receiver,&["fsck","--full","--strict"],None,c)?;
     if snapshot(&receiver,false,c)?!=r.receiver{return Err(stale());}
     let tip=a.tip(&s.receipt.format)?;
     if tip.as_deref()!=Some(r.candidate.as_str())&&tip.as_deref()!=r.old.as_ref().map(|x|x.oid.as_str()){return Err(stale());}
-    a.check(c)?;if key(&a.config()?)!=r.config||a.head(&s.receipt.format)?!=r.candidate||a.tip(&s.receipt.format)?!=tip{return Err(stale());}
+    a.check(c)?;if key(&a.config()?)!=r.config||a.head(&s.receipt.format)?!=r.head()||a.tip(&s.receipt.format)?!=tip{return Err(stale());}
+    if let Some((_,seal))=&r.present{
+        if ordinary_object_seal(a,&s.receipt.format,c)?!=*seal{return Err(stale());}
+    }
     Ok(tip)
+}
+fn ordinary_object_seal(a:&OrdinaryAnchor,format:&str,c:&Cancel)->Result<Key>{
+    let layout=object_layout(a,format,"",c)?;
+    let mut h=Sha256::new();field(&mut h,b"gitdock/ordinary-existing-object-layout/v3");
+    for k in [layout.objects_id,layout.pack_id,layout.others]{h.update(k.0);}Ok(Key(h.finalize().into()))
+}
+fn verify_existing_source(s:&Session,a:&OrdinaryAnchor,r:&OrdinaryReceipt,c:&Cancel)->Result<()>{
+    if let Some((_,seal))=&r.present{
+        if ordinary_object_seal(a,&s.receipt.format,c)?!=*seal||key(&a.config()?)!=r.config||a.head(&s.receipt.format)?!=r.head(){return Err(stale());}
+        if import_source_query(s,a,&r.candidate,false,c)?!=format!("{} commit\n",r.candidate).as_bytes(){return Err(stale());}
+        let pack=import_source_query(s,a,&r.candidate,true,c)?;
+        verify_ordinary_pack(&s.native.exe,&s.receipt.format,&r.candidate,r.old.as_ref(),&pack,c)?;
+        if ordinary_object_seal(a,&s.receipt.format,c)?!=*seal||key(&a.config()?)!=r.config||a.head(&s.receipt.format)?!=r.head(){return Err(stale());}
+    }Ok(())
 }
 fn ordinary_git_readback(s:&Session,a:&OrdinaryAnchor,r:&OrdinaryReceipt,expected:&str,c:&Cancel)->Result<()>{
     s.native.attest()?;a.check(c)?;
@@ -257,23 +297,25 @@ fn ordinary_git_readback(s:&Session,a:&OrdinaryAnchor,r:&OrdinaryReceipt,expecte
 }
 fn ordinary_status(s:&Session,r:&OrdinaryReceipt,tree:String,t:Task,obs:Result<Option<String>>)->pb::OrdinaryTrackingPublication{
     let verified=obs.is_ok();let tip=obs.ok().flatten().unwrap_or_default();let completed=t.state==State::Completed&&verified&&tip==r.candidate;
-    pb::OrdinaryTrackingPublication{tree_id:tree,workspace_id:s.id.clone(),remote_name:r.remote.clone(),plan_id:r.plan().0.to_vec(),receipt_digest:r.record().digest.0.to_vec(),candidate_oid:r.candidate.clone(),tracking_ref:format!("refs/remotes/{}/main",r.remote),
+    pb::OrdinaryTrackingPublication{tree_id:tree,workspace_id:s.id.clone(),remote_name:r.remote.clone(),plan_id:r.plan().0.to_vec(),receipt_digest:r.record().digest.0.to_vec(),candidate_oid:r.candidate.clone(),source_head_oid:r.head().into(),tracking_ref:format!("refs/remotes/{}/main",r.remote),
         absence_backed_up:r.old.is_none(),exact_old_ref_backed_up:true,expected_old_oid:r.old.as_ref().map(|x|x.oid.clone()).unwrap_or_default(),fast_forward_verified:r.old.is_some(),task_id:t.id,sequence:t.sequence,observed_tracking_oid:tip,completed,unknown:!completed,source_config_head_verified:verified,receiver_unchanged:verified,only_tracking_written_by_core:true,..Default::default()}
 }
-pub(crate) async fn ordinary_tracking_prepare(exe:PathBuf,source:String,workspace:String,remote:String,candidate:String,config_digest:[u8;32],pack:Vec<u8>,c:Cancel)->Result<pb::OrdinaryTrackingPublication>{
+pub(crate) async fn ordinary_tracking_prepare(exe:PathBuf,source:String,workspace:String,remote:String,source_head:String,candidate:String,config_digest:[u8;32],pack:Vec<u8>,c:Cancel)->Result<pb::OrdinaryTrackingPublication>{
     tokio::task::spawn_blocking(move||{
         let a=OrdinaryAnchor::open(Path::new(&source),&remote,&c)?;let s=ordinary_vault(&exe,&a,&workspace,&c)?;
         let old=a.old_ref(&s.receipt.format)?;
-        if !oid(&candidate,&s.receipt.format)||old.is_none()&&candidate!=s.receipt.candidate||key(&a.config()?)!=Key(config_digest)||a.head(&s.receipt.format)?!=candidate{return Err(stale());}
+        if !oid(&candidate,&s.receipt.format)||source_head==candidate&&old.is_none()&&candidate!=s.receipt.candidate||key(&a.config()?)!=Key(config_digest)||a.head(&s.receipt.format)?!=source_head{return Err(stale());}
         verify_ordinary_pack(&exe,&s.receipt.format,&candidate,old.as_ref(),&pack,&c)?;
-        let r=OrdinaryReceipt{base:s.receipt.plan(),source:a.id,config:key(&a.config()?),namespace:a.namespace()?,receiver:snapshot(&s.native.path(Repo::Receiver),false,&c)?,remote,candidate,old};
+        let present=if source_head!=candidate{Some((source_head,ordinary_object_seal(&a,&s.receipt.format,&c)?))}else{None};
+        let r=OrdinaryReceipt{base:s.receipt.plan(),source:a.id,config:key(&a.config()?),namespace:a.namespace()?,receiver:snapshot(&s.native.path(Repo::Receiver),false,&c)?,remote,candidate,old,present};
         if r.config!=Key(config_digest)||a.old_ref(&s.receipt.format)?!=r.old{return Err(stale());}
         if ordinary_scene(&s,&a,&r,&c)?.as_deref()!=r.old.as_ref().map(|x|x.oid.as_str()){return Err(stale());}
+        verify_existing_source(&s,&a,&r,&c)?;
         let store=s.store.as_ref().ok_or_else(stale)?;
         store.publish(r.backup(),Cursor::new(r.backup_bytes()),||*c.borrow()).map_err(store_err)?;
         store.publish(r.record(),Cursor::new(r.encode()),||*c.borrow()).map_err(store_err)?;r.save(&s.root)?;
         let mut challenge=[0;32];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut challenge)).map_err(|_|denied())?;
-        Ok(pb::OrdinaryTrackingPublication{workspace_id:workspace,remote_name:r.remote.clone(),plan_id:r.plan().0.to_vec(),receipt_digest:r.record().digest.0.to_vec(),challenge:challenge.to_vec(),candidate_oid:r.candidate.clone(),tracking_ref:format!("refs/remotes/{}/main",r.remote),absence_backed_up:r.old.is_none(),exact_old_ref_backed_up:true,expected_old_oid:r.old.as_ref().map(|x|x.oid.clone()).unwrap_or_default(),fast_forward_verified:r.old.is_some(),plan_ready:true,..Default::default()})
+        Ok(pb::OrdinaryTrackingPublication{workspace_id:workspace,remote_name:r.remote.clone(),plan_id:r.plan().0.to_vec(),receipt_digest:r.record().digest.0.to_vec(),challenge:challenge.to_vec(),candidate_oid:r.candidate.clone(),source_head_oid:r.head().into(),tracking_ref:format!("refs/remotes/{}/main",r.remote),absence_backed_up:r.old.is_none(),exact_old_ref_backed_up:true,expected_old_oid:r.old.as_ref().map(|x|x.oid.clone()).unwrap_or_default(),fast_forward_verified:r.old.is_some(),plan_ready:true,..Default::default()})
     }).await.map_err(|_|stale())?
 }
 pub(crate) async fn ordinary_tracking_confirm(exe:PathBuf,source:String,q:pb::OrdinaryTrackingConfirm,pack:Vec<u8>,c:Cancel)->Result<pb::OrdinaryTrackingPublication>{
@@ -284,11 +326,12 @@ pub(crate) async fn ordinary_tracking_confirm(exe:PathBuf,source:String,q:pb::Or
         if q.receipt_digest!=r.record().digest.0||a.namespace()?!=r.namespace||a.old_ref(&s.receipt.format)?!=r.old||ordinary_scene(&s,&a,&r,&c)?.as_deref()!=r.old.as_ref().map(|x|x.oid.as_str()){return Err(stale());}
         verify_ordinary_pack(&exe,&s.receipt.format,&r.candidate,r.old.as_ref(),&pack,&c)?;
         if a.namespace()?!=r.namespace||a.old_ref(&s.receipt.format)?!=r.old||ordinary_scene(&s,&a,&r,&c)?.as_deref()!=r.old.as_ref().map(|x|x.oid.as_str()){return Err(stale());}
+        verify_existing_source(&s,&a,&r,&c)?;
         let cf=r.confirmation(&s.receipt);let ledger=s.ledger.as_mut().ok_or_else(stale)?;let submitted=ledger.submit(&cf).map_err(ledger_err)?;
         let Some(ticket)=submitted.ticket else{return Err(stale());};let running=ledger.claim(ticket).map_err(ledger_err)?;
-        let result=(||{a.publish_expected(&r,&s.receipt.format,&c)?;ordinary_git_readback(&s,&a,&r,&r.candidate,&c)?;ordinary_scene(&s,&a,&r,&c)})();
+        let result=(||{verify_existing_source(&s,&a,&r,&c)?;a.publish_expected(&r,&s.receipt.format,&c)?;ordinary_git_readback(&s,&a,&r,&r.candidate,&c)?;verify_existing_source(&s,&a,&r,&c)?;ordinary_scene(&s,&a,&r,&c)})();
         let success=result.as_ref().is_ok_and(|tip|tip.as_deref()==Some(r.candidate.as_str()));
-        let observed=if result.is_ok(){result}else{ordinary_scene(&s,&a,&r,&c)};
+        let observed=if result.is_ok(){result}else{let (_sender,terminal)=tokio::sync::watch::channel(false);ordinary_scene(&s,&a,&r,&terminal).and_then(|tip|{verify_existing_source(&s,&a,&r,&terminal)?;Ok(tip)})};
         let outcome=if success{Outcome::Completed(domain(b"gitdock/ordinary-observed/v1",&r.encode()))}else{Outcome::Unknown};
         let task=s.ledger.as_mut().ok_or_else(stale)?.record_outcome(running,outcome).map_err(ledger_err)?;Ok(ordinary_status(&s,&r,q.tree_id,task,observed))
     }).await.map_err(|_|stale())?
@@ -302,7 +345,12 @@ pub(crate) async fn ordinary_tracking_recheck(exe:PathBuf,source:String,q:pb::Or
         let ledger=s.ledger.as_ref().ok_or_else(stale)?;
         let task=ledger.lookup_plan(r.source,r.plan()).map_err(ledger_err)?.ok_or_else(stale)?;
         let task=ledger.verify_identity(task.id,&r.confirmation(&s.receipt)).map_err(ledger_err)?;
-        let observed=ordinary_scene(&s,&a,&r,&c).and_then(|tip|{if let Some(id)=tip.as_deref(){ordinary_git_readback(&s,&a,&r,id,&c)?;}Ok(tip)});
+        let observed=ordinary_scene(&s,&a,&r,&c).and_then(|tip|{
+            verify_existing_source(&s,&a,&r,&c)?;
+            if let Some(id)=tip.as_deref(){ordinary_git_readback(&s,&a,&r,id,&c)?;}
+            let final_tip=ordinary_scene(&s,&a,&r,&c)?;
+            if final_tip!=tip{return Err(stale());}Ok(final_tip)
+        });
         let task=if observed.as_ref().is_ok_and(|tip|tip.as_deref()==Some(r.candidate.as_str()))&&matches!(task.state,State::Unknown|State::Running|State::CancelRequested|State::Partial|State::Paused){
             s.ledger.as_mut().ok_or_else(stale)?.reconcile_after_verification(task,Outcome::Completed(domain(b"gitdock/ordinary-observed/v1",&r.encode()))).map_err(ledger_err)?
         }else{task};
@@ -322,10 +370,25 @@ mod ordinary_anchor_tests{
         fs::write(git.join("config"),b"[core]\n\tbare = false\n").unwrap();
         let (_tx,c)=tokio::sync::watch::channel(false);
         let a=OrdinaryAnchor::open(&path,"origin",&c).unwrap();
-        let r=OrdinaryReceipt{base:key(b"test base"),source:a.id,config:key(&a.config().unwrap()),namespace:a.namespace().unwrap(),receiver:key(b"test receiver"),remote:"origin".into(),candidate:candidate.clone(),old:None};
+        let r=OrdinaryReceipt{base:key(b"test base"),source:a.id,config:key(&a.config().unwrap()),namespace:a.namespace().unwrap(),receiver:key(b"test receiver"),remote:"origin".into(),candidate:candidate.clone(),old:None,present:None};
         let refdir=git.join("refs/remotes/origin");let lock=refdir.join("main.lock");let target=refdir.join("main");
         fs::write(&lock,b"another Git process lock").unwrap();assert!(a.publish_expected(&r,"sha1",&c).is_err());assert_eq!(fs::read(&lock).unwrap(),b"another Git process lock");assert!(!target.exists());
         fs::remove_file(&lock).unwrap();
+        // A changed object namespace under the exact native tracking lock
+        // must fail before any tracking publication. This unit exercises the
+        // layout/CAS guard, independent native pack closure has runtime tests.
+        let pack_dir=git.join("objects/pack");fs::create_dir(&pack_dir).unwrap();
+        let name=format!("pack-{}", "3".repeat(40));
+        let pack=pack_dir.join(format!("{name}.pack"));let idx=pack_dir.join(format!("{name}.idx"));
+        fs::write(&pack,b"generated old pack marker").unwrap();fs::write(&idx,b"generated index marker").unwrap();
+        let seal=ordinary_object_seal(&a,"sha1",&c).unwrap();
+        assert!(a.publish_expected_head_checked(&r,&candidate,"sha1",&c,||{
+            assert!(lock.exists());fs::write(&idx,b"changed foreign index marker").unwrap();
+            if ordinary_object_seal(&a,"sha1",&c)?!=seal{return Err(stale());}Ok(())
+        }).is_err());
+        assert!(!target.exists()&&!lock.exists());
+        assert_eq!(fs::read(&idx).unwrap(),b"changed foreign index marker");
+
         let other="2".repeat(40);fs::write(&target,format!("{other}\n")).unwrap();
         assert!(a.publish_expected(&r,"sha1",&c).is_err());assert_eq!(fs::read_to_string(&target).unwrap().trim(),other);
         fs::remove_file(&target).unwrap();a.publish_expected(&r,"sha1",&c).unwrap();
@@ -339,7 +402,7 @@ mod ordinary_anchor_tests{
         let target=git.join("refs/remotes/origin/main");let lock=git.join("refs/remotes/origin/main.lock");
         fs::write(&target,format!("{old}\n")).unwrap();fs::set_permissions(&target,fs::Permissions::from_mode(0o600)).unwrap();
         let (_tx,c)=tokio::sync::watch::channel(false);let a=OrdinaryAnchor::open(&path,"origin",&c).unwrap();
-        let receipt=||OrdinaryReceipt{base:key(b"base"),source:a.id,config:key(&a.config().unwrap()),namespace:a.namespace().unwrap(),receiver:key(b"receiver"),remote:"origin".into(),candidate:candidate.clone(),old:a.old_ref("sha1").unwrap()};
+        let receipt=||OrdinaryReceipt{base:key(b"base"),source:a.id,config:key(&a.config().unwrap()),namespace:a.namespace().unwrap(),receiver:key(b"receiver"),remote:"origin".into(),candidate:candidate.clone(),old:a.old_ref("sha1").unwrap(),present:None};
         let r=receipt();fs::write(&lock,b"foreign lock").unwrap();assert!(a.publish_expected(&r,"sha1",&c).is_err());assert_eq!(fs::read(&lock).unwrap(),b"foreign lock");assert_eq!(fs::read_to_string(&target).unwrap().trim(),old);
         fs::remove_file(&lock).unwrap();let changed="3".repeat(40);fs::write(&target,format!("{changed}\n")).unwrap();assert!(a.publish_expected(&r,"sha1",&c).is_err());assert_eq!(fs::read_to_string(&target).unwrap().trim(),changed);
         fs::write(&target,format!("{old}\n")).unwrap();let refreshed=receipt();

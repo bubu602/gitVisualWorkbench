@@ -476,7 +476,7 @@ mod tests{
 #[allow(dead_code)]
 pub(crate) struct BornUpdate<'a>{
     root:PathBuf,executable:PathBuf,branch:String,old:String,next:String,before:Snapshot,
-    old_ref:(Identity,Vec<u8>),lease:&'a IndexLease,
+    old_ref:(Identity,Vec<u8>),identity:Option<(String,String)>,lease:&'a IndexLease,
 }
 #[allow(dead_code)]
 impl<'a> BornUpdate<'a>{
@@ -504,7 +504,12 @@ impl<'a> BornUpdate<'a>{
         let old_ref=regular(&g.join("refs/heads").join(branch))?;
         let mut expected=old.oid.clone();expected.push(b'\n');if old_ref.1!=expected{return Err(Error::Stale);}
         Ok(Self{root:root.into(),executable:executable.into(),branch:branch.into(),old:String::from_utf8(old.oid.clone()).map_err(|_|Error::Invalid)?,
-            next:String::from_utf8(candidate.oid.clone()).map_err(|_|Error::Invalid)?,before,old_ref,lease})
+            next:String::from_utf8(candidate.oid.clone()).map_err(|_|Error::Invalid)?,before,old_ref,identity:None,lease})
+    }
+    pub(crate) fn explicit_reflog_identity(mut self,name:&str,email:&str)->Result<Self>{
+        if name.is_empty()||name.len()>80||name.trim()!=name||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b" ._-'".contains(&b))||
+            email.len()>128||email.split('@').count()!=2||email.starts_with('@')||email.ends_with('@')||!email.bytes().all(|b|b.is_ascii_alphanumeric()||b"._+-@".contains(&b)){return Err(Error::Invalid);}
+        self.identity=Some((name.into(),email.into()));Ok(self)
     }
     fn recheck(&self)->Result<()>{
         self.lease.verify()?;
@@ -517,6 +522,7 @@ impl<'a> BornUpdate<'a>{
             .env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","")
             .current_dir(&self.root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","update-ref","--stdin"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        if let Some((name,email))=&self.identity{cmd.env("GIT_COMMITTER_NAME",name).env("GIT_COMMITTER_EMAIL",email).env("GIT_AUTHOR_NAME",name).env("GIT_AUTHOR_EMAIL",email);}
         let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
         let mut t=PreparedBorn{pinned:self,child,isolation,locks:None};
         let command=format!("start\noption no-deref\nupdate refs/heads/{} {} {}\nprepare\n",t.pinned.branch,t.pinned.next,t.pinned.old);
@@ -770,6 +776,25 @@ impl<'a> PreparedBranchDelete<'a>{
     async fn stop(&mut self)->bool{self.child.stdin.take();match timeout(WAIT,self.isolation.wait(&mut self.child)).await{Ok(Ok(s))=>s.success(),_=>{let _=self.isolation.stop();false}}}
     pub(crate) async fn abort(mut self){let _=self.exchange("abort\n",b"abort: ok\n").await;self.stop().await;}
     pub(crate) async fn commit(mut self)->Publication{if self.verify().is_err(){self.abort().await;return Publication::Unknown;}let result=self.exchange("commit\n",b"commit: ok\n").await;let stopped=self.stop().await;if result.is_ok()&&stopped{Publication::Published}else{Publication::Unknown}}
+}
+// Separate atomic detached HEAD preservation native gate. Both resources
+// appear in one prepared Git transaction with explicit expected old OID and
+// absent new ref; optional existing main is independently pinned unchanged.
+pub(crate) struct PreparedDetachedAttach<'a>{root:PathBuf,new:String,main:Option<(Identity,Vec<u8>)>,before:Snapshot,lease:&'a IndexLease,child:Child,isolation:Isolation,locks:Vec<(PathBuf,Identity)>}
+impl<'a> PreparedDetachedAttach<'a>{
+    pub(crate) async fn pin(root:&Path,exe:&Path,oid:&str,new:&str,main:Option<&str>,lease:&'a IndexLease)->Result<Self>{
+        leaf(new)?;if new.eq_ignore_ascii_case("main")||new.eq_ignore_ascii_case("HEAD")||!matches!(oid.len(),40|64)||!oid.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||main.is_some_and(|m|m==oid||m.len()!=oid.len()||!m.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))||!root.is_absolute()||!exe.is_absolute()||lease.root!=root||fs::canonicalize(root).map_err(|_|Error::Unverified)?!=root{return Err(Error::Unsupported);}
+        let before=Snapshot::read(root)?;if before.head!=format!("{oid}\n").as_bytes(){return Err(Error::Stale);}lease.verify()?;let g=root.join(".git");let main_ref=if let Some(main)=main{let r=regular(&g.join("refs/heads/main"))?;if r.1!=format!("{main}\n").as_bytes(){return Err(Error::Stale);}Some(r)}else{absent(&g.join("refs/heads/main"))?;None};
+        for p in [g.join("HEAD.lock"),g.join("packed-refs"),g.join("packed-refs.lock"),g.join("refs/heads/main.lock"),g.join("refs/heads").join(new),g.join("refs/heads").join(format!("{new}.lock")),g.join("logs/HEAD"),g.join("logs/refs/heads/main"),g.join("logs/refs/heads").join(new)]{absent(&p)?;}
+        let mut cmd=Command::new(exe);cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root).args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","update-ref","--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;let mut t=Self{root:root.into(),new:new.into(),main:main_ref,before,lease,child,isolation,locks:Vec::new()};let mut q="start\n".to_owned();if let Some(main)=main{q.push_str(&format!("option no-deref\nverify refs/heads/main {main}\n"));}q.push_str(&format!("option no-deref\ncreate refs/heads/{new} {oid}\nsymref-update HEAD refs/heads/{new} oid {oid}\nprepare\n"));if t.exchange(&q,b"start: ok\nprepare: ok\n").await.is_err(){t.abort().await;return Err(Error::Unverified);}
+        let checked=(||{let mut paths=vec![g.join("HEAD.lock"),g.join("refs/heads").join(format!("{new}.lock"))];if main.is_some(){paths.push(g.join("refs/heads/main.lock"));}for p in paths{let id=regular(&p)?.0;t.locks.push((p,id));}t.verify()})();if let Err(e)=checked{t.abort().await;Err(e)}else{Ok(t)}
+    }
+    fn verify(&self)->Result<()>{self.lease.verify()?;let g=self.root.join(".git");if Snapshot::read(&self.root)?!=self.before||self.locks.len()!=if self.main.is_some(){3}else{2}{return Err(Error::Stale);}if let Some(main)=&self.main{if regular(&g.join("refs/heads/main"))?!=*main{return Err(Error::Stale);}}else{absent(&g.join("refs/heads/main"))?;absent(&g.join("refs/heads/main.lock"))?;}for p in [g.join("packed-refs"),g.join("packed-refs.lock"),g.join("refs/heads").join(&self.new),g.join("logs/HEAD"),g.join("logs/refs/heads/main"),g.join("logs/refs/heads").join(&self.new)]{absent(&p)?;}for(p,id)in &self.locks{if regular(p)?.0!=*id{return Err(Error::Stale);}}Ok(())}
+    async fn exchange(&mut self,command:&str,expected:&[u8])->Result<()>{timeout(WAIT,async{self.child.stdin.as_mut().ok_or(Error::Unverified)?.write_all(command.as_bytes()).await.map_err(|_|Error::Unverified)?;let mut out=vec![0;expected.len()];self.child.stdout.as_mut().ok_or(Error::Unverified)?.read_exact(&mut out).await.map_err(|_|Error::Unverified)?;if out!=expected{return Err(Error::Unverified);}Ok(())}).await.map_err(|_|Error::Unverified)?}
+    async fn stop(&mut self)->bool{self.child.stdin.take();match timeout(WAIT,self.isolation.wait(&mut self.child)).await{Ok(Ok(s))=>s.success(),_=>{let _=self.isolation.stop();false}}}
+    pub(crate) async fn abort(mut self){let _=self.exchange("abort\n",b"abort: ok\n").await;self.stop().await;}
+    pub(crate) async fn commit(mut self)->Publication{if self.verify().is_err(){self.abort().await;return Publication::Unknown;}let r=self.exchange("commit\n",b"commit: ok\n").await;let stopped=self.stop().await;if r.is_ok()&&stopped{Publication::Published}else{Publication::Unknown}}
 }
 #[cfg(test)]
 mod branch_gate_tests{

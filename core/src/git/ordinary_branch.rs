@@ -1,7 +1,7 @@
 //! Ordinary Open -> explicit create-only local branch. This intentionally does
 //! not enroll an app-owned workspace, switch HEAD, update index or publish.
 use super::*;
-use crate::pb::{OrdinaryBranchPrepare,OrdinaryBranchPlan,OrdinaryBranchConfirm,OrdinaryBranchResult,OrdinaryRenameBackupQuery,OrdinaryRenameBackupResult,OrdinaryRenamePrepare,OrdinaryRenamePlan,OrdinaryRenameConfirm,OrdinaryRenameResult,OrdinaryDeleteBackupQuery,OrdinaryDeleteBackupResult,OrdinaryDeletePrepare,OrdinaryDeletePlan,OrdinaryDeleteConfirm,OrdinaryDeleteResult};
+use crate::pb::{OrdinaryBranchPrepare,OrdinaryBranchPlan,OrdinaryBranchConfirm,OrdinaryBranchResult,OrdinaryRenameBackupQuery,OrdinaryRenameBackupResult,OrdinaryRenamePrepare,OrdinaryRenamePlan,OrdinaryRenameConfirm,OrdinaryRenameResult,OrdinaryDeleteBackupQuery,OrdinaryDeleteBackupResult,OrdinaryDeletePrepare,OrdinaryDeletePlan,OrdinaryDeleteConfirm,OrdinaryDeleteResult,OrdinaryDetachedBackupQuery,OrdinaryDetachedBackupResult,OrdinaryDetachedPrepare,OrdinaryDetachedPlan,OrdinaryDetachedConfirm,OrdinaryDetachedResult};
 #[cfg(target_os="linux")]
 mod linux;
 #[cfg(target_os="linux")]
@@ -10,6 +10,10 @@ pub(super) use linux::Plan;
 pub(super) use linux::rename::RenamePlan;
 #[cfg(target_os="linux")]
 pub(super) use linux::delete::DeletePlan;
+#[cfg(target_os="linux")]
+pub(super) use linux::detached::DetachedPlan;
+#[cfg(not(target_os="linux"))]
+pub(super) struct DetachedPlan;
 #[cfg(not(target_os="linux"))]
 pub(super) struct DeletePlan;
 #[cfg(not(target_os="linux"))]
@@ -42,4 +46,11 @@ impl Git{
     pub async fn ordinary_delete_backup(&self,ctx:&Context,q:OrdinaryDeleteBackupQuery,c:Cancel)->Result<OrdinaryDeleteBackupResult>{#[cfg(target_os="linux")]{Box::pin(linux::delete::backup(self,ctx,q,c)).await}#[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(unsupported())}}
     pub async fn ordinary_delete_prepare(&self,ctx:&mut Context,q:OrdinaryDeletePrepare,generation:u64,c:Cancel)->Result<OrdinaryDeletePlan>{ctx.discard_ordinary_delete();#[cfg(target_os="linux")]{let p=Box::pin(linux::delete::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_delete=Some(Arc::new(p));Ok(report)}#[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}}
     pub async fn ordinary_delete_confirm(&self,ctx:&mut Context,q:OrdinaryDeleteConfirm,generation:u64,c:Cancel)->Result<OrdinaryDeleteResult>{let p=ctx.ordinary_delete.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性删除计划；不要重复执行"))?;#[cfg(target_os="linux")]{Box::pin(linux::delete::confirm(self,ctx,&p,q,generation,c)).await}#[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}}
+}
+
+impl Context{pub fn discard_ordinary_detached(&mut self){self.ordinary_detached=None;}}
+impl Git{
+    pub async fn ordinary_detached_backup(&self,ctx:&Context,q:OrdinaryDetachedBackupQuery,c:Cancel)->Result<OrdinaryDetachedBackupResult>{#[cfg(target_os="linux")]{Box::pin(linux::detached::backup(self,ctx,q,c)).await}#[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(unsupported())}}
+    pub async fn ordinary_detached_prepare(&self,ctx:&mut Context,q:OrdinaryDetachedPrepare,generation:u64,c:Cancel)->Result<OrdinaryDetachedPlan>{ctx.discard_ordinary_detached();#[cfg(target_os="linux")]{let p=Box::pin(linux::detached::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_detached=Some(Arc::new(p));Ok(report)}#[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}}
+    pub async fn ordinary_detached_confirm(&self,ctx:&mut Context,q:OrdinaryDetachedConfirm,generation:u64,c:Cancel)->Result<OrdinaryDetachedResult>{let p=ctx.ordinary_detached.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性分离保留计划；不要重复执行"))?;#[cfg(target_os="linux")]{Box::pin(linux::detached::confirm(self,ctx,&p,q,generation,c)).await}#[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}}
 }

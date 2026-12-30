@@ -54,12 +54,21 @@ struct Member{file:String,identity:(u64,u64),mode:u32}
 #[derive(Clone)]
 struct OrdinarySource{
     root:PathBuf,identity:[(u64,u64);3],repository:Key,tree:Key,objects:Key,heads:Key,config:Key,format:ObjectFormat,
-    members:Vec<Member>,multi:bool,index_identity:(u64,u64),index_mode:u32,mnt:u64,raw:Key
+    members:Vec<Member>,multi:bool,born:bool,index_identity:(u64,u64),index_mode:u32,mnt:u64,raw:Key
 }
 impl OrdinarySource{
     fn enroll(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,multi:bool,c:&Cancel)->Result<Self>{
-        if repo.bare||repo.shallow||!repo.sequence.is_empty()||!repo.head_oid.is_empty()||!repo.branches.is_empty()||
-            repo.head_ref!="refs/heads/main"||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||names.is_empty()||names.len()>(if multi{4}else{1})||names.iter().any(|v|!member_name(v,multi))||names.windows(2).any(|v|v[0]>=v[1]){return Err(od());}
+        Self::enroll_profile(repo,identity,names,multi,false,c)
+    }
+    fn enroll_born(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,c:&Cancel)->Result<Self>{
+        Self::enroll_profile(repo,identity,names,true,true,c)
+    }
+    fn enroll_profile(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,multi:bool,born:bool,c:&Cancel)->Result<Self>{
+        if repo.bare||repo.shallow||!repo.sequence.is_empty()||repo.head_ref!="refs/heads/main"||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||
+            names.is_empty()||names.len()>(if multi{4}else{1})||names.iter().any(|v|!member_name(v,multi))||names.windows(2).any(|v|v[0]>=v[1]){return Err(od());}
+        if born{
+            if repo.head_oid.is_empty()||repo.branches.len()!=1||repo.branches[0].name!="refs/heads/main"||repo.branches[0].oid!=repo.head_oid{return Err(od());}
+        }else if !repo.head_oid.is_empty()||!repo.branches.is_empty(){return Err(od());}
         let root=PathBuf::from(&repo.root);let g=root.join(".git");
         if root.canonicalize().map_err(|_|bad())?!=root||Path::new(&repo.git_dir)!=g{return Err(od());}
         let p=crate::enrollment_preflight::preflight(pb::EnrollmentPreflightQuery{tree_id:repo.tree_id.clone()},repo.clone(),identity,"refs/heads/main".into(),c)?;
@@ -73,7 +82,7 @@ impl OrdinarySource{
         }
         let ix=fs::symlink_metadata(g.join("index")).map_err(|_|bad())?;
         let source=Self{repository:dir_key(&g)?,tree:dir_key(&root)?,objects:dir_key(&g.join("objects"))?,heads:dir_key(&g.join("refs/heads"))?,
-            config:key(&cfg),format,members,multi,index_identity:(ix.dev(),ix.ino()),index_mode:ix.mode()&0o7777,mnt:mount(&root,true)?,raw:key(&regular(&g.join("index"),RAW_CAP)?),root,identity};
+            config:key(&cfg),format,members,multi,born,index_identity:(ix.dev(),ix.ino()),index_mode:ix.mode()&0o7777,mnt:mount(&root,true)?,raw:key(&regular(&g.join("index"),RAW_CAP)?),root,identity};
         source.check(false,c)?;Ok(source)
     }
     fn check(&self,locks:bool,c:&Cancel)->Result<()>{
@@ -149,37 +158,53 @@ fn native_tree_lines(index:&[IndexEntry])->Result<Vec<u8>>{
         lines.extend(format!("{:o} blob {oid}\t{path}\0",e.mode).as_bytes());}
     Ok(lines)
 }
-fn ordinary_observe(n:&Native,s:&OrdinarySource,locks:bool,c:&Cancel)->Result<(Image,Contents,Vec<u8>)>{
-    s.check(locks,c)?;let g=s.root.join(".git");let raw=regular(&g.join("index"),RAW_CAP)?;
-    let oid_len=if s.format==ObjectFormat::Sha1{40}else{64};let width=oid_len/2;
-    // DIRC v2, exact complete selected normal entries, no flags/extensions.
-    if raw.len()<12+42+width+1+width||&raw[..4]!=b"DIRC"||&raw[4..8]!=[0,0,0,2]||
-        u32::from_be_bytes(raw[8..12].try_into().map_err(|_|bad())?) as usize!=s.members.len(){return Err(od());}
+#[derive(Clone)]
+struct ParsedIndexEntry{file:String,mode:u32,oid:String}
+fn parse_bounded_index(raw:&[u8],fmt:ObjectFormat,multi:bool,born:bool)->Result<Vec<ParsedIndexEntry>>{
+    let oid_len=if fmt==ObjectFormat::Sha1{40}else{64};let width=oid_len/2;
+    if raw.len()<12+42+width+1+width||raw.len()>RAW_CAP as usize||&raw[..4]!=b"DIRC"||&raw[4..8]!=[0,0,0,2]{return Err(od());}
+    let count=u32::from_be_bytes(raw[8..12].try_into().map_err(|_|bad())?) as usize;
+    if count==0||count>(if multi{4}else{1}){return Err(od());}
     let end=raw.len()-width;
     if (width==20&&index_sha1(&raw[..end]).as_slice()!=&raw[end..])||(width==32&&key(&raw[..end]).0.as_slice()!=&raw[end..]){return Err(od());}
-    let mut start=12usize;let mut index=Vec::new();let mut worktree=Vec::new();let mut contents=BTreeMap::new();
-    let mut live_bytes=Vec::new();
-    for member in &s.members{
-        let header=start.checked_add(42+width).ok_or_else(bad)?;
-        if header+member.file.len()+1>end||&raw[header..header+member.file.len()]!=member.file.as_bytes()||raw[header+member.file.len()]!=0{return Err(od());}
-        let used=header+member.file.len()+1-start;let padded=(used+7)&!7;
-        if start+padded>end||raw[header+member.file.len()+1..start+padded].iter().any(|b|*b!=0){return Err(od());}
-        let flags=u16::from_be_bytes(raw[header-2..header].try_into().map_err(|_|bad())?);
-        if flags!=member.file.len() as u16{return Err(od());}
+    let mut start=12usize;let mut entries:Vec<ParsedIndexEntry>=Vec::new();
+    for _ in 0..count{
+        let header=start.checked_add(42+width).ok_or_else(bad)?;if header>=end{return Err(od());}
+        let n=raw[header..end].iter().position(|b|*b==0).ok_or_else(od)?;
+        let file=std::str::from_utf8(&raw[header..header+n]).map_err(|_|od())?.to_owned();
+        if !member_name(&file,multi)||entries.last().is_some_and(|e|e.file>=file){return Err(od());}
+        let used=header+n+1-start;let padded=(used+7)&!7;
+        if start+padded>end||raw[header+n+1..start+padded].iter().any(|b|*b!=0){return Err(od());}
+        let flags=u16::from_be_bytes(raw[header-2..header].try_into().map_err(|_|bad())?);if flags!=n as u16{return Err(od());}
         let mode=u32::from_be_bytes(raw[start+24..start+28].try_into().map_err(|_|bad())?);
-        if mode!=(0o100000|member.mode){return Err(od());}
+        if !matches!(mode,0o100644|0o100755){return Err(od());}
         let oid=hex(&raw[start+40..start+40+width]);if oid.bytes().all(|b|b==b'0'){return Err(od());}
-        let data=n.run(&s.root,&["cat-file","blob",&oid],None,c)?;
+        entries.push(ParsedIndexEntry{file,mode,oid});start+=padded;
+    }
+    // A normal native Git add in a born flat repo may invalidate the root
+    // cache tree. Accept only that exact empty root TREE record, never
+    // arbitrary optional/split/sparse extensions; first profiles unchanged.
+    if start!=end&&!(born&&&raw[start..end]==b"TREE\0\0\0\x06\0-1 0\n"){return Err(od());}
+    Ok(entries)
+}
+fn ordinary_observe(n:&Native,s:&OrdinarySource,locks:bool,c:&Cancel)->Result<(Image,Contents,Vec<u8>)>{
+    s.check(locks,c)?;let g=s.root.join(".git");let raw=regular(&g.join("index"),RAW_CAP)?;
+    let oid_len=if s.format==ObjectFormat::Sha1{40}else{64};
+    let parsed=parse_bounded_index(&raw,s.format,s.multi,s.born)?;
+    if parsed.len()!=s.members.len(){return Err(od());}
+    let mut index=Vec::new();let mut worktree=Vec::new();let mut contents=BTreeMap::new();let mut live_bytes=Vec::new();
+    for (e,member) in parsed.into_iter().zip(&s.members){
+        if e.file!=member.file||e.mode!=(0o100000|member.mode){return Err(od());}
+        let data=n.run(&s.root,&["cat-file","blob",&e.oid],None,c)?;
         let live=regular(&s.root.join(&member.file),MAX_TEXT as u64)?;
         if data.len()>MAX_TEXT||live.len()>MAX_TEXT||(!s.multi&&data!=live){return Err(od());}
-        index.push(IndexEntry{path_key:member.file.as_bytes().to_vec(),mode,oid:oid.as_bytes().to_vec(),blob:Some(content(&data))});
+        index.push(IndexEntry{path_key:member.file.as_bytes().to_vec(),mode:e.mode,oid:e.oid.as_bytes().to_vec(),blob:Some(content(&data))});
         worktree.push(WorktreeEntry{path_key:member.file.as_bytes().to_vec(),kind:EntryKind::Regular as i32,mode:member.mode,content:Some(content(&live))});
         contents.insert(key(&data).0.to_vec(),data);contents.insert(key(&live).0.to_vec(),live.clone());live_bytes.push(live);
-        start+=padded;
     }
-    if start!=end||n.run(&s.root,&["ls-files","--stage","-z"],None,c)?!=native_index_lines(&index)?{return Err(bad());}
+    if n.run(&s.root,&["ls-files","--stage","-z"],None,c)?!=native_index_lines(&index)?{return Err(bad());}
     let refs=n.run(&s.root,&["for-each-ref","--format=%(refname) %(objectname)"],None,c)?;
-    let (head,refs,commit)=if refs.is_empty(){(Vec::new(),Vec::new(),None)}else{
+    let (head,refs,commit)=if refs.is_empty(){if s.born{return Err(od());}(Vec::new(),Vec::new(),None)}else{
         let row=line(refs)?;let (name,oid)=row.split_once(' ').ok_or_else(bad)?;
         if name!="refs/heads/main"||oid.len()!=oid_len||!oid.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(od());}
         let stamp=stamp(n,&s.root,oid,c)?;let head=oid.as_bytes().to_vec();
@@ -191,7 +216,7 @@ fn ordinary_observe(n:&Native,s:&OrdinarySource,locks:bool,c:&Cancel)->Result<(I
     for (member,live) in s.members.iter().zip(live_bytes){if regular(&s.root.join(&member.file),MAX_TEXT as u64)?!=live{return Err(bad());}}
     s.check(locks,c)?;
     let mut safeguard=Vec::new();for k in [s.config,s.objects,s.heads]{safeguard.extend(k.0);}
-    if s.multi{safeguard.extend(b"multi-v1");safeguard.push(s.members.len() as u8);for member in &s.members{safeguard.extend((member.file.len() as u16).to_be_bytes());safeguard.extend(member.file.as_bytes());safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());safeguard.extend(member.mode.to_be_bytes());}}
+    if s.multi{safeguard.extend(if s.born{b"born-v1".as_slice()}else{b"multi-v1".as_slice()});safeguard.push(s.members.len() as u8);for member in &s.members{safeguard.extend((member.file.len() as u16).to_be_bytes());safeguard.extend(member.file.as_bytes());safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());safeguard.extend(member.mode.to_be_bytes());}}
     else{let member=&s.members[0];safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());}
     safeguard.extend(s.mnt.to_be_bytes());safeguard.extend(s.index_identity.0.to_be_bytes());safeguard.extend(s.index_identity.1.to_be_bytes());safeguard.extend(s.index_mode.to_be_bytes());
     Ok((Image{repository:s.repository,tree:s.tree,safeguards:key(&safeguard),index_image:key(&raw),catalog,commit},contents,raw))
@@ -457,7 +482,7 @@ fn recover_ordinary(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFir
     }
     let r=data.get(offset..).ok_or_else(bad)?;if r.len()!=28{return Err(bad());}
     let mnt=u64::from_be_bytes(r[..8].try_into().map_err(|_|bad())?);let index_identity=(u64::from_be_bytes(r[8..16].try_into().map_err(|_|bad())?),u64::from_be_bytes(r[16..24].try_into().map_err(|_|bad())?));let index_mode=u32::from_be_bytes(r[24..].try_into().map_err(|_|bad())?);
-    let s=OrdinarySource{root:PathBuf::from(repo.root),identity,repository,tree,objects,heads,config,format:format(&repo.object_format)?,members,multi,index_identity,index_mode,mnt,raw};
+    let s=OrdinarySource{root:PathBuf::from(repo.root),identity,repository,tree,objects,heads,config,format:format(&repo.object_format)?,members,multi,born:false,index_identity,index_mode,mnt,raw};
     s.check(false,&c)?;let n=Native{exe:root.join("pinned-git"),home:root.join("home")};n.attest()?;
     let vault=root.join("vault");let store=Store::open(&vault,&[&s.root],reg).map_err(|_|bad())?;
     let mut ledger=Ledger::open_private(&vault.join("tasks.sqlite")).map_err(|_|bad())?;
@@ -471,3 +496,5 @@ fn recover_ordinary(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFir
     let oid=if t.state==State::Completed{ordinary_verified(&r,&store,records,raw_record,&n,&s,&c)?}else{String::new()};
     Ok(status(q.vault_id,plan,t,oid))
 }
+
+pub(crate) mod born { include!("ordinary_born.rs"); }

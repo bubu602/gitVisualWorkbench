@@ -525,10 +525,14 @@ void MainWindow::showOrdinaryStagePreview(const gitdock::v1::OrdinaryStagePrevie
         build->set_confirm_masked_rows(true);
     }
     if(realReview){
-        QMessageBox actual(QMessageBox::Question,tr("授权严格实际暂存预检"),tr("仅核对已经存在于源对象库的候选 blob 和原始选区；尚不写入真实索引。需要另外创建持久备份并最终确认。"),QMessageBox::Yes|QMessageBox::Cancel,this);
+        QMessageBox actual(QMessageBox::Question,tr("授权严格实际暂存预检"),tr("仅核对原始选区并独立构建原生候选；尚不写入真实索引或源对象。需要另外创建持久备份并最终确认。"),QMessageBox::Yes|QMessageBox::Cancel,this);
         actual.setObjectName("ordinaryStagePublicationReviewConsent");actual.setTextFormat(Qt::PlainText);actual.setDefaultButton(QMessageBox::Cancel);
         if(actual.exec()!=QMessageBox::Yes||active_||!rawSelectionMatches(q.selection())){decline();return;}
-        OrdinaryStageBuildQuery selected=*build;r.clear_action();auto *request=r.mutable_ordinary_stage_publication_review();*request->mutable_selection()=std::move(selected);request->set_explicitly_review_real_stage(true);
+        QMessageBox newObject(QMessageBox::Question,tr("新候选对象预检"),tr("若候选 blob 尚未在源对象库存在，是否允许仅在私有仓库生成并核验其原生对象？这不会写入真实源。未授权则只接受源已存在的对象。"),QMessageBox::Yes|QMessageBox::No,this);
+        newObject.setObjectName("ordinaryStagePublicationNewBlobReviewConsent");newObject.setTextFormat(Qt::PlainText);newObject.setDefaultButton(QMessageBox::No);
+        const bool allowNew=newObject.exec()==QMessageBox::Yes;
+        if(active_||!rawSelectionMatches(q.selection())){decline();return;}
+        OrdinaryStageBuildQuery selected=*build;r.clear_action();auto *request=r.mutable_ordinary_stage_publication_review();*request->mutable_selection()=std::move(selected);request->set_explicitly_review_real_stage(true);request->set_explicitly_review_new_blob(allowNew);
         ordinaryStagePublicationReview_.reset();ordinaryStagePublicationConfirmed_=false;queue({Kind::OrdinaryStagePublicationReview,std::move(r)});
     }else queue({Kind::OrdinaryStageBuild,std::move(r)});
 }
@@ -565,21 +569,23 @@ void MainWindow::showOrdinaryStagePublicationReview(const gitdock::v1::OrdinaryS
     using namespace gitdock::v1;
     if(!q.explicitly_review_real_stage()||!q.has_selection()||!q.selection().has_selection()||!v.has_selection()||
        v.selection().SerializeAsString()!=q.selection().selection().SerializeAsString()||v.session_id()!=q.selection().session_id()||
-       v.plan_id().size()!=32||v.head_oid()!=repo_.head_oid()||!v.source_candidate_exists()||!v.private_index_verified()||!v.raw_only()||
+       v.plan_id().size()!=32||v.head_oid()!=repo_.head_oid()||v.source_candidate_exists()==v.new_blob_required()||(v.new_blob_required()&&!q.explicitly_review_new_blob())||!v.private_index_verified()||!v.raw_only()||
        v.selected_edits()!=uint32_t(q.selection().selected_size())||v.selected_edits()+v.unselected_edits()!=q.selection().total_rows()){
         offline(tr("实际暂存预检响应不一致"));return;
     }
     if(!rawSelectionMatches(v.selection())){setStatus(tr("实际暂存预检属于旧选择。"));return;}
     ordinaryStagePublicationReview_=v;ordinaryStagePublicationConfirmed_=false;
     QDialog d(this);d.setWindowTitle(tr("实际所选行暂存 · 严格预检"));d.resize(850,400);auto *l=new QVBoxLayout(&d);
-    auto *summary=new QLabel(tr("路径：%1\nHEAD：%2\n原索引对象：%3\n已存在候选对象：%4\n选中 %5 行；未选 %6 行。独立原生候选已验证，实际索引未写入。")
+    auto *summary=new QLabel(tr("路径：%1\nHEAD：%2\n原索引对象：%3\n候选对象：%4\n选中 %5 行；未选 %6 行。独立原生候选已验证，实际索引未写入。")
       .arg(QString::fromUtf8(QByteArray::fromStdString(v.selection().path_key())),QString::fromStdString(v.head_oid()),QString::fromStdString(v.old_index_oid()),QString::fromStdString(v.candidate_oid())).arg(v.selected_edits()).arg(v.unselected_edits()));
     summary->setObjectName("ordinaryStagePublicationReviewStatus");summary->setTextFormat(Qt::PlainText);summary->setWordWrap(true);l->addWidget(summary);
-    auto *policy=new QLabel(tr("仅受支持 Linux、构建固定 Git、直接仓库、严格配置及无属性转换、已存在候选对象。真实操作使用所选原始字节，不运行环境转换，也不宣称环境 Git 状态等价。"));policy->setWordWrap(true);l->addWidget(policy);
+    auto *policy=new QLabel(tr("仅受支持 Linux、构建固定 Git、直接仓库、严格配置及无属性转换。真实操作使用所选原始字节，不运行环境转换，也不宣称环境 Git 状态等价。"));policy->setWordWrap(true);l->addWidget(policy);
+    auto *objectState=new QLabel(v.new_blob_required()?tr("源候选对象尚不存在；已在私有仓库生成并核验。最终确认才会创建一个新 blob；失败可能保留未引用对象，不自动清理。"):tr("源候选对象已存在并核验，无需创建新对象。"));
+    objectState->setObjectName("ordinaryStagePublicationObjectState");objectState->setWordWrap(true);objectState->setTextFormat(Qt::PlainText);l->addWidget(objectState);
     auto *vault=new QLineEdit;vault->setObjectName("ordinaryStagePublicationVault");vault->setPlaceholderText(tr("空的项目外私有 0700 持久备份目录"));l->addWidget(vault);
     auto *browse=new QPushButton(tr("选择备份目录…"));l->addWidget(browse);
     connect(browse,&QPushButton::clicked,&d,[&]{auto path=QFileDialog::getExistingDirectory(&d,tr("选择空的私有持久备份目录"));if(!path.isEmpty())vault->setText(path);});
-    auto *consent=new QCheckBox(tr("授权再次读取所选文件，备份完整原索引、原索引 blob 与含潜在敏感数据的工作文件"));consent->setObjectName("ordinaryStagePublicationBackupConsent");l->addWidget(consent);
+    auto *consent=new QCheckBox(tr("授权再次读取所选文件，备份完整原索引、原索引 blob、候选原字节与含潜在敏感数据的工作文件"));consent->setObjectName("ordinaryStagePublicationBackupConsent");l->addWidget(consent);
     auto *backup=new QPushButton(tr("独立持久备份"));backup->setObjectName("ordinaryStagePublicationBackupRun");backup->setEnabled(false);l->addWidget(backup);
     auto enable=[&]{backup->setEnabled(consent->isChecked()&&!vault->text().isEmpty());};
     connect(vault,&QLineEdit::textChanged,&d,[&](const QString&){enable();});connect(consent,&QCheckBox::toggled,&d,[&](bool){enable();});
@@ -604,22 +610,27 @@ void MainWindow::showOrdinaryStagePublicationBackup(const gitdock::v1::OrdinaryS
     summary->setObjectName("ordinaryStagePublicationBackupStatus");summary->setTextFormat(Qt::PlainText);summary->setWordWrap(true);l->addWidget(summary);
     auto *consent=new QCheckBox(tr("确认将仅选中的原始行（含已确认遮盖行的原字节）写入真实索引，工作文件与 HEAD 不变，并同意再次核对"));
     consent->setObjectName("ordinaryStagePublicationFinalConsent");l->addWidget(consent);
+    auto *objectConsent=new QCheckBox(tr("明确同意创建该一个原生 blob；若后续索引发布失败，可能保留未引用对象，不清理、不重试"));
+    objectConsent->setObjectName("ordinaryStagePublicationNewBlobFinalConsent");objectConsent->setVisible(review.new_blob_required());l->addWidget(objectConsent);
     auto *run=new QPushButton(tr("最终确认真实暂存"));run->setObjectName("ordinaryStagePublicationConfirmRun");run->setEnabled(false);l->addWidget(run);
-    connect(consent,&QCheckBox::toggled,run,&QPushButton::setEnabled);connect(run,&QPushButton::clicked,&d,&QDialog::accept);
+    auto enable=[&]{run->setEnabled(consent->isChecked()&&(!review.new_blob_required()||objectConsent->isChecked()));};
+    connect(consent,&QCheckBox::toggled,&d,[&](bool){enable();});connect(objectConsent,&QCheckBox::toggled,&d,[&](bool){enable();});connect(run,&QPushButton::clicked,&d,&QDialog::accept);
     auto *close=new QPushButton(tr("取消（保留备份）"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);close->setFocus();
-    if(d.exec()!=QDialog::Accepted||active_||!rawSelectionMatches(review.selection())||!consent->isChecked()||ordinaryStagePublicationConfirmed_)return;
-    QMessageBox final(QMessageBox::Warning,tr("确认真实索引修改"),tr("只写入已验证的所选行候选；不写工作文件、不提交、不联网。失败或未知不重试。"),QMessageBox::Yes|QMessageBox::Cancel,this);
+    if(d.exec()!=QDialog::Accepted||active_||!rawSelectionMatches(review.selection())||!consent->isChecked()||(review.new_blob_required()&&!objectConsent->isChecked())||ordinaryStagePublicationConfirmed_)return;
+    QMessageBox final(QMessageBox::Warning,tr("确认真实索引修改"),review.new_blob_required()?tr("先创建唯一已验证的新原生 blob，再写入所选行索引；失败可能保留未引用对象。不会覆盖、清理、重试，不写工作文件、不提交、不联网。"):tr("只写入已验证的所选行候选；不写工作文件、不提交、不联网。失败或未知不重试。"),QMessageBox::Yes|QMessageBox::Cancel,this);
     final.setObjectName("ordinaryStagePublicationFinalConfirm");final.setTextFormat(Qt::PlainText);final.setDefaultButton(QMessageBox::Cancel);
     if(final.exec()!=QMessageBox::Yes||active_||!rawSelectionMatches(review.selection()))return;
     ordinaryStagePublicationConfirmed_=true;Request r;auto *b=r.mutable_ordinary_stage_publication_confirm();b->set_tree_id(v.tree_id());b->set_plan_id(v.plan_id());
-    b->set_receipt_digest(v.receipt_digest());b->set_challenge(v.challenge());b->set_explicitly_confirmed(true);b->set_explicitly_recheck_selected(true);
+    b->set_receipt_digest(v.receipt_digest());b->set_challenge(v.challenge());b->set_explicitly_confirmed(true);b->set_explicitly_recheck_selected(true);b->set_explicitly_publish_new_blob(review.new_blob_required());
     queue({Kind::OrdinaryStagePublicationConfirm,std::move(r)});
 }
 void MainWindow::showOrdinaryStagePublicationStatus(const gitdock::v1::OrdinaryStagePublicationStatus &v,const std::string &tree,const std::string &plan){
     using namespace gitdock::v1;
     if(!ordinaryStagePublicationReview_||!ordinaryStagePublicationConfirmed_||v.tree_id()!=tree||v.plan_id()!=plan||
-       v.plan_id()!=ordinaryStagePublicationReview_->plan_id()||!v.index_only()||
-       (v.phase()==ORDINARY_STAGE_PUBLICATION_PHASE_COMPLETED&&(!v.readback_verified()||!v.durable_backup_verified()||!v.working_file_retained()||v.verified_candidate_oid()!=ordinaryStagePublicationReview_->candidate_oid()))){
+       v.plan_id()!=ordinaryStagePublicationReview_->plan_id()||v.index_only()==ordinaryStagePublicationReview_->new_blob_required()||
+       (!ordinaryStagePublicationReview_->new_blob_required()&&(v.new_blob_may_exist()||v.new_blob_verified()))||
+       (v.phase()==ORDINARY_STAGE_PUBLICATION_PHASE_COMPLETED&&(!v.readback_verified()||!v.durable_backup_verified()||!v.working_file_retained()||v.verified_candidate_oid()!=ordinaryStagePublicationReview_->candidate_oid()||
+          (ordinaryStagePublicationReview_->new_blob_required()&&(!v.new_blob_may_exist()||!v.new_blob_verified()))))){
         offline(tr("实际暂存结果无法证实，需人工核对源索引及持久备份，禁止重试。"));return;
     }
     QDialog d(this);d.setWindowTitle(tr("实际所选行暂存 · 事务结果"));d.resize(820,320);auto *l=new QVBoxLayout(&d);
@@ -628,6 +639,10 @@ void MainWindow::showOrdinaryStagePublicationStatus(const gitdock::v1::OrdinaryS
             v.readback_verified()?tr("已核验"):tr("未证实"),v.working_file_retained()?tr("已核验"):tr("未证实"),
             QString::fromStdString(v.verified_candidate_oid())));
     status->setObjectName("ordinaryStagePublicationResult");status->setWordWrap(true);status->setTextFormat(Qt::PlainText);l->addWidget(status);
+    if(ordinaryStagePublicationReview_->new_blob_required()){
+        auto *objectStatus=new QLabel(v.new_blob_verified()?tr("新原生 blob 已在源对象库独立读回。"):v.new_blob_may_exist()?tr("新对象可能已创建，索引结果未证实。保留持久收据，不自动清理或重试。"):tr("未证实创建新源对象。"));
+        objectStatus->setObjectName("ordinaryStagePublicationNewBlobResult");objectStatus->setWordWrap(true);l->addWidget(objectStatus);
+    }
     auto *close=new QPushButton(tr("关闭并刷新工作区"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);d.exec();
     if(hasRepo_&&!active_&&repo_.tree_id()==tree){ordinaryStagePublicationReview_.reset();leavePreview();pages_->setCurrentWidget(workspacePage_);loadStaged();}
 }

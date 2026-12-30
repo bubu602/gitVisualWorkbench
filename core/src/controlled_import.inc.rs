@@ -27,7 +27,7 @@ fn sorted_names(d:&Dir,cap:usize)->Result<Vec<String>>{
 }
 struct ObjectLayout{pack_dir:Dir,objects_id:Key,pack_id:Key,others:Key}
 fn object_layout(a:&OrdinaryAnchor,format:&str,material_id:&str,c:&Cancel)->Result<ObjectLayout>{
-    a.check(c)?;let (pack_name,index_name)=material_names(material_id,format)?;
+    a.check(c)?;let (pack_name,index_name)=if material_id.is_empty(){(String::new(),String::new())}else{material_names(material_id,format)?};
     let oid_len=if format=="sha256"{64}else{40};
     let objects=anchored_child(&a.git,"objects")?.ok_or_else(denied)?;
     let pack_dir=anchored_child(&objects,"pack")?.ok_or_else(denied)?;
@@ -141,7 +141,7 @@ impl ImportReceipt{
                 if !oid(&old_id,&base.format)||old_id==candidate||mode>0o777||mode&0o022!=0{return Err(stale());}Some(OldRef{oid:old_id,seal,mode})
             },_=>return Err(stale())
         };
-        let track=OrdinaryReceipt{base:k(0)?,source:k(32)?,config:k(64)?,namespace:k(96)?,receiver:k(128)?,remote,candidate,old};
+        let track=OrdinaryReceipt{base:k(0)?,source:k(32)?,config:k(64)?,namespace:k(96)?,receiver:k(128)?,remote,candidate,old,present:None};
         let r=Self{track,source_head,objects_id:k(160)?,pack_id:k(192)?,object_seal:k(224)?,material_oid,pack_digest:k(256)?,index_digest:k(288)?,pack_len,index_len};
         if r.track.base!=base.plan()||!ordinary_remote_name(&r.track.remote)||!oid(&r.track.candidate,&base.format)||!oid(&r.source_head,&base.format)||!oid(&r.material_oid,&base.format)||r.track.candidate==r.source_head||r.encode()!=bytes{return Err(stale());}
         Ok(r)
@@ -248,6 +248,21 @@ fn import_scene(s:&Session,a:&OrdinaryAnchor,r:&ImportReceipt,c:&Cancel)->Result
     a.check(c)?;if key(&a.config()?)!=r.track.config||a.head(&s.receipt.format)?!=r.source_head||a.tip(&s.receipt.format)?!=tip{return Err(stale());}
     Ok(ImportObservation{state,tip,closure:false})
 }
+// After exact immutable objects exist, independently verify their source-native
+// closure, then repeat the scene and full object layout before accepting any
+// completed evidence. A concurrent repack or changed tracking tip is Unknown.
+fn verified_import_observation(exe:&Path,s:&Session,a:&OrdinaryAnchor,r:&ImportReceipt,c:&Cancel)->Result<ImportObservation>{
+    let initial=import_scene(s,a,r,c)?;
+    if !initial.state.pack||!initial.state.index||initial.state.foreign{return Ok(initial);}
+    let seal=ordinary_object_seal(a,&s.receipt.format,c)?;
+    let pack=import_source_query(s,a,&r.track.candidate,true,c)?;
+    verify_ordinary_pack(exe,&s.receipt.format,&r.track.candidate,r.track.old.as_ref(),&pack,c)?;
+    if initial.tip.as_deref()==Some(r.track.candidate.as_str()){ordinary_git_readback(s,a,&r.track,&r.track.candidate,c)?;}
+    let mut final_obs=import_scene(s,a,r,c)?;
+    if !final_obs.state.pack||!final_obs.state.index||final_obs.state.foreign||final_obs.tip!=initial.tip||
+       ordinary_object_seal(a,&s.receipt.format,c)?!=seal{return Err(stale());}
+    final_obs.closure=true;Ok(final_obs)
+}
 fn import_status(s:&Session,r:&ImportReceipt,tree:String,t:Task,obs:Result<ImportObservation>)->pb::ControlledImportPublication{
     let verified=obs.is_ok();let o=obs.unwrap_or_default();let completed=t.state==State::Completed&&verified&&o.state.pack&&o.state.index&&!o.state.foreign&&o.closure&&o.tip.as_deref()==Some(r.track.candidate.as_str());
     pb::ControlledImportPublication{tree_id:tree,workspace_id:s.id.clone(),remote_name:r.track.remote.clone(),plan_id:r.plan().0.to_vec(),receipt_digest:r.record().digest.0.to_vec(),
@@ -264,7 +279,7 @@ pub(crate) async fn controlled_import_prepare(exe:PathBuf,source:String,workspac
         assert_source_missing(&s,&a,&candidate,&c).map_err(|e|import_step(e,"原生候选缺失"))?;
         verify_import_material(&exe,&s.receipt.format,&candidate,old.as_ref(),&material,&c).map_err(|e|import_step(e,"独立 pack / idx"))?;
         let layout=object_layout(&a,&s.receipt.format,&material.oid,&c).map_err(|e|import_step(e,"对象布局"))?;
-        let r=ImportReceipt{track:OrdinaryReceipt{base:s.receipt.plan(),source:a.id,config:key(&a.config()?),namespace:a.namespace()?,receiver:snapshot(&s.native.path(Repo::Receiver),false,&c)?,remote,candidate,old},source_head,
+        let r=ImportReceipt{track:OrdinaryReceipt{base:s.receipt.plan(),source:a.id,config:key(&a.config()?),namespace:a.namespace()?,receiver:snapshot(&s.native.path(Repo::Receiver),false,&c)?,remote,candidate,old,present:None},source_head,
            objects_id:layout.objects_id,pack_id:layout.pack_id,object_seal:layout.others,material_oid:material.oid.clone(),pack_digest:key(&material.pack),index_digest:key(&material.index),pack_len:material.pack.len() as u64,index_len:material.index.len() as u64};
         if r.track.config!=Key(config_digest)||a.old_ref(&s.receipt.format)?!=r.track.old{return Err(import_step(stale(),"原始配置/跟踪值"));}
         let o=import_scene(&s,&a,&r,&c).map_err(|e|import_step(e,"场景读回"))?;if o.state.pack||o.state.index||o.state.foreign||o.tip.as_deref()!=r.track.old.as_ref().map(|x|x.oid.as_str()){return Err(import_step(stale(),"目标路径已存在或跟踪已变"));}
@@ -310,13 +325,19 @@ pub(crate) async fn controlled_import_confirm(exe:PathBuf,source:String,q:pb::Co
             let complete=import_scene(&s,&a,&r,&c)?;if !complete.state.pack||!complete.state.index||complete.state.foreign{return Err(stale());}
             // Real source-native candidate closure; independently strict verify
             // before expected-old tracking CAS. Source HEAD remains pinned old.
+            let post_import_seal=ordinary_object_seal(&a,&s.receipt.format,&c)?;
             let sourced=import_source_query(&s,&a,&r.track.candidate,true,&c)?;
             verify_ordinary_pack(&exe,&s.receipt.format,&r.track.candidate,r.track.old.as_ref(),&sourced,&c)?;
-            a.publish_expected_head(&r.track,&r.source_head,&s.receipt.format,&c)?;
-            ordinary_git_readback(&s,&a,&r.track,&r.track.candidate,&c)?;
-            let mut final_obs=import_scene(&s,&a,&r,&c)?;
-            if !final_obs.state.pack||!final_obs.state.index||final_obs.state.foreign||final_obs.tip.as_deref()!=Some(r.track.candidate.as_str()){return Err(stale());}
-            final_obs.closure=true;Ok(final_obs)
+            a.publish_expected_head_checked(&r.track,&r.source_head,&s.receipt.format,&c,||{
+                let current=r.layout(&a,&s.receipt.format,&c)?;
+                let actual=r.state(&current,&s.receipt.format)?;
+                if !actual.pack||!actual.index||actual.foreign||
+                   ordinary_object_seal(&a,&s.receipt.format,&c)?!=post_import_seal{return Err(stale());}Ok(())
+            })?;
+            let final_obs=verified_import_observation(&exe,&s,&a,&r,&c)?;
+            if !final_obs.state.pack||!final_obs.state.index||final_obs.state.foreign||!final_obs.closure||
+               final_obs.tip.as_deref()!=Some(r.track.candidate.as_str())||ordinary_object_seal(&a,&s.receipt.format,&c)?!=post_import_seal{return Err(stale());}
+            Ok(final_obs)
         })();
         let success=result.is_ok();
         // A claimed operation must return its actual terminal evidence even
@@ -337,14 +358,7 @@ pub(crate) async fn controlled_import_recheck(exe:PathBuf,source:String,q:pb::Co
         let r=ImportReceipt::load(&s,&q.plan_id,&c)?;if a.id!=r.track.source||a.remote!=r.track.remote{return Err(denied());}
         let ledger=s.ledger.as_ref().ok_or_else(stale)?;let task=ledger.lookup_plan(r.track.source,r.plan()).map_err(ledger_err)?.ok_or_else(stale)?;
         let task=ledger.verify_identity(task.id,&r.confirmation(&s.receipt)).map_err(ledger_err)?;
-        let observed=import_scene(&s,&a,&r,&c).and_then(|mut o|{
-            if o.state.pack&&o.state.index&&!o.state.foreign{
-                let pack=import_source_query(&s,&a,&r.track.candidate,true,&c)?;
-                verify_ordinary_pack(&exe,&s.receipt.format,&r.track.candidate,r.track.old.as_ref(),&pack,&c)?;
-                if o.tip.as_deref()==Some(r.track.candidate.as_str()){ordinary_git_readback(&s,&a,&r.track,&r.track.candidate,&c)?;}
-                o.closure=true;
-            }Ok(o)
-        });
+        let observed=verified_import_observation(&exe,&s,&a,&r,&c);
         // Never complete a tracking update from object-only state. Reconcile
         // only if actual source already has both exact files and candidate ref.
         let done=observed.as_ref().is_ok_and(|o|o.state.pack&&o.state.index&&!o.state.foreign&&o.closure&&o.tip.as_deref()==Some(r.track.candidate.as_str()));

@@ -37,6 +37,37 @@ QString fixedAction(int n){
     const auto *f=field(n);return f?QString::fromStdString(f->name()):QString{};
 }
 bool validState(int n){return n>=TaskAudit::Submitted&&n<=TaskAudit::Unknown;}
+bool validBornOid(const std::string &s){
+    return (s.size()==40||s.size()==64)&&s.find_first_not_of("0123456789abcdef")==std::string::npos;
+}
+bool validBornVault(const std::string &s){
+    return s.size()==16&&std::all_of(s.begin(),s.end(),[](unsigned char c){return (c>='0'&&c<='9')||(c>='a'&&c<='z')||(c>='A'&&c<='Z');});
+}
+bool verifiedBornPlanShape(const gitdock::v1::OrdinaryBornPlan &v){
+    const auto width=v.candidate_oid().size();
+    if(!v.independently_restored()||!v.source_unchanged()||!validBornVault(v.vault_id())||
+       v.plan_id().size()!=32||v.receipt_digest().size()!=32||v.challenge().size()!=32||v.raw_index_digest().size()!=32||
+       !validBornOid(v.candidate_oid())||!validBornOid(v.expected_old_oid())||!validBornOid(v.tree_oid())||
+       v.expected_old_oid().size()!=width||v.tree_oid().size()!=width||v.candidate_oid()==v.expected_old_oid()||
+       v.members_size()<1||v.members_size()>4||v.changed_path_keys_size()<1||v.changed_path_keys_size()>v.members_size())return false;
+    // Observe shape only, never persist member paths, identities, messages or
+    // vault/receipt material in an audit record.
+    for(int i=0;i<v.members_size();++i){
+        const auto &m=v.members(i);
+        if(m.path_key().empty()||(i&&v.members(i-1).path_key()>=m.path_key())||!validBornOid(m.staged_oid())||
+           m.staged_oid().size()!=width||m.staged_bytes()>65536||m.live_bytes()>65536)return false;
+    }
+    for(int i=0;i<v.changed_path_keys_size();++i){
+        const auto &path=v.changed_path_keys(i);
+        if(path.empty()||(i&&v.changed_path_keys(i-1)>=path))return false;
+        if(std::none_of(v.members().begin(),v.members().end(),[&](const auto &m){return m.path_key()==path;}))return false;
+    }
+    return true;
+}
+bool verifiedBornStatus(const gitdock::v1::OwnedFirstStatus &v){
+    return v.state()==gitdock::v1::FIRST_COMMIT_TASK_STATE_COMPLETED&&validBornVault(v.workspace_id())&&
+           v.plan_id().size()==32&&v.task_id()>0&&v.sequence()>0&&validBornOid(v.verified_commit_oid());
+}
 QVariantMap encode(const TaskAudit::Record &r){
     return {{"repository",r.repository},{"tree",r.tree},{"request",QVariant::fromValue(r.request)},{"generation",QVariant::fromValue(r.generation)},
         {"action",r.action},{"state",r.state},{"error",r.error},{"started",r.started},{"finished",r.finished}};
@@ -119,11 +150,20 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
         return;
     }
     if(treeId_.empty()||!q.request_id()||!q.generation()||q.action_case()==R::ACTION_NOT_SET)return;
-    const auto *f=field(q.action_case());if(!f||f->cpp_type()!=google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE)return;
-    const auto &action=q.GetReflection()->GetMessage(q,f);
-    const auto *t=action.GetDescriptor()->FindFieldByName("tree_id");
-    if(!t||t->cpp_type()!=google::protobuf::FieldDescriptor::CPPTYPE_STRING||
-       action.GetReflection()->GetString(action,t)!=treeId_)return;
+    // Exactly these two restore actions carry the source tree in their
+    // explicit BackupInspectQuery selector. Never recursively search an
+    // arbitrary payload or infer scope from a response/destination path.
+    if(q.action_case()==R::kDurableRestoreTarget){
+        if(!q.durable_restore_target().has_backup()||q.durable_restore_target().backup().tree_id()!=treeId_)return;
+    }else if(q.action_case()==R::kDurableBackupRestore){
+        if(!q.durable_backup_restore().has_backup()||q.durable_backup_restore().backup().tree_id()!=treeId_)return;
+    }else{
+        const auto *f=field(q.action_case());if(!f||f->cpp_type()!=google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE)return;
+        const auto &action=q.GetReflection()->GetMessage(q,f);
+        const auto *t=action.GetDescriptor()->FindFieldByName("tree_id");
+        if(!t||t->cpp_type()!=google::protobuf::FieldDescriptor::CPPTYPE_STRING||
+           action.GetReflection()->GetString(action,t)!=treeId_)return;
+    }
     Record r;r.id=id();r.repository=repository_;r.tree=tree_;r.request=q.request_id();r.generation=q.generation();
     r.action=q.action_case();r.started=now();add(r);
     // Related opens are real requests from the current scope. Record that
@@ -144,7 +184,7 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
             if(auto *r=find(q.request_id());r&&r->generation==q.generation()){
                 r->finished=now();
                 if(q.has_failure()){const auto code=static_cast<int>(q.failure().code());r->error=code>=0&&code<=12?code:0;r->state=q.failure().code()==gitdock::v1::CANCELED?Canceled:Failed;}
-                else r->state=q.has_repository()?Completed:Unknown;
+                else r->state=q.has_repository()&&!q.repository().repo_id().empty()&&!q.repository().tree_id().empty()&&scope(q.repository().repo_id())==r->repository?Completed:Unknown;
                 pending_.remove(q.request_id());persist(*r);
             }
             if(q.has_repository()&&!q.repository().repo_id().empty()&&!q.repository().tree_id().empty()&&scope(q.repository().repo_id())==repository_){
@@ -177,6 +217,11 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
             if(q.has_durable_backup_export()){
                 const auto &v=q.durable_backup_export();
                 if(v.has_query()&&sameTree(v.query().tree_id())&&v.status()=="published_verified"&&v.raw_index_verified()&&v.logical_restore_verified())r->state=Completed;
+            }break;
+        case R::kDurableBackupRestore:
+            if(q.has_durable_backup_restore()){
+                const auto &v=q.durable_backup_restore();
+                if(v.has_query()&&v.query().has_backup()&&sameTree(v.query().backup().tree_id())&&v.raw_index_verified()&&v.logical_restore_verified())r->state=Completed;
             }break;
         case R::kDurableRestoreTarget:
             if(q.has_durable_restore_target()){
@@ -244,10 +289,32 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
                (r->action==R::kOrdinaryStagePublicationStatus&&q.has_ordinary_stage_publication_status())){
                 const auto &v=r->action==R::kOrdinaryStagePublicationConfirm?q.ordinary_stage_publication_confirm():q.ordinary_stage_publication_status();
                 if(sameTree(v.tree_id())&&v.plan_id().size()==32){
-                    if(v.phase()==gitdock::v1::ORDINARY_STAGE_PUBLICATION_PHASE_COMPLETED&&v.durable_backup_verified()&&v.readback_verified()&&v.working_file_retained()&&v.index_only()&&!v.verified_candidate_oid().empty())r->state=Completed;
-                    else if(v.phase()==gitdock::v1::ORDINARY_STAGE_PUBLICATION_PHASE_REFUSED)r->state=Failed;
+                    if(v.phase()==gitdock::v1::ORDINARY_STAGE_PUBLICATION_PHASE_COMPLETED&&v.durable_backup_verified()&&v.readback_verified()&&v.working_file_retained()&&
+                        (v.index_only()?(!v.new_blob_may_exist()&&!v.new_blob_verified()):(v.new_blob_may_exist()&&v.new_blob_verified()))&&
+                        (v.verified_candidate_oid().size()==40||v.verified_candidate_oid().size()==64)&&v.verified_candidate_oid().find_first_not_of("0123456789abcdef")==std::string::npos)r->state=Completed;
+                    else if(v.phase()==gitdock::v1::ORDINARY_STAGE_PUBLICATION_PHASE_REFUSED&&!v.readback_verified()&&!v.new_blob_may_exist()&&!v.new_blob_verified())r->state=Failed;
                 }
             }break;
+        case R::kLinkedStagePreview:
+            if(q.has_linked_stage_preview()){const auto &v=q.linked_stage_preview();if(sameTree(v.tree_id())&&v.raw_only()&&!v.execution_allowed()&&v.preview_id()>0&&v.total_rows()==static_cast<unsigned>(v.lines_size()))r->state=Completed;}break;
+        case R::kLinkedStageGuard: // This endpoint's normal success is deliberately impossible.
+            break;
+        case R::kFlow08Review:
+            if(q.has_flow08_review()){const auto &v=q.flow08_review();if(v.has_query()&&sameTree(v.query().tree_id())&&v.complete()&&!v.write_allowed()&&v.current_head_oid()==v.query().expected_head_oid()&&v.local_uncontained_count()==v.uncontained_observed_count()&&v.uncontained_observed_count()==static_cast<unsigned>(v.commits_size()))r->state=Completed;}break;
+        case R::kOrdinaryDetachedBackup:
+            if(q.has_ordinary_detached_backup()){const auto &v=q.ordinary_detached_backup();if(v.has_query()&&sameTree(v.query().tree_id())&&v.status()=="published_verified"&&v.independent_restore_verified()&&v.source_match_verified())r->state=Completed;}break;
+        case R::kOrdinaryDetachedPrepare:
+            if(q.has_ordinary_detached_prepare()){const auto &v=q.ordinary_detached_prepare();if(v.has_query()&&sameTree(v.query().tree_id())&&v.independent_restore_verified()&&v.source_match_verified()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)r->state=Completed;}break;
+        case R::kOrdinaryDetachedConfirm:
+            if(q.has_ordinary_detached_confirm()){const auto &v=q.ordinary_detached_confirm();if(v.has_query()&&sameTree(v.query().tree_id())&&v.state()=="completed"&&v.confirmed_attached()&&v.index_worktree_objects_unchanged()&&v.verified_oid()==v.query().detached_oid()&&v.verified_head_ref()=="refs/heads/"+v.query().new_name())r->state=Completed;}break;
+        case R::kOrdinaryFileDeleteReview:
+            if(q.has_ordinary_file_delete_review()){const auto &v=q.ordinary_file_delete_review();if(v.has_query()&&sameTree(v.query().tree_id())&&v.plan_id().size()==32&&v.index_live_equal()&&v.private_delete_verified()&&v.raw_index_unchanged()&&!v.execution_allowed())r->state=Completed;}break;
+        case R::kOrdinaryFileDeleteBackup:
+            if(q.has_ordinary_file_delete_backup()){const auto &v=q.ordinary_file_delete_backup();if(sameTree(v.tree_id())&&v.plan_id().size()==32&&v.receipt_digest().size()==32&&v.independently_verified()&&v.private_delete_verified())r->state=Completed;}break;
+        case R::kOrdinaryFileDeleteRecheck:
+            if(q.has_ordinary_file_delete_recheck()){const auto &v=q.ordinary_file_delete_recheck();if(sameTree(v.tree_id())&&v.plan_id().size()==32&&v.backup_verified()&&v.source_match()&&!v.execution_allowed())r->state=Completed;}break;
+        case R::kOrdinaryFileDeleteCancel:
+            if(q.has_ordinary_file_delete_cancel()){const auto &v=q.ordinary_file_delete_cancel();if(sameTree(v.tree_id())&&v.plan_id().size()==32&&v.backup_retained()&&!v.execution_allowed()&&!v.cancel_relative_path().empty())r->state=Completed;}break;
         case R::kOrdinaryDeleteBackup:
             if(q.has_ordinary_delete_backup()){
                 const auto &v=q.ordinary_delete_backup();
@@ -330,7 +397,7 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
                 const auto &v=r->action==R::kOrdinaryRestoreConfirm?q.ordinary_restore_confirm():q.ordinary_restore_status();
                 if(sameTree(v.tree_id())&&v.plan_id().size()==32){
                     if(v.phase()==gitdock::v1::ORDINARY_RESTORE_PHASE_COMPLETED&&v.durable_backup_verified()&&v.readback_verified()&&v.working_file_restored()&&v.index_unchanged())r->state=Completed;
-                    else if(v.phase()==gitdock::v1::ORDINARY_RESTORE_PHASE_REFUSED)r->state=Failed;
+                    else if(v.phase()==gitdock::v1::ORDINARY_RESTORE_PHASE_REFUSED&&!v.readback_verified()&&!v.working_file_restored()&&!v.index_unchanged())r->state=Failed;
                 }
             }break;
         case R::kOrdinaryBranchPrepare:
@@ -342,6 +409,21 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
             if(q.has_ordinary_branch_confirm()){
                 const auto &v=q.ordinary_branch_confirm();
                 if(v.has_query()&&sameTree(v.query().tree_id())&&v.confirmed_created()&&v.state()=="completed"&&v.index_head_worktree_unchanged()&&v.verified_oid()==v.query().target_oid()&&!v.verified_ref().empty())r->state=Completed;
+            }break;
+        case R::kOrdinaryBornPlan:
+            if(q.has_ordinary_born_plan()){
+                const auto &v=q.ordinary_born_plan();
+                if(sameTree(v.tree_id())&&verifiedBornPlanShape(v))r->state=Completed;
+            }break;
+        case R::kOrdinaryBornConfirm:
+        case R::kOrdinaryBornRecover:
+            if((r->action==R::kOrdinaryBornConfirm&&q.has_ordinary_born_confirm())||
+               (r->action==R::kOrdinaryBornRecover&&q.has_ordinary_born_recover())){
+                const auto &v=r->action==R::kOrdinaryBornConfirm?q.ordinary_born_confirm():q.ordinary_born_recover();
+                // This status has no tree_id. Only the same submitted
+                // request/generation in an approved tree reaches here; the
+                // core verifies its physical receipt and source binding.
+                if(verifiedBornStatus(v))r->state=Completed;
             }break;
         case R::kOrdinaryFirstPlan:
             if(q.has_ordinary_first_plan()){
@@ -401,10 +483,12 @@ QString TaskAudit::actionName(int n){
     switch(n){case R::kOpen:return tr("打开可信仓库");case R::kHistory:return tr("查询提交历史");case R::kDetail:return tr("查询提交详情");
         case R::kStaged:return tr("读取暂存区");case R::kCommitReview:return tr("提交复核（只读）");case R::kUnstageRecheck:return tr("索引重新检查");
         case R::kBackupInspect:return tr("本地备份内容核验");case R::kBackupRestorePrecheck:return tr("恢复目录预检查");
-        case R::kWorktreeOpen:return tr("打开关联工作树");case R::kLinkedStagePreview:return tr("关联工作树原始选行预览");case R::kLinkedStageGuard:return tr("关联工作树暂存请求（写入阻止核查）");case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");
+        case R::kFlow08Review:return tr("分离提交与分支占用复核");case R::kWorktreeOpen:return tr("打开关联工作树");case R::kLinkedStagePreview:return tr("关联工作树原始选行预览");case R::kLinkedStageGuard:return tr("关联工作树暂存请求（写入阻止核查）");case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");
         case R::kAdvancedLog:return tr("高级只读日志查询");
         case R::kDurableBackupExport:return tr("持久备份发布");case R::kDurableRestoreTarget:return tr("新目录恢复核验");
         case R::kOrdinaryStagePublicationBackup:return tr("选行暂存持久备份");case R::kOrdinaryStagePublicationConfirm:return tr("选行暂存确认");case R::kOrdinaryStagePublicationStatus:return tr("选行暂存结果复核");
+        case R::kOrdinaryDetachedBackup:return tr("分离提交保留备份");case R::kOrdinaryDetachedPrepare:return tr("分离提交保留复核");case R::kOrdinaryDetachedConfirm:return tr("创建并附接保留分支确认");
+        case R::kOrdinaryFileDeleteReview:return tr("跟踪文件删除私有预演");case R::kOrdinaryFileDeleteBackup:return tr("删除预演备份");case R::kOrdinaryFileDeleteRecheck:return tr("删除预演只读复核");case R::kOrdinaryFileDeleteCancel:return tr("取消删除预演");
         case R::kOrdinaryDeleteBackup:return tr("本地分支删除备份");case R::kOrdinaryDeletePrepare:return tr("本地分支删除复核");case R::kOrdinaryDeleteConfirm:return tr("本地分支删除确认");
         case R::kOrdinaryCleanBackup:return tr("清理范围持久备份");case R::kOrdinaryCleanCancel:return tr("取消清理并保留备份");
         case R::kOrdinaryFirstMultiPlan:return tr("普通多文件首次提交候选");case R::kOrdinaryFirstMultiConfirm:return tr("普通多文件首次提交确认");case R::kOrdinaryFirstMultiRecover:return tr("普通多文件首次提交复核");
@@ -412,6 +496,7 @@ QString TaskAudit::actionName(int n){
         case R::kOrdinaryUnstageBackup:return tr("取消暂存持久备份");case R::kOrdinaryUnstageConfirm:return tr("取消暂存确认");case R::kOrdinaryUnstageStatus:return tr("取消暂存结果复核");
         case R::kOrdinaryRestoreBackup:return tr("恢复缺失文件持久备份");case R::kOrdinaryRestoreConfirm:return tr("恢复缺失文件确认");case R::kOrdinaryRestoreStatus:return tr("缺失文件恢复结果复核");
         case R::kOrdinaryBranchPrepare:return tr("普通分支创建复核");case R::kOrdinaryBranchConfirm:return tr("普通分支创建确认");
+        case R::kOrdinaryBornPlan:return tr("普通后续提交候选");case R::kOrdinaryBornConfirm:return tr("普通后续提交确认");case R::kOrdinaryBornRecover:return tr("普通后续提交结果复核");
         case R::kOrdinaryFirstPlan:return tr("普通首次提交候选");case R::kOrdinaryFirstConfirm:return tr("普通首次提交确认");case R::kOrdinaryFirstRecover:return tr("普通首次提交结果复核");
         case R::kOrdinaryUntrackBackup:return tr("停止跟踪持久备份");case R::kOrdinaryUntrackConfirm:return tr("停止跟踪确认");case R::kOrdinaryUntrackStatus:return tr("停止跟踪结果复核");
         case R::kLiveFetchPublishPrepare:case R::kOrdinaryTrackingPrepare:return tr("跟踪引用备份复核");

@@ -274,6 +274,9 @@ impl Git{
                 if code==Some(0)&&bytes==format!("{} missing\n",p.remote).as_bytes(){
                     let challenge=live_challenge()?;import_challenge=challenge.to_vec();
                     ctx.import_offer=Some(Arc::new(LivePublicationOffer{fetch:p.clone(),challenge}));
+                }else if code==Some(0)&&bytes==format!("{} commit\n",p.remote).as_bytes(){
+                    let challenge=live_challenge()?;ordinary_publication_challenge=challenge.to_vec();
+                    ctx.ordinary_offer=Some(Arc::new(LivePublicationOffer{fetch:p.clone(),challenge}));
                 }
             }
         }
@@ -331,9 +334,9 @@ impl Git{
         self.ordinary_source_profile(ctx,&q.tree_id,&q.remote_name,&q.workspace_id,&cancel).await?;
         let digest=Sha256::digest(offer.fetch.live.config.bytes()?).into();
         let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
-        let pack=Box::pin(self.ordinary_pack(ctx,&offer.fetch.local,&cancel)).await?;
+        let pack=Box::pin(self.ordinary_pack(ctx,&offer.fetch.remote,&cancel)).await?;
         let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
-        let mut plan=crate::owned_remote::ordinary_tracking_prepare(self.exe.clone(),ctx.repo.root.clone(),q.workspace_id.clone(),q.remote_name.clone(),offer.fetch.remote.clone(),digest,pack,cancel.clone()).await?;
+        let mut plan=crate::owned_remote::ordinary_tracking_prepare(self.exe.clone(),ctx.repo.root.clone(),q.workspace_id.clone(),q.remote_name.clone(),offer.fetch.local.clone(),offer.fetch.remote.clone(),digest,pack,cancel.clone()).await?;
         plan.tree_id=q.tree_id.clone();
         let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
         ctx.ordinary_plan=Some(Arc::new(OrdinaryPublicationPlan{offer,plan:plan.clone()}));Ok(plan)
@@ -344,7 +347,7 @@ impl Git{
         let p=ctx.ordinary_plan.as_ref().filter(|p|p.plan.tree_id==q.tree_id&&p.plan.workspace_id==q.workspace_id&&p.plan.remote_name==q.remote_name&&p.plan.plan_id==q.plan_id&&p.plan.receipt_digest==q.receipt_digest&&p.plan.challenge==q.challenge).ok_or_else(stale)?.clone();
         self.ordinary_source_profile(ctx,&q.tree_id,&q.remote_name,&q.workspace_id,&cancel).await?;
         let worker=cancel.clone();let prior=p.clone();tokio::task::spawn_blocking(move||prior.offer.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
-        let pack=Box::pin(self.ordinary_pack(ctx,&p.offer.fetch.local,&cancel)).await?;
+        let pack=Box::pin(self.ordinary_pack(ctx,&p.offer.fetch.remote,&cancel)).await?;
         let worker=cancel.clone();let prior=p.clone();tokio::task::spawn_blocking(move||prior.offer.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
         crate::owned_remote::ordinary_tracking_confirm(self.exe.clone(),ctx.repo.root.clone(),q,pack,cancel).await
     }

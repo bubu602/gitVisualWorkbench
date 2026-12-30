@@ -70,7 +70,7 @@ pub(crate) async fn publication_confirm(_:std::path::PathBuf,_:String,_:pb::Live
 #[cfg(not(target_os="linux"))]
 pub(crate) async fn publication_recheck(_:std::path::PathBuf,_:String,_:pb::LiveFetchPublishRecheck,_:Cancel)->Result<pb::LiveFetchPublication>{Err(denied())}
 #[cfg(not(target_os="linux"))]
-pub(crate) async fn ordinary_tracking_prepare(_:std::path::PathBuf,_:String,_:String,_:String,_:String,_:[u8;32],_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryTrackingPublication>{Err(denied())}
+pub(crate) async fn ordinary_tracking_prepare(_:std::path::PathBuf,_:String,_:String,_:String,_:String,_:String,_:[u8;32],_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryTrackingPublication>{Err(denied())}
 #[cfg(not(target_os="linux"))]
 pub(crate) async fn ordinary_tracking_confirm(_:std::path::PathBuf,_:String,_:pb::OrdinaryTrackingConfirm,_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryTrackingPublication>{Err(denied())}
 #[cfg(not(target_os="linux"))]

@@ -514,3 +514,14 @@ impl OrdinaryFirstSession{
     pub async fn confirm_multi(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedFirstStatus>,Self){(Err(denied()),self)}
     pub async fn recover_multi(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
 }
+
+#[cfg(target_os="linux")]
+pub use unix::ordinary::born::OrdinaryBornSession;
+#[cfg(not(target_os="linux"))]
+pub struct OrdinaryBornSession;
+#[cfg(not(target_os="linux"))]
+impl OrdinaryBornSession{
+    pub async fn prepare(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{Err(denied())}
+    pub async fn confirm(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedFirstStatus>,Self){(Err(denied()),self)}
+    pub async fn recover(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
+}

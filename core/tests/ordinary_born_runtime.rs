@@ -1,0 +1,118 @@
+// Actual pinned normal binary, fresh disposable ordinary born repositories only.
+#[cfg(target_os="linux")]
+mod linux{
+use gitdock_core::pb::{self,request::Action,response::Result as Reply,Request,Response};
+use prost::Message;
+use sha2::{Digest,Sha256};
+use std::{fs,io::{Read,Write},path::{Path,PathBuf},process::{Child,Command,Stdio}};
+fn exe()->PathBuf{std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p|p.join("git")).find(|p|p.is_file()).unwrap().canonicalize().unwrap()}
+fn pinned(git:&Path)->bool{option_env!("GITDOCK_OWNED_GIT_SHA256")==Some(Sha256::digest(fs::read(git).unwrap()).iter().map(|b|format!("{b:02x}")).collect::<String>().as_str())}
+struct Client(Child,u64);
+impl Client{
+fn new(git:&Path)->Self{let mut c=Self(Command::new(env!("CARGO_BIN_EXE_gitdock-core")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap(),0);
+    assert!(matches!(c.call(1,Action::Hello(pb::Hello{major:1,git_executable:git.to_string_lossy().into_owned()})),Reply::Hello(h)if h.read_only));c}
+fn call(&mut self,g:u64,a:Action)->Reply{self.1+=1;let data=Request{request_id:self.1,generation:g,action:Some(a)}.encode_to_vec();
+let i=self.0.stdin.as_mut().unwrap();i.write_all(&(data.len() as u32).to_be_bytes()).unwrap();i.write_all(&data).unwrap();i.flush().unwrap();
+let o=self.0.stdout.as_mut().unwrap();let mut l=[0;4];o.read_exact(&mut l).unwrap_or_else(|e|panic!("ordinary fixture reply missing generation {g}: {e}"));let n=u32::from_be_bytes(l) as usize;assert!((1..=1024*1024).contains(&n));let mut b=vec![0;n];o.read_exact(&mut b).unwrap();let r=Response::decode(b.as_slice()).unwrap();assert_eq!((r.request_id,r.generation),(self.1,g));r.result.unwrap()}
+}
+impl Drop for Client{fn drop(&mut self){self.0.stdin.take();let _=self.0.kill();let _=self.0.wait();}}
+fn git(exe:&Path,root:&Path,args:&[&str])->Vec<u8>{let o=Command::new(exe).current_dir(root).env_clear().env("HOME",root).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_ALLOW_PROTOCOL","").env("GIT_OPTIONAL_LOCKS","0").args(["-c","maintenance.auto=false","-c","gc.auto=0"]).args(args).output().unwrap();assert!(o.status.success(),"{args:?}");o.stdout}
+fn snapshot(root:&Path)->std::collections::BTreeMap<PathBuf,Vec<u8>>{fn walk(root:&Path,p:&Path,out:&mut std::collections::BTreeMap<PathBuf,Vec<u8>>){for e in fs::read_dir(p).unwrap(){let e=e.unwrap();if e.file_type().unwrap().is_dir(){out.insert(e.path().strip_prefix(root).unwrap().to_owned(),vec![]);walk(root,&e.path(),out);}else{out.insert(e.path().strip_prefix(root).unwrap().to_owned(),fs::read(e.path()).unwrap());}}}let mut map=std::collections::BTreeMap::new();walk(root,root,&mut map);map}
+fn assert_snapshot(root:&Path,expected:&std::collections::BTreeMap<PathBuf,Vec<u8>>){
+    let actual=snapshot(root);let changed=expected.keys().chain(actual.keys()).filter(|p|expected.get(*p)!=actual.get(*p)).collect::<std::collections::BTreeSet<_>>();
+    assert!(changed.is_empty(),"fixture repository paths changed: {changed:?}");
+}
+const STAGED:&[u8]=b"alpha=1\nbeta=2\ngamma=3\ndelta=4\n";
+const LIVE:&[u8]=b"alpha=1\nbeta=2\ngamma=3\ndelta=4\nepsilon=5\nzeta=6\neta=7\n";
+fn fixture(exe:&Path,root:&Path,fmt:&str)->String{
+    git(exe,root,&["init","-q","--template=","-b","main",&format!("--object-format={fmt}")]);
+    fs::write(root.join("README.md"),b"# Born fixture\n").unwrap();
+    fs::write(root.join(".gitignore"),b"*.tmp\n").unwrap();
+    fs::write(root.join("config.ini"),b"old=0\n").unwrap();
+    git(exe,root,&["add","--","README.md",".gitignore","config.ini"]);
+    git(exe,root,&["-c","user.name=Initial Fixture","-c","user.email=initial@example.invalid","commit","-qm","initial"]);
+    let old=String::from_utf8(git(exe,root,&["rev-parse","HEAD"])).unwrap().trim().to_owned();
+    fs::write(root.join("config.ini"),STAGED).unwrap();git(exe,root,&["add","--","config.ini"]);fs::write(root.join("config.ini"),LIVE).unwrap();
+    old
+}
+fn request(r:pb::Repository,old:&str)->pb::OrdinaryBornPlanRequest{
+    pb::OrdinaryBornPlanRequest{tree_id:r.tree_id,expected_old_oid:old.into(),changed_path_keys:vec![b"config.ini".to_vec()],
+        author_name:"Born Author".into(),author_email:"born@example.invalid".into(),message:"second staged content".into(),
+        explicitly_all_staged_changes:true,explicitly_private_backup:true,explicitly_preserve_live:true}
+}
+fn confirm(q:&pb::OrdinaryBornPlanRequest,p:&pb::OrdinaryBornPlan)->pb::OrdinaryBornConfirmRequest{
+    pb::OrdinaryBornConfirmRequest{tree_id:q.tree_id.clone(),vault_id:p.vault_id.clone(),plan_id:p.plan_id.clone(),receipt_digest:p.receipt_digest.clone(),
+        challenge:p.challenge.clone(),expected_old_oid:q.expected_old_oid.clone(),explicitly_confirmed:true}
+}
+#[test]
+fn ordinary_born_native_expected_old_commit_preserves_all_live_and_index_both_formats(){
+    let exe=exe();if !pinned(&exe){return;}
+    for fmt in ["sha1","sha256"]{
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let old=fixture(&exe,&root,fmt);
+        let raw=fs::read(root.join(".git/index")).unwrap();let before=snapshot(&root);
+        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("born open")};
+        assert_eq!(r.head_oid,old);let q=request(r,&old);
+        let mut wrong=q.clone();wrong.changed_path_keys=vec![b"README.md".to_vec()];assert!(matches!(c.call(3,Action::OrdinaryBornPlan(wrong)),Reply::Failure(_)));
+        let mut wrong=q.clone();wrong.changed_path_keys.push(b".gitignore".to_vec());assert!(matches!(c.call(3,Action::OrdinaryBornPlan(wrong)),Reply::Failure(_)));
+        let mut wrong=q.clone();wrong.expected_old_oid.replace_range(0..1,if old.starts_with('a'){"b"}else{"a"});assert!(matches!(c.call(3,Action::OrdinaryBornPlan(wrong)),Reply::Failure(_)));
+        let mut wrong=q.clone();wrong.explicitly_preserve_live=false;assert!(matches!(c.call(3,Action::OrdinaryBornPlan(wrong)),Reply::Failure(_)));
+        let hook=root.join(".git/hooks/pre-commit");fs::create_dir_all(hook.parent().unwrap()).unwrap();fs::write(&hook,b"#!/bin/sh\nprintf hook > HOOK_RAN\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;fs::set_permissions(&hook,fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(c.call(3,Action::OrdinaryBornPlan(q.clone())),Reply::Failure(_)));assert!(!root.join("HOOK_RAN").exists());
+        fs::remove_file(&hook).unwrap();if !before.contains_key(Path::new(".git/hooks")){fs::remove_dir(hook.parent().unwrap()).unwrap();}
+        assert_snapshot(&root,&before);
+        let reply=c.call(3,Action::OrdinaryBornPlan(q.clone()));let Reply::OrdinaryBornPlan(p)=reply else{panic!("born plan {reply:?}")};
+        assert!(p.independently_restored&&p.source_unchanged&&p.publication_authorized);assert_eq!(p.expected_old_oid,old);assert_eq!(p.members.len(),3);
+        assert_eq!(p.changed_path_keys,vec![b"config.ini".to_vec()]);assert_eq!(p.raw_index_digest,Sha256::digest(&raw).to_vec());
+        let changed=p.members.iter().find(|m|m.path_key==b"config.ini").unwrap();assert!(changed.live_differs);assert_eq!(changed.staged_bytes,STAGED.len() as u64);assert_eq!(changed.live_bytes,LIVE.len() as u64);
+        assert!(p.members.iter().filter(|m|m.path_key!=b"config.ini").all(|m|!m.live_differs));
+        let vault=Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-ordinary-born-{}",p.vault_id));
+        assert_eq!(git(&exe,&vault.join("candidate"),&["rev-parse",&format!("{}^",p.candidate_oid)]),format!("{old}\n").as_bytes());
+        assert_eq!(git(&exe,&vault.join("candidate"),&["show",&format!("{}:config.ini",p.candidate_oid)]),STAGED);
+        assert_eq!(git(&exe,&vault.join("independent-restore"),&["rev-parse","HEAD"]),format!("{old}\n").as_bytes());
+        assert_eq!(git(&exe,&vault.join("independent-restore"),&["show","HEAD:config.ini"]),b"old=0\n");
+        assert_eq!(git(&exe,&vault.join("independent-restore"),&["show",":config.ini"]),STAGED);
+        assert_eq!(fs::read(vault.join("independent-restore/config.ini")).unwrap(),LIVE);
+        assert!(fs::read_dir(vault.join("vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with("backup-")).any(|e|fs::read(e.path()).unwrap()==raw));
+        assert_snapshot(&root,&before);
+        let confirm=confirm(&q,&p);let mut wrong=confirm.clone();wrong.challenge[0]^=1;assert!(matches!(c.call(3,Action::OrdinaryBornConfirm(wrong)),Reply::Failure(_)));
+        assert!(matches!(c.call(4,Action::OrdinaryBornConfirm(confirm.clone())),Reply::Failure(_)));
+        let reply=c.call(3,Action::OrdinaryBornConfirm(confirm.clone()));let Reply::OrdinaryBornConfirm(done)=reply else{panic!("born confirm {reply:?}")};
+        assert_eq!(done.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(done.verified_commit_oid,p.candidate_oid);
+        assert_eq!(git(&exe,&root,&["rev-list","--count","HEAD"]),b"2\n");assert_eq!(git(&exe,&root,&["rev-parse","HEAD^"]),format!("{old}\n").as_bytes());
+        assert_eq!(git(&exe,&root,&["show","HEAD:config.ini"]),STAGED);assert_eq!(git(&exe,&root,&["show","HEAD:README.md"]),b"# Born fixture\n");
+        assert_eq!(git(&exe,&root,&["show","HEAD:.gitignore"]),b"*.tmp\n");assert_eq!(fs::read(root.join("config.ini")).unwrap(),LIVE);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(),raw);assert_eq!(fs::read(root.join("README.md")).unwrap(),b"# Born fixture\n");assert_eq!(fs::read(root.join(".gitignore")).unwrap(),b"*.tmp\n");
+        let log=fs::read_to_string(root.join(".git/logs/refs/heads/main")).unwrap();assert!(log.lines().last().unwrap().contains("Born Author <born@example.invalid> "));
+        let after=snapshot(&root);assert!(matches!(c.call(3,Action::OrdinaryBornConfirm(confirm)),Reply::OrdinaryBornConfirm(s)if s.task_id==done.task_id));assert_snapshot(&root,&after);
+        drop(c);let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("reopen")};
+        let recover=pb::OrdinaryBornRecoverRequest{tree_id:r.tree_id,vault_id:p.vault_id.clone()};let reply=c.call(5,Action::OrdinaryBornRecover(recover.clone()));let Reply::OrdinaryBornRecover(rec)=reply else{panic!("born recover {reply:?}")};
+        assert_eq!(rec.task_id,done.task_id);assert_eq!(rec.verified_commit_oid,p.candidate_oid);assert_snapshot(&root,&after);
+        let raw_record=fs::read_dir(vault.join("vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).find(|e|e.file_name().to_string_lossy().starts_with("backup-")&&fs::read(e.path()).unwrap()==raw).unwrap().path();
+        fs::set_permissions(&raw_record,fs::Permissions::from_mode(0o600)).unwrap();let mut damaged=raw.clone();damaged[4]^=1;fs::write(&raw_record,damaged).unwrap();
+        assert!(matches!(c.call(6,Action::OrdinaryBornRecover(recover)),Reply::Failure(_)));assert_snapshot(&root,&after);
+        fs::remove_dir_all(vault).unwrap();
+    }
+}
+#[test]
+fn ordinary_born_stale_live_raw_index_and_external_ref_winner_refused(){
+    let exe=exe();if !pinned(&exe){return;}
+    for case in ["lock","inode","live","winner"]{
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let old=fixture(&exe,&root,"sha1");
+        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("open")};
+        let q=request(r,&old);let reply=c.call(3,Action::OrdinaryBornPlan(q.clone()));let Reply::OrdinaryBornPlan(p)=reply else{panic!("{case} plan {reply:?}")};
+        let confirm=confirm(&q,&p);
+        match case{
+            "lock"=>fs::write(root.join(".git/index.lock"),b"external lock").unwrap(),
+            "inode"=>{let raw=fs::read(root.join(".git/index")).unwrap();fs::write(root.join(".git/index.new"),raw).unwrap();fs::rename(root.join(".git/index.new"),root.join(".git/index")).unwrap();},
+            "live"=>fs::write(root.join("config.ini"),b"later live bytes\n").unwrap(),
+            "winner"=>{git(&exe,&root,&["-c","user.name=External Fixture","-c","user.email=winner@example.invalid","commit","-m","external winner"]);},
+            _=>unreachable!()
+        }
+        let changed=snapshot(&root);assert!(matches!(c.call(3,Action::OrdinaryBornConfirm(confirm.clone())),Reply::Failure(_)),"{case}");assert_snapshot(&root,&changed);
+        match c.call(3,Action::OrdinaryBornConfirm(confirm)){Reply::Failure(_)=>(),Reply::OrdinaryBornConfirm(s)=>assert_ne!(s.state,pb::FirstCommitTaskState::Completed as i32),other=>panic!("unexpected {other:?}")};assert_snapshot(&root,&changed);
+        if case!="winner"{assert_eq!(git(&exe,&root,&["rev-parse","HEAD"]),format!("{old}\n").as_bytes());}
+        drop(c);let vault=Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-ordinary-born-{}",p.vault_id));fs::remove_dir_all(vault).unwrap();
+    }
+}
+}

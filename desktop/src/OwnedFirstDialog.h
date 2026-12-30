@@ -10,3 +10,5 @@ bool showOrdinaryFirstDialog(QWidget *,const QString &,const QString &,const std
 
 #include <vector>
 bool showOrdinaryFirstMultiDialog(QWidget *,const QString &,const QString &,const std::vector<std::string> &,const QString &);
+
+bool showOrdinaryBornDialog(QWidget *,const QString &,const QString &,const std::vector<std::string> &,const QString &,const QString &);

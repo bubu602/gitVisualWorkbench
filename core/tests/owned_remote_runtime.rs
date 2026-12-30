@@ -310,6 +310,55 @@ mod linux {
             }
         }
     }
+    #[test]
+    fn ordinary_present_candidate_different_head_ref_only_dual_format(){
+        let exe=exe();if !pin_matches(&exe){return;}
+        fn seal(root:&Path)->Vec<(PathBuf,Vec<u8>)>{
+            fn walk(root:&Path,path:&Path,out:&mut Vec<(PathBuf,Vec<u8>)>){
+                for e in fs::read_dir(path).unwrap(){let p=e.unwrap().path();if p.is_dir(){walk(root,&p,out);}else if p.is_file()&&!p.ends_with("refs/remotes/origin/main"){out.push((p.strip_prefix(root).unwrap().to_owned(),fs::read(p).unwrap()));}}
+            }let mut out=vec![];walk(root,root,&mut out);out.sort_by(|a,b|a.0.cmp(&b.0));out
+        }
+        for format in ["sha1","sha256"]{
+            let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare(format))else{panic!("receiver")};let fixture=Fixture::new(&base);
+            assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
+            let receiver=fixture.receiver();
+            let tree=String::from_utf8(git(&exe,&receiver,&["rev-parse",&format!("{}^{{tree}}",base.candidate_oid)])).unwrap().trim().to_owned();
+            let advanced=String::from_utf8(git(&exe,&receiver,&["-c","user.name=Generated advance","-c","user.email=advance@example.invalid","commit-tree",&tree,"-p",&base.candidate_oid,"-m","advance"])).unwrap().trim().to_owned();
+            git(&exe,&receiver,&["update-ref","refs/heads/main",&advanced,&base.candidate_oid]);
+            let source=tempfile::tempdir().unwrap();let dir=source.path();
+            git(&exe,dir,&["init","-q","-b","main",&format!("--object-format={format}")]);git(&exe,dir,&["config","core.logAllRefUpdates","false"]);
+            let mut pack=Command::new(&exe).current_dir(&receiver).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["pack-objects","--stdout","--revs"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            pack.stdin.take().unwrap().write_all(format!("{advanced}\n").as_bytes()).unwrap();let out=pack.wait_with_output().unwrap();assert!(out.status.success());
+            let mut index=Command::new(&exe).current_dir(dir).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["index-pack","--stdin","--strict"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+            index.stdin.take().unwrap().write_all(&out.stdout).unwrap();assert!(index.wait().unwrap().success());
+            // HEAD is pinned to the old commit, not the candidate. The exact
+            // candidate closure is already present in source native objects.
+            git(&exe,dir,&["update-ref","refs/heads/main",&base.candidate_oid]);
+            if format=="sha256"{git(&exe,dir,&["update-ref","refs/remotes/origin/main",&base.candidate_oid]);}
+            git(&exe,dir,&["remote","add","origin",&format!("file://{}",receiver.display())]);
+            let before=seal(dir);let remote_before=seal(&receiver);
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary open")};
+            let Reply::LiveRemotePlan(p)=c.call(4,Action::LiveRemotePrepare(pb::LiveRemotePrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),previously_observed_oid:String::new()}))else{panic!("live preflight")};
+            let Reply::LiveRemoteObservation(o)=c.call(5,Action::LiveRemoteRead(pb::LiveRemoteRead{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),challenge:p.challenge,explicitly_consented:true,previously_observed_oid:String::new(),workspace_id:p.workspace_id}))else{panic!("actual advanced tip")};
+            let Reply::LiveFetchObservation(f)=c.call(6,Action::LiveFetchPreview(pb::LiveFetchPreview{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),workspace_id:o.workspace_id,challenge:o.fetch_challenge,explicitly_consented:true,reviewed_remote_oid:o.observed_main_oid,reviewed_local_oid:o.local_head_oid}))else{panic!("actual private fetch")};
+            assert_eq!(f.local_oid,base.candidate_oid);assert_eq!(f.remote_oid,advanced);assert_eq!(f.ordinary_publication_challenge.len(),32);assert!(f.import_challenge.is_empty()&&f.publication_challenge.is_empty());
+            let result=c.call(7,Action::OrdinaryTrackingPrepare(pb::OrdinaryTrackingPrepare{tree_id:repo.tree_id.clone(),workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),challenge:f.ordinary_publication_challenge,explicitly_review:true,explicitly_approve_vault:true}));
+            let Reply::OrdinaryTrackingPublication(plan)=result else{panic!("different HEAD prepare: {result:?}")};
+            assert!(plan.plan_ready&&plan.exact_old_ref_backed_up&&plan.source_head_oid==base.candidate_oid&&plan.candidate_oid==advanced);
+            assert_eq!(plan.absence_backed_up,format=="sha1");assert_eq!(plan.fast_forward_verified,format=="sha256");
+            assert_eq!(seal(dir),before);
+            let q=pb::OrdinaryTrackingConfirm{tree_id:repo.tree_id.clone(),workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:plan.plan_id.clone(),receipt_digest:plan.receipt_digest.clone(),challenge:plan.challenge,explicitly_confirmed:true};
+            let result=c.call(8,Action::OrdinaryTrackingConfirm(q.clone()));let Reply::OrdinaryTrackingPublication(done)=result else{panic!("different HEAD confirm: {result:?}")};
+            assert!(done.completed&&done.only_tracking_written_by_core&&done.source_config_head_verified&&done.receiver_unchanged&&done.source_head_oid==base.candidate_oid&&done.observed_tracking_oid==advanced);
+            assert_eq!(fs::read_to_string(dir.join(".git/refs/remotes/origin/main")).unwrap().trim(),advanced);assert_eq!(seal(dir),before);assert_eq!(seal(&receiver),remote_before);
+            assert!(!dir.join(".git/refs/remotes/origin/main.lock").exists());assert!(matches!(c.call(9,Action::OrdinaryTrackingConfirm(q)),Reply::Failure(_)));c.finish();
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("restart")};
+            let check=pb::OrdinaryTrackingRecheck{tree_id:repo.tree_id,workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:plan.plan_id};
+            let Reply::OrdinaryTrackingPublication(v)=c.call(4,Action::OrdinaryTrackingRecheck(check.clone()))else{panic!("recheck")};assert!(v.completed&&v.task_id==done.task_id&&v.source_head_oid==base.candidate_oid);
+            git(&exe,dir,&["update-ref","refs/heads/main",&advanced,&base.candidate_oid]);
+            let Reply::OrdinaryTrackingPublication(v)=c.call(5,Action::OrdinaryTrackingRecheck(check))else{panic!("changed HEAD readback")};assert!(v.unknown&&!v.completed);assert_eq!(fs::read_to_string(dir.join(".git/refs/remotes/origin/main")).unwrap().trim(),advanced);c.finish();
+        }
+    }
     fn import_fixture_source(exe:&Path,dir:&Path,format:&str,fixture:&Fixture,base:&pb::OwnedRemotePlan,existing:bool)->(String,String){
         git(exe,dir,&["init","-q","-b","main",&format!("--object-format={format}")]);git(exe,dir,&["config","core.logAllRefUpdates","false"]);
         let candidate=if existing{

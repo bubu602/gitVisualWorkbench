@@ -28,8 +28,8 @@ impl Git{
             // invocation or a preceding private response as authorization.
             let identity=preview_context_identity(ctx)?;
             if ctx.opened_identity!=Some(identity){return Err(stale());}
-            let repo=ctx.repo.clone();let raw_head=ctx.head_ref_raw.clone();let exe=self.exe.clone();let build=build.clone();
-            let (response,session)=tokio::task::spawn_blocking(move||StageSession::review(repo,identity,raw_head,exe,plan,build,c)).await.map_err(|_|failed())??;
+            let repo=ctx.repo.clone();let raw_head=ctx.head_ref_raw.clone();let exe=self.exe.clone();let build=build.clone();let allow_new=q.explicitly_review_new_blob;
+            let (response,session)=tokio::task::spawn_blocking(move||StageSession::review(repo,identity,raw_head,exe,plan,build,allow_new,c)).await.map_err(|_|failed())??;
             ctx.ordinary_stage_publication=Some(Arc::new(std::sync::Mutex::new(session)));Ok(response)
         }
     }

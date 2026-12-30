@@ -70,7 +70,8 @@ fn source_matches_op(ctx:&Context,i:&Image,m:&Manifest,name:Option<&str>,old:Opt
     for (p,r) in work{let item=m.worktree.iter().find(|e|e.path_key==p.as_bytes()).ok_or_else(stale)?;let content=item.content.as_ref().ok_or_else(denied)?;if item.kind()!=EntryKind::Regular||item.mode!=r.mode||content.length!=r.size||content.digest!=r.digest.0{return Err(stale());}}
     Ok(())
 }
-async fn verify_actual_objects(g:&Git,ctx:&Context,before:&Image,m:&Manifest,c:&Cancel)->Result<()> {
+async fn verify_actual_objects(g:&Git,ctx:&Context,before:&Image,m:&Manifest,c:&Cancel)->Result<()> {Box::pin(verify_actual_objects_scope(g,ctx,before,m,None,false,c)).await.map(|_|())}
+async fn verify_actual_objects_scope(g:&Git,ctx:&Context,before:&Image,m:&Manifest,ancestor:Option<&str>,count_detached:bool,c:&Cancel)->Result<u32> {
     // Re-open actual source object bytes using the scoped private maintenance
     // reader, then compare each selected byte hash with the frozen complete
     // image. Git verifies reachable HEAD and every staged blob only in the
@@ -82,7 +83,8 @@ async fn verify_actual_objects(g:&Git,ctx:&Context,before:&Image,m:&Manifest,c:&
     g.query(scratch.path(),&["fsck","--full","--strict","--no-reflogs",&ctx.repo.head_oid],c).await?;
     for e in &m.index{let oid=std::str::from_utf8(&e.oid).map_err(|_|denied())?;let content=e.blob.as_ref().ok_or_else(denied)?;if !is_oid(oid,ctx.oid_len)||content.length>crate::backup_manifest::BLOB_MAX{return Err(denied());}
         let selection::Blob::Regular{bytes,..}=Box::pin(g.preview_blob_bounded(scratch.path(),e.mode,oid,crate::backup_manifest::BLOB_MAX as usize,c)).await?else{return Err(denied());};if bytes.len() as u64!=content.length||content.digest!=key(&bytes).0{return Err(stale());}}
-    Ok(())
+    if count_detached{let range=if let Some(main)=ancestor{if main==ctx.repo.head_oid||!is_oid(main,ctx.oid_len){return Err(denied());}let args=["merge-base","--is-ancestor",main,&ctx.repo.head_oid].map(str::to_owned);let (status,output)=g.run_status(Some(scratch.path()),&args,c.clone()).await?;if status!=Some(0)||!output.is_empty(){return Err(failure(ErrorCode::Unsupported,"当前严格保留流程要求唯一 main 是分离尖端的已验证祖先"));}format!("{main}..{}",ctx.repo.head_oid)}else{ctx.repo.head_oid.clone()};let count=line(&g.query(scratch.path(),&["rev-list","--count",&range],c).await?)?.parse::<u32>().map_err(|_|failed())?;if count==0||count>500{return Err(denied());}return Ok(count);}
+    Ok(0)
 }
 fn private_temp(ctx:&Context)->Result<tempfile::TempDir>{
     let root=std::env::temp_dir().canonicalize().map_err(|_|denied())?;
@@ -141,3 +143,5 @@ pub(super) async fn confirm(g:&Git,ctx:&Context,p:&Plan,q:OrdinaryBranchConfirm,
 pub(in crate::git) mod rename;
 
 pub(in crate::git) mod delete;
+
+pub(in crate::git) mod detached;
