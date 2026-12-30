@@ -8,7 +8,7 @@ use crate::worktree_capture::{same_volume_directory,same_volume_regular_file};
 use crate::pb::{RefStorageQuery,RefStorageResult,RefStorageIssue,RefLookupQuery,RefLookupResult,RefLookupRow};
 use std::{collections::BTreeMap,io::Read};
 
-type Snapshot=BTreeMap<String,Vec<u8>>;
+pub(super) type Snapshot=BTreeMap<String,Vec<u8>>;
 fn read_bounded(dir:&Dir,name:&str,limit:usize)->Result<Option<Vec<u8>>>{
     let Some(meta)=optional(dir.symlink_metadata(name))?else{return Ok(None)};
     if !meta.is_file()||CapMetadataExt::nlink(&meta)!=1{return Err(unsupported());}
@@ -46,7 +46,7 @@ fn read_refs(dir:&Dir,prefix:&str,depth:usize,snapshot:&mut Snapshot,bytes:&mut 
     }
     Ok(())
 }
-fn capture(root:&Dir,cancel:&Cancel)->Result<Snapshot>{
+pub(super) fn capture(root:&Dir,cancel:&Cancel)->Result<Snapshot>{
     for lock in ["HEAD.lock","packed-refs.lock"]{if optional(root.symlink_metadata(lock))?.is_some(){return Err(failure(ErrorCode::Busy,"引用锁存在；不会自动移除"));}}
     let mut snapshot=Snapshot::new();
     exact_if_present(root,"HEAD")?;exact_if_present(root,"packed-refs")?;
@@ -84,8 +84,8 @@ fn copy_snapshot(dir:&Path,snapshot:&Snapshot)->Result<()>{
     Ok(())
 }
 #[derive(Clone,Default)]
-struct Ref{oid:String,state:String,peeled:String}
-fn refs(snapshot:&Snapshot,len:usize)->Result<BTreeMap<String,Ref>>{
+pub(super) struct Ref{pub(super) oid:String,pub(super) state:String,peeled:String}
+pub(super) fn refs(snapshot:&Snapshot,len:usize)->Result<BTreeMap<String,Ref>>{
     let mut refs=BTreeMap::new();
     if let Some(payload)=snapshot.get("packed-refs"){
         let mut last=None::<String>;

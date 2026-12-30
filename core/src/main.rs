@@ -46,6 +46,10 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         }),
         Some(Action::MaintenanceSpace(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().maintenance_space(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceSpace),
+        Some(Action::MaintenanceRepackPreview(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().maintenance_repack_preview(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceRepackPreview),
+        Some(Action::MaintenancePackRefsPreview(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().maintenance_pack_refs_preview(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenancePackRefsPreview),
         Some(Action::MaintenanceIntegrity(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().maintenance_integrity(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceIntegrity),
         Some(Action::MaintenanceGraph(q)) if git.is_some() && ctx.is_some() =>
@@ -61,6 +65,9 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::LocalConfig(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().local_config_overview(&ctx.unwrap(), &q, cancel)).await.map(Reply::LocalConfig)
         },
+        Some(Action::RemoteReview(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().remote_review(&ctx.unwrap(), &q, cancel)).await.map(Reply::RemoteReview)
+        }
         Some(Action::ConfigDraft(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().config_draft(&ctx.unwrap(), &q, cancel)).await.map(Reply::ConfigDraft)
         }
@@ -138,6 +145,18 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         }
         Some(Action::CommitAttributes(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().commit_attributes(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitAttributes)
+        }
+        Some(Action::RefUpdateReview(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().ref_update_review(&ctx.unwrap(), &q, cancel)).await.map(Reply::RefUpdateReview)
+        }
+        Some(Action::SymbolicQuery(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().symbolic_query(&ctx.unwrap(), &q, cancel)).await.map(Reply::SymbolicQuery)
+        }
+        Some(Action::RevisionRange(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().revision_range(&ctx.unwrap(), &q, cancel)).await.map(Reply::RevisionRange)
+        }
+        Some(Action::RevisionResolve(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().revision_resolve(&ctx.unwrap(), &q, cancel)).await.map(Reply::RevisionResolve)
         }
         Some(Action::RefStorage(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().ref_storage(&ctx.unwrap(), &q, cancel)).await.map(Reply::RefStorage)
@@ -357,7 +376,7 @@ async fn main() -> std::io::Result<()> {
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::RefStorage(_)|Action::RefLookup(_)|Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::MaintenanceGraph(_)|Action::MaintenanceMidx(_)|Action::MaintenanceIntegrity(_)|Action::RepositoryStructure(_)|Action::BackupInspect(_)|Action::BackupRestorePrecheck(_)|Action::WriteOccupancy(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::ConfigDraft(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                    matches!(&r.action,Some(Action::RefUpdateReview(_)|Action::SymbolicQuery(_)|Action::RevisionRange(_)|Action::RevisionResolve(_)|Action::RefStorage(_)|Action::RefLookup(_)|Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::MaintenanceGraph(_)|Action::MaintenanceMidx(_)|Action::MaintenanceIntegrity(_)|Action::RepositoryStructure(_)|Action::BackupInspect(_)|Action::BackupRestorePrecheck(_)|Action::WriteOccupancy(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::RemoteReview(_)|Action::ConfigDraft(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
                         Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
                         Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}

@@ -27,6 +27,7 @@ add_library(gitdock_ui STATIC
     desktop/src/WorktreePreviewPane.cpp desktop/src/WorktreePreviewPane.h
     desktop/src/WorkspaceInventory.cpp desktop/src/WorkspaceInventory.h
     desktop/src/Workspace.cpp
+    desktop/src/RemoteReview.cpp
     desktop/src/StartupDiagnostics.cpp
     desktop/src/CommandCenter.cpp
     desktop/src/MainWindow.cpp desktop/src/MainWindow.h)

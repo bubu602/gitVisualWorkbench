@@ -13,34 +13,36 @@ fn path_field(raw:&[u8])->String{
 }
 impl Git{
     async fn observed_structure(&self,ctx:&Context,cancel:&Cancel)->Result<RepositoryStructure>{
-        self.check_context(ctx,&ctx.repo.tree_id,cancel).await?;
-        let common=canonical_path(&self.query(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-common-dir"],cancel).await?)?;
-        let git_dir=canonical_path(&self.query(&ctx.cwd,&["rev-parse","--absolute-git-dir"],cancel).await?)?;
-        let bare=boolean(&self.query(&ctx.cwd,&["rev-parse","--is-bare-repository"],cancel).await?)?;
-        let root=if bare{git_dir.clone()}else{canonical_path(&self.query(&ctx.cwd,&["rev-parse","--show-toplevel"],cancel).await?)?};
+        Box::pin(self.check_context(ctx,&ctx.repo.tree_id,cancel)).await?;
+        let common=canonical_path(&Box::pin(self.query(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-common-dir"],cancel)).await?)?;
+        let git_dir=canonical_path(&Box::pin(self.query(&ctx.cwd,&["rev-parse","--absolute-git-dir"],cancel)).await?)?;
+        let bare=boolean(&Box::pin(self.query(&ctx.cwd,&["rev-parse","--is-bare-repository"],cancel)).await?)?;
+        let root=if bare{git_dir.clone()}else{canonical_path(&Box::pin(self.query(&ctx.cwd,&["rev-parse","--show-toplevel"],cancel)).await?)?};
         if path_string(&common)?!=ctx.repo.common_dir||path_string(&git_dir)?!=ctx.repo.git_dir||
             path_string(&root)?!=ctx.repo.root||bare!=ctx.repo.bare{return Err(stale_structure());}
-        let object_format=line(&self.query(&ctx.cwd,&["rev-parse","--show-object-format"],cancel).await?)?;
+        let object_format=line(&Box::pin(self.query(&ctx.cwd,&["rev-parse","--show-object-format"],cancel)).await?)?;
         if object_format!=ctx.repo.object_format{return Err(stale_structure());}
         // These Git-resolved paths need not exist yet (especially unborn index).
         // Failed/unsupported probes remain unknown instead of guessed paths.
-        let index_path=if bare{String::new()}else{self.optional(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","index"],cancel).await?.map_or(String::new(),|v|path_field(&v))};
-        let object_dir=self.optional(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","objects"],cancel).await?.and_then(|v|canonical_path(&v).ok()).and_then(|v|path_string(&v).ok()).unwrap_or_default();
-        let ref_storage=self.optional(&ctx.cwd,&["rev-parse","--show-ref-format"],cancel).await?.map_or(String::new(),|v|ref_format(&v));
-        self.check_context(ctx,&ctx.repo.tree_id,cancel).await?;
+        let index_path=if bare{String::new()}else{Box::pin(self.optional(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","index"],cancel)).await?.map_or(String::new(),|v|path_field(&v))};
+        let object_dir=Box::pin(self.optional(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","objects"],cancel)).await?.and_then(|v|canonical_path(&v).ok()).and_then(|v|path_string(&v).ok()).unwrap_or_default();
+        let ref_storage=Box::pin(self.optional(&ctx.cwd,&["rev-parse","--show-ref-format"],cancel)).await?.map_or(String::new(),|v|ref_format(&v));
+        Box::pin(self.check_context(ctx,&ctx.repo.tree_id,cancel)).await?;
         Ok(RepositoryStructure{tree_id:ctx.repo.tree_id.clone(),observed_tree_id:ctx.repo.tree_id.clone(),
             root:ctx.repo.root.clone(),git_dir:ctx.repo.git_dir.clone(),common_dir:ctx.repo.common_dir.clone(),
             index_path,object_dir,object_format,ref_storage,bare,linked:ctx.repo.git_dir!=ctx.repo.common_dir,
             selected_path_key:Vec::new(),associated:None})
     }
 
+    // Keep the composed call state heap allocated: real dispatcher worker threads
+    // have smaller stacks than direct current-thread unit tests.
     pub async fn repository_structure(&self,ctx:&Context,q:&RepositoryStructureQuery,cancel:Cancel)->Result<RepositoryStructure>{
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Box::pin(self.check_context(ctx,&q.tree_id,&cancel)).await?;
         if q.selected_path_key.len()>8192||(!q.selected_path_key.is_empty()&&(!q.trust_selected||!q.include_worktrees)){
             return Err(invalid());
         }
         let registrations=if q.include_worktrees{
-            match self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone()},cancel.clone()).await{
+            match Box::pin(self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone()},cancel.clone())).await{
                 Ok(v)=>Some(v),
                 Err(e) if q.selected_path_key.is_empty()&&e.code!=ErrorCode::Canceled as i32&&e.code!=ErrorCode::StaleContext as i32=>None,
                 Err(e)=>return Err(e),
@@ -53,17 +55,17 @@ impl Git{
             let actual=Path::new(path).canonicalize().map_err(|_|stale_structure())?;
             // Explicit independent trust, verified registration membership, then
             // actual Git root/common readback. Never persist the selected context.
-            let linked=self.open(path,true,cancel.clone()).await?;
+            let linked=Box::pin(self.open(path,true,cancel.clone())).await?;
             if linked.repo.common_dir!=ctx.repo.common_dir||path_string(&actual)?!=linked.repo.root{return Err(stale_structure());}
             Some(linked)
         };
         let target=selected.as_ref().unwrap_or(ctx);
-        let mut result=self.observed_structure(target,&cancel).await?;
+        let mut result=Box::pin(self.observed_structure(target,&cancel)).await?;
         // Re-read all observed fixed fields to reject drift across subprocesses.
-        if result!=self.observed_structure(target,&cancel).await?{return Err(stale_structure());}
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if result!=Box::pin(self.observed_structure(target,&cancel)).await?{return Err(stale_structure());}
+        Box::pin(self.check_context(ctx,&q.tree_id,&cancel)).await?;
         if let Some(first)=&registrations{
-            let second:WorktreeList=self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone()},cancel.clone()).await?;
+            let second:WorktreeList=Box::pin(self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone()},cancel.clone())).await?;
             if first!=&second{return Err(stale_structure());}
         }
         result.tree_id=q.tree_id.clone();result.selected_path_key=q.selected_path_key.clone();result.associated=registrations;

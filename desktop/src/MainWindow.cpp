@@ -29,6 +29,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QEvent>
 #include <QTimer>
@@ -151,7 +152,8 @@ void MainWindow::buildUi() {
     branchName_ = label("—"); branchName_->setWordWrap(false); top->addWidget(branchName_,1);
     refresh_ = button(tr("刷新")); top->addWidget(refresh_);
     connect(refresh_, &QPushButton::clicked, this, [this] { if (hasRepo_) openTrusted(authorizedPath_); });
-    for (const auto &name : {tr("抓取"),tr("拉取"),tr("推送")}) top->addWidget(blocked(name));
+    fetchReview_=button(tr("抓取"));pullReview_=button(tr("拉取"));pushReview_=button(tr("推送"));
+    for(auto *b:{fetchReview_,pullReview_,pushReview_}){top->addWidget(b);b->setToolTip(tr("仅打开远端安全复核，不联网或执行操作"));connect(b,&QPushButton::clicked,this,&MainWindow::requestRemoteConfiguration);}
     topStash_=button(tr("贮藏记录"));top->addWidget(topStash_);
     connect(topStash_,&QPushButton::clicked,this,[this]{browseRefs(gitdock::v1::REF_LIST_STASH);});
     topMerge_=button(tr("合并预览"));top->addWidget(topMerge_);
@@ -217,16 +219,59 @@ void MainWindow::buildUi() {
         gitdock::v1::Request r;r.mutable_alias_config()->set_tree_id(repo_.tree_id());queue({Kind::AliasConfig,std::move(r)});
     });
     remoteConfig_=button(tr("本地远端配置（脱敏）"));side->addWidget(remoteConfig_);
-    connect(remoteConfig_,&QPushButton::clicked,this,[this]{
-        if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
-        gitdock::v1::Request r;r.mutable_remote_config()->set_tree_id(repo_.tree_id());queue({Kind::RemoteConfig,std::move(r)});
-    });
+    connect(remoteConfig_,&QPushButton::clicked,this,&MainWindow::requestRemoteConfiguration);
     historyNav_ = button(tr("◷  提交历史"),true); side->addWidget(historyNav_);
     connect(recentNav,&QPushButton::clicked,this,[this]{ leavePreview();pages_->setCurrentWidget(recentPage_); });
     connect(historyNav_,&QPushButton::clicked,this,[this]{ leavePreview();if(hasRepo_) pages_->setCurrentWidget(historyPage_); });
     workspaceNav_=button(tr("▤  工作区"));side->addWidget(workspaceNav_);
     connect(workspaceNav_,&QPushButton::clicked,this,[this]{
         if(hasRepo_ && !repo_.bare()) {leavePreview();pages_->setCurrentWidget(workspacePage_);loadStaged();}
+    });
+    auto *updateRef=button(tr("更新指定引用（复核草稿）"));updateRef->setObjectName("refUpdateReviewButton");side->addWidget(updateRef);
+    connect(updateRef,&QPushButton::clicked,this,[this]{
+        if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
+        const auto tree=repo_.tree_id();QDialog dlg(this);dlg.setWindowTitle(tr("更新指定引用（只读复核）"));auto *l=column(&dlg);
+        auto *name=new QLineEdit("refs/heads/review");name->setObjectName("refUpdateName");l->addWidget(name);
+        auto *old=new QLineEdit;old->setPlaceholderText(tr("预期旧值：完整对象标识"));old->setObjectName("refUpdateOld");l->addWidget(old);
+        auto *target=new QLineEdit(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_);target->setObjectName("refUpdateTarget");l->addWidget(target);
+        l->addWidget(label(tr("必须核对完整旧值和新提交，禁止解引用或绕过已检出分支保护。此版本只生成复核草稿，不执行写入。")));
+        auto *run=button(tr("核对更新条件"));l->addWidget(run);connect(run,&QPushButton::clicked,&dlg,&QDialog::accept);
+        auto *cancel=button(tr("取消"));l->addWidget(cancel);cancel->setDefault(true);connect(cancel,&QPushButton::clicked,&dlg,&QDialog::reject);
+        if(dlg.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
+        gitdock::v1::Request r;auto *q=r.mutable_ref_update_review();q->set_tree_id(tree);q->set_name(utf8(name->text()));q->set_expected_old(utf8(old->text()));q->set_target_oid(utf8(target->text()));queue({Kind::RefUpdateReview,std::move(r)});
+    });
+    auto *symbolic=button(tr("符号引用"));symbolic->setObjectName("symbolicQueryButton");side->addWidget(symbolic);
+    connect(symbolic,&QPushButton::clicked,this,[this]{
+        if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
+        const auto tree=repo_.tree_id();QDialog dlg(this);dlg.setWindowTitle(tr("符号引用"));auto *l=column(&dlg);
+        auto *name=new QLineEdit("HEAD");name->setObjectName("symbolicName");l->addWidget(name);
+        auto *recursive=new QCheckBox(tr("递归解析"));recursive->setChecked(true);recursive->setObjectName("symbolicRecursive");l->addWidget(recursive);
+        l->addWidget(label(tr("显示完整路径和短名称；分离 HEAD 显示实际对象，不修改引用。")));
+        auto *run=button(tr("查看目标"));l->addWidget(run);connect(run,&QPushButton::clicked,&dlg,&QDialog::accept);
+        if(dlg.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
+        gitdock::v1::Request r;auto *q=r.mutable_symbolic_query();q->set_tree_id(tree);q->set_name(utf8(name->text()));q->set_recursive(recursive->isChecked());queue({Kind::SymbolicQuery,std::move(r)});
+    });
+    auto *range=button(tr("提交遍历"));range->setObjectName("revisionRangeButton");side->addWidget(range);
+    connect(range,&QPushButton::clicked,this,[this]{
+        if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
+        const auto tree=repo_.tree_id();QDialog dlg(this);dlg.setWindowTitle(tr("提交遍历"));auto *l=column(&dlg);
+        auto *start=new QLineEdit("HEAD~1");start->setObjectName("revisionRangeStart");l->addWidget(start);auto *end=new QLineEdit("HEAD");end->setObjectName("revisionRangeEnd");l->addWidget(end);
+        auto *merges=new QCheckBox(tr("仅显示合并提交"));merges->setObjectName("revisionRangeMerges");l->addWidget(merges);
+        l->addWidget(label(tr("修订范围：排除端 .. 包含端；固定拓扑顺序，显示父对象。")));
+        auto *run=button(tr("在提交图中查看"));l->addWidget(run);connect(run,&QPushButton::clicked,&dlg,&QDialog::accept);
+        if(dlg.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
+        gitdock::v1::Request r;auto *q=r.mutable_revision_range();q->set_tree_id(tree);q->set_start(utf8(start->text()));q->set_end(utf8(end->text()));q->set_merges_only(merges->isChecked());q->set_limit(100);queue({Kind::RevisionRange,std::move(r)});
+    });
+    auto *resolve=button(tr("解析修订表达式"));resolve->setObjectName("revisionResolveButton");side->addWidget(resolve);
+    connect(resolve,&QPushButton::clicked,this,[this]{
+        if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
+        const auto tree=repo_.tree_id();QDialog dlg(this);dlg.setWindowTitle(tr("解析修订表达式"));auto *l=column(&dlg);
+        auto *expr=new QLineEdit("HEAD~1");expr->setObjectName("revisionExpression");l->addWidget(expr);
+        auto *type=new QComboBox;type->setObjectName("revisionExpectedType");for(auto t:{"commit","tree","blob","tag","object"})type->addItem(QString::fromLatin1(t));l->addWidget(type);
+        l->addWidget(label(tr("只解析单一修订；有界父级表达式与对象类型校验，不执行命令参数或路径表达式。")));
+        auto *run=button(tr("解析完整标识"));l->addWidget(run);connect(run,&QPushButton::clicked,&dlg,&QDialog::accept);
+        if(dlg.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
+        gitdock::v1::Request r;auto *q=r.mutable_revision_resolve();q->set_tree_id(tree);q->set_expression(utf8(expr->text()));q->set_expected_type(utf8(type->currentText()));queue({Kind::RevisionResolve,std::move(r)});
     });
     auto *storageCheck=button(tr("引用存储检查"));storageCheck->setObjectName("refStorageButton");side->addWidget(storageCheck);
     connect(storageCheck,&QPushButton::clicked,this,[this]{
@@ -989,6 +1034,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             showFixedGraph(finished.request,r);
         } else if(kind==Kind::MaintenanceSpace&&r.has_maintenance_space()&&r.maintenance_space().tree_id()==repo_.tree_id()&&r.maintenance_space().tree_id()==finished.request.maintenance_space().tree_id()){
             if(pages_->currentWidget()==historyPage_)showMaintenanceSpace(r.maintenance_space());
+        } else if(kind==Kind::MaintenanceRepackPreview&&r.has_maintenance_repack_preview()&&r.maintenance_repack_preview().tree_id()==repo_.tree_id()&&r.maintenance_repack_preview().tree_id()==finished.request.maintenance_repack_preview().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showMaintenanceRepackPreview(r.maintenance_repack_preview());
+        } else if(kind==Kind::MaintenancePackRefsPreview&&r.has_maintenance_pack_refs_preview()&&r.maintenance_pack_refs_preview().tree_id()==repo_.tree_id()&&r.maintenance_pack_refs_preview().tree_id()==finished.request.maintenance_pack_refs_preview().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showMaintenancePackRefsPreview(r.maintenance_pack_refs_preview());
         } else if(kind==Kind::MaintenanceIntegrity&&r.has_maintenance_integrity()&&r.maintenance_integrity().tree_id()==repo_.tree_id()&&r.maintenance_integrity().tree_id()==finished.request.maintenance_integrity().tree_id()&&r.maintenance_integrity().ignore_reflogs()==finished.request.maintenance_integrity().ignore_reflogs()&&r.maintenance_integrity().reachability()==finished.request.maintenance_integrity().reachability()){
             if(pages_->currentWidget()==historyPage_)showMaintenanceIntegrity(r.maintenance_integrity());
         } else if(kind==Kind::MaintenanceGraph&&r.has_maintenance_graph()&&r.maintenance_graph().tree_id()==repo_.tree_id()&&r.maintenance_graph().tree_id()==finished.request.maintenance_graph().tree_id()&&r.maintenance_graph().top_only()==finished.request.maintenance_graph().top_only()){
@@ -1011,6 +1060,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         } else if(kind==Kind::AliasConfig && r.has_alias_config()&&
                   r.alias_config().tree_id()==repo_.tree_id()&&r.alias_config().tree_id()==finished.request.alias_config().tree_id()) {
             if(pages_->currentWidget()==historyPage_)showAliasConfig(r.alias_config());
+        } else if(kind==Kind::RemoteReview && r.has_remote_review()&&r.remote_review().tree_id()==repo_.tree_id()&&r.remote_review().tree_id()==finished.request.remote_review().tree_id()&&r.remote_review().remote_name()==finished.request.remote_review().remote_name()){
+            if(pages_->currentWidget()==historyPage_)showRemoteReview(r.remote_review(),finished.request.remote_review());
         } else if(kind==Kind::RemoteConfig && r.has_remote_config()&&
                   r.remote_config().tree_id()==repo_.tree_id()&&r.remote_config().tree_id()==finished.request.remote_config().tree_id()) {
             if(pages_->currentWidget()==historyPage_)showRemoteConfig(r.remote_config());
@@ -1021,6 +1072,59 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             for(int i=0;valid&&i<rows.rows_size();++i)valid=rows.rows(i).input()==q.inputs(i);
             if(!valid){offline(tr("引用解析响应与请求不一致，请重新打开仓库。"));return;}
             if(pages_->currentWidget()==historyPage_)showExactRefs(rows);
+        } else if(kind==Kind::RefUpdateReview&&r.has_ref_update_review()&&r.ref_update_review().has_selection()&&r.ref_update_review().selection().tree_id()==repo_.tree_id()&&r.ref_update_review().selection().SerializeAsString()==finished.request.ref_update_review().SerializeAsString()){
+            if(pages_->currentWidget()==historyPage_){
+                const auto &v=r.ref_update_review();QDialog dlg(this);dlg.setWindowTitle(tr("更新指定引用复核"));dlg.resize(850,450);auto *l=column(&dlg);
+                const QString state=v.status()=="review_ready"?tr("旧值匹配，仅满足当前复核条件"):v.status()=="stale_old"?tr("旧值不匹配，禁止无条件重试"):v.status()=="checked_out"?tr("分支已检出"):v.status()=="occupancy_unknown"?tr("工作树占用无法确认"):tr("引用或目标对象不满足条件");
+                auto *status=label(state);status->setObjectName("refUpdateReviewStatus");l->addWidget(status);
+                auto *table=new QTableWidget(4,2);table->setObjectName("refUpdateReviewRows");table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("条件"),tr("观察值")});
+                const QStringList fields={tr("预期旧值"),tr("当前旧值"),tr("目标值"),tr("占用")};const QStringList values={qs(v.selection().expected_old()),qs(v.current_oid()),qs(v.selection().target_oid()),v.checked_out()?tr("已检出"):v.occupancy_known()?tr("未检出"):tr("未知")};
+                for(int i=0;i<4;i++){table->setItem(i,0,new QTableWidgetItem(fields[i]));table->setItem(i,1,new QTableWidgetItem(values[i]));}table->horizontalHeader()->setStretchLastSection(true);l->addWidget(table);
+                auto *disabled=button(tr("更新引用（未通过事务安全验收）"));disabled->setEnabled(false);l->addWidget(disabled);
+                auto *close=button(tr("取消"));close->setDefault(true);l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);dlg.exec();
+            }
+        } else if(kind==Kind::SymbolicQuery&&r.has_symbolic_query()&&r.symbolic_query().has_selection()&&r.symbolic_query().selection().tree_id()==repo_.tree_id()&&r.symbolic_query().selection().SerializeAsString()==finished.request.symbolic_query().SerializeAsString()){
+            if(pages_->currentWidget()==historyPage_){
+                const auto &v=r.symbolic_query();QDialog dlg(this);dlg.setWindowTitle(tr("符号引用结果"));dlg.resize(820,450);auto *l=column(&dlg);
+                const QString state=v.status()=="detached"?tr("分离 HEAD，提交仍可保留"):v.status()=="resolved"?tr("已解析"):v.status()=="symbolic"?tr("仅直接目标"):v.status()=="dangling"?tr("目标尚不存在或悬空"):v.status()=="cycle"?tr("引用循环"):tr("无法解析引用");
+                auto *status=label(state+tr("；短名称：%1；对象：%2").arg(qs(v.short_name()),qs(v.oid())));status->setObjectName("symbolicStatus");l->addWidget(status);
+                auto *table=new QTableWidget(v.steps_size(),3);table->setObjectName("symbolicSteps");table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("节点"),tr("解析结果"),tr("类型")});
+                for(int i=0;i<v.steps_size();i++){const auto &step=v.steps(i);table->setItem(i,0,new QTableWidgetItem(qs(step.name())));table->setItem(i,1,new QTableWidgetItem(qs(step.target())));table->setItem(i,2,new QTableWidgetItem(qs(step.kind())));}
+                table->horizontalHeader()->setStretchLastSection(true);l->addWidget(table);
+                auto *open=button(v.status()=="detached"?tr("查看提交和保留分支草稿入口"):tr("查看目标提交"));open->setEnabled(v.object_type()=="commit"&&!v.oid().empty());l->addWidget(open);connect(open,&QPushButton::clicked,&dlg,&QDialog::accept);
+                auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
+                if(dlg.exec()==QDialog::Accepted&&hasRepo_&&repo_.tree_id()==v.selection().tree_id()&&pages_->currentWidget()==historyPage_&&!v.oid().empty())openListedDetail(qs(v.oid()));
+            }
+        } else if(kind==Kind::RevisionResolve&&r.has_revision_resolve()&&r.revision_resolve().has_selection()&&r.revision_resolve().selection().tree_id()==repo_.tree_id()&&r.revision_resolve().selection().SerializeAsString()==finished.request.revision_resolve().SerializeAsString()){
+            if(pages_->currentWidget()==historyPage_){
+                const auto &v=r.revision_resolve();QDialog dlg(this);dlg.setWindowTitle(tr("解析修订表达式结果"));auto *l=column(&dlg);
+                const QString state=v.status()=="resolved"?tr("解析成功"):v.status()=="ambiguous"?tr("名称有歧义，请选择完整名称或对象标识"):v.status()=="type_mismatch"?tr("对象类型不匹配"):v.status()=="expression_invalid"?tr("父级表达式无法解析"):tr("对象或引用无法解析");
+                auto *status=label(state);status->setObjectName("revisionResolveStatus");l->addWidget(status);
+                l->addWidget(label(tr("基础对象：%1；最终类型：%2").arg(qs(v.base_oid()),qs(v.object_type()))));
+                auto *oid=new QLineEdit(qs(v.oid()));oid->setObjectName("revisionResolvedOid");oid->setReadOnly(true);l->addWidget(oid);
+                auto *list=new QListWidget;list->setObjectName("revisionCandidates");for(const auto &c:v.candidates())list->addItem(qs(c));list->setVisible(v.candidates_size()>0);l->addWidget(list);
+                auto *copy=button(tr("复制完整标识"));copy->setEnabled(v.status()=="resolved"&&!v.oid().empty());l->addWidget(copy);connect(copy,&QPushButton::clicked,&dlg,&QDialog::accept);
+                auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
+                if(dlg.exec()==QDialog::Accepted&&hasRepo_&&repo_.tree_id()==v.selection().tree_id()&&pages_->currentWidget()==historyPage_&&v.status()=="resolved")QApplication::clipboard()->setText(qs(v.oid()));
+            }
+        } else if(kind==Kind::RevisionRange&&r.has_revision_range()&&r.revision_range().has_selection()&&r.revision_range().selection().tree_id()==repo_.tree_id()&&r.revision_range().selection().SerializeAsString()==finished.request.revision_range().SerializeAsString()){
+            if(pages_->currentWidget()==historyPage_){
+                const auto &v=r.revision_range();QDialog dlg(this);dlg.setWindowTitle(tr("提交遍历结果"));dlg.resize(900,520);auto *l=column(&dlg);
+                const QString state=v.status()=="invalid_start"?tr("排除端无法解析"):v.status()=="invalid_end"?tr("包含端无法解析"):v.status()=="unrelated"?tr("两端无共同历史"):v.status()=="empty"?tr("提交范围为空"):v.status()=="bounded"?tr("达到范围预算，请缩小范围"):tr("拓扑结果");
+                auto *status=label(state+tr("；排除：%1；包含：%2").arg(qs(v.start_oid()),qs(v.end_oid())));status->setObjectName("revisionRangeStatus");l->addWidget(status);
+                auto *table=new QTableWidget(v.rows_size(),3);table->setObjectName("revisionRangeRows");table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("对象"),tr("父对象"),tr("顺序")});
+                for(int i=0;i<v.rows_size();i++){const auto &row=v.rows(i);QStringList parents;for(const auto &p:row.parents())parents.append(qs(p));
+                    table->setItem(i,0,new QTableWidgetItem(qs(row.oid())));table->setItem(i,1,new QTableWidgetItem(parents.join(" ")));table->setItem(i,2,new QTableWidgetItem(QString::number(v.selection().offset()+i+1)));}
+                table->horizontalHeader()->setStretchLastSection(true);l->addWidget(table);
+                int action=0;auto *open=button(tr("在提交图中查看"));open->setEnabled(false);l->addWidget(open);connect(table,&QTableWidget::currentCellChanged,open,[open](int row,int,int,int){open->setEnabled(row>=0);});
+                connect(open,&QPushButton::clicked,&dlg,[&]{action=1;dlg.accept();});
+                auto *more=button(tr("下一页"));more->setEnabled(v.more());l->addWidget(more);connect(more,&QPushButton::clicked,&dlg,[&]{action=2;dlg.accept();});
+                auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
+                if(dlg.exec()==QDialog::Accepted&&hasRepo_&&repo_.tree_id()==v.selection().tree_id()&&pages_->currentWidget()==historyPage_){
+                    if(action==1&&table->currentRow()>=0)openListedDetail(qs(v.rows(table->currentRow()).oid()));
+                    if(action==2&&v.more()){gitdock::v1::Request req;auto *q=req.mutable_revision_range();*q=v.selection();q->set_offset(v.next_offset());q->set_pinned_start(v.start_oid());q->set_pinned_end(v.end_oid());queue({Kind::RevisionRange,std::move(req)});}
+                }
+            }
         } else if(kind==Kind::RefStorage&&r.has_ref_storage()&&r.ref_storage().tree_id()==repo_.tree_id()&&r.ref_storage().tree_id()==finished.request.ref_storage().tree_id()&&r.ref_storage().strict()==finished.request.ref_storage().strict()){
             if(pages_->currentWidget()==historyPage_){
                 const auto &v=r.ref_storage();QDialog dlg(this);dlg.setWindowTitle(tr("引用存储检查结果"));dlg.resize(850,470);auto *l=column(&dlg);
@@ -3088,7 +3192,7 @@ void MainWindow::updateControls() {
     trackingGraph_->setEnabled(hasRepo_&&!active_);ancestorGraph_->setEnabled(hasRepo_&&!active_);
     maintenanceIntegrity_->setEnabled(hasRepo_&&!active_);
     maintenanceSpace_->setEnabled(hasRepo_&&!active_);
-    configDraft_->setEnabled(hasRepo_&&!active_);maintenanceConfig_->setEnabled(hasRepo_&&!active_);batchCheck_->setEnabled(!active_);localConfig_->setEnabled(hasRepo_&&!active_);aliasConfig_->setEnabled(hasRepo_&&!active_);remoteConfig_->setEnabled(hasRepo_&&!active_);
+    configDraft_->setEnabled(hasRepo_&&!active_);maintenanceConfig_->setEnabled(hasRepo_&&!active_);batchCheck_->setEnabled(!active_);for(auto *b:{fetchReview_,pullReview_,pushReview_})b->setEnabled(hasRepo_&&!active_);localConfig_->setEnabled(hasRepo_&&!active_);aliasConfig_->setEnabled(hasRepo_&&!active_);remoteConfig_->setEnabled(hasRepo_&&!active_);
     replacements_->setEnabled(hasRepo_&&!active_);
     commitNote_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     reachableRefs_->setEnabled(hasRepo_&&!active_&&!repo_.shallow());
@@ -3360,7 +3464,19 @@ void MainWindow::showRemoteConfig(const gitdock::v1::RemoteConfigOverview &confi
         table->setItem(i,4,new QTableWidgetItem(QString::number(r.push_refspec_count())));++i;
     }
     if(!config.remotes_size())layout->addWidget(label(tr("没有直接配置的远端。")));
-    auto *close=button(tr("关闭"));layout->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.exec();
+    table->setSelectionMode(QAbstractItemView::SingleSelection);table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    auto *review=button(tr("核对选中远端"));review->setEnabled(false);
+    auto *close=button(tr("关闭"));layout->addWidget(review);layout->addWidget(close);
+    auto name=[&]{const int r=table->currentRow();return r>=0&&r<config.remotes_size()?qs(config.remotes(r).display_name()):QString();};
+    auto eligible=[&]{const auto n=name();return QRegularExpression(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")).match(n).hasMatch()&&!n.contains("..")&&!n.endsWith('.')&&!n.endsWith(".lock");};
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{review->setEnabled(eligible());});
+    bool requested=false;
+    connect(review,&QPushButton::clicked,&dialog,[&]{if(eligible()){requested=true;dialog.accept();}});
+    connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    const auto gen=generation_;dialog.exec();
+    if(requested&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==config.tree_id()&&pages_->currentWidget()==historyPage_&&eligible()){
+        gitdock::v1::Request r;auto *q=r.mutable_remote_review();q->set_tree_id(config.tree_id());q->set_remote_name(utf8(name()));queue({Kind::RemoteReview,std::move(r)});
+    }
 }
 
 void MainWindow::inspectPatchRange(){

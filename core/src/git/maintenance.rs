@@ -183,7 +183,7 @@ impl Git{
         Ok(out)
     }
 
-    async fn verify_capture(&self,ctx:&Context,pack_id:&str,scratch:&Path,cancel:&Cancel)->Result<Option<Vec<MaintenancePackRow>>>{
+    pub(super) async fn verify_capture(&self,ctx:&Context,pack_id:&str,scratch:&Path,cancel:&Cancel)->Result<Option<Vec<MaintenancePackRow>>>{
         let idx=format!("objects/pack/pack-{pack_id}.idx");
         let args=vec!["verify-pack".into(),"-v".into(),idx];
         let (code,raw)=self.run_child(self.command(Some(scratch),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;

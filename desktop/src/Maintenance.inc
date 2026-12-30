@@ -26,6 +26,8 @@ void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space
     auto *graph=button(tr("验证提交图索引"));r->addWidget(graph);
     auto *midx=button(tr("验证多包索引"));r->addWidget(midx);
     auto *integrity=button(tr("仓库完整性（限定范围）"));r->addWidget(integrity);
+    auto *repack=button(tr("重新打包（独立副本模拟）"));r->addWidget(repack);
+    auto *packRefs=button(tr("打包引用（独立副本模拟）"));r->addWidget(packRefs);
     auto *raw=button(tr("原始输出（脱敏统计）"));r->addWidget(raw);
     auto *output=label("");output->setTextFormat(Qt::PlainText);output->hide();r->addWidget(output);
     connect(raw,&QPushButton::clicked,&dialog,[&]{
@@ -41,9 +43,11 @@ void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space
     };
     connect(units,&QComboBox::currentIndexChanged,&dialog,[&](int){render();});
     connect(packs,&QCheckBox::toggled,&dialog,[&](bool){render();});connect(loose,&QCheckBox::toggled,&dialog,[&](bool){render();});render();
-    enum Next{None,Refresh,Verify,Index,Prune,Graph,Midx,Integrity};Next next=None;QString selected;
+    enum Next{None,Refresh,Verify,Index,Prune,Graph,Midx,Integrity,Repack,PackRefs};Next next=None;QString selected;
     connect(refresh,&QPushButton::clicked,&dialog,[&]{next=Refresh;dialog.accept();});
     connect(verify,&QPushButton::clicked,&dialog,[&]{next=Verify;selected=packList->currentData().toString();dialog.accept();});
+    connect(repack,&QPushButton::clicked,&dialog,[&]{next=Repack;dialog.accept();});
+    connect(packRefs,&QPushButton::clicked,&dialog,[&]{next=PackRefs;dialog.accept();});
     connect(integrity,&QPushButton::clicked,&dialog,[&]{next=Integrity;dialog.accept();});
     connect(graph,&QPushButton::clicked,&dialog,[&]{next=Graph;dialog.accept();});
     connect(midx,&QPushButton::clicked,&dialog,[&]{next=Midx;dialog.accept();});
@@ -53,6 +57,8 @@ void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space
     dialog.exec();
     if(!hasRepo_||active_||pages_->currentWidget()!=historyPage_||repo_.tree_id()!=space.tree_id())return;
     if(next==Refresh){gitdock::v1::Request q;q.mutable_maintenance_space()->set_tree_id(space.tree_id());queue({Kind::MaintenanceSpace,std::move(q)});}
+    if(next==Repack){gitdock::v1::Request q;q.mutable_maintenance_repack_preview()->set_tree_id(space.tree_id());queue({Kind::MaintenanceRepackPreview,std::move(q)});}
+    if(next==PackRefs){gitdock::v1::Request q;q.mutable_maintenance_pack_refs_preview()->set_tree_id(space.tree_id());queue({Kind::MaintenancePackRefsPreview,std::move(q)});}
     if(next==Integrity){gitdock::v1::Request q;auto *v=q.mutable_maintenance_integrity();v->set_tree_id(space.tree_id());v->set_reachability(true);queue({Kind::MaintenanceIntegrity,std::move(q)});}
     if(next==Graph){gitdock::v1::Request q;q.mutable_maintenance_graph()->set_tree_id(space.tree_id());queue({Kind::MaintenanceGraph,std::move(q)});}
     if(next==Midx){gitdock::v1::Request q;q.mutable_maintenance_midx()->set_tree_id(space.tree_id());queue({Kind::MaintenanceMidx,std::move(q)});}
@@ -250,4 +256,52 @@ void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrit
     if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==data.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request q;auto *v=q.mutable_maintenance_integrity();v->set_tree_id(data.tree_id());v->set_reachability(reach->isChecked());v->set_ignore_reflogs(ignore->isChecked());queue({Kind::MaintenanceIntegrity,std::move(q)});
     }
+}
+
+// GD-131: actual sandbox-only repack simulation; no source execute action.
+void MainWindow::showMaintenanceRepackPreview(const gitdock::v1::MaintenanceRepackPreview &preview){
+    QDialog dialog(this);dialog.setWindowTitle(tr("重新打包（独立副本模拟）"));dialog.resize(920,520);
+    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-131"),"section"));
+    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    l->addWidget(label(tr("对象范围")));l->addWidget(label(tr("已安全捕获的引用/日志根与暂存索引")));
+    l->addWidget(label(tr("打包方式")));l->addWidget(label(tr("合并打包（独立副本模拟）")));
+    auto *retain=new QCheckBox(tr("保留原有包文件（强制）"));retain->setChecked(true);retain->setEnabled(false);l->addWidget(retain);
+    auto *remove=new QCheckBox(tr("删除冗余包（不可用）"));remove->setEnabled(false);l->addWidget(remove);
+    l->addWidget(label(tr("命令预览：git repack -a")));l->addWidget(label(tr("模拟结果不代表源仓库已锁定或获得执行授权，不执行后续清理。")));l->addStretch();
+    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    auto *status=label(preview.verified()?tr("独立副本模拟已校验，保留原包；未改动源仓库"):tr("模拟未通过，不能生成计划"));
+    status->setObjectName("maintenanceRepackStatus");r->addWidget(status);
+    r->addWidget(label(tr("空间检查（逻辑字节，模拟副本）"),"section"));
+    auto *summary=new QTableWidget(3,2);summary->setEditTriggers(QAbstractItemView::NoEditTriggers);summary->setHorizontalHeaderLabels({tr("项目"),tr("当前值")});r->addWidget(summary);
+    const QStringList keys={tr("原包与索引"),tr("模拟后包与索引"),tr("模拟前私有存储可用空间")};
+    const QStringList values={QString::number(preview.before_bytes()),QString::number(preview.after_bytes()),QString::number(preview.available_bytes())};
+    for(int i=0;i<3;++i){summary->setItem(i,0,new QTableWidgetItem(keys[i]));summary->setItem(i,1,new QTableWidgetItem(values[i]+" B"));}
+    auto *rows=new QTableWidget(preview.packs_size(),4);rows->setObjectName("maintenanceRepackRows");r->addWidget(rows);
+    rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("包"),tr("对象数量"),tr("字节"),tr("状态")});
+    rows->horizontalHeader()->setStretchLastSection(true);
+    for(int i=0;i<preview.packs_size();++i){const auto &p=preview.packs(i);QStringList cols={qs(p.pack_id()),QString::number(p.objects()),QString::number(p.bytes()),p.existing()?tr("保留且已校验"):tr("模拟新包已校验")};
+        for(int j=0;j<cols.size();++j)rows->setItem(i,j,new QTableWidgetItem(cols[j]));}
+    auto *close=button(tr("关闭模拟结果"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
+}
+// GD-128: safe surrogate-name pack-refs simulation, always retain loose refs.
+void MainWindow::showMaintenancePackRefsPreview(const gitdock::v1::MaintenancePackRefsPreview &preview){
+    QDialog dialog(this);dialog.setWindowTitle(tr("打包引用（独立副本模拟）"));dialog.resize(950,520);
+    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-128"),"section"));
+    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    l->addWidget(label(tr("存储格式")));l->addWidget(label(tr("files（直接存储）")));
+    l->addWidget(label(tr("范围")));l->addWidget(label(tr("捕获的可打包直接引用")));
+    auto *retain=new QCheckBox(tr("打包后保留松散引用（强制）"));retain->setChecked(true);retain->setEnabled(false);l->addWidget(retain);
+    auto *autoMode=new QCheckBox(tr("自动维护（不可用）"));autoMode->setEnabled(false);l->addWidget(autoMode);
+    l->addWidget(label(tr("命令预览：git pack-refs --all --no-prune")));l->addWidget(label(tr("实际 Git 在安全替代名称的独立副本中模拟。原引用名称、对象指向和松散引用不写入或删除。")));l->addStretch();
+    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    auto *status=label(preview.verified()?tr("模拟映射与保留松散引用验证已通过：%1 项").arg(preview.direct_count()):tr("模拟未完成，不授权执行"));
+    status->setObjectName("maintenancePackRefsStatus");r->addWidget(status);
+    auto *rows=new QTableWidget(preview.rows_size(),4);rows->setObjectName("maintenancePackRefsRows");r->addWidget(rows);
+    rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("引用"),tr("对象标识"),tr("现有存储"),tr("模拟处理")});
+    rows->horizontalHeader()->setStretchLastSection(true);
+    for(int i=0;i<preview.rows_size();++i){const auto &p=preview.rows(i);
+        const QString storage=p.symbolic()?tr("符号引用"):p.loose()?(p.packed()?tr("松散 / 已打包"):tr("松散")):tr("已打包");
+        const QStringList cols={qs(p.display_name()),qs(p.oid()),storage,p.candidate()?tr("模拟打包并保留"):tr("保留")};
+        for(int j=0;j<cols.size();++j)rows->setItem(i,j,new QTableWidgetItem(cols[j]));}
+    auto *close=button(tr("关闭模拟结果"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
 }

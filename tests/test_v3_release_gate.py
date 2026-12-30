@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import v3_release_gate as g
 import package_smoke as smoke
+import v3_progress as progress
 
 
 class ReleaseGateTests(unittest.TestCase):
@@ -82,6 +83,14 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(set(smoke.V3_PARTIAL_REFERENCES), {"GD-017", "GD-017-B"})
         for key, sha in smoke.V3_PARTIAL_REFERENCES.items():
             self.assertEqual(design[key]["reference_sha256"], sha)
+
+    def test_module_accounting_covers_every_exact_identifier(self):
+        report = progress.summarize(ROOT)
+        self.assertEqual(len(report["modules"]), 21)
+        self.assertFalse(report["release_approved"])
+        self.assertEqual(sum(sum(m["pages"].values()) for m in report["modules"]), 235)
+        self.assertEqual(sum(sum(m["cases"].values()) for m in report["modules"]), 705)
+        self.assertEqual(sum(report["totals"]["flow"].values()), 15)
 
     def test_blanket_claim_does_not_release(self):
         for item in self.data["items"].values():

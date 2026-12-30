@@ -21,10 +21,11 @@ fn valid_ref(s:&str)->bool{
     s.starts_with("refs/")&&s.len()<=1024&&s.split('/').all(safe_component)&&s!="refs/"
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
-struct Roots{
+pub(super) struct Roots{
     observed:BTreeMap<String,[u8;32]>,
-    ids:BTreeSet<String>,
-    head:Option<String>,
+    pub(super) ids:BTreeSet<String>,
+    pub(super) head:Option<String>,
+    pub(super) effective:BTreeMap<String,(String,bool,bool,bool)>,
 }
 fn parse_oid(raw:&str,len:usize)->Result<String>{
     if !hex(raw,len)||raw.bytes().all(|b|b==b'0'){return Err(unsupported());}
@@ -67,7 +68,7 @@ fn resolve_ref(name:&str,refs:&BTreeMap<String,String>,len:usize)->Result<Option
     }
     Err(unsupported())
 }
-fn capture_roots(ctx:&Context,id:&str,ignore_logs:bool,cancel:&Cancel)->Result<Roots>{
+pub(super) fn capture_roots(ctx:&Context,id:&str,ignore_logs:bool,cancel:&Cancel)->Result<Roots>{
     super::config_overview::direct_context(ctx,id)?;
     if ctx.repo.shallow{return Err(unsupported());}
     let (root,_)=super::commit_note::paths(ctx,id)?;
@@ -77,7 +78,7 @@ fn capture_roots(ctx:&Context,id:&str,ignore_logs:bool,cancel:&Cancel)->Result<R
         }
     }
     if super::commit_note::optional(root.symlink_metadata("shallow"))?.is_some(){return Err(unsupported());}
-    let mut roots=Roots{observed:BTreeMap::new(),ids:BTreeSet::new(),head:None};
+    let mut roots=Roots{observed:BTreeMap::new(),ids:BTreeSet::new(),head:None,effective:BTreeMap::new()};
     let mut budget=META_CAP;let mut refs=BTreeMap::new();
     if super::commit_note::optional(root.symlink_metadata("packed-refs"))?.is_some(){
         super::commit_note::exact_if_present(&root,"packed-refs")?;
@@ -91,6 +92,7 @@ fn capture_roots(ctx:&Context,id:&str,ignore_logs:bool,cancel:&Cancel)->Result<R
             if refs.len()>ROOT_CAP{return Err(limited());}previous=true;
         }
     }
+    let packed_names=refs.keys().cloned().collect::<BTreeSet<_>>();
     let mut loose=BTreeMap::new();
     if let Some(refdir)=super::commit_note::optional(root.open_dir_nofollow("refs"))?{
         super::commit_note::exact_if_present(&root,"refs")?;
@@ -98,6 +100,7 @@ fn capture_roots(ctx:&Context,id:&str,ignore_logs:bool,cancel:&Cancel)->Result<R
     }
     let head=read_file(&root,"HEAD",&mut budget)?;record(&mut roots,"HEAD",&head)?;
     loose.insert("HEAD".into(),head);
+    let loose_names=loose.keys().cloned().collect::<BTreeSet<_>>();
     for (name,raw) in loose{
         let line=file_text(&raw)?.strip_suffix('\n').unwrap_or(file_text(&raw)?);
         if line.contains('\n')||line.contains('\r'){return Err(unsupported());}
@@ -110,7 +113,12 @@ fn capture_roots(ctx:&Context,id:&str,ignore_logs:bool,cancel:&Cancel)->Result<R
     for name in refs.keys(){
         if *cancel.borrow(){return Err(canceled());}
         match resolve_ref(name,&refs,ctx.oid_len)?{
-            Some(oid)=>{if name=="HEAD"{roots.head=Some(oid.clone());}roots.ids.insert(oid);}
+            Some(oid)=>{
+                if name=="HEAD"{roots.head=Some(oid.clone());}else{
+                    roots.effective.insert(name.clone(),(oid.clone(),loose_names.contains(name),packed_names.contains(name),refs[name].starts_with("ref: ")));
+                }
+                roots.ids.insert(oid);
+            }
             None if name=="HEAD"&&ctx.repo.head_oid.is_empty()=>{},
             None=>return Err(unsupported()),
         }

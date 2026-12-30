@@ -22,6 +22,8 @@ mod file_hash;
 mod object_diagnostics;
 #[path = "protocol/ref_diagnostics.rs"]
 mod ref_diagnostics;
+#[path = "protocol/revision_review.rs"]
+mod revision_review;
 #[path = "protocol/replacements.rs"]
 mod replacements;
 #[path = "protocol/attr_object.rs"]
@@ -1997,5 +1999,89 @@ fn detail_merge_parent_switch_keeps_selected_commit_and_exact_status(){
         }
         let Reply::Detail(v)=c.call(Action::Detail(Detail{tree_id:repo.tree_id,oid:root,base_oid:String::new()}))else{panic!("root detail")};
         assert!(v.base_oid.is_empty());assert_eq!(v.files[0].status,"A");assert_unchanged(&before,p);
+    }
+}
+
+#[test]
+fn repository_structure_real_dispatch_keeps_worker_alive_and_context_unchanged(){
+    use gitdock_core::pb::RepositoryStructureQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let linked=TempDir::new().unwrap();
+        std::fs::write(d.path().join("source.txt"),b"fixture\n").unwrap();
+        git(d.path(),&["add","--","source.txt"]);git(d.path(),&["commit","-qm","base"]);
+        git(d.path(),&["worktree","add","-qb","structure-linked",linked.path().to_str().unwrap(),"HEAD"]);
+        let before=snapshot(d.path());let linked_before=snapshot(linked.path());
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(d.path(),true)else{panic!("open")};
+        let mut q=RepositoryStructureQuery{tree_id:repo.tree_id.clone(),include_worktrees:true,selected_path_key:Vec::new(),trust_selected:false};
+        let Reply::RepositoryStructure(first)=c.call(Action::RepositoryStructure(q.clone()))else{panic!("structure")};
+        let rows=first.associated.as_ref().unwrap();q.selected_path_key=rows.entries.iter().find(|e|e.branch=="refs/heads/structure-linked").unwrap().path_key.clone();
+        q.trust_selected=true;
+        let Reply::RepositoryStructure(second)=c.call(Action::RepositoryStructure(q))else{panic!("linked structure")};
+        assert!(second.linked&&second.observed_tree_id!=first.observed_tree_id&&second.index_path!=first.index_path);
+        assert_eq!(second.common_dir,first.common_dir);assert_eq!(second.object_dir,first.object_dir);
+        let Reply::History(history)=c.call(Action::History(History{tree_id:repo.tree_id.clone(),scope:String::new(),offset:0,limit:10,index_id:0}))else{panic!("current context lost")};
+        assert_eq!(history.tree_id,repo.tree_id);assert_eq!(snapshot(d.path()),before);assert_eq!(snapshot(linked.path()),linked_before);
+        c.close_cleanly();
+    }
+}
+
+#[test]
+fn remote_review_observes_real_local_remote_fetch_prune_divergence_and_staleness(){
+    use gitdock_core::pb::RemoteReviewQuery;
+    for format in ["sha1","sha256"]{
+        // Network-free integration fixture: all mutation is confined to these
+        // independently created disposable repositories; product IPC only reads.
+        let source=workspace_fixture(format);let dir=source.path();
+        let peer=workspace_fixture(format);let p=peer.path();
+        let bare_home=TempDir::new().unwrap();let bare=bare_home.path().join("private local remote.git");
+        std::fs::create_dir(&bare).unwrap();
+        git(&bare,&["init","-q","--template=","--bare","-b","main",&format!("--object-format={format}")]);
+        let location=bare.to_str().unwrap();
+        git(dir,&["commit","--allow-empty","-qm","base"]);
+        git(dir,&["remote","add","origin",location]);git(dir,&["-c","protocol.file.allow=always","push","--set-upstream","origin","main"]);
+        git(p,&["remote","add","origin",location]);git(p,&["-c","protocol.file.allow=always","fetch","origin"]);
+        git(p,&["checkout","-q","-B","main","refs/remotes/origin/main"]);
+        for _ in 0..2 {git(dir,&["commit","--allow-empty","-qm","local"]); }
+        for _ in 0..3 {git(p,&["commit","--allow-empty","-qm","peer"]); }
+        git(p,&["-c","protocol.file.allow=always","push","origin","main"]);
+        git(p,&["-c","protocol.file.allow=always","push","origin","HEAD:refs/heads/temporary"]);
+        git(dir,&["-c","protocol.file.allow=always","fetch","origin"]);
+        // Real non-fast-forward rejection, not a simulated response.
+        let mut reject=Command::new(executable());
+        for (key,_) in std::env::vars_os(){if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){reject.env_remove(key);}}
+        let rejected=reject.current_dir(dir).args(["-c","protocol.file.allow=always","-c","maintenance.auto=false","-c","gc.auto=0","push","origin","main"])
+            .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).env("LC_ALL","C").output().unwrap();
+        assert!(!rejected.status.success());
+        let reason=String::from_utf8_lossy(&rejected.stderr);assert!(reason.contains("non-fast-forward")||reason.contains("fetch first"),"expected a real non-fast-forward rejection");
+        std::fs::write(dir.join("untracked-local.txt"),b"do not touch").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let query=|prior:&str|Action::RemoteReview(RemoteReviewQuery{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),previously_observed_oid:prior.into()});
+        let before=snapshot(dir);let remote_before=snapshot(&bare);
+        let Reply::RemoteReview(first)=c.call(query(""))else{panic!("first remote review")};
+        assert!(first.refs_known&&first.conventional_fetch_mapping&&first.graph_known&&!first.snapshot_changed);
+        assert_eq!((first.ahead,first.behind),(2,3));assert_eq!(first.configured_dependency_count,1);
+        assert_eq!(first.local_branch_dependencies,["refs/heads/main"]);assert_eq!(first.upstream_ref,"refs/remotes/origin/main");
+        assert!(first.tips.iter().any(|t|t.display_ref=="refs/remotes/origin/temporary"));
+        assert!(!first.encode_to_vec().windows(7).any(|w|w==b"private"));
+        assert_eq!(snapshot(dir),before);assert_eq!(snapshot(&bare),remote_before);
+        git(p,&["commit","--allow-empty","-qm","peer advanced"]);
+        git(p,&["-c","protocol.file.allow=always","push","origin","main",":refs/heads/temporary"]);
+        let remote_before=snapshot(&bare);let before=snapshot(dir);
+        let Reply::RemoteReview(still_local)=c.call(query(&first.observed_upstream_oid))else{panic!("still local")};
+        assert!(!still_local.snapshot_changed);assert_eq!(still_local.observed_upstream_oid,first.observed_upstream_oid);
+        assert_eq!(snapshot(dir),before);assert_eq!(snapshot(&bare),remote_before);
+        // A test-authorized local fetch updates only local tracking refs; the
+        // existing IPC context must detect the new snapshot without rewriting it.
+        git(dir,&["-c","protocol.file.allow=always","fetch","--prune","origin"]);
+        assert_eq!(std::fs::read(dir.join("untracked-local.txt")).unwrap(),b"do not touch");
+        let before=snapshot(dir);let remote_before=snapshot(&bare);
+        let Reply::RemoteReview(next)=c.call(query(&first.observed_upstream_oid))else{panic!("next review")};
+        assert!(next.graph_known&&next.snapshot_changed);assert_eq!((next.ahead,next.behind),(2,4));
+        assert!(!next.tips.iter().any(|t|t.display_ref=="refs/remotes/origin/temporary"));
+        assert_eq!(next.head_oid,first.head_oid);assert_eq!(snapshot(dir),before);assert_eq!(snapshot(&bare),remote_before);
+        git(dir,&["config","--add","remote.origin.fetch","+refs/tags/*:refs/tags/*"]);
+        let before=snapshot(dir);let Reply::RemoteReview(ambiguous)=c.call(query(&next.observed_upstream_oid))else{panic!("mapping review")};
+        assert!(!ambiguous.conventional_fetch_mapping&&!ambiguous.graph_known&&ambiguous.snapshot_changed);
+        assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
 }

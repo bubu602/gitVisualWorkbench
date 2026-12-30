@@ -1,0 +1,80 @@
+#include "MainWindow.h"
+#include <QDialog>
+#include <QHeaderView>
+#include <QLabel>
+#include <QPushButton>
+#include <QStackedWidget>
+#include <QTableWidget>
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QTabWidget>
+#include <QSet>
+
+namespace {
+QString text(const std::string &s){return QString::fromStdString(s);}
+QLabel *plain(const QString &s){auto *l=new QLabel(s);l->setTextFormat(Qt::PlainText);l->setWordWrap(true);return l;}
+}
+void MainWindow::requestRemoteConfiguration(){
+    if(!hasRepo_||active_)return;
+    leavePreview();pages_->setCurrentWidget(historyPage_);
+    gitdock::v1::Request r;r.mutable_remote_config()->set_tree_id(repo_.tree_id());queue({Kind::RemoteConfig,std::move(r)});
+}
+
+void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdock::v1::RemoteReviewQuery &q){
+    auto oid=[&](const std::string &v){return v.size()==(repo_.object_format()=="sha256"?64u:40u)&&v.find_first_not_of("0123456789abcdef")==std::string::npos&&v.find_first_not_of('0')!=std::string::npos;};
+    const bool change=!q.previously_observed_oid().empty()&&q.previously_observed_oid()!=p.observed_upstream_oid();
+    bool valid=p.snapshot_changed()==change&&p.tips_size()<=100&&p.local_branch_dependencies_size()<=100&&
+       p.configured_dependency_count()>=quint32(p.local_branch_dependencies_size())&&p.configured_dependency_count()<=1024&&p.fetch_urls()<=1024&&p.push_urls()<=1024&&p.fetch_rules()<=1024&&p.push_rules()<=1024&&
+       (!p.refs_known()?(p.tips_size()==0&&p.head_oid().empty()&&!p.graph_known()):p.head_oid()==repo_.head_oid());
+    bool upstream=false;const std::string prefix="refs/remotes/"+q.remote_name()+"/";
+    QSet<QString> entries;
+    for(const auto &tip:p.tips()){
+        valid&=tip.display_ref().rfind(prefix,0)==0&&oid(tip.oid());
+        // Escaped names may collide after truncation; these are display rows
+        // only. The graph's exact upstream must nevertheless be unique.
+        if(tip.display_ref()==p.upstream_ref()&&!tip.symbolic()&&tip.oid()==p.observed_upstream_oid()){
+            valid&=!upstream;upstream=true;
+        }
+    }
+    for(const auto &branch:p.local_branch_dependencies()){
+        valid&=branch.rfind("refs/heads/",0)==0&&!entries.contains(text(branch));entries.insert(text(branch));
+    }
+    if(!p.observed_upstream_oid().empty())valid&=upstream&&oid(p.observed_upstream_oid());
+    if(p.graph_known())valid&=upstream&&p.conventional_fetch_mapping()&&oid(p.head_oid())&&oid(p.merge_base_oid())&&p.ahead()<=100000&&p.behind()<=100000&&
+        ((p.ahead()==0)==(p.head_oid()==p.merge_base_oid()))&&((p.behind()==0)==(p.observed_upstream_oid()==p.merge_base_oid()));
+    else valid&=p.ahead()==0&&p.behind()==0&&p.merge_base_oid().empty();
+    if(!valid){offline(tr("远端复核结果与请求不一致，请重新打开仓库"));return;}
+    const auto gen=generation_;
+    QDialog dialog(this);dialog.setWindowTitle(tr("离线远端安全复核"));auto *v=new QVBoxLayout(&dialog);
+    v->addWidget(plain(tr("远端：%1 · 仅直接本地配置与本地跟踪快照，不代表服务器现状。不会联网、写入引用、合并、变基、自动重放推送或清理标签。").arg(text(p.remote_name()))));
+    if(p.snapshot_changed())v->addWidget(plain(tr("本地跟踪版本已变化或无法重新观测；旧复核结果失效。请审阅当前快照。")));
+    auto *tabs=new QTabWidget;v->addWidget(tabs,1);
+    auto addTab=[&](const QString &name){auto *page=new QWidget;auto *l=new QVBoxLayout(page);tabs->addTab(page,name);return l;};
+    auto *config=addTab(tr("远端配置与依赖"));
+    config->addWidget(plain(tr("抓取 URL %1 条；独立推送 URL %2 条；抓取映射 %3 条，推送规则 %4 条。地址和凭据未披露；没有独立推送地址不等于实际目标已验证。")
+        .arg(p.fetch_urls()).arg(p.push_urls()).arg(p.fetch_rules()).arg(p.push_rules())));
+    config->addWidget(plain(tr("直接配置中与此远端关联的分支记录 %1 个；可确认的本地分支 %2 个。%3 移除配置可能影响跟踪关系，不会删除服务器仓库。")
+        .arg(p.configured_dependency_count()).arg(p.local_branch_dependencies_size()).arg(p.dependencies_incomplete()?tr("存在未确认项。"):tr("仅覆盖直接配置。"))));
+    auto *branches=new QTableWidget(p.local_branch_dependencies_size(),1);branches->setObjectName("remoteReviewBranches");branches->setHorizontalHeaderLabels({tr("已确认本地分支")});branches->setEditTriggers(QAbstractItemView::NoEditTriggers);branches->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);int b=0;for(const auto &branch:p.local_branch_dependencies())branches->setItem(b++,0,new QTableWidgetItem(text(branch)));config->addWidget(branches);
+    auto *fetch=addTab(tr("抓取范围"));
+    fetch->addWidget(plain(p.conventional_fetch_mapping()?tr("识别到单一常规分支映射；下表为本地命名空间记录。"):tr("映射非单一常规分支映射或存在重叠命名空间，不能推断抓取范围。")));
+    fetch->addWidget(plain(tr("URL 重写：%1；未展开 include %2 条。%3 失效引用、远端新增对象、认证和实际抓取结果未知；没有剪枝或标签清理授权。")
+        .arg(p.rewrite_rules_present()?tr("存在"):tr("直接配置未发现")).arg(p.include_count()).arg(p.refs_known()?tr("已读取局部命名空间。"):tr("局部引用读取未获安全验证。"))));
+    auto *tips=new QTableWidget(p.tips_size(),3);tips->setObjectName("remoteReviewTips");tips->setHorizontalHeaderLabels({tr("本地跟踪引用"),tr("对象 ID"),tr("类型")});tips->setEditTriggers(QAbstractItemView::NoEditTriggers);tips->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    int i=0;for(const auto &tip:p.tips()){tips->setItem(i,0,new QTableWidgetItem(text(tip.display_ref())));tips->setItem(i,1,new QTableWidgetItem(text(tip.oid())));tips->setItem(i,2,new QTableWidgetItem(tip.symbolic()?tr("符号引用"):tr("直接引用")));++i;}fetch->addWidget(tips);
+    auto *pull=addTab(tr("拉取与整合"));
+    auto *graph=plain(p.graph_known()?tr("本地领先 %1 · 本地落后 %2\nHEAD：%3\n本地上游：%4\n观测尖端：%5\n共同祖先：%6")
+        .arg(p.ahead()).arg(p.behind()).arg(text(p.head_oid()),text(p.upstream_ref()),text(p.observed_upstream_oid()),text(p.merge_base_oid())):
+        tr("当前分支的明确本地跟踪关系或完整祖先信息未知，不推断远端差异。"));graph->setObjectName("remoteReviewGraph");pull->addWidget(graph);
+    pull->addWidget(plain(p.graph_known()?(p.ahead()&&p.behind()?tr("存在分叉：仅快进不可行；合并或变基须独立核对工作区、冲突和授权。"):p.behind()?tr("就此本地快照，存在快进关系；不代表工作区可安全整合。"):tr("就此本地快照，本地没有需要拉取的独有上游提交。")):tr("仅快进、合并、变基均没有已验证的执行方案。")));
+    pull->addStretch();
+    auto *push=addTab(tr("推送风险"));
+    push->addWidget(plain(p.graph_known()&&p.behind()?tr("观测到本地上游存在本地没有的提交，目标若仍是该尖端，普通推送可能非快进被拒绝。"):tr("服务器尖端、保护规则、租约和认证状态未知；没有观察到实际服务器拒绝结果。")));
+    push->addWidget(plain(tr("不会自动强推、使用租约、重放旧请求或把局部快照称为实际发布成功。独立推送 URL 与抓取 URL 可能不同。")));push->addStretch();
+    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
+    bool retry=false;connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    dialog.resize(950,570);dialog.exec();
+    if(retry&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request r;auto *next=r.mutable_remote_review();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());next->set_previously_observed_oid(p.observed_upstream_oid());queue({Kind::RemoteReview,std::move(r)});
+    }
+}

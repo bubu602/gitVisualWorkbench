@@ -164,3 +164,36 @@ fn maintenance_integrity_real_protocol_both_formats(){
         assert_eq!(before,snapshot(dir));
     }
 }
+#[test]
+fn maintenance_repack_and_refs_simulation_both_formats(){
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","old pack root"]);git(dir,&["repack","-a"]);
+        git(dir,&["commit","--allow-empty","-qm","new pack root"]);
+        git(dir,&["branch","side"]);git(dir,&["tag","local-tag"]);
+        git(dir,&["update-ref","refs/remotes/origin/main","HEAD"]);
+        git(dir,&["symbolic-ref","refs/remotes/origin/HEAD","refs/remotes/origin/main"]);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let repack=||Action::MaintenanceRepackPreview(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()});
+        let refs=||Action::MaintenancePackRefsPreview(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()});
+        let before=snapshot(dir);
+        let Reply::MaintenanceRepackPreview(v)=c.call(repack())else{panic!("repack preview")};
+        assert!(v.verified&&v.before_bytes>0&&v.after_bytes>=v.before_bytes);
+        assert!(v.packs.iter().any(|p|p.existing)&&v.packs.iter().any(|p|!p.existing&&p.objects>0));
+        assert_eq!(before,snapshot(dir));
+        let Reply::MaintenancePackRefsPreview(r)=c.call(refs())else{panic!("pack refs preview")};
+        assert!(r.verified&&r.direct_count>=4);
+        assert!(r.rows.iter().any(|row|row.display_name=="refs/remotes/origin/HEAD"&&row.symbolic&&!row.candidate));
+        assert!(r.rows.iter().any(|row|row.display_name=="refs/heads/side"&&row.candidate&&row.loose));
+        assert_eq!(before,snapshot(dir));
+        assert!(matches!(c.call(Action::MaintenanceRepackPreview(MaintenanceSpaceQuery{tree_id:"stale".into()})),Reply::Failure(_)));
+        let old=v.packs.iter().find(|p|p.existing).unwrap();
+        let pack=dir.join(".git/objects/pack").join(format!("pack-{}.pack",old.pack_id));
+        let bytes=std::fs::read(&pack).unwrap();let mut perms=std::fs::metadata(&pack).unwrap().permissions();
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;perms.set_mode(0o600);}
+        #[cfg(windows)] perms.set_readonly(false);
+        std::fs::set_permissions(&pack,perms).unwrap();std::fs::write(&pack,&bytes[..bytes.len()/2]).unwrap();
+        let before=snapshot(dir);assert!(matches!(c.call(repack()),Reply::Failure(_)));assert_eq!(before,snapshot(dir));
+    }
+}

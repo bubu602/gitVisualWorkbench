@@ -19,6 +19,14 @@ fn transport(value:&[u8])->String{
         else {"other/unknown"};
     class.into()
 }
+fn review_remote_name(name:&str)->bool{
+    let b=name.as_bytes();!b.is_empty()&&b.len()<=64&&b[0].is_ascii_alphanumeric()&&
+        b.iter().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'.'|b'_'|b'-'))&&
+        !name.contains("..")&&!name.ends_with('.')&&!name.ends_with(".lock")
+}
+fn review_branch_tail(tail:&str)->bool{
+    !tail.is_empty()&&tail.len()<=180&&!tail.contains("..")&&tail.split('/').all(|p|!p.is_empty()&&!p.starts_with('.')&&!p.ends_with('.')&&!p.ends_with(".lock")&&p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-')))
+}
 fn name_label(raw:&[u8])->String{
     if raw.len()>120||raw.is_empty()||!raw.iter().all(|b| b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-'|b'/')){
         "[远端名称已隐藏]".into()
@@ -57,6 +65,114 @@ impl Git{
         direct_context(ctx,&q.tree_id)?;
         if *cancel.borrow(){return Err(canceled());}
         Ok(records)
+    }
+    async fn remote_review_refs(&self,ctx:&Context,prefix:&str,cancel:&Cancel)->Result<Vec<u8>>{
+        let args=["for-each-ref","--sort=refname","--count=101","--format=%(refname)%00%(objectname)%00%(symref)",prefix].map(str::to_owned);
+        let (code,raw)=self.run_child(self.command(Some(&ctx.cwd),&args),None,cancel.clone(),Duration::from_secs(15),true,None,64*1024).await?;
+        if code!=Some(0){return Err(failed());}Ok(raw)
+    }
+    pub async fn remote_review(&self,ctx:&Context,q:&crate::pb::RemoteReviewQuery,cancel:Cancel)->Result<crate::pb::RemoteReview>{
+        use crate::pb::{RemoteReview,LocalRemoteTip,TrackingDraftQuery};
+        if !review_remote_name(&q.remote_name)||!q.previously_observed_oid.is_empty()&&!is_oid(&q.previously_observed_oid,ctx.oid_len){return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"仓库或本地远端记录已变化，请重新核对");
+        let local_q=LocalConfigQuery{tree_id:q.tree_id.clone()};
+        let raw=Box::pin(self.direct_config_records(ctx,&local_q,&cancel)).await?;
+        let mut out=RemoteReview{tree_id:q.tree_id.clone(),remote_name:q.remote_name.clone(),head_oid:ctx.repo.head_oid.clone(),..Default::default()};
+        let remote_prefix=format!("remote.{}.",q.remote_name);
+        let ref_prefix=format!("refs/remotes/{}/",q.remote_name);
+        let canonical=format!("refs/heads/*:{}*",ref_prefix);
+        let forced=format!("+{canonical}");
+        let mut found=false;let mut conventional=false;let mut overlapping_namespace=false;
+        let mut deps=BTreeMap::<Vec<u8>,Vec<&[u8]>>::new();
+        let mut merge=BTreeMap::<Vec<u8>,Vec<&[u8]>>::new();
+        for (key,val) in records(&raw)? {
+            if is_include(key){out.include_count+=1;}
+            if key.starts_with(b"url.")&&(key.ends_with(b".insteadof")||key.ends_with(b".pushinsteadof")){out.rewrite_rules_present=true;}
+            if key.starts_with(format!("remote.{}/",q.remote_name).as_bytes()){overlapping_namespace=true;}
+            if let Some(field)=key.strip_prefix(remote_prefix.as_bytes()){
+                found=true;match field{
+                    b"url"=>out.fetch_urls+=1,b"pushurl"=>out.push_urls+=1,
+                    b"fetch"=>{out.fetch_rules+=1;conventional|=val==canonical.as_bytes()||val==forced.as_bytes();},
+                    b"push"=>out.push_rules+=1,_=>{}
+                }
+            }
+            if let Some(branch)=key.strip_prefix(b"branch."){
+                if let Some(n)=branch.strip_suffix(b".remote"){deps.entry(n.to_vec()).or_default().push(val);}
+                if let Some(n)=branch.strip_suffix(b".merge"){merge.entry(n.to_vec()).or_default().push(val);}
+            }
+        }
+        if !found{return Err(stale());}
+        out.conventional_fetch_mapping=out.fetch_rules==1&&conventional&&!overlapping_namespace;
+        for (name,values) in &deps{
+            if !values.contains(&q.remote_name.as_bytes()){continue;}
+            out.configured_dependency_count+=1;
+            if values.len()!=1{out.dependencies_incomplete=true;}
+            let full=format!("refs/heads/{}",String::from_utf8_lossy(name));
+            if let Ok(name)=std::str::from_utf8(name){
+                if review_branch_tail(name)&&ctx.repo.branches.iter().any(|b|b.name==full){
+                    out.local_branch_dependencies.push(full);continue;
+                }
+            }
+            out.dependencies_incomplete=true;
+        }
+        out.dependencies_incomplete|=ctx.repo.branches_truncated||out.include_count!=0;
+        // Direct metadata remains available with external configuration; do not
+        // invoke Git against that source's config for the local ref view.
+        if out.include_count!=0||records(&raw)?.iter().any(|(key,_)|matches!(*key,b"extensions.worktreeconfig"|b"core.worktree")){
+            out.head_oid.clear();out.snapshot_changed=!q.previously_observed_oid.is_empty();return Ok(out);
+        }
+        let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
+        cfg.recheck(&cancel).await?;
+        if Box::pin(self.direct_config_records(ctx,&local_q,&cancel)).await?!=raw{return Err(stale());}
+        Box::pin(self.check_context(ctx,&q.tree_id,&cancel)).await?;Box::pin(self.verify_staged_head(ctx,&cancel)).await?;
+        let refs=Box::pin(self.remote_review_refs(ctx,&ref_prefix,&cancel)).await?;
+        let mut tips=BTreeMap::<Vec<u8>,(String,bool)>::new();
+        for row in refs.split(|b|*b==b'\n').filter(|row|!row.is_empty()){
+            let fields=row.split(|b|*b==0).collect::<Vec<_>>();
+            if fields.len()!=3||!fields[0].starts_with(ref_prefix.as_bytes())||fields[0].len()>4096{return Err(failed());}
+            let oid=std::str::from_utf8(fields[1]).map_err(|_|failed())?;
+            if !is_oid(oid,ctx.oid_len)||tips.insert(fields[0].to_vec(),(oid.into(),!fields[2].is_empty())).is_some(){return Err(failed());}
+            if tips.len()>100{return Err(limited());}
+        }
+        out.refs_known=true;
+        for (name,(oid,symbolic)) in &tips{
+            out.tips.push(LocalRemoteTip{display_ref:display(&String::from_utf8_lossy(name),512),oid:oid.clone(),symbolic:*symbolic});
+        }
+        if let Some(branch)=ctx.head_ref_raw.strip_prefix("refs/heads/"){
+            let exact=deps.get(branch.as_bytes()).is_some_and(|v|v.as_slice()==[q.remote_name.as_bytes()]);
+            if exact&&out.conventional_fetch_mapping{
+                if let Some(values)=merge.get(branch.as_bytes()){
+                    if values.len()==1{
+                        if let Some(tail)=values[0].strip_prefix(b"refs/heads/").and_then(|v|std::str::from_utf8(v).ok()).filter(|v|review_branch_tail(v)){
+                            let target=format!("{ref_prefix}{tail}");
+                            out.upstream_ref=target.clone();
+                            if let Some((oid,false))=tips.get(target.as_bytes()){
+                                out.observed_upstream_oid=oid.clone();
+                                if !ctx.repo.head_oid.is_empty()&&!ctx.repo.shallow&&target.len()<=255&&!target.ends_with("/HEAD"){
+                                    let rq=TrackingDraftQuery{tree_id:q.tree_id.clone(),local_oid:ctx.repo.head_oid.clone(),remote_ref:target};
+                                    // Run this existing heavy graph worker as a separate Tokio task.
+                                    // Await it fully with the same cancellation watch and owned pinned context;
+                                    // nesting its private-object future inside this worker overflows debug stacks.
+                                    let graph_git=self.clone();let graph_ctx=ctx.clone();let graph_cancel=cancel.clone();
+                                    let graph=tokio::spawn(async move{Box::pin(graph_git.tracking_draft(&graph_ctx,&rq,graph_cancel)).await}).await.map_err(|_|failed())?;
+                                    match graph {
+                                        Ok(graph)=>{if graph.observed_remote_oid!=*oid{return Err(stale());}out.graph_known=true;out.ahead=graph.ahead;out.behind=graph.behind;out.merge_base_oid=graph.merge_base_oid;},
+                                        Err(e) if e.code==ErrorCode::Unsupported as i32=>{},
+                                        Err(e)=>return Err(e)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.snapshot_changed=!q.previously_observed_oid.is_empty()&&q.previously_observed_oid!=out.observed_upstream_oid;
+        if Box::pin(self.remote_review_refs(ctx,&ref_prefix,&cancel)).await?!=refs{return Err(stale());}
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;Box::pin(self.check_context(ctx,&q.tree_id,&cancel)).await?;
+        cfg.recheck(&cancel).await?;
+        if Box::pin(self.direct_config_records(ctx,&local_q,&cancel)).await?!=raw{return Err(stale());}
+        Ok(out)
     }
     pub async fn config_draft(&self,ctx:&Context,q:&crate::pb::ConfigDraftQuery,cancel:Cancel)->Result<crate::pb::ConfigDraftPreview>{
         use crate::pb::ConfigDraftPreview;

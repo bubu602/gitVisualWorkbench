@@ -24,7 +24,10 @@ message Request {
     MaintenanceGraphQuery maintenance_graph = 107;
     MaintenanceSpaceQuery maintenance_midx = 108;
     MaintenanceIntegrityQuery maintenance_integrity = 109;
+    MaintenanceSpaceQuery maintenance_repack_preview = 119;
+    MaintenanceSpaceQuery maintenance_pack_refs_preview = 120;
     LocalConfigQuery local_config = 61;
+    RemoteReviewQuery remote_review = 123;
     ConfigDraftQuery config_draft = 113;
     LocalConfigQuery maintenance_config = 91;
     LocalConfigQuery alias_config = 71;
@@ -69,6 +72,10 @@ message Request {
     FileHistoryQuery file_history = 37;
     LargeFilesQuery large_files = 59;
     CommitAttributesQuery commit_attributes = 49;
+    RefUpdateQuery ref_update_review = 127;
+    SymbolicQuery symbolic_query = 128;
+    RevisionRangeQuery revision_range = 129;
+    RevisionResolveQuery revision_resolve = 130;
     RefStorageQuery ref_storage = 97;
     RefLookupQuery ref_lookup = 98;
     ObjectInspectQuery object_inspect = 96;
@@ -118,6 +125,21 @@ message AliasConfigRow {
   string display_name = 1; uint32 definitions = 2; uint32 empty_count = 3; uint32 shell_like_count = 4;
 }
 enum ConfigDraftTarget { CONFIG_DRAFT_TARGET_UNSPECIFIED = 0; CONFIG_DRAFT_PULL_REBASE = 1; CONFIG_DRAFT_USER_NAME = 2; CONFIG_DRAFT_USER_EMAIL = 3; CONFIG_DRAFT_SIGNING = 4; CONFIG_DRAFT_ALIAS = 5; }
+message RemoteReviewQuery {
+ string tree_id = 1; string remote_name = 2; string previously_observed_oid = 3;
+}
+message LocalRemoteTip { string display_ref = 1; string oid = 2; bool symbolic = 3; }
+message RemoteReview {
+ string tree_id = 1; string remote_name = 2;
+ uint32 fetch_urls = 3; uint32 push_urls = 4; uint32 fetch_rules = 5; uint32 push_rules = 6;
+ bool conventional_fetch_mapping = 7; bool rewrite_rules_present = 8;
+ repeated string local_branch_dependencies = 9;
+ uint32 configured_dependency_count = 10; bool dependencies_incomplete = 11;
+ repeated LocalRemoteTip tips = 12;
+ string head_oid = 13; string upstream_ref = 14; string observed_upstream_oid = 15;
+ bool graph_known = 16; uint32 ahead = 17; uint32 behind = 18; string merge_base_oid = 19;
+ bool snapshot_changed = 20; uint32 include_count = 21; bool refs_known = 22;
+}
 message ConfigDraftQuery {
  string tree_id = 1; ConfigDraftTarget target = 2; bool remove = 3; string alias_name = 4; string candidate = 5;
 }
@@ -191,7 +213,10 @@ message Response {
     MaintenanceIndexDiagnostic maintenance_graph = 107;
     MaintenanceIndexDiagnostic maintenance_midx = 108;
     MaintenanceIntegrity maintenance_integrity = 109;
+    MaintenanceRepackPreview maintenance_repack_preview = 119;
+    MaintenancePackRefsPreview maintenance_pack_refs_preview = 120;
     LocalConfigOverview local_config = 62;
+    RemoteReview remote_review = 124;
     ConfigDraftPreview config_draft = 114;
     MaintenanceConfigOverview maintenance_config = 92;
     AliasConfigOverview alias_config = 72;
@@ -236,6 +261,10 @@ message Response {
     FileHistoryResults file_history = 38;
     LargeFiles large_files = 60;
     CommitAttributes commit_attributes = 50;
+    RefUpdateReview ref_update_review = 127;
+    SymbolicResult symbolic_query = 128;
+    RevisionRangeResult revision_range = 129;
+    RevisionResolveResult revision_resolve = 130;
     RefStorageResult ref_storage = 97;
     RefLookupResult ref_lookup = 98;
     ObjectInspectResult object_inspect = 96;
@@ -355,6 +384,16 @@ message LargeFiles { string tree_id = 1; string oid = 2; uint32 regular_count = 
 message CommitAttributesQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; }
 message CommitAttribute { string name = 1; string value = 2; bool masked = 3; }
 message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4; string blob_oid = 5; repeated CommitAttribute attributes = 6; }
+message RefUpdateQuery { string tree_id=1; string name=2; string expected_old=3; string target_oid=4; }
+message RefUpdateReview { RefUpdateQuery selection=1; string current_oid=2; string status=3; bool old_matches=4; bool target_exists=5; bool target_commit=6; bool checked_out=7; bool occupancy_known=8; bool write_enabled=9; }
+message SymbolicQuery { string tree_id=1; string name=2; bool recursive=3; }
+message SymbolicResult { SymbolicQuery selection=1; string status=2; string oid=3; string object_type=4; string short_name=5; repeated SymbolicStep steps=6; }
+message SymbolicStep { string name=1; string target=2; string kind=3; }
+message RevisionResolveQuery { string tree_id=1; string expression=2; string expected_type=3; }
+message RevisionResolveResult { RevisionResolveQuery selection=1; string status=2; string base_oid=3; string oid=4; string object_type=5; repeated string candidates=6; }
+message RevisionRangeQuery { string tree_id=1; string start=2; string end=3; bool merges_only=4; uint32 offset=5; uint32 limit=6; string pinned_start=7; string pinned_end=8; }
+message RevisionRangeResult { RevisionRangeQuery selection=1; string status=2; string start_oid=3; string end_oid=4; repeated RangeCommit rows=5; bool more=6; uint32 next_offset=7; }
+message RangeCommit { string oid=1; repeated string parents=2; }
 message RefStorageQuery { string tree_id=1; bool strict=2; }
 message RefStorageResult { string tree_id=1; bool strict=2; string backend=3; bool available=4; string status=5; uint32 observed_files=6; repeated RefStorageIssue issues=7; }
 message RefStorageIssue { string display_name=1; string severity=2; string diagnostic_code=3; }
@@ -964,3 +1003,12 @@ message MaintenanceIntegrity {
 }
 
 message PreviousBlameSource { string oid = 1; bytes path_key = 2; string display_path = 3; uint32 anchor_line = 4; repeated CommitSourceLine lines = 5; }
+message MaintenanceRepackRow { string pack_id = 1; bool existing = 2; uint64 bytes = 3; uint32 objects = 4; }
+message MaintenanceRepackPreview {
+  string tree_id = 1; bool verified = 2; uint64 before_bytes = 3;
+  uint64 after_bytes = 4; uint64 available_bytes = 5; repeated MaintenanceRepackRow packs = 6;
+}
+message MaintenancePackRefsRow { string display_name = 1; string oid = 2; bool loose = 3; bool packed = 4; bool symbolic = 5; bool candidate = 6; }
+message MaintenancePackRefsPreview {
+  string tree_id = 1; bool verified = 2; uint32 direct_count = 3; repeated MaintenancePackRefsRow rows = 4;
+}

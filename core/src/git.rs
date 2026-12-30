@@ -18,6 +18,8 @@ mod index_inspect;
 mod object_inspect;
 mod ref_diagnostics;
 mod maintenance_integrity;
+mod maintenance_preview;
+mod revision_review;
 mod replacements;
 mod bisect;
 mod fixed_graph;
