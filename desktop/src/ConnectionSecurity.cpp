@@ -25,14 +25,16 @@ bool directRemoteName(const QString &name){
 }
 
 }
-void MainWindow::openConnectionSecurity(){
+void MainWindow::openConnectionSecurity(){openConnectionSecurityForm(false);}
+void MainWindow::openConnectionSecurityForm(bool credentialsOnly){
     if(!hasRepo_||active_)return;
     leavePreview();pages_->setCurrentWidget(historyPage_);
     const auto bound=repo_.tree_id();const auto gen=generation_;
     QDialog d(this);d.setWindowTitle(tr("身份与连接 · 安全观察"));d.resize(720,425);
     auto *l=new QVBoxLayout(&d);l->addWidget(text(tr("仅直接本仓库配置。全局、系统和实际生效来源未验证；不读取凭据文件、不运行助手或脚本、不启动浏览器。")));
     auto *mode=new QComboBox;mode->setObjectName("connectionSecurityMode");
-    mode->addItems({tr("GD-164 / 166 凭据助手和明文风险"),tr("GD-165 缓存策略预览"),tr("GD-167 标准钩子"),tr("GD-168 浏览器诊断")});l->addWidget(mode);
+    mode->addItem(tr("GD-164 / 166 凭据助手和明文风险"));if(!credentialsOnly)mode->addItems({tr("GD-165 缓存策略预览"),tr("GD-167 标准钩子"),tr("GD-168 浏览器诊断")});l->addWidget(mode);
+    if(credentialsOnly){d.setObjectName("componentCredentialSettings");l->addWidget(text(tr("GD-197：独立查看当前仓库的直接凭据助手配置。不属于活动认证请求；不读取凭据、不启动图形提示、不向原任务返回同意。")));}
     auto *unit=new QComboBox;unit->addItems({tr("分钟"),tr("秒")});
     auto *period=new QSpinBox;period->setRange(1,10080);period->setValue(15);period->setObjectName("credentialCachePeriod");
     auto *cache=new QWidget;auto *cl=new QHBoxLayout(cache);cl->addWidget(text(tr("拟定后续缓存期限")));cl->addWidget(period);cl->addWidget(unit);
@@ -47,7 +49,8 @@ void MainWindow::openConnectionSecurity(){
     gitdock::v1::Request req;auto *v=req.mutable_connection_security();v->set_tree_id(bound);v->set_kind(mode->currentIndex()+1);
     if(mode->currentIndex()==1)v->set_cache_draft_seconds(static_cast<uint32_t>(period->value())*(unit->currentIndex()==0?60u:1u));
     if(mode->currentIndex()==2){v->set_hook_name(hook->currentText().toStdString());v->set_explicitly_read_hook(read->isChecked());}
-    queue({Kind::ConnectionSecurity,std::move(req)});
+    if(credentialsOnly&&v->kind()!=1)return;
+    Job job{Kind::ConnectionSecurity,std::move(req)};job.componentCredentialSettings=credentialsOnly;queue(std::move(job));
 }
 void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v){
     if(v.kind()<1||v.kind()>4||v.write_allowed()||!v.effective_unknown())return;
@@ -60,7 +63,7 @@ void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v
         bool store=false;int i=0;for(auto &h:v.helpers()){store|=h.plaintext_risk();table->setItem(i,0,new QTableWidgetItem(QString::number(i+1)));table->setItem(i,1,new QTableWidgetItem(cs(h.kind())));table->setItem(i,2,new QTableWidgetItem(h.scoped()?tr("限定范围（已隐藏）"):tr("直接本仓库")));table->setItem(i,3,new QTableWidgetItem(h.plaintext_risk()?tr("明文存储风险"):h.timeout_known()?tr("%1 秒").arg(h.timeout_seconds()):tr("未确认")));++i;}
         l->addWidget(table);l->addWidget(text(v.capability_list_observed()?(v.cache_builtin()?tr("已检测到内建缓存助手；运行状态未验证。"):tr("未检测到内建缓存助手；可选择系统助手，不自动降级。")):tr("缓存助手能力未知。")));
         if(v.kind()==2)l->addWidget(text(tr("拟定缓存期限：%1 秒。未保存、未清除共享缓存。").arg(v.cache_draft_seconds())));
-        auto *risk=new QPushButton(tr("GD-166 明文存储风险"));risk->setObjectName("credentialPlaintextRisk");l->addWidget(risk);connect(risk,&QPushButton::clicked,&d,[&]{QMessageBox box(QMessageBox::Warning,tr("明文存储风险"),store?tr("直接配置中发现明文存储助手。未读取凭据文件或验证实际生效状态；请选择其它助手。"):tr("直接配置未观察到明文助手；有效配置未知。保持原选择，不启用明文保存。"),QMessageBox::Close,&d);box.setTextFormat(Qt::PlainText);box.exec();});
+        auto *risk=new QPushButton(tr("GD-166 明文存储风险"));risk->setObjectName("credentialPlaintextRisk");l->addWidget(risk);connect(risk,&QPushButton::clicked,&d,[&d,store]{QMessageBox box(QMessageBox::Warning,tr("明文存储风险"),store?tr("直接配置中发现明文存储助手。未读取凭据文件或验证实际生效状态；请选择其它助手。"):tr("直接配置未观察到明文助手；有效配置未知。保持原选择，不启用明文保存。"),QMessageBox::Close,&d);box.setObjectName("credentialPlaintextRiskNotice");box.setTextFormat(Qt::PlainText);box.exec();});
         auto *save=new QPushButton(tr("保存助手或缓存策略（待独立写入授权）"));save->setEnabled(false);l->addWidget(save);
     }else if(v.kind()==3){
         l->addWidget(text(tr("标准位置仅在没有直接自定义路径或 include 时观察；全局钩子路径仍未知。自定义路径记录：%1。").arg(v.custom_hooks_path_count())));

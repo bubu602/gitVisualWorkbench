@@ -408,6 +408,23 @@ void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrit
 
 // GD-131: actual sandbox-only repack simulation; no source execute action.
 void MainWindow::showMaintenanceRepackPreview(const gitdock::v1::MaintenanceRepackPreview &preview){
+    using namespace gitdock::v1;
+    const auto state=preview.verification_state();
+    const auto width=repo_.object_format()=="sha256"?64u:40u;
+    const bool positive=state==MAINTENANCE_REPACK_VERIFIED;
+    const bool negative=state>=MAINTENANCE_REPACK_PAIR_INCOMPLETE&&state<=MAINTENANCE_REPACK_REQUIRED_SET_CHANGED;
+    bool coherent=(positive||negative)&&preview.verified()==positive&&preview.required_objects()>0&&preview.required_objects()<=5000&&
+        preview.missing_required_objects()<=preview.required_objects()&&
+        ((state==MAINTENANCE_REPACK_REQUIRED_OBJECT_MISSING)==(preview.missing_required_objects()>0));
+    QSet<QString> ids;quint64 total=0;unsigned objects=0;
+    for(const auto &p:preview.packs()){
+        if(p.pack_id().size()!=width||p.pack_id().find_first_not_of("0123456789abcdef")!=std::string::npos||p.pack_id().find_first_not_of('0')==std::string::npos||
+            ids.contains(qs(p.pack_id()))||!p.objects()||p.objects()>5000||!p.bytes()||p.bytes()>128u*1024u*1024u||total+p.bytes()>128u*1024u*1024u){coherent=false;break;}
+        ids.insert(qs(p.pack_id()));total+=p.bytes();objects+=p.objects();if(objects>5000){coherent=false;break;}
+    }
+    coherent=coherent&&(positive?(preview.packs_size()>0&&preview.packs_size()<=8&&total==preview.after_bytes()&&objects>=preview.required_objects()):
+        (preview.packs_size()==0&&preview.after_bytes()==0));
+    if(!coherent){offline(tr("独立重新打包验证回执不一致；未生成任何后续计划。"));return;}
     QDialog dialog(this);dialog.setWindowTitle(tr("重新打包（独立副本模拟）"));dialog.resize(920,520);
     auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-131"),"section"));
     auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
@@ -417,13 +434,25 @@ void MainWindow::showMaintenanceRepackPreview(const gitdock::v1::MaintenanceRepa
     auto *remove=new QCheckBox(tr("删除冗余包（不可用）"));remove->setEnabled(false);l->addWidget(remove);
     l->addWidget(label(tr("命令预览：git repack -a")));l->addWidget(label(tr("模拟结果不代表源仓库已锁定或获得执行授权，不执行后续清理。")));l->addStretch();
     auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
-    auto *status=label(preview.verified()?tr("独立副本模拟已校验，保留原包；未改动源仓库"):tr("模拟未通过，不能生成计划"));
-    status->setObjectName("maintenanceRepackStatus");r->addWidget(status);
+    QString reason;
+    switch(state){
+        case MAINTENANCE_REPACK_PAIR_INCOMPLETE:reason=tr("模拟输出缺少完整 pack/idx 配对");break;
+        case MAINTENANCE_REPACK_RETAINED_PAIR_CHANGED:reason=tr("原有私有包配对不再保持原样");break;
+        case MAINTENANCE_REPACK_OUTPUT_VERIFY_REFUSED:reason=tr("模拟输出的对象包未通过原生校验");break;
+        case MAINTENANCE_REPACK_REQUIRED_OBJECT_MISSING:reason=tr("已校验输出仍缺少 %1 个必要对象").arg(preview.missing_required_objects());break;
+        case MAINTENANCE_REPACK_OUTPUT_CHANGED:reason=tr("验证期间私有输出身份或内容变化");break;
+        case MAINTENANCE_REPACK_REQUIRED_SET_CHANGED:reason=tr("私有必要对象集合在验证前后不一致");break;
+        default:break;
+    }
+    auto *status=label(positive?tr("独立副本模拟已校验，保留原包；未改动源仓库"):tr("模拟未通过：%1。不能生成计划，不执行后续写入或清理；源仓库未修改。").arg(reason));
+    status->setWordWrap(true);status->setObjectName("maintenanceRepackStatus");r->addWidget(status);
+    auto *coverage=label(tr("已捕获的必要可达/索引对象：%1；%2").arg(preview.required_objects()).arg(positive?tr("全部由已核验包覆盖（不含全部不可达对象）"):tr("输出未通过完整性验证")));
+    coverage->setObjectName("maintenanceRepackCoverage");coverage->setWordWrap(true);r->addWidget(coverage);
     r->addWidget(label(tr("空间检查（逻辑字节，模拟副本）"),"section"));
     auto *summary=new QTableWidget(3,2);summary->setEditTriggers(QAbstractItemView::NoEditTriggers);summary->setHorizontalHeaderLabels({tr("项目"),tr("当前值")});r->addWidget(summary);
     const QStringList keys={tr("原包与索引"),tr("模拟后包与索引"),tr("模拟前私有存储可用空间")};
-    const QStringList values={QString::number(preview.before_bytes()),QString::number(preview.after_bytes()),QString::number(preview.available_bytes())};
-    for(int i=0;i<3;++i){summary->setItem(i,0,new QTableWidgetItem(keys[i]));summary->setItem(i,1,new QTableWidgetItem(values[i]+" B"));}
+    const QStringList values={QString::number(preview.before_bytes())+" B",positive?QString::number(preview.after_bytes())+" B":tr("未验证"),QString::number(preview.available_bytes())+" B"};
+    for(int i=0;i<3;++i){summary->setItem(i,0,new QTableWidgetItem(keys[i]));summary->setItem(i,1,new QTableWidgetItem(values[i]));}
     auto *rows=new QTableWidget(preview.packs_size(),4);rows->setObjectName("maintenanceRepackRows");r->addWidget(rows);
     rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("包"),tr("对象数量"),tr("字节"),tr("状态")});
     rows->horizontalHeader()->setStretchLastSection(true);

@@ -467,6 +467,18 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                 if(sameTree(v.tree_id())&&v.verified()&&v.independent_ref_catalog_verified()&&v.source_snapshot_rechecked()&&v.peeled_refs()<=v.direct_refs()&&
                    digest(QString::fromStdString(v.info_refs_sha256()))&&digest(QString::fromStdString(v.info_packs_sha256())))r->state=Completed;
             }break;
+        case R::kMaintenanceRepackPreview:
+            if(q.has_maintenance_repack_preview()){
+                using namespace gitdock::v1;const auto &v=q.maintenance_repack_preview();const auto state=v.verification_state();
+                if(sameTree(v.tree_id())&&v.required_objects()>0&&v.required_objects()<=5000&&v.missing_required_objects()<=v.required_objects()){
+                    if(state==MAINTENANCE_REPACK_VERIFIED&&v.verified()&&!v.missing_required_objects()&&v.packs_size()>0&&v.packs_size()<=8&&v.after_bytes()>0){
+                        QSet<QString> ids;quint64 bytes=0;unsigned objects=0;bool exact=true;
+                        for(const auto &p:v.packs()){const auto id=QString::fromStdString(p.pack_id());if(!validBornOid(p.pack_id())||p.pack_id().find_first_not_of('0')==std::string::npos||ids.contains(id)||!p.bytes()||p.bytes()>128u*1024u*1024u||!p.objects()||p.objects()>5000){exact=false;break;}ids.insert(id);bytes+=p.bytes();objects+=p.objects();}
+                        if(exact&&bytes==v.after_bytes()&&bytes<=128u*1024u*1024u&&objects<=5000&&objects>=v.required_objects())r->state=Completed;
+                    }else if(state>=MAINTENANCE_REPACK_PAIR_INCOMPLETE&&state<=MAINTENANCE_REPACK_REQUIRED_SET_CHANGED&&!v.verified()&&v.packs_size()==0&&!v.after_bytes()&&
+                        ((state==MAINTENANCE_REPACK_REQUIRED_OBJECT_MISSING)==(v.missing_required_objects()>0))){r->state=Failed;r->error=int(gitdock::v1::GIT_FAILED);}
+                }
+            }break;
         case R::kMaintenancePack:
             if(q.has_maintenance_pack()){const auto &v=q.maintenance_pack();if(sameTree(v.tree_id())&&validBornOid(v.pack_id())&&!sameTipDigest.isEmpty()&&scope(v.tree_id()+v.pack_id())==sameTipDigest){
                 if(v.state()==gitdock::v1::PACK_FILE_VERIFIED&&v.verified()&&v.pack_present()&&v.index_present()&&v.pack_checksum_checked()&&v.pack_checksum_matches()&&v.rows_size()>0&&v.declared_objects()==static_cast<unsigned>(v.rows_size()))r->state=Completed;
@@ -1042,6 +1054,8 @@ QString TaskAudit::actionName(int n){
         case R::kStorageStreamPublish:return tr("本机历史流输出及读回");
         case R::kSelectedPackUnpack:return tr("所选对象包严格解包预检");
         case R::kSelectedStreamTarget:return tr("所选历史流与实际空目标只读核验");
+        case R::kComponentDiagnostic:return tr("内部组件只读诊断（非业务任务）");
+        case R::kConnectionSecurity:return tr("连接安全只读观察（非业务任务）");
         case R::kMigrationTargetReview:return tr("所选迁移目录只读核验");
         case R::kMigrationTool:return tr("外部工具只读能力诊断（非业务任务）");case R::kMigrationWeb:return tr("本地网页回环端口瞬时预检（非业务任务）");
         case R::kResetReadbackPrepare:return tr("既有外部结果前态核验");case R::kResetReadback:return tr("既有外部结果只读复核");

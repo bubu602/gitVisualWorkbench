@@ -25,9 +25,47 @@ source object/refs/index state again and discard stale output.
 GD131-A core/Qt tests perform actual private repack, show old and new
 verified packs, and assert original source files unchanged. GD131-B core
 fixture damages an existing pack and verifies refusal without any source
-cleanup. GD131-C generation checks, private readback and complete source
-byte comparisons. Actual source repack execution and real backup/external
-writer coordination are intentionally not implemented.
+cleanup. GD131-C adds a bounded **required-object output coverage** gate. Before and
+after actual private repack, verify the exact synthetic ref inventory and
+fixed HEAD, the copied raw index digest, and exact native index stages
+(ordinary regular/symlink stage-0 only; unresolved, sparse and foreign
+gitlink profiles are refused). The required set comes from monitored
+native `rev-list --objects --all --indexed-objects --no-object-names`
+(index option only when copied index is present). Every directly captured
+ref/reflog/index object must occur in the bounded full-ID set. No zero-root
+or unsupported profile is labeled complete. Verified retained and new
+pack/index inventories must contain every required ID, preserve original
+private pack IDs/bytes/physical identity, have no orphan auxiliaries, and
+remain byte/identity-identical on reread. This does not certify all
+unreachable objects or an archive.
+
+The shared production verifier returns a typed unverified result for
+missing output pair, changed retained pair, rejected native verification,
+missing required IDs or changed output/required set; no candidate rows or
+after-byte success value are returned. Other process/resource/cancel or
+uncertain capture errors remain typed failures, never verification.
+Source object/ref/index recapture remains mandatory before returning a
+typed result. Require the actual captured HEAD to match the opened commit
+and the physical repository/root identity to match the opened identity
+before snapshotting, after captured roots, and after terminal recapture;
+a same-path replacement or changed HEAD fails stale. This is source byte
+and root-identity observation, not per-file source physical identity proof
+or an external-writer lock. Cancellation is checked before the terminal
+result. The result UI and task audit distinguish these failed
+observations and offer no cleanup or dependent execution.
+
+The actual generated both-format unit source test
+`actual_private_repack_missing_index_and_whole_new_pair_refused_both_formats`
+runs native private repack with a distinct staged-only object and retained
+old pack. An independent fixture actor hides the actual new index and
+then the entire new pack pair (including any auxiliary files) ONLY inside
+that disposable cache, retaining their bytes. The same verifier must
+refuse each incomplete result and preserve source/old pack bytes and
+identity. This is not an IPC test hook or a fabricated Qt failure; the
+normal IPC/Qt positive paths check the coverage receipt. Actual source
+repack execution and real backup/external writer coordination remain
+intentionally unsupported. Tests not yet compiled or run for this source
+checkpoint.
 
 ## GD-128 pack-refs simulation
 

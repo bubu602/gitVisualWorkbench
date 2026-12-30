@@ -121,6 +121,17 @@ void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPrev
         selected->setObjectName("binaryConflictSelected");l->addWidget(selected);
     }
     l->addWidget(label(tr("不从预览重建二进制，不调用外部转换或合并工具。当前私有复核不授予实际写入、任意目录导出或外部文件导入权限。")));
+    unsigned exportStage=0;QCheckBox *exportConsent=nullptr;
+    if(!proof){
+        exportConsent=new QCheckBox(tr("明确同意创建所选原始阶段的应用私有临时副本（另行核验冲突，不复制预览内容）"));exportConsent->setObjectName("binaryStageExportConsent");l->addWidget(exportConsent);
+        auto *exports=new QHBoxLayout;l->addLayout(exports);
+        for(unsigned stage:{2u,3u}){const auto &side=v.sides(int(stage)-1);const bool eligible=verified(side)&&validOid(side.oid())&&side.oid().find_first_not_of('0')!=std::string::npos;
+            auto *exportSide=button(tr("原样导出 Stage %1（仅私有）").arg(stage));exportSide->setObjectName(QStringLiteral("binaryStageExport%1").arg(stage));exportSide->setEnabled(false);exports->addWidget(exportSide);
+            connect(exportConsent,&QCheckBox::toggled,&dlg,[exportSide,eligible](bool yes){exportSide->setEnabled(yes&&eligible);});
+            connect(exportSide,&QPushButton::clicked,&dlg,[&,exportSide,stage]{if(exportSide->isEnabled()&&exportConsent->isChecked()){exportStage=stage;dlg.accept();}});
+        }
+        l->addWidget(label(tr("仅可取回已核验的完整阶段字节；缺失、类型不支持或超限不生成副本。不会自动打开。外部文件需走现有独立整份版本复核，不提供任意导入。")));
+    }
     auto *selectionDetail=label(tr("请选择保留整份版本或明确移除；缺失阶段不可作为空文件选择。"));selectionDetail->setObjectName("binaryConflictChoiceDetail");selectionDetail->setTextFormat(Qt::PlainText);l->addWidget(selectionDetail);
     if(proof)selectionDetail->setText(tr("当前为独立私有索引回执；工作文件和源索引均未写入。"));
     auto *run=button(tr("验证所选整份版本（仅私有）"),true);run->setObjectName("binaryConflictRun");run->setEnabled(false);pick->setEnabled(!proof);l->addWidget(run);bool requested=false;
@@ -143,9 +154,10 @@ void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPrev
     auto *back=button(tr("返回变基进度"));back->setObjectName("binaryConflictBack");back->setEnabled(v.sequence().find("rebase")!=std::string::npos);l->addWidget(back);
     connect(back,&QPushButton::clicked,&dlg,[&]{if(back->isEnabled()){returnProgress=true;dlg.accept();}});
     auto *close=button(tr("关闭（不保存）"));close->setObjectName("binaryConflictClose");l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
-    const auto generation=generation_;
+    const auto generation=generation_,navigation=binaryStageExportNavigation_;auto *origin=pages_->currentWidget();
     if(dlg.exec()==QDialog::Accepted&&!active_&&hasRepo_&&generation_==generation&&repo_.tree_id()==q.tree_id()&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
-        if(returnProgress)queryRecoveryLive();
+        if(exportStage&&exportConsent&&exportConsent->isChecked()&&!proof){if(navigation!=binaryStageExportNavigation_||pages_->currentWidget()!=origin){binaryStageExportUnavailable();return;}BinaryStageExportScope scope;scope.observation=v;scope.stage=exportStage;scope.navigation=navigation;scope.page=origin;queueBinaryStageExportObservation(scope,false);}
+        else if(returnProgress)queryRecoveryLive();
         else if(reviewActual&&proof)queryOrdinaryConflictIndex(v);
         else if(reviewManual&&!proof){
             QDialog form(this);form.setWindowTitle(tr("实际手工稿 · 仅复核已外部保存文件"));form.resize(850,590);auto *layout=column(&form);

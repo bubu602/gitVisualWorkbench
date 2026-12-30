@@ -31,7 +31,7 @@ void MainWindow::prepareStoragePack(){
     for(const auto &oid:ids)v->add_commit_oids(utf8(oid));queue({Kind::StoragePack,std::move(q)});
 }
 void MainWindow::prepareStorageInput(bool unpack){
-    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();
+    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id(),head=repo_.head_oid();const auto gen=generation_;
     QDialog dialog(this);dialog.setWindowTitle(unpack?tr("选择对象包进行解包预检"):tr("选择对象包进行严格索引"));auto *l=column(&dialog);
     l->addWidget(label(tr("输入来源：明确选择不超过 384 KiB 的普通本机 .pack 文件。只读取快照字节，不导入当前仓库。")));
     auto *path=new QLineEdit;path->setObjectName("storageInputPath");l->addWidget(path);
@@ -45,7 +45,7 @@ void MainWindow::prepareStorageInput(bool unpack){
     }
 #endif
     auto *cancel=button(tr("取消"));l->addWidget(cancel);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree)return;
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||gen!=generation_||repo_.tree_id()!=tree||repo_.head_oid()!=head)return;
 #ifdef Q_OS_LINUX
     if(unpack){if(!selectedConsent||!selectedConsent->isChecked()||!ok->isEnabled())return;leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request request;auto *v=request.mutable_selected_pack_unpack();v->set_tree_id(tree);v->set_pack_path(utf8(path->text()));v->set_explicitly_read_selected(true);queue({Kind::SelectedPackUnpack,std::move(request)});return;}
 #endif
@@ -227,7 +227,24 @@ void MainWindow::showSelectedPackUnpack(const gitdock::v1::SelectedPackUnpackRev
     l->addWidget(label(tr("没有正式导入按钮。重新核对须匹配原输入物理身份、完整字节与目标对象/引用快照；变化后旧预检无效。")));
     l->addStretch();auto *recheck=button(tr("重新核对原输入（不导入）"));recheck->setObjectName("storageUnpackRecheck");recheck->setEnabled(ready);l->addWidget(recheck);connect(recheck,&QPushButton::clicked,&d,[&]{if(recheck->isEnabled())d.done(2);});
     auto *again=button(tr("重新选择输入"));again->setObjectName("storageUnpackChooseAgain");l->addWidget(again);connect(again,&QPushButton::clicked,&d,[&]{d.done(3);});auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
-    const auto gen=generation_;const auto next=d.exec();if(!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=q.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    const auto gen=generation_;const auto head=repo_.head_oid();const auto next=d.exec();if(!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=q.tree_id()||repo_.head_oid()!=head||pages_->currentWidget()!=historyPage_)return;
     if(next==2&&ready){Request request;*request.mutable_selected_pack_unpack()=q;request.mutable_selected_pack_unpack()->set_expected_observation_id(v.observation_id());queue({Kind::SelectedPackUnpack,std::move(request)});}
     if(next==3)prepareStorageInput(true);
+}
+
+
+void MainWindow::showSelectedPackUnpackStale(const gitdock::v1::SelectedPackUnpackQuery &q){
+    if(!hasRepo_||active_||pages_->currentWidget()!=historyPage_||q.tree_id()!=repo_.tree_id()||!q.explicitly_read_selected()||!fullStorageOid(qs(q.expected_observation_id()),64))return;
+    const auto gen=generation_;const auto tree=repo_.tree_id(),head=repo_.head_oid();
+    // Only a matching StaleContext for the actual old observation enters
+    // this dialog. No old input/path/token is retained in the fresh form.
+    QDialog d(this);d.setObjectName("storageUnpackStale");d.setWindowTitle(tr("解包旧预检已失效"));d.resize(680,300);auto *l=column(&d,16);
+    auto *warning=label(tr("所选对象包或目标状态无法再次核验，旧预检已失效。不会提交旧计划、导入对象或自动重试。"),"info");
+    warning->setObjectName("storageUnpackStaleStatus");warning->setWordWrap(true);warning->setTextFormat(Qt::PlainText);l->addWidget(warning);
+    auto *note=label(tr("请重新选择要检查的当前输入并单独授权读取。如果目标仓库 HEAD 已变化，请先重新打开仓库。本次旧结果不能使用。"));note->setWordWrap(true);l->addWidget(note);l->addStretch();
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&d);auto *fresh=buttons->addButton(tr("重新选择并独立检查"),QDialogButtonBox::ActionRole);
+    fresh->setObjectName("storageUnpackFreshCheck");auto *close=buttons->button(QDialogButtonBox::Close);close->setObjectName("storageUnpackStaleClose");close->setDefault(true);l->addWidget(buttons);
+    connect(fresh,&QPushButton::clicked,&d,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);
+    if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||gen!=generation_||tree!=repo_.tree_id()||head!=repo_.head_oid()||pages_->currentWidget()!=historyPage_)return;
+    prepareStorageInput(true);
 }

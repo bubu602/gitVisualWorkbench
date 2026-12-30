@@ -188,6 +188,7 @@ fn maintenance_repack_and_refs_simulation_both_formats(){
         let before=snapshot(dir);
         let Reply::MaintenanceRepackPreview(v)=c.call(repack())else{panic!("repack preview")};
         assert!(v.verified&&v.before_bytes>0&&v.after_bytes>=v.before_bytes);
+        assert_eq!(v.verification_state,gitdock_core::pb::MaintenanceRepackVerificationState::MaintenanceRepackVerified as i32);assert!(v.required_objects>0&&v.missing_required_objects==0);
         assert!(v.packs.iter().any(|p|p.existing)&&v.packs.iter().any(|p|!p.existing&&p.objects>0));
         assert_eq!(before,snapshot(dir));
         let Reply::MaintenancePackRefsPreview(r)=c.call(refs())else{panic!("pack refs preview")};
@@ -196,6 +197,20 @@ fn maintenance_repack_and_refs_simulation_both_formats(){
         assert!(r.rows.iter().any(|row|row.display_name=="refs/heads/side"&&row.candidate&&row.loose));
         assert_eq!(before,snapshot(dir));
         assert!(matches!(c.call(Action::MaintenanceRepackPreview(MaintenanceSpaceQuery{tree_id:"stale".into()})),Reply::Failure(_)));
+        // Actual independent fixture actor advances only this generated
+        // source HEAD after Open. The old tree path still matches, but the
+        // exact opened commit no longer does. No result or private candidate
+        // may be reported for the silently changed source scope.
+        git(dir,&["commit","--allow-empty","-qm","external new HEAD"]);
+        let external_head=oid(dir);assert_ne!(external_head,repo.head_oid);
+        let advanced=snapshot(dir);
+        assert!(matches!(c.call(repack()),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_unchanged(&advanced,dir);
+        let Reply::Repository(fresh)=c.open(dir,true)else{panic!("reopen actual advanced source")};
+        assert_eq!(fresh.tree_id,repo.tree_id);assert_eq!(fresh.head_oid,external_head);
+        assert_unchanged(&advanced,dir);
+        // Corrupt old input in the freshly opened scope, so this independent
+        // existing rejection cannot accidentally pass due to a stale HEAD.
         let old=v.packs.iter().find(|p|p.existing).unwrap();
         let pack=dir.join(".git/objects/pack").join(format!("pack-{}.pack",old.pack_id));
         let bytes=std::fs::read(&pack).unwrap();let mut perms=std::fs::metadata(&pack).unwrap().permissions();
@@ -448,7 +463,21 @@ fn gd139_selected_pack_damage_ranges_and_stale_recheck_both_formats(){
         let hard=base.join("hard.pack");std::fs::hard_link(&path,&hard).unwrap();assert!(matches!(c.call(call(&q)),Reply::Failure(_)));std::fs::remove_file(&hard).unwrap();
         assert!(matches!(c.call(call(&SelectedPackUnpackQuery{explicitly_read_selected:false,..q.clone()})),Reply::Failure(_)));assert_unchanged(&original,source);
         let Reply::SelectedPackUnpack(fresh)=c.call(call(&q))else{panic!("recheck target plan")};git(source,&["commit","--allow-empty","-qm","external target change"]);let changed=snapshot(source);
-        assert!(matches!(c.call(call(&SelectedPackUnpackQuery{expected_observation_id:fresh.observation_id,..q})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&changed,source);assert_eq!(std::fs::read(&path).unwrap(),p.pack);
+        assert!(matches!(c.call(call(&SelectedPackUnpackQuery{expected_observation_id:fresh.observation_id,..q.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        // Fresh input selection is not authority to silently change the
+        // opened target HEAD. The external change remains untouched.
+        assert!(matches!(c.call(call(&q)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let Reply::Repository(reopened)=c.open(source,true)else{panic!("reopen exact changed target")};assert_eq!(reopened.tree_id,q.tree_id);
+        let Reply::SelectedPackUnpack(fresh)=c.call(call(&q))else{panic!("fresh check after explicit target reopen")};assert_eq!(fresh.state,S::Verified as i32);assert!(!fresh.execution_allowed&&fresh.private_unpack_verified);
+        assert_unchanged(&changed,source);assert_eq!(std::fs::read(&path).unwrap(),p.pack);
+        // Even an actual same-tip branch switch changes the opened raw HEAD
+        // spelling. Neither a fresh selected file nor a stale observation
+        // authorizes substituting the new target.
+        git(source,&["switch","-qc","same-tip-external"]);let switched=snapshot(source);
+        assert_eq!(oid(source),reopened.head_oid);
+        assert!(matches!(c.call(call(&q)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(call(&SelectedPackUnpackQuery{expected_observation_id:fresh.observation_id,..q.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_unchanged(&switched,source);assert_eq!(std::fs::read(&path).unwrap(),p.pack);
     }
 }
 #[cfg(target_os="linux")]

@@ -191,10 +191,15 @@ impl Git{
     #[cfg(target_os="linux")]
     async fn selected_pack_unpack_linux(&self,ctx:&Context,q:&SelectedPackUnpackQuery,c:Cancel)->Result<SelectedPackUnpackReview>{
         use prost::Message;
-        let stale=||failure(ErrorCode::StaleContext,"对象包字节、输入身份或目标对象库已变化；旧预检已失效，请重新选择并检查");
-        let (file_seal,bytes)=super::migration_readiness::selected_pack_file(ctx,&q.pack_path,&c).map_err(|e|if !q.expected_observation_id.is_empty()&&e.code!=ErrorCode::Canceled as i32{stale()}else{e})?;
+        let stale=||failure(ErrorCode::StaleContext,"对象包字节、输入身份或目标对象库无法再次核验；旧预检已失效，请重新选择并检查");
+        // Reopening an old selected input may be impossible without an
+        // observed byte difference. Preserve real cancellation, resource,
+        // timeout, Busy and process errors; do not label them stale.
+        let unavailable=|e:&Failure|matches!(e.code,x if x==ErrorCode::InvalidRequest as i32||x==ErrorCode::Unsupported as i32||x==ErrorCode::GitFailed as i32||x==ErrorCode::StaleContext as i32);
+        let (file_seal,bytes)=super::migration_readiness::selected_pack_file(ctx,&q.pack_path,&c).map_err(|e|if !q.expected_observation_id.is_empty()&&unavailable(&e){stale()}else{e})?;
         let files=snapshot(ctx,&q.tree_id,&c,None)?;let source_digest=super::storage_diagnostics::files_digest(&files);drop(files);
         let roots=super::maintenance_integrity::capture_roots(ctx,&q.tree_id,true,&c)?;let identity=ctx.opened_identity.ok_or_else(stale)?;
+        if !roots.matches_opened_head(ctx)||preview_context_identity(ctx)?!=identity{return Err(stale());}
         let mut query=q.clone();query.expected_observation_id.clear();let mut h=Sha256::new();h.update(b"gitdock/selected-pack-unpack/v1");h.update(query.encode_to_vec());h.update(file_seal.as_bytes());h.update(source_digest);h.update(format!("{:?}{:?}",roots,identity).as_bytes());
         let observation=format!("{:x}",h.finalize());if !q.expected_observation_id.is_empty()&&q.expected_observation_id!=observation{return Err(stale());}
         let mut result=SelectedPackUnpackReview{selection:Some(q.clone()),input_sha256:sha256(&bytes),input_bytes:bytes.len()as u64,..Default::default()};
@@ -230,7 +235,7 @@ impl Git{
                 }
             }
         }
-        let (after_seal,after_bytes)=super::migration_readiness::selected_pack_file(ctx,&q.pack_path,&c).map_err(|e|if e.code!=ErrorCode::Canceled as i32{stale()}else{e})?;
+        let (after_seal,after_bytes)=super::migration_readiness::selected_pack_file(ctx,&q.pack_path,&c).map_err(|e|if unavailable(&e){stale()}else{e})?;
         if file_seal!=after_seal||bytes!=after_bytes||ctx.opened_identity!=Some(identity)||preview_context_identity(ctx)?!=identity||super::maintenance_integrity::capture_roots(ctx,&q.tree_id,true,&c)?!=roots||super::storage_diagnostics::files_digest(&snapshot(ctx,&q.tree_id,&c,None)?)!=source_digest{return Err(stale());}
         result.selected_input_rechecked=true;result.target_snapshot_rechecked=true;if *c.borrow(){return Err(canceled());}Ok(result)
     }

@@ -14,6 +14,12 @@ import v3_release_gate as gate
 # canonical GD label or a screenshot's dimensions. Only known audited source
 # fixtures can supply this schema. New call sites require a deliberate entry.
 SCOPED_FIXTURES = {
+    "GD-197-passive-credential-diagnostic--internalAskpassDiagnosticActualCredentialConfigAndAudit--sha1.png":
+        ("modal_dialog", "component_askpass_diagnostic_modal", None),
+    "GD-205-private-stage-2-export--binaryStagePrivateExportActualBothSidesAndStale--sha1.png":
+        ("modal_dialog", "binary_stage2_private_export_modal", None),
+    "GD-205-private-stage-3-export--binaryStagePrivateExportActualBothSidesAndStale--sha1.png":
+        ("modal_dialog", "binary_stage3_private_export_modal", None),
     "GD-095--objectQueryPageActualShellAndSelection--sha1.png":
         ("workbench_wide", "object_query_page", (1600, 900)),
     "GD-095-narrow-full-page--objectQueryPageActualShellAndSelection--sha1.png":
@@ -132,6 +138,9 @@ for _mode,_surface in (("unconfigured","daemon_unconfigured_page"),("listener","
 # GD154 actual local architectural dependency observation only.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-154-dependencies-{_variant}--archWorkbenchActualMaskedSourceAndLateScope--sha1.png"]=(_scope,"arch_dependencies_page",_size)
+# GD193 strict current-state readback, never historical worker or checkout receipt.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-193-current-state-{_variant}--checkoutStateWorkbenchActualCurrentOnly--sha1.png"]=(_scope,"checkout_current_state_page",_size)
 # GD157 actual direct local modules or existing config.lock unknown.
 for _state,_surface in (("mapping","cvs_local_mapping_page"),("locked","cvs_local_config_unknown_page")):
     for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):

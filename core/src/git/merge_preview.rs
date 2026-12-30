@@ -193,6 +193,14 @@ impl Git {
     /// Explicit three-tree simulation. There are no sequencer, index or ref writes.
     pub async fn commit_replay_preview(&self,ctx:&Context,q:&crate::pb::CommitReplayQuery,revert:bool,cancel:Cancel)
         ->Result<crate::pb::CommitReplayPreview>{
+        if q.explicitly_preview_ordered_pair||!q.ordered_commit_oids.is_empty(){
+            if revert||!q.explicitly_preview_ordered_pair||q.ordered_commit_oids.len()!=2||
+                !q.commit_oid.is_empty()||q.mainline_index!=0||!q.mainline_parent_oid.is_empty()||q.explicitly_selected_mainline||
+                !is_oid(&q.head_oid,ctx.oid_len)||q.head_oid!=ctx.repo.head_oid||
+                q.ordered_commit_oids.iter().any(|oid|!is_oid(oid,ctx.oid_len)||oid==&q.head_oid)||
+                q.ordered_commit_oids[0]==q.ordered_commit_oids[1]{return Err(invalid());}
+            return Box::pin(self.ordered_cherry_pair_preview(ctx,q,cancel)).await;
+        }
         if !is_oid(&q.head_oid,ctx.oid_len)||q.head_oid!=ctx.repo.head_oid||!is_oid(&q.commit_oid,ctx.oid_len){return Err(invalid());}
         if q.mainline_index!=0||!q.mainline_parent_oid.is_empty()||q.explicitly_selected_mainline{
             if !revert||!q.explicitly_selected_mainline||q.mainline_index==0||!is_oid(&q.mainline_parent_oid,ctx.oid_len){return Err(invalid());}

@@ -48,3 +48,42 @@ dry-run, same-name collision and corrupted input refusal. Large/binary
 streaming scopes, arbitrary object-list files, atomic multi-file group
 publication, source import/authorization and native package acceptance
 remain outside this bounded slice.
+
+
+## GD139-C: changed selected pack, independent fresh check (source-only)
+
+The existing selected-file observation is a read-only private preflight,
+not an import plan or authorization. The core binds the actual physical
+input, bytes, target object/ref capture and opened physical repository;
+the captured raw HEAD spelling and resolved exact commit must also match
+the opened scope. A fresh input cannot silently substitute a new HEAD or
+same-tip branch after an external change. Old observation mismatch
+returns StaleContext before a native private unpack check. Reopen the
+target explicitly if its HEAD changed. Cancellation, resource, timeout,
+Busy and process errors remain their actual typed failure rather than
+being relabeled as input changes.
+
+For a matching old-observation StaleContext result, the actual desktop
+receipt is retired and a refusal dialog shows only Close (default) or a
+new independently selected check. No old input, observation token,
+consent or retry is prefilled. The new blank form must have a selected
+file and separate explicit read consent; the next private preflight uses
+no expected observation identifier. No import, source mutation, cleanup,
+or execution button is available.
+
+The generated Linux both-format Qt source test
+`selectedPackUnpackStaleRequiresFreshIndependentChoice:sha1/:sha256`
+uses two actual native packs created from distinct fixture commits,
+independently verifies raw pack digests/trailer IDs, changes only the
+first chosen fixture file while its actual receipt is open, invokes its
+actual recheck and observes one typed stale refusal with no candidate
+and no automatic retry. It separately chooses the other actual valid
+pack with fresh consent, requires a distinct actual verified native
+observation and checks exactly three read-only audited requests (two
+verified, one failed stale). Source bytes and both external fixtures
+outside the deliberate test change remain exact. The preexisting
+negative path now closes the actual refusal dialog before finishing.
+The both-format protocol source also checks changed opened HEAD and
+same-tip external branch stale even with fresh input, and explicit
+target reopen before a valid new observation. No new capture scope,
+installed/formal acceptance or native/Qt runtime evidence is claimed.

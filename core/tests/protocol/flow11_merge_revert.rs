@@ -168,7 +168,7 @@ fn flow11_real_merge_candidate_review_and_published_merge_revert_boundary_both_f
         if pinned{
             let Reply::Repository(r)=c.open(dir,true)else{panic!("open later source")};
             let before=snapshot(dir);
-            let query=CommitReplayQuery{tree_id:r.tree_id,head_oid:later.clone(),commit_oid:merge.clone(),mainline_index:1,mainline_parent_oid:target.clone(),explicitly_selected_mainline:true};
+            let query=CommitReplayQuery{tree_id:r.tree_id,head_oid:later.clone(),commit_oid:merge.clone(),mainline_index:1,mainline_parent_oid:target.clone(),explicitly_selected_mainline:true,..Default::default()};
             let result=c.call(Action::RevertPreview(query.clone()));
             let Reply::RevertPreview(v)=result else{panic!("private mainline conflict: {result:?}")};
             assert!(v.native_private_verified);assert_eq!(v.status,MergePreviewStatus::MergePreviewConflict as i32);

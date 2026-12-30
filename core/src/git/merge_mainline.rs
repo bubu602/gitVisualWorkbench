@@ -8,6 +8,8 @@ use crate::pb::{CommitReplayPreview,CommitReplayQuery};
 use crate::pb::{MergeRevertConflictStage,MergePreviewStatus as Status,MergePreviewChange as Change,MergePreviewEntry};
 
 #[cfg(target_os="linux")]
+mod ordered_guard;
+#[cfg(target_os="linux")]
 mod linux {
     use super::*;
     use std::{collections::BTreeSet,io::{Read,Write},os::unix::fs::{OpenOptionsExt,PermissionsExt,MetadataExt}};
@@ -52,18 +54,191 @@ mod linux {
         }
         result.sort_by(|a,b|a.path_key.cmp(&b.path_key).then(a.stage.cmp(&b.stage)));Ok(result)
     }
-    async fn call(g:&Git,dir:&Path,args:&[&str],c:&Cancel,work:bool)->Result<(Option<i32>,Vec<u8>)>{
+    async fn diagnostic(g:&Git,dir:&Path,args:&[&str],c:&Cancel,work:bool)->Result<(Option<i32>,Vec<u8>,Vec<u8>)>{
         let mut av=vec!["-c".into(),"core.hooksPath=/dev/null".into(),"-c".into(),"commit.gpgsign=false".into(),"-c".into(),"rerere.enabled=false".into()];
         if work{av.extend(["--git-dir=.".into(),"--work-tree=review-worktree".into(),"-c".into(),"core.bare=false".into()]);}
         av.extend(args.iter().map(|x|x.to_string()));
         let mut cmd=g.command(Some(dir),&av);
         cmd.env("GIT_EXEC_PATH",dir.join("no-programs")).env("GIT_AUTHOR_NAME","Private Preview").env("GIT_AUTHOR_EMAIL","preview@example.invalid").env("GIT_COMMITTER_NAME","Private Preview").env("GIT_COMMITTER_EMAIL","preview@example.invalid")
             .env("GIT_AUTHOR_DATE","2000-01-01T00:00:00Z").env("GIT_COMMITTER_DATE","2000-01-01T00:00:00Z").env("GIT_EDITOR","false");
-        let (code,out,_)=g.run_child_diagnostic(cmd,None,c.clone(),Duration::from_secs(15),true,Some(dir),OUTPUT_LIMIT,true).await?;
-        Ok((code,out))
+        g.run_child_diagnostic(cmd,None,c.clone(),Duration::from_secs(15),true,Some(dir),OUTPUT_LIMIT,true).await
+    }
+    async fn call(g:&Git,dir:&Path,args:&[&str],c:&Cancel,work:bool)->Result<(Option<i32>,Vec<u8>)>{
+        let (code,out,_)=diagnostic(g,dir,args,c,work).await?;Ok((code,out))
     }
     async fn ok(g:&Git,dir:&Path,args:&[&str],c:&Cancel,work:bool)->Result<Vec<u8>>{
         let (status,raw)=call(g,dir,args,c,work).await?;if status!=Some(0){return Err(failed());}Ok(raw)
+    }
+    struct OrderedNative<'a>{g:&'a Git,dir:&'a Path,pin:&'a super::ordered_guard::PinSeal,seal:&'a super::ordered_guard::PrivateSeal,c:&'a Cancel}
+    impl OrderedNative<'_>{
+        async fn call(&self,args:&[&str],work:bool)->Result<(Option<i32>,Vec<u8>,Vec<u8>)>{
+            self.pin.check(&self.g.exe)?;executable_bytes(&self.g.exe,true)?;self.seal.check(self.dir,work,self.c)?;
+            let (code,out,err)=diagnostic(self.g,self.dir,args,self.c,work).await?;
+            self.pin.check(&self.g.exe)?;self.seal.check(self.dir,work,self.c)?;
+            if code==Some(0)&&!err.is_empty(){return Err(denied());}Ok((code,out,err))
+        }
+        async fn ok(&self,args:&[&str],work:bool)->Result<Vec<u8>>{
+            let (code,out,_)=self.call(args,work).await?;if code!=Some(0){return Err(denied());}Ok(out)
+        }
+    }
+    fn expected_cherry_conflict(raw:&[u8],oid:&str,subject:&[u8])->bool{
+        let Some(raw)=raw.strip_suffix(b"\n")else{return false;};
+        let mut lines=raw.split(|b|*b==b'\n');
+        let Some(line)=lines.next().and_then(|s|s.strip_prefix(b"error: could not apply "))else{return false;};
+        let Some(at)=line.windows(4).position(|s|s==b"... ")else{return false;};
+        let abbrev=&line[..at];
+        if abbrev.len()<7||abbrev.len()>oid.len()||!oid.as_bytes().starts_with(abbrev)||&line[at+4..]!=subject{return false;}
+        // Git's fixed conflict advice can be suppressed; accept only its
+        // exact two-line known no-commit text if present, no other warnings.
+        let hints=lines.collect::<Vec<_>>();
+        hints.is_empty()||hints==[b"hint: after resolving the conflicts, mark the corrected paths".as_slice(),b"hint: with 'git add <paths>' or 'git rm <paths>'".as_slice()]
+    }
+    #[cfg(test)]
+    #[test]
+    fn ordered_conflict_diagnostics_are_exact(){
+        let id="abcdef0123456789abcdef0123456789abcdef01";
+        assert!(expected_cherry_conflict(b"error: could not apply abcdef0... fixture\n",id,b"fixture"));
+        assert!(!expected_cherry_conflict(b"warning: extra\nerror: could not apply abcdef0... fixture\n",id,b"fixture"));
+        assert!(!expected_cherry_conflict(b"error: could not apply abcdef1... fixture\n",id,b"fixture"));
+        assert!(!expected_cherry_conflict(b"error: could not apply abcdef0... other\n",id,b"fixture"));
+    }
+    // Exactly two contiguous ordinary commits in an independent private
+    // copy. Unlike a source sequencer, these candidates are destroyed at
+    // reply time, including the first candidate when the second conflicts.
+    pub(super) async fn ordered_pair(g:&Git,ctx:&Context,q:&CommitReplayQuery,c:Cancel)->Result<CommitReplayPreview>{
+        use crate::pb::OrderedCherryStep;
+        if ctx.repo.bare||q.ordered_commit_oids.len()!=2||!q.explicitly_preview_ordered_pair{return Err(denied());}
+        use super::ordered_guard::{SourceImage,PinSeal,PrivateSeal,strict_config,strict_private_config};
+        if q.tree_id!=ctx.repo.tree_id||q.head_oid!=ctx.repo.head_oid{return Err(stale());}
+        // No original/native Git call in the source directory: physical raw
+        // metadata/objects capture and exact pin precede any private command.
+        let image=SourceImage::capture(ctx,&c)?;
+        let binary=Git::private_git_cache(ctx,None)?;
+        let original=g.exe.canonicalize().map_err(|_|denied())?;
+        let path=binary.path().join("pinned-git");let bytes=executable_bytes(&original,false)?;
+        let mut f=std::fs::OpenOptions::new().create_new(true).write(true).mode(0o500).open(&path).map_err(|_|failed())?;
+        f.write_all(&bytes).and_then(|_|f.sync_all()).map_err(|_|failed())?;drop(f);drop(bytes);
+        let mut native=g.clone();native.exe=path;executable_bytes(&native.exe,true)?;
+        let pin=PinSeal::capture(&native.exe)?;
+        let scratch=Git::private_git_cache(ctx,None)?;let dir=scratch.path();
+        if fs2::available_space(dir).map_err(|_|failed())?<DISK_MIN{return Err(limited());}
+        // Parse only the physically sealed raw bytes, in private cwd, with
+        // includes disabled and strict allowlist. Never load source config.
+        let args=["config","--file","-","--no-includes","--null","--list"].map(str::to_owned);
+        let mut cmd=native.command(Some(dir),&args);cmd.env("GIT_DIR",dir);
+        pin.check(&native.exe)?;
+        let(code,records)=native.run_child(cmd,Some(image.config()?.to_vec()),c.clone(),Duration::from_secs(8),true,None,65536).await?;
+        if code!=Some(0){return Err(denied());}strict_config(&records,&ctx.repo.object_format)?;
+        let fmt=format!("--object-format={}",ctx.repo.object_format);
+        let args=["init","--quiet","--bare","--template=","--ref-format=files","--initial-branch=main",&fmt,"."].map(str::to_owned);
+        pin.check(&native.exe)?;executable_bytes(&native.exe,true)?;
+        let(code,out)=native.run_child(native.command(Some(dir),&args),None,c.clone(),Duration::from_secs(8),true,Some(dir),1024).await?;
+        if code!=Some(0)||!out.is_empty(){return Err(denied());}
+        let seal=PrivateSeal::capture(dir,&c)?;
+        let args=["config","--file","-","--no-includes","--null","--list"].map(str::to_owned);
+        let mut cmd=native.command(Some(dir),&args);cmd.env("GIT_DIR",dir);
+        pin.check(&native.exe)?;executable_bytes(&native.exe,true)?;seal.check(dir,false,&c)?;
+        let(code,records)=native.run_child(cmd,Some(seal.config()?.to_vec()),c.clone(),Duration::from_secs(8),true,Some(dir),65536).await?;
+        if code!=Some(0){return Err(denied());}strict_private_config(&records,&ctx.repo.object_format)?;
+        seal.check(dir,false,&c)?;image.copy_loose(dir,&c)?;
+        if SourceImage::capture(ctx,&c)?!=image{return Err(stale());}
+        let guarded=OrderedNative{g:&native,dir,pin:&pin,seal:&seal,c:&c};
+        let selected=&q.ordered_commit_oids;
+        let mut parents=Vec::with_capacity(2);
+        for oid in selected{
+            if guarded.ok(&["cat-file","-t",oid],false).await?!=b"commit\n"{return Err(denied());}
+            let raw=line(&guarded.ok(&["rev-list","--parents","-n","1",oid],false).await?)?;
+            let ids=raw.split_ascii_whitespace().collect::<Vec<_>>();
+            if ids.len()!=2||ids[0]!=oid.as_str()||!is_oid(ids[1],ctx.oid_len){return Err(denied());}
+            parents.push(ids[1].to_owned());
+        }
+        // A reversible arbitrary ordering is not implied. Require the actual
+        // second selected commit to be the direct child of the first.
+        if parents[1]!=selected[0]{return Err(denied());}
+        let mut total=0u64;let mut all_paths=BTreeSet::new();let mut seen=BTreeSet::new();
+        for oid in [&q.head_oid,&parents[0],&selected[0],&selected[1]]{
+            if !seen.insert(oid){continue;}
+            if guarded.ok(&["cat-file","-t",oid],false).await?!=b"commit\n"{return Err(denied());}
+            let raw=guarded.ok(&["ls-tree","-r","-l","-z",oid,"--"],false).await?;
+            total=total.checked_add(tree_budget(&raw,ctx.oid_len)?).ok_or_else(limited)?;
+            if total>INPUT_MAX{return Err(limited());}all_paths.extend(tree_paths(&raw)?);
+        }
+        if all_paths.len()>200||all_paths.iter().map(|v|v.to_ascii_lowercase()).collect::<BTreeSet<_>>().len()!=all_paths.len(){return Err(denied());}
+        let zero="0".repeat(ctx.oid_len);
+        guarded.ok(&["update-ref","--no-deref","HEAD",&q.head_oid,&zero],false).await?;
+        // No source alternate or selected source config is interpreted. A
+        // bounded monitored native fsck checks the independent copied object
+        // identities before any private checkout or generated object. Refuse
+        // unexpected output or warnings rather than deeming them verified.
+        let (fsck,out,err)=guarded.call(&["fsck","--strict","--full","--no-reflogs","--no-dangling","--no-progress",&q.head_oid,&selected[0],&selected[1]],false).await?;
+        if fsck!=Some(0)||!out.is_empty()||!err.is_empty(){return Err(denied());}
+        std::fs::create_dir(dir.join("review-worktree")).map_err(|_|failed())?;
+        guarded.ok(&["read-tree","--reset","-u",&q.head_oid],true).await?;
+        let mut input=q.head_oid.clone();let mut rows=Vec::with_capacity(2);
+        for (index,(oid,parent)) in selected.iter().zip(parents.iter()).enumerate(){
+            let base=format!("--merge-base={parent}");
+            let (expected_code,raw,merge_err)=guarded.call(&["merge-tree","--write-tree","--no-messages","-z",&base,&input,oid],false).await?;
+            if !matches!(expected_code,Some(0)|Some(1))||!merge_err.is_empty(){return Err(denied());}
+            let split=raw.iter().position(|b|*b==0).ok_or_else(failed)?;
+            let expected_tree=std::str::from_utf8(&raw[..split]).map_err(|_|failed())?.to_owned();
+            if !is_oid(&expected_tree,ctx.oid_len){return Err(denied());}
+            let expected=stages(&raw[split+1..],ctx.oid_len)?;
+            if (expected_code==Some(0))!=expected.is_empty(){return Err(denied());}
+            // Do not manufacture a second-row result when the first cannot
+            // complete. This narrow prerequisite only models a completed
+            // first private candidate and clean/conflicted second item.
+            if index==0&&expected_code!=Some(0){return Err(denied());}
+            if line(&guarded.ok(&["rev-parse","HEAD"],false).await?)?!=input{return Err(denied());}
+            let subject=guarded.ok(&["show","-s","--no-show-signature","--no-notes","--format=%s",oid],false).await?;
+            let subject=subject.strip_suffix(b"\n").ok_or_else(denied)?;
+            if subject.is_empty()||subject.len()>256||!subject.iter().all(|b|matches!(*b,32..=126)){return Err(denied());}
+            let (code,_,cherry_err)=guarded.call(&["-c","advice.resolveConflict=false","cherry-pick","--no-commit","--no-rerere-autoupdate",oid],true).await?;
+            if code==Some(1)&&!expected_cherry_conflict(&cherry_err,oid,subject){return Err(denied());}
+            if code!=expected_code||line(&guarded.ok(&["rev-parse","HEAD"],false).await?)?!=input{return Err(denied());}
+            let actual=stages(&guarded.ok(&["ls-files","-u","-z"],true).await?,ctx.oid_len)?;
+            if actual!=expected{return Err(denied());}
+            let mut row=OrderedCherryStep{original_oid:oid.clone(),original_parent_oid:parent.clone(),input_commit_oid:input.clone(),..Default::default()};
+            if code==Some(1){
+                let paths=actual.iter().map(|s|s.path_key.clone()).collect::<BTreeSet<_>>();
+                if paths.is_empty()||paths.len()>200||paths.iter().any(|p|!all_paths.contains(p)){return Err(denied());}
+                row.status=Status::MergePreviewConflict as i32;
+                row.entries=paths.into_iter().map(|p|MergePreviewEntry{display_path:path_display(&p),path_key:p,kind:Change::MergeChangeConflict as i32}).collect();
+                row.conflict_stages=actual;
+            }else{
+                let tree=line(&guarded.ok(&["write-tree"],true).await?)?;
+                if tree!=expected_tree{return Err(denied());}
+                let raw=guarded.ok(&["ls-tree","-r","-l","-z",&tree,"--"],false).await?;
+                total=total.checked_add(tree_budget(&raw,ctx.oid_len)?).ok_or_else(limited)?;
+                if total>INPUT_MAX||tree_paths(&raw)?.iter().any(|p|!all_paths.contains(p)){return Err(denied());}
+                let changes=guarded.ok(&["diff-tree","--no-commit-id","--name-status","-r","-z","--no-renames","--no-textconv","--no-ext-diff",&input,&tree,"--"],false).await?;
+                let (entries,count)=parse_changes(&changes)?;
+                if count==0||count>200||entries.iter().any(|p|!all_paths.contains(&p.path_key)){return Err(denied());}
+                let message=format!("Private ordered cherry candidate {} of 2: {} (source parent {})",index+1,oid,parent);
+                let candidate=line(&guarded.ok(&["commit-tree",&tree,"-p",&input,"-m",&message],false).await?)?;
+                if !is_oid(&candidate,ctx.oid_len)||candidate==*oid||candidate==input||
+                    line(&guarded.ok(&["rev-list","--parents","-n","1",&candidate],false).await?)?!=format!("{candidate} {input}")||
+                    line(&guarded.ok(&["rev-parse",&format!("{candidate}^{{tree}}")],false).await?)?!=tree{return Err(denied());}
+                let commit=guarded.ok(&["cat-file","commit",&candidate],false).await?;
+                let body=commit.windows(2).position(|s|s==b"\n\n").ok_or_else(failed)?;
+                if &commit[body+2..]!=format!("{message}\n").as_bytes(){return Err(denied());}
+                // CAS only the detached HEAD of this independent cache. The
+                // first candidate becomes the exact input of the second step.
+                guarded.ok(&["update-ref","--no-deref","HEAD",&candidate,&input],false).await?;
+                if line(&guarded.ok(&["rev-parse","HEAD"],false).await?)?!=candidate{return Err(denied());}
+                row.status=Status::MergePreviewClean as i32;row.entries=entries;row.private_tree_oid=tree;
+                row.private_commit_oid=candidate.clone();input=candidate;
+            }
+            rows.push(row);scratch_budget(&dir.join("objects"))?;
+        }
+        // Actual private HEAD still names the completed first candidate on a
+        // second conflict, otherwise the second. No resume ticket or durable
+        // source result survives the independent cache.
+        if rows.len()!=2||rows[0].private_commit_oid.is_empty()||
+            rows[1].input_commit_oid!=rows[0].private_commit_oid||
+            line(&guarded.ok(&["rev-parse","HEAD"],false).await?)?!=input{return Err(denied());}
+        pin.check(&native.exe)?;executable_bytes(&native.exe,true)?;seal.check(dir,true,&c)?;
+        if SourceImage::capture(ctx,&c)?!=image{return Err(stale());}
+        Ok(CommitReplayPreview{tree_id:q.tree_id.clone(),head_oid:q.head_oid.clone(),ordered_steps:rows,ordered_private_preview_verified:true,..Default::default()})
     }
     pub(super) async fn run(g:&Git,ctx:&Context,q:&CommitReplayQuery,c:Cancel)->Result<CommitReplayPreview>{
         if ctx.repo.bare||q.mainline_index>2||q.mainline_index==0||!q.explicitly_selected_mainline{return Err(denied());}
@@ -140,6 +315,13 @@ mod linux {
     }
 }
 impl Git{
+    pub(super) async fn ordered_cherry_pair_preview(&self,ctx:&Context,q:&CommitReplayQuery,c:Cancel)->Result<CommitReplayPreview>{
+        #[cfg(target_os="linux")]{
+            tokio::time::timeout(Duration::from_secs(75),Box::pin(linux::ordered_pair(self,ctx,q,c))).await
+                .map_err(|_|failure(ErrorCode::ResourceLimit,"双项私有预演超时；未生成执行凭据"))?
+        }
+        #[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(failure(ErrorCode::Unsupported,"当前平台尚未验证双项隔离预演；未执行"))}
+    }
     pub(super) async fn explicit_mainline_revert(&self,ctx:&Context,q:&CommitReplayQuery,c:Cancel)->Result<CommitReplayPreview>{
         #[cfg(target_os="linux")]{Box::pin(linux::run(self,ctx,q,c)).await}
         #[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(failure(ErrorCode::Unsupported,"当前平台尚未验证隔离合并还原；未执行"))}

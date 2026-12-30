@@ -27,6 +27,18 @@ pub(super) struct Roots{
     pub(super) head:Option<String>,
     pub(super) effective:BTreeMap<String,(String,bool,bool,bool)>,
 }
+impl Roots{
+    // Compare the captured raw HEAD spelling (allow the existing parser's
+    // optional final LF) and resolved exact commit against the opened scope.
+    // No source Git invocation or independent reader is introduced.
+    pub(super) fn matches_opened_head(&self,ctx:&Context)->bool{
+        let resolved=self.head.as_deref().unwrap_or_default();
+        if resolved!=ctx.repo.head_oid.as_str(){return false;}
+        let raw=if ctx.head_ref_raw.is_empty(){if resolved.is_empty(){return false;}resolved.to_owned()}else{format!("ref: {}",ctx.head_ref_raw)};
+        let a:[u8;32]=Sha256::digest(raw.as_bytes()).into();let b:[u8;32]=Sha256::digest(format!("{raw}\n").as_bytes()).into();
+        self.observed.get("HEAD").is_some_and(|v|v==&a||v==&b)
+    }
+}
 fn parse_oid(raw:&str,len:usize)->Result<String>{
     if !hex(raw,len)||raw.bytes().all(|b|b==b'0'){return Err(unsupported());}
     Ok(raw.into())

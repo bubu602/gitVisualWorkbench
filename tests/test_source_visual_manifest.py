@@ -420,6 +420,46 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-160--gitkWorkbenchActualFixedFallbackAndCancel--sha1.png","workbench_wide","gitk_fixed_file_history_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_askpass_diagnostic_only_modal_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);p,q,data=self.scope_fixture(d,"GD-197-passive-credential-diagnostic--internalAskpassDiagnosticActualCredentialConfigAndAudit--sha1.png","modal_dialog","component_askpass_diagnostic_modal",(1040,610),(1040,610))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");cover=out["source_capture_scope_coverage"];self.assertEqual(cover["modal_dialog"]["captured_page_ids"],["GD-197"]);self.assertEqual(cover["workbench_both_viewports"]["captured_page_ids"],[]);self.assertFalse(out["release_eligible"])
+            for field,value in (("scope","workbench_wide"),("surface","arch_dependencies_page"),("candidate","f"*64)):
+                q.write_text(json.dumps(dict(data,**{field:value})))
+                with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-197--internalAskpassDiagnosticActualCredentialConfigAndAudit--sha1.png","modal_dialog","component_askpass_diagnostic_modal")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_checkout_current_state_only_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-193-current-state-{variant}--checkoutStateWorkbenchActualCurrentOnly--sha1.png",kind,"checkout_current_state_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-193"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","arch_dependencies_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-193--checkoutStateWorkbenchActualCurrentOnly--sha1.png","workbench_wide","checkout_current_state_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_binary_conflict_private_stage_export_modal_only(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for stage in (2,3):
+                fixtures.append(self.scope_fixture(d,f"GD-205-private-stage-{stage}-export--binaryStagePrivateExportActualBothSidesAndStale--sha1.png","modal_dialog",f"binary_stage{stage}_private_export_modal",(890,520),(890,520)))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");coverage=out["source_capture_scope_coverage"];self.assertEqual(coverage["modal_dialog"]["captured_page_ids"],["GD-205"]);self.assertEqual(coverage["workbench_both_viewports"]["captured_page_ids"],[]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                other="binary_stage3_private_export_modal" if data["surface"]=="binary_stage2_private_export_modal" else "binary_stage2_private_export_modal"
+                for field,value in (("scope","workbench_wide"),("surface",other),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-205-private-stage-1-export--binaryStagePrivateExportActualBothSidesAndStale--sha1.png","modal_dialog","binary_stage2_private_export_modal")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_arch_dependencies_workbench_exact_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
