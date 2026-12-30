@@ -204,7 +204,7 @@ fn hunk_ranges(line: &[u8]) -> Result<((usize, usize), (usize, usize)), Error> {
 fn contains_ascii_case(bytes: &[u8], needle: &[u8]) -> bool {
     bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
-fn sensitive_line(bytes: &[u8]) -> bool {
+pub(crate) fn sensitive_line(bytes: &[u8]) -> bool {
     // Conservative hints, not a complete secret detector. Mask the complete
     // row before truncating; a secret beyond the display limit must not leak.
     if [b"password".as_slice(), b"passwd", b"secret", b"token", b"authorization",
@@ -410,12 +410,10 @@ const RAW_DIFF_MAX_CELLS: usize = 1_000_000;
 const RAW_DIFF_MAX_COMPARED_BYTES: usize = 32 * 1024 * 1024;
 const RAW_PREVIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-impl RawPreview {
-    pub(crate) fn from_bytes(
-        before: &[u8],
-        after: &[u8],
-        mut canceled: impl FnMut() -> bool,
-    ) -> Result<Self, Error> {
+// A single deterministic partition powers both the vetted worktree display
+// and raw-byte selected-stage candidate. IDs cannot be reinterpreted by a
+// second diff implementation or by display text.
+fn raw_hunks(before:&[u8],after:&[u8],mut canceled:impl FnMut()->bool)->Result<(Vec<Hunk>,usize),Error>{
         if canceled() {
             return Err(Error::Canceled);
         }
@@ -469,10 +467,7 @@ impl RawPreview {
         if edit_count > EDITS_MAX || row_bytes > RAW_PREVIEW_MAX_BYTES {
             return Err(Error::Limit);
         }
-        let mask_all = contains_ascii_case(before, b"private key") ||
-            contains_ascii_case(after, b"private key");
-        let mut rows = Vec::with_capacity(edit_count);
-        let mut budget = RAW_PREVIEW_MAX_BYTES - row_bytes;
+        let mut hunks=Vec::new();
         let (mut i, mut j, mut hunk) = (0, 0, 0);
         while i < a.len() || j < b.len() {
             if canceled() {
@@ -508,8 +503,9 @@ impl RawPreview {
             let removed = &a[start_i..i];
             let added = &b[start_j..j];
             let whitespace_only = whitespace_equivalent(removed, added);
+            let mut edits=Vec::with_capacity(removed.len()+added.len());
             for (side, start, lines) in [(Side::Remove, start_i, removed), (Side::Add, start_j, added)] {
-                for (ordinal, line) in lines.iter().enumerate() {
+                for (ordinal, _) in lines.iter().enumerate() {
                     if canceled() {
                         return Err(Error::Canceled);
                     }
@@ -517,19 +513,51 @@ impl RawPreview {
                         id: EditId { hunk, side, ordinal: ordinal as u32 },
                         line: prefix + start + ordinal,
                     };
-                    let row = display_row(line, mask_all, &edit, whitespace_only);
-                    let text_bytes = row.display_text.as_ref().map_or(0, String::capacity);
-                    budget = budget.checked_sub(text_bytes).ok_or(Error::Limit)?;
-                    rows.push(row);
+                    edits.push(edit);
                 }
             }
+            hunks.push(Hunk{old_start:prefix+start_i,old_end:prefix+i,edits,whitespace_only});
             hunk += 1;
         }
-        if canceled() {
-            return Err(Error::Canceled);
+        if canceled(){return Err(Error::Canceled);}
+        Ok((hunks,edit_count))
+}
+
+impl Snapshot{
+    /// Byte-exact stage/unstage candidate from the same partition as the
+    /// worktree preview. No caller patch or rendered text. Source eligibility,
+    /// independent backup, confirmation and locked publication remain separate.
+    pub fn from_raw(binding:Binding,old:Blob,new:Blob,canceled:impl FnMut()->bool)->Result<Self,Error>{
+        if !binding_valid(&binding)||binding.intent==Intent::ReadOnly{return Err(Error::Unsupported);}
+        if old==new{return Err(Error::NoChange);}
+        if let (Some(a),Some(b))=(old.mode(),new.mode()){if a!=b{return Err(Error::Unsupported);}}
+        blob_lines(&old)?;blob_lines(&new)?;
+        if old.bytes()==new.bytes(){return Err(Error::Unsupported);}
+        let (hunks,edits)=raw_hunks(old.bytes(),new.bytes(),canceled)?;
+        let mask_all=contains_ascii_case(old.bytes(),b"private key")||contains_ascii_case(new.bytes(),b"private key");
+        Ok(Self{binding,old,new,hunks,edits,mask_all})
+    }
+}
+
+impl RawPreview {
+    pub(crate) fn from_bytes(before:&[u8],after:&[u8],mut canceled:impl FnMut()->bool)->Result<Self,Error>{
+        let (hunks,edit_count)=raw_hunks(before,after,&mut canceled)?;
+        let a=lines(before,BLOB_MAX,LINES_MAX)?;let b=lines(after,BLOB_MAX,LINES_MAX)?;
+        let mask_all=contains_ascii_case(before,b"private key")||contains_ascii_case(after,b"private key");
+        let mut rows=Vec::with_capacity(edit_count);
+        let mut budget=RAW_PREVIEW_MAX_BYTES-edit_count*std::mem::size_of::<PreviewLine>();
+        for h in hunks{
+            for edit in h.edits{
+                if canceled(){return Err(Error::Canceled);}
+                let line=match edit.id.side{Side::Remove=>a[edit.line],Side::Add=>b[edit.line]};
+                let row=display_row(line,mask_all,&edit,h.whitespace_only);
+                budget=budget.checked_sub(row.display_text.as_ref().map_or(0,String::capacity)).ok_or(Error::Limit)?;
+                rows.push(row);
+            }
         }
-        debug_assert_eq!(rows.len(), edit_count);
-        Ok(Self { rows })
+        if canceled(){return Err(Error::Canceled);}
+        debug_assert_eq!(rows.len(),edit_count);
+        Ok(Self{rows})
     }
 
     pub(crate) fn len(&self) -> usize { self.rows.len() }

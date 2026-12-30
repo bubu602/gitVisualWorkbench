@@ -23,6 +23,8 @@ pub struct WorkspaceRead {
     generation: Option<u64>,
     #[cfg(unix)]
     active: Option<FlowSelection>,
+    #[cfg(unix)]
+    completed: Option<FlowSelection>,
 }
 
 impl WorkspaceRead {
@@ -38,6 +40,8 @@ impl WorkspaceRead {
             generation: self.generation.max(Some(selection_id)),
             #[cfg(unix)]
             active: None,
+            #[cfg(unix)]
+            completed: None,
         }
     }
 }
@@ -228,7 +232,7 @@ impl Git {
                     request_id, identity: cap.identity, tree_id: list.tree_id.clone(),
                     snapshot: list.staged_snapshot_id.clone(), keys,
                 }),
-                generation: None, active: None,
+                generation: None, active: None, completed:None,
             })
         });
         #[cfg(not(unix))]
@@ -272,7 +276,7 @@ impl Git {
         }
         let mut flow = WorktreePreviewFlow {
             git: self, ctx, approved_home: &source.home,
-            generation: state.generation, active: state.active.take(),
+            generation: state.generation, active: state.active.take(),completed:state.completed.take(),
         };
         let page = if request.offset == 0 {
             Box::pin(flow.select(&request, Some(&source.layout), cancel.clone())).await?
@@ -286,7 +290,7 @@ impl Git {
         if accepted.identity != preview_context_identity(ctx)? { return Err(stale_worktree_preview()); }
         if *cancel.borrow() { return Err(canceled()); }
         state.generation = flow.generation;
-        state.active = flow.active;
+        state.active = flow.active;state.completed=flow.completed;
         let reply = WorktreePreview {
             disposition: page.disposition as i32,
             selection: Some(q), next_offset: page.next_offset as u32, total_rows: page.total_rows as u32,
@@ -295,4 +299,77 @@ impl Git {
         if reply.encoded_len() > crate::framing::MAX_FRAME - 64 { return Err(limited()); }
         Ok((reply, state))
     }
+}
+
+impl Git{
+    #[cfg(not(unix))]
+    pub async fn stage_candidate(&self,_:&Context,_:Option<WorkspaceRead>,_:crate::pb::StageCandidateQuery,_:Cancel)->Result<crate::pb::StageCandidate>{Err(unavailable())}
+    #[cfg(unix)]
+    pub async fn stage_candidate(&self,ctx:&Context,state:Option<WorkspaceRead>,q:crate::pb::StageCandidateQuery,cancel:Cancel)->Result<crate::pb::StageCandidate>{
+        use crate::selection::{Binding,Blob,EditId,Intent,Side,Snapshot};
+        use crate::worktree_capture::Body;
+        // Reject before reading a worktree on every unregistered installation.
+        let source=self.worktree_source.as_ref().ok_or_else(unavailable)?;
+        let mut state=state.ok_or_else(stale_worktree_preview)?;
+        let selected=q.selection.as_ref().ok_or_else(invalid)?;
+        let completed=state.completed.take().ok_or_else(stale_worktree_preview)?;
+        let accepted=&state.inventory;
+        if selected.tree_id!=ctx.repo.tree_id||q.tree_id!=selected.tree_id||selected.tree_id!=accepted.tree_id||
+            selected.staged_snapshot_id!=accepted.snapshot||selected.inventory_request_id!=accepted.request_id||
+            selected.selection_id==0||state.generation!=Some(selected.selection_id)||selected.offset!=0||
+            selected.limit as usize!=completed.limit||selected.path_key!=completed.key||selected.staged_snapshot_id!=completed.snapshot_id||
+            !accepted.keys.contains(&selected.path_key)||accepted.identity!=preview_context_identity(ctx)?||
+            q.total_rows as usize!=completed.next_offset||q.selected.is_empty()||q.selected.len()>completed.next_offset{
+            return Err(stale_worktree_preview());
+        }
+        let request=WorktreePreviewRequest{tree_id:&selected.tree_id,staged_snapshot_id:&selected.staged_snapshot_id,key:&selected.path_key,
+            generation:selected.selection_id,offset:0,limit:selected.limit as usize};
+        let (preview,sources)=completed.session.active.ok_or_else(stale_worktree_preview)?;
+        let active=preview.active.ok_or_else(stale_worktree_preview)?;
+        active.check(ctx,&request,&cancel)?;
+        self.recheck_preview_ambient(sources.clone(),&source.layout,cancel.clone()).await?;
+        let (cap,comparison)=Box::pin(self.worktree_page_pair(ctx,&request,cancel.clone())).await?;
+        let RawWorktreeComparison::Text(pair)=comparison else{return Err(stale_worktree_preview());};
+        if pair.seal()!=active.seal||pair.mode!=RawModeEvidence::VerifiedUnix{return Err(stale_worktree_preview());}
+        let binding=Binding{repository:ctx.repo.tree_id.clone(),snapshot:selected.staged_snapshot_id.clone(),generation:selected.selection_id,path_key:selected.path_key.clone(),intent:Intent::Stage};
+        let edits=q.selected.iter().map(|e|EditId{hunk:e.hunk,side:if e.added{Side::Add}else{Side::Remove},ordinal:e.ordinal}).collect::<Vec<_>>();
+        let compute=cancel.clone();let expected_rows=q.total_rows as usize;
+        let (pair,mode,bytes)=tokio::task::spawn_blocking(move||{
+            let Blob::Regular{mode,..}=&pair.candidate.index_blob else{return Err(unsupported());};
+            let Body::Regular{bytes,..}=&pair.live.body else{return Err(unsupported());};
+            let old=pair.candidate.index_blob.clone();let live=Blob::Regular{mode:*mode,bytes:bytes.clone()};
+            let snap=Snapshot::from_raw(binding.clone(),old.clone(),live.clone(),||*compute.borrow()).map_err(stage_error)?;
+            if snap.edit_ids().count()!=expected_rows{return Err(stale_worktree_preview());}
+            let plan=snap.plan(&binding,&old,&live,&edits).map_err(stage_error)?;
+            let Blob::Regular{mode,bytes}=plan.result else{return Err(unsupported());};
+            pair.candidate.config.0.recheck(&compute)?;
+            Ok::<_,Failure>((pair,mode,bytes))
+        }).await.map_err(|_|failed())??;
+        let result_bytes=bytes.len() as u32;let result_lines=bytes.split_inclusive(|b|*b==b'\n').count() as u32;
+        let (sensitive_line_hints,more_line_hints)=crate::commit_review::sensitive_locations(&bytes);
+        let (code,raw)=self.run_input(Some(cap.scratch.path()),&["hash-object".into(),"--stdin".into()],Some(bytes),cancel.clone()).await?;
+        let candidate_oid=line(&raw)?;if code!=Some(0)||!is_oid(&candidate_oid,ctx.oid_len){return Err(failed());}
+        Self::verify_private_index_copy(&cap,&cancel).await?;
+        self.verify_staged_capture(ctx,&cap,&cancel).await?;
+        let check=cancel.clone();
+        tokio::task::spawn_blocking(move||{
+            pair.reader.require_bound_identity(pair.candidate.identity)?;
+            pair.reader.recheck(&pair.candidate.key,&pair.live,&check)?;
+            pair.candidate.attributes.recheck(&check)?;
+            pair.candidate.config.0.recheck(&check)
+        }).await.map_err(|_|failed())??;
+        self.recheck_preview_ambient(sources,&source.layout,cancel.clone()).await?;
+        active.check(ctx,&request,&cancel)?;
+        if accepted.identity!=preview_context_identity(ctx)?{return Err(stale_worktree_preview());}
+        let unselected_edits=q.total_rows-q.selected.len() as u32;
+        Ok(crate::pb::StageCandidate{selection:Some(q),candidate_oid,result_mode:mode,result_bytes,result_lines,
+            unselected_edits,sensitive_line_hints,more_line_hints,execution_allowed:false})
+    }
+}
+#[cfg(unix)]
+fn stage_error(e:crate::selection::Error)->Failure{
+    use crate::selection::Error as E;
+    match e{E::Canceled=>canceled(),E::Limit=>limited(),E::Stale=>stale_worktree_preview(),
+        E::NoChange|E::InvalidSelection=>failure(ErrorCode::InvalidRequest,"选区无效或没有变化，请重新选择"),
+        _=>failure(ErrorCode::Unsupported,"选区不能组成受支持的字节精确候选，不会回退到整文件暂存")}
 }

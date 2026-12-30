@@ -31,7 +31,7 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
       check_(new QPushButton(tr("检查所选文件"), this)), openStaged_(new QPushButton(tr("查看已暂存差异"), this)),
       expiry_(new QTimer(this)), diff_(new QTableView(this)),
       openTracked_(new QPushButton(tr("预览所选文件"), this)), file_(new QLabel(this)), status_(new QLabel(this)), next_(new QPushButton(tr("加载下一批"), this)),
-      cancel_(new QPushButton(tr("取消预览"), this)) {
+      stageRows_(new QPushButton(tr("复核选中行（不暂存）"),this)),stageHunk_(new QPushButton(tr("复核当前块（不暂存）"),this)),cancel_(new QPushButton(tr("取消预览"), this)) {
     auto *layout = new QVBoxLayout(this);
     auto *tracked = new QHBoxLayout;
     trackedFiles_->setObjectName("worktreeTrackedFiles");
@@ -135,6 +135,9 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     diff_->setObjectName("worktreeDiff");
     diff_->setAccessibleName(tr("未暂存差异"));
     diff_->setModel(&model_);
+    diff_->setSelectionMode(QAbstractItemView::ExtendedSelection);diff_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    connect(diff_->selectionModel(),&QItemSelectionModel::selectionChanged,this,[this]{refreshControls();});
+    connect(diff_->selectionModel(),&QItemSelectionModel::currentChanged,this,[this]{refreshControls();});
     diff_->setTabKeyNavigation(false);
     diff_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     diff_->verticalHeader()->hide();
@@ -149,6 +152,11 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     paging->addStretch();
     cancel_->setObjectName("worktreePreviewCancel");
     next_->setObjectName("worktreePreviewNext");
+    stageRows_->setObjectName("stageCandidateRows");stageHunk_->setObjectName("stageCandidateHunk");
+    paging->addWidget(stageRows_);paging->addWidget(stageHunk_);
+    stageRows_->hide();stageHunk_->hide();
+    connect(stageRows_,&QPushButton::clicked,this,[this]{requestStage(false);});
+    connect(stageHunk_,&QPushButton::clicked,this,[this]{requestStage(true);});
     paging->addWidget(cancel_);
     paging->addWidget(next_);
     layout->addLayout(paging);
@@ -164,7 +172,7 @@ WorktreePreviewPane::WorktreePreviewPane(QWidget *parent)
     setFocusProxy(filter_);
     QWidget *previous = filter_;
     for (auto *widget : std::initializer_list<QWidget *>{group_, untrackedOnly_, trackedFiles_,
-             selectAll_, clear_, openStaged_, check_, openTracked_, details_, diff_, cancel_, next_}) {
+             selectAll_, clear_, openStaged_, check_, openTracked_, details_, diff_, stageRows_,stageHunk_,cancel_, next_}) {
         widget->setFocusPolicy(Qt::StrongFocus);
         setTabOrder(previous, widget);
         previous = widget;
@@ -246,6 +254,7 @@ bool validPathKey(const QByteArray &key) {
 }
 
 void WorktreePreviewPane::clearTrackedFiles() {
+    stageRequest_={};stagePending_=false;stageConsumed_=false;
     const QSignalBlocker blocker(trackedFiles_->selectionModel());
     const QSignalBlocker filterBlock(filter_), toggle(untrackedOnly_), groups(group_);
     expiry_->stop();
@@ -399,9 +408,42 @@ void WorktreePreviewPane::refreshControls() {
     openTracked_->setEnabled(trackedRequest_ && selection_ && selectedKeys_.size() == 1 && idle && !request_);
     check_->setEnabled(batchRequest_ && idle && !selectedKeys_.isEmpty() &&
         selectedKeys_.size() <= batchLimit_ && !restrictedCount_);
+    stageRows_->setVisible(bool(stageRequest_));stageHunk_->setVisible(bool(stageRequest_));
+    const bool stage=stageRequest_&&idle&&selection_&&model_.complete()&&!stagePending_&&!stageConsumed_;
+    stageRows_->setEnabled(stage&&!stageEdits().isEmpty());
+    stageHunk_->setEnabled(stage&&model_.edit(diff_->currentIndex()).has_value());
     refreshCounts();
 }
-
+void WorktreePreviewPane::setStageRequest(StageRequest r){stageRequest_=std::move(r);refreshControls();}
+QVector<WorktreePreviewModel::Edit> WorktreePreviewPane::stageEdits() const{
+    QVector<WorktreePreviewModel::Edit> result;
+    if(!model_.complete()||!diff_->selectionModel())return result;
+    auto rows=diff_->selectionModel()->selectedRows();
+    std::sort(rows.begin(),rows.end(),[](const auto&a,const auto&b){return a.row()<b.row();});
+    for(const auto &row:rows){auto edit=model_.edit(row);if(!edit||result.contains(*edit))return {};result.append(*edit);}
+    return result;
+}
+void WorktreePreviewPane::requestStage(bool hunk){
+    if(!stageRequest_||!selection_||waiting_||stagePending_||stageConsumed_||!model_.complete())return;
+    if(hunk){
+        const auto anchor=model_.edit(diff_->currentIndex());if(!anchor)return;
+        QItemSelection selection;
+        for(int row=0;row<model_.rowCount();++row){const auto e=model_.edit(model_.index(row,0));if(e&&e->hunk==anchor->hunk)selection.select(model_.index(row,0),model_.index(row,2));}
+        diff_->selectionModel()->select(selection,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+    }
+    const auto edits=stageEdits();if(edits.isEmpty())return;
+    stagePending_=true;refreshControls();status_->setText(tr("正在重新核对原始字节和选区，未执行暂存。"));
+    const auto action=stageRequest_;action(*selection_,generation_,model_.rowCount(),edits);
+}
+bool WorktreePreviewPane::stageGenerationMatches(const Selection &s,quint64 g) const{
+    return stagePending_&&generation_==g&&selection_&&selection_->treeId==s.treeId&&selection_->stagedSnapshotId==s.stagedSnapshotId&&selection_->pathKey==s.pathKey;
+}
+bool WorktreePreviewPane::stageMatches(const Selection &s,quint64 g,const QVector<WorktreePreviewModel::Edit>&edits) const{
+    return stageGenerationMatches(s,g)&&stageEdits()==edits;
+}
+void WorktreePreviewPane::finishStageReview(const QString &message){
+    stagePending_=false;stageConsumed_=true;status_->setText(message);refreshControls();
+}
 void WorktreePreviewPane::chooseTrackedFile() {
     auto indices = trackedFiles_->selectionModel()->selectedRows();
     std::sort(indices.begin(), indices.end(), [](const QModelIndex &a, const QModelIndex &b) {
@@ -629,6 +671,7 @@ bool WorktreePreviewPane::select(Selection selection, const QString &displayPath
 }
 
 bool WorktreePreviewPane::start(Request request, Cancel cancel) {
+    stagePending_=false;stageConsumed_=false;
     if (!selection_ || !request || !cancel || generation_ == std::numeric_limits<quint64>::max())
         return false;
     const auto selection = *selection_;
@@ -713,7 +756,7 @@ void WorktreePreviewPane::receive(WorktreePreviewModel::Page page) {
     else trackedModel_->observe({{selection_->pathKey, disposition}});
     refreshObservedRows();
     if (!selection_ || generation != generation_) return;
-    status_->setText(description);
+    status_->setText(description);refreshControls();
 }
 
 void WorktreePreviewPane::fail(quint64 generation, int offset, Error error) {
@@ -731,7 +774,7 @@ void WorktreePreviewPane::fail(quint64 generation, int offset, Error error) {
 void WorktreePreviewPane::retire(const QString &message) {
     auto cancel = std::exchange(cancelRequest_, {});
     request_ = {};
-    waiting_ = false;
+    waiting_ = false;stagePending_=false;stageConsumed_=false;
     batchKeys_.clear();
     model_.retire(generation_);
     trackedModel_->pending({});

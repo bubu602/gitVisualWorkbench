@@ -28,7 +28,7 @@ fn check_cancel(cancel:&Cancel)->Result<()> {
     if *cancel.borrow(){Err(git::failure(ErrorCode::Canceled,"查询已取消"))}else{Ok(())}
 }
 fn id(m:&Metadata)->Identity {(CapMetadataExt::dev(m),CapMetadataExt::ino(m))}
-fn plain(m:&fs::Metadata)->bool {
+pub(crate) fn plain(m:&fs::Metadata)->bool {
     if m.file_type().is_symlink(){return false;}
     #[cfg(windows)]
     {
@@ -47,7 +47,7 @@ fn same(a:&Metadata,b:&Metadata,root:Identity)->bool {
 // Linux same-device bind mounts must not be mistaken for ordinary children.
 // A missing mount ID is unsupported, never a fallback to device alone.
 #[cfg(target_os="linux")]
-fn mount_id(file:&fs::File)->Result<u64>{
+pub(crate) fn mount_id(file:&fs::File)->Result<u64>{
     use std::os::fd::AsRawFd;
     let mut data=std::mem::MaybeUninit::<libc::statx>::zeroed();
     let rc=unsafe{libc::statx(file.as_raw_fd(),b"\0".as_ptr().cast(),libc::AT_EMPTY_PATH|libc::AT_STATX_SYNC_AS_STAT,
@@ -58,8 +58,8 @@ fn mount_id(file:&fs::File)->Result<u64>{
     Ok(data.stx_mnt_id)
 }
 #[cfg(not(target_os="linux"))]
-fn mount_id(_file:&fs::File)->Result<u64>{Ok(0)}
-fn dir_mount(dir:&Dir)->Result<u64>{mount_id(&dir.try_clone().map_err(|_|failed())?.into_std_file())}
+pub(crate) fn mount_id(_file:&fs::File)->Result<u64>{Ok(0)}
+pub(crate) fn dir_mount(dir:&Dir)->Result<u64>{mount_id(&dir.try_clone().map_err(|_|failed())?.into_std_file())}
 /// Verify a no-follow-opened metadata file stays within one volume/mount.
 pub(crate) fn same_volume_regular_file(parent:&Dir,file:&cap_std::fs::File)->Result<()>{
     let p=parent.dir_metadata().map_err(|_|failed())?;
@@ -109,7 +109,7 @@ fn exact_name(dir:&Dir,name:&OsStr,scan:&mut usize,cancel:&Cancel)->Result<bool>
     }
     Ok(false)
 }
-fn open_root(path:&Path)->Result<Dir>{
+pub(crate) fn open_root(path:&Path)->Result<Dir>{
     if !path.is_absolute()||path.canonicalize().map_err(|_|stale())?!=path{return Err(stale());}
     // An entire volume as worktree is deliberately unsupported; we need a
     // parent capability from which to open the exact root without following.

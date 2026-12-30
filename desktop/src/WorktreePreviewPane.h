@@ -38,6 +38,11 @@ public:
     using Cancel = std::function<void(quint64)>;
     using BatchRequest = std::function<void(const QVector<QByteArray> &, quint64)>;
     using OpenStaged = std::function<void(const QByteArray &)>;
+    using StageRequest = std::function<void(const Selection &,quint64,int,const QVector<WorktreePreviewModel::Edit>&)>;
+    void setStageRequest(StageRequest);
+    bool stageGenerationMatches(const Selection&,quint64) const;
+    bool stageMatches(const Selection&,quint64,const QVector<WorktreePreviewModel::Edit>&) const;
+    void finishStageReview(const QString &message);
 
     explicit WorktreePreviewPane(QWidget *parent = nullptr);
     // The caller binds both callbacks to an approved selection before starting.
@@ -71,6 +76,8 @@ private:
     void filterTrackedFiles(const QVector<QByteArray> &keys, const QByteArray &focus, bool restoring = false);
     void chooseTrackedFile();
     void refreshControls();
+    QVector<WorktreePreviewModel::Edit> stageEdits() const;
+    void requestStage(bool wholeHunk);
     void refreshCounts();
     void startBatch();
     void beginObservation();
@@ -96,6 +103,7 @@ private:
     QLabel *file_;
     QLabel *status_;
     QPushButton *next_;
+    QPushButton *stageRows_,*stageHunk_;
     QPushButton *cancel_;
     std::optional<Selection> selection_;
     QByteArray trackedTreeId_;
@@ -107,6 +115,8 @@ private:
     QVector<QByteArray> selectedKeys_, batchKeys_;
     int batchLimit_ = 0, restrictedCount_ = 0;
     bool selectedStaged_ = false;
+    StageRequest stageRequest_;
+    bool stagePending_=false,stageConsumed_=false;
     Request request_;
     Cancel cancelRequest_;
     quint64 generation_ = 0;

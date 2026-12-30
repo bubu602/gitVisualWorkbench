@@ -10,7 +10,7 @@ const MIB:u64=1024*1024;
 const PACK_LIMIT:usize=8;
 const ROW_LIMIT:usize=5000;
 
-fn write_roots(path:&Path,roots:&Roots,cancel:&Cancel)->Result<()>{
+pub(super) fn write_roots(path:&Path,roots:&Roots,cancel:&Cancel)->Result<()>{
     let dir=path.join("refs/gitdock-preview");std::fs::create_dir_all(&dir).map_err(|_|failed())?;
     for (i,oid) in roots.ids.iter().enumerate(){
         if *cancel.borrow(){return Err(canceled());}

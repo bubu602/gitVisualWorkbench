@@ -46,6 +46,16 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         }),
         Some(Action::MaintenanceSpace(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().maintenance_space(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceSpace),
+        Some(Action::MaintenanceDiagnosticArchive(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().maintenance_diagnostic_archive(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceDiagnosticArchive),
+        Some(Action::MaintenanceIssueDraft(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().maintenance_issue_draft(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceIssueDraft),
+        Some(Action::MaintenanceExpiry(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().maintenance_expiry(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceExpiry),
+        Some(Action::MaintenanceGcPlan(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().maintenance_gc_plan(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceGcPlan),
+        Some(Action::MaintenanceRedundant(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().maintenance_redundant(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceRedundant),
         Some(Action::MaintenanceRepackPreview(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().maintenance_repack_preview(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceRepackPreview),
         Some(Action::MaintenancePackRefsPreview(q)) if git.is_some() && ctx.is_some() =>
@@ -65,6 +75,9 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::LocalConfig(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().local_config_overview(&ctx.unwrap(), &q, cancel)).await.map(Reply::LocalConfig)
         },
+        Some(Action::RemoteEndpointDraft(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().remote_endpoint_draft(&ctx.unwrap(), &q, cancel)).await.map(Reply::RemoteEndpointDraft)
+        }
         Some(Action::RemoteReview(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().remote_review(&ctx.unwrap(), &q, cancel)).await.map(Reply::RemoteReview)
         }
@@ -146,6 +159,18 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::CommitAttributes(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().commit_attributes(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitAttributes)
         }
+        Some(Action::RevisionFormat(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().revision_format(&ctx.unwrap(), &q, cancel)).await.map(Reply::RevisionFormat)
+        }
+        Some(Action::IdentityVariable(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().identity_variable(&ctx.unwrap(), &q, cancel)).await.map(Reply::IdentityVariable)
+        }
+        Some(Action::TextPresentation(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().text_presentation(&ctx.unwrap(), &q, cancel)).await.map(Reply::TextPresentation)
+        }
+        Some(Action::ArchiveOrigin(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().archive_origin(&ctx.unwrap(), &q, cancel)).await.map(Reply::ArchiveOrigin)
+        }
         Some(Action::RefUpdateReview(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().ref_update_review(&ctx.unwrap(), &q, cancel)).await.map(Reply::RefUpdateReview)
         }
@@ -220,6 +245,8 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::PatchEquivalence(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().patch_equivalence(&ctx.unwrap(), &q, cancel)).await.map(Reply::PatchEquivalence)
         }
+        Some(Action::MergeMessage(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().merge_message(&ctx.unwrap(),&q,cancel)).await.map(Reply::MergeMessage),
+        Some(Action::ThreeWayFile(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().three_way_file(&ctx.unwrap(),&q,cancel)).await.map(Reply::ThreeWayFile),
         Some(Action::MergeConflict(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().merge_conflict(&ctx.unwrap(), &q, cancel)).await.map(Reply::MergeConflict)
         },
@@ -251,6 +278,8 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
                 Reply::WorktreePreview(page)
             })
         },
+        Some(Action::StageCandidate(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().stage_candidate(&ctx.unwrap(),workspace,q,cancel)).await.map(Reply::StageCandidate),
+        Some(Action::StageConfirm(_))=>Err(git::failure(ErrorCode::Unsupported,"暂存写事务尚未开放")),
         Some(Action::WorktreeStatus(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().worktree_status(&ctx.unwrap(), workspace, q, cancel)).await.map(|(result, state)| {
                 update = Update::Workspace(Some(state));
@@ -376,7 +405,7 @@ async fn main() -> std::io::Result<()> {
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::RefUpdateReview(_)|Action::SymbolicQuery(_)|Action::RevisionRange(_)|Action::RevisionResolve(_)|Action::RefStorage(_)|Action::RefLookup(_)|Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::MaintenanceGraph(_)|Action::MaintenanceMidx(_)|Action::MaintenanceIntegrity(_)|Action::RepositoryStructure(_)|Action::BackupInspect(_)|Action::BackupRestorePrecheck(_)|Action::WriteOccupancy(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::RemoteReview(_)|Action::ConfigDraft(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                    matches!(&r.action,Some(Action::RevisionFormat(_)|Action::IdentityVariable(_)|Action::TextPresentation(_)|Action::ArchiveOrigin(_)|Action::ThreeWayFile(_)|Action::MergeMessage(_)|Action::RefUpdateReview(_)|Action::SymbolicQuery(_)|Action::RevisionRange(_)|Action::RevisionResolve(_)|Action::RefStorage(_)|Action::RefLookup(_)|Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::MaintenanceRepackPreview(_)|Action::MaintenancePackRefsPreview(_)|Action::MaintenanceExpiry(_)|Action::MaintenanceDiagnosticArchive(_)|Action::MaintenanceIssueDraft(_)|Action::MaintenanceGcPlan(_)|Action::MaintenanceRedundant(_)|Action::MaintenanceGraph(_)|Action::MaintenanceMidx(_)|Action::MaintenanceIntegrity(_)|Action::RepositoryStructure(_)|Action::BackupInspect(_)|Action::BackupRestorePrecheck(_)|Action::WriteOccupancy(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::RemoteEndpointDraft(_)|Action::RemoteReview(_)|Action::ConfigDraft(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
                         Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
                         Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}
@@ -387,7 +416,7 @@ async fn main() -> std::io::Result<()> {
                 if !matches!(&r.action,Some(Action::RebaseReview(_))){
                     if let Some(c)=ctx.as_mut(){c.discard_rebase_plan();}
                 }
-                if !matches!(&r.action,Some(Action::MergeConflict(_))){
+                if !matches!(&r.action,Some(Action::MergeConflict(_)|Action::ThreeWayFile(_))){
                     if let Some(c)=ctx.as_mut(){c.discard_merge_preview();}
                 }
                 let (cancel, receiver) = watch::channel(false);
@@ -403,6 +432,7 @@ async fn main() -> std::io::Result<()> {
                 let selection_id = match &r.action {
                     Some(Action::WorktreePreview(q)) => Some(q.selection_id),
                     Some(Action::WorktreeStatus(q)) => Some(q.selection_id),
+                    Some(Action::StageCandidate(q))=>q.selection.as_ref().map(|s|s.selection_id),
                     _ => None,
                 };
                 let worker_workspace = workspace.take().filter(|_| selection_id.is_some());

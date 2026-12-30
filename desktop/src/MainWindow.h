@@ -29,8 +29,9 @@ private:
     friend class WorkspaceFlowTest;
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
+    friend int runV3RepositoryEvidenceProbe(QApplication &, MainWindow &, const QString &, const QString &, const QString &);
 #endif
-    enum class Kind { RemoteReview, RefUpdateReview, SymbolicQuery, RevisionRange, RevisionResolve, MaintenanceRepackPreview, MaintenancePackRefsPreview, MaintenanceIntegrity, RefStorage, RefLookup, RepositoryStructure, MaintenanceGraph, MaintenanceMidx, ConfigDraft, BackupInspect, BackupRestorePrecheck, WriteOccupancy, MaintenancePrunePacked, CherryReview, ObjectInspect, IndexInspect, MaintenanceConfig, MaintenanceIndex, InitPreflight, MaintenanceSpace, MaintenancePack, FileHash, RefNameCheck, HistoricalChanges, LastModified, Replacements, CommitNote, TrackingDraft, CommitAncestors, PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, AliasConfig, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectDraft, CommitAttributes, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { MaintenanceDiagnosticArchive, MaintenanceIssueDraft, RevisionFormat, IdentityVariable, TextPresentation, ArchiveOrigin, MaintenanceExpiry, RemoteEndpointDraft, ThreeWayFile, MergeMessage, StageCandidate, MaintenanceGcPlan, MaintenanceRedundant, RemoteReview, RefUpdateReview, SymbolicQuery, RevisionRange, RevisionResolve, MaintenanceRepackPreview, MaintenancePackRefsPreview, MaintenanceIntegrity, RefStorage, RefLookup, RepositoryStructure, MaintenanceGraph, MaintenanceMidx, ConfigDraft, BackupInspect, BackupRestorePrecheck, WriteOccupancy, MaintenancePrunePacked, CherryReview, ObjectInspect, IndexInspect, MaintenanceConfig, MaintenanceIndex, InitPreflight, MaintenanceSpace, MaintenancePack, FileHash, RefNameCheck, HistoricalChanges, LastModified, Replacements, CommitNote, TrackingDraft, CommitAncestors, PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, AliasConfig, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectDraft, CommitAttributes, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
@@ -100,6 +101,8 @@ private:
     void showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 inventoryId, bool includeUntracked);
     void showWorktreePreview(const gitdock::v1::WorktreePreview &page,
                              const gitdock::v1::WorktreePreviewQuery &query);
+    void showStageCandidate(const gitdock::v1::StageCandidate &,const gitdock::v1::StageCandidateQuery &);
+    void stageCandidateFailure(const gitdock::v1::StageCandidateQuery &,const gitdock::v1::Failure &);
     void showWorktreeStatus(const gitdock::v1::WorktreeStatus &status,
                             const gitdock::v1::WorktreeStatusQuery &query);
     void worktreeFailure(const Job &job, const gitdock::v1::Failure &failure);
@@ -111,7 +114,9 @@ private:
     void browseWorktrees();
     void showWorktrees(const gitdock::v1::WorktreeList &list);
     void showRepositoryOverview();
-    QWidget *structureOrigin_=nullptr;
+    QWidget *structureOrigin_=nullptr, *structurePage_=nullptr, *structureHost_=nullptr, *structurePanel_=nullptr;
+    QLabel *structureStatus_=nullptr;
+    QPushButton *structureRetry_=nullptr;
     void requestRepositoryStructure(bool include,const QByteArray &key = {},bool trusted = false);
     void showRepositoryStructure(const gitdock::v1::RepositoryStructure &,const gitdock::v1::RepositoryStructureQuery &);
     void inspectPatch();
@@ -141,6 +146,12 @@ private:
     quint32 observedProtocol_=0;
     QPushButton *environment_=nullptr;
     void showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space);
+    void showMaintenanceDiagnosticArchive(const gitdock::v1::MaintenanceDiagnosticArchive &archive);
+    void showMaintenanceIssueDraft(const gitdock::v1::MaintenanceIssueDraft &draft);
+    void showMaintenanceExpiry(const gitdock::v1::MaintenanceExpiryPreview &preview);
+    void queryMaintenanceExpiry(uint32_t days);
+    void showMaintenanceGcPlan(const gitdock::v1::MaintenanceGcPlan &plan);
+    void showMaintenanceRedundant(const gitdock::v1::MaintenanceRedundant &data);
     void showMaintenanceRepackPreview(const gitdock::v1::MaintenanceRepackPreview &preview);
     void showMaintenancePackRefsPreview(const gitdock::v1::MaintenancePackRefsPreview &preview);
     void showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrity &integrity);
@@ -150,6 +161,8 @@ private:
     void showMaintenancePack(const gitdock::v1::MaintenancePack &pack);
     void showAliasConfig(const gitdock::v1::AliasConfigOverview &config);
     void requestRemoteConfiguration();
+    void openRemoteEndpointDraft(const std::string &name,const std::string &tree);
+    void showRemoteEndpointDraft(const gitdock::v1::RemoteEndpointDraft &draft,const gitdock::v1::RemoteEndpointDraftQuery &query);
     void showRemoteReview(const gitdock::v1::RemoteReview &review,const gitdock::v1::RemoteReviewQuery &query);
     QPushButton *fetchReview_=nullptr,*pullReview_=nullptr,*pushReview_=nullptr;
     void showRemoteConfig(const gitdock::v1::RemoteConfigOverview &config);
@@ -159,6 +172,11 @@ private:
     void showVersion(const gitdock::v1::VersionDescription &version);
     void showCommitReplayPreview(const gitdock::v1::CommitReplayPreview &preview,bool revert);
     void showMergePreview(const gitdock::v1::MergePreview &preview);
+    void showExternalToolPolicy(bool merge,const QString &context);
+    QString mergeMessageDraft_,mergeMessageTree_,mergeMessageLeft_,mergeMessageRight_;
+    QPushButton *externalDiffPolicy_=nullptr;
+    void showThreeWayFile(const gitdock::v1::MergeConflictQuery &,const gitdock::v1::ThreeWayFileResult &);
+    void showMergeMessage(const gitdock::v1::MergeMessageQuery &,const gitdock::v1::MergeMessageDraft &);
     void showMergeConflict(const gitdock::v1::MergeConflictContext &context);
     void prepareBranchDraft();
     void prepareTagDraft();
@@ -210,9 +228,10 @@ private:
     WorktreePreviewPane *worktreePane_ = nullptr;
     QPushButton *worktreeOpen_ = nullptr, *worktreeBack_ = nullptr, *inventoryRefresh_ = nullptr;
     QPushButton *untrackedOpen_ = nullptr;
-    QListWidget *recents_ = nullptr, *branches_ = nullptr, *previewFiles_ = nullptr;
+    QListWidget *branches_ = nullptr, *previewFiles_ = nullptr;
+    QTableWidget *recents_ = nullptr;
     QLabel *status_ = nullptr, *repoName_ = nullptr, *branchName_ = nullptr, *gitVersion_ = nullptr;
-    QLabel *recentObserved_=nullptr, *recoveryObserved_=nullptr;
+    QLabel *recentObserved_=nullptr, *recoveryObserved_=nullptr, *recentWorktree_=nullptr, *recentOperation_=nullptr, *recentCount_=nullptr;
     QLabel *recentPath_ = nullptr, *historyBanner_ = nullptr, *detailTitle_ = nullptr,
            *detailMeta_ = nullptr, *detailDirection_ = nullptr, *detailFileCount_ = nullptr,
            *stagedBanner_ = nullptr, *stagedCount_ = nullptr, *previewVersions_=nullptr,
@@ -227,7 +246,7 @@ private:
     QTableWidget *files_ = nullptr, *stagedFiles_ = nullptr;
     QPushButton *openRecent_ = nullptr, *recentRemove_ = nullptr, *recentRelocate_=nullptr, *refresh_ = nullptr,
         *cancel_ = nullptr, *moreButton_ = nullptr, *swapButton_ = nullptr,
-        *maintenanceIntegrity_ = nullptr, *maintenanceSpace_ = nullptr, *trackingGraph_ = nullptr, *ancestorGraph_ = nullptr, *localConfig_ = nullptr, *aliasConfig_ = nullptr, *remoteConfig_ = nullptr, *reachableRefs_ = nullptr, *exactRefs_ = nullptr, *replacements_ = nullptr, *commitNote_ = nullptr, *signature_ = nullptr, *rangeContributors_ = nullptr, *contributors_ = nullptr, *versionOptions_ = nullptr, *version_ = nullptr, *copyOid_ = nullptr, *branchDraft_ = nullptr, *resetRisk_ = nullptr, *tagDraft_ = nullptr, *switchRisk_ = nullptr, *advancedSearch_ = nullptr, *contentSearch_ = nullptr, *largeFiles_ = nullptr, *historicalChanges_ = nullptr, *lastModified_ = nullptr, *commitTree_ = nullptr, *cherryPickPreview_ = nullptr, *revertPreview_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
+        *maintenanceDiagnostic_ = nullptr, *maintenanceIssue_ = nullptr, *maintenanceExpiry_ = nullptr, *maintenanceGc_ = nullptr, *maintenanceRedundant_ = nullptr, *maintenanceIntegrity_ = nullptr, *maintenanceSpace_ = nullptr, *trackingGraph_ = nullptr, *ancestorGraph_ = nullptr, *localConfig_ = nullptr, *aliasConfig_ = nullptr, *remoteConfig_ = nullptr, *reachableRefs_ = nullptr, *exactRefs_ = nullptr, *replacements_ = nullptr, *commitNote_ = nullptr, *signature_ = nullptr, *rangeContributors_ = nullptr, *contributors_ = nullptr, *versionOptions_ = nullptr, *version_ = nullptr, *copyOid_ = nullptr, *branchDraft_ = nullptr, *resetRisk_ = nullptr, *tagDraft_ = nullptr, *switchRisk_ = nullptr, *advancedSearch_ = nullptr, *contentSearch_ = nullptr, *largeFiles_ = nullptr, *historicalChanges_ = nullptr, *lastModified_ = nullptr, *commitTree_ = nullptr, *cherryPickPreview_ = nullptr, *revertPreview_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
         *workspaceNav_ = nullptr, *tagList_ = nullptr, *remoteRefs_ = nullptr, *reflog_ = nullptr, *stashList_ = nullptr, *worktreeList_ = nullptr, *submoduleList_ = nullptr, *repoOverview_ = nullptr, *topStash_ = nullptr, *topMerge_ = nullptr, *bisectDraft_ = nullptr, *branchCompare_ = nullptr, *stagedRefresh_ = nullptr, *commitReview_=nullptr, *amendDraft_=nullptr, *previewOpen_=nullptr,
         *stagedPreviewOpen_=nullptr, *previewBack_=nullptr,
         *previewNext_=nullptr, *previewRetry_=nullptr;

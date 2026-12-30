@@ -305,3 +305,101 @@ void MainWindow::showMaintenancePackRefsPreview(const gitdock::v1::MaintenancePa
         for(int j=0;j<cols.size();++j)rows->setItem(i,j,new QTableWidgetItem(cols[j]));}
     auto *close=button(tr("关闭模拟结果"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
 }
+
+// GD-123: evidence-only GC plan, not a confirmation to execute.
+void MainWindow::showMaintenanceGcPlan(const gitdock::v1::MaintenanceGcPlan &plan){
+    QDialog dialog(this);dialog.setWindowTitle(tr("仓库垃圾回收（仅预检）"));dialog.resize(970,550);
+    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-123"),"section"));
+    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    l->addWidget(label(tr("回收策略")));l->addWidget(label(tr("仓库直接配置观测（不是有效过期策略）")));
+    auto policy=[&](const std::string &s){return s.empty()?tr("未采集"):qs(s);};
+    l->addWidget(label(QString("gc.pruneExpire: %1").arg(policy(plan.prune_policy()))));
+    l->addWidget(label(QString("gc.reflogExpire: %1").arg(policy(plan.reflog_policy()))));
+    l->addWidget(label(QString("gc.reflogExpireUnreachable: %1").arg(policy(plan.unreachable_reflog_policy()))));
+    if(plan.indirect_policy())l->addWidget(label(tr("发现未展开的包含或匹配规则；需另行核对真实策略。")));
+    l->addWidget(label(tr("执行范围：当前直接对象库（仅观测）")));
+    auto *retain=new QCheckBox(tr("保留现有过期策略（不改配置）"));retain->setChecked(true);retain->setEnabled(false);l->addWidget(retain);
+    auto *deep=new QCheckBox(tr("深度压缩（不执行）"));deep->setEnabled(false);l->addWidget(deep);
+    l->addWidget(label(tr("不运行 git gc，不移除任何对象。当前预检不建立外部写入锁、不创建备份，也不是执行授权。")));l->addStretch();
+    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    auto *status=label((plan.busy()?tr("暂停预检：活动锁或维护记录"):plan.requires_protection()?tr("暂停回收：存在待保护对象"):plan.check_complete()?tr("限定范围预检完成（禁止执行）"):tr("预检未完成"))+"\n"+qs(plan.blocker()));
+    status->setObjectName("maintenanceGcStatus");r->addWidget(status);
+    auto *rows=new QTableWidget(4,3);rows->setObjectName("maintenanceGcRows");r->addWidget(rows);
+    rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("项目"),tr("当前观测"),tr("计划")});
+    rows->horizontalHeader()->setStretchLastSection(true);
+    QStringList names={tr("松散对象"),tr("现有包"),tr("已验证重复副本"),tr("不可达或悬空对象")};
+    QStringList counts={plan.space_known()?QString::number(plan.loose_count()):tr("未采集"),plan.space_known()?QString::number(plan.pack_count()):tr("未采集"),plan.duplicates_known()?QString::number(plan.duplicate_count()):tr("未验证"),plan.integrity_complete()?QString::number(plan.unreachable_count()):tr("检查不完整")};
+    QStringList plans={tr("只读预检"),tr("保留"),tr("只作候选复核"),tr("需保护或核对")};
+    for(int i=0;i<4;++i){rows->setItem(i,0,new QTableWidgetItem(names[i]));rows->setItem(i,1,new QTableWidgetItem(counts[i]));rows->setItem(i,2,new QTableWidgetItem(plans[i]));}
+    auto *check=button(tr("查看完整性诊断"));r->addWidget(check);
+    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *cancel=button(tr("取消"));cancel->setAutoDefault(true);cancel->setDefault(true);actions->addWidget(cancel);
+    auto *confirm=button(tr("确认已复核（不执行）"));confirm->setEnabled(plan.check_complete()&&!plan.busy()&&!plan.requires_protection());actions->addWidget(confirm);
+    bool integrity=false,reviewed=false;connect(check,&QPushButton::clicked,&dialog,[&]{integrity=true;dialog.accept();});
+    connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);connect(confirm,&QPushButton::clicked,&dialog,[&]{reviewed=true;dialog.accept();});
+    cancel->setFocus();dialog.exec();
+    if(!hasRepo_||active_||repo_.tree_id()!=plan.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    if(reviewed)setStatus(tr("已复核限定范围预检；未授权或执行回收，未创建备份。"));
+    if(integrity){gitdock::v1::Request q;auto *v=q.mutable_maintenance_integrity();v->set_tree_id(plan.tree_id());v->set_reachability(true);queue({Kind::MaintenanceIntegrity,std::move(q)});}
+}
+// GD-134: legacy capability observation and honest missing-history state.
+void MainWindow::showMaintenanceRedundant(const gitdock::v1::MaintenanceRedundant &data){
+    QDialog dialog(this);dialog.setWindowTitle(tr("冗余包分析（组件诊断）"));dialog.resize(850,460);
+    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-134"),"section"));
+    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,3);auto *l=column(left);
+    l->addWidget(label(tr("历史分析"),"section"));auto *history=label(data.history_collected()?tr("已采集历史分析"):tr("未采集历史分析记录；未执行旧版工具。"));
+    history->setObjectName("maintenanceRedundantHistory");l->addWidget(history);
+    l->addWidget(label(tr("保留已有记录，不推断包冗余，不直接删除包。建议进入只读回收预检。")));l->addStretch();
+    auto *right=new QWidget;body->addWidget(right,2);auto *r=column(right);
+    r->addWidget(label(tr("调用信息"),"section"));r->addWidget(label(tr("Git 版本：%1").arg(qs(data.git_version()))));
+    auto *capability=label(!data.capability_checked()?tr("未检测"):data.builtin_present()?tr("旧版组件已在本机 Git 内建命令清单中检测到；不执行。"):tr("未在本机 Git 内建命令清单中检测到；不执行。"));
+    capability->setObjectName("maintenanceRedundantCapability");r->addWidget(capability);
+    r->addWidget(label(tr("组件关系：pack-redundant → gc（建议入口，不执行）")));
+    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *plan=button(tr("查看回收计划"));plan->setObjectName("maintenanceRedundantPlan");
+    auto *logs=button(tr("操作日志（未采集）"));logs->setEnabled(false);actions->addWidget(close);actions->addWidget(logs);actions->addWidget(plan);
+    connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(plan,&QPushButton::clicked,&dialog,&QDialog::accept);
+    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==data.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request q;q.mutable_maintenance_gc_plan()->set_tree_id(data.tree_id());queue({Kind::MaintenanceGcPlan,std::move(q)});
+    }
+}
+
+// GD-126: cutoff frozen by core, old rows invalidated locally on input change.
+void MainWindow::queryMaintenanceExpiry(uint32_t days){
+    if(!hasRepo_||active_||!(days==1||days==14||days==30))return;
+    leavePreview();pages_->setCurrentWidget(historyPage_);
+    gitdock::v1::Request q;auto *v=q.mutable_maintenance_expiry();v->set_tree_id(repo_.tree_id());v->set_expire_days(days);queue({Kind::MaintenanceExpiry,std::move(q)});
+}
+void MainWindow::showMaintenanceExpiry(const gitdock::v1::MaintenanceExpiryPreview &preview){
+    QDialog dialog(this);dialog.setWindowTitle(tr("清理不可达对象（仅预演）"));dialog.resize(940,540);
+    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-126"),"section"));
+    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    l->addWidget(label(tr("过期条件")));auto *expiry=new QComboBox;expiry->setObjectName("maintenanceExpiryDays");
+    expiry->addItem(tr("一天以前"),1);expiry->addItem(tr("两周以前"),14);expiry->addItem(tr("三十天以前"),30);expiry->setCurrentIndex(expiry->findData(int(preview.expire_days())));l->addWidget(expiry);
+    l->addWidget(label(tr("检查范围：松散对象，保留引用、引用日志及暂存索引保护")));
+    auto *only=new QCheckBox(tr("仅预览候选（强制）"));only->setChecked(true);only->setEnabled(false);l->addWidget(only);
+    l->addWidget(label(tr("采用源文件观测时间，在独立副本内冻结截止时间预演；不执行清理，不代表后续写入安全。")));
+    l->addWidget(label(tr("仅显示不可达候选；已打包副本由独立 GD-127 预演，未混用。")));l->addStretch();
+    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    auto *status=label(tr("已冻结截止时间 %1；候选 %2 项；排除已打包副本 %3 项（未清理）")
+      .arg(QDateTime::fromSecsSinceEpoch(qint64(preview.cutoff_epoch_seconds()),Qt::UTC).toLocalTime().toString(Qt::ISODate)).arg(preview.candidates_size()).arg(preview.excluded_packed_duplicates()));
+    status->setObjectName("maintenanceExpiryStatus");r->addWidget(status);
+    auto *rows=new QTableWidget(preview.candidates_size(),4);rows->setObjectName("maintenanceExpiryRows");r->addWidget(rows);
+    rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setSelectionBehavior(QAbstractItemView::SelectRows);
+    rows->setHorizontalHeaderLabels({tr("对象"),tr("类型"),tr("观测修改时间"),tr("处理")});rows->horizontalHeader()->setStretchLastSection(true);
+    for(int i=0;i<preview.candidates_size();++i){const auto &o=preview.candidates(i);
+        const QStringList cols={qs(o.oid()),qs(o.object_type()),QDateTime::fromSecsSinceEpoch(qint64(o.modified_epoch_seconds()),Qt::UTC).toLocalTime().toString(Qt::ISODate),tr("候选；未清理")};
+        for(int j=0;j<cols.size();++j)rows->setItem(i,j,new QTableWidgetItem(cols[j]));}
+    bool current=true;auto *detail=button(tr("查看候选提交 / 恢复分支草稿"));detail->setObjectName("maintenanceExpiryDetail");detail->setEnabled(false);r->addWidget(detail);
+    auto *copy=button(tr("复制完整对象标识"));copy->setEnabled(false);r->addWidget(copy);
+    auto selection=[&]{int i=rows->currentRow();bool ok=current&&i>=0&&i<preview.candidates_size();copy->setEnabled(ok);detail->setEnabled(ok&&preview.candidates(i).object_type()=="commit");};
+    connect(rows,&QTableWidget::itemSelectionChanged,&dialog,selection);
+    connect(expiry,&QComboBox::currentIndexChanged,&dialog,[&](int){current=false;rows->setEnabled(false);selection();status->setText(tr("过期条件已更改，旧候选无效。请重新预演。"));});
+    connect(copy,&QPushButton::clicked,&dialog,[&]{if(current&&rows->currentRow()>=0)QApplication::clipboard()->setText(rows->item(rows->currentRow(),0)->text());});
+    enum Next{None,Refresh,Detail};Next next=None;QString oid;
+    connect(detail,&QPushButton::clicked,&dialog,[&]{int i=rows->currentRow();if(!current||i<0||i>=preview.candidates_size()||preview.candidates(i).object_type()!="commit")return;
+        oid=qs(preview.candidates(i).oid());current=false;next=Detail;dialog.accept();});
+    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *cancel=button(tr("取消"));auto *refresh=button(tr("重新预演候选"));actions->addWidget(cancel);actions->addWidget(refresh);
+    connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);connect(refresh,&QPushButton::clicked,&dialog,[&]{next=Refresh;dialog.accept();});
+    dialog.exec();if(!hasRepo_||active_||repo_.tree_id()!=preview.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    if(next==Refresh)queryMaintenanceExpiry(expiry->currentData().toUInt());
+    if(next==Detail&&!oid.isEmpty()){setStatus(tr("已退出旧候选清单。查看提交后可进入恢复分支草稿；未创建保护引用。"));openListedDetail(oid);}
+}

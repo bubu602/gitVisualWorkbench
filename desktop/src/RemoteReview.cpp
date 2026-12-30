@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 #include <QDialog>
+#include <QComboBox>
+#include <QLineEdit>
 #include <QHeaderView>
 #include <QLabel>
 #include <QPushButton>
@@ -71,10 +73,59 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     auto *push=addTab(tr("推送风险"));
     push->addWidget(plain(p.graph_known()&&p.behind()?tr("观测到本地上游存在本地没有的提交，目标若仍是该尖端，普通推送可能非快进被拒绝。"):tr("服务器尖端、保护规则、租约和认证状态未知；没有观察到实际服务器拒绝结果。")));
     push->addWidget(plain(tr("不会自动强推、使用租约、重放旧请求或把局部快照称为实际发布成功。独立推送 URL 与抓取 URL 可能不同。")));push->addStretch();
-    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
-    bool retry=false;connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *edit=new QPushButton(tr("编辑选中远端（草稿）"));actions->addWidget(edit);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
+    bool retry=false,editing=false;connect(edit,&QPushButton::clicked,&dialog,[&]{editing=true;dialog.accept();});connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     dialog.resize(950,570);dialog.exec();
+    if(editing&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openRemoteEndpointDraft(p.remote_name(),p.tree_id());
     if(retry&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request r;auto *next=r.mutable_remote_review();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());next->set_previously_observed_oid(p.observed_upstream_oid());queue({Kind::RemoteReview,std::move(r)});
     }
+}
+
+void MainWindow::openRemoteEndpointDraft(const std::string &name,const std::string &tree){
+    if(!hasRepo_||active_||repo_.tree_id()!=tree)return;
+    const auto gen=generation_;
+    QDialog dialog(this);dialog.setWindowTitle(tr("远端地址编辑草稿"));auto *v=new QVBoxLayout(&dialog);
+    v->addWidget(plain(tr("远端：%1 · 当前仓库直接配置。当前地址不会显示；编辑方案只预览，不连接或保存。").arg(text(name))));
+    auto *operation=new QComboBox;operation->setObjectName("remoteEndpointOperation");
+    operation->addItem(tr("拟议替换抓取地址（单值）"),gitdock::v1::REMOTE_ENDPOINT_REPLACE_FETCH);
+    operation->addItem(tr("拟议替换独立推送地址（单值）"),gitdock::v1::REMOTE_ENDPOINT_REPLACE_PUSH);
+    operation->addItem(tr("拟议移除独立推送地址覆盖"),gitdock::v1::REMOTE_ENDPOINT_REMOVE_PUSH_OVERRIDE);
+    operation->addItem(tr("拟议移除所选远端直接配置"),gitdock::v1::REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG);
+    v->addWidget(operation);auto *candidate=new QLineEdit;candidate->setObjectName("remoteEndpointValue");candidate->setMaxLength(2048);candidate->setEchoMode(QLineEdit::PasswordEchoOnEdit);candidate->setPlaceholderText(tr("拟议地址（请勿输入凭据）"));v->addWidget(candidate);
+    auto *hint=plain(QString());v->addWidget(hint);
+    auto *row=new QHBoxLayout;v->addLayout(row);auto *preview=new QPushButton(tr("核对地址变更草稿"));auto *cancel=new QPushButton(tr("取消"));preview->setAutoDefault(false);cancel->setAutoDefault(false);row->addWidget(preview);row->addWidget(cancel);
+    auto update=[&]{
+        const int op=operation->currentData().toInt();const bool input=op==gitdock::v1::REMOTE_ENDPOINT_REPLACE_FETCH||op==gitdock::v1::REMOTE_ENDPOINT_REPLACE_PUSH;
+        candidate->setEnabled(input);preview->setEnabled(!input||!candidate->text().trimmed().isEmpty());
+        hint->setText(input?tr("支持无内嵌凭据的 HTTP(S)/SSH/Git URL、路径型 file URL 或绝对本地路径。拒绝未知 helper、查询字符串、凭据和远程文件主机；不验证连通性。"):
+            op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_PUSH_OVERRIDE?tr("仅拟议移除独立 pushurl；不会推断有效推送目标。"):tr("仅拟议移除本地所选远端的配置，不移除服务器仓库、分支或本地跟踪引用。"));
+    };
+    connect(operation,qOverload<int>(&QComboBox::currentIndexChanged),&dialog,update);connect(candidate,&QLineEdit::textChanged,&dialog,update);
+    connect(preview,&QPushButton::clicked,&dialog,&QDialog::accept);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);update();dialog.resize(700,340);
+    if(dialog.exec()!=QDialog::Accepted||active_||!hasRepo_||repo_.tree_id()!=tree||generation_!=gen||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request r;auto *q=r.mutable_remote_endpoint_draft();q->set_tree_id(tree);q->set_remote_name(name);q->set_operation(static_cast<gitdock::v1::RemoteEndpointOperation>(operation->currentData().toInt()));
+    if(candidate->isEnabled())q->set_candidate(candidate->text().toStdString());
+    queue({Kind::RemoteEndpointDraft,std::move(r)});
+}
+
+void MainWindow::showRemoteEndpointDraft(const gitdock::v1::RemoteEndpointDraft &p,const gitdock::v1::RemoteEndpointDraftQuery &q){
+    const auto op=p.operation();const bool replacing=op==gitdock::v1::REMOTE_ENDPOINT_REPLACE_FETCH||op==gitdock::v1::REMOTE_ENDPOINT_REPLACE_PUSH;
+    const QStringList transports={"http","https","ssh","git","file","local"};
+    const bool valid=q.operation()==op&&op>=gitdock::v1::REMOTE_ENDPOINT_REPLACE_FETCH&&op<=gitdock::v1::REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG&&p.direct_remote_keys()>0&&p.direct_remote_keys()<=1024&&
+        quint64(p.direct_fetch_count())+p.direct_push_count()+p.direct_fetch_rules()+p.direct_push_rules()<=p.direct_remote_keys()&&
+        p.configured_branch_dependencies()<=1024&&
+        p.planned_fetch_count()==(op==gitdock::v1::REMOTE_ENDPOINT_REPLACE_FETCH?1u:op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG?0u:p.direct_fetch_count())&&
+        p.planned_push_count()==(op==gitdock::v1::REMOTE_ENDPOINT_REPLACE_PUSH?1u:op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_PUSH_OVERRIDE||op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG?0u:p.direct_push_count())&&
+        (replacing?transports.contains(text(p.candidate_transport())):p.candidate_transport().empty());
+    if(!valid){offline(tr("远端地址草稿与当前请求不一致，请重新打开仓库。"));return;}
+    QDialog dialog(this);dialog.setWindowTitle(tr("远端地址草稿复核"));auto *v=new QVBoxLayout(&dialog);
+    v->addWidget(plain(tr("远端：%1 · 当前仓库直接配置。候选地址及当前地址均未显示。").arg(text(p.remote_name()))));
+    v->addWidget(plain(tr("抓取地址记录：%1 → %2\n独立推送地址记录：%3 → %4\n直接抓取映射 %5 条，推送规则 %6 条。")
+        .arg(p.direct_fetch_count()).arg(p.planned_fetch_count()).arg(p.direct_push_count()).arg(p.planned_push_count()).arg(p.direct_fetch_rules()).arg(p.direct_push_rules())));
+    if(replacing)v->addWidget(plain(tr("候选类型：%1（仅语法分类，未验证目标身份、路径、认证或可达性）。").arg(text(p.candidate_transport()))));
+    if(op==gitdock::v1::REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG)v->addWidget(plain(tr("拟议移除本地远端配置记录 %1 条；关联分支配置 %2 个，%3 不改变服务器或引用。").arg(p.direct_remote_keys()).arg(p.configured_branch_dependencies()).arg(p.dependencies_incomplete()?tr("依赖存在未确认项。"):tr("仅直接配置。"))));
+    v->addWidget(plain(tr("未展开 include %1 条；URL 重写规则：%2。不能推断继承或重写后目标。多值替换需逐项复核；此结果不是保存、连通或写入授权。")
+        .arg(p.include_count()).arg(p.rewrite_rules_present()?tr("存在"):tr("直接配置未发现"))));
+    auto *close=new QPushButton(tr("关闭（不保存）"));v->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.resize(690,360);dialog.exec();
 }

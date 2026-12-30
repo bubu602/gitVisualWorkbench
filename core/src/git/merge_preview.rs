@@ -49,7 +49,8 @@ fn parse_simulation(raw:&[u8],code:Option<i32>,oid_len:usize)->Result<(String,Ve
         if paths.len()>ENTRY_MAX*3{return Err(limited());}
         if entries.len()<DISPLAY_MAX{entries.push(entry(key,Change::MergeChangeConflict));}
     }
-    if code==Some(1)&&paths.is_empty(){return Err(failed());}
+    // Git may report a non-clean simulation without enumerating paths.
+    // Keep conflict status and allow a zero-path manual-review result.
     Ok((tree.into(),entries,paths.len() as u32))
 }
 fn parse_changes(raw:&[u8])->Result<(Vec<MergePreviewEntry>,u32)>{
@@ -114,6 +115,7 @@ impl Git{
             .iter().map(|s|s.to_string()).collect::<Vec<_>>();
         let (code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(15),true,Some(dir),OUTPUT_LIMIT).await?;
         let (tree,mut entries,mut count)=parse_simulation(&raw,code,ctx.oid_len)?;
+        if code==Some(1)&&count==0{return Err(failure(ErrorCode::Unsupported,"单提交模拟有冲突但未返回路径；请人工复核"));}
         scratch_budget(&dir.join("objects"))?;
         if line(&self.query(dir,&["cat-file","-t",&tree],&cancel).await?)?!="tree"{return Err(failed());}
         let status=if code==Some(1){
@@ -197,7 +199,7 @@ mod tests{
         assert_eq!(total,1);assert_eq!(rows[0].kind,Change::MergeChangeConflict as i32);
         assert!(parse_simulation(raw.as_bytes(),Some(0),40).is_err());
         let duplicate=format!("{oid}\0x\0x\0");assert!(parse_simulation(duplicate.as_bytes(),Some(1),40).is_err());
-        let no_paths=format!("{oid}\0");assert!(parse_simulation(no_paths.as_bytes(),Some(1),40).is_err());
+        let no_paths=format!("{oid}\0");assert_eq!(parse_simulation(no_paths.as_bytes(),Some(1),40).unwrap().2,0);
         assert!(parse_changes(b"M\0../outside\0").is_err());assert!(parse_changes(b"R100\0a\0b\0").is_err());
         let large=format!("100644 blob {oid} {}\tfile\0",FILE_MAX+1);
         assert_eq!(tree_budget(large.as_bytes(),40).unwrap_err().code,ErrorCode::ResourceLimit as i32);

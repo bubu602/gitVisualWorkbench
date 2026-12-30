@@ -123,6 +123,7 @@ impl Git{
     pub async fn signature_metadata(&self,ctx:&Context,q:&SignatureMetadataQuery,cancel:Cancel)->Result<SignatureMetadata>{
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         if !is_oid(&q.oid,ctx.oid_len){return Err(invalid());}
+        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
         let scratch=self.private_object_view(ctx,&cancel).await?;
         let private=scratch.path();
         let kind=line(&self.query(private,&["cat-file","-t",&q.oid],&cancel).await?)?;
@@ -132,15 +133,21 @@ impl Git{
         let args=["cat-file",kind.as_str(),&q.oid].iter().map(|s|s.to_string()).collect::<Vec<_>>();
         let (code,raw)=self.run_child(self.command(Some(private),&args),None,cancel.clone(),Duration::from_secs(15),true,None,128*1024).await?;
         if code!=Some(0)||raw.len()!=size{return Err(failed());}
+        let args=["hash-object","-t",&kind,"--stdin"].map(str::to_owned);
+        let (code,digest)=Box::pin(self.run_child(self.command(Some(private),&args),Some(raw.clone()),cancel.clone(),Duration::from_secs(8),true,None,256)).await?;
+        if code!=Some(0)||line(&digest)?!=q.oid{return Err(failure(ErrorCode::Unsupported,"对象内容哈希与选中标识不一致"));}
+
         let split=raw.windows(2).position(|w|w==b"\n\n").ok_or_else(failed)?;
         let header=&raw[..split];let body=&raw[split+2..];
-        let mut result=SignatureMetadata{tree_id:q.tree_id.clone(),oid:q.oid.clone(),object_type:kind.clone(),..Default::default()};
+        let mut result=SignatureMetadata{tree_id:q.tree_id.clone(),oid:q.oid.clone(),object_type:kind.clone(),object_hash_verified:true,..Default::default()};
         if kind=="commit"{
-            for row in header.split(|b|*b==b'\n'){
+            let rows=header.split(|b|*b==b'\n').collect::<Vec<_>>();
+            for (i,row) in rows.iter().enumerate(){
                 if let Some(value)=row.strip_prefix(b"gpgsig ").or_else(||row.strip_prefix(b"gpgsig-sha256 ")){
-                    let hint=armor(value);
-                    if result.present&&result.format_hint!=hint{result.format_hint="unknown".into();}
-                    else{result.format_hint=hint.into();}
+                    let hint=armor(value);let closing=match hint{"openpgp"=>b"-----END PGP SIGNATURE-----".as_slice(),"ssh"=>b"-----END SSH SIGNATURE-----","x509"=>b"-----END SIGNED MESSAGE-----",_=>b""};
+                    let continuations=rows[i+1..].iter().take_while(|v|v.starts_with(b" ")).collect::<Vec<_>>();
+                    let complete=!closing.is_empty()&&continuations.last().is_some_and(|v|v.strip_prefix(b" ")==Some(closing));
+                    if result.present{result.envelope_complete=false;result.format_hint="unknown".into();}else{result.format_hint=hint.into();result.envelope_complete=complete;}
                     result.present=true;
                 }
             }
@@ -148,7 +155,8 @@ impl Git{
             let target=header.split(|b|*b==b'\n').next().and_then(|r|r.strip_prefix(b"object ")).ok_or_else(failed)?;
             let target=std::str::from_utf8(target).map_err(|_|failed())?;
             if !is_oid(target,ctx.oid_len){return Err(failed());}
-            let _=self.query(private,&["cat-file","-t",target],&cancel).await?;
+            let actual=line(&self.query(private,&["cat-file","-t",target],&cancel).await?)?;
+            let declared=header.split(|b|*b==b'\n').nth(1).and_then(|v|v.strip_prefix(b"type ")).ok_or_else(failed)?;if declared!=actual.as_bytes(){return Err(failed());}result.target_type=actual;
             result.target_oid=target.into();
             // Only an exact terminal matching armor envelope is a tag marker.
             // A prose mention or a truncated begin line is not a signature.
@@ -161,10 +169,11 @@ impl Git{
                 _=>"unknown",
             };
             if hint!="unknown"&&lines.any(|row|armor(row)==hint){
-                result.present=true;result.format_hint=hint.into();
+                result.present=true;result.format_hint=hint.into();result.envelope_complete=true;
             }
         }
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        result.verification_state=(if !result.present{"unsigned"}else if result.format_hint=="unknown"{"unknown_format"}else if !result.envelope_complete{"malformed_envelope"}else{"unverified"}).into();
+        self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
         Ok(result)
     }
 }

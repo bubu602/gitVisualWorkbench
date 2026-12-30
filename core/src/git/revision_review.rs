@@ -68,14 +68,14 @@ fn graph_guard(ctx:&Context,root:&cap_std::fs::Dir)->Result<()>{
     }Ok(())
 }
 impl Git{
-    async fn revision_context(&self,ctx:&Context,id:&str,graph:bool,cancel:&Cancel)->Result<(Snapshot,DraftConfig,cache_lease::Cache)>{
+    pub(super) async fn revision_context(&self,ctx:&Context,id:&str,graph:bool,cancel:&Cancel)->Result<(Snapshot,DraftConfig,cache_lease::Cache)>{
         let(root,objects)=paths(ctx,id)?;let config=Box::pin(self.draft_config(ctx,cancel)).await?;
         if !config.files_backend{return Err(unsupported());}if graph{graph_guard(ctx,&root)?;}
         let snapshot=capture(&root,cancel)?;
         let view=self.fixed_object_view(ctx,&objects,cancel).await?;
         Ok((snapshot,config,view))
     }
-    async fn revision_recheck(&self,ctx:&Context,id:&str,graph:bool,snapshot:&Snapshot,config:&DraftConfig,cancel:&Cancel)->Result<()>{
+    pub(super) async fn revision_recheck(&self,ctx:&Context,id:&str,graph:bool,snapshot:&Snapshot,config:&DraftConfig,cancel:&Cancel)->Result<()>{
         let(again,_)=paths(ctx,id)?;if graph{graph_guard(ctx,&again)?;}
         if capture(&again,cancel)?!=*snapshot{return Err(stale());}config.recheck(cancel).await
     }
@@ -84,7 +84,7 @@ impl Git{
         let(code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(12),true,None,128).await?;
         if code==Some(0){Ok(Some(strict_oid(raw.strip_suffix(b"\n").ok_or_else(failed)?,len)?))}else{Ok(None)}
     }
-    async fn resolve_in(&self,dir:&Path,ctx:&Context,snapshot:&Snapshot,all:&BTreeMap<String,Ref>,q:&RevisionResolveQuery,cancel:&Cancel)->Result<RevisionResolveResult>{
+    pub(super) async fn resolve_in(&self,dir:&Path,ctx:&Context,snapshot:&Snapshot,all:&BTreeMap<String,Ref>,q:&RevisionResolveQuery,cancel:&Cancel)->Result<RevisionResolveResult>{
         if !matches!(q.expected_type.as_str(),"commit"|"tree"|"blob"|"tag"|"object"){return Err(invalid());}
         let(base,suffix)=split_expr(&q.expression)?;
         let mut result=RevisionResolveResult{selection:Some(q.clone()),..Default::default()};
@@ -98,7 +98,9 @@ impl Git{
         }
         let mut object_ids=Vec::new();
         if base.len()>=4&&base.len()<=ctx.oid_len&&base.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
-            if base.len()==ctx.oid_len{object_ids.push(base.to_owned());}
+            // A complete object ID is an explicit object selection; a ref
+            // with the same bare name must be selected by its complete path.
+            if base.len()==ctx.oid_len{names.clear();object_ids.push(base.to_owned());}
             else{
                 let opt=format!("--disambiguate={base}");
                 let args=["rev-parse".to_owned(),opt];let(code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(12),true,None,8192).await?;

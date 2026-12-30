@@ -19,6 +19,31 @@ fn transport(value:&[u8])->String{
         else {"other/unknown"};
     class.into()
 }
+// Bounded syntactic candidate review only. Do not resolve DNS, probe paths,
+// inspect credential helpers, parse remote helper commands or echo an address.
+fn endpoint_candidate(value:&str)->Result<String>{
+    if value.is_empty()||value.len()>2048||value.trim()!=value||value.chars().any(char::is_control){return Err(invalid());}
+    let class=transport(value.as_bytes());
+    if matches!(class.as_str(),"https"|"http"|"ssh"|"git"|"file"){
+        let Some((scheme,rest))=value.split_once("://")else{return Err(invalid());};
+        if !matches!(scheme,"https"|"http"|"ssh"|"git"|"file")||value.contains('?')||value.contains('#')||value.chars().any(char::is_whitespace){return Err(invalid());}
+        if class=="file" {
+            // Only path-shaped file URLs, no remote host, no UNC.
+            if !rest.starts_with('/')||rest.starts_with("//")||rest=="/"||rest.contains('\\'){return Err(invalid());}
+        }else{
+            let (host,path)=rest.split_once('/').ok_or_else(invalid)?;
+            let (name,port)=match host.split_once(':'){Some((n,p))=>(n,Some(p)),None=>(host,None)};
+            if name.is_empty()||name.len()>253||path.is_empty()||!name.split('.').all(|label|!label.is_empty()&&label.len()<=63&&label.as_bytes()[0].is_ascii_alphanumeric()&&label.as_bytes()[label.len()-1].is_ascii_alphanumeric()&&label.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'))||
+                port.is_some_and(|p|p.is_empty()||!p.bytes().all(|b|b.is_ascii_digit())||p.parse::<u16>().ok().is_none_or(|n|n==0))||
+                path.contains('\\'){return Err(invalid());}
+        }
+    }else if class=="local"{
+        let b=value.as_bytes();
+        let drive=cfg!(windows)&&b.first().is_some_and(u8::is_ascii_alphabetic)&&b.get(1)==Some(&b':')&&matches!(b.get(2),Some(b'/'|b'\\'));
+        if (!value.starts_with('/')&&!drive)||value.starts_with("//")||value.starts_with("\\")||value=="/"{return Err(invalid());}
+    }else{return Err(invalid());}
+    Ok(class)
+}
 fn review_remote_name(name:&str)->bool{
     let b=name.as_bytes();!b.is_empty()&&b.len()<=64&&b[0].is_ascii_alphanumeric()&&
         b.iter().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'.'|b'_'|b'-'))&&
@@ -46,7 +71,7 @@ pub(super) fn direct_context(ctx:&Context,tree_id:&str)->Result<()>{
     Ok(())
 }
 impl Git{
-    async fn direct_config_records(&self,ctx:&Context,q:&LocalConfigQuery,cancel:&Cancel)->Result<Vec<u8>>{
+    pub(super) async fn direct_config_records(&self,ctx:&Context,q:&LocalConfigQuery,cancel:&Cancel)->Result<Vec<u8>>{
         direct_context(ctx,&q.tree_id)?;
         let git_dir=PathBuf::from(&ctx.repo.git_dir);let common=PathBuf::from(&ctx.repo.common_dir);
         let worker=cancel.clone();
@@ -172,6 +197,42 @@ impl Git{
         Box::pin(self.verify_staged_head(ctx,&cancel)).await?;Box::pin(self.check_context(ctx,&q.tree_id,&cancel)).await?;
         cfg.recheck(&cancel).await?;
         if Box::pin(self.direct_config_records(ctx,&local_q,&cancel)).await?!=raw{return Err(stale());}
+        Ok(out)
+    }
+    pub async fn remote_endpoint_draft(&self,ctx:&Context,q:&crate::pb::RemoteEndpointDraftQuery,cancel:Cancel)->Result<crate::pb::RemoteEndpointDraft>{
+        use crate::pb::RemoteEndpointDraft;
+        if !review_remote_name(&q.remote_name){return Err(invalid());}
+        let candidate_transport=match q.operation{
+            1|2=>endpoint_candidate(&q.candidate)?,
+            3|4 if q.candidate.is_empty()=>String::new(),
+            _=>return Err(invalid())
+        };
+        let raw=self.direct_config_records(ctx,&LocalConfigQuery{tree_id:q.tree_id.clone()},&cancel).await?;
+        let prefix=format!("remote.{}.",q.remote_name);
+        let mut dependencies=BTreeMap::<Vec<u8>,Vec<&[u8]>>::new();
+        let mut out=RemoteEndpointDraft{tree_id:q.tree_id.clone(),remote_name:q.remote_name.clone(),operation:q.operation,candidate_transport,..Default::default()};
+        for (key,val) in records(&raw)?{
+            if is_include(key){out.include_count+=1;}
+            if key.starts_with(b"url.")&&(key.ends_with(b".insteadof")||key.ends_with(b".pushinsteadof")){out.rewrite_rules_present=true;}
+            if let Some(field)=key.strip_prefix(prefix.as_bytes()){
+                out.direct_remote_keys+=1;
+                match field{b"url"=>out.direct_fetch_count+=1,b"pushurl"=>out.direct_push_count+=1,b"fetch"=>out.direct_fetch_rules+=1,b"push"=>out.direct_push_rules+=1,_=>{}}
+            }
+            if let Some(name)=key.strip_prefix(b"branch.").and_then(|b|b.strip_suffix(b".remote")){
+                dependencies.entry(name.to_vec()).or_default().push(val);
+            }
+        }
+        if out.direct_remote_keys==0{return Err(failure(ErrorCode::StaleContext,"指定远端已不存在于直接配置，请重新选择"));}
+        for (name,values) in dependencies{
+            if values.contains(&q.remote_name.as_bytes()){
+                out.configured_branch_dependencies+=1;
+                let exact=std::str::from_utf8(&name).ok().filter(|s|review_branch_tail(s)).is_some_and(|n|ctx.repo.branches.iter().any(|b|b.name==format!("refs/heads/{n}")));
+                out.dependencies_incomplete|=values.len()!=1||!exact;
+            }
+        }
+        out.dependencies_incomplete|=ctx.repo.branches_truncated||out.include_count!=0;
+        out.planned_fetch_count=match q.operation{1=>1,4=>0,_=>out.direct_fetch_count};
+        out.planned_push_count=match q.operation{2=>1,3|4=>0,_=>out.direct_push_count};
         Ok(out)
     }
     pub async fn config_draft(&self,ctx:&Context,q:&crate::pb::ConfigDraftQuery,cancel:Cancel)->Result<crate::pb::ConfigDraftPreview>{
@@ -311,7 +372,7 @@ impl Git{
         Ok(result)
     }
 }
-fn records(raw:&[u8])->Result<Vec<(&[u8],&[u8])>>{
+pub(super) fn records(raw:&[u8])->Result<Vec<(&[u8],&[u8])>>{
     if raw.is_empty(){return Ok(vec![]);}
     let body=raw.strip_suffix(&[0]).ok_or_else(failed)?;
     let mut parsed=Vec::new();

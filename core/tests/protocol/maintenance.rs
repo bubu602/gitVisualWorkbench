@@ -197,3 +197,105 @@ fn maintenance_repack_and_refs_simulation_both_formats(){
         let before=snapshot(dir);assert!(matches!(c.call(repack()),Reply::Failure(_)));assert_eq!(before,snapshot(dir));
     }
 }
+#[test]
+fn maintenance_gc_and_legacy_component_readonly_both_formats(){
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","gc fixture"]);
+        git(dir,&["config","gc.pruneExpire","2.weeks.ago"]);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let plan=||Action::MaintenanceGcPlan(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()});
+        let legacy=||Action::MaintenanceRedundant(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()});
+        let before=snapshot(dir);
+        let Reply::MaintenanceGcPlan(p)=c.call(plan())else{panic!("gc precheck")};
+        assert!(p.check_complete&&!p.busy&&p.space_known&&p.duplicates_known&&p.integrity_complete);
+        assert!(p.prune_policy=="2.weeks.ago"&&!p.blocker.is_empty());assert_eq!(before,snapshot(dir));
+        let Reply::MaintenanceRedundant(r)=c.call(legacy())else{panic!("legacy capability")};
+        let output=Command::new(executable()).arg("--list-cmds=builtins").output().unwrap();assert!(output.status.success());
+        let available=String::from_utf8(output.stdout).unwrap().split_ascii_whitespace().any(|v|v=="pack-redundant");
+        assert!(r.capability_checked&&!r.history_collected&&r.builtin_present==available);
+        assert_eq!(before,snapshot(dir));
+        std::fs::write(dir.join("unreferenced.txt"),b"unreferenced fixture").unwrap();git(dir,&["hash-object","-w","unreferenced.txt"]);
+        git(dir,&["config","gc.pruneExpire","token=fixture-secret"]);
+        let before=snapshot(dir);
+        let Reply::MaintenanceGcPlan(p)=c.call(plan())else{panic!("protected roots")};
+        assert!(p.requires_protection&&p.unreachable_count>0&&p.prune_policy=="未知（需复核）");assert_eq!(before,snapshot(dir));
+        std::fs::write(dir.join(".git/index.lock"),b"fixture owner").unwrap();
+        let before=snapshot(dir);
+        let Reply::MaintenanceGcPlan(p)=c.call(plan())else{panic!("busy")};
+        assert!(p.busy&&!p.check_complete&&!p.space_known);assert_eq!(before,snapshot(dir));
+    }
+}
+#[test]
+fn maintenance_expiry_original_mtime_both_formats(){
+    use gitdock_core::pb::MaintenanceExpiryQuery;
+    use std::time::{Duration,SystemTime};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","retained"]);git(dir,&["repack","-a"]);
+        let old_file=dir.join("old.txt");let fresh_file=dir.join("fresh.txt");
+        std::fs::write(&old_file,b"old unreachable fixture").unwrap();std::fs::write(&fresh_file,b"fresh unreachable fixture").unwrap();
+        let hash=|name:&str|{
+            let out=Command::new(executable()).current_dir(dir).args(["hash-object","-w",name])
+                .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).output().unwrap();
+            assert!(out.status.success());String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let old=hash("old.txt");let fresh=hash("fresh.txt");
+        let old_object=dir.join(".git/objects").join(&old[..2]).join(&old[2..]);
+        let mut perms=std::fs::metadata(&old_object).unwrap().permissions();
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;perms.set_mode(0o600);}
+        #[cfg(windows)] perms.set_readonly(false);
+        std::fs::set_permissions(&old_object,perms).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&old_object).unwrap().set_times(std::fs::FileTimes::new().set_modified(SystemTime::now()-Duration::from_secs(20*86400))).unwrap();
+        let observed=std::fs::metadata(&old_object).unwrap().modified().unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=|expire_days|Action::MaintenanceExpiry(MaintenanceExpiryQuery{tree_id:repo.tree_id.clone(),expire_days});
+        let before=snapshot(dir);
+        let Reply::MaintenanceExpiry(p)=c.call(q(14))else{panic!("expiry preview")};
+        assert!(p.candidates.iter().any(|o|o.oid==old&&o.object_type=="blob")&&!p.candidates.iter().any(|o|o.oid==fresh));
+        assert!(p.excluded_packed_duplicates>0);
+        let Reply::MaintenanceExpiry(long)=c.call(q(30))else{panic!("different cutoff")};
+        assert!(long.candidates.is_empty()&&long.cutoff_epoch_seconds<p.cutoff_epoch_seconds);
+        assert!(matches!(c.call(q(0)),Reply::Failure(_)));assert_eq!(before,snapshot(dir));
+        assert_eq!(observed,std::fs::metadata(&old_object).unwrap().modified().unwrap());
+    }
+}
+#[test]
+fn maintenance_diagnostic_archive_and_issue_draft_both_formats(){
+    use sha2::{Digest,Sha256};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","secret-fixture-message"]);
+        git(dir,&["config","remote.origin.url","https://fixture-secret@example.invalid/private"]);
+        let head=oid(dir);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let archive=||Action::MaintenanceDiagnosticArchive(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()});
+        let issue=||Action::MaintenanceIssueDraft(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()});
+        let before=snapshot(dir);
+        let Reply::MaintenanceDiagnosticArchive(a)=c.call(archive())else{panic!("archive")};
+        assert!(a.stats_available&&a.entries.len()==2&&a.data.starts_with(b"PK\x03\x04"));
+        assert_eq!(a.sha256,format!("{:x}",Sha256::digest(&a.data)));
+        let mut at=0;let mut content=String::new();
+        for entry in &a.entries{
+            assert_eq!(&a.data[at..at+4],b"PK\x03\x04");
+            let size=u32::from_le_bytes(a.data[at+22..at+26].try_into().unwrap()) as usize;
+            let len=u16::from_le_bytes(a.data[at+26..at+28].try_into().unwrap()) as usize;
+            at+=30;assert_eq!(&a.data[at..at+len],entry.name.as_bytes());at+=len;
+            assert_eq!(size,entry.bytes as usize);
+            let data=&a.data[at..at+size];assert_eq!(entry.sha256,format!("{:x}",Sha256::digest(data)));
+            content.push_str(std::str::from_utf8(data).unwrap());at+=size;
+        }
+        assert_eq!(&a.data[at..at+4],b"PK\x01\x02");assert!(content.contains("\"stats_available\": true"));
+        assert!(!content.contains("fixture-secret")&&!content.contains("secret-fixture-message")&&!content.contains(&head)&&!content.contains(dir.to_str().unwrap()));
+        let Reply::MaintenanceIssueDraft(draft)=c.call(issue())else{panic!("draft")};
+        assert!(draft.stats_available&&draft.text.contains("Reproduction steps")&&!draft.text.contains("fixture-secret")&&!draft.text.contains(&head)&&!draft.text.contains(dir.to_str().unwrap()));
+        assert_eq!(draft.sha256,format!("{:x}",Sha256::digest(draft.text.as_bytes())));assert_eq!(before,snapshot(dir));
+        std::fs::write(dir.join(".git/objects/info/alternates"),b"/fixture-private-external-path\n").unwrap();
+        let before=snapshot(dir);
+        let Reply::MaintenanceDiagnosticArchive(a)=c.call(archive())else{panic!("unavailable stats")};
+        assert!(!a.stats_available&&!String::from_utf8_lossy(&a.data).contains("fixture-private-external-path"));
+        let Reply::MaintenanceIssueDraft(d)=c.call(issue())else{panic!("unavailable draft")};
+        assert!(!d.stats_available&&!d.text.contains("loose_objects")&&!d.text.contains("fixture-private-external-path"));assert_eq!(before,snapshot(dir));
+    }
+}

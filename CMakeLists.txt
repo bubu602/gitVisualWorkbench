@@ -37,7 +37,7 @@ target_include_directories(gitdock_ui PUBLIC desktop/src)
 qt_add_executable(gitdock WIN32 MACOSX_BUNDLE desktop/src/main.cpp)
 target_link_libraries(gitdock PRIVATE gitdock_ui)
 if(GITDOCK_ENABLE_ACCEPTANCE_SMOKE)
-    target_sources(gitdock PRIVATE desktop/src/AcceptanceSmoke.cpp desktop/src/AcceptanceSmoke.h desktop/src/V3EvidenceProbe.cpp)
+    target_sources(gitdock PRIVATE desktop/src/AcceptanceSmoke.cpp desktop/src/AcceptanceSmoke.h desktop/src/V3EvidenceProbe.cpp desktop/src/V3RepositoryEvidenceProbe.cpp)
     # MainWindow's acceptance-only friend declaration must be identical
     # across the UI library, MOC output and all linked consumers.
     target_compile_definitions(gitdock_ui PUBLIC GITDOCK_ACCEPTANCE_SMOKE)
@@ -213,10 +213,16 @@ if(BUILD_TESTING)
         add_dependencies(workspace_test_core gitdock_core)
         add_dependencies(workspace_flow_test workspace_test_core)
     endif()
-    add_test(NAME workspace_flow COMMAND "${CMAKE_COMMAND}"
-        "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
-        "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow.txt"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
-    set_tests_properties(workspace_flow PROPERTIES TIMEOUT 180)
-    set_tests_properties(history_model workspace workspace_flow PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    # Every discovered Qt test appears in exactly one shard. Preserve each
+    # test's own assertions/watchdogs while avoiding monolithic suite timeout.
+    foreach(shard RANGE 0 11)
+        add_test(NAME workspace_flow_${shard} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_${shard}.txt"
+            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=12"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
+        set_tests_properties(workspace_flow_${shard} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    set_tests_properties(history_model workspace task_audit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 endif()

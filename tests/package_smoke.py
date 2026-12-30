@@ -465,6 +465,8 @@ def sample_app(exe, git, fixture, state, env, label):
 # Deliberately partial evidence export, separate from release_manifest.json.
 # Canonical reference digests are checked against the pinned CSVs in unit tests.
 V3_PARTIAL_REFERENCES = {
+    "GD-010": "2c278a2a0add4316b7e5a642597d58e8a29d3f5e32f5f6b632fc5b9c67050380",
+    "GD-013": "172b65acaf35b1b2aa783dca7b9b69eb9fe5b1c03df9a202c1be43d40cd204fb",
     "GD-017": "b56aa4fa7827cfcbdb6b854da0b3c1c482aac38ce9b59ee03783eae578d52559",
     "GD-017-B": "eee5c8522517f7147311e1c5725f96420e6ed7d2a949e3384d5b01ceaac3b3b1",
 }
@@ -475,6 +477,11 @@ def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_ins
     probe.mkdir()
     original = snapshot(fixture)
     execute([exe, "--v3-evidence-probe", probe], cwd=exe.parent, env=env, timeout=30)
+    repo_probe = state / "v3-repository-partial-probe"
+    repo_probe.mkdir()
+    git = Path(shutil.which("git", path=env.get("PATH")) or "").resolve(strict=True)
+    execute([exe, "--v3-repository-evidence-probe", git, fixture, repo_probe],
+            cwd=exe.parent, env=env, timeout=90)
     observed = snapshot(fixture)
     if original != observed:
         raise RuntimeError("V3 probe changed repository")
@@ -483,8 +490,17 @@ def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_ins
             or raw.get("release_eligible") is not False or not raw.get("assertions")
             or not all(a.get("pass") is True for a in raw["assertions"])):
         raise RuntimeError("V3 partial evidence failed")
+    repo_raw = json.loads((repo_probe / "probe.json").read_text(encoding="utf-8"))
+    if (repo_raw.get("schema") != "v3-repository-partial-probe-1"
+            or repo_raw.get("probe_completed") is not True or repo_raw.get("release_eligible") is not False
+            or set(repo_raw.get("results", {})) != {"GD-010", "GD-013"}
+            or repo_raw.get("display_backend") != raw.get("display_backend")
+            or any(not v.get("scope") or not v.get("assertions")
+                   or not all(a.get("pass") is True for a in v["assertions"]) for v in repo_raw["results"].values())):
+        raise RuntimeError("V3 repository partial evidence failed")
     if native_installed:
         validate_display_backend(raw, env)
+        validate_display_backend(repo_raw, env)
     platform_id = {"Linux":"linux-x64","Windows":"windows-x64","Darwin":"macos-arm64"}[platform.system()]
     actual_arch = platform.machine().lower()
     if (platform_id == "macos-arm64" and actual_arch not in ("arm64","aarch64")
@@ -494,22 +510,35 @@ def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_ins
     before = hashlib.sha256(json.dumps(original,sort_keys=True).encode()).hexdigest()
     after = hashlib.sha256(json.dumps(observed,sort_keys=True).encode()).hexdigest()
     results = {}
+    screenshot_hashes = set()
     for identifier,reference_sha in V3_PARTIAL_REFERENCES.items():
-        png = probe / (identifier + ".png")
+        if identifier in repo_raw["results"]:
+            case = repo_raw["results"][identifier]
+            source = repo_probe
+            capture_method = repo_raw["screenshot_method"]
+        else:
+            case = raw
+            source = probe
+            capture_method = raw["screenshot_method"]
+        png = source / (identifier + ".png")
         if png.stat().st_size < 32 or png.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
             raise RuntimeError("V3 probe screenshot missing or malformed")
+        png_sha = digest(png)
+        if png_sha in screenshot_hashes:
+            raise RuntimeError("V3 partial screenshots reused across visual slices")
+        screenshot_hashes.add(png_sha)
         shutil.copyfile(png, output / png.name)
         obs = output / (identifier + ".json")
         obs.write_text(json.dumps({
             "id":identifier,"candidate":identity["candidate_sha"],"platform":platform_id,
             "reference_sha256":reference_sha,"result":"partial","release_eligible":False,
-            "assertions":raw["assertions"],"capture_method":raw["screenshot_method"],
-            "scope":raw["scope"],"side_effects":{"before":before,"after":after,
+            "assertions":case["assertions"],"capture_method":capture_method,
+            "scope":case["scope"],"side_effects":{"before":before,"after":after,
                 "expected":"unchanged fixture","observed":"unchanged fixture"}
         },ensure_ascii=False,indent=2),encoding="utf-8")
         results[identifier] = {"reference_sha256":reference_sha,"result":"partial",
             "observations":{"path":obs.name,"sha256":digest(obs)},
-            "screenshot":{"path":png.name,"sha256":digest(output/png.name)}}
+            "screenshot":{"path":png.name,"sha256":png_sha}}
     manifest = {
         "schema":"v3-partial-evidence-1","candidate":identity["candidate_sha"],
         "platform":platform_id,"package_sha256":identity["package_sha256"],

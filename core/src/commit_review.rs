@@ -26,13 +26,23 @@ pub(crate) fn content_hint(bytes:&[u8])->ContentHint {
     ContentHint::Clear
 }
 
-pub(crate) fn record_content(result:&mut CommitReview,row:u32,hint:ContentHint){
+pub(crate) fn sensitive_locations(bytes:&[u8])->(Vec<u32>,bool){
+    let all=bytes.windows(b"private key".len()).any(|w|w.eq_ignore_ascii_case(b"private key"));
+    let mut locations=Vec::new();let mut more=false;
+    for (i,line) in bytes.split_inclusive(|b|*b==b'\n').enumerate(){
+        if all||crate::selection::sensitive_line(line){
+            if locations.len()==64{more=true;break;}locations.push((i+1) as u32);
+        }
+    }
+    (locations,more)
+}
+pub(crate) fn record_content(result:&mut CommitReview,row:u32,hint:ContentHint,locations:Vec<u32>,more:bool){
     let kind=match hint {
         ContentHint::Clear=>{result.content_scanned+=1;return;},
         ContentHint::Suspect=>{result.content_scanned+=1;Kind::CommitReviewSensitiveContent},
         ContentHint::Unchecked=>{result.content_unchecked+=1;Kind::CommitReviewContentUnchecked},
     };
-    result.issues.push(CommitReviewIssue{kind:kind as i32,file_index:row});
+    result.issues.push(CommitReviewIssue{kind:kind as i32,file_index:row,sensitive_line_hints:locations,more_line_hints:more});
 }
 
 pub(crate) fn validate_message(message:&str)->Result<()> {
@@ -103,7 +113,7 @@ pub(crate) fn review(list:&StagedList,message:&str,sequence:bool)->Result<Commit
     validate_message(message)?;
     if list.files.len()>1000 {return Err(failure(ErrorCode::ResourceLimit,"暂存文件数超过复核预算"));}
     let mut issues=Vec::new();
-    let mut note=|kind:Kind,file_index:u32|issues.push(CommitReviewIssue{kind:kind as i32,file_index});
+    let mut note=|kind:Kind,file_index:u32|issues.push(CommitReviewIssue{kind:kind as i32,file_index,..Default::default()});
     if list.files.is_empty(){note(Kind::CommitReviewEmpty,0);}
     if sequence{note(Kind::CommitReviewSequence,0);}
     if content_hint(message.as_bytes())==ContentHint::Suspect{note(Kind::CommitReviewSensitiveMessage,0);}

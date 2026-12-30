@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include <QMessageBox>
 #include "WorkspaceInventory.h"
 
 #include <QListWidget>
@@ -203,6 +204,19 @@ void MainWindow::showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 
         std::move(request), std::move(cancel), inventory->omitted, focusKey, includeUntracked,
         int(list.status_limit()), std::move(batch),
         [this](const QByteArray &key) { openInventoryStaged(key); })) return invalid();
+    if(list.preview_available()){
+        worktreePane_->setStageRequest([this,inventoryId](const Pane::Selection &selection,quint64 generation,int total,const QVector<Model::Edit>&edits){
+            if(active_||pages_->currentWidget()!=worktreePage_||!hasRepo_||
+               selection.treeId.toStdString()!=repo_.tree_id()||selection.stagedSnapshotId.toStdString()!=stagedList_.snapshot_id()){
+                worktreePane_->finishStageReview(tr("选区已变化，请重新预览。"));return;
+            }
+            gitdock::v1::Request r;auto *q=r.mutable_stage_candidate();q->set_tree_id(selection.treeId.toStdString());
+            auto *s=q->mutable_selection();s->set_tree_id(q->tree_id());s->set_staged_snapshot_id(selection.stagedSnapshotId.toStdString());
+            s->set_path_key(selection.pathKey.toStdString());s->set_selection_id(generation);s->set_inventory_request_id(inventoryId);s->set_limit(200);
+            q->set_total_rows(total);for(const auto &id:edits){auto *e=q->add_selected();e->set_hunk(id.hunk);e->set_added(id.added);e->set_ordinal(id.ordinal);}
+            queue({Kind::StageCandidate,std::move(r)});
+        });
+    }
     const auto yesNo=[this](bool value){return value?tr("可用"):tr("不可用");};
     observedCapabilities_=tr("工作树预览：%1；未跟踪清单：%2；批量状态上限：%3。")
         .arg(yesNo(list.preview_available()),yesNo(list.untracked_available())).arg(list.status_limit());
@@ -243,6 +257,7 @@ void MainWindow::showWorktreePreview(const gitdock::v1::WorktreePreview &page,
                 line.truncated() || line.escaped_controls()))) return invalid();
         Model::Line row;
         row.anchor = {line.source_line(), line.added()};
+        row.edit=Model::Edit{line.hunk(),line.added(),line.ordinal()};
         switch (line.kind()) {
         case PREVIEW_TEXT: row.kind = Model::Kind::Text; break;
         case PREVIEW_MASKED: row.kind = Model::Kind::Masked; break;
@@ -264,6 +279,38 @@ void MainWindow::showWorktreePreview(const gitdock::v1::WorktreePreview &page,
     setStatus(tr("已检查所选文件的索引与工作树状态。"));
 }
 
+namespace {
+QVector<WorktreePreviewModel::Edit> stageEdits(const gitdock::v1::StageCandidateQuery &q){
+    QVector<WorktreePreviewModel::Edit> edits;for(const auto &e:q.selected())edits.append({e.hunk(),e.added(),e.ordinal()});return edits;
+}
+WorktreePreviewPane::Selection stageSelection(const gitdock::v1::StageCandidateQuery &q){
+    const auto &s=q.selection();return {QByteArray::fromStdString(s.tree_id()),QByteArray::fromStdString(s.staged_snapshot_id()),QByteArray::fromStdString(s.path_key())};
+}
+}
+void MainWindow::stageCandidateFailure(const gitdock::v1::StageCandidateQuery &q,const gitdock::v1::Failure &f){
+    if(q.has_selection()&&worktreePane_->stageGenerationMatches(stageSelection(q),q.selection().selection_id()))
+        worktreePane_->finishStageReview(QString::fromStdString(f.message())+tr("。未暂存任何行；重新预览后再复核。"));
+}
+void MainWindow::showStageCandidate(const gitdock::v1::StageCandidate &draft,const gitdock::v1::StageCandidateQuery &q){
+    if(!q.has_selection()||!worktreePane_->stageGenerationMatches(stageSelection(q),q.selection().selection_id()))return;
+    if(!worktreePane_->stageMatches(stageSelection(q),q.selection().selection_id(),stageEdits(q))){
+        worktreePane_->finishStageReview(tr("复核期间选区已改变。旧结果未显示；请重新预览和选择。"));return;
+    }
+    if(!draft.has_selection()||draft.selection().SerializeAsString()!=q.SerializeAsString()||draft.execution_allowed()||
+        draft.candidate_oid().size()!=(repo_.object_format()=="sha256"?64u:40u)||draft.candidate_oid().find_first_not_of("0123456789abcdef")!=std::string::npos||
+        (draft.result_mode()!=0100644&&draft.result_mode()!=0100755)||draft.result_bytes()>4*1024*1024||draft.result_lines()>100000||
+        q.total_rows()<static_cast<uint32_t>(q.selected_size())||draft.unselected_edits()!=q.total_rows()-q.selected_size()||draft.sensitive_line_hints_size()>64){
+        offline(tr("选行候选响应无效，请重新打开仓库。"));return;
+    }
+    QStringList sensitive;uint32_t prev=0;
+    for(auto n:draft.sensitive_line_hints()){if(n<=prev||n>draft.result_lines()){offline(tr("候选敏感行标识无效。"));return;}prev=n;sensitive.append(QString::number(n));}
+    worktreePane_->finishStageReview(tr("候选核对完成，未写入索引。重新预览可再次选行。"));
+    QString text=tr("已选 %1 条变更；其余 %2 条保留在工作树。\n预计索引：%3 行，%4 字节。\n候选对象：%5")
+        .arg(q.selected_size()).arg(draft.unselected_edits()).arg(draft.result_lines()).arg(draft.result_bytes()).arg(QString::fromStdString(draft.candidate_oid()));
+    if(!sensitive.isEmpty())text+=tr("\n疑似敏感行：%1%2（原值未返回）").arg(sensitive.join(", "),draft.more_line_hints()?tr(" 等"):QString{});
+    text+=tr("\n这是只读候选，未形成备份/执行授权。暂存写门禁未开放，未修改索引或工作文件。");
+    QMessageBox::information(this,tr("逐行暂存候选复核（未执行）"),text);
+}
 void MainWindow::showWorktreeStatus(const gitdock::v1::WorktreeStatus &status,
                                     const gitdock::v1::WorktreeStatusQuery &q) {
     const auto invalid = [this] { offline(tr("工作树检查结果与所选文件不一致，请重新打开仓库。")); };

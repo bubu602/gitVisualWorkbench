@@ -12,6 +12,8 @@ message Request {
     MaintenancePackQuery maintenance_pack = 102;
     RepositoryStructureQuery repository_structure = 111;
     InitPreflightQuery init_preflight = 77;
+    StageCandidateQuery stage_candidate = 131;
+    StageConfirmRequest stage_confirm = 132;
     BackupInspectQuery backup_inspect = 117;
     BackupRestorePrecheckQuery backup_restore_precheck = 118;
     WriteOccupancyQuery write_occupancy = 105;
@@ -26,7 +28,13 @@ message Request {
     MaintenanceIntegrityQuery maintenance_integrity = 109;
     MaintenanceSpaceQuery maintenance_repack_preview = 119;
     MaintenanceSpaceQuery maintenance_pack_refs_preview = 120;
+    MaintenanceSpaceQuery maintenance_gc_plan = 121;
+    MaintenanceSpaceQuery maintenance_redundant = 122;
+    MaintenanceExpiryQuery maintenance_expiry = 140;
+    MaintenanceSpaceQuery maintenance_diagnostic_archive = 141;
+    MaintenanceSpaceQuery maintenance_issue_draft = 142;
     LocalConfigQuery local_config = 61;
+    RemoteEndpointDraftQuery remote_endpoint_draft = 125;
     RemoteReviewQuery remote_review = 123;
     ConfigDraftQuery config_draft = 113;
     LocalConfigQuery maintenance_config = 91;
@@ -72,6 +80,10 @@ message Request {
     FileHistoryQuery file_history = 37;
     LargeFilesQuery large_files = 59;
     CommitAttributesQuery commit_attributes = 49;
+    RevisionFormatQuery revision_format = 143;
+    IdentityVariableQuery identity_variable = 144;
+    TextPresentationQuery text_presentation = 145;
+    ArchiveOriginQuery archive_origin = 146;
     RefUpdateQuery ref_update_review = 127;
     SymbolicQuery symbolic_query = 128;
     RevisionRangeQuery revision_range = 129;
@@ -86,6 +98,8 @@ message Request {
     CommitNoteQuery commit_note = 75;
     ObjectMetadataQuery object_metadata = 50;
     BisectDraftQuery bisect_draft = 41;
+    MergeMessageQuery merge_message = 137;
+    MergeConflictQuery three_way_file = 135;
     MergeConflictQuery merge_conflict = 38;
     ResetRiskQuery reset_risk = 47;
     RebasePlanQuery rebase_plan = 39;
@@ -125,6 +139,17 @@ message AliasConfigRow {
   string display_name = 1; uint32 definitions = 2; uint32 empty_count = 3; uint32 shell_like_count = 4;
 }
 enum ConfigDraftTarget { CONFIG_DRAFT_TARGET_UNSPECIFIED = 0; CONFIG_DRAFT_PULL_REBASE = 1; CONFIG_DRAFT_USER_NAME = 2; CONFIG_DRAFT_USER_EMAIL = 3; CONFIG_DRAFT_SIGNING = 4; CONFIG_DRAFT_ALIAS = 5; }
+enum RemoteEndpointOperation { REMOTE_ENDPOINT_OPERATION_UNSPECIFIED = 0; REMOTE_ENDPOINT_REPLACE_FETCH = 1; REMOTE_ENDPOINT_REPLACE_PUSH = 2; REMOTE_ENDPOINT_REMOVE_PUSH_OVERRIDE = 3; REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG = 4; }
+message RemoteEndpointDraftQuery {
+ string tree_id = 1; string remote_name = 2; RemoteEndpointOperation operation = 3; string candidate = 4;
+}
+message RemoteEndpointDraft {
+ string tree_id = 1; string remote_name = 2; RemoteEndpointOperation operation = 3;
+ uint32 direct_fetch_count = 4; uint32 direct_push_count = 5; uint32 planned_fetch_count = 6; uint32 planned_push_count = 7;
+ uint32 direct_fetch_rules = 8; uint32 direct_push_rules = 9; uint32 direct_remote_keys = 10;
+ uint32 configured_branch_dependencies = 11; bool dependencies_incomplete = 12;
+ uint32 include_count = 13; bool rewrite_rules_present = 14; string candidate_transport = 15;
+}
 message RemoteReviewQuery {
  string tree_id = 1; string remote_name = 2; string previously_observed_oid = 3;
 }
@@ -164,7 +189,7 @@ message ExactRefResults { string tree_id = 1; repeated ExactRefRow rows = 2; boo
 message SignatureMetadataQuery { string tree_id = 1; string oid = 2; }
 message SignatureMetadata {
   string tree_id = 1; string oid = 2; string object_type = 3; string target_oid = 4;
-  string format_hint = 5; bool present = 6;
+  string format_hint = 5; bool present = 6; bool object_hash_verified = 7; bool envelope_complete = 8; string verification_state = 9; bool helper_executed = 10; string target_type = 11;
 }
 message VersionQuery { string tree_id = 1; string oid = 2; bool annotated_only = 3; bool force_long = 4; }
 message VersionDescription { string tree_id = 1; string oid = 2; string description = 3; string abbreviation = 4; string tag = 5; uint32 distance = 6; bool annotated_only = 7; bool force_long = 8; }
@@ -201,6 +226,8 @@ message Response {
     MaintenancePack maintenance_pack = 102;
     RepositoryStructure repository_structure = 112;
     InitPreflight init_preflight = 78;
+    StageCandidate stage_candidate = 131;
+    StageConfirmation stage_confirm = 132;
     BackupInspection backup_inspect = 117;
     BackupRestorePrecheck backup_restore_precheck = 118;
     WriteOccupancy write_occupancy = 105;
@@ -215,7 +242,13 @@ message Response {
     MaintenanceIntegrity maintenance_integrity = 109;
     MaintenanceRepackPreview maintenance_repack_preview = 119;
     MaintenancePackRefsPreview maintenance_pack_refs_preview = 120;
+    MaintenanceGcPlan maintenance_gc_plan = 121;
+    MaintenanceRedundant maintenance_redundant = 122;
+    MaintenanceExpiryPreview maintenance_expiry = 140;
+    MaintenanceDiagnosticArchive maintenance_diagnostic_archive = 141;
+    MaintenanceIssueDraft maintenance_issue_draft = 142;
     LocalConfigOverview local_config = 62;
+    RemoteEndpointDraft remote_endpoint_draft = 126;
     RemoteReview remote_review = 124;
     ConfigDraftPreview config_draft = 114;
     MaintenanceConfigOverview maintenance_config = 92;
@@ -261,6 +294,10 @@ message Response {
     FileHistoryResults file_history = 38;
     LargeFiles large_files = 60;
     CommitAttributes commit_attributes = 50;
+    RevisionFormatResult revision_format = 143;
+    IdentityVariableResult identity_variable = 144;
+    TextPresentationResult text_presentation = 145;
+    ArchiveOriginResult archive_origin = 146;
     RefUpdateReview ref_update_review = 127;
     SymbolicResult symbolic_query = 128;
     RevisionRangeResult revision_range = 129;
@@ -275,6 +312,8 @@ message Response {
     CommitNote commit_note = 76;
     ObjectMetadata object_metadata = 51;
     BisectDraft bisect_draft = 42;
+    MergeMessageDraft merge_message = 138;
+    ThreeWayFileResult three_way_file = 136;
     MergeConflictContext merge_conflict = 39;
     ResetRisk reset_risk = 48;
     RebasePlan rebase_plan = 40;
@@ -384,6 +423,15 @@ message LargeFiles { string tree_id = 1; string oid = 2; uint32 regular_count = 
 message CommitAttributesQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; }
 message CommitAttribute { string name = 1; string value = 2; bool masked = 3; }
 message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4; string blob_oid = 5; repeated CommitAttribute attributes = 6; }
+message RevisionFormatQuery { string tree_id=1; repeated string revisions=2; string input_blob_oid=3; bool nul_input=4; bool full_oid=5; }
+message RevisionFormatResult { string tree_id=1; string status=2; uint32 total=3; uint32 failed_line=4; uint32 unprocessed=5; bool full_oid=6; repeated RevisionFormatRow rows=7; }
+message RevisionFormatRow { uint32 line=1; string oid=2; string display_oid=3; string subject=4; }
+message IdentityVariableQuery { string tree_id=1; }
+message IdentityVariableResult { string tree_id=1; string status=2; uint32 name_count=3; uint32 email_count=4; bool include_present=5; bool effective_available=6; string display_name=7; bool email_configured=8; bool native_local_check=9; }
+message TextPresentationQuery { string tree_id=1; string mode=2; string text=3; uint32 width=4; bool column_major=5; bool compact=6; string input_blob_oid=7; }
+message TextPresentationResult { string tree_id=1; string mode=2; string status=3; string scheme=4; string host=5; string port=6; string path_hint=7; bool local=8; bool credentials_hidden=9; bool native_confirmed=10; string output=11; }
+message ArchiveOriginQuery { string tree_id=1; string blob_oid=2; bool live_file=3; }
+message ArchiveOriginResult { string tree_id=1; string blob_oid=2; string status=3; string commit_oid=4; bool local_commit=5; }
 message RefUpdateQuery { string tree_id=1; string name=2; string expected_old=3; string target_oid=4; }
 message RefUpdateReview { RefUpdateQuery selection=1; string current_oid=2; string status=3; bool old_matches=4; bool target_exists=5; bool target_commit=6; bool checked_out=7; bool occupancy_known=8; bool write_enabled=9; }
 message SymbolicQuery { string tree_id=1; string name=2; bool recursive=3; }
@@ -423,7 +471,7 @@ message BisectDraft { string tree_id = 1; string good_oid = 2; string bad_oid = 
 
 message MergeConflictQuery {
   string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
-  bytes path_key = 5; uint32 offset = 6;
+  bytes path_key = 5; uint32 offset = 6; string expected_base_blob = 7; string expected_left_blob = 8; string expected_right_blob = 9; bool include_reuse = 10;
 }
 enum MergeConflictSideState { CONFLICT_SIDE_UNSPECIFIED = 0; CONFLICT_SIDE_MISSING = 1; CONFLICT_SIDE_DIRECTORY = 2; CONFLICT_SIDE_TEXT = 3; CONFLICT_SIDE_METADATA_ONLY = 4; }
 message MergeConflictSide {
@@ -523,6 +571,8 @@ message CommitReviewIssue {
   CommitReviewIssueKind kind = 1;
   // One-based staged-list row (zero is repository-wide); not an executable path.
   uint32 file_index = 2;
+  repeated uint32 sensitive_line_hints = 3;
+  bool more_line_hints = 4;
 }
 enum LocalIdentityHint {
   LOCAL_IDENTITY_UNSPECIFIED = 0;
@@ -1012,3 +1062,62 @@ message MaintenancePackRefsRow { string display_name = 1; string oid = 2; bool l
 message MaintenancePackRefsPreview {
   string tree_id = 1; bool verified = 2; uint32 direct_count = 3; repeated MaintenancePackRefsRow rows = 4;
 }
+
+message MaintenanceGcPlan {
+  string tree_id = 1; bool check_complete = 2; bool busy = 3;
+  bool integrity_complete = 4; bool space_known = 5; bool duplicates_known = 6;
+  uint64 loose_count = 7; uint64 pack_count = 8; uint32 duplicate_count = 9;
+  uint32 unreachable_count = 10; bool requires_protection = 11;
+  string prune_policy = 12; string reflog_policy = 13; string unreachable_reflog_policy = 14;
+  bool indirect_policy = 15; string blocker = 16;
+}
+message MaintenanceRedundant {
+  string tree_id = 1; bool capability_checked = 2; bool builtin_present = 3;
+  bool history_collected = 4; string git_version = 5;
+}
+
+
+// Selected raw-byte candidate planning after the complete, current approved
+// worktree preview. No raw bytes, user patches or execution ticket cross IPC.
+message StageEdit { uint32 hunk = 1; bool added = 2; uint32 ordinal = 3; }
+message StageCandidateQuery {
+  string tree_id = 1;
+  WorktreePreviewQuery selection = 2;
+  uint32 total_rows = 3;
+  repeated StageEdit selected = 4;
+}
+message StageCandidate {
+  StageCandidateQuery selection = 1;
+  string candidate_oid = 2;
+  uint32 result_mode = 3;
+  uint32 result_bytes = 4;
+  uint32 result_lines = 5;
+  uint32 unselected_edits = 6;
+  repeated uint32 sensitive_line_hints = 7;
+  bool more_line_hints = 8;
+  bool execution_allowed = 9;
+}
+// Reserved typed confirmation; ordinary installed dispatcher rejects it.
+message StageConfirmRequest { string tree_id = 1; bytes receipt_digest = 2; bytes challenge = 3; bool explicitly_confirmed = 4; }
+message StageConfirmation { int64 task_id = 1; uint32 state = 2; }
+
+message ThreeWayFileResult { MergeConflictQuery query = 1; string base_blob = 2; string left_blob = 3; string right_blob = 4; uint32 conflicts = 5; uint32 total_lines = 6; bool truncated = 7; repeated CommitSourceLine lines = 8; ReuseCandidate reuse = 9; }
+
+message MergeMessageQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4; }
+message MergeMessageSource { string oid = 1; string subject = 2; }
+message MergeMessageDraft { MergeMessageQuery query = 1; string text = 2; repeated MergeMessageSource sources = 3; }
+
+message ReuseCandidate { string status = 1; string cache_id = 2; uint32 total_lines = 3; bool truncated = 4; repeated CommitSourceLine lines = 5; }
+message MaintenanceExpiryQuery { string tree_id = 1; uint32 expire_days = 2; }
+message MaintenanceExpiryRow { string oid = 1; string object_type = 2; uint64 modified_epoch_seconds = 3; }
+message MaintenanceExpiryPreview {
+  string tree_id = 1; uint32 expire_days = 2; uint64 cutoff_epoch_seconds = 3;
+  repeated MaintenanceExpiryRow candidates = 4; uint32 excluded_packed_duplicates = 5;
+}
+
+message MaintenanceDiagnosticEntry { string name = 1; uint32 bytes = 2; string sha256 = 3; }
+message MaintenanceDiagnosticArchive {
+  string tree_id = 1; bytes data = 2; string sha256 = 3;
+  repeated MaintenanceDiagnosticEntry entries = 4; bool stats_available = 5;
+}
+message MaintenanceIssueDraft { string tree_id = 1; string text = 2; string sha256 = 3; bool stats_available = 4; }

@@ -132,4 +132,42 @@ int main(int argc, char **argv) {
     large.text = QString(1024 * 1024, QChar(0x4e00));
     CHECK(!model.append({7, 0, 1, 1, {large}}));
     CHECK(model.rowCount() == 0);
+
+    // Candidate IDs are unavailable until the entire approved display page
+    // sequence is loaded; masked text never supplies an ID.
+    CHECK(model.select(8));
+    auto first=before;first.edit=Model::Edit{0,false,0};
+    auto second=masked;second.edit=Model::Edit{0,true,0};
+    CHECK(model.append({8,0,1,2,{first}}));
+    CHECK(!model.complete()&&!model.edit(model.index(0,0)));
+    CHECK(model.append({8,1,2,2,{second}}));
+    CHECK(model.complete()&&model.edit(model.index(0,0))==first.edit&&model.edit(model.index(1,0))==second.edit);
+    model.retire(8);CHECK(!model.complete()&&!model.edit(model.index(0,0)));
+    {
+        WorktreePreviewPane pane;
+        const WorktreePreviewPane::Selection s{QByteArray("tree"),QByteArray(64,'a'),QByteArray("file")};
+        quint64 generation=0;int offset=-1;
+        auto request=[&](const WorktreePreviewPane::Selection&,quint64 g,int o){generation=g;offset=o;};
+        auto cancel=[](quint64){};
+        CHECK(pane.offerTrackedFiles(s.treeId,s.stagedSnapshotId,{{s.pathKey,QStringLiteral("file")}},request,cancel));
+        auto *files=pane.findChild<QTableView*>("worktreeTrackedFiles");
+        auto *open=pane.findChild<QPushButton*>("worktreeOpenTracked");
+        auto *view=pane.findChild<QTableView*>("worktreeDiff");
+        auto *block=pane.findChild<QPushButton*>("stageCandidateHunk");
+        auto *rows=pane.findChild<QPushButton*>("stageCandidateRows");
+        auto *next=pane.findChild<QPushButton*>("worktreePreviewNext");
+        CHECK(files&&open&&view&&block&&rows&&next);
+        int calls=0;
+        pane.setStageRequest([&](const WorktreePreviewPane::Selection&selected,quint64 g,int total,const QVector<Model::Edit>&edits){
+            CHECK(selected.pathKey==s.pathKey&&g==generation&&total==2&&edits.size()==2);
+            CHECK(edits[0]==*first.edit&&edits[1]==*second.edit);++calls;
+        });
+        files->setCurrentIndex(files->model()->index(0,0));open->click();CHECK(offset==0);
+        pane.receive({generation,0,1,2,{first}});view->selectRow(0);
+        CHECK(!block->isEnabled()&&!rows->isEnabled());next->click();CHECK(offset==1);
+        pane.receive({generation,1,2,2,{second}});
+        view->setCurrentIndex(view->model()->index(0,0));CHECK(block->isEnabled());
+        block->click();CHECK(calls==1&&!block->isEnabled()&&!rows->isEnabled());
+        pane.finishStageReview(QStringLiteral("candidate only"));CHECK(!block->isEnabled());
+    }
 }

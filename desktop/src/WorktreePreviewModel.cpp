@@ -39,6 +39,9 @@ std::optional<WorktreePreviewModel::Anchor> WorktreePreviewModel::anchor(const Q
     return lines_[index.row()].anchor;
 }
 
+std::optional<WorktreePreviewModel::Edit> WorktreePreviewModel::edit(const QModelIndex &index) const {
+    if(!anchor(index)||!complete())return std::nullopt;return lines_[index.row()].edit;
+}
 QVariant WorktreePreviewModel::data(const QModelIndex &index, int role) const {
     if (!anchor(index))
         return {};

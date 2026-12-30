@@ -14,7 +14,9 @@ fn exact_revision_resolution_range_and_symbolic_real_protocol_both_formats(){
         let range=|start:&str,end:&str,merges_only,limit|RevisionRangeQuery{tree_id:repo.tree_id.clone(),start:start.into(),end:end.into(),merges_only,limit,..Default::default()};
         let tree=String::from_utf8(git(dir,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
         let unrelated=String::from_utf8(git(dir,&["commit-tree",&tree,"-m","unrelated fixture"])).unwrap().trim().to_owned();
+        std::fs::write(dir.join(".git/refs/heads").join(&head),format!("{base}\n")).unwrap();
         let before=snapshot(dir);
+        let Reply::RevisionResolve(v)=c.call(resolve(&head,"commit"))else{panic!("exact full ID")};assert_eq!(v.oid,head);
         let Reply::RevisionResolve(v)=c.call(resolve("HEAD~1","commit"))else{panic!("parent")};assert_eq!(v.oid,parent);assert_eq!(v.base_oid,head);
         let Reply::RevisionResolve(v)=c.call(resolve("same","commit"))else{panic!("ambiguous")};assert_eq!(v.status,"ambiguous");assert_eq!(v.candidates.len(),2);assert!(v.oid.is_empty());
         let Reply::RevisionResolve(v)=c.call(resolve("HEAD","blob"))else{panic!("type")};assert_eq!(v.status,"type_mismatch");assert!(v.oid.is_empty());

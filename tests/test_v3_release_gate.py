@@ -80,7 +80,7 @@ class ReleaseGateTests(unittest.TestCase):
 
     def test_partial_probe_reference_binding(self):
         design = g.design(ROOT)
-        self.assertEqual(set(smoke.V3_PARTIAL_REFERENCES), {"GD-017", "GD-017-B"})
+        self.assertEqual(set(smoke.V3_PARTIAL_REFERENCES), {"GD-010", "GD-013", "GD-017", "GD-017-B"})
         for key, sha in smoke.V3_PARTIAL_REFERENCES.items():
             self.assertEqual(design[key]["reference_sha256"], sha)
 

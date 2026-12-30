@@ -54,6 +54,7 @@ void MainWindow::showFixedGraph(const gitdock::v1::Request &request,const gitdoc
     }
     if(pages_->currentWidget()!=historyPage_)return;
     if(ids.isEmpty()){QMessageBox::information(this,tr("共同祖先"),tr("两个提交没有共同祖先。"));return;}
-    bool ok=false;const auto selected=QInputDialog::getItem(this,tr("共同祖先"),tr("共 %1 个最佳共同祖先；确定查看提交详情").arg(ids.size()),ids,0,false,&ok);
+    const auto relation=ids.contains(qs(p.left_oid()))&&ids.contains(qs(p.right_oid()))?tr("两端为同一提交"):ids.contains(qs(p.left_oid()))?tr("左侧是右侧祖先"):ids.contains(qs(p.right_oid()))?tr("右侧是左侧祖先"):tr("两端均不是另一端的祖先");
+    bool ok=false;const auto selected=QInputDialog::getItem(this,tr("共同祖先"),tr("%1；共 %2 个最佳共同祖先；确定查看提交详情").arg(relation).arg(ids.size()),ids,0,false,&ok);
     if(ok&&ids.contains(selected)&&hasRepo_&&repo_.tree_id()==tree&&generation_==gen&&pages_->currentWidget()==historyPage_)openListedDetail(selected);
 }

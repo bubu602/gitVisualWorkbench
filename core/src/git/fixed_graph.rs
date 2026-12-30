@@ -38,7 +38,7 @@ impl Git{
         let args=args.iter().map(|x|x.to_string()).collect::<Vec<_>>();
         self.run_child(self.command(Some(dir),&args),None,c.clone(),Duration::from_secs(8),true,None,4096).await
     }
-    async fn fixed_bases(&self,ctx:&Context,dir:&Path,left:&str,right:&str,c:&Cancel)->Result<Vec<String>>{
+    pub(super) async fn fixed_bases(&self,ctx:&Context,dir:&Path,left:&str,right:&str,c:&Cancel)->Result<Vec<String>>{
         for id in [left,right]{
             if !is_oid(id,ctx.oid_len){return Err(invalid());}
             let (exit,ty)=self.fixed_graph_call(dir,&["cat-file","-t",id],c).await?;

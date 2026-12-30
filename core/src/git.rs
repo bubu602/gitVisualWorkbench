@@ -20,6 +20,10 @@ mod ref_diagnostics;
 mod maintenance_integrity;
 mod maintenance_preview;
 mod revision_review;
+mod maintenance_gc;
+mod maintenance_expiry;
+mod presentation_review;
+mod maintenance_export;
 mod replacements;
 mod bisect;
 mod fixed_graph;
@@ -30,6 +34,9 @@ mod local_inventory;
 mod repository_structure;
 mod commit_inventory;
 mod merge_conflict;
+mod three_way_file;
+mod merge_message;
+mod reuse_observation;
 mod rebase_draft;
 mod patch_identity;
 mod history_stats;
@@ -197,6 +204,7 @@ struct WorktreePreviewFlow<'a> {
     approved_home: &'a Path,
     generation: Option<u64>,
     active: Option<FlowSelection>,
+    completed: Option<FlowSelection>,
 }
 
 #[cfg(unix)]
@@ -211,7 +219,7 @@ struct FlowSelection {
 #[cfg(unix)]
 impl<'a> WorktreePreviewFlow<'a> {
     fn new(git: &'a Git, ctx: &'a Context, approved_home: &'a Path) -> Self {
-        Self { git, ctx, approved_home, generation: None, active: None }
+        Self { git, ctx, approved_home, generation: None, active: None, completed:None }
     }
 
     async fn select(
@@ -224,18 +232,13 @@ impl<'a> WorktreePreviewFlow<'a> {
             return Err(stale_worktree_preview());
         }
         self.generation = Some(request.generation);
-        self.active = None;
+        self.active = None;self.completed=None;
         let (session, page) = Box::pin(self.git.start_attested_worktree_preview(
             self.ctx, request, self.approved_home, layout, cancel,
         )).await?;
-        if page.next_offset < page.total_rows {
-            self.active = Some(FlowSelection {
-                snapshot_id: request.staged_snapshot_id.into(),
-                key: request.key.to_vec(),
-                limit: request.limit,
-                next_offset: page.next_offset,
-                session,
-            });
+        if page.disposition==WorktreeDisposition::WorktreeText{
+            let selection=FlowSelection{snapshot_id:request.staged_snapshot_id.into(),key:request.key.to_vec(),limit:request.limit,next_offset:page.next_offset,session};
+            if page.next_offset<page.total_rows{self.active=Some(selection);}else{self.completed=Some(selection);}
         }
         Ok(page)
     }
@@ -264,16 +267,15 @@ impl<'a> WorktreePreviewFlow<'a> {
         let page = Box::pin(self.git.continue_attested_worktree_preview(
             self.ctx, &mut active.session, &request, layout, cancel,
         )).await?;
-        if page.next_offset < page.total_rows {
-            active.next_offset = page.next_offset;
-            self.active = Some(active);
-        }
+        active.next_offset=page.next_offset;
+        if page.next_offset<page.total_rows{self.active=Some(active);}else if page.disposition==WorktreeDisposition::WorktreeText{self.completed=Some(active);}
+
         Ok(page)
     }
 
     fn cancel(&mut self, generation: u64) {
         if self.generation == Some(generation) {
-            self.active = None;
+            self.active = None;self.completed=None;
         }
     }
 }
@@ -1739,7 +1741,7 @@ impl Git {
             if *cancel.borrow(){return Err(canceled());}
             let conflict=file.kind==StagedChangeKind::StagedUnmerged as i32;
             if file.new_mode==0 && !conflict {continue;}
-            let mut hint=ContentHint::Unchecked;
+            let mut hint=ContentHint::Unchecked;let mut locations=Vec::new();let mut more=false;
             if !conflict && matches!(file.new_mode,0o100644|0o100755) && remaining>0 &&
                 attempts<commit_review::SCAN_FILES && started.elapsed()<Duration::from_secs(12) &&
                 file.new_oid.bytes().any(|b|b!=b'0') {
@@ -1749,13 +1751,14 @@ impl Git {
                     Ok(selection::Blob::Regular{bytes,..})=>{
                         remaining=remaining.checked_sub(bytes.len()).ok_or_else(limited)?;
                         hint=commit_review::content_hint(&bytes);
+                        if hint==ContentHint::Suspect{(locations,more)=commit_review::sensitive_locations(&bytes);}
                     },
                     Ok(selection::Blob::Missing)=>{},
                     Err(e) if matches!(ErrorCode::try_from(e.code),Ok(ErrorCode::ResourceLimit|ErrorCode::Unsupported|ErrorCode::GitFailed))=>{},
                     Err(e)=>return Err(e),
                 }
             }
-            commit_review::record_content(result,(i+1) as u32,hint);
+            commit_review::record_content(result,(i+1) as u32,hint,locations,more);
         }
         Ok(())
     }
@@ -2551,6 +2554,19 @@ mod tests {
                 assert!(matches!(Box::pin(approved.worktree_preview(
                     &ctx, Some(state), wire, cancel.clone()
                 )).await, Err(e) if e.code == ErrorCode::StaleContext as i32));
+                // A complete approved preview is the only stage-candidate
+                // input. Candidate hashes use the private checked index area.
+                let (list2,state2)=Box::pin(approved.tracked(&ctx,crate::pb::TrackedQuery{
+                    tree_id:ctx.repo.tree_id.clone(),staged_snapshot_id:snapshot_id.clone(),
+                    include_untracked:false,use_repository_ignores:false},11,cancel.clone())).await.unwrap();
+                let wire2=crate::pb::WorktreePreviewQuery{tree_id:list2.tree_id,staged_snapshot_id:list2.staged_snapshot_id,
+                    path_key:list2.files[0].path_key.clone(),inventory_request_id:11,selection_id:1,offset:0,limit:200};
+                let (page2,state2)=Box::pin(approved.worktree_preview(&ctx,state2,wire2.clone(),cancel.clone())).await.unwrap();
+                let stage=crate::pb::StageCandidateQuery{tree_id:wire2.tree_id.clone(),selection:Some(wire2),total_rows:page2.total_rows,
+                    selected:page2.lines.iter().map(|l|crate::pb::StageEdit{hunk:l.hunk,added:l.added,ordinal:l.ordinal}).collect()};
+                let candidate=Box::pin(approved.stage_candidate(&ctx,Some(state2),stage,cancel.clone())).await.unwrap();
+                assert_eq!(candidate.result_lines,1);assert_eq!(candidate.unselected_edits,0);assert!(!candidate.execution_allowed);
+                assert_eq!(snapshot(repo),before);
                 let mut flow = WorktreePreviewFlow::new(&git, &ctx, &home);
                 let first_page = Box::pin(flow.select(&first, Some(&layout), cancel.clone())).await.unwrap();
                 assert_eq!((first_page.offset, first_page.next_offset, first_page.total_rows), (0, 1, 2));

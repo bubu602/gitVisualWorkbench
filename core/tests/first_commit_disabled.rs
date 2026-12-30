@@ -49,6 +49,12 @@ fn normal_core_refuses_all_first_commit_transaction_protocol_actions(){
         ]{
             assert!(matches!(c.call(a),Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32));
         }
+        assert!(matches!(c.call(Action::StageCandidate(pb::StageCandidateQuery{
+            tree_id:"unregistered".into(),selection:None,total_rows:1,selected:vec![pb::StageEdit{hunk:0,added:true,ordinal:0}]
+        })),Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32));
+        assert!(matches!(c.call(Action::StageConfirm(pb::StageConfirmRequest{
+            tree_id:"unregistered".into(),receipt_digest:vec![1;32],challenge:vec![2;32],explicitly_confirmed:true
+        })),Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32));
         assert_eq!(std::fs::read(root.join(".git/index")).unwrap(),before);
         assert_eq!(git(&exe,root,&["for-each-ref"]),refs);
         assert!(!root.join(".git/index.lock").exists());

@@ -163,7 +163,7 @@ QString TaskAudit::actionName(int n){
     switch(n){case R::kOpen:return tr("打开可信仓库");case R::kHistory:return tr("查询提交历史");case R::kDetail:return tr("查询提交详情");
         case R::kStaged:return tr("读取暂存区");case R::kCommitReview:return tr("提交复核（只读）");case R::kUnstageRecheck:return tr("索引重新检查");
         case R::kBackupInspect:return tr("本地备份内容核验");case R::kBackupRestorePrecheck:return tr("恢复目录预检查");
-        case R::kWriteOccupancy:return tr("写入占用检查");default:return fixedAction(n);}
+        case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");default:return fixedAction(n);}
 }
 QString TaskAudit::stateName(int n){
     switch(n){case Submitted:return tr("已提交");case CancelRequested:return tr("已请求取消");case Completed:return tr("查询完成");case Failed:return tr("查询失败");

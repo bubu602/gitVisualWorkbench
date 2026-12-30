@@ -24,6 +24,8 @@ mod object_diagnostics;
 mod ref_diagnostics;
 #[path = "protocol/revision_review.rs"]
 mod revision_review;
+#[path = "protocol/presentation_review.rs"]
+mod presentation_review;
 #[path = "protocol/replacements.rs"]
 mod replacements;
 #[path = "protocol/attr_object.rs"]
@@ -696,7 +698,7 @@ fn merge_conflict_context_reads_actual_three_committed_sides_with_paging_and_met
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
         let Reply::MergePreview(preview)=c.call(Action::MergePreview(MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone()})) else{panic!("merge preview")};
         assert_eq!(preview.status,Status::MergePreviewConflict as i32);assert_eq!(preview.total,5);
-        let query=|key:&[u8],offset:u32,base:&str|Action::MergeConflict(MergeConflictQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone(),base_oid:base.into(),path_key:key.to_vec(),offset});
+        let query=|key:&[u8],offset:u32,base:&str|Action::MergeConflict(MergeConflictQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone(),base_oid:base.into(),path_key:key.to_vec(),offset,..Default::default()});
         let Reply::MergeConflict(first)=c.call(query(b"text.txt",0,&base)) else{panic!("three side")};
         assert_eq!(first.sides.len(),3);assert_eq!(first.sides.iter().map(|s|s.commit_oid.clone()).collect::<Vec<_>>(),vec![base.clone(),left.clone(),right.clone()]);
         assert!(first.sides.iter().all(|s|s.state==Side::ConflictSideText as i32&&s.lines.len()==80&&s.total_lines==105));
@@ -1523,10 +1525,10 @@ fn exact_local_refs_and_unverified_signature_metadata_both_formats(){
         for input in ["HEAD~1","--all","refs/remotes/origin/main","same^{commit}","same@{1}"]{
             assert!(matches!(c.call(resolve(&[input])),Reply::Failure(_)));
         }
-        let Reply::SignatureMetadata(u)=c.call(sig(&base))else{panic!("unsigned commit")};assert!(!u.present);
+        let Reply::SignatureMetadata(u)=c.call(sig(&base))else{panic!("unsigned commit")};assert!(!u.present);assert!(u.object_hash_verified&&!u.helper_executed);assert_eq!(u.verification_state,"unsigned");
         let Reply::SignatureMetadata(u)=c.call(sig(&annotated))else{panic!("unsigned tag")};assert!(!u.present);assert_eq!(u.target_oid,base);
-        let Reply::SignatureMetadata(s)=c.call(sig(&signed))else{panic!("signed marker")};assert!(s.present);assert_eq!(s.format_hint,"ssh");
-        let Reply::SignatureMetadata(t)=c.call(sig(&signed_tag))else{panic!("tag marker")};assert!(t.present);assert_eq!(t.format_hint,"openpgp");assert_eq!(t.target_oid,signed);
+        let Reply::SignatureMetadata(s)=c.call(sig(&signed))else{panic!("signed marker")};assert!(s.present&&s.object_hash_verified&&s.envelope_complete&&!s.helper_executed);assert_eq!(s.verification_state,"unverified");assert_eq!(s.format_hint,"ssh");
+        let Reply::SignatureMetadata(t)=c.call(sig(&signed_tag))else{panic!("tag marker")};assert!(t.present&&t.object_hash_verified&&t.envelope_complete&&!t.helper_executed);assert_eq!(t.target_type,"commit");assert_eq!(t.format_hint,"openpgp");assert_eq!(t.target_oid,signed);
         for data in [s.encode_to_vec(),t.encode_to_vec()]{assert!(!data.windows(b"synthetic-private-marker".len()).any(|w|w==b"synthetic-private-marker"));assert!(!data.windows(b"private@example.invalid".len()).any(|w|w==b"private@example.invalid"));}
         assert!(matches!(c.call(sig("HEAD")),Reply::Failure(_)));assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
@@ -1701,11 +1703,16 @@ fn signature_metadata_does_not_confuse_tag_prose_or_incomplete_markers(){
             std::fs::write(dir.join("tag-object"),raw).unwrap();
             tags.push(String::from_utf8(git(dir,&["hash-object","-w","-t","tag","tag-object"])).unwrap().trim().to_owned());
         }
+        let tree=String::from_utf8(git(dir,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
+        let raw=format!("tree {tree}\nparent {base}\nauthor Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\ngpgsig -----BEGIN SSH SIGNATURE-----\n incomplete\n\nfixture\n");
+        std::fs::write(dir.join("commit-object"),raw).unwrap();
+        let incomplete=String::from_utf8(git(dir,&["hash-object","-w","-t","commit","commit-object"])).unwrap().trim().to_owned();
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};let before=snapshot(dir);
         for oid in tags{
             let Reply::SignatureMetadata(meta)=c.call(Action::SignatureMetadata(SignatureMetadataQuery{tree_id:repo.tree_id.clone(),oid}))else{panic!("tag metadata")};
             assert!(!meta.present&&meta.format_hint.is_empty());assert_eq!(meta.target_oid,base);
         }
+        let Reply::SignatureMetadata(bad)=c.call(Action::SignatureMetadata(SignatureMetadataQuery{tree_id:repo.tree_id.clone(),oid:incomplete}))else{panic!("malformed commit envelope")};assert!(bad.present&&bad.object_hash_verified&&!bad.envelope_complete&&!bad.helper_executed);assert_eq!(bad.verification_state,"malformed_envelope");
         assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
 }
@@ -2036,6 +2043,7 @@ fn remote_review_observes_real_local_remote_fetch_prune_divergence_and_staleness
         let bare_home=TempDir::new().unwrap();let bare=bare_home.path().join("private local remote.git");
         std::fs::create_dir(&bare).unwrap();
         git(&bare,&["init","-q","--template=","--bare","-b","main",&format!("--object-format={format}")]);
+        git(&bare,&["config","maintenance.auto","false"]);git(&bare,&["config","gc.auto","0"]);git(&bare,&["config","receive.autogc","false"]);
         let location=bare.to_str().unwrap();
         git(dir,&["commit","--allow-empty","-qm","base"]);
         git(dir,&["remote","add","origin",location]);git(dir,&["-c","protocol.file.allow=always","push","--set-upstream","origin","main"]);
@@ -2083,5 +2091,71 @@ fn remote_review_observes_real_local_remote_fetch_prune_divergence_and_staleness
         let before=snapshot(dir);let Reply::RemoteReview(ambiguous)=c.call(query(&next.observed_upstream_oid))else{panic!("mapping review")};
         assert!(!ambiguous.conventional_fetch_mapping&&!ambiguous.graph_known&&ambiguous.snapshot_changed);
         assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn private_diff3_reuses_only_exact_observed_record_and_generates_merge_draft(){
+    use gitdock_core::pb::{MergeConflictQuery,MergePreviewQuery,MergeMessageQuery};
+    for fmt in ["sha1","sha256"]{
+        let r=workspace_fixture(fmt);let p=r.path();
+        std::fs::write(p.join("f"),"base\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","base"]);let base=oid(p);
+        git(p,&["branch","source"]);std::fs::write(p.join("f"),"target\n").unwrap();git(p,&["commit","-qam","target"]);let left=oid(p);
+        git(p,&["switch","-q","source"]);std::fs::write(p.join("f"),"source\n").unwrap();git(p,&["commit","-qam","source"]);let right=oid(p);
+        git(p,&["switch","-q","main"]);git(p,&["config","rerere.enabled","true"]);
+        // Test-only actual conflict in the disposable repository.
+        let mut cmd=Command::new(executable());
+        for (key,_) in std::env::vars_os(){if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(key);}}
+        let status=cmd.current_dir(p).args(["-c","maintenance.auto=false","-c","gc.auto=0","merge","--no-ff","source"])
+            .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).output().unwrap();
+        assert!(!status.status.success());std::fs::write(p.join("f"),"verified historic resolution\n").unwrap();git(p,&["rerere"]);git(p,&["merge","--abort"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let preview=MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone()};
+        assert!(matches!(c.call(Action::MergePreview(preview.clone())),Reply::MergePreview(_)));
+        let q=MergeConflictQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone(),base_oid:base.clone(),path_key:b"f".to_vec(),..Default::default()};
+        let Reply::MergeConflict(sides)=c.call(Action::MergeConflict(q.clone()))else{panic!("sides")};
+        let q=MergeConflictQuery{expected_base_blob:sides.sides[0].object_oid.clone(),expected_left_blob:sides.sides[1].object_oid.clone(),expected_right_blob:sides.sides[2].object_oid.clone(),..q};
+        let Reply::ThreeWayFile(sim)=c.call(Action::ThreeWayFile(q.clone()))else{panic!("diff3")};
+        assert_eq!(sim.conflicts,1);assert!(sim.reuse.is_none());assert!(sim.lines.iter().any(|v|v.text.contains("TARGET")));assert!(sim.lines.iter().any(|v|v.text=="source"));
+        let Reply::ThreeWayFile(sim)=c.call(Action::ThreeWayFile(MergeConflictQuery{include_reuse:true,..q.clone()}))else{panic!("reuse")};
+        let hit=sim.reuse.unwrap();assert_eq!(hit.status,"matched");assert!(hit.lines.iter().any(|v|v.text=="verified historic resolution"));
+        let bad=MergeConflictQuery{expected_base_blob:"0".repeat(base.len()),..q};assert!(matches!(c.call(Action::ThreeWayFile(bad)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let Reply::MergeMessage(draft)=c.call(Action::MergeMessage(MergeMessageQuery{tree_id:repo.tree_id,left_oid:left,right_oid:right.clone(),base_oid:base}))else{panic!("draft")};assert_eq!(draft.sources.len(),1);assert_eq!(draft.sources[0].oid,right);assert!(draft.text.contains("source"));
+        assert_unchanged(&before,p);
+    }
+}
+
+#[test]
+fn remote_endpoint_drafts_validate_direction_and_never_echo_or_change_addresses(){
+    use gitdock_core::pb::RemoteEndpointDraftQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);
+        git(dir,&["remote","add","origin","https://private-existing.example.invalid/repo"]);
+        git(dir,&["config","--add","remote.origin.url","https://private-second.example.invalid/repo"]);
+        git(dir,&["config","branch.main.remote","origin"]);git(dir,&["config","branch.main.merge","refs/heads/main"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=|remote:&str,operation,candidate:&str|Action::RemoteEndpointDraft(RemoteEndpointDraftQuery{tree_id:repo.tree_id.clone(),remote_name:remote.into(),operation,candidate:candidate.into()});
+        let before=snapshot(dir);
+        let Reply::RemoteEndpointDraft(push)=c.call(q("origin",2,"https://private-proposed.example.invalid/repo"))else{panic!("push draft")};
+        assert_eq!((push.direct_fetch_count,push.direct_push_count,push.planned_fetch_count,push.planned_push_count),(2,0,2,1));
+        assert_eq!(push.candidate_transport,"https");assert_eq!(push.configured_branch_dependencies,1);
+        assert!(!push.encode_to_vec().windows(7).any(|b|b==b"private"));
+        let proposed=dir.join("path with spaces");
+        let Reply::RemoteEndpointDraft(fetch)=c.call(q("origin",1,proposed.to_str().unwrap()))else{panic!("fetch draft")};
+        assert_eq!((fetch.planned_fetch_count,fetch.planned_push_count),(1,0));assert_eq!(fetch.candidate_transport,"local");
+        let Reply::RemoteEndpointDraft(remove)=c.call(q("origin",4,""))else{panic!("remote removal draft")};
+        assert_eq!((remove.planned_fetch_count,remove.planned_push_count,remove.configured_branch_dependencies),(0,0,1));
+        assert_eq!(remove.direct_remote_keys,3);
+        for candidate in ["https://user:secret@example.invalid/repo","https://example.invalid/repo?secret=private","ext::echo forbidden","file://remotehost/repo","https://-invalid.example/repo","https://example.invalid:0/repo","https://example.invalid/repo\nmore","../relative-repo"]{
+            assert!(matches!(c.call(q("origin",2,candidate)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        }
+        assert!(matches!(c.call(q("origin",3,"https://example.invalid/repo")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(q("missing",4,"")),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_eq!(snapshot(dir),before);
+        git(dir,&["config","--add","remote.origin.pushurl","https://private-push.example.invalid/repo"]);
+        let before=snapshot(dir);let Reply::RemoteEndpointDraft(remove_push)=c.call(q("origin",3,""))else{panic!("push override removal")};
+        assert_eq!((remove_push.direct_push_count,remove_push.planned_fetch_count,remove_push.planned_push_count),(1,2,0));assert_eq!(snapshot(dir),before);
+        std::fs::write(dir.join(".git/config.lock"),b"fixture").unwrap();let before=snapshot(dir);
+        assert!(matches!(c.call(q("origin",4,"")),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
 }

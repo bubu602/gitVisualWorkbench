@@ -640,3 +640,260 @@ fn unborn_restoration_receipt_rechecks_real_destination_after_restart(){
         assert_eq!(snapshot(&source),original);
     }
 }
+
+// Actual first-worktree selected line staging and partial unstage. All target
+// index and object writes below are confined to this owned temporary fixture;
+// the product still has no installed write dispatch.
+#[cfg(unix)]
+mod unborn_stage{
+    use super::*;
+    use gitdock_core::{selection::{self,Binding,Blob,EditId,Intent,Plan,Side,Snapshot},
+        task_store::{Store,RecordSpec,Kind},unborn_index as ui};
+    const SEVEN:&[u8]=b"one\ntwo\nsecret=synthetic-fixture\nfour\nfive\nsix\nseven\n";
+    const FIVE:&[u8]=b"one\ntwo\nsecret=synthetic-fixture\nfour\nfive\n";
+    const FOUR:&[u8]=b"one\ntwo\nfour\nfive\n";
+    fn hash(b:&[u8])->Key{Key(Sha256::digest(b).into())}
+    fn image(repo:&Path,format:ObjectFormat)->fc::Image{
+        let (repository,tree)=identity(repo);let (catalog,_)=capture_catalog(repo,format);
+        let index=match fs::read(repo.join(".git/index")){Ok(b)=>hash(&b),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>hash(b"fixture absent index image"),Err(e)=>panic!("{e}")};
+        fc::Image{repository,tree,safeguards:hash(&fs::read(repo.join(".git/config")).unwrap()),index_image:index,catalog,commit:None}
+    }
+    struct Built{oid:String,index:Vec<u8>,result:Blob}
+    fn build(repo:&Path,format:ObjectFormat,plan:&Plan)->Built{
+        let scratch=tempfile::tempdir().unwrap();let d=scratch.path();init(d,format,b"refs/heads/main");
+        // Private scratch gets exactly the prior physical index bytes, when
+        // present, and every referenced blob copied by native Git.
+        let (cat,objects)=capture_catalog(repo,format);
+        if let Ok(index)=fs::read(repo.join(".git/index")){fs::write(d.join(".git/index"),index).unwrap();}
+        for entry in &cat.index{
+            let bytes=objects.get(&entry.blob.as_ref().unwrap().digest).unwrap();
+            let o=run(d,&["hash-object","-w","--stdin"],Some(bytes));assert!(o.status.success());assert_eq!(text_line(o.stdout).as_bytes(),entry.oid);
+        }
+        let oid=match &plan.result{
+            Blob::Regular{mode,bytes}=>{
+                let o=run(d,&["hash-object","-w","--stdin"],Some(bytes));assert!(o.status.success());let oid=text_line(o.stdout);
+                git(d,&["update-index","--add","--cacheinfo",&format!("{mode:o},{oid},tracked")]);oid
+            },
+            Blob::Missing=>{git(d,&["update-index","--force-remove","--","tracked"]);String::new()},
+        };
+        let index=fs::read(d.join(".git/index")).unwrap();
+        Built{oid,index,result:plan.result.clone()}
+    }
+    fn spec(kind:Kind,id:Key,bytes:&[u8])->RecordSpec{RecordSpec{kind,id,len:bytes.len() as u64,digest:hash(bytes)}}
+    struct Guard<'a>{repo:&'a Path,format:ObjectFormat,store:&'a Store,backup:RecordSpec}
+    impl ui::RecoveryGuard for Guard<'_>{
+        fn verify_backup(&self,r:&ui::Receipt)->Result<ui::CheckedBackup>{r.recheck_backup(self.store.read(self.backup,||false).map_err(|_|Error::Unverified)?,||false)}
+        fn observe_after_stop(&self,_:Task)->Result<fc::Image>{assert!(!self.repo.join(".git/index.lock").exists());Ok(image(self.repo,self.format))}
+    }
+    struct Lock<'a>{guard:Guard<'a>,built:&'a Built,file:Option<fs::File>,seal:Key,loss:bool,attempts:&'a Cell<u32>}
+    impl<'a> Lock<'a>{
+        fn acquire(guard:Guard<'a>,built:&'a Built,loss:bool,attempts:&'a Cell<u32>)->Result<Self>{
+            let p=guard.repo.join(".git/index.lock");
+            let file=fs::OpenOptions::new().create_new(true).write(true).open(&p).map_err(|e|if e.kind()==std::io::ErrorKind::AlreadyExists{Error::Busy}else{Error::Unverified})?;
+            let seal=key(&p,b"owned fixture lock");Ok(Self{guard,built,file:Some(file),seal,loss,attempts})
+        }
+    }
+    impl Drop for Lock<'_>{fn drop(&mut self){
+        drop(self.file.take());let p=self.guard.repo.join(".git/index.lock");
+        if p.is_file()&&key(&p,b"owned fixture lock")==self.seal{fs::remove_file(p).unwrap();}
+    }}
+    impl ui::Locked for Lock<'_>{
+        fn observe(&self)->Result<fc::Image>{Ok(image(self.guard.repo,self.guard.format))}
+        fn verify_backup(&self,r:&ui::Receipt)->Result<ui::CheckedBackup>{ui::RecoveryGuard::verify_backup(&self.guard,r)}
+        fn prepare(&mut self,p:&Plan,c:&ui::Candidate)->Result<()>{
+            if p.result!=self.built.result||c.oid!=self.built.oid.as_bytes()||c.index_image!=hash(&self.built.index){return Err(Error::Unverified);}
+            let file=self.file.as_mut().unwrap();file.write_all(&self.built.index).unwrap();file.sync_all().unwrap();
+            if key(&self.guard.repo.join(".git/index.lock"),b"owned fixture lock")!=self.seal{return Err(Error::Stale);}Ok(())
+        }
+        fn publish(mut self)->Publication{
+            let repo=self.guard.repo;let lock=repo.join(".git/index.lock");
+            if key(&lock,b"owned fixture lock")!=self.seal||fs::read(&lock).unwrap()!=self.built.index{return Publication::Rejected;}
+            self.attempts.set(self.attempts.get()+1);
+            if let Blob::Regular{bytes,..}=&self.built.result{
+                let o=run(repo,&["hash-object","-w","--stdin"],Some(bytes));if !o.status.success()||text_line(o.stdout)!=self.built.oid{return Publication::Unknown;}
+            }
+            drop(self.file.take());
+            if fs::rename(&lock,repo.join(".git/index")).is_err(){return Publication::Unknown;}
+            if fs::File::open(repo.join(".git")).and_then(|f|f.sync_all()).is_err(){return Publication::Unknown;}
+            if self.loss{Publication::Unknown}else{Publication::Published}
+        }
+    }
+    fn prepare(repo:&Path,format:ObjectFormat,binding:Binding,old:Blob,selected:&[EditId])->(ui::Prepared,Built,Vec<u8>){
+        let source=image(repo,format);let mut built=None;
+        let review=ui::Review::prepare(&source,binding,old,Blob::Regular{mode:0o100644,bytes:SEVEN.to_vec()},selected,
+            |p|{let b=build(repo,format,p);let c=ui::Candidate{oid:b.oid.as_bytes().to_vec(),index_image:hash(&b.index)};built=Some(b);Ok(c)},||false).unwrap();
+        let manifest=review.manifest(&source).unwrap();let (_,objects)=capture_catalog(repo,format);
+        let mut out=Cursor::new(Vec::new());let report=write_archive(&mut out,&manifest,|r|Ok(Cursor::new(objects.get(&r.digest).unwrap().clone())),||false).unwrap();
+        let bytes=out.into_inner();let mut archive=Archive::open(Cursor::new(bytes.clone()),||false).unwrap();
+        let proof=restore_unborn(&mut archive,report.manifest_digest,|f,_,head|Ok(Destination::new(f,head,false,Rc::new(Cell::new(0)),Rc::new(Cell::new(0)))),||false).unwrap();
+        let prepared=review.verify(&source,&proof,&mut archive,||false).unwrap();
+        (prepared,built.unwrap(),bytes)
+    }
+    struct CommitCandidate{_scratch:tempfile::TempDir,repo:PathBuf,stamp:fc::CommitStamp,pack:Vec<u8>}
+    fn commit_candidate(source:&Path,format:ObjectFormat)->CommitCandidate{
+        let scratch=tempfile::tempdir().unwrap();let d=scratch.path().join("independent-candidate");
+        fs::create_dir(&d).unwrap();init(&d,format,b"refs/heads/main");
+        let (catalog,objects)=capture_catalog(source,format);
+        for e in &catalog.index{
+            let bytes=objects.get(&e.blob.as_ref().unwrap().digest).unwrap();
+            let o=run(&d,&["hash-object","-w","--stdin"],Some(bytes));assert!(o.status.success());
+            let oid=text_line(o.stdout);assert_eq!(oid.as_bytes(),e.oid);
+            let name=std::str::from_utf8(&e.path_key).unwrap();
+            git(&d,&["update-index","--add","--cacheinfo",&format!("{:o},{oid},{name}",e.mode)]);
+        }
+        let tree=text_line(git(&d,&["write-tree"]));
+        let payload=format!("tree {tree}\nauthor Fixture <f@example.invalid> 1600000000 +0000\ncommitter Fixture <f@example.invalid> 1600000000 +0000\n\n{FIRST_MESSAGE}");
+        let output=run(&d,&["hash-object","-w","-t","commit","--stdin"],Some(payload.as_bytes()));assert!(output.status.success());
+        let oid=text_line(output.stdout);
+        let stamp=first_stamp(&d,&oid);assert!(fixture_staged_tree(&d,&tree));
+        let output=run(&d,&["pack-objects","--stdout","--revs"],Some(format!("{oid}\n").as_bytes()));assert!(output.status.success());
+        CommitCandidate{_scratch:scratch,repo:d,stamp,pack:output.stdout}
+    }
+    struct CommitGuard<'a>{repo:&'a Path,format:ObjectFormat,store:&'a Store,backup:RecordSpec}
+    impl fc::RecoveryGuard for CommitGuard<'_>{
+        fn verify_backup(&self,r:&fc::Receipt)->Result<fc::CheckedBackup>{r.recheck_backup(self.store.read(self.backup,||false).map_err(|_|Error::Unverified)?,||false)}
+        fn observe_after_stop(&self,_:Task)->Result<fc::Image>{assert!(!self.repo.join(".git/index.lock").exists());Ok(first_image(self.repo,self.format))}
+    }
+    struct CommitLock<'a>{guard:CommitGuard<'a>,candidate:&'a CommitCandidate,file:Option<fs::File>,seal:Key,index:Vec<u8>,attempts:&'a Cell<u32>}
+    impl<'a> CommitLock<'a>{
+        fn acquire(guard:CommitGuard<'a>,candidate:&'a CommitCandidate,attempts:&'a Cell<u32>)->Result<Self>{
+            let lock=guard.repo.join(".git/index.lock");
+            let f=fs::OpenOptions::new().create_new(true).write(true).open(&lock).map_err(|e|if e.kind()==std::io::ErrorKind::AlreadyExists{Error::Busy}else{Error::Unverified})?;
+            let seal=key(&lock,b"chain owned index lease");
+            let index=fs::read(guard.repo.join(".git/index")).map_err(|_|Error::Unverified)?;
+            Ok(Self{guard,candidate,file:Some(f),seal,index,attempts})
+        }
+    }
+    impl Drop for CommitLock<'_>{fn drop(&mut self){
+        drop(self.file.take());let p=self.guard.repo.join(".git/index.lock");
+        if p.is_file()&&key(&p,b"chain owned index lease")==self.seal{fs::remove_file(p).unwrap();}
+    }}
+    impl fc::LockedFirstCommit for CommitLock<'_>{
+        fn observe(&self)->Result<fc::Image>{Ok(first_image(self.guard.repo,self.guard.format))}
+        fn verify_backup(&self,r:&fc::Receipt)->Result<fc::CheckedBackup>{fc::RecoveryGuard::verify_backup(&self.guard,r)}
+        fn prepare(&mut self,c:&fc::CommitStamp)->Result<()>{
+            let oid=std::str::from_utf8(&c.oid).map_err(|_|Error::Invalid)?;
+            let tree=std::str::from_utf8(&c.tree_oid).map_err(|_|Error::Invalid)?;
+            if c!=&self.candidate.stamp||first_stamp(&self.candidate.repo,oid)!=*c||!fixture_staged_tree(&self.candidate.repo,tree)||
+                git(self.guard.repo,&["ls-files","--stage","-z"])!=git(&self.candidate.repo,&["ls-files","--stage","-z"]){
+                return Err(Error::Unverified);
+            }Ok(())
+        }
+        fn publish(self)->Publication{
+            // Exact candidate import only after claim and two locked rechecks.
+            let repo=self.guard.repo;let candidate=std::str::from_utf8(&self.candidate.stamp.oid).unwrap();
+            if !run(repo,&["unpack-objects"],Some(&self.candidate.pack)).status.success(){return Publication::Unknown;}
+            self.attempts.set(self.attempts.get()+1);
+            // Prepared native files-backend transaction. Fixture-only version
+            // of the independently tested bounded first-ref publication gate;
+            // verify both Git-owned locks and the exact symbolic HEAD under
+            // prepare, before expected-absent publication.
+            use std::io::{BufRead,BufReader};
+            let mut cmd=Command::new("git");
+            for (name,_) in std::env::vars_os(){if name.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(name);}}
+            cmd.current_dir(repo).env("HOME",repo).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
+                .env("GIT_ALLOW_PROTOCOL","").env("GIT_TERMINAL_PROMPT","0").args(["update-ref","--stdin"])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut child=cmd.spawn().unwrap();let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
+            let command=format!("start\noption no-deref\ncreate refs/heads/main {candidate}\nprepare\n");
+            let mut a=String::new();let mut b=String::new();
+            let ready=input.write_all(command.as_bytes()).is_ok()&&output.read_line(&mut a).is_ok()&&output.read_line(&mut b).is_ok()&&a=="start: ok\n"&&b=="prepare: ok\n";
+            let pinned=ready&&repo.join(".git/HEAD.lock").is_file()&&repo.join(".git/refs/heads/main.lock").is_file()&&
+                fs::read(repo.join(".git/HEAD")).unwrap()==b"ref: refs/heads/main\n"&&fs::read(repo.join(".git/index")).unwrap()==self.index&&
+                key(&repo.join(".git/index.lock"),b"chain owned index lease")==self.seal;
+            if !pinned{let _=input.write_all(b"abort\n");drop(input);let _=child.wait();return Publication::Unknown;}
+            if input.write_all(b"commit\n").is_err(){drop(input);let _=child.wait();return Publication::Unknown;}
+            let mut reply=String::new();let observed=output.read_line(&mut reply).is_ok()&&reply=="commit: ok\n";
+            drop(input);let exit=child.wait().unwrap();
+            assert!(observed&&exit.success(),"fixture native prepared commit failed");
+            // Deliberately lose the response even after native success.
+            Publication::Unknown
+        }
+    }
+    fn first_commit_after_staging(repo:&Path,format:ObjectFormat,store:&Store,ledger:&mut Ledger)->(Key,RecordSpec,RecordSpec){
+        let before=first_image(repo,format);let source_index=fs::read(repo.join(".git/index")).unwrap();
+        let candidate=commit_candidate(repo,format);
+        assert!(!run(repo,&["cat-file","-e",std::str::from_utf8(&candidate.stamp.oid).unwrap()],None).status.success());
+        let review=fc::Review::prepare(&before,FIRST_MESSAGE,candidate.stamp.clone()).unwrap();
+        let manifest=review.manifest(&before).unwrap();let (_,objects)=capture_catalog(repo,format);
+        let mut output=Cursor::new(Vec::new());let report=write_archive(&mut output,&manifest,|r|Ok(Cursor::new(objects.get(&r.digest).unwrap().clone())),||false).unwrap();
+        let bytes=output.into_inner();let plan=Key(manifest.plan_key.as_slice().try_into().unwrap());
+        let backup=spec(Kind::Backup,plan,&bytes);store.publish(backup,Cursor::new(bytes),||false).unwrap();
+        let mut archive=Archive::open(store.read(backup,||false).unwrap(),||false).unwrap();
+        let restored=restore_unborn(&mut archive,report.manifest_digest,|f,_,head|Ok(Destination::new(f,head,false,Rc::new(Cell::new(0)),Rc::new(Cell::new(0)))),||false).unwrap();
+        let prepared=review.verify(&before,&restored,&mut archive,||false).unwrap();
+        let receipt=prepared.receipt().clone();let bytes=receipt.encode();
+        let stored=spec(Kind::Receipt,plan,&bytes);store.publish(stored,Cursor::new(&bytes),||false).unwrap();
+        let mut exact=Vec::new();use std::io::Read;store.read(stored,||false).unwrap().read_to_end(&mut exact).unwrap();
+        let (_,pending)=prepared.confirm(ledger,&exact).unwrap();let running=pending.unwrap().claim(ledger).unwrap();
+        let duplicate=fc::Review::prepare(&before,FIRST_MESSAGE,candidate.stamp.clone()).unwrap().verify(&before,&restored,&mut archive,||false).unwrap();
+        assert!(duplicate.confirm(ledger,&exact).unwrap().1.is_none());
+        let count=Cell::new(0);
+        let task=running.execute(ledger,||CommitLock::acquire(CommitGuard{repo,format,store,backup},&candidate,&count),||panic!("lost receipt")).unwrap();
+        assert_eq!(task.state,State::Unknown);assert_eq!(count.get(),1);
+        let actual=first_image(repo,format);
+        assert_eq!(actual.catalog.head_oid,candidate.stamp.oid);assert_eq!(actual.catalog.index,before.catalog.index);assert_eq!(actual.catalog.worktree,before.catalog.worktree);
+        assert_eq!(git(repo,&["show","HEAD:tracked"]),FOUR);assert_eq!(fs::read(repo.join("tracked")).unwrap(),SEVEN);
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(),source_index);
+        (plan,stored,backup)
+    }
+    #[test]
+    fn select_five_of_seven_remove_masked_line_and_reconcile_lost_index_result(){
+        for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+            let root=tempfile::tempdir().unwrap();let repo=root.path().join("source");let vault=root.path().join("vault");
+            fs::create_dir(&repo).unwrap();fs::create_dir(&vault).unwrap();use std::os::unix::fs::PermissionsExt;fs::set_permissions(&vault,fs::Permissions::from_mode(0o700)).unwrap();
+            init(&repo,format,b"refs/heads/main");fs::write(repo.join("tracked"),SEVEN).unwrap();assert!(!repo.join(".git/index").exists());
+            let db=vault.join("tasks.sqlite");let store=Store::create(&vault,&[&repo]).unwrap();let registration=store.registration();let mut ledger=Ledger::create_private(&db).unwrap();
+            let attempts=Cell::new(0);
+            for (generation,old,selected,intent,expected,loss) in [
+                (1,Blob::Missing,(0..5).map(|ordinal|EditId{hunk:0,side:Side::Add,ordinal}).collect::<Vec<_>>(),Intent::Stage,FIVE,true),
+                (2,Blob::Regular{mode:0o100644,bytes:FIVE.to_vec()},vec![EditId{hunk:0,side:Side::Remove,ordinal:2}],Intent::Unstage,FOUR,false),
+            ]{
+                let binding=ui::Review::binding(&image(&repo,format),b"tracked".to_vec(),generation,intent).unwrap();
+                if intent==Intent::Stage{
+                    let snap=Snapshot::from_raw(binding.clone(),old.clone(),Blob::Regular{mode:0o100644,bytes:SEVEN.to_vec()},||false).unwrap();
+                    let page=snap.preview(&binding,0,7).unwrap();assert_eq!(page.total_edits,7);
+                    assert!(page.lines[2].kind==selection::DisplayKind::Masked&&page.lines[2].display_text.is_none());
+                }
+                let (prepared,built,bytes)=prepare(&repo,format,binding.clone(),old.clone(),&selected);
+                let receipt=prepared.receipt().clone();let backup=spec(Kind::Backup,receipt.plan_key(),&bytes);store.publish(backup,Cursor::new(bytes),||false).unwrap();
+                let bytes=receipt.encode();let stored=spec(Kind::Receipt,receipt.plan_key(),&bytes);store.publish(stored,Cursor::new(&bytes),||false).unwrap();
+                let mut bytes=Vec::new();use std::io::Read;store.read(stored,||false).unwrap().read_to_end(&mut bytes).unwrap();
+                let (_,pending)=prepared.confirm(&mut ledger,&bytes).unwrap();let active=pending.unwrap().claim(&mut ledger).unwrap();
+                // Same exact selection and receipt can't obtain a new claim.
+                let (duplicate,_,_)=prepare(&repo,format,binding,old,&selected);
+                assert!(duplicate.confirm(&mut ledger,&bytes).unwrap().1.is_none());
+                let task=active.execute(&mut ledger,||Lock::acquire(Guard{repo:&repo,format,store:&store,backup},&built,loss,&attempts),||Ok(image(&repo,format))).unwrap();
+                assert_eq!(task.state,if loss{State::Unknown}else{State::Completed});
+                if loss{
+                    drop(ledger);let mut opened=Ledger::open_private(&db).unwrap();
+                    let entry=opened.unresolved(identity(&repo).0,0,10).unwrap().pop().unwrap();
+                    let restored=ui::Receipt::load_unresolved(&opened,&entry,&bytes).unwrap();
+                    let done=restored.reconcile(&mut opened,task.id,&Guard{repo:&repo,format,store:&store,backup}).unwrap();
+                    assert_eq!(done.state,State::Completed);ledger=opened;
+                }
+                assert_eq!(git(&repo,&["show",":tracked"]),expected);
+                assert_eq!(fs::read(repo.join("tracked")).unwrap(),SEVEN);
+                assert!(image(&repo,format).catalog.head_oid.is_empty());
+            }
+            assert_eq!(attempts.get(),2);
+            let (plan,stored,backup)=first_commit_after_staging(&repo,format,&store,&mut ledger);
+            // Durable restart using the original exact backup and receipt
+            // specifications; observation only, no confirm/replay route.
+            let entry=ledger.unresolved(identity(&repo).0,0,10).unwrap().pop().unwrap();
+            assert_eq!(entry.plan,plan);let id=entry.task.id;
+            drop(ledger);drop(store);
+            let reopened=Store::open(&vault,&[&repo],registration).unwrap();
+            let mut ledger=Ledger::open_private(&db).unwrap();
+            let unresolved=ledger.unresolved(identity(&repo).0,0,10).unwrap().pop().unwrap();
+            assert_eq!(unresolved.task.id,id);
+            let mut exact=Vec::new();use std::io::Read;reopened.read(stored,||false).unwrap().read_to_end(&mut exact).unwrap();
+            let receipt=fc::Receipt::load_unresolved(&ledger,&unresolved,&exact).unwrap();
+            let done=receipt.reconcile(&mut ledger,id,&CommitGuard{repo:&repo,format,store:&reopened,backup}).unwrap();
+            assert_eq!(done.state,State::Completed);
+            assert_eq!(git(&repo,&["rev-list","--count","HEAD"]),b"1\n");
+            assert_eq!(git(&repo,&["show","HEAD:tracked"]),FOUR);
+            assert_eq!(fs::read(repo.join("tracked")).unwrap(),SEVEN);
+        }
+    }
+}
