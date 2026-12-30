@@ -12,7 +12,7 @@ void MainWindow::queryRebaseCompletion(){
     if(!hasRepo_||active_||gen!=generation_||tree!=repo_.tree_id())return;
     if(capture){
         if(repo_.sequence()!="rebase"||!repo_.head_ref().empty()){QMessageBox::information(this,tr("没有活动变基回执"),tr("先在真实变基中断时记录回执。此前未记录的已结束操作，无法凭当前尖端判定完成或猜测旧提交。"));return;}
-        rebaseCompletionReceipt_.Clear();gitdock::v1::Request r;r.mutable_rebase_completion_capture()->set_tree_id(tree);queue({Kind::RebaseCompletionCapture,std::move(r)});
+        rebaseCompletionReceipt_.Clear();rebaseAbortReceipt_.Clear();gitdock::v1::Request r;r.mutable_rebase_completion_capture()->set_tree_id(tree);queue({Kind::RebaseCompletionCapture,std::move(r)});
     }else{gitdock::v1::Request r;auto *q=r.mutable_rebase_completion_review();q->set_tree_id(tree);q->set_receipt_id(rebaseCompletionReceipt_.receipt_id());queue({Kind::RebaseCompletionReview,std::move(r)});}
 }
 void MainWindow::showRebaseCompletionReceipt(const gitdock::v1::RebaseCompletionCaptureQuery &q,const gitdock::v1::RebaseCompletionReceipt &v){

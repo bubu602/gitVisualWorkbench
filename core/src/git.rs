@@ -150,6 +150,7 @@ pub struct Context {
     file_operation: Option<Arc<file_operations::FileLab>>,
     ignore_editor: Option<Arc<ignore_editor::Editor>>,
     rebase_plan: Option<Arc<crate::pb::RebasePlan>>,
+    selected_auth:Option<Arc<private_auth::SelectedAuthReceipt>>,
     live_remote: Option<Arc<config_overview::LiveRemotePrepared>>,
     live_fetch: Option<Arc<config_overview::LiveFetchPrepared>>,
     live_publication_offer: Option<Arc<config_overview::LivePublicationOffer>>,
@@ -746,7 +747,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,selected_auth:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

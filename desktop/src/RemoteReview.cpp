@@ -86,7 +86,7 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     auto *send=new QPushButton(tr("推送（尚未开放写入）"));send->setObjectName("pushReviewExecuteBlocked");send->setEnabled(false);push->addWidget(send);
     push->addWidget(plain(p.graph_known()&&p.behind()?tr("观测到本地上游存在本地没有的提交，目标若仍是该尖端，普通推送可能非快进被拒绝。"):tr("服务器尖端、保护规则、租约和认证状态未知；没有观察到实际服务器拒绝结果。")));
     push->addWidget(plain(tr("不会自动强推、使用租约、重放旧请求或把局部快照称为实际发布成功。独立推送 URL 与抓取 URL 可能不同。")));push->addStretch();
-    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *edit=new QPushButton(tr("编辑选中远端（草稿）"));actions->addWidget(edit);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *live=new QPushButton(tr("实时读取资格复核"));live->setObjectName("liveRemotePrepare");live->setEnabled(p.fetch_urls()==1&&p.include_count()==0&&!p.rewrite_rules_present());actions->addWidget(live);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
+    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *edit=new QPushButton(tr("编辑选中远端（草稿）"));actions->addWidget(edit);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *live=new QPushButton(tr("实时读取资格复核"));live->setObjectName("liveRemotePrepare");live->setEnabled(p.fetch_urls()==1&&p.include_count()==0&&!p.rewrite_rules_present());actions->addWidget(live);auto *auth=new QPushButton(tr("所选远端认证复核"));auth->setObjectName("selectedAuthPrepare");actions->addWidget(auth);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
     auto *recoverActions=new QHBoxLayout;v->addLayout(recoverActions);
     auto *publicationRecover=new QPushButton(tr("跟踪发布只读核验"));publicationRecover->setObjectName("liveFetchPublicationRecover");
     publicationRecover->setEnabled(p.remote_name()=="owned"&&repo_.root().rfind("/tmp/gitdock-owned-remote-",0)==0);recoverActions->addWidget(publicationRecover);
@@ -94,10 +94,11 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     auto *ordinaryRecover=new QPushButton(tr("普通跟踪核验"));ordinaryRecover->setObjectName("ordinaryTrackingRecover");recoverActions->addWidget(ordinaryRecover);bool ordinaryReadback=false;
     connect(ordinaryRecover,&QPushButton::clicked,&dialog,[&]{ordinaryReadback=true;dialog.accept();});
     bool publicationReadback=false;connect(publicationRecover,&QPushButton::clicked,&dialog,[&]{publicationReadback=true;dialog.accept();});
-    bool retry=false,editing=false,liveRead=false;connect(live,&QPushButton::clicked,&dialog,[&]{liveRead=true;dialog.accept();});connect(edit,&QPushButton::clicked,&dialog,[&]{editing=true;dialog.accept();});connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    bool retry=false,editing=false,liveRead=false,authReview=false;connect(auth,&QPushButton::clicked,&dialog,[&]{authReview=true;dialog.accept();});connect(live,&QPushButton::clicked,&dialog,[&]{liveRead=true;dialog.accept();});connect(edit,&QPushButton::clicked,&dialog,[&]{editing=true;dialog.accept();});connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     tabs->setCurrentIndex(qBound(0,remoteReviewTab_,tabs->count()-1));
     dialog.resize(1050,620);dialog.exec();
     remoteReviewTab_=tabs->currentIndex();
+    if(authReview&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openSelectedAuth(p.remote_name(),p.tree_id(),remoteReviewTab_==3?gitdock::v1::SELECTED_AUTH_DIRECTION_PUSH:gitdock::v1::SELECTED_AUTH_DIRECTION_FETCH);
     if(editing&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openRemoteEndpointDraft(p.remote_name(),p.tree_id());
     if(importReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openControlledImportRecheck(p.remote_name());
     if(ordinaryReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openOrdinaryTrackingRecheck(p.remote_name());

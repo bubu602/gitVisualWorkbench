@@ -7,6 +7,8 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    RebaseAbortCaptureQuery rebase_abort_capture = 530;
+    RebaseAbortReviewQuery rebase_abort_review = 532;
     RebaseCompletionCaptureQuery rebase_completion_capture = 495;
     RebaseCompletionReviewQuery rebase_completion_review = 497;
     OrdinaryIgnoreCreatePrepare ordinary_ignore_create_prepare = 475;
@@ -50,10 +52,13 @@ message Request {
     OrdinaryCleanRecheckQuery ordinary_clean_recheck = 377;
     OrdinaryCleanCancelQuery ordinary_clean_cancel = 378;
     PrivateAuthQuery private_auth = 296;
+    SelectedAuthPrepare selected_auth_prepare = 510;
+    SelectedAuthRun selected_auth_run = 511;
     OrdinaryFileKeysQuery ordinary_file_keys = 286;
     OrdinaryFilePlanQuery ordinary_file_plan = 287;
     OrdinaryFileRecheckQuery ordinary_file_recheck = 288;
     OrdinaryStashQuery ordinary_stash_choices = 289;
+    OrdinaryRebaseActionQuery ordinary_rebase_action = 505;
     Flow10StashPreviewQuery flow10_stash_preview = 455;
     Flow08ReviewQuery flow08_review = 430;
     LinkedStagePreviewQuery linked_stage_preview = 395;
@@ -403,6 +408,8 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    RebaseAbortReceipt rebase_abort_capture = 531;
+    RebaseAbortReview rebase_abort_review = 533;
     RebaseCompletionReceipt rebase_completion_capture = 496;
     RebaseCompletionReview rebase_completion_review = 498;
     OrdinaryIgnoreCreatePlan ordinary_ignore_create_prepare = 476;
@@ -447,10 +454,13 @@ message Response {
     OrdinaryCleanCanceled ordinary_clean_cancel = 378;
     PrivateCloneResult private_clone = 249;
     PrivateAuthResult private_auth = 297;
+    SelectedAuthPlan selected_auth_plan = 512;
+    SelectedAuthObservation selected_auth_observation = 513;
     OrdinaryFileKeys ordinary_file_keys = 286;
     OrdinaryFilePlan ordinary_file_plan = 287;
     OrdinaryFilePlan ordinary_file_recheck = 288;
     OrdinaryStashChoices ordinary_stash_choices = 289;
+    OrdinaryRebaseActionReview ordinary_rebase_action = 505;
     Flow10StashPreview flow10_stash_preview = 455;
     Flow08Review flow08_review = 430;
     LinkedStagePreview linked_stage_preview = 395;
@@ -1928,6 +1938,24 @@ message OwnedRevertConfirmRequest { string workspace_id=1; bool commit=2; bytes 
 message OwnedRevertRecoverRequest { string workspace_id=1; bool commit=2; }
 message PrivateAuthQuery { string tree_id = 1; bool explicitly_confirm_local = 2; bool external_url_requested = 3; }
 message PrivateAuthResult { string tree_id = 1; uint32 http_status = 2; uint32 requests = 3; int32 exit_code = 4; bool local_only = 5; bool credentials_sent = 6; bool external_verified = 7; bool source_unchanged = 8; }
+// GD225 selected direct remote metadata + one-shot, loopback-only auth receipt.
+enum SelectedAuthDirection { SELECTED_AUTH_DIRECTION_UNSPECIFIED = 0; SELECTED_AUTH_DIRECTION_FETCH = 1; SELECTED_AUTH_DIRECTION_PUSH = 2; }
+message SelectedAuthPrepare { string tree_id = 1; string remote_name = 2; SelectedAuthDirection direction = 3; }
+message SelectedAuthRun { string tree_id = 1; string remote_name = 2; SelectedAuthDirection direction = 3; bytes receipt_id = 4; bool explicitly_confirm_local = 5; }
+message SelectedAuthPlan {
+ string tree_id = 1; string remote_name = 2; SelectedAuthDirection direction = 3; string local_head_oid = 4;
+ uint32 fetch_url_count = 5; uint32 push_url_count = 6; uint32 selected_url_count = 7; string direct_transport = 8;
+ bool push_uses_fetch_record = 9; bool include_present = 10; bool rewrite_present = 11;
+ bool credential_config_present = 12; bool sensitive_address_shape_present = 13;
+ bytes receipt_id = 14; bool local_diagnostic_eligible = 15; bool production_auth_unknown = 16;
+}
+message SelectedAuthObservation {
+ string tree_id = 1; string remote_name = 2; SelectedAuthDirection direction = 3; string local_head_oid = 4; string direct_transport = 5;
+ bytes receipt_id = 6; uint32 http_status = 7; uint32 requests = 8; int32 exit_code = 9;
+ bool loopback_only = 10; bool credentials_sent = 11; bool production_auth_unknown = 12; bool source_identity_config_head_verified = 13;
+ bool automatic_retry = 14; bool remote_write_performed = 15; bool receipt_consumed = 16;
+}
+
 
 // Ordinary selected repository preflight: no execution token, mutation,
 // semantic worktree status claim, or source bytes exposed.
@@ -2245,3 +2273,11 @@ message RebaseCompletionReceipt { RebaseCompletionCaptureQuery query=1; bytes re
 message RebaseCompletionReviewQuery { string tree_id=1; bytes receipt_id=2; }
 message RebaseCompletionPairFiles { string old_oid=1; string new_oid=2; repeated string old_paths=3; repeated string new_paths=4; }
 message RebaseCompletionReview { RebaseCompletionReviewQuery query=1; string status=2; string branch=3; string original_oid=4; string new_oid=5; string onto_oid=6; string old_base_oid=7; bool terminal_verified=8; bool other_refs_unchanged=9; bool index_matches_new_tip=10; bool comparison_available=11; PatchRangeComparison comparison=12; repeated RebaseCompletionPairFiles files=13; bool write_allowed=14; string comparison_reason=15; bool retained_stopped_oid_marker=16; }
+message OrdinaryRebaseActionQuery { string tree_id = 1; string expected_current_oid = 2; string expected_onto_oid = 3; string expected_original_oid = 4; string operation = 5; bool confirm_private_review = 6; string expected_snapshot = 7; }
+message OrdinaryRebaseActionReview { OrdinaryRebaseActionQuery query = 1; string snapshot = 2; repeated string affected_paths = 3; uint32 source_unmerged = 4; uint32 remaining_after_current = 5; bool source_metadata_rechecked = 6; bool source_worktree_not_read = 7; bool execution_allowed = 8; string private_head_oid = 9; string private_tree_oid = 10; bool private_completed = 11; uint32 source_staged_paths = 12; bool private_rebase_head_residue = 13; }
+
+// GD208 actual ordinary read-only abort risk and terminal observation.
+message RebaseAbortCaptureQuery { string tree_id=1; }
+message RebaseAbortReceipt { RebaseAbortCaptureQuery query=1; bytes receipt_id=2; string original_branch=3; string original_oid=4; string observed_detached_oid=5; repeated string draft_risk_paths=6; repeated string untracked_paths=7; bool no_autostash_verified=8; bool original_tree_verified=9; bool raw_worktree_observed=10; bool draft_backup_created=11; bool write_allowed=12; }
+message RebaseAbortReviewQuery { string tree_id=1; bytes receipt_id=2; }
+message RebaseAbortReview { RebaseAbortReviewQuery query=1; string status=2; string original_branch=3; string original_oid=4; string observed_restored_oid=5; bool native_abort_verified=6; bool all_refs_unchanged=7; bool index_matches_original=8; bool tracked_worktree_matches_original=9; bool pre_untracked_retained=10; repeated string remaining_untracked_paths=11; bool no_autostash_verified=12; bool draft_backup_created=13; bool write_allowed=14; }

@@ -12,6 +12,8 @@
 #include <QPushButton>
 #include <QTableView>
 #include <QTimer>
+#include <QGlyphRun>
+#include <QTextLayout>
 
 using namespace gitdock::v1;
 using Pane = WorktreePreviewPane;
@@ -21,6 +23,20 @@ using Result = WorktreePreviewModel::Disposition;
 class WorkspaceTest final : public QObject {
     Q_OBJECT
 private slots:
+    void chineseUiGlyphsRenderThroughActualSystemFallback() {
+        // This checks rendered glyph runs, not a hard-coded family name.
+        // A desktop candidate with tofu boxes is not valid visual evidence.
+        QFont font=QApplication::font();font.setPointSize(11);
+        const auto sample=QStringLiteral("仓库提交分支变基恢复取消确认差异索引");
+        QTextLayout layout(sample,font);layout.beginLayout();
+        auto line=layout.createLine();QVERIFY(line.isValid());line.setLineWidth(1600);layout.endLayout();
+        const auto runs=layout.glyphRuns();QVERIFY2(!runs.isEmpty(),"no actual shaped font fallback");
+        qsizetype count=0;
+        for(const auto &run:runs){QVERIFY(run.rawFont().isValid());for(auto index:run.glyphIndexes()){
+            QVERIFY2(index!=0,"Chinese UI rendered missing-glyph tofu; install a CJK-capable system font");++count;
+        }}
+        QCOMPARE(count,sample.size());
+    }
     void keyboardTraversesVisibleControlsInBothDirections() {
         Pane pane;
         pane.resize(1080, 660);

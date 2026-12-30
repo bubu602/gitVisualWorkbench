@@ -35,11 +35,17 @@ void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live){
     connect(rows,&QTableWidget::currentCellChanged,&detail,[&](int row,int,int,int){const bool selected=row>=0&&row<live.conflicts_size()&&live.index_snapshot_id().size()==64&&!live.conflicts(row).path_key().empty();whole->setEnabled(selected);text->setEnabled(selected);});
     connect(whole,&QPushButton::clicked,&detail,[&]{const int i=rows->currentRow();if(!whole->isEnabled()||i<0||i>=live.conflicts_size())return;const auto &key=live.conflicts(i).path_key();path=QByteArray(key.data(),qsizetype(key.size()));action=2;detail.accept();});
     connect(text,&QPushButton::clicked,&detail,[&]{const int i=rows->currentRow();if(!text->isEnabled()||i<0||i>=live.conflicts_size())return;const auto &key=live.conflicts(i).path_key();path=QByteArray(key.data(),qsizetype(key.size()));action=3;detail.accept();});
+    auto *cont=button(tr("复核私有继续（只用暂存结果）"));cont->setObjectName("ordinaryRebaseContinue");d->addWidget(cont);
+    auto *skip=button(tr("复核私有跳过（源现场保留）"));skip->setObjectName("ordinaryRebaseSkip");d->addWidget(skip);
+    const bool finalPick=live.backend()=="merge"&&live.progress_known()&&live.step()==1&&live.total()==1&&live.current_known();
+    cont->setEnabled(finalPick&&live.conflicts_size()==0);skip->setEnabled(finalPick&&live.conflicts_size()>0);
+    connect(cont,&QPushButton::clicked,&detail,[&]{action=4;detail.accept();});connect(skip,&QPushButton::clicked,&detail,[&]{action=5;detail.accept();});
     auto *refresh=button(tr("重新核对实际现场"));d->addWidget(refresh);connect(refresh,&QPushButton::clicked,&detail,[&]{action=1;detail.accept();});
     auto *close=button(tr("返回仓库"));close->setObjectName("recoveryLiveClose");d->addWidget(close);connect(close,&QPushButton::clicked,&detail,&QDialog::reject);
     const auto generation=generation_;
     if(detail.exec()==QDialog::Accepted&&!active_&&hasRepo_&&repo_.tree_id()==live.tree_id()&&generation_==generation&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
         if(action==1)queryRecoveryLive();
+        else if(action==4||action==5){gitdock::v1::Request req;auto *v=req.mutable_ordinary_rebase_action();v->set_tree_id(live.tree_id());v->set_expected_current_oid(live.current_oid());v->set_expected_original_oid(live.original_oid());v->set_expected_onto_oid(live.onto_oid());v->set_operation(action==4?"continue":"skip");v->set_confirm_private_review(true);queue({Kind::OrdinaryRebaseAction,std::move(req)});}
         else if(action==2&&!path.isEmpty()){gitdock::v1::Request req;auto *q=req.mutable_binary_conflict();q->set_tree_id(live.tree_id());q->set_snapshot_id(live.index_snapshot_id());q->set_path_key(path.constData(),path.size());q->set_explicit_review(true);queue({Kind::BinaryConflict,std::move(req)});}
         else if(action==3&&!path.isEmpty()){gitdock::v1::Request req;auto *q=req.mutable_text_conflict();q->set_tree_id(live.tree_id());q->set_snapshot_id(live.index_snapshot_id());q->set_path_key(path.constData(),path.size());q->set_explicitly_read_selected(true);queue({Kind::TextConflict,std::move(req)});}
     }
@@ -162,12 +168,24 @@ void MainWindow::showTextConflictPreview(const gitdock::v1::TextConflictPreview 
     bool requested=false,backToProgress=false;connect(run,&QPushButton::clicked,&dlg,[&]{if(run->isEnabled()){requested=true;dlg.accept();}});
     auto *back=button(tr("返回变基进度"));back->setEnabled(p.sequence().find("rebase")!=std::string::npos);l->addWidget(back);connect(back,&QPushButton::clicked,&dlg,[&]{backToProgress=true;dlg.accept();});
     auto *close=button(tr("关闭（不保存）"));close->setObjectName("textConflictClose");l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
-    const auto generation=generation_;if(dlg.exec()==QDialog::Accepted&&!active_&&hasRepo_&&generation_==generation&&repo_.tree_id()==q.tree_id()&&pages_->currentWidget()==historyPage_){
+    const auto generation=generation_;if(dlg.exec()==QDialog::Accepted&&!active_&&hasRepo_&&generation_==generation&&repo_.tree_id()==q.tree_id()&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
         if(backToProgress)queryRecoveryLive();else if(requested&&!built){
             Request req;auto *next=req.mutable_text_conflict();*next=q;next->set_choice(static_cast<TextConflictChoice>(choiceBox->currentData().toInt()));next->set_expected_binding(v.binding());
             if(next->choice()==TEXT_CONFLICT_MANUAL)next->set_draft(utf8(edit->toPlainText()));queue({Kind::TextConflict,std::move(req)});
         }
     }
+}
+void MainWindow::showOrdinaryRebaseAction(const gitdock::v1::OrdinaryRebaseActionReview &review){
+    if(!review.has_query()||!hasRepo_||repo_.tree_id()!=review.query().tree_id()||!review.source_metadata_rechecked()||review.execution_allowed())return;
+    const auto &q=review.query();QDialog dialog(this);dialog.resize(850,530);dialog.setWindowTitle(q.operation()=="skip"?tr("跳过当前提交 · 私有复核"):tr("继续变基 · 私有复核"));auto *l=column(&dialog);
+    auto *summary=label(tr("当前提交：%1\n目标基底：%2\n已暂存改变路径：%3；待处理未合并路径：%4；剩余提交：%5").arg(qs(q.expected_current_oid()),qs(q.expected_onto_oid())).arg(review.source_staged_paths()).arg(review.source_unmerged()).arg(review.remaining_after_current()));summary->setObjectName("ordinaryRebaseActionStatus");l->addWidget(summary);
+    auto *list=new QTableWidget(review.affected_paths_size(),1);list->setObjectName("ordinaryRebaseActionPaths");list->setHorizontalHeaderLabels({tr("当前完整补丁的影响路径")});list->setEditTriggers(QAbstractItemView::NoEditTriggers);list->horizontalHeader()->setStretchLastSection(true);l->addWidget(list);for(int i=0;i<review.affected_paths_size();++i)list->setItem(i,0,new QTableWidgetItem(qs(review.affected_paths(i))));
+    l->addWidget(label(tr("只在重新生成的独立私有库执行最后一个普通 pick。不复制源序列脚本，不读取源工作文件，不改源索引、引用、文件或实际变基。仅核对暂存结果，不是完整工作区核对；无持久备份、无实际继续/跳过入口。")));
+    if(review.private_completed()){auto *result=label(tr("私有序列结束；读回尖端 %1\n读回索引/提交树 %2").arg(qs(review.private_head_oid()),qs(review.private_tree_oid())));result->setObjectName("ordinaryRebaseActionResult");l->addWidget(result);if(review.private_rebase_head_residue())l->addWidget(label(tr("原生 Git 保留旧 REBASE_HEAD 指针；仅接受当前原提交的相同 OID，私有活动序列目录已不存在。")));}
+    auto *confirm=button(tr("仅运行私有预演"));confirm->setObjectName("ordinaryRebaseActionConfirm");confirm->setEnabled(!review.private_completed()&&q.expected_snapshot().empty());l->addWidget(confirm);connect(confirm,&QPushButton::clicked,&dialog,&QDialog::accept);
+    auto *close=button(tr("取消 / 返回"));close->setObjectName("ordinaryRebaseActionClose");close->setDefault(true);l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    if(dialog.exec()!=QDialog::Accepted||review.private_completed()||!hasRepo_||active_||repo_.tree_id()!=q.tree_id())return;
+    gitdock::v1::Request next;*next.mutable_ordinary_rebase_action()=q;next.mutable_ordinary_rebase_action()->set_expected_snapshot(review.snapshot());queue({Kind::OrdinaryRebaseAction,std::move(next)});
 }
 void MainWindow::queryRecoveryLab(bool newLab){
     if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();

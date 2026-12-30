@@ -6,6 +6,7 @@ use crate::pb::{RebaseCompletionCaptureQuery,RebaseCompletionReceipt,RebaseCompl
 use crate::worktree_capture::{Reader,Observation,ObservationSeal,Body};
 use std::collections::BTreeSet;
 use std::io::Read;
+mod abort;
 type Id=[(u64,u64);3];
 fn stale()->Failure{failure(ErrorCode::StaleContext,"变基现场、引用或回执已变化；不能证明完成")}
 fn refuse()->Failure{failure(ErrorCode::Unsupported,"仅支持同一普通工作树的实际 merge 变基完成回读；不会执行变基")}
@@ -76,7 +77,7 @@ fn finish_logs(p:&Receipt,after:&Snapshot,new:&str,n:usize)->Result<()>{
         last=b;
     }if last!=new{return Err(stale());}Ok(())
 }
-pub(super) struct Receipt{report:RebaseCompletionReceipt,id:Id,refs:super::ref_diagnostics::Snapshot,config:ObservationSeal,head_log:LogPrefix,branch_log:LogPrefix,stopped:String}
+pub(super) struct Receipt{report:RebaseCompletionReceipt,id:Id,refs:super::ref_diagnostics::Snapshot,config:ObservationSeal,head_log:LogPrefix,branch_log:LogPrefix,stopped:String,abort:Option<abort::AbortPreimage>}
 async fn ancestor(g:&Git,dir:&Path,base:&str,tip:&str,c:&Cancel)->Result<()>{
     let (code,raw)=g.run_status(Some(dir),&["merge-base","--is-ancestor",base,tip].map(str::to_owned),c.clone()).await?;if code!=Some(0)||!raw.is_empty(){return Err(stale());}Ok(())
 }
@@ -101,6 +102,9 @@ async fn affected(g:&Git,view:&Path,oid:&str,c:&Cancel)->Result<Vec<String>>{
 }
 impl Git{
     pub async fn rebase_completion_capture(&self,ctx:&Context,q:RebaseCompletionCaptureQuery,c:Cancel)->Result<RebaseCompletionReceipt>{
+        Box::pin(self.capture_rebase(ctx,q,false,c)).await
+    }
+    async fn capture_rebase(&self,ctx:&Context,q:RebaseCompletionCaptureQuery,abort_risk:bool,c:Cancel)->Result<RebaseCompletionReceipt>{
         // A new capture is a new observation boundary, not a reusable action.
         *self.rebase_completion.lock().map_err(|_|failed())?=None;
         let id=identity(ctx,&q.tree_id)?;let m=marker(ctx,&c)?;if !m.active{return Err(refuse());}
@@ -115,10 +119,12 @@ impl Git{
         let base=line(&self.query(view.path(),&["merge-base","--all",&old,&onto],&c).await?)?;
         if !is_oid(&base,ctx.oid_len)||base==old||base==onto{return Err(refuse());}exact_commit(self,view.path(),&base,&c).await?;
         index_check(self,ctx,view.path(),pre.index,&observed,&c,false).await?;
+        let abort=if abort_risk{Some(Box::pin(abort::capture(self,ctx,view.path(),&old,&c)).await?)}else{None};
         if stable(ctx,&q.tree_id,&branch,&c)?!=pre||super::maintenance::snapshot(ctx,&q.tree_id,&c,None)?!=files||*c.borrow(){return Err(stale());}
+        if let Some(a)=&abort{abort::recheck_pre(ctx,a,&c)?;}
         let mut token=[0u8;32];#[cfg(unix)]{std::fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut token)).map_err(|_|failed())?;}#[cfg(not(unix))]{return Err(refuse());}
         let report=RebaseCompletionReceipt{query:Some(q),receipt_id:token.to_vec(),branch,original_oid:old,onto_oid:onto,old_base_oid:base,observed_detached_oid:observed,active_merge_backend:true,private_graph_verified:true,write_allowed:false};
-        *self.rebase_completion.lock().map_err(|_|failed())?=Some(Arc::new(Receipt{report:report.clone(),id,refs:pre.refs,config:pre.config,head_log:log_prefix(bytes(&pre.head_log)?)?,branch_log:log_prefix(bytes(&pre.branch_log)?)?,stopped}));Ok(report)
+        *self.rebase_completion.lock().map_err(|_|failed())?=Some(Arc::new(Receipt{report:report.clone(),id,refs:pre.refs,config:pre.config,head_log:log_prefix(bytes(&pre.head_log)?)?,branch_log:log_prefix(bytes(&pre.branch_log)?)?,stopped,abort}));Ok(report)
     }
     pub async fn rebase_completion_review(&self,ctx:&Context,q:RebaseCompletionReviewQuery,c:Cancel)->Result<RebaseCompletionReview>{
         let p=self.rebase_completion.lock().map_err(|_|failed())?.clone().ok_or_else(stale)?;

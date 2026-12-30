@@ -20,8 +20,10 @@ on:
 permissions:
   contents: read
 concurrency:
-  # Suppress obsolete runs after a new commit on the same PR/ref.
-  group: gitdock-ci-${{ (github.ref == 'refs/heads/ci/linux-fast' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'linux-fast')) && 'fast' || 'native' }}-${{ github.event.action == 'labeled' && github.event.label.name != 'p0-performance-gate' && github.run_id || github.event.pull_request.number || github.ref }}
+  # Fast/PR feedback supersedes older revisions. The explicitly requested three-platform
+  # evidence runs are isolated by exact candidate: a newer Linux/Windows fix cannot
+  # cancel an older candidate's still-running macOS build or its separate install check.
+  group: gitdock-ci-${{ (github.ref == 'refs/heads/ci/linux-fast' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'linux-fast')) && 'fast' || 'native' }}-${{ github.event.action == 'labeled' && github.event.label.name != 'p0-performance-gate' && github.run_id || github.event.pull_request.number || ((github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) && format('{0}-{1}', github.ref, github.sha) || github.ref) }}
   cancel-in-progress: true
 jobs:
   linux-fast:
@@ -179,7 +181,14 @@ jobs:
           cache: false
       - name: Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev ninja-build patchelf libgl1-mesa-dev libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev ninja-build patchelf libgl1-mesa-dev libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1 fontconfig fonts-noto-cjk
+          # Chinese labels are essential UI content, not a fixed font-family requirement.
+          # Check actual system fallback availability before generating native visual evidence.
+          fc-match -f '%{family}\n%{lang}\n' 'sans-serif:lang=zh-cn'
+          fc-match -f '%{lang}\n' 'sans-serif:lang=zh-cn' | grep -E '(^|\|)zh-cn(\||$)'
       - name: macOS build dependencies
         if: runner.os == 'macOS'
         run: brew install protobuf ninja

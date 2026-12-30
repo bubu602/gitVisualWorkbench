@@ -1,5 +1,5 @@
 use super::*;
-use gitdock_core::pb::{LinkedStagePreviewQuery,LinkedStageGuardQuery,StageEdit,WorktreeOpenQuery,WriteOccupancyQuery,WriteOccupancyState as Lock,StagedQuery,StagedPreviewQuery,ErrorCode};
+use gitdock_core::pb::{LinkedStagePreviewQuery,LinkedStageGuardQuery,StageEdit,WorktreeOpenQuery,WorktreeListQuery,WriteOccupancyQuery,WriteOccupancyState as Lock,StagedQuery,StagedPreviewQuery,ErrorCode};
 fn failure_is(r:Reply,code:ErrorCode){let Reply::Failure(f)=r else{panic!("expected failure {r:?}")};assert_eq!(f.code,code as i32,"{f:?}");assert!(!f.message.contains("LOCK_PRIVATE_TOKEN"));assert!(!f.message.contains("flow secret"));}
 #[test]
 fn linked_stage_flow09_actual_two_worktrees_lock_switch_stale_both_formats(){
@@ -17,8 +17,19 @@ fn linked_stage_flow09_actual_two_worktrees_lock_switch_stale_both_formats(){
         let snapshot_all=||[snapshot(root),snapshot(&a),snapshot(&b)];
         let initial=snapshot_all();
         let mut c=Client::new();c.hello();let Reply::Repository(main)=c.open(root,true)else{panic!("main open")};
-        let switch=|tree:&str,path:&Path|Action::WorktreeOpen(WorktreeOpenQuery{tree_id:tree.into(),path_key:path.canonicalize().unwrap().to_str().unwrap().as_bytes().to_vec(),trusted:true});
-        let response=c.call(switch(&main.tree_id,&a));let Reply::Repository(ra)=response else{panic!("A open {response:?}")};
+        // The API accepts the exact opaque key from native Git's worktree inventory,
+        // not a locally reconstructed filesystem path (Windows canonicalize adds a
+        // verbatim prefix and uses backslashes). Check actual directory and branch
+        // independently before forwarding the selected record, just like desktop.
+        let switch=|c:&mut Client,tree:&str,path:&Path,branch:&str|{
+            let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:tree.into()}))else{panic!("registered worktree inventory")};
+            let mut matches=list.entries.iter().filter(|e|e.branch==branch);
+            let entry=matches.next().expect("selected exact registered branch");assert!(matches.next().is_none());
+            let actual=Path::new(std::str::from_utf8(&entry.path_key).unwrap()).canonicalize().unwrap();
+            assert_eq!(actual,path.canonicalize().unwrap());assert!(!entry.bare&&!entry.prunable&&!entry.locked);
+            c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:tree.into(),path_key:entry.path_key.clone(),trusted:true}))
+        };
+        let response=switch(&mut c,&main.tree_id,&a,"refs/heads/flow-a");let Reply::Repository(ra)=response else{panic!("A open {response:?}")};
         assert_eq!(ra.repo_id,main.repo_id);assert_ne!(ra.tree_id,main.tree_id);
         let Reply::Staged(sa)=c.call(Action::Staged(StagedQuery{tree_id:ra.tree_id.clone()}))else{panic!("A staged")};assert_eq!(sa.files.len(),1);
         let preview=|tree:&str|Action::LinkedStagePreview(LinkedStagePreviewQuery{tree_id:tree.into(),path_key:b"focus.txt".to_vec(),explicitly_read_selected:true});
@@ -39,7 +50,7 @@ fn linked_stage_flow09_actual_two_worktrees_lock_switch_stale_both_formats(){
         let Reply::WriteOccupancy(v)=c.call(Action::WriteOccupancy(WriteOccupancyQuery{tree_id:ra.tree_id.clone()}))else{panic!("A lock")};
         assert_eq!(v.state,Lock::Present as i32);assert!(v.regular_lock_file);assert_eq!(snapshot_all(),locked);
         failure_is(c.call(Action::LinkedStageGuard(request.clone())),ErrorCode::StaleContext);
-        let response=c.call(switch(&ra.tree_id,&b));let Reply::Repository(rb)=response else{panic!("B open {response:?}")};
+        let response=switch(&mut c,&ra.tree_id,&b,"refs/heads/flow-b");let Reply::Repository(rb)=response else{panic!("B open {response:?}")};
         assert_eq!(rb.repo_id,ra.repo_id);assert_ne!(rb.tree_id,ra.tree_id);
         let Reply::Staged(sb)=c.call(Action::Staged(StagedQuery{tree_id:rb.tree_id.clone()}))else{panic!("B staged")};
         assert_eq!(sb.files.len(),1);assert_ne!(sb.files[0].new_oid,sa.files[0].new_oid);assert_ne!(sb.snapshot_id,sa.snapshot_id);
@@ -54,7 +65,7 @@ fn linked_stage_flow09_actual_two_worktrees_lock_switch_stale_both_formats(){
         std::fs::write(a.join("focus.txt"),b"A external new staged\nkeep\nA changed second\n").unwrap();git(&a,&["add","focus.txt"]);
         std::fs::write(a.join("focus.txt"),b"A external new live\nkeep\nA extra live\n").unwrap();
         let changed=snapshot_all();assert_eq!(changed[2],initial[2]);assert_eq!(snapshot(&b_meta),b_before);
-        let Reply::Repository(ra2)=c.call(switch(&rb.tree_id,&a))else{panic!("A reopen")};assert_eq!(ra2.tree_id,ra.tree_id);
+        let Reply::Repository(ra2)=switch(&mut c,&rb.tree_id,&a,"refs/heads/flow-a")else{panic!("A reopen")};assert_eq!(ra2.tree_id,ra.tree_id);
         let Reply::WriteOccupancy(v)=c.call(Action::WriteOccupancy(WriteOccupancyQuery{tree_id:ra2.tree_id.clone()}))else{panic!("released")};assert_eq!(v.state,Lock::Absent as i32);
         failure_is(c.call(Action::LinkedStageGuard(request)),ErrorCode::StaleContext);assert_eq!(snapshot_all(),changed);
         let response=c.call(preview(&ra2.tree_id));let Reply::LinkedStagePreview(n)=response else{panic!("new preview {response:?}")};

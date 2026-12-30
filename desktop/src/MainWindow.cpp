@@ -31,6 +31,7 @@
 #include <QFileInfo>
 #include <QFrame>
 #include <QFormLayout>
+#include <QFontDatabase>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QItemSelectionModel>
@@ -69,6 +70,36 @@ QLabel *label(const QString &text = {}, const char *name = nullptr) {
     l->setTextInteractionFlags(Qt::TextSelectableByMouse);
     if (name) l->setObjectName(name);
     return l;
+}
+// The preview role changes presentation only: the actual fixed command or
+// parameter text is unchanged, remains selectable, and is never executed.
+QLabel *commandPreviewLabel(const QString &text, const char *name) {
+    auto *l=label(text,name);l->setProperty("commandPreview",true);
+    auto font=QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if(qApp->font().pointSizeF()>0)font.setPointSizeF(qApp->font().pointSizeF());
+    l->setFont(font);l->setAlignment(Qt::AlignLeft|Qt::AlignVCenter);
+    l->setToolTip(QObject::tr("只读预览；选择或复制文本不会执行命令。"));
+    return l;
+}
+// Long SHA-256 tokens cannot be safely forced into a narrow QLabel: Qt's
+// ordinary word wrap preserves the token but may clip it if its minimum is
+// ignored. Keep the label's real minimum and make that surface scrollable.
+QScrollArea *commandPreviewPane(QLabel *command,const char *name) {
+    auto *scroll=new QScrollArea;scroll->setObjectName(name);
+    scroll->setAccessibleName(QObject::tr("命令预览滚动区域"));
+    scroll->setFrameShape(QFrame::NoFrame);scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setFocusPolicy(Qt::StrongFocus);scroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);
+    scroll->horizontalScrollBar()->setObjectName("commandPreviewHorizontal");scroll->horizontalScrollBar()->setAccessibleName(QObject::tr("横向浏览完整命令"));
+    scroll->setMinimumHeight(command->minimumHeight()+scroll->horizontalScrollBar()->sizeHint().height()+2);
+    scroll->setWidget(command);return scroll;
+}
+// Only identity/path result tables without semantic row numbers use this
+// layout. Code/diff tables and explicit line-number displays are untouched.
+void reviewPathTable(QTableWidget *table) {
+    table->setShowGrid(false);table->verticalHeader()->hide();
+    table->verticalHeader()->setDefaultSectionSize(std::max(36,table->fontMetrics().height()+12));
+    table->verticalHeader()->setMinimumSectionSize(std::max(30,table->fontMetrics().height()+8));
 }
 QPushButton *button(const QString &text, bool primary = false) {
     auto *b = new QPushButton(text);
@@ -274,6 +305,7 @@ void MainWindow::buildUi() {
     ordinaryRestore_=button(tr("恢复缺失文件 · 受限普通事务"));ordinaryRestore_->setObjectName("ordinaryRestoreButton");side->addWidget(ordinaryRestore_);connect(ordinaryRestore_,&QPushButton::clicked,this,[this]{queryOrdinaryRestore();});
     fileOperation_=button(tr("文件与贮藏 · 私有练习"));fileOperation_->setObjectName("fileOperationButton");side->addWidget(fileOperation_);connect(fileOperation_,&QPushButton::clicked,this,[this]{queryFileOperation();});
     commitIgnore_=button(tr("提交忽略规则检查"));commitIgnore_->setObjectName("commitIgnoreButton");side->addWidget(commitIgnore_);connect(commitIgnore_,&QPushButton::clicked,this,&MainWindow::queryCommitIgnore);
+    auto *abortReview=button(tr("变基中止风险与回读 · 真实只读"));abortReview->setObjectName("rebaseAbortButton");abortReview->setEnabled(false);side->addWidget(abortReview);connect(abortReview,&QPushButton::clicked,this,&MainWindow::queryRebaseAbort);
     auto *completion=button(tr("变基完成核对 · 真实回执"));completion->setObjectName("rebaseCompletionButton");completion->setEnabled(false);side->addWidget(completion);connect(completion,&QPushButton::clicked,this,&MainWindow::queryRebaseCompletion);
     recoveryLive_=button(tr("未完成变基 · 现场核对"));recoveryLive_->setObjectName("recoveryLiveButton");side->addWidget(recoveryLive_);connect(recoveryLive_,&QPushButton::clicked,this,&MainWindow::queryRecoveryLive);
     recoveryLab_=button(tr("变基恢复 · 私有练习"));recoveryLab_->setObjectName("recoveryLabButton");side->addWidget(recoveryLab_);connect(recoveryLab_,&QPushButton::clicked,this,[this]{queryRecoveryLab();});
@@ -714,6 +746,7 @@ void MainWindow::buildUi() {
     recovery->addWidget(label(tr("仅显示当前工作树实际探测的未完成操作。继续、跳过或中止尚未通过生产写入验收，不会自动执行。")));
     auto *recheck=button(tr("重新检查现场"));recovery->addWidget(recheck);
     connect(recheck,&QPushButton::clicked,this,[this]{if(hasRepo_&&!active_)openTrusted(authorizedPath_);});
+    auto *abortLanding=button(tr("中止风险与外部结果核对（只读）"));abortLanding->setObjectName("rebaseAbortRecoveryEntry");recovery->addWidget(abortLanding);connect(abortLanding,&QPushButton::clicked,this,&MainWindow::queryRebaseAbort);
     auto *returnHistory=button(tr("查看提交历史（只读）"));recovery->addWidget(returnHistory);
     connect(returnHistory,&QPushButton::clicked,this,[this]{if(hasRepo_)pages_->setCurrentWidget(historyPage_);});
     recovery->addStretch();pages_->addWidget(recoveryPage_);
@@ -1808,6 +1841,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             }
         } else if(kind==Kind::EnrollmentPreflight&&r.has_enrollment_preflight()&&hasRepo_&&r.enrollment_preflight().tree_id()==repo_.tree_id()){
             showEnrollmentPreflight(r.enrollment_preflight());
+        } else if(kind==Kind::SelectedAuthPrepare&&r.has_selected_auth_plan()&&hasRepo_&&r.selected_auth_plan().tree_id()==repo_.tree_id()&&r.selected_auth_plan().tree_id()==finished.request.selected_auth_prepare().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showSelectedAuthPlan(r.selected_auth_plan(),finished.request.selected_auth_prepare());
+        } else if(kind==Kind::SelectedAuthRun&&r.has_selected_auth_observation()&&hasRepo_&&r.selected_auth_observation().tree_id()==repo_.tree_id()&&r.selected_auth_observation().tree_id()==finished.request.selected_auth_run().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showSelectedAuthObservation(r.selected_auth_observation(),finished.request.selected_auth_run());
         } else if(kind==Kind::PrivateAuth&&r.has_private_auth()&&hasRepo_&&r.private_auth().tree_id()==repo_.tree_id()&&r.private_auth().tree_id()==finished.request.private_auth().tree_id()){
             if(pages_->currentWidget()==historyPage_)showPrivateAuth(r.private_auth());
         } else if(kind==Kind::TransportSecurity&&r.has_transport_security()&&hasRepo_&&
@@ -1989,8 +2026,12 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(pages_->currentWidget()==historyPage_)showFileOperationCleanRecheck(r.file_operation_clean_recheck());
         } else if(kind==Kind::CommitIgnore&&r.has_commit_ignore()&&r.commit_ignore().tree_id()==repo_.tree_id()&&r.commit_ignore().oid()==finished.request.commit_ignore().oid()&&r.commit_ignore().path()==finished.request.commit_ignore().path()){
             if(pages_->currentWidget()==historyPage_)showCommitIgnore(r.commit_ignore());
+        } else if(kind==Kind::RebaseAbortCapture&&r.has_rebase_abort_capture()){showRebaseAbortReceipt(finished.request.rebase_abort_capture(),r.rebase_abort_capture());
+        } else if(kind==Kind::RebaseAbortReview&&r.has_rebase_abort_review()){showRebaseAbortReview(finished.request.rebase_abort_review(),r.rebase_abort_review());
         } else if(kind==Kind::RebaseCompletionCapture&&r.has_rebase_completion_capture()){showRebaseCompletionReceipt(finished.request.rebase_completion_capture(),r.rebase_completion_capture());
         } else if(kind==Kind::RebaseCompletionReview&&r.has_rebase_completion_review()){showRebaseCompletionReview(finished.request.rebase_completion_review(),r.rebase_completion_review());
+        } else if(kind==Kind::OrdinaryRebaseAction&&r.has_ordinary_rebase_action()&&r.ordinary_rebase_action().has_query()&&r.ordinary_rebase_action().query().tree_id()==repo_.tree_id()) {
+            showOrdinaryRebaseAction(r.ordinary_rebase_action());
         } else if(kind==Kind::RecoveryLive&&r.has_recovery_live()&&r.recovery_live().tree_id()==repo_.tree_id()&&r.recovery_live().tree_id()==finished.request.recovery_live().tree_id()){
             if(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)showRecoveryLive(r.recovery_live());
         } else if((kind==Kind::RecoveryLabStart&&r.has_recovery_lab_start())||(kind==Kind::RecoveryLabQuery&&r.has_recovery_lab_query())||
@@ -3800,10 +3841,10 @@ void MainWindow::startBisectDraft(){
     params->addWidget(label(tr("已知异常（bad）")));bad->setObjectName("bisectBad");params->addWidget(bad);params->addWidget(label(tr("已知正常（good）")));good->setObjectName("bisectGood");params->addWidget(good);params->addStretch();columns->addWidget(paramPane);
     auto *protectionPane=new QWidget;auto *protection=column(protectionPane,14);protection->addWidget(label(tr("工作区保护与命令预览"),"section"));
     protection->addWidget(label(tr("真实工作区是否干净、哪些文件需保存尚未核验。没有任何自动贮藏、检出或 Git bisect 会话启动。"),"info"));
-    auto *args=label({},"info");args->setObjectName("bisectCommandPreview");protection->addWidget(args);auto *copy=button(tr("仅复制命令"));copy->setObjectName("bisectCopyCommand");protection->addWidget(copy);
-    auto *start=blocked(tr("贮藏并开始（尚未开放）"));start->setObjectName("bisectStartBlocked");protection->addWidget(start);protection->addStretch();columns->addWidget(protectionPane);columns->setSizes({470,430});layout->addWidget(columns,1);
-    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&dialog);auto *go=buttons->addButton(tr("计算候选提交"),QDialogButtonBox::AcceptRole);
-    auto update=[=]{const bool different=good->currentData()!=bad->currentData();go->setEnabled(different);copy->setEnabled(different);args->setText(different?QStringLiteral("git bisect start %1 %2").arg(bad->currentData().toString(),good->currentData().toString()):tr("请选择不同的边界。"));};
+    auto *args=commandPreviewLabel({},"bisectCommandPreview");args->setMinimumHeight(72);auto *argsPane=commandPreviewPane(args,"bisectCommandPreviewScroll");protection->addWidget(argsPane);auto *copy=button(tr("仅复制命令"));copy->setObjectName("bisectCopyCommand");protection->addWidget(copy);
+    auto *start=blocked(tr("贮藏并开始（尚未开放）"));start->setObjectName("bisectStartBlocked");protection->addStretch();columns->addWidget(protectionPane);columns->setSizes({470,430});layout->addWidget(columns,1);
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&dialog);buttons->addButton(start,QDialogButtonBox::ActionRole);auto *go=buttons->addButton(tr("计算候选提交"),QDialogButtonBox::AcceptRole);
+    auto update=[=]{const bool different=good->currentData()!=bad->currentData();go->setEnabled(different);copy->setEnabled(different);args->setText(different?QStringLiteral("git bisect start %1 %2").arg(bad->currentData().toString(),good->currentData().toString()):tr("请选择不同的边界。"));argsPane->horizontalScrollBar()->setValue(0);};
     connect(copy,&QPushButton::clicked,&dialog,[=]{if(copy->isEnabled())QApplication::clipboard()->setText(args->text());});update();
     connect(good,&QComboBox::currentIndexChanged,&dialog,update);connect(bad,&QComboBox::currentIndexChanged,&dialog,update);
     connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
@@ -4006,19 +4047,19 @@ void MainWindow::showCommitReplayPreview(const gitdock::v1::CommitReplayPreview 
         conflict?tr("冲突路径"):tr("模拟后的变更路径")).arg(p.total())));
     v->addWidget(label(tr("只使用隔离 Git 默认策略，不读取工作树/索引，不执行拣选或还原；实际执行结果仍需验证。%1").arg(p.truncated()?tr("仅显示前 200 项。"):QString())));
     auto *t=new QTableWidget(p.entries_size(),2,&d);t->setObjectName("singleReplayPreviewPaths");t->setAccessibleName(tr("单提交模拟路径"));t->setHorizontalHeaderLabels({tr("路径"),tr("模拟状态")});
-    t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
+    t->setEditTriggers(QAbstractItemView::NoEditTriggers);reviewPathTable(t);t->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
     for(int i=0;i<p.entries_size();++i){const auto &e=p.entries(i);QString state;
         switch(e.kind()){case MERGE_CHANGE_ADDED:state=tr("新增");break;case MERGE_CHANGE_MODIFIED:state=tr("修改");break;case MERGE_CHANGE_DELETED:state=tr("删除");break;
             case MERGE_CHANGE_TYPE_CHANGED:state=tr("类型变化");break;case MERGE_CHANGE_CONFLICT:state=tr("冲突");break;default:break;}
-        t->setItem(i,0,new QTableWidgetItem(qs(e.display_path())));t->setItem(i,1,new QTableWidgetItem(state));}
+        auto *path=new QTableWidgetItem(qs(e.display_path()));path->setToolTip(path->text());t->setItem(i,0,path);t->setItem(i,1,new QTableWidgetItem(state));}
     auto *split=new QSplitter(Qt::Horizontal);split->setObjectName("singleReplayPreviewSplit");auto *params=new QWidget;auto *l=column(params,14);l->addWidget(label(revert?tr("还原设置"):tr("拣选设置"),"section"));
     l->addWidget(label(tr("当前打开分支：%1").arg(repo_.head_ref().empty()?tr("分离 HEAD"):qs(repo_.head_ref())),"info"));
     l->addWidget(label(tr("已验证单项提交与父级。多项排序、合并提交主线及工作区状态未核对。"),"info"));
-    if(revert){auto *editChoice=new QCheckBox(tr("手工编辑拟议还原说明（仅本弹窗）"));editChoice->setObjectName("revertDraftChoice");l->addWidget(editChoice);auto *edit=new QTextEdit;edit->setObjectName("revertTemporaryMessage");edit->setPlaceholderText(tr("输入拟议说明；取消即丢弃，不产生提交。"));edit->setEnabled(false);edit->setMinimumHeight(100);l->addWidget(edit);connect(editChoice,&QCheckBox::toggled,edit,&QTextEdit::setEnabled);}
+    if(revert){auto *editChoice=new QCheckBox(tr("手工编辑拟议还原说明（仅本弹窗）"));editChoice->setObjectName("revertDraftChoice");l->addWidget(editChoice);auto *edit=new QTextEdit;edit->setObjectName("revertTemporaryMessage");edit->setPlaceholderText(tr("输入拟议说明；取消即丢弃，不产生提交。"));edit->setEnabled(false);edit->setMinimumHeight(100);l->addWidget(edit,1);connect(editChoice,&QCheckBox::toggled,edit,&QTextEdit::setEnabled);}
     else{auto *commitMode=new QRadioButton(tr("分别创建提交（未开放）"));auto *stageMode=new QRadioButton(tr("仅应用到暂存区（未开放）"));commitMode->setChecked(true);commitMode->setEnabled(false);stageMode->setEnabled(false);l->addWidget(commitMode);l->addWidget(stageMode);auto *record=new QCheckBox(tr("记录来源说明（未开放）"));record->setEnabled(false);l->addWidget(record);}
-    auto *blockedWrite=blocked(revert?tr("创建还原提交（未开放）"):tr("拣选提交（未开放）"));blockedWrite->setObjectName("singleReplayWriteBlocked");l->addWidget(blockedWrite);l->addStretch();auto *ps=new QScrollArea;ps->setWidget(params);ps->setWidgetResizable(true);ps->setFrameShape(QFrame::NoFrame);ps->setFocusPolicy(Qt::NoFocus);sizeToolScroll(ps,260,410);split->addWidget(ps);
+    auto *blockedWrite=blocked(revert?tr("创建还原提交（未开放）"):tr("拣选提交（未开放）"));blockedWrite->setObjectName("singleReplayWriteBlocked");if(!revert)l->addStretch();auto *ps=new QScrollArea;ps->setWidget(params);ps->setWidgetResizable(true);ps->setFrameShape(QFrame::NoFrame);ps->setFocusPolicy(Qt::NoFocus);sizeToolScroll(ps,260,410);split->addWidget(ps);
     auto *result=new QWidget;auto *rl=column(result,12);rl->addWidget(label(conflict?tr("实际隔离模拟：发现冲突"):tr("实际隔离模拟：未发现冲突"),"section"));rl->addWidget(t,1);rl->addWidget(label(tr("原历史和当前指针仍保持原样；新提交标识尚未生成。没有实际继续或中止序列。"),"info"));split->addWidget(result);split->setSizes({420,710});split->setStretchFactor(1,1);v->addWidget(split,1);
-    auto *close=new QDialogButtonBox(QDialogButtonBox::Close,&d);v->addWidget(close);connect(close,&QDialogButtonBox::rejected,&d,&QDialog::reject);d.exec();
+    auto *close=new QDialogButtonBox(QDialogButtonBox::Close,&d);close->addButton(blockedWrite,QDialogButtonBox::ActionRole);v->addWidget(close);connect(close,&QDialogButtonBox::rejected,&d,&QDialog::reject);d.exec();
 }
 void MainWindow::startMergeReview(){
     if(!hasRepo_||active_||repo_.shallow()||repo_.head_oid().empty()||repo_.head_ref().empty()){setStatus(tr("合并预览需要已观察的当前本地分支与完整历史。"));return;}
@@ -4064,18 +4105,18 @@ void MainWindow::showMergePreview(const gitdock::v1::MergePreview &preview){
         }seen.insert(key);
     }
     const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(tr("隔离合并预览（只读）"));dialog.resize(1180,720);auto *layout=column(&dialog,16);
-    QString summary=tr("%1 · %5：%6 项。\n目标（左）：%2 · 来源（右）：%3\n共同祖先：%4")
+    QString summary=tr("%1 · %5：%6 项。\n目标（左）：%2\n来源（右）：%3\n共同祖先：%4")
         .arg(finding,qs(preview.left_oid()),qs(preview.right_oid()),qs(preview.base_oid()),conflict?tr("冲突路径"):tr("相对左侧的变更路径")).arg(preview.total());
     if(preview.truncated())summary+=tr(" 仅显示前 200 项。");
     if(!conflict)summary+=tr("\n临时树摘要：%1（不是持久化提交或执行凭证）").arg(qs(preview.result_tree_oid()));
     layout->addWidget(label(tr("合并分支 · 隔离预览（只读）"),"title"));layout->addWidget(label(summary));layout->addWidget(label(tr("仅用隔离 Git 默认策略模拟有限的普通文件树（单一共同祖先）；不使用真实仓库的自定义合并驱动、工作区或索引，不创建引用、不执行合并。实际结果仍需重新验证。")));
     auto *table=new QTableWidget(preview.entries_size(),2,&dialog);table->setAccessibleName(tr("合并预览路径"));
-    table->setHorizontalHeaderLabels({tr("路径"),tr("预览状态")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setHorizontalHeaderLabels({tr("路径"),tr("预览状态")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);reviewPathTable(table);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);table->setColumnWidth(1,160);
     for(int i=0;i<preview.entries_size();++i){const auto &entry=preview.entries(i);QString kind;
         switch(entry.kind()){case gitdock::v1::MERGE_CHANGE_ADDED:kind=tr("新增");break;case gitdock::v1::MERGE_CHANGE_MODIFIED:kind=tr("修改");break;
             case gitdock::v1::MERGE_CHANGE_DELETED:kind=tr("删除");break;case gitdock::v1::MERGE_CHANGE_TYPE_CHANGED:kind=tr("类型变化");break;default:kind=tr("冲突");break;}
-        table->setItem(i,0,new QTableWidgetItem(qs(entry.display_path())));table->setItem(i,1,new QTableWidgetItem(kind));
+        auto *path=new QTableWidgetItem(qs(entry.display_path()));path->setToolTip(path->text());table->setItem(i,0,path);table->setItem(i,1,new QTableWidgetItem(kind));
     }
     auto *split=new QSplitter(Qt::Horizontal);split->setObjectName("mergePreviewSplit");auto *changes=new QWidget;auto *changesLayout=column(changes,10);changesLayout->addWidget(label(conflict?tr("潜在冲突 · %1").arg(preview.total()):tr("变更文件 · %1").arg(preview.total()),"section"));table->setObjectName("mergePreviewPaths");changesLayout->addWidget(table,1);split->addWidget(changes);
     auto *strategy=new QWidget;auto *strategyLayout=column(strategy,16);strategyLayout->addWidget(label(tr("合并方式（方案草稿）"),"section"));
@@ -4083,11 +4124,11 @@ void MainWindow::showMergePreview(const gitdock::v1::MergePreview &preview){
     auto *squash=new QRadioButton(tr("压缩合并（仅拟议）"));squash->setObjectName("mergeStrategySquash");strategyLayout->addWidget(squash);
     auto *ff=new QRadioButton(tr("仅快进"));ff->setObjectName("mergeStrategyFF");const bool fastForward=status==gitdock::v1::MERGE_PREVIEW_FAST_FORWARD||status==gitdock::v1::MERGE_PREVIEW_ALREADY_CONTAINED;ff->setEnabled(fastForward);strategyLayout->addWidget(ff);
     auto *reason=label(fastForward?tr("固定历史允许快进或已包含；没有实际执行。"):tr("固定提交已分叉，不能仅快进；不会自动改成普通合并。"),"info");reason->setMinimumHeight(72);strategyLayout->addWidget(reason);
-    auto *args=label({},"info");args->setObjectName("mergeStrategyArgs");args->setMinimumHeight(96);strategyLayout->addWidget(label(tr("拟议参数（不执行）"),"section"));strategyLayout->addWidget(args);
-    auto strategyUpdate=[&]{const auto flag=ff->isChecked()?QStringLiteral("--ff-only"):squash->isChecked()?QStringLiteral("--squash"):QStringLiteral("--no-ff");args->setText(tr("git merge %1 %2\n目标为已观察的完整对象 %3").arg(flag,qs(preview.right_oid()),qs(preview.left_oid())));};
+    auto *args=commandPreviewLabel({},"mergeStrategyArgs");args->setMinimumHeight(96);strategyLayout->addWidget(label(tr("拟议参数（不执行）"),"section"));auto *argsPane=commandPreviewPane(args,"mergeCommandPreviewScroll");strategyLayout->addWidget(argsPane);
+    auto strategyUpdate=[&]{const auto flag=ff->isChecked()?QStringLiteral("--ff-only"):squash->isChecked()?QStringLiteral("--squash"):QStringLiteral("--no-ff");args->setText(tr("git merge %1 %2\n目标为已观察的完整对象 %3").arg(flag,qs(preview.right_oid()),qs(preview.left_oid())));argsPane->horizontalScrollBar()->setValue(0);};
     for(auto *b:{mergeCommit,squash,ff})connect(b,&QRadioButton::toggled,&dialog,strategyUpdate);strategyUpdate();
-    auto *start=blocked(tr("开始合并（尚未开放写入）"));start->setObjectName("mergeExecuteBlocked");strategyLayout->addWidget(start);strategyLayout->addStretch();auto *strategyScroll=new QScrollArea;strategyScroll->setObjectName("mergeStrategyScroll");strategyScroll->setWidget(strategy);strategyScroll->setWidgetResizable(true);strategyScroll->setFrameShape(QFrame::NoFrame);strategyScroll->setFocusPolicy(Qt::NoFocus);sizeToolScroll(strategyScroll,270,430);split->addWidget(strategyScroll);split->setSizes({690,440});split->setStretchFactor(0,1);layout->addWidget(split,1);
-    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);int action=0;
+    auto *start=blocked(tr("开始合并（尚未开放写入）"));start->setObjectName("mergeExecuteBlocked");strategyLayout->addStretch();auto *strategyScroll=new QScrollArea;strategyScroll->setObjectName("mergeStrategyScroll");strategyScroll->setWidget(strategy);strategyScroll->setWidgetResizable(true);strategyScroll->setFrameShape(QFrame::NoFrame);strategyScroll->setFocusPolicy(Qt::NoFocus);sizeToolScroll(strategyScroll,270,430);split->addWidget(strategyScroll);split->setSizes({690,440});split->setStretchFactor(0,1);layout->addWidget(split,1);
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);buttons->addButton(start,QDialogButtonBox::ActionRole);int action=0;
     auto *back=buttons->addButton(tr("返回分支对照"),QDialogButtonBox::ActionRole);connect(back,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
     auto *changeSource=buttons->addButton(tr("重选来源（当前分支）"),QDialogButtonBox::ActionRole);changeSource->setEnabled(preview.left_oid()==repo_.head_oid()&&!repo_.head_ref().empty());connect(changeSource,&QPushButton::clicked,&dialog,[&]{action=4;dialog.accept();});
     auto *message=buttons->addButton(tr("生成合并说明草稿"),QDialogButtonBox::ActionRole);message->setEnabled(status!=gitdock::v1::MERGE_PREVIEW_ALREADY_CONTAINED);connect(message,&QPushButton::clicked,&dialog,[&]{action=3;dialog.accept();});
@@ -4182,9 +4223,9 @@ void MainWindow::showResetRisk(const gitdock::v1::ResetRisk &r){
         .arg(r.paths_size()).arg(r.staged_count()).arg(r.overlap_count())));
     auto *split=new QSplitter(Qt::Horizontal);split->setObjectName("resetRiskSplit");auto *params=new QWidget;auto *p=column(params,14);p->addWidget(label(tr("重置方式 · 仅影响说明"),"section"));
     auto *soft=new QRadioButton(tr("软重置 · soft"));soft->setObjectName("resetSoftMode");auto *mixed=new QRadioButton(tr("混合重置 · mixed"));mixed->setObjectName("resetMixedMode");auto *hard=new QRadioButton(tr("硬重置 · hard"));hard->setObjectName("resetHardMode");mixed->setChecked(true);for(auto *mode:{soft,mixed,hard})p->addWidget(mode);
-    auto *effects=label({},"info");effects->setObjectName("resetModeEffects");effects->setMinimumHeight(124);p->addWidget(effects);
+    auto *effects=label({},"info");effects->setObjectName("resetModeEffects");effects->setProperty("semanticInfo",true);effects->setMinimumHeight(76);p->addWidget(effects);
     auto updateMode=[&]{effects->setText(soft->isChecked()?tr("分支/HEAD：拟移动到固定目标。\n索引：保留。\n工作区：保留（未检查实时内容）。"):hard->isChecked()?tr("分支/HEAD：拟移动到固定目标。\n索引：替换为目标树。\n工作区：可能覆盖/删除；实时保护范围未核对，必须先独立核对备份。") :tr("分支/HEAD：拟移动到固定目标。\n索引：拟替换为目标树。\n工作区：保留（未检查实时内容）。"));};
-    for(auto *mode:{soft,mixed,hard})connect(mode,&QRadioButton::toggled,&dialog,updateMode);updateMode();auto *write=blocked(tr("确认重置（尚未开放）"));write->setObjectName("resetRiskWriteBlocked");p->addWidget(write);p->addStretch();auto *ps=new QScrollArea;ps->setWidget(params);ps->setWidgetResizable(true);ps->setFrameShape(QFrame::NoFrame);ps->setFocusPolicy(Qt::NoFocus);sizeToolScroll(ps,250,390);split->addWidget(ps);
+    for(auto *mode:{soft,mixed,hard})connect(mode,&QRadioButton::toggled,&dialog,updateMode);updateMode();auto *write=blocked(tr("确认重置（尚未开放）"));write->setObjectName("resetRiskWriteBlocked");p->addStretch();auto *ps=new QScrollArea;ps->setWidget(params);ps->setWidgetResizable(true);ps->setFrameShape(QFrame::NoFrame);ps->setFocusPolicy(Qt::NoFocus);sizeToolScroll(ps,250,390);split->addWidget(ps);
     auto *pathsPane=new QWidget;auto *pathsLayout=column(pathsPane,12);pathsLayout->addWidget(label(tr("实际提交路径与索引重合"),"section"));auto *files=new QListWidget;files->setObjectName("resetRiskPaths");pathsLayout->addWidget(files,1);split->addWidget(pathsPane);split->setSizes({410,595});split->setStretchFactor(1,1);l->addWidget(split,1);
     for(const auto &p:r.paths()){
         QString change;
@@ -4202,7 +4243,7 @@ void MainWindow::showResetRisk(const gitdock::v1::ResetRisk &r){
     auto *inspect=button(tr("检查已有本地备份（不创建备份、不重置）"));l->addWidget(inspect);
     int action=0;connect(inspect,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
     auto *rehearse=button(tr("创建并独立校验私有备份预演"));l->addWidget(rehearse);connect(rehearse,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
-    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);buttons->addButton(write,QDialogButtonBox::ActionRole);
     connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);l->addWidget(buttons);
     if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==r.tree_id()&&detailOid_==qs(r.target_oid())){
         if(action==1)requestBackupInspection();else if(action==2){gitdock::v1::Request req;auto *q=req.mutable_reset_rehearsal();q->set_tree_id(r.tree_id());q->set_head_oid(r.head_oid());q->set_target_oid(r.target_oid());queue({Kind::ResetRehearsal,std::move(req)});}
@@ -4759,6 +4800,8 @@ void MainWindow::updateControls() {
     ordinaryUntrack_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     ordinaryRestore_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     ordinaryFileDelete_->setEnabled(hasRepo_&&!active_&&!repo_.bare());ordinaryClean_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
+    if(auto *abortLanding=findChild<QPushButton*>("rebaseAbortRecoveryEntry"))abortLanding->setEnabled(hasRepo_&&!active_&&!repo_.bare()&&repo_.sequence()=="rebase");
+    if(auto *abortReview=findChild<QPushButton*>("rebaseAbortButton"))abortReview->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     if(auto *completion=findChild<QPushButton*>("rebaseCompletionButton"))completion->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     recoveryLive_->setEnabled(hasRepo_&&!active_&&!repo_.bare());recoveryLab_->setEnabled(hasRepo_&&!active_);
     ordinaryFile_->setEnabled(hasRepo_&&!active_&&!repo_.bare());ordinaryStash_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
@@ -5070,15 +5113,19 @@ void MainWindow::showRemoteConfig(const gitdock::v1::RemoteConfigOverview &confi
     }
     if(!config.remotes_size())layout->addWidget(label(tr("没有直接配置的远端。")));
     table->setSelectionMode(QAbstractItemView::SingleSelection);table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    auto *review=button(tr("核对选中远端"));review->setEnabled(false);
-    auto *close=button(tr("关闭"));layout->addWidget(review);layout->addWidget(close);
+    auto *review=button(tr("核对选中远端"));review->setEnabled(false);auto *auth=button(tr("所选远端认证复核"));auth->setObjectName("selectedRemoteAuth");auth->setEnabled(false);
+    auto *close=button(tr("关闭"));layout->addWidget(review);layout->addWidget(auth);layout->addWidget(close);
     auto name=[&]{const int r=table->currentRow();return r>=0&&r<config.remotes_size()?qs(config.remotes(r).display_name()):QString();};
     auto eligible=[&]{const auto n=name();return QRegularExpression(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")).match(n).hasMatch()&&!n.contains("..")&&!n.endsWith('.')&&!n.endsWith(".lock");};
-    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{review->setEnabled(eligible());});
-    bool requested=false;
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{review->setEnabled(eligible());auth->setEnabled(eligible());});
+    bool requested=false,authRequested=false;
     connect(review,&QPushButton::clicked,&dialog,[&]{if(eligible()){requested=true;dialog.accept();}});
+    connect(auth,&QPushButton::clicked,&dialog,[&]{if(eligible()){authRequested=true;dialog.accept();}});
     connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     const auto gen=generation_;dialog.exec();
+    if(authRequested&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==config.tree_id()&&pages_->currentWidget()==historyPage_&&eligible()){
+        openSelectedAuth(utf8(name()),config.tree_id(),remoteReviewTab_==3?gitdock::v1::SELECTED_AUTH_DIRECTION_PUSH:gitdock::v1::SELECTED_AUTH_DIRECTION_FETCH);
+    }
     if(requested&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==config.tree_id()&&pages_->currentWidget()==historyPage_&&eligible()){
         gitdock::v1::Request r;auto *q=r.mutable_remote_review();q->set_tree_id(config.tree_id());q->set_remote_name(utf8(name()));queue({Kind::RemoteReview,std::move(r)});
     }
@@ -5340,6 +5387,7 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
 }
 #include "RecoveryLab.inc"
 #include "RebaseCompletion.inc"
+#include "RebaseAbort.inc"
 
 void MainWindow::prepareLocalCollaboration(int screen){
     if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);const auto tree=repo_.tree_id();

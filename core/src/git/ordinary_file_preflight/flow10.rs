@@ -187,3 +187,4 @@ impl Git{
             source_worktree_not_read:true,merge_abort_applicable:false,execution_allowed:false})
     }
 }
+mod recovery_action;

@@ -2587,3 +2587,8 @@ mod reset_readback;
 #[cfg(unix)]
 #[path="protocol/rebase_completion.rs"]
 mod rebase_completion;
+#[path = "protocol/ordinary_rebase_action.rs"]
+mod ordinary_rebase_action;
+#[cfg(unix)]
+#[path="protocol/rebase_abort.rs"]
+mod rebase_abort;

@@ -4,10 +4,10 @@ use crate::pb::{LocalConfigQuery,LocalConfigOverview,RemoteConfigOverview,Remote
 use crate::worktree_capture::LocalConfigObservation;
 use std::collections::BTreeMap;
 
-fn is_include(key:&[u8])->bool{
+pub(super) fn is_include(key:&[u8])->bool{
     key==b"include.path"||key.starts_with(b"includeif.")&&key.ends_with(b".path")
 }
-fn transport(value:&[u8])->String{
+pub(super) fn transport(value:&[u8])->String{
     let lower=value.to_ascii_lowercase();
     let class=if lower.is_empty(){"empty"}
         else if lower.starts_with(b"https://"){"https"}
@@ -44,7 +44,7 @@ fn endpoint_candidate(value:&str)->Result<String>{
     }else{return Err(invalid());}
     Ok(class)
 }
-fn review_remote_name(name:&str)->bool{
+pub(super) fn review_remote_name(name:&str)->bool{
     let b=name.as_bytes();!b.is_empty()&&b.len()<=64&&b[0].is_ascii_alphanumeric()&&
         b.iter().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'.'|b'_'|b'-'))&&
         !name.contains("..")&&!name.ends_with('.')&&!name.ends_with(".lock")
@@ -91,7 +91,7 @@ impl Context{
     pub fn discard_live_remote(&mut self){self.live_remote=None;}
     pub fn discard_live_fetch(&mut self){self.live_fetch=None;}
 }
-fn live_challenge()->Result<[u8;32]>{
+pub(super) fn live_challenge()->Result<[u8;32]>{
     #[cfg(target_os="linux")]
     {use std::io::Read;let mut c=[0;32];std::fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut c)).map_err(|_|unsupported())?;Ok(c)}
     #[cfg(not(target_os="linux"))]

@@ -5,7 +5,7 @@ use sha2::{Digest,Sha256};
 use std::os::unix::fs::PermissionsExt;
 fn private_dir()->tempfile::TempDir{tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()}
 fn pin_exe()->PathBuf{let system=PathBuf::from("/usr/bin/git");let selected=executable();let pin=option_env!("GITDOCK_OWNED_GIT_SHA256").unwrap_or("");for p in [&system,&selected]{if std::fs::read(p).ok().is_some_and(|v|format!("{:x}",Sha256::digest(v))==pin){return p.canonicalize().unwrap();}}selected}
-fn fixture_git(exe:&Path,p:&Path,args:&[&str])->Vec<u8>{let r=Command::new(exe).current_dir(p).env_clear().env("HOME",p).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_OPTIONAL_LOCKS","0").args(args).output().unwrap();assert!(r.status.success(),"{args:?} {:?}",String::from_utf8_lossy(&r.stderr));r.stdout}
+fn fixture_git(exe:&Path,p:&Path,args:&[&str])->Vec<u8>{let r=Command::new(exe).current_dir(p).env_clear().env("HOME",p).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_OPTIONAL_LOCKS","0").args(["-c","maintenance.auto=false","-c","gc.auto=0"]).args(args).output().unwrap();assert!(r.status.success(),"{args:?} {:?}",String::from_utf8_lossy(&r.stderr));r.stdout}
 fn confirm(p:&gitdock_core::pb::OrdinaryBranchPlan)->OrdinaryBranchConfirm{let q=p.query.as_ref().unwrap();OrdinaryBranchConfirm{tree_id:q.tree_id.clone(),name:q.name.clone(),target_oid:q.target_oid.clone(),plan_id:p.plan_id.clone(),receipt_digest:p.receipt_digest.clone(),challenge:p.challenge.clone(),explicitly_confirmed:true}}
 #[test]
 fn ordinary_direct_branch_creation_gda_bound_and_single_use_dual_format(){
