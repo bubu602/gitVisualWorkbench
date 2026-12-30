@@ -771,6 +771,27 @@ fn migration_bridge_and_tools_actual_capability_both_formats(){
     }
 }
 #[test]
+fn cvs_local_modules_and_existing_config_lock_unknown_both_formats(){
+    use gitdock_core::pb::{MigrationToolQuery,MigrationToolKind as T,MigrationCvsEnableState as E};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::write(dir.join("focus.txt"),b"original\n").unwrap();git(dir,&["add","focus.txt"]);git(dir,&["commit","-qm","local module base"]);let base=oid(dir);
+        git(dir,&["branch","module-other"]);git(dir,&["commit","--allow-empty","-qm","local module tip"]);let tip=oid(dir);
+        git(dir,&["config","gitcvs.enabled","true"]);git(dir,&["config","gitcvs.ext.enabled","false"]);git(dir,&["config","gitcvs.dbpass","CVS_PRIVATE_CANARY"]);
+        let before=snapshot(dir);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let query=||Action::MigrationTool(MigrationToolQuery{tree_id:repo.tree_id.clone(),kind:T::CvsServer as i32});
+        let Reply::MigrationTool(v)=c.call(query())else{panic!("actual configured CVS diagnostic")};
+        assert!(v.cvs_config_observed&&v.cvs_ref_mapping_observed&&!v.history_collected);assert_eq!(v.cvs_direct_enabled,E::Enabled as i32);assert_eq!(v.cvs_ext_enabled,E::Disabled as i32);assert_eq!(v.cvs_pserver_enabled,E::NotConfigured as i32);
+        let rows=v.cvs_local_modules.iter().map(|b|(b.name.as_str(),b.oid.as_str())).collect::<std::collections::BTreeMap<_,_>>();
+        assert_eq!(rows,std::collections::BTreeMap::from([("refs/heads/main",tip.as_str()),("refs/heads/module-other",base.as_str())]));assert!(!format!("{v:?}").contains("CVS_PRIVATE_CANARY"));assert_eq!(snapshot(dir),before);
+        let lock=dir.join(".git/config.lock");std::fs::write(&lock,b"external fixture lock\n").unwrap();let locked=snapshot(dir);
+        let Reply::MigrationTool(v)=c.call(query())else{panic!("actual occupied configuration must yield typed unknown diagnostic")};
+        assert!(!v.cvs_config_observed&&!v.cvs_ref_mapping_observed&&v.cvs_local_modules.is_empty()&&!v.history_collected);assert_eq!((v.cvs_direct_enabled,v.cvs_ext_enabled,v.cvs_pserver_enabled,v.cvs_include_count),(E::Unknown as i32,E::Unknown as i32,E::Unknown as i32,0));
+        assert_eq!(std::fs::read(&lock).unwrap(),b"external fixture lock\n");assert_eq!(snapshot(dir),locked);
+        std::fs::remove_file(lock).unwrap();assert_eq!(snapshot(dir),before);let Reply::MigrationTool(v)=c.call(query())else{panic!("explicit fresh unlocked recheck")};
+        assert!(v.cvs_config_observed&&v.cvs_ref_mapping_observed&&v.cvs_local_modules.len()==2);assert_eq!(snapshot(dir),before);
+    }
+}
+#[test]
 fn migration_quilt_cvs_web_actual_preflight_both_formats(){
     use gitdock_core::pb::{MigrationQuiltQuery,MigrationQuiltItem,MigrationCvsQuery,MigrationWebQuery,MigrationPortState as P};
     for fmt in ["sha1","sha256"]{

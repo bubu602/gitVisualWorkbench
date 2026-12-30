@@ -1204,7 +1204,7 @@ async fn main() -> std::io::Result<()> {
                     let retired=scoped_receipt_request_id==Some(c.target_request_id);
                     if retired{
                         scoped_receipt_request_id=None;
-                        if let Some(ctx)=ctx.as_mut(){ctx.discard_replacement_offer();ctx.discard_static_export();ctx.discard_storage_pack_export();ctx.discard_storage_stream_export();ctx.discard_ordinary_receiver_import();ctx.discard_ordinary_local_publish();ctx.discard_ordinary_association();ctx.discard_selected_live_hash();ctx.discard_ordinary_upstream();}
+                        if let Some(ctx)=ctx.as_mut(){ctx.discard_replacement_offer();ctx.discard_static_export();ctx.discard_storage_pack_export();ctx.discard_storage_stream_export();ctx.discard_ordinary_receiver_import();ctx.discard_ordinary_local_publish();ctx.discard_ordinary_association();ctx.discard_selected_live_hash();ctx.discard_ordinary_upstream();ctx.discard_live_remote();ctx.discard_live_fetch();}
                     }
                     let accepted = retired||active.as_ref().is_some_and(|a| {
                         a.id == c.target_request_id && a.cancel.send(true).is_ok()
@@ -1368,7 +1368,7 @@ async fn main() -> std::io::Result<()> {
                 let retire_conflict_index_on_cancel=matches!(&r.action,Some(Action::OrdinaryConflictIndexBackup(_)|Action::OrdinaryManualConflictBackup(_)));
                 let retire_file_delete_on_cancel=matches!(&r.action,Some(Action::OrdinaryFileDeleteBackup(_)));
                 let retire_lines_on_cancel=matches!(&r.action,Some(Action::OrdinaryUnstageLinesBackup(_)));
-                let scoped_read_selection=matches!(&r.action,Some(Action::ReplacementPrivate(q)) if q.prepare_only)||matches!(&r.action,Some(Action::StorageStream(_)|Action::StoragePack(_)|Action::StorageIndex(_)|Action::StorageStaticInfo(_)|Action::OrdinaryReceiverImportPrepare(_)|Action::OrdinaryLocalPublishPrepare(_)|Action::OrdinaryAssociationPrepare(_)|Action::OrdinaryAssociationRead(_)|Action::OrdinaryUpstreamPrepare(_)|Action::OrdinaryUpstreamRead(_)|Action::SelectedLiveHashPrepare(_)|Action::SelectedLiveHashRead(_)));
+                let scoped_read_selection=matches!(&r.action,Some(Action::ReplacementPrivate(q)) if q.prepare_only)||matches!(&r.action,Some(Action::StorageStream(_)|Action::StoragePack(_)|Action::StorageIndex(_)|Action::StorageStaticInfo(_)|Action::OrdinaryReceiverImportPrepare(_)|Action::OrdinaryLocalPublishPrepare(_)|Action::OrdinaryAssociationPrepare(_)|Action::OrdinaryAssociationRead(_)|Action::OrdinaryUpstreamPrepare(_)|Action::OrdinaryUpstreamRead(_)|Action::SelectedLiveHashPrepare(_)|Action::SelectedLiveHashRead(_)|Action::LiveRemotePrepare(_)|Action::LiveRemoteRead(_)));
                 let worker = tokio::spawn(Box::pin(execute(r, git.clone(), worker_ctx, worker_workspace,worker_owned,worker_stage,worker_remote,worker_branch,worker_nav,worker_revert,worker_replay,worker_ordinary_first,worker_ordinary_born, receiver)));
                 active = Some(Active { id, mutation, scoped_read_selection, retire_untrack_on_cancel, retire_restore_on_cancel, retire_unstage_on_cancel, retire_stage_on_cancel, retire_clean_on_cancel, retire_file_delete_on_cancel, retire_conflict_index_on_cancel, retire_lines_on_cancel, cancel, worker });
             },
@@ -1410,6 +1410,8 @@ async fn main() -> std::io::Result<()> {
                     Some(Reply::OrdinaryAssociationPlan(p)) if p.receipt_id.len()==32=>Some(a.id),
                     Some(Reply::OrdinaryUpstreamPlan(p)) if p.receipt_id.len()==32=>Some(a.id),
                     Some(Reply::SelectedLiveHashPlan(p)) if p.receipt_id.len()==32=>Some(a.id),
+                    Some(Reply::LiveRemotePlan(p)) if p.challenge.len()==32=>Some(a.id),
+                    Some(Reply::LiveRemoteObservation(p)) if p.fetch_challenge.len()==32=>Some(a.id),
                     _=>None,
                 };
                 match completion.update {

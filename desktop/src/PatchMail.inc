@@ -4,7 +4,8 @@ bool MainWindow::replaceablePatchInput() const {
        active_->kind!=Kind::PatchInput||active_->request.generation()!=generation_||!active_->request.has_patch_input())return false;
     const auto &input=active_->request.patch_input();
     return input.tree_id()==repo_.tree_id()&&!input.explicitly_publish_split()&&
-        (input.mode()==gitdock::v1::PATCH_TRAILERS||input.mode()==gitdock::v1::PATCH_STRIPSPACE);
+        (input.mode()==gitdock::v1::PATCH_TRAILERS||input.mode()==gitdock::v1::PATCH_STRIPSPACE||
+         (input.mode()==gitdock::v1::PATCH_APPLY_CHECK&&qs(input.oid())==(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_)));
 }
 void MainWindow::openPatchMailTools(){
     if(!hasRepo_)return;
@@ -49,27 +50,34 @@ void MainWindow::queryPatchInput(int mode,const gitdock::v1::PatchInputQuery *in
         retired=active_->request.patch_input();retiredId=active_->request.request_id();
         // Retire before opening a nested selection modal. Even a genuine
         // old successful response arriving in that modal is stale.
-        ++generation_;setStatus(tr("旧说明查询已失效；请选择新输入并重新查询。"));updateControls();
+        ++generation_;setStatus(mode==gitdock::v1::PATCH_APPLY_CHECK?tr("旧补丁检查已失效；请选择当前补丁并重新检查。未应用任何补丁。"):tr("旧说明查询已失效；请选择新输入并重新查询。"));updateControls();
     }
-    const auto gen=generation_;const auto tree=repo_.tree_id();QByteArray bytes;QString fixed=detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_;bool strip=false;
+    const auto gen=generation_;const auto tree=repo_.tree_id();QByteArray bytes,fileIdentity;QString selectedPath,canonical;QString fixed=detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_;bool strip=false;
     auto retiredStillActive=[&]{return retiredId&&active_&&active_->kind==Kind::PatchInput&&active_->request.request_id()==retiredId;};
-    auto abandon=[&]{if(retiredStillActive()&&!pending_)cancelActive();updateControls();};
+    auto abandon=[&]{if(retiredStillActive()&&!pending_)cancelActive();if(replacing&&mode==gitdock::v1::PATCH_APPLY_CHECK&&gen==generation_&&hasRepo_&&tree==repo_.tree_id()&&pages_->currentWidget()==historyPage_)setStatus(tr("旧补丁检查已失效；请重新检查当前输入。未应用任何补丁。"));updateControls();};
     if(mode==gitdock::v1::PATCH_STRIPSPACE){
         QDialog d(this);d.setWindowTitle(tr("规范提交说明"));auto *l=column(&d);
         if(replacing){auto *notice=label(tr("旧查询已失效；请编辑当前说明和规则，重新查询。不覆盖手工提交草稿。"),"info");notice->setObjectName("patchStripRetiredNotice");l->addWidget(notice);}
         auto *edit=new QTextEdit(&d);edit->setObjectName("patchStripInput");const auto *previous=retired?&*retired:initial;edit->setPlainText(previous?qs(previous->input()):commitMessageDraft_);l->addWidget(edit);auto *check=new QCheckBox(tr("移除注释（Git 默认 #）"),&d);check->setObjectName("patchStripComments");check->setChecked(!previous||previous->strip_comments());l->addWidget(check);
         auto *b=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&d);l->addWidget(b);connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);if(d.exec()!=QDialog::Accepted){abandon();return;}bytes=edit->toPlainText().toUtf8();strip=check->isChecked();
     }else{
-        const auto path=QFileDialog::getOpenFileName(this,replacing?tr("重新选择本地输入（旧查询已失效，只读）"):tr("选择本地输入文件（只读）"));if(path.isEmpty()){abandon();return;}
-        QFileInfo info(path);if(!info.isFile()||info.isSymLink()||info.size()>384*1024){setStatus(tr("只接受普通本地文件，最大384 KiB。"));abandon();return;}
-        QFile file(path);if(!file.open(QIODevice::ReadOnly)){setStatus(tr("无法读取所选文件。"));abandon();return;}bytes=file.read(384*1024+1);
-        if(bytes.size()!=info.size()||QFileInfo(path).isSymLink()||QFileInfo(path).canonicalFilePath()!=info.canonicalFilePath()||QFileInfo(path).lastModified()!=info.lastModified()){setStatus(tr("文件在读取时发生变化，请重新选择。"));abandon();return;}
+        const auto path=QFileDialog::getOpenFileName(this,replacing?(mode==gitdock::v1::PATCH_APPLY_CHECK?tr("重新选择当前补丁（旧检查已失效，只读）"):tr("重新选择本地输入（旧查询已失效，只读）")):tr("选择本地输入文件（只读）"));if(path.isEmpty()){abandon();return;}
+        if(mode==gitdock::v1::PATCH_APPLY_CHECK){
+            auto observed=PatchSelectedInput::read(path);
+            if(!observed){setStatus(tr("无法核验所选普通补丁文件的原始身份与完整字节；请重新选择并检查。"));abandon();return;}
+            selectedPath=path;canonical=observed->canonical;fileIdentity=observed->identity;bytes=observed->bytes;
+        }else{
+            QFileInfo info(path);if(!info.isFile()||info.isSymLink()||info.size()>384*1024){setStatus(tr("只接受普通本地文件，最大384 KiB。"));abandon();return;}
+            QFile file(path);if(!file.open(QIODevice::ReadOnly)){setStatus(tr("无法读取所选文件。"));abandon();return;}bytes=file.read(384*1024+1);
+            if(bytes.size()!=info.size()||QFileInfo(path).isSymLink()||QFileInfo(path).canonicalFilePath()!=info.canonicalFilePath()||QFileInfo(path).lastModified()!=info.lastModified()){setStatus(tr("文件在读取时发生变化，请重新选择。"));abandon();return;}
+        }
     }
     const bool emptyAllowed=mode==gitdock::v1::PATCH_ID_INPUT||mode==gitdock::v1::PATCH_TRAILERS||mode==gitdock::v1::PATCH_STRIPSPACE;
     if((bytes.isEmpty()&&!emptyAllowed)||bytes.size()>384*1024||!hasRepo_||pending_||(active_&&!retiredStillActive())||gen!=generation_||tree!=repo_.tree_id()||pages_->currentWidget()!=historyPage_){setStatus(tr("输入为空、超预算或仓库上下文已变化。"));abandon();return;}
     if((mode==gitdock::v1::PATCH_APPLY_CHECK||mode==gitdock::v1::PATCH_MAIL_IMPORT_CHECK)&&fixed!=(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_)){setStatus(tr("固定目标已变化，请重新选择补丁并检查。"));abandon();return;}
     gitdock::v1::Request r;auto *q=r.mutable_patch_input();q->set_tree_id(tree);q->set_mode(static_cast<gitdock::v1::PatchInputMode>(mode));q->set_input(bytes.constData(),bytes.size());q->set_strip_comments(strip);
-    if(mode==gitdock::v1::PATCH_APPLY_CHECK||mode==gitdock::v1::PATCH_MAIL_IMPORT_CHECK)q->set_oid(utf8(fixed));queue({Kind::PatchInput,std::move(r)});
+    if(mode==gitdock::v1::PATCH_APPLY_CHECK||mode==gitdock::v1::PATCH_MAIL_IMPORT_CHECK)q->set_oid(utf8(fixed));
+    Job job{Kind::PatchInput,std::move(r)};job.patchApplySelectedPath=selectedPath;job.patchApplyCanonical=canonical;job.patchApplyFileIdentity=fileIdentity;queue(std::move(job));
 }
 namespace {
 template<class Files> bool validPatchFiles(const Files &files){
@@ -377,7 +385,7 @@ QString recoveredMailPreview(const std::string &raw){
     if(raw.size()>size)safe+=QObject::tr("\n（仅显示前 4096 字节；未完整核验）");return safe;
 }
 }
-void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitdock::v1::PatchInputResult &r){
+void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitdock::v1::PatchInputResult &r,const QString &selectedPath,const QString &canonical,const QByteArray &identity){
     const auto bytes=QByteArray(q.input().data(),q.input().size());const auto hash=QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex();
     if(r.tree_id()!=q.tree_id()||q.tree_id()!=repo_.tree_id()||r.mode()!=q.mode()||r.oid()!=q.oid()||QByteArray::fromStdString(r.input_digest())!=hash||!validPatchFiles(r.files())||r.rows_size()>1000||r.preview_text().size()>384*1024){offline(tr("补丁输入响应与内容摘要不一致"));return;}
     if(q.explicitly_publish_split()){showSplitPublication(q,r);return;}
@@ -401,6 +409,14 @@ void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitd
     if(apply){
         using namespace gitdock::v1;
         if(qs(q.oid())!=(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_)){setStatus(tr("固定目标已变化，旧预检未展示。请重新检查当前输入。"));return;}
+        // Only file-origin apply checks carry a UI-local selected identity.
+        // Text drafts have no source file and remain bound to their exact
+        // typed immutable request. Never publish an old file success when
+        // its selected path or bytes changed while the native reply was away.
+        if(!selectedPath.isEmpty()||!canonical.isEmpty()||!identity.isEmpty()){
+            const auto observed=selectedPath.isEmpty()||canonical.isEmpty()||identity.isEmpty()?std::nullopt:PatchSelectedInput::read(selectedPath,canonical);
+            if(!observed||observed->identity!=identity||observed->bytes!=bytes){setStatus(tr("所选补丁文件身份或内容已变化，旧补丁检查已失效；请重新检查当前输入。未应用任何补丁。"));return;}
+        }
         bool valid=r.files().empty()&&r.preview_text().empty()&&r.ephemeral_tree_oid().empty()&&!r.has_mail_parse()&&!r.has_split_publication();
         if(r.rows_size()==0)valid=valid&&r.status()=="empty_patch"&&!r.applicable()&&!r.has_apply_check();
         else valid=valid&&r.has_apply_check()&&r.apply_check().private_index_unchanged()&&

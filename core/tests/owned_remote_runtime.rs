@@ -84,7 +84,11 @@ mod linux {
             let a=plan(&mut c);assert_eq!(a.workspace_id,p.workspace_id);assert_eq!(a.challenge.len(),32);
             assert!(matches!(c.call(5,request(&a,false,"")),Reply::Failure(_)));
             assert!(matches!(c.call(6,request(&a,true,"")),Reply::Failure(_)));
-            let a=plan(&mut c);
+            let a=plan(&mut c);let receipt_id=c.1;
+            assert!(matches!(c.call(4,Action::Cancel(pb::Cancel{target_request_id:receipt_id})),Reply::Cancel(v) if v.target_request_id==receipt_id&&v.accepted));
+            assert!(matches!(c.call(5,request(&a,true,"")),Reply::Failure(_)));
+            let a=plan(&mut c);assert_ne!(c.1,receipt_id);
+            assert!(matches!(c.call(4,Action::Cancel(pb::Cancel{target_request_id:receipt_id})),Reply::Cancel(v) if v.target_request_id==receipt_id&&!v.accepted));
             let Reply::LiveRemoteObservation(empty)=c.call(5,request(&a,true,""))else{panic!("empty receiver")};
             assert!(empty.receiver_empty&&empty.source_config_unchanged&&!empty.network_used&&empty.observed_main_oid.is_empty());
             let a=plan(&mut c);
@@ -139,8 +143,12 @@ mod linux {
                 assert_eq!(o.fetch_challenge.len(),32);assert_eq!(o.local_head_oid,repo.head_oid);o
             };
             let fetch=|o:&pb::LiveRemoteObservation,yes:bool|Action::LiveFetchPreview(pb::LiveFetchPreview{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),workspace_id:o.workspace_id.clone(),challenge:o.fetch_challenge.clone(),explicitly_consented:yes,reviewed_remote_oid:o.observed_main_oid.clone(),reviewed_local_oid:o.local_head_oid.clone()});
+            let o=live(&mut c);let old_offer=c.1;let guard_before=seal(dir);let receiver_before=seal(&fixture.receiver());
+            assert!(matches!(c.call(5,Action::Cancel(pb::Cancel{target_request_id:old_offer})),Reply::Cancel(v) if v.target_request_id==old_offer&&v.accepted));
+            assert!(matches!(c.call(6,fetch(&o,true)),Reply::Failure(_)));assert_eq!(seal(dir),guard_before);assert_eq!(seal(&fixture.receiver()),receiver_before);
             let o=live(&mut c);assert!(matches!(c.call(6,fetch(&o,false)),Reply::Failure(_)));assert!(matches!(c.call(7,fetch(&o,true)),Reply::Failure(_)));
             let o=live(&mut c);let before=seal(dir);let remote_before=seal(&fixture.receiver());
+            assert!(matches!(c.call(5,Action::Cancel(pb::Cancel{target_request_id:old_offer})),Reply::Cancel(v) if v.target_request_id==old_offer&&!v.accepted));
             let result=c.call(6,fetch(&o,true));
             let Reply::LiveFetchObservation(v)=result else{panic!("preview: {result:?}")};
             assert_eq!((v.local_oid,v.remote_oid),(repo.head_oid.clone(),p.candidate_oid.clone()));

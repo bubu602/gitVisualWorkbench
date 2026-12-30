@@ -406,6 +406,36 @@ class SourceVisualManifestTest(unittest.TestCase):
                 with self.assertRaises(g.GateError):v.capture_scope(q,p,1600,900,data["sha256"],g.BASE,"fixture","fixture-run")
                 q.unlink()
 
+    def test_daemon_workbench_exact_local_modes(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for mode,surface in (("unconfigured","daemon_unconfigured_page"),("listener","daemon_local_listener_page")):
+                for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                    fixtures.append(self.scope_fixture(d,f"GD-148-{mode}-{variant}--daemonWorkbenchActualLocalListenerUnknownAndLateScope--sha1.png",kind,surface,dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-148"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                other="daemon_local_listener_page" if data["surface"]=="daemon_unconfigured_page" else "daemon_unconfigured_page"
+                for field,value in (("scope","modal_dialog"),("surface",other),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-148--daemonWorkbenchActualLocalListenerUnknownAndLateScope--sha1.png","workbench_wide","daemon_local_listener_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_url_local_parse_workbench_exact_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-119-remote-{variant}--urlWorkbenchActualMaskedHostAndLateScope--sha1.png",kind,"url_local_parse_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-119"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","revision_format_records_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-119--urlWorkbenchActualMaskedHostAndLateScope--sha1.png","workbench_wide","url_local_parse_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_revision_format_records_workbench_exact_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
@@ -557,6 +587,24 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,legacy,"workbench_wide","pull_local_divergence_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_unborn_abandoned_reopened_exact_source_scopes(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-217-abandoned-reopened-workbench-{variant}--unbornGuideAbandonDraftAndNewSession--sha1.png",kind,"unborn_abandoned_reopened_page",size,size))
+            legacy="GD-217-actual-unborn-guide-sha1--actualUnbornHistoryEntersGuideAndRefreshesExternalFirstCommit--sha1.png";(d/legacy).write_bytes(png(1600,900))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");scope=out["source_capture_scope_coverage"]
+            self.assertEqual(scope["workbench_both_viewports"]["captured_page_ids"],["GD-217"])
+            self.assertEqual([scope[k]["captures"] for k in ("workbench_wide","workbench_narrow","unknown")],[1,1,1])
+            self.assertFalse(out["native_installed"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","fetch_local_tracking_initial_page"),("logical_width",900),("pixel_height",300),("candidate","f"*64),("run_id","wrong"),("runner","other")):
+                    altered=dict(data);altered[field]=value;q.write_text(json.dumps(altered))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,legacy,"workbench_wide","unborn_abandoned_reopened_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_fetch_local_tracking_exact_source_scopes(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
@@ -582,6 +630,62 @@ class SourceVisualManifestTest(unittest.TestCase):
                 with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                 q.unlink()
             self.scope_fixture(d,"GD-048-local-changed-workbench-wide--fetchReviewWorkbenchActualLocalRecheck--sha256.png","workbench_wide","fetch_local_tracking_changed_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+
+    def test_cvs_local_mapping_locked_exact_source_scopes(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for mode,surface in (("mapping","cvs_local_mapping_page"),("locked","cvs_local_config_unknown_page")):
+                for variant,kind,size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+                    fixtures.append(self.scope_fixture(d,f"GD-157-local-{mode}-workbench-{variant}--cvsWorkbenchActualMappingLockedAndAudit--sha1.png",kind,surface,size,size))
+            legacy=["GD-157-actual-local-mapping--migrationCapabilitiesPreserveContext.png","GD-157-actual-local-locked--migrationCapabilitiesPreserveContext.png"]
+            for file in legacy:(d/file).write_bytes(png(1600,900))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");scope=out["source_capture_scope_coverage"]
+            self.assertEqual(scope["workbench_both_viewports"]["captured_page_ids"],["GD-157"])
+            self.assertEqual([scope[k]["captures"] for k in ("workbench_wide","workbench_narrow","unknown")],[2,2,2])
+            self.assertFalse(out["native_installed"]);self.assertFalse(out["release_eligible"])
+            self.assertTrue(all(x["visual_review"]=="pending" for x in out["captures"]))
+            for p,q,data in fixtures:
+                wrong="cvs_local_config_unknown_page" if data["surface"]=="cvs_local_mapping_page" else "cvs_local_mapping_page"
+                for field,value in (("scope","modal_dialog"),("surface",wrong),("logical_width",900),("pixel_height",300),("candidate","f"*64),("run_id","wrong"),("runner","other")):
+                    with self.subTest(file=p.name,field=field):
+                        altered=dict(data);altered[field]=value;q.write_text(json.dumps(altered))
+                        with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                        q.write_text(json.dumps(data))
+            for file,surface in zip(legacy,("cvs_local_mapping_page","cvs_local_config_unknown_page")):
+                _,q,_=self.scope_fixture(d,file,"workbench_wide",surface)
+                with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                q.unlink()
+            self.scope_fixture(d,"GD-157-local-locked-workbench-wide--cvsWorkbenchActualMappingLockedAndAudit--sha256.png","workbench_wide","cvs_local_config_unknown_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+
+    def test_live_refs_controlled_exact_source_scopes(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for mode,surface in (("empty","live_refs_controlled_empty_page"),("observed","live_refs_controlled_observed_page")):
+                for variant,kind,size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+                    fixtures.append(self.scope_fixture(d,f"GD-051-controlled-{mode}-workbench-{variant}--liveRefsWorkbenchActualReceiverConsent--sha1.png",kind,surface,size,size))
+            legacy=["GD-051-actual-local-read--selectedLiveRemoteRequiresExplicitConsentAndReadsGeneratedReceiver.png","GD-051-actual-local-recheck--selectedLiveRemoteRequiresExplicitConsentAndReadsGeneratedReceiver.png"]
+            for file in legacy:(d/file).write_bytes(png(1600,900))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");scope=out["source_capture_scope_coverage"]
+            self.assertEqual(scope["workbench_both_viewports"]["captured_page_ids"],["GD-051"])
+            self.assertEqual([scope[k]["captures"] for k in ("workbench_wide","workbench_narrow","unknown")],[2,2,2])
+            self.assertFalse(out["native_installed"]);self.assertFalse(out["release_eligible"])
+            self.assertTrue(all(x["visual_review"]=="pending" for x in out["captures"]))
+            for p,q,data in fixtures:
+                wrong="live_refs_controlled_observed_page" if data["surface"]=="live_refs_controlled_empty_page" else "live_refs_controlled_empty_page"
+                for field,value in (("scope","modal_dialog"),("surface",wrong),("logical_width",900),("pixel_height",300),("candidate","f"*64),("run_id","wrong"),("runner","other")):
+                    with self.subTest(file=p.name,field=field):
+                        altered=dict(data);altered[field]=value;q.write_text(json.dumps(altered))
+                        with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                        q.write_text(json.dumps(data))
+            for file,surface in zip(legacy,("live_refs_controlled_empty_page","live_refs_controlled_observed_page")):
+                _,q,_=self.scope_fixture(d,file,"workbench_wide",surface)
+                with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                q.unlink()
+            self.scope_fixture(d,"GD-051-controlled-observed-workbench-wide--liveRefsWorkbenchActualReceiverConsent--sha256.png","workbench_wide","live_refs_controlled_observed_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
 

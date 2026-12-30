@@ -123,7 +123,7 @@ impl Git{
             // Both observations must survive a second exact read; failures
             // remain unknown, not disabled/not-configured.
             let local=crate::pb::LocalConfigQuery{tree_id:q.tree_id.clone()};
-            if let Ok(raw)=Box::pin(self.direct_config_records(ctx,&local,&cancel)).await{
+            if let Ok((raw,config_seal))=Box::pin(self.direct_config_records_observed(ctx,&local,&cancel)).await{
                 if let Ok(records)=super::config_overview::records(&raw){
                     let enabled=|key:&[u8]|{
                         let mut found=records.iter().filter(|(k,_)|*k==key);
@@ -159,7 +159,7 @@ impl Git{
                             }
                         }
                     }
-                    if Box::pin(self.direct_config_records(ctx,&local,&cancel)).await.is_ok_and(|again|again==raw){
+                    if Box::pin(self.direct_config_records_observed(ctx,&local,&cancel)).await.is_ok_and(|(again,seal)|again==raw&&seal==config_seal){
                         result.cvs_config_observed=true;result.cvs_direct_enabled=direct as i32;
                         result.cvs_ext_enabled=ext as i32;result.cvs_pserver_enabled=pserver as i32;result.cvs_include_count=includes;
                     }else{result.cvs_local_modules.clear();result.cvs_ref_mapping_observed=false;}

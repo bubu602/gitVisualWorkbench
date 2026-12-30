@@ -1,5 +1,7 @@
 // GD158: observed legacy tool capability and a separate, explicitly selected
 // fixed-OID read-only rebase-plan handoff. No filter-branch execution.
+// StoragePack.inc defines this exact internal helper later in this TU.
+namespace { bool fullStorageOid(const QString &value,int len); }
 void MainWindow::buildRewriteWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("旧版历史改写"),QStringLiteral("git filter-branch · GD-158"));rewriteWorkbench_=f.page;f.page->setObjectName("rewriteWorkbench");
     f.outer->setContentsMargins(14,10,14,10);f.outer->setSpacing(6);f.conditions->setSpacing(6);f.results->setSpacing(6);

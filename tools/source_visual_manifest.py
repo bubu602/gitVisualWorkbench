@@ -117,6 +117,22 @@ for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("n
 # GD049 actual fixed local divergence, strategy input review, never replay.
 for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-049-local-divergence-workbench-{_variant}--pullReviewWorkbenchActualDivergence--sha1.png"]=(_scope,"pull_local_divergence_page",_size)
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-119-remote-{_variant}--urlWorkbenchActualMaskedHostAndLateScope--sha1.png"]=(_scope,"url_local_parse_page",_size)
+# GD051 actual generated local receiver readback only, not external ls-remote.
+for _state,_surface in (("empty","live_refs_controlled_empty_page"),("observed","live_refs_controlled_observed_page")):
+    for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-051-controlled-{_state}-workbench-{_variant}--liveRefsWorkbenchActualReceiverConsent--sha1.png"]=(_scope,_surface,_size)
+# GD217-C actual new user-interface/core session after abandoning a populated draft.
+for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-217-abandoned-reopened-workbench-{_variant}--unbornGuideAbandonDraftAndNewSession--sha1.png"]=(_scope,"unborn_abandoned_reopened_page",_size)
+for _mode,_surface in (("unconfigured","daemon_unconfigured_page"),("listener","daemon_local_listener_page")):
+    for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-148-{_mode}-{_variant}--daemonWorkbenchActualLocalListenerUnknownAndLateScope--sha1.png"]=(_scope,_surface,_size)
+# GD157 actual direct local modules or existing config.lock unknown.
+for _state,_surface in (("mapping","cvs_local_mapping_page"),("locked","cvs_local_config_unknown_page")):
+    for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-157-local-{_state}-workbench-{_variant}--cvsWorkbenchActualMappingLockedAndAudit--sha1.png"]=(_scope,_surface,_size)
 SCOPE_KINDS=("workbench_wide","workbench_narrow","modal_dialog","other","unknown")
 SCOPE_KEYS={"schema","file","candidate","runner","run_id","scope","surface",
             "logical_width","logical_height","pixel_width","pixel_height","sha256"}
