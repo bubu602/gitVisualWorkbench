@@ -3937,8 +3937,31 @@ private slots:
                 ++phase;guard.post(w,phase,readIdentity,"click");return;
             }
             if(phase==1||phase==4||phase==7){
-                auto *trust=qobject_cast<QMessageBox*>(d);if(!trust||trust->objectName()!="localIdentityReadConsent"||!trust->text().contains(root_)||trust->defaultButton()!=trust->button(QMessageBox::Cancel)){fail("explicit selected local identity consent missing");return;}
-                ++phase;guard.post(w,phase,trust->button(QMessageBox::Yes),"click");return;
+                // The actual consent shows the core's opened repository
+                // spelling, not the Qt temporary-directory spelling. On
+                // Windows these can differ by separators/canonical form.
+                // Independently prove both identify the same fixture, then
+                // require the exact displayed native root (plain text).
+                auto *trust=qobject_cast<QMessageBox*>(d);
+                const auto nativeRoot=QString::fromStdString(w.repo_.root());
+                const auto fixtureCanonical=QFileInfo(root_).canonicalFilePath();
+                const auto nativeCanonical=QFileInfo(nativeRoot).canonicalFilePath();
+                const bool sameFixture=!fixtureCanonical.isEmpty()&&!nativeCanonical.isEmpty()&&
+                    QDir::cleanPath(QDir::fromNativeSeparators(fixtureCanonical))==QDir::cleanPath(QDir::fromNativeSeparators(nativeCanonical));
+                auto shownRoot=nativeRoot;shownRoot.replace("\r","\\r").replace("\n","\\n").replace("\t","\\t");
+                const bool named=trust&&trust->objectName()=="localIdentityReadConsent";
+                const bool plain=trust&&trust->textFormat()==Qt::PlainText;
+                const bool exactText=trust&&!nativeRoot.isEmpty()&&trust->text().endsWith(QStringLiteral("\n仓库：")+shownRoot);
+                auto *yes=trust?trust->button(QMessageBox::Yes):nullptr,*cancel=trust?trust->button(QMessageBox::Cancel):nullptr;
+                const bool buttons=yes&&cancel&&yes->isVisible()&&cancel->isVisible()&&yes->isEnabled()&&cancel->isEnabled();
+                const bool defaultCancel=trust&&cancel&&trust->defaultButton()==cancel;
+                if(!trust||!named||!plain||!sameFixture||!exactText||!buttons||!defaultCancel){
+                    // Bounded predicate-only diagnostics: no identity/email
+                    // values, raw paths or private prompt contents in logs.
+                    fail(QStringLiteral("exact selected local identity consent: dialog=%1 name=%2 plain=%3 fixtureCanonical=%4 nativeCanonical=%5 sameFixture=%6 exactNativeText=%7 buttons=%8 defaultCancel=%9")
+                        .arg(bool(trust)).arg(named).arg(plain).arg(!fixtureCanonical.isEmpty()).arg(!nativeCanonical.isEmpty()).arg(sameFixture).arg(exactText).arg(buttons).arg(defaultCancel));return;
+                }
+                ++phase;guard.post(w,phase,yes,"click");return;
             }
             if(phase==2||phase==5||phase==8){
                 auto *scope=d->findChild<QCheckBox*>("identityDraftLocalOnly");auto *name=d->findChild<QLineEdit*>("identityDraftName"),*email=d->findChild<QLineEdit*>("identityDraftEmail");
@@ -5909,12 +5932,22 @@ private slots:
                 }
                 if(tool==1){
                     auto *from=d->findChild<QComboBox*>("migrationRewriteSource");auto *onto=d->findChild<QComboBox*>("migrationRewriteTarget");
-                    if(!from||!onto||go->isEnabled()){fail("unsafe implicit rebase conversion");return;}
+                    auto *range=d->findChild<QLabel*>("migrationRewriteRange");
+                    if(!from||!onto||!range||go->isEnabled()){fail("unsafe implicit rebase conversion");return;}
                     if(cancel){stage=4;guard.click(w,stage,d,QStringLiteral("关闭"));return;}
-                    from->setCurrentIndex(from->findData(tipOid));onto->setCurrentIndex(onto->findData(tipOid));
-                    if(go->isEnabled()){fail("same-tip rewrite unexpectedly enabled");return;}
-                    onto->setCurrentIndex(onto->findData(baseOid));if(!go->isEnabled()){fail("known different branch range unavailable");return;}
-                    auto *range=d->findChild<QLabel*>("migrationRewriteRange");if(!range||!range->text().contains(tipOid)||!range->text().contains(baseOid)){fail("actual selected rewrite range identity mismatch");return;}
+                    const int sourceTip=from->findData(tipOid),sourceBase=from->findData(baseOid),targetTip=onto->findData(tipOid),targetBase=onto->findData(baseOid);
+                    if(sourceTip<=0||sourceBase<=0||targetTip<=0||targetBase<=0){fail("actual known rewrite choices missing");return;}
+                    qInfo("GD158 actual modal: select source then same-tip target");
+                    from->setCurrentIndex(sourceTip);onto->setCurrentIndex(targetTip);
+                    if(go->isEnabled()||!range->text().contains(QStringLiteral("相同尖端"))){fail("same-tip rewrite unexpectedly enabled");return;}
+                    qInfo("GD158 actual modal: select distinct target then change source");
+                    onto->setCurrentIndex(targetBase);
+                    if(!go->isEnabled()||!range->text().contains(tipOid)||!range->text().contains(baseOid)){fail("known different branch range unavailable or identity mismatch");return;}
+                    from->setCurrentIndex(sourceBase);
+                    if(go->isEnabled()||!range->text().contains(QStringLiteral("相同尖端"))){fail("same-tip rewrite unexpectedly enabled after source change");return;}
+                    from->setCurrentIndex(sourceTip);
+                    if(!go->isEnabled()||!range->text().contains(tipOid)||!range->text().contains(baseOid)){fail("actual selected rewrite range identity mismatch");return;}
+                    qInfo("GD158 actual modal: capture selected range before native read-only plan");
                     if(!guard.capture(w,stage,d,"GD-158"))return;
                 }
                 if(tool==3){
@@ -7809,21 +7842,32 @@ private slots:
         QByteArray rawBlob="blob "+QByteArray::number(stagedRule.size());rawBlob.append('\0');rawBlob.append(stagedRule);const QString stagedBlob=QString::fromLatin1(QCryptographicHash::hash(rawBlob,format=="sha256"?QCryptographicHash::Sha256:QCryptographicHash::Sha1).toHex());
         MainWindow w;w.show();w.activateWindow();w.gitPath_=git_;w.pendingOpen_=root_;w.core_.start();QTRY_VERIFY_WITH_TIMEOUT(w.hasRepo_&&!w.active_,30000);QCOMPARE(QString::fromStdString(w.repo_.object_format()),format);
         auto *open=w.findChild<QPushButton*>("liveAttributesButton");QVERIFY(open);bool shown=false,captured=false,ruleCapture=false,emptyCapture=false,reselected=false;int stage=0;quint64 readRequest=0;QString problem;QElapsedTimer deadline;deadline.start();QTimer timer;timer.setInterval(20);
+        // An actual queued accept can leave the exiting modal observable in
+        // the active-modal stack until its nested event loop unwinds.
+        // Only the exact retired instance is ignored; the bounded watchdog
+        // still fails if the actual replacement never arrives.
+        QPointer<QDialog> retiringDialog;
+        auto modalState=[&]{
+            auto *modal=QApplication::activeModalWidget();
+            return fixtureModalState(w,stage)+QStringLiteral(" modalName=%1 modalAddress=0x%2 retiringAddress=0x%3 visible=%4")
+                .arg(modal?modal->objectName():QStringLiteral("none"))
+                .arg(qulonglong(reinterpret_cast<quintptr>(modal)),0,16).arg(qulonglong(reinterpret_cast<quintptr>(retiringDialog.data())),0,16).arg(modal&&modal->isVisible());
+        };
         connect(&timer,&QTimer::timeout,&w,[&]{
-            if(problem.isEmpty()&&deadline.elapsed()>35000)problem="actual attributes visual watchdog: "+fixtureModalState(w,stage);
+            if(problem.isEmpty()&&deadline.elapsed()>35000)problem="actual attributes visual watchdog: "+modalState();
             if(!problem.isEmpty()){unwindFixtureModals();return;}
-            auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
-            auto fail=[&](QString why){problem=why+"; "+fixtureModalState(w,stage);unwindFixtureModals();};
+            auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d||retiringDialog==d)return;
+            auto fail=[&](QString why){problem=why+"; "+modalState();unwindFixtureModals();};
             if(stage==0||stage==4){
                 auto *p=d->findChild<QLineEdit*>("liveAttributesPath");auto *consent=d->findChild<QCheckBox*>("liveAttributesConsent");auto *run=d->findChild<QPushButton*>("liveAttributesRun");auto *staged=d->findChild<QCheckBox*>("liveAttributesStagedOnly");
-                if(!p||!consent||!run||!staged){fail("actual attributes query controls missing");return;}
+                if(d->objectName()!="liveAttributesQueryDialog"||!d->isVisible()||!p||!consent||!run||!staged){fail("actual attributes query controls missing");return;}
                 if(stage==4){reselected=p->text()==selectedPath&&!staged->isChecked()&&!consent->isChecked()&&!run->isEnabled()&&w.id_==readRequest;if(!reselected){fail("previous exact path/scope/consent mismatch");return;}p->setText("no-attributes.bin");staged->setChecked(true);stage=5;}
-                else {p->setText(selectedPath);stage=1;}
-                consent->setChecked(true);if(!run->isEnabled()||!postModal(run,"click")){fail("actual attributes request unavailable");return;}return;
+                else {if(consent->isChecked()||run->isEnabled()||staged->isChecked()){fail("initial explicit attribute scope/consent mismatch");return;}p->setText(selectedPath);stage=1;}
+                consent->setChecked(true);retiringDialog=d;if(!run->isEnabled()||!postModal(run,"click")){fail("actual attributes request unavailable");return;}return;
             }
             auto *table=d->findChild<QTableWidget*>("liveAttributesTable");auto *sources=d->findChild<QPushButton*>("liveAttributesRules");auto *details=d->findChild<QPlainTextEdit*>("liveAttributesRuleDetails");
             auto *path=d->findChild<QLineEdit*>("liveAttributesObservedPath");auto *scope=d->findChild<QLabel*>("liveAttributesObservedScope");auto *filter=d->findChild<QCheckBox*>("liveAttributesSpecifiedFilter");auto *selectedIndex=d->findChild<QLineEdit*>("liveAttributesSelectedIndex");auto *selectedWorking=d->findChild<QLineEdit*>("liveAttributesSelectedWorking");auto *count=d->findChild<QLabel*>("liveAttributesVisibleCount");
-            if(!table||!sources||!details||!path||!scope||!filter||!selectedIndex||!selectedWorking||!count){fail("actual selected attribute controls missing");return;}
+            if(d->objectName()!="liveAttributesResultDialog"||!d->isVisible()||!table||!sources||!details||!path||!scope||!filter||!selectedIndex||!selectedWorking||!count){fail("actual selected attribute controls missing");return;}
             if(stage==1){
                 d->resize(1100,650);stage=2;return;
             }
@@ -7851,12 +7895,12 @@ private slots:
                 source->setCurrentIndex(workingRow);if(digest->text()!=workingDigest||!blob->text().isEmpty()||copyBlob->isEnabled()||!details->toPlainText().contains("diff=working")||w.id_!=readRequest){fail("actual worktree rule or no-query selection mismatch");return;}
                 source->setCurrentIndex(absentRow);if(!digest->text().isEmpty()||!blob->text().isEmpty()||copyDigest->isEnabled()||copyBlob->isEnabled()||!details->toPlainText().contains(QStringLiteral("缺失"))||w.id_!=readRequest){fail("absent rule exposed unverified identifiers");return;}
                 rawButton->click();if(!raw->isVisible()||details->isVisible()||!raw->toPlainText().contains("staged")||!raw->toPlainText().contains("working")||w.id_!=readRequest){fail("raw output requery or scope mismatch");return;}
-                auto *again=d->findChild<QPushButton*>("liveAttributesReselect");stage=4;if(!postModal(again,"click"))fail("cannot reopen exact selected query");return;
+                auto *again=d->findChild<QPushButton*>("liveAttributesReselect");stage=4;retiringDialog=d;if(!again||!again->isEnabled()||!again->isVisible()||!postModal(again,"click"))fail("cannot reopen exact selected query");return;
             }
             if(stage==5){
                 auto *empty=d->findChild<QLabel*>("liveAttributesEmptyState");filter->setChecked(true);bool noRows=true;for(int i=0;i<table->rowCount();++i)noRows&=table->isRowHidden(i)&&table->item(i,2)->text()==QStringLiteral("未检查");
                 if(!empty||!empty->isVisible()||!empty->text().contains(QStringLiteral("不能由此推断"))||!noRows||path->text()!="no-attributes.bin"||!scope->text().contains(QStringLiteral("仅索引"))||!count->text().contains(QStringLiteral("显示 0 /"))){fail("actual no-attribute staged-only empty state mismatch");return;}
-                emptyCapture=captureCommonFixture(d,"GD-034-no-applicable-attributes-"+format);if(!emptyCapture){fail("actual empty attribute capture failed");return;}stage=6;d->reject();return;
+                emptyCapture=captureCommonFixture(d,"GD-034-no-applicable-attributes-"+format);if(!emptyCapture){fail("actual empty attribute capture failed");return;}stage=6;retiringDialog=d;d->reject();return;
             }
         });timer.start();QVERIFY(postModal(open,"click"));QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(stage==6&&!w.active_&&!QApplication::activeModalWidget()),qPrintable(fixtureModalState(w,stage)),40000);timer.stop();QVERIFY2(problem.isEmpty(),qPrintable(problem));QVERIFY(shown&&captured&&ruleCapture&&emptyCapture&&reselected);
         // Real prior native result, deliberately delayed only at the
@@ -7885,7 +7929,7 @@ private slots:
             if(stage==0||stage==1){
                 auto *path=d->findChild<QLineEdit*>("liveAttributesPath");auto *scope=d->findChild<QCheckBox*>("liveAttributesStagedOnly");
                 auto *consent=d->findChild<QCheckBox*>("liveAttributesConsent");auto *run=d->findChild<QPushButton*>("liveAttributesRun");
-                if(!path||!scope||!consent||!run||consent->isChecked()||run->isEnabled()){fail("fresh explicit attribute consent missing");return;}
+                if(d->objectName()!="liveAttributesQueryDialog"||!d->isVisible()||!path||!scope||!consent||!run||consent->isChecked()||run->isEnabled()){fail("fresh explicit attribute consent missing");return;}
                 if(stage==1){
                     if(!d->findChild<QLabel*>("liveAttributesRetiredNotice")||path->text()!=selectedPath||scope->isChecked()||w.generation_==firstGeneration){fail("old exact selection not retired");return;}
                     path->setText("no-attributes.bin");scope->setChecked(true);stage=2;
@@ -7895,7 +7939,7 @@ private slots:
             if(stage==2){
                 auto *path=d->findChild<QLineEdit*>("liveAttributesObservedPath");auto *scope=d->findChild<QLabel*>("liveAttributesObservedScope");
                 auto *filter=d->findChild<QCheckBox*>("liveAttributesSpecifiedFilter");auto *table=d->findChild<QTableWidget*>("liveAttributesTable");
-                if(!newResult||nativeResults!=2||!path||path->text()!="no-attributes.bin"||!scope||!scope->text().contains(QStringLiteral("仅索引"))||!filter||!table){fail("retired native result opened or fresh native selection mismatch");return;}
+                if(d->objectName()!="liveAttributesResultDialog"||!d->isVisible()||!newResult||nativeResults!=2||!path||path->text()!="no-attributes.bin"||!scope||!scope->text().contains(QStringLiteral("仅索引"))||!filter||!table){fail("retired native result opened or fresh native selection mismatch");return;}
                 filter->setChecked(true);for(int i=0;i<table->rowCount();++i)if(!table->isRowHidden(i)||table->item(i,2)->text()!=QStringLiteral("未检查")){fail("old rule data exposed in fresh selection");return;}
                 if(!captureCommonFixture(d,"GD-034-late-result-new-selection-"+format)){fail("actual late selection capture failed");return;}
                 stage=3;if(!postModal(d,"reject"))fail("cannot close fresh result");return;
@@ -9932,21 +9976,35 @@ private slots:
         gitdock::v1::PatchInputResult observed;QVERIFY(disconnect(&w.core_,&CoreClient::response,&w,&MainWindow::result));
         connect(&w.core_,&CoreClient::response,&w,[&](const gitdock::v1::Response &r){if(r.has_patch_input())observed=r.patch_input();});connect(&w.core_,&CoreClient::response,&w,&MainWindow::result);
         int phase=0;QString problem;QElapsedTimer deadline;deadline.start();FixtureFileChooser chooser;QTimer timer;timer.setInterval(10);
+        QPointer<QDialog> closingReceipt;bool rejectedReceipt=false;
         auto fail=[&](const QString &why){if(problem.isEmpty())problem=why+"; "+fixtureModalState(w,phase);unwindFixtureModals();};
         connect(&timer,&QTimer::timeout,&w,[&]{
             if(problem.isEmpty()&&deadline.elapsed()>25000)fail("damaged mail fixture watchdog");if(!problem.isEmpty()){unwindFixtureModals();return;}
-            auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
+            auto *modal=QApplication::activeModalWidget();if(!modal)return;auto *d=qobject_cast<QDialog*>(modal);
+            if(phase==3){
+                // A queued reject need not execute before the next recurring
+                // timer tick, especially on Windows. Only the already
+                // validated receipt may remain visible while closing; any
+                // other modal is a genuine unexpected action.
+                if(d&&closingReceipt==d)return;
+                fail(QStringLiteral("unexpected modal after validated partial receipt: object=%1 class=%2").arg(modal->objectName(),QString::fromLatin1(modal->metaObject()->className())));return;
+            }
+            if(!d){fail("unexpected non-dialog during actual damaged mail route");return;}
             if(phase==0&&d->windowTitle()==QStringLiteral("本地补丁与邮件")){for(auto *button:d->findChildren<QPushButton*>())if(button->text()==QStringLiteral("解析单封邮件")&&button->isEnabled()){phase=1;if(!postModal(button,"click"))fail("could not queue real native parse");return;}fail("actual parse entry missing");return;}
             if(phase==1){if(auto *f=qobject_cast<QFileDialog*>(d)){if(!chooser.drive(f,path,false,&w,[&]{phase=2;},[&]{fail("damaged mail file selection changed");}))fail("real damaged mail chooser failed");}return;}
-            if(phase==2&&d->windowTitle()==QStringLiteral("补丁 / 邮件只读预览")){
+            if(phase==2&&d->objectName()=="patchMailPartialReceipt"){
                 auto *status=d->findChild<QLabel*>("patchMailParseStatus");auto *recognized=d->findChild<QLabel*>("patchMailParseRecognized");auto *rows=d->findChild<QTableWidget*>("patchMailParseRows");auto *preview=d->findChild<QPlainTextEdit*>("patchMailParsePartialPreview");auto *save=d->findChild<QPushButton*>("patchMailParseSave");
                 const auto &m=observed.mail_parse();const auto digest=QString::fromLatin1(QCryptographicHash::hash(raw,QCryptographicHash::Sha256).toHex());
                 if(!observed.has_mail_parse()||observed.status()!="parsed_partial"||!m.partial()||!m.native_exit_known()||m.native_exit_code()!=0||m.reason()!=gitdock::v1::MAIL_PARSE_REASON_BASE64_MALFORMED||m.transfer_check()!=gitdock::v1::MAIL_TRANSFER_CHECK_TOP_LEVEL_BASE64||m.range_start()!=quint64(raw.size()-2)||m.range_end_exclusive()!=quint64(raw.size()-1)||QString::fromStdString(observed.input_digest())!=digest||!m.message_present()||!m.patch_present()||observed.files_size()!=2||observed.files(0).status()!="partial_unverified"||observed.files(1).status()!="partial_unverified"||observed.files(0).data().find("Actual recoverable explanation")==std::string::npos){fail("actual native partial result/range mismatch");return;}
                 if(!status||!status->text().contains(QStringLiteral("Base64"))||!status->text().contains(QStringLiteral("退出码 0"))||!status->text().contains(QString("[%1, %2)").arg(raw.size()-2).arg(raw.size()-1))||!recognized||!recognized->text().contains("Fixture Author")||!recognized->text().contains("damaged fixture")||!rows||rows->rowCount()!=2||!rows->item(0,0)||!rows->item(1,0)||rows->item(0,0)->text()!="message.txt"||rows->item(1,0)->text()!="patch.diff"||!preview||!preview->isReadOnly()||!preview->toPlainText().contains("Actual recoverable explanation")||!save||save->isEnabled()){fail("actual partial fields or output refusal mismatch");return;}
-                if(!captureCommonFixture(d,"GD-091-partial-malformed-body")){fail("actual partial mail source capture failed");return;}phase=3;if(!postModal(d,"reject"))fail("could not close partial result");return;
+                if(!captureCommonFixture(d,"GD-091-partial-malformed-body")){fail("actual partial mail source capture failed");return;}
+                closingReceipt=d;connect(d,&QDialog::finished,&w,[&](int code){rejectedReceipt=code==QDialog::Rejected;});
+                phase=3;if(!postModal(d,"reject"))fail("could not close partial result");return;
             }
-            fail("unexpected damaged mail modal");
-        });timer.start();QVERIFY(postModal(w.patchMailTools_,"click"));QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(phase==3&&!w.active_),qPrintable(fixtureModalState(w,phase)),35000);timer.stop();QVERIFY2(problem.isEmpty(),qPrintable(problem));QCOMPARE(phase,3);
+            fail(QStringLiteral("unexpected damaged mail modal: object=%1 class=%2").arg(d->objectName(),QString::fromLatin1(d->metaObject()->className())));
+        });timer.start();QVERIFY(postModal(w.patchMailTools_,"click"));
+        QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(phase==3&&rejectedReceipt&&!w.active_&&!QApplication::activeModalWidget()&&(!closingReceipt||!closingReceipt->isVisible())),qPrintable(fixtureModalState(w,phase)),35000);
+        timer.stop();QVERIFY2(problem.isEmpty(),qPrintable(problem));QCOMPARE(phase,3);QVERIFY(rejectedReceipt&&!QApplication::activeModalWidget());
         QFile preserved(path);QVERIFY(preserved.open(QIODevice::ReadOnly));QCOMPARE(preserved.readAll(),raw);QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),live);QCOMPARE(read(".git/refs/heads/main"),head);
         bool audited=false;for(const auto &record:w.core_.taskAudit().records())if(record.action==gitdock::v1::Request::kPatchInput){QCOMPARE(record.state,int(TaskAudit::Failed));audited=true;}QVERIFY(audited);
     }

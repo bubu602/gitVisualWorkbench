@@ -6404,7 +6404,7 @@ void MainWindow::queryLiveAttributes(const QString &selectedPath,bool stagedOnly
         ++generation_;setStatus(tr("旧属性查询已失效；请选择新路径并重新授权。"));updateControls();
     }
     const auto selectionGeneration=generation_;
-    QDialog d(this);d.resize(730,320);d.setWindowTitle(tr("当前文件属性 · 本地范围"));auto *l=column(&d,16);
+    QDialog d(this);d.resize(730,320);d.setWindowTitle(tr("当前文件属性 · 本地范围"));d.setObjectName("liveAttributesQueryDialog");auto *l=column(&d,16);
     if(replacing){auto *notice=label(tr("原查询已失效。重新选择路径和范围；旧结果不会应用。"),"info");notice->setObjectName("liveAttributesRetiredNotice");l->addWidget(notice);}
     l->addWidget(label(tr("实际读取选定普通路径的暂存区与工作树属性；不会运行属性驱动、过滤器或外部程序。"),"info"));
     auto *path=new QLineEdit(&d);path->setObjectName("liveAttributesPath");path->setPlaceholderText(tr("assets/demo.xlsx（仓库相对路径）"));path->setText(initialPath);l->addWidget(path);

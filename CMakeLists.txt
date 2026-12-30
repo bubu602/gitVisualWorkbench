@@ -265,7 +265,14 @@ if(BUILD_TESTING)
     add_test(NAME worktree_preview_model COMMAND worktree_preview_model_test)
     add_executable(workspace_test desktop/tests/WorkspaceTest.cpp)
     target_link_libraries(workspace_test PRIVATE gitdock_ui Qt6::Test)
-    add_test(NAME workspace COMMAND workspace_test)
+    # Like the real multi-case flow fixture, force an explicit QtTest file
+    # sink: a Windows offscreen GUI child can otherwise exit with no CTest
+    # stdout, hiding whether startup or a model/glyph assertion failed.
+    add_test(NAME workspace COMMAND "${CMAKE_COMMAND}"
+        "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_test>"
+        "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace.txt"
+        "-DREQUIRE_TEST_LOG=ON"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
     add_executable(workspace_flow_test desktop/tests/WorkspaceFlowTest.cpp)
     target_link_libraries(workspace_flow_test PRIVATE gitdock_ui Qt6::Test)
     add_dependencies(workspace_flow_test gitdock_core)

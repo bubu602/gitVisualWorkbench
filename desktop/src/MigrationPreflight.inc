@@ -342,7 +342,10 @@ void MainWindow::showMigrationTool(const gitdock::v1::MigrationTool &tool){
         l->addWidget(from);l->addWidget(onto);
         fallback=button(tr("制定交互式变基草稿（只读）"));fallback->setObjectName("migrationToolFallback");l->addWidget(fallback);
         auto *range=label({},"migrationRewriteRange");l->addWidget(range);
-        auto update=[&]{
+        // The switch case ends before dialog.exec(); retain the widget
+        // pointers by value in the dialog-owned signal connections, never a
+        // reference to the case-local range pointer's expired stack slot.
+        auto update=[this,from,onto,fallback,range]{
             const auto src=from->currentData().toString(),dst=onto->currentData().toString();
             const bool usable=!repo_.shallow()&&!src.isEmpty()&&!dst.isEmpty()&&src!=dst&&from->count()>2;
             fallback->setEnabled(usable);

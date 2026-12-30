@@ -1,5 +1,6 @@
 #include "WorkspaceInventory.h"
 #include "WorktreePreviewPane.h"
+#include "SourceCaptureGlyphs.h"
 
 #include <QtTest/QtTest>
 #include <QAccessible>
@@ -23,6 +24,17 @@ using Result = WorktreePreviewModel::Disposition;
 class WorkspaceTest final : public QObject {
     Q_OBJECT
 private slots:
+    void initTestCase() {
+        // The Windows source-capture runner provides independently checked
+        // copies of its actual installed fonts. Use the same real shaping/
+        // registration prerequisite as WorkspaceFlowTest; offscreen Qt
+        // may otherwise retain its generic Sans Serif without Han fallback.
+        // Outside this source-only fixture the ordinary platform fallback is
+        // untouched, and the actual glyph assertion below remains mandatory.
+        if (!qEnvironmentVariableIsEmpty("GITDOCK_COMMON_SOURCE_CAPTURE"))
+            QVERIFY2(SourceCaptureGlyphs::configureWindowsOffscreenFixtureFonts(*qApp),
+                     "actual Windows offscreen fixture font registration/coverage unavailable");
+    }
     void chineseUiGlyphsRenderThroughActualSystemFallback() {
         // This checks rendered glyph runs, not a hard-coded family name.
         // A desktop candidate with tofu boxes is not valid visual evidence.
