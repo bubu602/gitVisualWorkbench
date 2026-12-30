@@ -48,12 +48,126 @@ def demand(ok, code):
         raise Refusal(code)
 
 
-def hash_file(path):
+def stamp(md):
+    return (md.st_dev, md.st_ino, md.st_size, md.st_mtime_ns, md.st_mode, md.st_nlink)
+
+
+def windows_observation(path, read=False, expect=None, is_dir=False):
+    """No-follow Win32 handle identity and bounded optional bytes.
+
+    Python's Windows path-stat and fd-stat may report inequivalent metadata
+    representations; compare the same native API on each opened handle.
+    Do not relax physical identity, type, link count, or mutation checks.
+    """
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class HandleInfo(c.Structure):
+        _fields_ = [("attributes", w.DWORD), ("creation", w.FILETIME),
+                    ("access", w.FILETIME), ("write", w.FILETIME),
+                    ("volume", w.DWORD), ("size_high", w.DWORD),
+                    ("size_low", w.DWORD), ("links", w.DWORD),
+                    ("index_high", w.DWORD), ("index_low", w.DWORD)]
+
+    class FileIdInfo(c.Structure):
+        _fields_ = [("volume", c.c_uint64), ("identifier", c.c_ubyte * 16)]
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID,
+                       w.DWORD, w.DWORD, w.HANDLE]
+    create.restype = w.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [w.HANDLE]
+    close.restype = w.BOOL
+    file_type = kernel.GetFileType
+    file_type.argtypes = [w.HANDLE]
+    file_type.restype = w.DWORD
+    get = kernel.GetFileInformationByHandle
+    get.argtypes = [w.HANDLE, c.POINTER(HandleInfo)]
+    get.restype = w.BOOL
+    get_id = kernel.GetFileInformationByHandleEx
+    get_id.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD]
+    get_id.restype = w.BOOL
+    read_file = kernel.ReadFile
+    read_file.argtypes = [w.HANDLE, w.LPVOID, w.DWORD, c.POINTER(w.DWORD), w.LPVOID]
+    read_file.restype = w.BOOL
+
+    def observed(handle):
+        raw, physical = HandleInfo(), FileIdInfo()
+        demand(file_type(handle) == 1 and get(handle, c.byref(raw)) and
+               get_id(handle, 18, c.byref(physical), c.sizeof(physical)),
+               "native_file_identity_unavailable")
+        size = (raw.size_high << 32) | raw.size_low
+        identifier = bytes(physical.identifier).hex()
+        demand(physical.volume != 0 and any(physical.identifier)
+               and not raw.attributes & 0x400
+               and bool(raw.attributes & 0x10) == is_dir
+               and (is_dir or (raw.links == 1 and size <= MAX_BYTES)),
+               "unsafe_or_oversized_native_entry")
+        # Use identical kernel-native representation for path observations,
+        # reading handle, and subsequent path reopen. Exclude access time.
+        return (int(physical.volume), identifier, int(raw.volume),
+                (raw.index_high << 32) | raw.index_low, size,
+                (raw.creation.dwHighDateTime << 32) | raw.creation.dwLowDateTime,
+                (raw.write.dwHighDateTime << 32) | raw.write.dwLowDateTime,
+                int(raw.attributes), int(raw.links))
+
+    def opened(want_read):
+        # OPEN_EXISTING; do not follow final reparse points. Share only reads
+        # while hashing, so ordinary writers/delete cannot enter this name.
+        # Independent identity reopen is still required (not write authority).
+        handle = create(str(path), 0x80000000 if want_read else 0x80,
+                        1 if want_read else 7, None, 3,
+                        0x00200000 | 0x02000000, None)
+        demand(handle not in (None, c.c_void_p(-1).value), "native_file_open_refused")
+        return handle
+
+    handle = opened(read)
+    try:
+        initial = observed(handle)
+        if expect is not None:
+            demand(initial == expect, "file_identity_changed")
+        if not read:
+            return initial
+        h = hashlib.sha256()
+        total = 0
+        buffer = c.create_string_buffer(1024 * 1024)
+        while True:
+            count = w.DWORD()
+            demand(read_file(handle, buffer, len(buffer), c.byref(count), None),
+                   "native_file_read_failed")
+            if not count.value:
+                break
+            total += count.value
+            demand(total <= initial[4] <= MAX_BYTES, "file_changed_during_read")
+            h.update(buffer.raw[:count.value])
+        demand(total == initial[4] and observed(handle) == initial,
+               "file_changed_during_read")
+        again = opened(False)
+        try:
+            demand(observed(again) == initial, "file_path_changed")
+        finally:
+            close(again)
+        return h.hexdigest()
+    finally:
+        close(handle)
+
+
+def hash_file(path, expected=None):
     before = path.lstat()
     demand(stat.S_ISREG(before.st_mode) and not path.is_symlink()
            and not getattr(before, "st_file_attributes", 0) & 0x400
-           and before.st_size <= MAX_BYTES, "unsafe_or_oversized_file")
+           and before.st_nlink == 1 and before.st_size <= MAX_BYTES, "unsafe_or_oversized_file")
+    if os.name == "nt":
+        native = windows_observation(path)
+        demand(native[4] == before.st_size, "file_identity_changed")
+        if expected is not None:
+            demand(native == expected, "file_identity_changed")
+        return windows_observation(path, read=True, expect=native)
     h = hashlib.sha256()
+    if expected is not None:
+        demand(stamp(before) == expected, "file_identity_changed")
     with path.open("rb") as f:
         opened = os.fstat(f.fileno())
         demand(stamp(opened) == stamp(before), "file_identity_changed")
@@ -62,10 +176,6 @@ def hash_file(path):
         demand(stamp(os.fstat(f.fileno())) == stamp(before), "file_changed_during_read")
     demand(stamp(path.lstat()) == stamp(before), "file_path_changed")
     return h.hexdigest()
-
-
-def stamp(md):
-    return (md.st_dev, md.st_ino, md.st_size, md.st_mtime_ns, md.st_mode, md.st_nlink)
 
 
 def canonical(path, is_dir=False):
@@ -92,13 +202,17 @@ def snapshot(root):
         key = p.relative_to(root).as_posix()
         demand(len(result) < MAX_FILES and len(key) < 1024, "snapshot_bound_exceeded")
         if stat.S_ISDIR(md.st_mode):
-            result[key] = ("dir", stamp(md))
+            identity = windows_observation(p, is_dir=True) if os.name == "nt" else stamp(md)
+            result[key] = ("dir", identity)
             stack.extend(sorted(p.iterdir(), reverse=True))
         else:
             demand(stat.S_ISREG(md.st_mode) and md.st_nlink == 1, "snapshot_unsafe_entry")
+            identity = windows_observation(p) if os.name == "nt" else stamp(md)
+            if os.name == "nt":
+                demand(identity[4] == md.st_size, "file_identity_changed")
             budget += md.st_size
             demand(budget <= MAX_BYTES, "snapshot_byte_bound_exceeded")
-            result[key] = ("file", stamp(md), hash_file(p))
+            result[key] = ("file", identity, hash_file(p, expected=identity))
     return result
 
 

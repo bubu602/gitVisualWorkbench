@@ -442,6 +442,10 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                 if(sameTree(v.tree_id())&&v.verified()&&v.independent_ref_catalog_verified()&&v.source_snapshot_rechecked()&&v.peeled_refs()<=v.direct_refs()&&
                    digest(QString::fromStdString(v.info_refs_sha256()))&&digest(QString::fromStdString(v.info_packs_sha256())))r->state=Completed;
             }break;
+        case R::kMaintenanceRedundant:
+            // Only a capability discovery query. No historical analysis,
+            // maintenance execution, deletion or remote operation occurred.
+            if(q.has_maintenance_redundant()){const auto &v=q.maintenance_redundant();if(sameTree(v.tree_id())&&v.capability_checked()&&!v.history_collected()&&!v.git_version().empty())r->state=Completed;}break;
         case R::kMaintenanceTask:
             if(q.has_maintenance_task()){
                 const auto &v=q.maintenance_task();
@@ -980,7 +984,7 @@ QString TaskAudit::actionName(int n){
         case R::kBackupInspect:return tr("本地备份内容核验");case R::kBackupRestorePrecheck:return tr("恢复目录预检查");
         case R::kOrdinaryTwoLayer:return tr("所选文件两层原始差异复核");
         case R::kBinaryConflict:return tr("真实冲突整份版本私有复核");case R::kTextConflict:return tr("真实文本冲突私有复核");
-        case R::kMaintenanceTask:return tr("维护任务独立副本模拟");case R::kMaintenanceGcPlan:return tr("垃圾回收只读预检");
+        case R::kMaintenanceRedundant:return tr("旧组件能力探测（非业务任务）");case R::kMaintenanceTask:return tr("维护任务独立副本模拟");case R::kMaintenanceGcPlan:return tr("垃圾回收只读预检");
         case R::kMaintenanceSpace:return tr("对象空间只读统计");case R::kMaintenanceExpiry:return tr("不可达对象候选预演");case R::kMaintenanceRepackPreview:return tr("独立副本重新打包模拟");
         case R::kMaintenanceDiagnosticArchive:return tr("统计诊断包内容准备（非文件输出）");case R::kMaintenanceIssueDraft:return tr("本地问题草稿内容准备（非文件输出）");
         case R::kMaintenanceRegistration:return tr("本仓库注册配置只读复核");case R::kOrdinaryBatchStatus:return tr("所选仓库原始状态独立核验");
@@ -1045,7 +1049,7 @@ void TaskAudit::showDialog(QWidget *parent,const std::function<void()> &recheck,
     QDialog dialog(parent);dialog.setWindowTitle(tr("任务与操作日志"));dialog.resize(960,600);
     auto *l=new QVBoxLayout(&dialog);auto *note=new QLabel(tr("真实核心请求记录。仅保留操作类型、范围标识、时间及已观察状态；不会记录路径、参数或 Git 输出。"),&dialog);
     note->setWordWrap(true);l->addWidget(note);
-    auto *filters=new QHBoxLayout;auto *scopeFilter=new QComboBox(&dialog);auto *stateFilter=new QComboBox(&dialog);
+    auto *filters=new QHBoxLayout;auto *scopeFilter=new QComboBox(&dialog);scopeFilter->setObjectName("taskAuditRepositoryFilter");auto *stateFilter=new QComboBox(&dialog);stateFilter->setObjectName("taskAuditStateFilter");
     scopeFilter->addItem(tr("所有已观察范围"),"");for(const auto &r:records())if(scopeFilter->findData(r.repository)<0)scopeFilter->addItem(shortScope(r.repository),r.repository);
     if(!repository_.isEmpty()&&scopeFilter->findData(repository_)>=0)scopeFilter->setCurrentIndex(scopeFilter->findData(repository_));
     stateFilter->addItem(tr("全部状态"),0);for(int s=Submitted;s<=Unknown;++s)stateFilter->addItem(stateName(s),s);

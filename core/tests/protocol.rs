@@ -2051,7 +2051,7 @@ fn config_draft_validates_local_scope_metadata_without_writes_or_alias_execution
         git(dir,&["config","--add","pull.rebase","false"]);git(dir,&["config","--add","pull.rebase","true"]);
         git(dir,&["config","alias.loop","future"]);git(dir,&["config","alias.external",&format!("!echo {COMMAND_MARKER} > forbidden-config-ran")]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
-        let q=|target,alias:&str,candidate:&str,remove|Action::ConfigDraft(ConfigDraftQuery{tree_id:repo.tree_id.clone(),target,alias_name:alias.into(),candidate:candidate.into(),remove});
+        let q=|target,alias:&str,candidate:&str,remove|Action::ConfigDraft(ConfigDraftQuery{tree_id:repo.tree_id.clone(),target,alias_name:alias.into(),candidate:candidate.into(),remove,explicitly_compare_direct_boolean:false,previous_observation_request_id:0});
         let before=snapshot(dir);
         let Reply::ConfigDraft(m)=c.call(q(1,"","false",false))else{panic!("config draft")};
         assert_eq!((m.current_count,m.current_empty_count,m.planned_count),(2,0,1));
@@ -2771,3 +2771,37 @@ fn init_existing_marker_and_exact_source_recheck_both_formats(){
 }
 #[path = "protocol/mail_split_stripspace.rs"]
 mod mail_split_stripspace;
+
+#[test]
+fn config_explicit_boolean_observation_detects_same_count_and_comment_changes_both_formats(){
+    use gitdock_core::pb::{ConfigDraftQuery,DirectBooleanValue,LocalConfigQuery};
+    for format in ["sha1","sha256"] {
+        let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);
+        git(dir,&["config","--local","pull.rebase","false"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=ConfigDraftQuery{tree_id:repo.tree_id.clone(),target:1,remove:false,alias_name:String::new(),candidate:"false".into(),explicitly_compare_direct_boolean:true,previous_observation_request_id:0};
+        let before=snapshot(dir);
+        let Reply::ConfigDraft(first)=c.call(Action::ConfigDraft(q.clone()))else{panic!("direct boolean baseline")};
+        assert!(first.explicitly_compare_direct_boolean&&!first.observation_changed);assert_ne!(first.observation_request_id,0);
+        assert_eq!(first.current_boolean_values,vec![DirectBooleanValue::DirectBooleanFalse as i32]);assert!(first.previous_boolean_values.is_empty());assert_unchanged(&before,dir);
+        git(dir,&["config","--local","--replace-all","pull.rebase","true"]);let changed=snapshot(dir);
+        let Reply::ConfigDraft(second)=c.call(Action::ConfigDraft(ConfigDraftQuery{previous_observation_request_id:first.observation_request_id,..q.clone()}))else{panic!("same-count external change")};
+        assert!(second.observation_changed);assert_eq!(second.current_count,first.current_count);
+        assert_eq!(second.previous_boolean_values,vec![DirectBooleanValue::DirectBooleanFalse as i32]);assert_eq!(second.current_boolean_values,vec![DirectBooleanValue::DirectBooleanTrue as i32]);
+        assert_eq!(second.previous_observation_request_id,first.observation_request_id);assert_unchanged(&changed,dir);
+        let mut config=std::fs::read(dir.join(".git/config")).unwrap();config.extend_from_slice(b"\n# external comment only\n");std::fs::write(dir.join(".git/config"),config).unwrap();
+        let comment=snapshot(dir);
+        let Reply::ConfigDraft(third)=c.call(Action::ConfigDraft(ConfigDraftQuery{previous_observation_request_id:second.observation_request_id,..q.clone()}))else{panic!("same parsed values but changed file")};
+        assert!(third.observation_changed);assert_eq!(third.current_boolean_values,third.previous_boolean_values);assert_unchanged(&comment,dir);
+        let Reply::ConfigDraft(same)=c.call(Action::ConfigDraft(ConfigDraftQuery{previous_observation_request_id:third.observation_request_id,..q.clone()}))else{panic!("unchanged actual recheck")};
+        assert!(!same.observation_changed);assert_eq!(same.current_count,1);assert_eq!(same.current_boolean_values,same.previous_boolean_values);assert_unchanged(&comment,dir);
+        let Reply::LocalConfig(_)=c.call(Action::LocalConfig(LocalConfigQuery{tree_id:repo.tree_id}))else{panic!("new selection")};
+        assert!(matches!(c.call(Action::ConfigDraft(ConfigDraftQuery{previous_observation_request_id:same.observation_request_id,..q.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        git(dir,&["config","--local","--replace-all","pull.rebase","private-fixture-value"]);let hidden=snapshot(dir);
+        let Reply::ConfigDraft(masked)=c.call(Action::ConfigDraft(q))else{panic!("unknown local literal")};
+        assert_eq!(masked.current_boolean_values,vec![DirectBooleanValue::DirectBooleanOtherHidden as i32]);
+        assert!(!masked.encode_to_vec().windows(b"private-fixture-value".len()).any(|v|v==b"private-fixture-value"));assert_unchanged(&hidden,dir);c.close_cleanly();
+    }
+}
+#[path = "protocol/patch_apply_boundaries.rs"]
+mod patch_apply_boundaries;

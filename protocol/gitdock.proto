@@ -223,6 +223,7 @@ message Request {
     FileOperationExecuteQuery file_operation_execute = 237;
     FileOperationCleanRecheckQuery file_operation_clean_recheck = 238;
     CommitIgnoreQuery commit_ignore = 239;
+    LiveIgnoreQuery live_ignore = 820;
     RebaseStagedContinueQuery rebase_staged_continue = 595;
     RecoveryLiveQuery recovery_live = 207;
     RecoveryLabStart recovery_lab_start = 208;
@@ -422,11 +423,17 @@ message RemoteReview {
 }
 message ConfigDraftQuery {
  string tree_id = 1; ConfigDraftTarget target = 2; bool remove = 3; string alias_name = 4; string candidate = 5;
+ // Separate literal boolean-only local read/recheck; never a write receipt.
+ bool explicitly_compare_direct_boolean=6; uint64 previous_observation_request_id=7;
 }
+enum DirectBooleanValue { DIRECT_BOOLEAN_UNSPECIFIED=0; DIRECT_BOOLEAN_TRUE=1; DIRECT_BOOLEAN_FALSE=2; DIRECT_BOOLEAN_EMPTY=3; DIRECT_BOOLEAN_OTHER_HIDDEN=4; }
 message ConfigDraftPreview {
  string tree_id = 1; ConfigDraftTarget target = 2; bool remove = 3; uint32 current_count = 4;
  uint32 current_empty_count = 5; uint32 planned_count = 6; uint32 include_count = 7;
  bool alias_shell_like = 8; bool alias_cycle_possible = 9; bool alias_expansion_unknown = 10;
+ bool explicitly_compare_direct_boolean=11; uint64 observation_request_id=12;
+ uint64 previous_observation_request_id=13; bool observation_changed=14;
+ repeated DirectBooleanValue current_boolean_values=15; repeated DirectBooleanValue previous_boolean_values=16;
 }
 message MaintenanceConfigOverview {
  string tree_id = 1; uint32 registration_count = 2; uint32 empty_registration_count = 3;
@@ -690,6 +697,7 @@ message Response {
     FileOperationState file_operation_execute = 237;
     FileOperationCleanRecheck file_operation_clean_recheck = 238;
     CommitIgnore commit_ignore = 239;
+    LiveIgnoreResult live_ignore = 821;
     RebaseStagedContinueReview rebase_staged_continue = 596;
     RecoveryLive recovery_live = 207;
     RecoveryLabState recovery_lab_start = 208;
@@ -1754,7 +1762,9 @@ enum PatchReceiverState { PATCH_RECEIVER_NOT_REQUESTED = 0; PATCH_RECEIVER_UNKNO
 message PatchExportResult { PatchExportQuery query = 1; repeated PatchMailFile files = 2; string summary = 3; string observed_remote_oid = 4; bool local_tracking_matches = 5; PatchReceiverState receiver_state = 6; string receiver_main_oid = 7; int64 receiver_observed_unix_ms = 8; }
 enum PatchInputMode { PATCH_INPUT_UNSPECIFIED = 0; PATCH_APPLY_CHECK = 1; PATCH_MAIL_PARSE = 2; PATCH_MAIL_SPLIT = 3; PATCH_TRAILERS = 4; PATCH_STRIPSPACE = 5; PATCH_ID_INPUT = 6; PATCH_MAIL_IMPORT_CHECK = 7; }
 message PatchInputQuery { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; bytes input = 4; bool strip_comments = 5; bool explicitly_publish_split = 6; string destination_directory = 7; repeated string expected_split_sha256 = 8; }
-message PatchApplyRow { bytes path_key = 1; string display_path = 2; uint64 added = 3; uint64 deleted = 4; bool binary = 5; bool checked = 6; }
+enum PatchApplyObservation { PATCH_APPLY_UNLOCATED = 0; PATCH_APPLY_PASSED = 1; PATCH_APPLY_CONTEXT_FAILED = 2; PATCH_APPLY_FILE_FAILED = 3; PATCH_APPLY_TARGET_MISSING = 4; PATCH_APPLY_TARGET_OCCUPIED = 5; }
+message PatchApplyRow { bytes path_key = 1; string display_path = 2; uint64 added = 3; uint64 deleted = 4; bool binary = 5; bool checked = 6; PatchApplyObservation observation = 7; repeated uint32 failed_old_lines = 8; }
+message PatchApplyCheckEvidence { int32 native_exit_code = 1; bool private_index_unchanged = 2; }
 enum MailTransferCheck { MAIL_TRANSFER_CHECK_UNSPECIFIED = 0; MAIL_TRANSFER_CHECK_NATIVE_ONLY = 1; MAIL_TRANSFER_CHECK_TOP_LEVEL_BASE64 = 2; MAIL_TRANSFER_CHECK_TOP_LEVEL_QUOTED_PRINTABLE = 3; }
 enum MailParseReason { MAIL_PARSE_REASON_UNSPECIFIED = 0; MAIL_PARSE_REASON_BASE64_MALFORMED = 1; MAIL_PARSE_REASON_QUOTED_PRINTABLE_MALFORMED = 2; MAIL_PARSE_REASON_NATIVE_REJECTED = 3; MAIL_PARSE_REASON_AMBIGUOUS_TRANSFER = 4; MAIL_PARSE_REASON_OUTPUT_INCOMPLETE = 5; MAIL_PARSE_REASON_NATIVE_WARNING = 6; }
 message MailParseDiagnostic {
@@ -1767,7 +1777,7 @@ message MailParseDiagnostic {
 enum PatchSplitOutputState { PATCH_SPLIT_NOT_WRITTEN = 0; PATCH_SPLIT_BLOCKED = 1; PATCH_SPLIT_PUBLISHED_VERIFIED = 2; PATCH_SPLIT_PUBLISHED_UNVERIFIED = 3; }
 message PatchSplitOutputMember { string file_name = 1; string sha256 = 2; uint64 bytes = 3; PatchSplitOutputState state = 4; }
 message PatchSplitPublication { string destination_directory = 1; repeated PatchSplitOutputMember members = 2; bool source_rechecked = 3; }
-message PatchInputResult { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; string input_digest = 4; string status = 5; bool applicable = 6; repeated PatchMailFile files = 7; repeated PatchApplyRow rows = 8; string preview_text = 9; string ephemeral_tree_oid = 10; MailParseDiagnostic mail_parse = 11; PatchSplitPublication split_publication = 12; }
+message PatchInputResult { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; string input_digest = 4; string status = 5; bool applicable = 6; repeated PatchMailFile files = 7; repeated PatchApplyRow rows = 8; string preview_text = 9; string ephemeral_tree_oid = 10; MailParseDiagnostic mail_parse = 11; PatchSplitPublication split_publication = 12; PatchApplyCheckEvidence apply_check = 13; }
 message StoragePackQuery { string tree_id = 1; repeated string commit_oids = 2; }
 message StoragePackInput { string tree_id = 1; bytes pack = 2; }
 message StoragePackResult {
@@ -2220,6 +2230,8 @@ message FileOperationBackup { string tree_id = 1; string session_id = 2; string 
 message FileOperationCleanRecheck { string tree_id = 1; string session_id = 2; string snapshot = 3; bool unchanged = 4; repeated string candidates = 5; repeated string added = 6; repeated string removed = 7; }
 message CommitIgnoreQuery { string tree_id = 1; string oid = 2; string path = 3; }
 message CommitIgnore { string tree_id = 1; string oid = 2; string path = 3; bool tracked = 4; bool ignored = 5; bool matched_rule = 6; string rule_file = 7; uint32 rule_line = 8; string pattern = 9; bool masked = 10; }
+message LiveIgnoreQuery { string tree_id=1; string path=2; bool explicitly_local_rules_only=3; bool ignore_index=4; }
+message LiveIgnoreResult { LiveIgnoreQuery selection=1; string head_oid=2; bool unborn=3; bool index_present=4; string raw_index_sha256=5; bool tracked=6; bool ignored_by_rule=7; bool ignored=8; bool matched_rule=9; string rule_file=10; uint32 rule_line=11; string pattern=12; bool masked=13; string rule_file_sha256=14; bool external_rules_excluded=15; bool source_unchanged=16; bool target_present=17; }
 
 message BranchProtectionQuery { string tree_id = 1; string branch_name = 2; string expected_head_oid = 3; string expected_tip_oid = 4; bool preserve_detached = 5; bool rehearse = 6; string expected_lease = 7; }
 message BranchProtectionResult { BranchProtectionQuery query = 1; string lease = 2; string status = 3; bool merged = 4; repeated string occupied_paths = 5; bool private_ref_readback = 6; uint32 remote_refs_preserved = 7; string observed_tip_oid = 8; }

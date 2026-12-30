@@ -1,5 +1,7 @@
 """Source-only parser, provenance and refusal tests; no native installer/UI."""
 import json
+import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +18,25 @@ def listing(names):
 
 
 class CandidateInspectionSource(unittest.TestCase):
+    def test_real_payload_identity_readback_and_replacement_refusal(self):
+        # Runs before packaging on the Windows build runner. Actual physical
+        # file/handle readback, not a patched stat object or mocked installer.
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve();p=root/"payload.bin";p.write_bytes(b"exact fixture bytes")
+            first=pilot.snapshot(root)
+            self.assertEqual(first["payload.bin"][2],hashlib.sha256(b"exact fixture bytes").hexdigest())
+            self.assertEqual(pilot.snapshot(root),first)
+            self.assertEqual(pilot.hash_file(p, expected=first["payload.bin"][1]),first["payload.bin"][2])
+            replacement=root/"new.bin";replacement.write_bytes(p.read_bytes())
+            os.replace(replacement,p)
+            with self.assertRaises(pilot.Refusal):pilot.hash_file(p,expected=first["payload.bin"][1])
+            # Even byte-identical replacement is a different physical file.
+            self.assertNotEqual(pilot.snapshot(root)["payload.bin"][1],first["payload.bin"][1])
+            alias=root/"alias.bin";os.link(p,alias)
+            with self.assertRaises(pilot.Refusal):pilot.hash_file(p)
+            alias.unlink()
+            self.assertEqual(pilot.hash_file(p),first["payload.bin"][2])
+
     def test_native_archive_exact_layout_variants(self):
         files={"bin/GitDock.exe":"a"*64,"share/gitdock/candidate-provenance.json":"b"*64}
         for prefix in ("","$INSTDIR/"):

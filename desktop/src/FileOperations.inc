@@ -93,15 +93,19 @@ void MainWindow::showFileOperationCleanRecheck(const gitdock::v1::FileOperationC
     auto *close=button(tr("取消/关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
 }
 void MainWindow::queryCommitIgnore(){
-    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();QDialog dialog(this);dialog.setWindowTitle(tr("固定提交忽略规则检查"));auto *l=column(&dialog);
+    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();QDialog dialog(this);dialog.setWindowTitle(tr("忽略规则检查"));auto *l=column(&dialog);
+    auto *live=new QCheckBox(tr("当前实际工作树和索引（仅本仓库规则）"),&dialog);live->setObjectName("liveIgnoreScope");live->setChecked(repo_.head_oid().empty());l->addWidget(live);
     auto *oid=new QLineEdit(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_);oid->setObjectName("commitIgnoreOid");l->addWidget(label(tr("固定提交完整对象 ID")));l->addWidget(oid);
     auto *path=new QLineEdit;path->setObjectName("commitIgnorePath");path->setPlaceholderText("src/generated.tmp");l->addWidget(label(tr("安全相对路径")));l->addWidget(path);
-    l->addWidget(label(tr("实际 Git 评估该提交中的祖先 .gitignore；不含当前未提交规则、用户/全局或 info/exclude。已跟踪、忽略、否定匹配和无匹配独立显示。")));
+    auto *scope=label(tr("实际 Git 评估该提交中的祖先 .gitignore；不含当前未提交规则、用户/全局或 info/exclude。已跟踪、忽略、否定匹配和无匹配独立显示。"));scope->setWordWrap(true);l->addWidget(scope);
+    auto *ignoreIndex=new QCheckBox(tr("忽略索引状态（同时显示路径实际跟踪状态）"),&dialog);ignoreIndex->setObjectName("liveIgnoreIndex");l->addWidget(ignoreIndex);
+    auto refresh=[&]{oid->setEnabled(!live->isChecked());ignoreIndex->setEnabled(live->isChecked());scope->setText(live->isChecked()?tr("读取实际当前祖先 .gitignore（含未暂存规则）和 .git/info/exclude，独立复制索引和规则。明确排除用户/系统和外部全局文件；不读取所选工作文件内容，不更改来源。"):tr("实际 Git 评估该提交中的祖先 .gitignore；不含当前未提交规则、用户/全局或 info/exclude。已跟踪、忽略、否定匹配和无匹配独立显示。"));};
+    connect(live,&QCheckBox::toggled,&dialog,[&]{refresh();});refresh();
     auto *run=button(tr("检查规则"));run->setObjectName("commitIgnoreRun");l->addWidget(run);connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *close=button(tr("取消"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree)return;
-    if(!fullStorageOid(oid->text(),repo_.object_format()=="sha256"?64:40)||path->text().trimmed().isEmpty()){setStatus(tr("请选择完整提交和相对路径"));return;}
-    leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_commit_ignore();v->set_tree_id(tree);v->set_oid(utf8(oid->text()));v->set_path(utf8(path->text()));queue({Kind::CommitIgnore,std::move(q)});
+    if((!live->isChecked()&&!fullStorageOid(oid->text(),repo_.object_format()=="sha256"?64:40))||path->text().trimmed().isEmpty()){setStatus(tr("请选择完整提交和相对路径"));return;}
+    leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;if(live->isChecked()){auto *v=q.mutable_live_ignore();v->set_tree_id(tree);v->set_path(utf8(path->text()));v->set_explicitly_local_rules_only(true);v->set_ignore_index(ignoreIndex->isChecked());queue({Kind::LiveIgnore,std::move(q)});return;}auto *v=q.mutable_commit_ignore();v->set_tree_id(tree);v->set_oid(utf8(oid->text()));v->set_path(utf8(path->text()));queue({Kind::CommitIgnore,std::move(q)});
 }
 void MainWindow::showCommitIgnore(const gitdock::v1::CommitIgnore &result){
     QDialog dialog(this);dialog.setWindowTitle(tr("提交忽略规则 · 实际匹配"));dialog.resize(740,360);auto *l=column(&dialog);
@@ -112,4 +116,22 @@ void MainWindow::showCommitIgnore(const gitdock::v1::CommitIgnore &result){
     auto *again=button(tr("重新选择"));l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==result.tree_id())queryCommitIgnore();
+}
+
+
+void MainWindow::showLiveIgnore(const gitdock::v1::LiveIgnoreResult &result){
+    QDialog dialog(this);dialog.setWindowTitle(tr("当前工作树 · 本地忽略规则"));dialog.resize(800,490);auto *l=column(&dialog);const auto &q=result.selection();
+    const auto state=result.tracked()&&!q.ignore_index()?tr("已跟踪；忽略规则不改变跟踪状态"):result.ignored()?tr("被本地规则忽略"):result.matched_rule()?tr("规则有匹配但未被忽略"):tr("没有匹配的本地规则");
+    auto *status=label(tr("%1\n%2\n%3\n实际跟踪：%4；不考虑索引的规则结果：%5").arg(qs(q.path()),state,result.unborn()?tr("未出生 HEAD"):qs(result.head_oid()),result.tracked()?tr("是"):tr("否"),result.ignored_by_rule()?tr("忽略"):tr("不忽略")),"title");
+    status->setObjectName("liveIgnoreStatus");status->setTextFormat(Qt::PlainText);status->setWordWrap(true);l->addWidget(status);
+    if(result.matched_rule()){
+        auto *where=label(tr("生效规则：%1 · 第 %2 行").arg(qs(result.rule_file())).arg(result.rule_line()),"info");where->setTextFormat(Qt::PlainText);where->setObjectName("liveIgnoreRule");l->addWidget(where);
+        auto *line=label(tr("实际命中行（脱敏）：%1").arg(qs(result.pattern())),"info");line->setTextFormat(Qt::PlainText);line->setWordWrap(true);line->setObjectName("liveIgnoreRuleLine");line->hide();l->addWidget(line);
+        auto *locate=button(tr("定位到第 %1 行（本次查询命中）").arg(result.rule_line()));l->addWidget(locate);connect(locate,&QPushButton::clicked,&dialog,[line]{line->show();line->setFocus();});
+        auto *raw=button(tr("展开原匹配字段（脱敏，不重新执行）"));l->addWidget(raw);auto *rawFields=label(tr("%1 : %2 : %3 : %4").arg(qs(result.rule_file())).arg(result.rule_line()).arg(qs(result.pattern()),qs(q.path())),"info");rawFields->setTextFormat(Qt::PlainText);rawFields->setWordWrap(true);rawFields->hide();l->addWidget(rawFields);connect(raw,&QPushButton::clicked,&dialog,[rawFields]{rawFields->setVisible(!rawFields->isVisible());});
+    }
+    l->addWidget(label(tr("实际工作树规则及 .git/info/exclude；用户、系统及外部全局规则明确排除。结果不是全局 Git 忽略配置结论。源索引/规则已复核，未修改来源。"),"info"));
+    auto *again=button(tr("重新选择"));l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,&QDialog::accept);
+    auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==q.tree_id())queryCommitIgnore();
 }

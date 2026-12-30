@@ -140,24 +140,7 @@ impl OrdinarySource{
         Ok(())
     }
 }
-// Git's v2 SHA-1 index trailer is a raw (not object-framed) SHA-1.
-// This is format validation only. Transaction integrity uses SHA-256.
-pub(crate) fn index_sha1(b:&[u8])->[u8;20]{
-    let mut bytes=b.to_vec();bytes.push(0x80);while bytes.len()%64!=56{bytes.push(0);}bytes.extend((b.len() as u64*8).to_be_bytes());
-    let mut h=[0x67452301u32,0xefcdab89,0x98badcfe,0x10325476,0xc3d2e1f0];
-    for block in bytes.chunks_exact(64){
-        let mut w=[0u32;80];for (i,part) in block.chunks_exact(4).enumerate(){w[i]=u32::from_be_bytes(part.try_into().expect("fixed word"));}
-        for i in 16..80{w[i]=(w[i-3]^w[i-8]^w[i-14]^w[i-16]).rotate_left(1);}
-        let [mut a,mut b,mut c,mut d,mut e]=h;
-        for (i,v) in w.into_iter().enumerate(){
-            let (f,k)=match i{0..=19=>((b&c)|(!b&d),0x5a827999),20..=39=>(b^c^d,0x6ed9eba1),40..=59=>((b&c)|(b&d)|(c&d),0x8f1bbcdc),_=>(b^c^d,0xca62c1d6)};
-            let t=a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(v);
-            e=d;d=c;c=b.rotate_left(30);b=a;a=t;
-        }
-        for (o,v) in h.iter_mut().zip([a,b,c,d,e]){*o=o.wrapping_add(v);}
-    }
-    let mut result=[0u8;20];for (i,v) in h.into_iter().enumerate(){result[i*4..i*4+4].copy_from_slice(&v.to_be_bytes());}result
-}
+pub(crate) use crate::staged_index::index_sha1;
 #[cfg(test)]
 #[test]
 fn raw_sha1_index_checksum_vectors(){

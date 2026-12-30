@@ -225,6 +225,12 @@ fn maintenance_gc_and_legacy_component_readonly_both_formats(){
         let before=snapshot(dir);
         let Reply::MaintenanceGcPlan(p)=c.call(plan())else{panic!("busy")};
         assert!(p.busy&&!p.check_complete&&!p.space_known);assert_eq!(before,snapshot(dir));
+        // Capability inspection remains non-executing even when maintenance
+        // is blocked by an externally held lock. No cleanup or history claim.
+        let Reply::MaintenanceRedundant(locked)=c.call(legacy())else{panic!("locked source capability probe")};
+        assert_eq!(locked.tree_id,repo.tree_id);assert!(locked.capability_checked&&!locked.history_collected&&locked.builtin_present==available);
+        assert_eq!(std::fs::read(dir.join(".git/index.lock")).unwrap(),b"fixture owner");assert_eq!(before,snapshot(dir));
+        assert!(matches!(c.call(Action::MaintenanceRedundant(MaintenanceSpaceQuery{tree_id:"wrong-tree".into()})),Reply::Failure(f)if f.code==ErrorCode::StaleContext as i32));assert_eq!(before,snapshot(dir));
     }
 }
 #[test]
@@ -1024,5 +1030,62 @@ fn storage_daemon_selected_local_listener_observation_never_connects(){
         assert!(matches!(c.call(q(K::Daemon,65536)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
         assert!(matches!(c.call(q(K::HttpBackend,port)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
         assert_unchanged(&before,dir);c.close_cleanly();
+    }
+}
+
+#[test]
+fn live_ignore_actual_local_rules_and_raw_index_unborn_and_born_both_formats(){
+    use sha2::{Digest,Sha256};
+    use gitdock_core::pb::LiveIgnoreQuery;
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();let cache=TempDir::new().unwrap();
+        // Explicitly isolate a supported case-sensitive local profile even
+        // on hosts whose default init chooses case folding.
+        git(dir,&["config","core.ignorecase","false"]);
+        std::fs::create_dir_all(dir.join("build space")).unwrap();
+        std::fs::write(dir.join(".gitignore"),b"*.tmp\nmissing/\n").unwrap();
+        std::fs::write(dir.join("build space/.gitignore"),b"!keep.tmp\n").unwrap();
+        std::fs::create_dir_all(dir.join(".git/info")).unwrap();std::fs::write(dir.join(".git/info/exclude"),b"local.data\n").unwrap();
+        let mut c=Client::in_temp(cache.path());c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("unborn open")};
+        let req=|path:&str,ignore_index|Action::LiveIgnore(LiveIgnoreQuery{tree_id:repo.tree_id.clone(),path:path.to_owned(),explicitly_local_rules_only:true,ignore_index});
+        let before=snapshot(dir);let reply=c.call(req("build space/report.tmp",false));let Reply::LiveIgnore(v)=reply else{panic!("unborn ignore {reply:?}")};
+        assert!(v.unborn&&!v.index_present&&v.raw_index_sha256.is_empty()&&v.ignored&&v.ignored_by_rule&&v.matched_rule&&v.source_unchanged&&v.external_rules_excluded&&!v.target_present);
+        assert_eq!((&*v.rule_file,v.rule_line,&*v.pattern),(".gitignore",1,"*.tmp"));assert_eq!(before,snapshot(dir));
+        std::fs::write(dir.join("tracked.tmp"),b"tracked content never copied\n").unwrap();git(dir,&["add","-f","--","tracked.tmp"]);
+        let before=snapshot(dir);
+        let Reply::LiveIgnore(v)=c.call(req("tracked.tmp",false))else{panic!("tracked")};
+        assert!(v.unborn&&v.index_present&&v.tracked&&v.ignored_by_rule&&!v.ignored&&v.target_present);
+        assert_eq!(v.raw_index_sha256,format!("{:x}",Sha256::digest(std::fs::read(dir.join(".git/index")).unwrap())));
+        let Reply::LiveIgnore(v)=c.call(req("tracked.tmp",true))else{panic!("no-index")};assert!(v.tracked&&v.ignored&&v.ignored_by_rule);assert_eq!(before,snapshot(dir));
+        for (path,file,line,pattern,ignored) in [
+            ("build space/report.tmp",".gitignore",1,"*.tmp",true),
+            ("build space/keep.tmp","build space/.gitignore",1,"!keep.tmp",false),
+            ("missing/inner/file",".gitignore",2,"missing/",true),
+            ("local.data",".git/info/exclude",1,"local.data",true)]{
+            let reply=c.call(req(path,false));let Reply::LiveIgnore(v)=reply else{panic!("{path} local rule {reply:?}")};
+            assert_eq!((&*v.rule_file,v.rule_line,&*v.pattern,v.ignored),(file,line,pattern,ignored));assert!(!v.tracked&&v.matched_rule&&v.source_unchanged&&v.external_rules_excluded);
+            assert_eq!(v.rule_file_sha256,format!("{:x}",Sha256::digest(std::fs::read(dir.join(file)).unwrap())));assert_eq!(before,snapshot(dir));
+        }
+        let Reply::LiveIgnore(v)=c.call(req("nothing.txt",false))else{panic!("empty")};assert!(!v.tracked&&!v.matched_rule&&!v.ignored&&v.rule_file.is_empty());assert_eq!(before,snapshot(dir));
+        for path in ["../outside",".git/config","build space","tracked.tmp/child","build space/../local.data"]{assert!(matches!(c.call(req(path,false)),Reply::Failure(_)));assert_eq!(before,snapshot(dir));}
+        let mut wrong=LiveIgnoreQuery{tree_id:"wrong".into(),path:"local.data".into(),explicitly_local_rules_only:true,ignore_index:false};
+        assert!(matches!(c.call(Action::LiveIgnore(wrong.clone())),Reply::Failure(_)));wrong.tree_id=repo.tree_id.clone();wrong.explicitly_local_rules_only=false;assert!(matches!(c.call(Action::LiveIgnore(wrong)),Reply::Failure(_)));assert_eq!(before,snapshot(dir));
+        let external=TempDir::new().unwrap();let outside=external.path().join("global-ignore");std::fs::write(&outside,b"outside-only.data\n").unwrap();
+        git(dir,&["config","core.excludesfile",outside.to_str().unwrap()]);let scoped=snapshot(dir);
+        let Reply::LiveIgnore(v)=c.call(req("outside-only.data",false))else{panic!("external exclusions deliberately out of scope")};
+        assert!(!v.ignored&&!v.matched_rule&&v.external_rules_excluded);assert_eq!(scoped,snapshot(dir));assert_eq!(std::fs::read(&outside).unwrap(),b"outside-only.data\n");
+        git(dir,&["config","--unset","core.excludesfile"]);
+        // New real local rule after prior response must be evaluated afresh.
+        std::fs::write(dir.join(".gitignore"),b"*.tmp\nmissing/\n!report.tmp\n").unwrap();let changed=snapshot(dir);
+        let Reply::LiveIgnore(v)=c.call(req("build space/report.tmp",false))else{panic!("new rule")};assert!(!v.ignored&&v.matched_rule&&v.rule_line==3);assert_eq!(changed,snapshot(dir));
+        std::fs::write(dir.join(".git/index.lock"),b"foreign lock").unwrap();let locked=snapshot(dir);assert!(matches!(c.call(req("local.data",false)),Reply::Failure(_)));assert_eq!(locked,snapshot(dir));std::fs::remove_file(dir.join(".git/index.lock")).unwrap();
+        #[cfg(unix)]{
+            std::fs::create_dir(dir.join("unsafe")).unwrap();std::os::unix::fs::symlink("../.gitignore",dir.join("unsafe/.gitignore")).unwrap();
+            assert!(matches!(c.call(req("unsafe/report.tmp",false)),Reply::Failure(_)));assert_eq!(std::fs::read_link(dir.join("unsafe/.gitignore")).unwrap(),PathBuf::from("../.gitignore"));
+            std::fs::remove_file(dir.join("unsafe/.gitignore")).unwrap();std::fs::remove_dir(dir.join("unsafe")).unwrap();
+        }
+        git(dir,&["commit","-qm","initial"]);let Reply::Repository(repo)=c.open(dir,true)else{panic!("born reopen")};let head=oid(dir);let born=snapshot(dir);
+        let Reply::LiveIgnore(v)=c.call(Action::LiveIgnore(LiveIgnoreQuery{tree_id:repo.tree_id,path:"local.data".into(),explicitly_local_rules_only:true,ignore_index:false}))else{panic!("born")};
+        assert!(!v.unborn&&v.index_present&&v.head_oid==head&&v.ignored&&v.rule_file==".git/info/exclude"&&v.source_unchanged);assert_eq!(born,snapshot(dir));
     }
 }

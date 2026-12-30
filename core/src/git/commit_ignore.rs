@@ -89,3 +89,9 @@ impl Git{
         Ok(r)
     }
 }
+
+
+// GD033 current local-only scope. No source Git invocation: the source
+// HEAD/refs/index/config and ancestor rule bytes are anchored observations;
+// native index/ignore operations run only in a generated private repository.
+mod live;

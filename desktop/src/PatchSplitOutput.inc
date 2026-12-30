@@ -14,7 +14,7 @@ bool exactSplitPublication(const gitdock::v1::PatchInputResult &r,const gitdock:
     using namespace gitdock::v1;
     if(!q.explicitly_publish_split()||q.mode()!=PATCH_MAIL_SPLIT||!r.has_split_publication()||r.status()!="split_publication"||
         r.tree_id()!=q.tree_id()||r.mode()!=q.mode()||r.oid()!=q.oid()||QByteArray::fromStdString(r.input_digest())!=QCryptographicHash::hash(QByteArray::fromStdString(q.input()),QCryptographicHash::Sha256).toHex()||
-        !r.files().empty()||!r.rows().empty()||r.applicable()||!r.preview_text().empty()||!r.ephemeral_tree_oid().empty()||r.has_mail_parse())return false;
+        !r.files().empty()||!r.rows().empty()||r.applicable()||!r.preview_text().empty()||!r.ephemeral_tree_oid().empty()||r.has_mail_parse()||r.has_apply_check())return false;
     const auto &p=r.split_publication();if(p.destination_directory()!=q.destination_directory()||p.members_size()!=q.expected_split_sha256_size()||p.members_size()<1||p.members_size()>9)return false;
     quint64 total=0;for(int i=0;i<p.members_size();++i){
         const auto &m=p.members(i);const auto name=QString("%1.eml").arg(i+1,4,10,QChar('0'));

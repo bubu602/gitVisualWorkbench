@@ -19,6 +19,7 @@
 #include <QHBoxLayout>
 #include <memory>
 #include <functional>
+#include <algorithm>
 
 namespace {
 QString text(const std::string &s){return QString::fromStdString(s);}
@@ -274,29 +275,45 @@ void MainWindow::openConfigDraft(){
     editLayout->addWidget(local);editLayout->addWidget(remove);editLayout->addWidget(hint);editLayout->addStretch();
     split->addWidget(sources);split->addWidget(editor);split->setStretchFactor(0,3);split->setStretchFactor(1,2);split->setSizes({540,360});v->addWidget(split,1);
     auto *args=plain(QString());args->setObjectName("draftConfigActionPreview");v->addWidget(args);
-    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *review=new QPushButton(tr("核对只读草稿"));review->setObjectName("draftConfigReview");auto *cancel=new QPushButton(tr("取消"));cancel->setObjectName("draftConfigCancel");auto *save=new QPushButton(tr("保存配置（未开放）"));save->setObjectName("draftConfigSaveBlocked");save->setEnabled(false);review->setAutoDefault(false);cancel->setAutoDefault(false);save->setAutoDefault(false);actions->addStretch();actions->addWidget(review);actions->addWidget(cancel);actions->addWidget(save);
+    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *review=new QPushButton(tr("核对只读草稿"));review->setObjectName("draftConfigReview");auto *compare=new QPushButton(tr("观察直接布尔值与草稿"));compare->setObjectName("draftConfigCompareBoolean");compare->setToolTip(tr("仅直接本地 pull.rebase / commit.gpgsign 的字面 true、false、空值；其他值隐藏，不读取全局、不保存。"));auto *cancel=new QPushButton(tr("取消"));cancel->setObjectName("draftConfigCancel");auto *save=new QPushButton(tr("保存配置（未开放）"));save->setObjectName("draftConfigSaveBlocked");save->setEnabled(false);review->setAutoDefault(false);compare->setAutoDefault(false);cancel->setAutoDefault(false);save->setAutoDefault(false);actions->addStretch();actions->addWidget(review);actions->addWidget(compare);actions->addWidget(cancel);actions->addWidget(save);
     auto refresh=[&]{const auto kind=key->currentData().toInt();const bool isAlias=kind==gitdock::v1::CONFIG_DRAFT_ALIAS;alias->setVisible(isAlias);candidate->setEnabled(!remove->isChecked());
         hint->setText(remove->isChecked()?tr("拟议删除本地覆盖；继承值及全局来源仍未知。"):isAlias?tr("只检查别名首词关联与可能外部程序风险；任何命令都不运行。"):kind==gitdock::v1::CONFIG_DRAFT_PULL_REBASE||kind==gitdock::v1::CONFIG_DRAFT_SIGNING?tr("支持布尔值 true / false。"):tr("身份不能空白或包含控制字符；邮箱需有效基本地址形态。"));
         args->setText(remove->isChecked()?tr("拟议操作：仅本仓库 · 移除所选键的所有记录。不会执行。"):tr("拟议操作：仅本仓库 · 设定所选键。值不在命令预览中回显。不会执行。"));
         review->setEnabled((!isAlias||!alias->text().isEmpty())&&(remove->isChecked()||!candidate->text().trimmed().isEmpty()));
+        const bool boolean=kind==gitdock::v1::CONFIG_DRAFT_PULL_REBASE||kind==gitdock::v1::CONFIG_DRAFT_SIGNING;
+        compare->setVisible(boolean);compare->setEnabled(boolean&&(remove->isChecked()||candidate->text()==QStringLiteral("true")||candidate->text()==QStringLiteral("false")));
     };
     connect(key,qOverload<int>(&QComboBox::currentIndexChanged),&dialog,refresh);connect(alias,&QLineEdit::textChanged,&dialog,refresh);connect(candidate,&QLineEdit::textChanged,&dialog,refresh);connect(remove,&QCheckBox::toggled,&dialog,refresh);
+    bool compareRequested=false;connect(compare,&QPushButton::clicked,&dialog,[&]{if(compare->isEnabled()){compareRequested=true;dialog.accept();}});
     connect(review,&QPushButton::clicked,&dialog,&QDialog::accept);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);refresh();dialog.resize(990,560);
     if(dialog.exec()!=QDialog::Accepted||active_||!hasRepo_||repo_.tree_id()!=tree||generation_!=gen)return;
     gitdock::v1::Request r;auto *q=r.mutable_config_draft();q->set_tree_id(tree);q->set_target(static_cast<gitdock::v1::ConfigDraftTarget>(key->currentData().toInt()));q->set_remove(remove->isChecked());
     if(q->target()==gitdock::v1::CONFIG_DRAFT_ALIAS)q->set_alias_name(alias->text().toStdString());
     if(!q->remove())q->set_candidate(candidate->text().toStdString());
+    q->set_explicitly_compare_direct_boolean(compareRequested);
     leavePreview();pages_->setCurrentWidget(historyPage_);queue({Kind::ConfigDraft,std::move(r)});
 }
 
-void MainWindow::showConfigDraft(const gitdock::v1::ConfigDraftPreview &p){
+void MainWindow::showConfigDraft(const gitdock::v1::ConfigDraftPreview &p,const gitdock::v1::ConfigDraftQuery &query){
+    using namespace gitdock::v1;
     if(p.current_empty_count()>p.current_count()||p.planned_count()!=quint32(!p.remove()))return;
+    const bool compare=p.explicitly_compare_direct_boolean();const bool previous=p.previous_observation_request_id()!=0;
+    const auto generation=generation_;
+    auto validValues=[](const auto &values){return values.size()<=128&&std::all_of(values.begin(),values.end(),[](int n){return n>=DIRECT_BOOLEAN_TRUE&&n<=DIRECT_BOOLEAN_OTHER_HIDDEN;});};
+    if(compare){
+        if((p.target()!=CONFIG_DRAFT_PULL_REBASE&&p.target()!=CONFIG_DRAFT_SIGNING)||!p.observation_request_id()||
+           !validValues(p.current_boolean_values())||!validValues(p.previous_boolean_values())||p.current_boolean_values_size()!=static_cast<int>(p.current_count())||
+           std::count(p.current_boolean_values().begin(),p.current_boolean_values().end(),DIRECT_BOOLEAN_EMPTY)!=static_cast<int>(p.current_empty_count())||
+           (!previous&&(p.observation_changed()||p.previous_boolean_values_size()))){offline(tr("直接布尔配置观察不一致，请重新打开仓库。"));return;}
+    }else if(p.observation_request_id()||previous||p.observation_changed()||p.current_boolean_values_size()||p.previous_boolean_values_size()){
+        offline(tr("未请求的配置值观察；请重新打开仓库。"));return;
+    }
     QDialog dialog(this);dialog.setWindowTitle(tr("本地配置草稿复核"));dialog.setObjectName("configDraftResult");auto *v=new QVBoxLayout(&dialog);
     const QStringList labels={"?", "pull.rebase", "user.name", "user.email", "commit.gpgsign", "alias"};
     const auto kind=int(p.target());if(kind<=0||kind>=labels.size())return;
-    v->addWidget(plain(tr("目标：%1 · 直接本地配置\n核对时记录 %2 条（空值 %3 条），拟议记录 %4 条。值未披露。未展开 include %5 条。")
-        .arg(labels[kind]).arg(p.current_count()).arg(p.current_empty_count()).arg(p.planned_count()).arg(p.include_count())));
-    auto *table=configScopeTable(&dialog,tr("%1 条（空值 %2 条；值已隐藏）").arg(p.current_count()).arg(p.current_empty_count()),
+    v->addWidget(plain(tr("目标：%1 · 直接本地配置\n核对时记录 %2 条（空值 %3 条），拟议记录 %4 条。%6 未展开 include %5 条。")
+        .arg(labels[kind]).arg(p.current_count()).arg(p.current_empty_count()).arg(p.planned_count()).arg(p.include_count()).arg(compare?tr("仅已明确请求的字面布尔值见下方。"):tr("值未披露。"))));
+    auto *table=configScopeTable(&dialog,(compare?tr("%1 条（空值 %2 条；字面布尔值见对照）"):tr("%1 条（空值 %2 条；值已隐藏）")).arg(p.current_count()).arg(p.current_empty_count()),
         tr("草稿：%1 → %2 条；未保存").arg(p.current_count()).arg(p.planned_count()));
     v->addWidget(table,1);
     if(p.remove())v->addWidget(plain(tr("移除覆盖草稿：若未来执行，直接本地记录拟为零。实际继承值及来源未读取；不能确定移除后的生效值。")));
@@ -306,9 +323,21 @@ void MainWindow::showConfigDraft(const gitdock::v1::ConfigDraftPreview &p){
         if(p.alias_cycle_possible())v->addWidget(plain(tr("检测到可能的别名循环；不得自动展开或试跑。")));
         if(p.alias_expansion_unknown())v->addWidget(plain(tr("存在未知、含引号、多值或未展开配置，不能确定完整别名展开。")));
     }
+    if(compare){
+        auto *state=plain(previous?(p.observation_changed()?tr("配置文件外部变化：已停止保存；原观察失效。请比较当前观察与原草稿。"):tr("重新观察：配置文件身份及内容与上次观察一致。仍未保存。")):tr("已观察直接本地字面布尔值；未读取有效继承值，保存未开放。"));state->setObjectName("draftConfigCompareState");v->addWidget(state);
+        auto *compareTable=new QTableWidget(3,2,&dialog);compareTable->setObjectName("draftConfigBooleanComparison");compareTable->setHorizontalHeaderLabels({tr("对照时间 / 范围"),tr("直接值（按观察顺序）")});compareTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);compareTable->setEditTriggers(QAbstractItemView::NoEditTriggers);compareTable->setWordWrap(true);
+        auto values=[&](const auto &list){QStringList out;for(const auto n:list){switch(n){case DIRECT_BOOLEAN_TRUE:out<<QStringLiteral("true");break;case DIRECT_BOOLEAN_FALSE:out<<QStringLiteral("false");break;case DIRECT_BOOLEAN_EMPTY:out<<tr("空值");break;case DIRECT_BOOLEAN_OTHER_HIDDEN:out<<tr("其他（已隐藏）");break;default:break;}}return out.isEmpty()?tr("未设置"):out.join(QStringLiteral(" / "));};
+        const QStringList rowNames={tr("上次直接观察"),tr("当前直接观察"),tr("拟议本地草稿")};
+        const QStringList rowValues={previous?values(p.previous_boolean_values()):tr("尚无"),values(p.current_boolean_values()),p.remove()?tr("移除本地覆盖（拟议）"):text(query.candidate())};
+        for(int i=0;i<3;++i){compareTable->setItem(i,0,new QTableWidgetItem(rowNames[i]));auto *item=new QTableWidgetItem(rowValues[i]);item->setToolTip(rowValues[i]);compareTable->setItem(i,1,item);}v->addWidget(compareTable,1);
+    }
     v->addWidget(plain(tr("当前是只读草稿，不是保存结果、写入权限或当前生效值。即使统计相同也不代表配置值未改变；重新核对可读取新快照。")));
-    auto *actions=new QHBoxLayout;v->addLayout(actions);actions->addStretch();
+    auto *actions=new QHBoxLayout;v->addLayout(actions);actions->addStretch();bool compareAgain=false;
+    if(compare){auto *again=new QPushButton(tr("重新观察并比较（只读）"));again->setObjectName("draftConfigCompareAgain");actions->addWidget(again);connect(again,&QPushButton::clicked,&dialog,[&]{compareAgain=true;dialog.accept();});}
     auto *close=new QPushButton(tr("关闭（不保存）"));close->setObjectName("draftConfigResultClose");actions->addWidget(close);
     auto *save=new QPushButton(tr("保存配置（未开放）"));save->setObjectName("draftConfigSaveBlocked");save->setEnabled(false);actions->addWidget(save);
-    connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.resize(950,510);dialog.exec();
+    connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(950,compare?700:510);
+    if(dialog.exec()==QDialog::Accepted&&compareAgain&&hasRepo_&&!active_&&generation_==generation&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
+        Request r;*r.mutable_config_draft()=query;r.mutable_config_draft()->set_previous_observation_request_id(p.observation_request_id());queue({Kind::ConfigDraft,std::move(r)});
+    }
 }

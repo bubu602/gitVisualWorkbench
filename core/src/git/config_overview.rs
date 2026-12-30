@@ -1,7 +1,7 @@
 //! Direct config observations: no includes, no effective config, no value disclosure.
 use super::*;
 use crate::pb::{LocalConfigQuery,LocalConfigOverview,RemoteConfigOverview,RemoteConfigRow};
-use crate::worktree_capture::LocalConfigObservation;
+use crate::worktree_capture::{LocalConfigObservation,ObservationSeal};
 use std::collections::BTreeMap;
 
 pub(super) fn is_include(key:&[u8])->bool{
@@ -70,6 +70,11 @@ pub(super) fn direct_context(ctx:&Context,tree_id:&str)->Result<()>{
     if !md.file_type().is_dir()||expected.canonicalize().map_err(|_|stale())?!=expected{return Err(stale());}
     Ok(())
 }
+// A private equality seal, never serialized or stored in user-visible receipts.
+pub(super) struct ConfigDraftObservation {
+    id:u64,tree:String,target:i32,remove:bool,candidate:String,
+    seal:(u64,ObservationSeal),values:Vec<i32>,
+}
 pub(super) struct LiveRemotePrepared{
     config:LocalConfigObservation,target:crate::owned_remote::LiveTarget,
     challenge:[u8;32],name:String,tree:String,
@@ -82,6 +87,7 @@ pub(super) struct LivePublicationPlan{offer:Arc<LivePublicationOffer>,plan:crate
 pub(super) struct OrdinaryPublicationPlan{offer:Arc<LivePublicationOffer>,plan:crate::pb::OrdinaryTrackingPublication}
 pub(super) struct ControlledImportPlan{offer:Arc<LivePublicationOffer>,plan:crate::pb::ControlledImportPublication}
 impl Context{
+    pub fn discard_config_draft_observation(&mut self){self.config_draft_observation=None;}
     pub fn discard_import_offer(&mut self){self.import_offer=None;}
     pub fn discard_import_plan(&mut self){self.import_plan=None;}
     pub fn discard_ordinary_offer(&mut self){self.ordinary_offer=None;}
@@ -151,6 +157,9 @@ pub(super) fn ordinary_profile(raw:&[u8],name:&str,workspace:&str,format:&str)->
 }
 impl Git{
     pub(super) async fn direct_config_records(&self,ctx:&Context,q:&LocalConfigQuery,cancel:&Cancel)->Result<Vec<u8>>{
+        Box::pin(self.direct_config_records_observed(ctx,q,cancel)).await.map(|(records,_)|records)
+    }
+    async fn direct_config_records_observed(&self,ctx:&Context,q:&LocalConfigQuery,cancel:&Cancel)->Result<(Vec<u8>,(u64,ObservationSeal))>{
         direct_context(ctx,&q.tree_id)?;
         let git_dir=PathBuf::from(&ctx.repo.git_dir);let common=PathBuf::from(&ctx.repo.common_dir);
         let worker=cancel.clone();
@@ -165,10 +174,10 @@ impl Git{
         let (code,records)=self.run_child(command,Some(source.to_vec()),cancel.clone(),Duration::from_secs(15),true,None,limit).await?;
         if code!=Some(0){return Err(unsupported());}
         let worker=cancel.clone();
-        tokio::task::spawn_blocking(move||observed.recheck(&worker)).await.map_err(|_|failed())??;
+        let seal=tokio::task::spawn_blocking(move||{observed.recheck(&worker)?;Ok::<_,Failure>(observed.seal())}).await.map_err(|_|failed())??;
         direct_context(ctx,&q.tree_id)?;
         if *cancel.borrow(){return Err(canceled());}
-        Ok(records)
+        Ok((records,seal))
     }
     pub async fn live_remote_prepare(&self,ctx:&mut Context,q:&crate::pb::LiveRemotePrepare,cancel:Cancel)->Result<crate::pb::LiveRemotePlan>{
         ctx.discard_live_remote();
@@ -531,8 +540,14 @@ impl Git{
         out.planned_push_count=match q.operation{2=>1,3|4=>0,_=>out.direct_push_count};
         Ok(out)
     }
-    pub async fn config_draft(&self,ctx:&Context,q:&crate::pb::ConfigDraftQuery,cancel:Cancel)->Result<crate::pb::ConfigDraftPreview>{
-        use crate::pb::ConfigDraftPreview;
+    pub async fn config_draft(&self,ctx:&mut Context,q:&crate::pb::ConfigDraftQuery,id:u64,cancel:Cancel)->Result<crate::pb::ConfigDraftPreview>{
+        use crate::pb::{ConfigDraftPreview,DirectBooleanValue};
+        if q.explicitly_compare_direct_boolean&&(!matches!(q.target,1|4)||id==0)||!q.explicitly_compare_direct_boolean&&q.previous_observation_request_id!=0{return Err(invalid());}
+        let previous=ctx.config_draft_observation.take();
+        let previous=if q.previous_observation_request_id!=0{
+            Some(previous.filter(|p|p.id==q.previous_observation_request_id&&p.tree==q.tree_id&&p.target==q.target&&p.remove==q.remove&&p.candidate==q.candidate)
+                .ok_or_else(||failure(ErrorCode::StaleContext,"原配置观察或草稿范围已失效；请重新核对"))?)
+        }else{None};
         let key=match q.target{
             1=>"pull.rebase".into(),2=>"user.name".into(),3=>"user.email".into(),4=>"commit.gpgsign".into(),
             5=>{
@@ -553,12 +568,18 @@ impl Git{
                 if local.is_empty()||domain.is_empty()||domain.contains('@')||candidate.chars().any(char::is_whitespace){return Err(invalid());}
             }
         }
-        let raw=self.direct_config_records(ctx,&LocalConfigQuery{tree_id:q.tree_id.clone()},&cancel).await?;
+        let (raw,seal)=Box::pin(self.direct_config_records_observed(ctx,&LocalConfigQuery{tree_id:q.tree_id.clone()},&cancel)).await?;
         let entries=records(&raw)?;
         let mut out=ConfigDraftPreview{tree_id:q.tree_id.clone(),target:q.target,remove:q.remove,planned_count:u32::from(!q.remove),..Default::default()};
         let mut aliases=BTreeMap::<Vec<u8>,Vec<&[u8]>>::new();
         for (k,v) in entries {
-            if k==key.as_bytes(){out.current_count+=1;if v.is_empty(){out.current_empty_count+=1;}}
+            if k==key.as_bytes(){
+                out.current_count+=1;if v.is_empty(){out.current_empty_count+=1;}
+                if q.explicitly_compare_direct_boolean{
+                    if out.current_boolean_values.len()>=128{return Err(limited());}
+                    out.current_boolean_values.push(match v {b"true"=>DirectBooleanValue::DirectBooleanTrue,b"false"=>DirectBooleanValue::DirectBooleanFalse,b""=>DirectBooleanValue::DirectBooleanEmpty,_=>DirectBooleanValue::DirectBooleanOtherHidden} as i32);
+                }
+            }
             if is_include(k){out.include_count+=1;}
             if q.target==5 {
                 if let Some(n)=k.strip_prefix(b"alias."){aliases.entry(n.to_vec()).or_default().push(v);}
@@ -585,6 +606,11 @@ impl Git{
                     break;
                 }
             }
+        }
+        if q.explicitly_compare_direct_boolean {
+            out.explicitly_compare_direct_boolean=true;out.observation_request_id=id;out.previous_observation_request_id=q.previous_observation_request_id;
+            if let Some(prior)=previous{out.observation_changed=prior.seal!=seal;out.previous_boolean_values=prior.values.clone();}
+            ctx.config_draft_observation=Some(Arc::new(ConfigDraftObservation{id,tree:q.tree_id.clone(),target:q.target,remove:q.remove,candidate:q.candidate.clone(),seal,values:out.current_boolean_values.clone()}));
         }
         Ok(out)
     }

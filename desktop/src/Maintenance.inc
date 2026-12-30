@@ -1,3 +1,4 @@
+#include <QPointer>
 // GD-125: one captured statistics result, presentation-only unit changes.
 void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space){
     QDialog dialog(this);dialog.setWindowTitle(tr("对象空间统计（只读）"));dialog.resize(980,620);
@@ -459,6 +460,7 @@ void MainWindow::showMaintenanceGcPlan(const gitdock::v1::MaintenanceGcPlan &pla
 }
 // GD-134: legacy capability observation and honest missing-history state.
 void MainWindow::showMaintenanceRedundant(const gitdock::v1::MaintenanceRedundant &data){
+    const auto generation=generation_;const auto tree=repo_.tree_id();
     QDialog dialog(this);dialog.setWindowTitle(tr("冗余包分析（组件诊断）"));dialog.resize(850,460);
     auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-134"),"section"));
     auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,3);auto *l=column(left);
@@ -466,16 +468,17 @@ void MainWindow::showMaintenanceRedundant(const gitdock::v1::MaintenanceRedundan
     history->setObjectName("maintenanceRedundantHistory");l->addWidget(history);
     l->addWidget(label(tr("保留已有记录，不推断包冗余，不直接删除包。建议进入只读回收预检。")));l->addStretch();
     auto *right=new QWidget;body->addWidget(right,2);auto *r=column(right);
-    r->addWidget(label(tr("调用信息"),"section"));r->addWidget(label(tr("Git 版本：%1").arg(qs(data.git_version()))));
+    r->addWidget(label(tr("调用信息"),"section"));auto *version=label(tr("Git 版本：%1").arg(qs(data.git_version())));version->setTextFormat(Qt::PlainText);r->addWidget(version);
     auto *capability=label(!data.capability_checked()?tr("未检测"):data.builtin_present()?tr("旧版组件已在本机 Git 内建命令清单中检测到；不执行。"):tr("未在本机 Git 内建命令清单中检测到；不执行。"));
     capability->setObjectName("maintenanceRedundantCapability");r->addWidget(capability);
     r->addWidget(label(tr("组件关系：pack-redundant → gc（建议入口，不执行）")));
     auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *plan=button(tr("查看回收计划"));plan->setObjectName("maintenanceRedundantPlan");
-    auto *logs=button(tr("操作日志（未采集）"));logs->setEnabled(false);actions->addWidget(close);actions->addWidget(logs);actions->addWidget(plan);
-    connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(plan,&QPushButton::clicked,&dialog,&QDialog::accept);
-    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==data.tree_id()&&pages_->currentWidget()==historyPage_){
-        gitdock::v1::Request q;q.mutable_maintenance_gc_plan()->set_tree_id(data.tree_id());queue({Kind::MaintenanceGcPlan,std::move(q)});
-    }
+    auto *logs=button(tr("操作日志（只读记录）"));logs->setObjectName("maintenanceRedundantLogs");
+    QPointer<QPushButton> ledger=findChild<QPushButton*>("taskAuditButton");logs->setEnabled(ledger&&hasRepo_&&tree==data.tree_id());actions->addWidget(close);actions->addWidget(logs);actions->addWidget(plan);
+    int choice=0;connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(plan,&QPushButton::clicked,&dialog,[&]{choice=1;dialog.accept();});connect(logs,&QPushButton::clicked,&dialog,[&]{choice=2;dialog.accept();});
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=generation||repo_.tree_id()!=tree||tree!=data.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    if(choice==2&&ledger){ledger->click();return;}
+    if(choice==1){gitdock::v1::Request q;q.mutable_maintenance_gc_plan()->set_tree_id(data.tree_id());queue({Kind::MaintenanceGcPlan,std::move(q)});}
 }
 
 // GD-126: cutoff frozen by core, old rows invalidated locally on input change.

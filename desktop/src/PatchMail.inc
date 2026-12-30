@@ -46,6 +46,7 @@ void MainWindow::queryPatchInput(int mode,const gitdock::v1::PatchInputQuery *in
     }
     const bool emptyAllowed=mode==gitdock::v1::PATCH_ID_INPUT||mode==gitdock::v1::PATCH_TRAILERS||mode==gitdock::v1::PATCH_STRIPSPACE;
     if((bytes.isEmpty()&&!emptyAllowed)||bytes.size()>384*1024||!hasRepo_||active_||gen!=generation_||tree!=repo_.tree_id()||pages_->currentWidget()!=historyPage_){setStatus(tr("输入为空、超预算或仓库上下文已变化。"));return;}
+    if((mode==gitdock::v1::PATCH_APPLY_CHECK||mode==gitdock::v1::PATCH_MAIL_IMPORT_CHECK)&&fixed!=(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_)){setStatus(tr("固定目标已变化，请重新选择补丁并检查。"));return;}
     gitdock::v1::Request r;auto *q=r.mutable_patch_input();q->set_tree_id(tree);q->set_mode(static_cast<gitdock::v1::PatchInputMode>(mode));q->set_input(bytes.constData(),bytes.size());q->set_strip_comments(strip);
     if(mode==gitdock::v1::PATCH_APPLY_CHECK||mode==gitdock::v1::PATCH_MAIL_IMPORT_CHECK)q->set_oid(utf8(fixed));queue({Kind::PatchInput,std::move(r)});
 }
@@ -344,12 +345,38 @@ void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitd
         }
         if(!valid){offline(tr("补丁标识或附加字段结果不一致"));return;}
     }
+    const bool apply=q.mode()==gitdock::v1::PATCH_APPLY_CHECK;
+    if(!apply&&r.has_apply_check()){offline(tr("非补丁检查响应包含异常检查证据"));return;}
+    if(apply){
+        using namespace gitdock::v1;
+        if(qs(q.oid())!=(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_)){setStatus(tr("固定目标已变化，旧预检未展示。请重新检查当前输入。"));return;}
+        bool valid=r.files().empty()&&r.preview_text().empty()&&r.ephemeral_tree_oid().empty()&&!r.has_mail_parse()&&!r.has_split_publication();
+        if(r.rows_size()==0)valid=valid&&r.status()=="empty_patch"&&!r.applicable()&&!r.has_apply_check();
+        else valid=valid&&r.has_apply_check()&&r.apply_check().private_index_unchanged()&&
+            r.applicable()==(r.apply_check().native_exit_code()==0)&&r.status()==(r.applicable()?"applicable":"rejected")&&
+            r.apply_check().native_exit_code()>=0&&r.apply_check().native_exit_code()<=255;
+        auto diagnosticPathSafe=[](const QByteArray &path){return !path.isEmpty()&&std::all_of(path.begin(),path.end(),[](unsigned char c){return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||QByteArray("._-/ ").contains(char(c));});};
+        QHash<QByteArray,int> paths;bool allDiagnosticPathsSafe=true;for(const auto &row:r.rows()){const auto path=QByteArray::fromStdString(row.path_key());if(++paths[path]>1||!diagnosticPathSafe(path))allDiagnosticPathsSafe=false;}
+        for(const auto &row:r.rows()){
+            const auto path=QByteArray::fromStdString(row.path_key());const auto state=row.observation();
+            bool pathSafe=!path.isEmpty()&&path.size()<=4096&&!path.contains('\0');
+            for(const auto &part:path.split('/'))if(part.isEmpty()||part=="."||part=="..")pathSafe=false;
+            if(!pathSafe||row.checked()!=r.applicable()||(r.applicable()!=(state==PATCH_APPLY_PASSED))||
+                (state!=PATCH_APPLY_UNLOCATED&&state!=PATCH_APPLY_PASSED&&state!=PATCH_APPLY_CONTEXT_FAILED&&state!=PATCH_APPLY_FILE_FAILED&&state!=PATCH_APPLY_TARGET_MISSING&&state!=PATCH_APPLY_TARGET_OCCUPIED)||
+                (state==PATCH_APPLY_CONTEXT_FAILED?(row.failed_old_lines_size()<1||row.failed_old_lines_size()>64):row.failed_old_lines_size()!=0)){valid=false;break;}
+            if(state!=PATCH_APPLY_UNLOCATED&&state!=PATCH_APPLY_PASSED){
+                if(!allDiagnosticPathsSafe||paths.value(path)!=1){valid=false;break;}
+            }
+            for(int i=1;i<row.failed_old_lines_size();++i)if(row.failed_old_lines(i-1)>=row.failed_old_lines(i)){valid=false;break;}
+        }
+        if(!valid){offline(tr("补丁检查结果或失败位置不一致，请重新检查"));return;}
+    }
     const bool mail=q.mode()==gitdock::v1::PATCH_MAIL_PARSE,split=q.mode()==gitdock::v1::PATCH_MAIL_SPLIT;
     if(split&&(r.status()!="split"||!exactSplitFiles(r.files())||!r.rows().empty()||r.applicable()||!r.preview_text().empty()||!r.ephemeral_tree_oid().empty())){offline(tr("邮件拆分候选清单不一致，未公布文件。"));return;}
     if((mail&&!exactMailParseResult(r,bytes.size()))||(!mail&&r.has_mail_parse())){offline(tr("邮件提取诊断响应不一致；不公布文件。"));return;}
     const bool partial=mail&&r.mail_parse().partial();
     auto statusText=[this](const std::string &s){if(s=="applicable")return tr("固定索引检查通过");if(s=="rejected")return tr("检查未通过");if(s=="not_computable")return tr("不可计算：没有有效差异");if(s=="no_trailers")return tr("未发现有效附加字段");if(s=="empty_normalized")return tr("清理后为空");if(s=="empty_patch"||s=="empty")return tr("没有有效内容");if(s=="parsed")return tr("解析完成");if(s=="parsed_partial")return tr("仅恢复可解析部分，未完整核验");if(s=="partial_unverified")return tr("部分候选 · 不可交付");if(s=="split")return tr("拆分完成");if(s=="private_preview_complete")return tr("私有索引预演完成");if(s=="paused_private_preview")return tr("预演暂停");if(s=="ready")return tr("预览完成");if(s=="no_patch")return tr("无补丁内容（封面或说明）");if(s=="applied_private_index")return tr("已应用至私有索引");if(s=="pending")return tr("待处理");if(s=="parse_failed")return tr("邮件解析失败");if(s=="unsupported_patch")return tr("不支持二进制或特殊文件");return qs(s);};
-    const auto gen=generation_;bool adjustStrip=false,splitSave=false;
+    const auto gen=generation_;bool adjustStrip=false,splitSave=false,recheckApply=false;
     QDialog d(this);d.resize(950,580);d.setWindowTitle(tr("补丁 / 邮件只读预览"));auto *l=column(&d);auto *finding=label(tr("输入摘要：%1\n结果：%2。未将补丁应用到源仓库，未发送或上传。").arg(QString::fromLatin1(hash),statusText(r.status())));finding->setObjectName("patchInputFinding");l->addWidget(finding);
     if(mail){const auto &m=r.mail_parse();using namespace gitdock::v1;
         QString reason=tr("原生 mailinfo 提取成功；未验证整棵 MIME 结构、声明字符集或签名。");
@@ -371,10 +398,25 @@ void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitd
         auto *diagnostic=label(reason);diagnostic->setObjectName("patchMailParseStatus");diagnostic->setTextFormat(Qt::PlainText);l->addWidget(diagnostic);
         auto *recognized=label(tr("实际识别作者：%1\n实际识别主题：%2").arg(qs(m.recognized_author()),qs(m.recognized_subject())));recognized->setObjectName("patchMailParseRecognized");recognized->setTextFormat(Qt::PlainText);l->addWidget(recognized);
     }
-    if(q.mode()==gitdock::v1::PATCH_APPLY_CHECK){
-        l->addWidget(label(r.applicable()?tr("固定提交的私有索引检查通过；不构成实时工作区应用权限。"):tr("无法安全应用于固定提交；可能为上下文、路径或格式差异。未逐块证明失败原因。")));
-        auto *t=new QTableWidget(r.rows_size(),4,&d);t->setHorizontalHeaderLabels({tr("文件"),tr("新增"),tr("删除"),tr("检查状态")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
-        for(int i=0;i<r.rows_size();++i){const auto &row=r.rows(i);t->setItem(i,0,new QTableWidgetItem(qs(row.display_path())));t->setItem(i,1,new QTableWidgetItem(QString::number(row.added())));t->setItem(i,2,new QTableWidgetItem(QString::number(row.deleted())));t->setItem(i,3,new QTableWidgetItem(row.checked()?tr("通过整体检查"):tr("未通过整体检查")));}l->addWidget(t);
+    if(apply){
+        using namespace gitdock::v1;
+        auto *target=label(tr("固定目标提交：%1\n实际检查层：隔离私有索引；未读取或改变真实工作区／索引。").arg(qs(q.oid())),"info");target->setObjectName("patchApplyFixedTarget");l->addWidget(target);
+        auto *reason=label(r.applicable()?tr("固定提交的私有索引检查通过；不构成实时工作区应用权限。"):r.rows_size()==0?tr("没有有效补丁路径，未执行应用检查。"):tr("整体检查未通过。仅标出 Git 实际报告且与已核验路径对应的失败旧块起点；未定位项不能视为通过。"),"info");reason->setObjectName("patchApplyFinding");l->addWidget(reason);
+        auto *t=new QTableWidget(r.rows_size(),4,&d);t->setObjectName("patchApplyRows");t->setHorizontalHeaderLabels({tr("文件"),tr("新增"),tr("删除"),tr("检查状态 / 失败块")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);t->horizontalHeader()->setStretchLastSection(true);
+        for(int i=0;i<r.rows_size();++i){const auto &row=r.rows(i);QString state;
+            switch(row.observation()){
+            case PATCH_APPLY_PASSED:state=tr("通过整体检查");break;
+            case PATCH_APPLY_CONTEXT_FAILED:{QStringList lines;for(const auto n:row.failed_old_lines())lines<<QString::number(n);state=tr("上下文不匹配 · Git 失败旧块起点：%1").arg(lines.join(", "));break;}
+            case PATCH_APPLY_FILE_FAILED:state=tr("Git 报告文件不能应用；块未定位");break;
+            case PATCH_APPLY_TARGET_MISSING:state=tr("固定索引不存在目标文件；块未定位");break;
+            case PATCH_APPLY_TARGET_OCCUPIED:state=tr("固定索引已存在目标文件；块未定位");break;
+            default:state=tr("整体失败，未定位该项；未确认通过");break;
+            }
+            t->setItem(i,0,new QTableWidgetItem(qs(row.display_path())));t->setItem(i,1,new QTableWidgetItem(QString::number(row.added())));t->setItem(i,2,new QTableWidgetItem(QString::number(row.deleted())));auto *finding=new QTableWidgetItem(state);finding->setToolTip(state);if(row.observation()==PATCH_APPLY_CONTEXT_FAILED||row.observation()==PATCH_APPLY_FILE_FAILED||row.observation()==PATCH_APPLY_TARGET_MISSING||row.observation()==PATCH_APPLY_TARGET_OCCUPIED)finding->setForeground(Qt::red);t->setItem(i,3,finding);
+        }l->addWidget(t,1);
+        if(r.has_apply_check()){auto *ev=label(tr("原生 Git 退出码：%1；隔离索引已逐字节回读不变。").arg(r.apply_check().native_exit_code()));ev->setObjectName("patchApplyNativeEvidence");l->addWidget(ev);}
+        auto *applyNow=blocked(tr("直接应用（未开放）"));applyNow->setObjectName("patchApplyExecuteBlocked");l->addWidget(applyNow);
+        auto *again=button(tr("重新选择补丁并检查"));again->setObjectName("patchApplyRecheck");connect(again,&QPushButton::clicked,&d,[&]{recheckApply=true;d.accept();});l->addWidget(again);
     }else if(r.files_size()||mail||q.mode()==gitdock::v1::PATCH_MAIL_IMPORT_CHECK){
         if(!r.ephemeral_tree_oid().empty())l->addWidget(label(tr("私有索引生成临时树：%1；不是持久化提交或源仓库状态。").arg(qs(r.ephemeral_tree_oid()))));
         auto *t=new QTableWidget(r.files_size(),5,&d);t->setHorizontalHeaderLabels({tr("文件"),tr("主题"),tr("作者"),tr("字节"),tr("状态")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);for(int i=0;i<r.files_size();++i){const auto &f=r.files(i);t->setItem(i,0,new QTableWidgetItem(qs(f.name())));t->setItem(i,1,new QTableWidgetItem(qs(f.subject())));t->setItem(i,2,new QTableWidgetItem(qs(f.author())));t->setItem(i,3,new QTableWidgetItem(QString::number(f.data().size())));t->setItem(i,4,new QTableWidgetItem(statusText(f.status())));}if(mail)t->setObjectName("patchMailParseRows");if(split){t->setObjectName("patchMailSplitRows");for(int i=0;i<t->rowCount();++i)t->item(i,4)->setText(tr("候选 · 未另存"));}l->addWidget(t);
@@ -393,6 +435,7 @@ void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitd
         connect(copy,&QPushButton::clicked,&d,[value=qs(r.preview_text())]{QApplication::clipboard()->setText(value);});l->addWidget(copy);if(!copy->isEnabled())l->addWidget(label(tr("结果为空，不覆盖原文。")));
     }
     auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);d.exec();
+    if(recheckApply&&apply&&hasRepo_&&!active_&&gen==generation_&&q.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_)queryPatchInput(gitdock::v1::PATCH_APPLY_CHECK);
     if(splitSave&&split&&hasRepo_&&!active_&&gen==generation_&&q.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_)saveSplitMailFiles(q,r);
     if(adjustStrip&&stripspace&&hasRepo_&&!active_&&gen==generation_&&q.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_)queryPatchInput(gitdock::v1::PATCH_STRIPSPACE,&q);
 }

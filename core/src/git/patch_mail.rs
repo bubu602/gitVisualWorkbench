@@ -2,7 +2,7 @@
 //! fresh private leases. Input byte payloads are explicitly selected by the UI;
 //! never interpret caller paths, execute send-email/imap-send/am, or network.
 use super::*;
-use crate::pb::{PatchExportQuery,PatchExportResult,PatchMailFile,PatchInputQuery,PatchInputResult,PatchInputMode,PatchApplyRow,PatchReceiverState,PatchSplitOutputState,PatchSplitOutputMember,PatchSplitPublication,MailParseDiagnostic,MailTransferCheck as Transfer,MailParseReason as Reason};
+use crate::pb::{PatchExportQuery,PatchExportResult,PatchMailFile,PatchInputQuery,PatchInputResult,PatchInputMode,PatchApplyRow,PatchApplyObservation,PatchApplyCheckEvidence,PatchReceiverState,PatchSplitOutputState,PatchSplitOutputMember,PatchSplitPublication,MailParseDiagnostic,MailTransferCheck as Transfer,MailParseReason as Reason};
 use sha2::{Digest,Sha256};
 const BYTES:usize=384*1024;
 const FILES:usize=9;
@@ -105,6 +105,66 @@ fn ordinary_text_patch(raw:&[u8])->bool{
         }
         if let Some(v)=row.strip_prefix(b"index "){let fields=v.split(|b|b.is_ascii_whitespace()).filter(|f|!f.is_empty()).collect::<Vec<_>>();if fields.len()>1&&!matches!(fields[1],b"100644"|b"100755"){return false;}}
     }true
+}
+// A native nonverbose failure can identify an old hunk start and path.
+// Never publish raw stderr or guess which path passed when the entire
+// check failed. Require every diagnostic line to be a recognized exact
+// record for the unique native numstat paths. Unsupported quoting, control
+// bytes, duplicate paths or unexpected diagnostics leave all unlocated.
+fn diagnostic_patch_scope(raw:&[u8])->bool{
+    // Native numstat may report only the destination of a rename. Refuse
+    // location attribution if *any* declared path header could contain
+    // quoting/escaped newline/control bytes in the native failure stream.
+    // Harmless unusual paths still receive the aggregate check.
+    let mut saw_git_header=false;
+    for row in raw.split(|b|*b==b'\n'){
+        let row=row.strip_suffix(b"\r").unwrap_or(row);
+        for prefix in [b"diff --git ".as_slice(),b"--- ",b"+++ ",b"rename from ",b"rename to ",b"copy from ",b"copy to "]{
+            if let Some(path)=row.strip_prefix(prefix){
+                saw_git_header|=prefix==b"diff --git ";
+                let path=path.strip_suffix(b"\t").unwrap_or(path);
+                if path.is_empty()||!path.iter().all(|b|b.is_ascii_alphanumeric()||b"._-/ ".contains(b)){return false;}
+                break;
+            }
+        }
+    }
+    saw_git_header
+}
+fn classify_apply_failure(rows:&mut [PatchApplyRow],stderr:&[u8]){
+    use PatchApplyObservation as Obs;
+    if rows.is_empty()||stderr.is_empty(){return;}
+    let safe=|p:&[u8]|super::content_search::valid_path(p)&&p.iter().all(|b|b.is_ascii_alphanumeric()||b"._-/ ".contains(b));
+    let mut paths=std::collections::HashMap::new();
+    for (i,r) in rows.iter().enumerate(){if !safe(&r.path_key)||paths.insert(r.path_key.as_slice(),i).is_some(){return;}}
+    let mut located=vec![Obs::PatchApplyUnlocated;rows.len()];let mut old_lines=vec![Vec::<u32>::new();rows.len()];
+    for line in stderr.split(|b|*b==b'\n').filter(|v|!v.is_empty()){
+        let line=line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(failed)=line.strip_prefix(b"error: patch failed: "){
+            let Some(colon)=failed.iter().rposition(|b|*b==b':')else{return;};
+            let Some(&i)=paths.get(&failed[..colon])else{return;};
+            let n=&failed[colon+1..];
+            if n.is_empty()||!n.iter().all(|b|b.is_ascii_digit()){return;}
+            let Some(n)=std::str::from_utf8(n).ok().and_then(|v|v.parse::<u32>().ok())else{return;};
+            if old_lines[i].len()>=64||old_lines[i].contains(&n){return;}old_lines[i].push(n);
+        }else{
+            let Some(error)=line.strip_prefix(b"error: ")else{return;};
+            let (path,state)=if let Some(path)=error.strip_suffix(b": patch does not apply"){(path,Obs::PatchApplyFileFailed)}
+                else if let Some(path)=error.strip_suffix(b": does not exist in index"){(path,Obs::PatchApplyTargetMissing)}
+                else if let Some(path)=error.strip_suffix(b": already exists in index"){(path,Obs::PatchApplyTargetOccupied)}
+                else{return;};
+            let Some(&i)=paths.get(path)else{return;};
+            if located[i]!=Obs::PatchApplyUnlocated&&located[i]!=state{return;}located[i]=state;
+        }
+    }
+    // No hunk location without Git's corresponding exact path failure.
+    for i in 0..rows.len(){if !old_lines[i].is_empty()&&located[i]!=Obs::PatchApplyFileFailed{return;}}
+    // Release the map of borrowed path slices before mutating row results.
+    drop(paths);
+    for ((row,state),mut lines) in rows.iter_mut().zip(located).zip(old_lines){
+        lines.sort_unstable();
+        row.observation=(if !lines.is_empty(){Obs::PatchApplyContextFailed}else{state}) as i32;
+        row.failed_old_lines=lines;
+    }
 }
 impl Git{
     async fn mail_call(&self,dir:&Path,args:&[&str],input:Option<Vec<u8>>,c:&Cancel,cap:usize)->Result<(Option<i32>,Vec<u8>)>{
@@ -330,15 +390,37 @@ impl Git{
         let mut result=PatchInputResult{tree_id:q.tree_id.clone(),mode:q.mode,oid:q.oid.clone(),input_digest:digest(&q.input),..Default::default()};
         match mode{
             PatchInputMode::PatchApplyCheck=>{
+                use PatchApplyObservation as Obs;
                 if !ordinary_text_patch(&q.input){return Err(failure(ErrorCode::Unsupported,"二进制或特殊文件模式补丁暂不提供应用检查"));}
                 if !is_oid(&q.oid,ctx.oid_len)||line(&self.query(dir,&["cat-file","-t",&q.oid],&c).await?)?!="commit"{return Err(invalid());}
-                // Index belongs to the private bare repository; no live worktree is used.
-                let (code,_)=self.mail_call(dir,&["read-tree",&q.oid],None,&c,256).await?;if code!=Some(0){return Err(failed());}
+                let (code,commit)=self.mail_call(dir,&["cat-file","commit",&q.oid],None,&c,BYTES).await?;
+                if code!=Some(0){return Err(failed());}
+                let (code,id)=self.mail_call(dir,&["hash-object","-t","commit","--stdin"],Some(commit),&c,256).await?;
+                if code!=Some(0)||line(&id)?!=q.oid{return Err(failed());}
                 let (code,raw)=self.mail_call(dir,&["apply","--numstat","-z","--allow-empty","-"],Some(q.input.clone()),&c,OUTPUT_LIMIT).await?;
                 if code!=Some(0){return Err(failure(ErrorCode::InvalidRequest,"补丁格式无效或路径无法解析"));}
-                let files=parse_stats(&raw)?;for f in files{result.rows.push(PatchApplyRow{path_key:f.path_key,display_path:f.display_path,added:f.added,deleted:f.deleted,binary:f.binary,checked:false});}
+                let files=parse_stats(&raw)?;
+                for f in files{
+                    if !super::content_search::valid_path(&f.path_key){return Err(invalid());}
+                    result.rows.push(PatchApplyRow{path_key:f.path_key,display_path:f.display_path,added:f.added,deleted:f.deleted,binary:f.binary,..Default::default()});
+                }
                 if result.rows.is_empty(){result.status="empty_patch".into();}
-                else{let (code,_)=self.mail_call(dir,&["apply","--check","--cached","-"],Some(q.input.clone()),&c,256).await?;result.applicable=code==Some(0);result.status=if result.applicable{"applicable"}else{"rejected"}.into();for f in &mut result.rows{f.checked=result.applicable;}}
+                else{
+                    // Index belongs only to the private bare view. Read back
+                    // its exact bytes before and after native --check.
+                    let (code,_)=self.mail_call(dir,&["read-tree",&q.oid],None,&c,256).await?;if code!=Some(0){return Err(failed());}
+                    let index=dir.join("index");let before=read_private(&index,8*1024*1024)?;
+                    let args=["apply","--check","--cached","--whitespace=nowarn","-"].map(str::to_string);
+                    // No verbose raw context / whitespace echo. Bounded
+                    // stderr is used solely for exact native location proof.
+                    let (code,out,err)=self.run_child_diagnostic(self.command(Some(dir),&args),Some(q.input.clone()),c.clone(),TIME,true,None,256,false).await?;
+                    let code=code.ok_or_else(failed)?;
+                    if !out.is_empty()||read_private(&index,8*1024*1024)?!=before{return Err(failed());}
+                    result.apply_check=Some(PatchApplyCheckEvidence{native_exit_code:code,private_index_unchanged:true});
+                    result.applicable=code==0;result.status=if result.applicable{"applicable"}else{"rejected"}.into();
+                    if result.applicable{for f in &mut result.rows{f.checked=true;f.observation=Obs::PatchApplyPassed as i32;}}
+                    else if diagnostic_patch_scope(&q.input){classify_apply_failure(&mut result.rows,&err);}
+                }
             },
             PatchInputMode::PatchMailImportCheck=>{
                 if !is_oid(&q.oid,ctx.oid_len)||line(&self.query(dir,&["cat-file","-t",&q.oid],&c).await?)?!="commit"{return Err(invalid());}
@@ -429,5 +511,26 @@ impl Git{
         self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;
         if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"补丁输入所属仓库已改变"));}
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod apply_diagnostic_tests{
+    use super::*;
+    fn row(path:&[u8])->PatchApplyRow{PatchApplyRow{path_key:path.to_vec(),..Default::default()}}
+    #[test]
+    fn actual_apply_diagnostic_requires_exact_paired_unique_path_and_no_untrusted_lines(){
+        use PatchApplyObservation as Obs;
+        assert!(diagnostic_patch_scope(b"diff --git a/spaced file b/spaced file\n--- a/spaced file\t\n+++ b/spaced file\t\n@@ -1 +1 @@\n-old\n+new\n"));
+        assert!(!diagnostic_patch_scope(b"diff --git a/f b/f\nrename from \"bad\\nerror: f: patch does not apply\"\nrename to f\n"));
+        let exact=b"error: patch failed: f:9\nerror: f: patch does not apply\n";
+        let mut rows=[row(b"f"),row(b"g")];classify_apply_failure(&mut rows,exact);
+        assert_eq!(rows[0].observation,Obs::PatchApplyContextFailed as i32);assert_eq!(rows[0].failed_old_lines,[9]);assert_eq!(rows[1].observation,Obs::PatchApplyUnlocated as i32);
+        for stderr in [b"error: patch failed: f:9\n".as_slice(),b"error: patch failed: f:9\nerror: f: patch does not apply\nunknown text\n",b"error: patch failed: different:9\nerror: different: patch does not apply\n",b"error: patch failed: f:4294967296\nerror: f: patch does not apply\n"]{
+            let mut rows=[row(b"f")];classify_apply_failure(&mut rows,stderr);assert_eq!(rows[0].observation,Obs::PatchApplyUnlocated as i32);assert!(rows[0].failed_old_lines.is_empty());
+        }
+        for mut rows in [[row(b"f"),row(b"f")],[row(b"f"),row(b"bad\nerror: f: patch does not apply")],[row(b"f"),row(b"bracket [fixture]")]]{
+            classify_apply_failure(&mut rows,exact);assert!(rows.iter().all(|r|r.observation==Obs::PatchApplyUnlocated as i32&&r.failed_old_lines.is_empty()));
+        }
     }
 }
