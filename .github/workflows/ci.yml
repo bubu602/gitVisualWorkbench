@@ -668,6 +668,9 @@ jobs:
         env:
           GITDOCK_COMMON_SOURCE_CAPTURE: ${{ (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) && format('{0}/acceptance/source-visual',github.workspace) || '' }}
           GITDOCK_SOURCE_CAPTURE_UNIQUE: '1'
+          GITDOCK_CAPTURE_CANDIDATE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          GITDOCK_CAPTURE_PLATFORM: ${{ matrix.os }}
+          GITDOCK_CAPTURE_RUN: ${{ github.run_id }}
         run: |
           # Only this source fixture process sees the private font directory.
           # Never export through GITHUB_ENV into package or installed app steps.
@@ -681,6 +684,9 @@ jobs:
         env:
           GITDOCK_COMMON_SOURCE_CAPTURE: ${{ (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) && format('{0}/acceptance/source-visual',github.workspace) || '' }}
           GITDOCK_SOURCE_CAPTURE_UNIQUE: '1'
+          GITDOCK_CAPTURE_CANDIDATE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          GITDOCK_CAPTURE_PLATFORM: ${{ matrix.os }}
+          GITDOCK_CAPTURE_RUN: ${{ github.run_id }}
         run: ctest --test-dir build -C Release --output-on-failure --timeout 90
       - name: Bind source-only captured screen artifacts
         if: always() && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))

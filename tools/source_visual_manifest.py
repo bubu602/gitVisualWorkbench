@@ -3,9 +3,66 @@ import argparse
 import json
 import re
 import struct
+import stat
+import hashlib
 from pathlib import Path
 
 import v3_release_gate as gate
+
+
+# Scope is explicit at the native Qt test call site, not guessed from the
+# canonical GD label or a screenshot's dimensions. Only known audited source
+# fixtures can supply this schema. New call sites require a deliberate entry.
+SCOPED_FIXTURES = {
+    "GD-095--objectQueryPageActualShellAndSelection--sha1.png":
+        ("workbench_wide", "object_query_page", (1600, 900)),
+    "GD-095-narrow-full-page--objectQueryPageActualShellAndSelection--sha1.png":
+        ("workbench_narrow", "object_query_page", (1100, 650)),
+    "GD-095-quick-dialog--objectInspectorNavigatesTreeAndReturns.png":
+        ("modal_dialog", "object_inspector_quick_dialog", None),
+}
+SCOPE_KINDS=("workbench_wide","workbench_narrow","modal_dialog","other","unknown")
+SCOPE_KEYS={"schema","file","candidate","runner","run_id","scope","surface",
+            "logical_width","logical_height","pixel_width","pixel_height","sha256"}
+
+
+def unique_object(pairs):
+    result={}
+    for key,value in pairs:
+        gate.require(key not in result,"duplicate capture scope key")
+        result[key]=value
+    return result
+
+
+def capture_scope(sidecar, file, width, height, digest, candidate, platform, run_id):
+    if sidecar is None:
+        return {"kind":"unknown","sidecar_verified":False}
+    before=sidecar.lstat()
+    gate.require(stat.S_ISREG(before.st_mode) and not sidecar.is_symlink() and before.st_nlink==1 and
+                 0<before.st_size<=4096,"invalid capture scope sidecar")
+    with sidecar.open("rb") as stream:
+        raw=stream.read(4097)
+    after=sidecar.lstat()
+    gate.require(len(raw)==before.st_size<=4096 and (before.st_dev,before.st_ino,before.st_mtime_ns,before.st_size,before.st_mode,before.st_nlink)==
+                 (after.st_dev,after.st_ino,after.st_mtime_ns,after.st_size,after.st_mode,after.st_nlink),"capture scope changed during read")
+    data=json.loads(raw,object_pairs_hook=unique_object)
+    gate.require(isinstance(data,dict) and set(data)==SCOPE_KEYS and data["schema"]=="gitdock-source-capture-scope-v1",
+                 "invalid capture scope schema")
+    gate.require(data["file"]==file.name and data["candidate"]==candidate and data["runner"]==platform and data["run_id"]==run_id and
+                 re.fullmatch(r"[A-Za-z0-9._-]{1,80}",platform) and re.fullmatch(r"[A-Za-z0-9._-]{1,80}",run_id),
+                 "capture scope source identity mismatch")
+    gate.require(file.name in SCOPED_FIXTURES,"unrecognized capture scope fixture")
+    scope,surface,logical=SCOPED_FIXTURES[file.name]
+    gate.require(data["scope"]==scope and data["surface"]==surface,"capture scope/surface mismatch")
+    fields=("logical_width","logical_height","pixel_width","pixel_height")
+    gate.require(all(type(data[k]) is int and 1<=data[k]<=8192 for k in fields),"invalid capture viewport")
+    actual_logical=(data["logical_width"],data["logical_height"])
+    gate.require(logical is None or actual_logical==logical,"capture logical viewport mismatch")
+    gate.require((data["pixel_width"],data["pixel_height"])==(width,height) and data["sha256"]==digest,
+                 "capture scope PNG binding mismatch")
+    return {"kind":scope,"surface":surface,"sidecar_verified":True,"sidecar_path":sidecar.name,
+            "sidecar_sha256":hashlib.sha256(raw).hexdigest(),"logical_width":actual_logical[0],
+            "logical_height":actual_logical[1],"pixel_width":width,"pixel_height":height}
 
 
 def manifest(directory, candidate, platform, run_id, test_status):
@@ -14,7 +71,15 @@ def manifest(directory, candidate, platform, run_id, test_status):
                  "native runner/run/test status required")
     refs = gate.design(gate.ROOT)
     captures = []
-    gate.require(directory.is_dir(), "source visual directory missing")
+    gate.require(directory.is_dir() and not directory.is_symlink(), "source visual directory missing")
+    members={p.name:p for p in directory.iterdir()}
+    # Artifact membership is now PNG plus its explicitly bound optional
+    # sidecar only. Unknown files and orphan sidecars are never smuggled into
+    # the visual archive as separate hidden data.
+    for name,path in members.items():
+        gate.require(name.endswith(".png") or (name.endswith(".png.scope.json") and name.removesuffix(".scope.json") in members),
+                     "unexpected or orphan source visual evidence member")
+        gate.require(path.is_file() and not path.is_symlink(),"invalid source visual evidence member")
     for file in sorted(directory.glob("*.png")):
         match = re.fullmatch(r"(GD-\d{3}|FLOW-\d{2})(?:-[A-Za-z0-9_-]+)?--([A-Za-z0-9_-]{1,100})(?:--([A-Za-z0-9_-]{1,100}))?\.png",
                              file.name)
@@ -30,9 +95,11 @@ def manifest(directory, candidate, platform, run_id, test_status):
         width, height = struct.unpack(">II", header[16:24])
         gate.require(480 <= width <= 8192 and 260 <= height <= 8192, "invalid source screenshot dimensions")
         item = refs[match.group(1)]
+        digest=gate.file_sha(file)
+        scope=capture_scope(members.get(file.name+".scope.json"),file,width,height,digest,candidate,platform,run_id)
         captures.append({"id": match.group(1), "reference_kind": expected_kind, "reference_sha256": item["reference_sha256"],
                          "test_fixture": file.stem, "path": file.name, "width": width, "height": height,
-                         "sha256": gate.file_sha(file), "visual_review": "pending"})
+                         "sha256": digest, "visual_review": "pending","capture_scope":scope})
     gate.require(captures or test_status != "success", "successful native source suite produced no expected capture")
     # Count canonical original identities, not screenshots, fixtures, variants or
     # suffixes. Source snapshots do not certify visual matching. Identical pixels
@@ -48,10 +115,20 @@ def manifest(directory, candidate, platform, run_id, test_status):
         hashes.setdefault(item["sha256"], set()).add(item["id"])
     coverage["identical_pixels_across_ids"] = [
         {"sha256": digest, "ids": sorted(ids)} for digest, ids in sorted(hashes.items()) if len(ids) > 1]
+    # Keep legacy canonical coverage unchanged. This additive scope breakdown
+    # reports captured surfaces, never formal visual fidelity or test success.
+    scope_coverage={}
+    for kind in SCOPE_KINDS:
+        rows=[x for x in captures if x["capture_scope"]["kind"]==kind]
+        ids=sorted({x["id"] for x in rows if x["reference_kind"]=="page"})
+        scope_coverage[kind]={"captures":len(rows),"distinct_page_ids":len(ids),"captured_page_ids":ids}
+    both=sorted(set(scope_coverage["workbench_wide"]["captured_page_ids"])&
+                set(scope_coverage["workbench_narrow"]["captured_page_ids"]))
+    scope_coverage["workbench_both_viewports"]={"distinct_page_ids":len(both),"captured_page_ids":both}
     return {"schema": "gitdock-source-visual-capture-v1", "candidate": candidate,
             "runner": platform, "run_id": run_id, "source_test_status": test_status,
             "native_installed": False, "release_eligible": False, "captures": captures,
-            "source_capture_coverage": coverage}
+            "source_capture_coverage": coverage,"source_capture_scope_coverage":scope_coverage}
 
 
 def main():

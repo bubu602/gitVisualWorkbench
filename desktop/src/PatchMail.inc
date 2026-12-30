@@ -1,6 +1,14 @@
 // Local files only. No mail/network endpoint exists in this dialog.
+bool MainWindow::replaceablePatchInput() const {
+    if(!hasRepo_||!active_||pending_||cancelSent_||pages_->currentWidget()!=historyPage_||
+       active_->kind!=Kind::PatchInput||active_->request.generation()!=generation_||!active_->request.has_patch_input())return false;
+    const auto &input=active_->request.patch_input();
+    return input.tree_id()==repo_.tree_id()&&!input.explicitly_publish_split()&&
+        (input.mode()==gitdock::v1::PATCH_TRAILERS||input.mode()==gitdock::v1::PATCH_STRIPSPACE);
+}
 void MainWindow::openPatchMailTools(){
-    if(!hasRepo_||active_)return;
+    if(!hasRepo_)return;
+    if(active_){if(replaceablePatchInput())queryPatchInput(active_->request.patch_input().mode());return;}
     leavePreview();pages_->setCurrentWidget(historyPage_);
     QDialog d(this);d.setWindowTitle(tr("本地补丁与邮件"));auto *l=column(&d);l->addWidget(label(tr("只处理固定提交与显式选中的本地文件。补丁文件可能包含真实源代码、作者及邮箱；不会自动联网、发送、上传或应用到当前仓库。")));
     int action=-1;auto add=[&](const QString&name,int id){auto *b=button(name);l->addWidget(b);connect(b,&QPushButton::clicked,&d,[&,id]{action=id;d.accept();});};
@@ -33,20 +41,33 @@ void MainWindow::queryPatchExport(bool summary){
     gitdock::v1::Request r;auto *q=r.mutable_patch_export();q->set_tree_id(tree);q->set_base_oid(utf8(base->text().trimmed()));q->set_tip_oid(utf8(tip->text().trimmed()));q->set_cover_letter(!summary&&cover->isChecked());q->set_request_summary(summary);if(summary){q->set_remote_ref(utf8(ref->text().trimmed()));q->set_explicitly_read_local_receiver(localRead->isEnabled()&&localRead->isChecked());}queue({Kind::PatchExport,std::move(r)});
 }
 void MainWindow::queryPatchInput(int mode,const gitdock::v1::PatchInputQuery *initial){
-    if(!hasRepo_||active_)return;
+    if(!hasRepo_||pending_)return;
+    const bool replacing=replaceablePatchInput()&&active_->request.patch_input().mode()==mode;
+    if(active_&&!replacing)return;
+    std::optional<gitdock::v1::PatchInputQuery> retired;quint64 retiredId=0;
+    if(replacing){
+        retired=active_->request.patch_input();retiredId=active_->request.request_id();
+        // Retire before opening a nested selection modal. Even a genuine
+        // old successful response arriving in that modal is stale.
+        ++generation_;setStatus(tr("旧说明查询已失效；请选择新输入并重新查询。"));updateControls();
+    }
     const auto gen=generation_;const auto tree=repo_.tree_id();QByteArray bytes;QString fixed=detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_;bool strip=false;
+    auto retiredStillActive=[&]{return retiredId&&active_&&active_->kind==Kind::PatchInput&&active_->request.request_id()==retiredId;};
+    auto abandon=[&]{if(retiredStillActive()&&!pending_)cancelActive();updateControls();};
     if(mode==gitdock::v1::PATCH_STRIPSPACE){
-        QDialog d(this);d.setWindowTitle(tr("规范提交说明"));auto *l=column(&d);auto *edit=new QTextEdit(&d);edit->setObjectName("patchStripInput");edit->setPlainText(initial?qs(initial->input()):commitMessageDraft_);l->addWidget(edit);auto *check=new QCheckBox(tr("移除注释（Git 默认 #）"),&d);check->setObjectName("patchStripComments");check->setChecked(!initial||initial->strip_comments());l->addWidget(check);
-        auto *b=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&d);l->addWidget(b);connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);if(d.exec()!=QDialog::Accepted)return;bytes=edit->toPlainText().toUtf8();strip=check->isChecked();
+        QDialog d(this);d.setWindowTitle(tr("规范提交说明"));auto *l=column(&d);
+        if(replacing){auto *notice=label(tr("旧查询已失效；请编辑当前说明和规则，重新查询。不覆盖手工提交草稿。"),"info");notice->setObjectName("patchStripRetiredNotice");l->addWidget(notice);}
+        auto *edit=new QTextEdit(&d);edit->setObjectName("patchStripInput");const auto *previous=retired?&*retired:initial;edit->setPlainText(previous?qs(previous->input()):commitMessageDraft_);l->addWidget(edit);auto *check=new QCheckBox(tr("移除注释（Git 默认 #）"),&d);check->setObjectName("patchStripComments");check->setChecked(!previous||previous->strip_comments());l->addWidget(check);
+        auto *b=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&d);l->addWidget(b);connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);if(d.exec()!=QDialog::Accepted){abandon();return;}bytes=edit->toPlainText().toUtf8();strip=check->isChecked();
     }else{
-        const auto path=QFileDialog::getOpenFileName(this,tr("选择本地输入文件（只读）"));if(path.isEmpty())return;
-        QFileInfo info(path);if(!info.isFile()||info.isSymLink()||info.size()>384*1024){setStatus(tr("只接受普通本地文件，最大384 KiB。"));return;}
-        QFile file(path);if(!file.open(QIODevice::ReadOnly)){setStatus(tr("无法读取所选文件。"));return;}bytes=file.read(384*1024+1);
-        if(bytes.size()!=info.size()||QFileInfo(path).isSymLink()||QFileInfo(path).canonicalFilePath()!=info.canonicalFilePath()||QFileInfo(path).lastModified()!=info.lastModified()){setStatus(tr("文件在读取时发生变化，请重新选择。"));return;}
+        const auto path=QFileDialog::getOpenFileName(this,replacing?tr("重新选择本地输入（旧查询已失效，只读）"):tr("选择本地输入文件（只读）"));if(path.isEmpty()){abandon();return;}
+        QFileInfo info(path);if(!info.isFile()||info.isSymLink()||info.size()>384*1024){setStatus(tr("只接受普通本地文件，最大384 KiB。"));abandon();return;}
+        QFile file(path);if(!file.open(QIODevice::ReadOnly)){setStatus(tr("无法读取所选文件。"));abandon();return;}bytes=file.read(384*1024+1);
+        if(bytes.size()!=info.size()||QFileInfo(path).isSymLink()||QFileInfo(path).canonicalFilePath()!=info.canonicalFilePath()||QFileInfo(path).lastModified()!=info.lastModified()){setStatus(tr("文件在读取时发生变化，请重新选择。"));abandon();return;}
     }
     const bool emptyAllowed=mode==gitdock::v1::PATCH_ID_INPUT||mode==gitdock::v1::PATCH_TRAILERS||mode==gitdock::v1::PATCH_STRIPSPACE;
-    if((bytes.isEmpty()&&!emptyAllowed)||bytes.size()>384*1024||!hasRepo_||active_||gen!=generation_||tree!=repo_.tree_id()||pages_->currentWidget()!=historyPage_){setStatus(tr("输入为空、超预算或仓库上下文已变化。"));return;}
-    if((mode==gitdock::v1::PATCH_APPLY_CHECK||mode==gitdock::v1::PATCH_MAIL_IMPORT_CHECK)&&fixed!=(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_)){setStatus(tr("固定目标已变化，请重新选择补丁并检查。"));return;}
+    if((bytes.isEmpty()&&!emptyAllowed)||bytes.size()>384*1024||!hasRepo_||pending_||(active_&&!retiredStillActive())||gen!=generation_||tree!=repo_.tree_id()||pages_->currentWidget()!=historyPage_){setStatus(tr("输入为空、超预算或仓库上下文已变化。"));abandon();return;}
+    if((mode==gitdock::v1::PATCH_APPLY_CHECK||mode==gitdock::v1::PATCH_MAIL_IMPORT_CHECK)&&fixed!=(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_)){setStatus(tr("固定目标已变化，请重新选择补丁并检查。"));abandon();return;}
     gitdock::v1::Request r;auto *q=r.mutable_patch_input();q->set_tree_id(tree);q->set_mode(static_cast<gitdock::v1::PatchInputMode>(mode));q->set_input(bytes.constData(),bytes.size());q->set_strip_comments(strip);
     if(mode==gitdock::v1::PATCH_APPLY_CHECK||mode==gitdock::v1::PATCH_MAIL_IMPORT_CHECK)q->set_oid(utf8(fixed));queue({Kind::PatchInput,std::move(r)});
 }

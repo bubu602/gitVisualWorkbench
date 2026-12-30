@@ -6701,7 +6701,8 @@ void MainWindow::updateControls() {
     indexButton_->setEnabled(hasRepo_ && !active_ && !indexId_ && !repo_.shallow() &&
         repo_.git_dir()==repo_.common_dir() && !repo_.head_oid().empty());
     indexButton_->setText(indexId_ ? tr("私有索引已启用") : tr("加速历史（预览）"));
-    patchMailTools_->setEnabled(hasRepo_&&!active_);privateClone_->setEnabled(hasRepo_&&!active_);
+    const bool replacePatch=replaceablePatchInput();patchMailTools_->setEnabled(hasRepo_&&(!active_||replacePatch));
+    patchMailTools_->setText(replacePatch?tr("重新选择补丁／说明（旧查询失效）"):tr("本地补丁与邮件"));privateClone_->setEnabled(hasRepo_&&!active_);
     connectionSecurity_->setEnabled(hasRepo_&&!active_);transportSecurity_->setEnabled(hasRepo_&&!active_);privateAuth_->setEnabled(hasRepo_&&!active_);
     trackingGraph_->setEnabled(hasRepo_&&!active_);ancestorGraph_->setEnabled(hasRepo_&&!active_);
     if(auto *realIgnore=findChild<QPushButton*>("ordinaryIgnoreCreate"))realIgnore->setEnabled(hasRepo_&&!active_&&!repo_.bare()&&repo_.head_oid().empty()&&repo_.head_ref()=="refs/heads/main");

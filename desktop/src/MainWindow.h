@@ -488,6 +488,7 @@ private:
     void showPrivateExportBlocked(const gitdock::v1::PrivateExportResult &);
     void openSelectedIndexMode(const gitdock::v1::IndexInspectResult &,const QByteArray &,const QString &,uint);
     void showGuardedIndexMode(const gitdock::v1::IndexObjectResult &);
+    bool replaceablePatchInput() const;
     void queryPatchInput(int mode,const gitdock::v1::PatchInputQuery *initial=nullptr);
     void showPatchExport(const gitdock::v1::PatchExportQuery &,const gitdock::v1::PatchExportResult &);
     void showPatchInput(const gitdock::v1::PatchInputQuery &,const gitdock::v1::PatchInputResult &);
