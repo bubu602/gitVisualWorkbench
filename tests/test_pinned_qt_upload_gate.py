@@ -10,6 +10,7 @@ import pinned_qt_upload_gate as u
 import source_visual_manifest as v
 import v3_release_gate as g
 from test_source_visual_manifest import png
+import test_source_visual_manifest as source_tests
 
 
 class PinnedQtUploadGateTest(unittest.TestCase):
@@ -64,6 +65,84 @@ class PinnedQtUploadGateTest(unittest.TestCase):
             out=self.fixture(Path(root).resolve(),False)
             (out/"qt-flow02.log").write_bytes(b"changed")
             with self.assertRaises(g.GateError):self.check(out,False)
+
+    def workbench_fixture(self,root):
+        # Structural fixture only: synthetic images/log lines here do not
+        # claim actual Qt/native runtime or visual acceptance.
+        out=root/"acceptance"/"pinned-qt-workbench-prototypes";(out/"visual").mkdir(parents=True)
+        for name in u.WORKBENCH_REQUIRED_SCOPES:
+            scope,surface,size=v.SCOPED_FIXTURES[name]
+            source_tests.SourceVisualManifestTest.scope_fixture(out/"visual",name,scope,surface,size,size)
+        log=out/"qt-workbench-prototypes.log"
+        lines=[]
+        for row in u.WORKBENCH_ROWS:
+            fn,fmt=row.split(":")
+            lines += [f"=== actual pinned Qt row {row} ===",
+                      "PASS   : WorkspaceFlowTest::initTestCase()",
+                      f"PASS   : WorkspaceFlowTest::{fn}({fmt})",
+                      "PASS   : WorkspaceFlowTest::cleanupTestCase()",
+                      f"actual row {row} exit=0"]
+        log.write_text("\n".join(lines)+"\n",encoding="utf-8")
+        return out
+
+    def bind_workbench(self,out,success=True):
+        visual=out/"visual";manifest=visual/"source-visual-manifest.json"
+        if manifest.exists():manifest.unlink()
+        status="success" if success else "failure"
+        result=v.manifest(visual,g.BASE,"fixture","fixture-run",status)
+        manifest.write_text(json.dumps(result),encoding="utf-8")
+        data={"schema":"gitdock-source-only-pinned-qt-workbench-prototypes-v1","candidate":g.BASE,
+              "source_only":True,"installed_acceptance":False,"production_package":False,
+              "test_status":"passed" if success else "failed","exit_code":0 if success else 1,
+              "core_sha256":"a"*64,"workspace_flow_test_sha256":"b"*64,"fixture_git_sha256":"c"*64,
+              "hook_interpreter_required":False,"log_sha256":g.file_sha(out/"qt-workbench-prototypes.log"),
+              "source_visual_manifest_sha256":g.file_sha(manifest)}
+        (out/"manifest.json").write_text(json.dumps(data),encoding="utf-8")
+        return result
+
+    def check_workbench(self,out,success=True):
+        return u.validate(out,"workbench-prototypes",g.BASE,"fixture","fixture-run",
+                          "success" if success else "failure",True,0 if success else 1)
+
+    def test_workbench_exact_required_rows_and_scopes(self):
+        with tempfile.TemporaryDirectory() as root:
+            out=self.workbench_fixture(Path(root).resolve())
+            result=self.bind_workbench(out)
+            self.assertEqual(len(u.WORKBENCH_ROWS),12)
+            self.assertEqual(len(u.WORKBENCH_REQUIRED_SCOPES),34)
+            self.assertEqual(len(result["captures"]),34)
+            self.assertEqual(self.check_workbench(out),{"diagnostics_bound":"true","visual_bound":"true"})
+            self.assertFalse(result["release_eligible"])
+            log=out/"qt-workbench-prototypes.log";original=log.read_text()
+            first=u.WORKBENCH_ROWS[0];fn,fmt=first.split(":")
+            for modified in (
+                original.replace(f"PASS   : WorkspaceFlowTest::{fn}({fmt})\n","",1),
+                original+f"PASS   : WorkspaceFlowTest::{fn}({fmt})\n",
+                original+"PASS   : WorkspaceFlowTest::Unexpected(extra)\n",
+                original+"SKIP   : WorkspaceFlowTest::Unexpected()\n",
+                original.replace(f"actual row {first} exit=0",f"actual row {first} exit=1",1),
+                original+f"actual row {first} exit=0\n",
+            ):
+                log.write_text(modified);self.bind_workbench(out)
+                with self.assertRaises(g.GateError):self.check_workbench(out)
+            log.write_text(original);self.bind_workbench(out)
+            self.assertEqual(self.check_workbench(out)["visual_bound"],"true")
+
+    def test_workbench_unknown_scope_cannot_satisfy_success_but_partial_failure_is_retained(self):
+        with tempfile.TemporaryDirectory() as root:
+            out=self.workbench_fixture(Path(root).resolve())
+            # A structurally valid image with no independently bound scope
+            # is unknown; it must not substitute for the required live page.
+            image=out/"visual"/sorted(u.WORKBENCH_REQUIRED_SCOPES)[0]
+            sidecar=image.with_name(image.name+".scope.json");sidecar.unlink()
+            partial=self.bind_workbench(out)
+            self.assertEqual(sum(x["capture_scope"]["sidecar_verified"] for x in partial["captures"]),33)
+            with self.assertRaises(g.GateError):self.check_workbench(out)
+            # A failed actual stage may still retain valid partial diagnostic
+            # artifacts without presenting them as a passed suite.
+            self.bind_workbench(out,False)
+            self.assertEqual(self.check_workbench(out,False),{"diagnostics_bound":"true","visual_bound":"true"})
+            self.assertTrue(image.is_file())
 
 if __name__=="__main__":
     unittest.main()

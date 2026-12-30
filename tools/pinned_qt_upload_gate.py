@@ -4,6 +4,7 @@ No installer or artifact upload here. On CI, emit only fixed boolean outputs
 for the workflow's exact upload paths. A rejected visual subtree stays local.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -15,8 +16,53 @@ import sys
 import source_visual_manifest as visual
 import v3_release_gate as gate
 
-LANE=re.compile(r"(?:flow(?:0[1-9]|1[0-5])|transaction-views)\Z")
+LANE=re.compile(r"(?:flow(?:0[1-9]|1[0-5])|transaction-views|workbench-prototypes)\Z")
 HEX=re.compile(r"[0-9a-f]{64}\Z")
+
+# The six actual W44/W45 workbench tests. Selected auth uses a generated
+# private Linux loopback fixture only; the other five are ordinary native
+# read/preview functions also discovered by cross-platform CTest.
+WORKBENCH_FUNCTIONS=(
+    "fixedLineAttributionWorkbenchActualScopes",
+    "storagePackWorkbenchActualPrivateFormAndReceipt",
+    "maintenanceWorkbenchActualNativeReadOnly",
+    "attributesPageActualShellAndSelection",
+    "selectedRemoteAuthActualLoopbackRedactedOneShot",
+    "webWorkbenchActualDirectConfigAndScopedRoute",
+)
+WORKBENCH_ROWS=tuple(f"{fn}:{fmt}" for fn in WORKBENCH_FUNCTIONS for fmt in ("sha1","sha256"))
+WORKBENCH_REQUIRED_SCOPES=frozenset(
+    name for name in visual.SCOPED_FIXTURES
+    if any(f"--{fn}--" in name for fn in WORKBENCH_FUNCTIONS)
+)
+
+
+def validate_workbench_success(log, actual):
+    """Independent exact successful rows and explicit actual capture scopes.
+
+    Structural validation only; execution and source identity are provided
+    by the real isolated test harness and the existing independent manifest.
+    """
+    gate.require(len(WORKBENCH_ROWS)==12 and len(WORKBENCH_REQUIRED_SCOPES)==34,
+                 "unexpected workbench fixture contract")
+    text=log.decode("utf-8",errors="strict")
+    gate.require(not re.search(r"^(?:SKIP|FAIL!|QFATAL)\s*:",text,re.MULTILINE),
+                 "workbench row skipped or failed")
+    passes=Counter(line.strip() for line in re.findall(r"^PASS[^\S\r\n]*:[^\S\r\n]*WorkspaceFlowTest::([^\r\n]+)$",text,re.MULTILINE)
+                   if line.strip() not in ("initTestCase()","cleanupTestCase()"))
+    expected=Counter(row.replace(":","(",1)+")" for row in WORKBENCH_ROWS)
+    gate.require(passes==expected,"workbench exact required row PASS set differs")
+    exits=Counter((row,code) for row,code in re.findall(r"^actual row ([^\s]+) exit=([0-9]+)[^\S\r\n]*$",text,re.MULTILINE))
+    gate.require(exits==Counter((row,"0") for row in WORKBENCH_ROWS),"workbench exact row exits differ")
+    scoped={entry["path"] for entry in actual["captures"] if entry["capture_scope"]["sidecar_verified"]}
+    gate.require(scoped==WORKBENCH_REQUIRED_SCOPES,"workbench required explicit capture scope set differs")
+    for entry in actual["captures"]:
+        if entry["path"] in WORKBENCH_REQUIRED_SCOPES:
+            scope,surface,logical=visual.SCOPED_FIXTURES[entry["path"]]
+            observed=entry["capture_scope"]
+            gate.require(observed["kind"]==scope and observed["surface"]==surface and
+                         observed["logical_width"]==logical[0] and observed["logical_height"]==logical[1],
+                         "workbench explicit viewport scope mismatch")
 
 
 def regular_read(path, limit):
@@ -67,6 +113,8 @@ def validate(out, lane, candidate, platform, run_id, test_status, visual_bound, 
         previous=json.loads(raw,object_pairs_hook=visual.unique_object)
         actual=visual.manifest(bound_dir,candidate,platform,run_id,test_status,recheck_existing_manifest=True)
         gate.require(previous==actual,"pinned visual subtree changed after binding")
+        if lane=="workbench-prototypes" and exit_code==0:
+            validate_workbench_success(log,actual)
     else:
         # Never inspect or publish an unbound visual directory. Only the
         # independently validated exact manifest and log are eligible.
