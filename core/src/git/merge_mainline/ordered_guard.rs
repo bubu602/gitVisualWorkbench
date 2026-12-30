@@ -181,6 +181,22 @@ impl PrivateSeal{
         Ok(Self{root,identity,mount,config})
     }
     pub(super) fn config(&self)->Result<&[u8]>{match &self.config.body{Body::Regular{bytes,..}=>Ok(bytes),_=>Err(denied())}}
+    // Only these fixed fresh-cache ref paths, never a source or caller path.
+    // Require owner-safe, nonfollowing, bounded exact raw observations in
+    // addition to native typed ref resolution before/after bootstrap CAS.
+    pub(super) fn require_bootstrap_refs(&self,path:&Path,head:&[u8],branch:Option<&[u8]>,c:&Cancel)->Result<()>{
+        self.check(path,false,c)?;
+        let h=self.root.capture_owned_bounded(b"HEAD",128,c)?;
+        if !matches!(&h.body,Body::Regular{bytes,..} if bytes.as_slice()==head){return Err(stale());}
+        let r=self.root.capture_owned_bounded(b"refs/heads/main",128,c)?;
+        let exact=match (&r.body,branch){
+            (Body::Missing,None)=>true,
+            (Body::Regular{bytes,..},Some(expected))=>bytes.as_slice()==expected,
+            _=>false,
+        };
+        if !exact{return Err(stale());}
+        self.check(path,false,c)
+    }
     pub(super) fn check(&self,path:&Path,work:bool,c:&Cancel)->Result<()>{
         self.root.require_fixed_root_identity(self.identity,self.mount)?;
         if self.root.capture_owned_bounded(b"config",65536,c)?!=self.config{return Err(stale());}
@@ -200,4 +216,33 @@ fn strict_ordered_loose_and_config_refuse_ambiguity(){
     let valid=b"core.repositoryformatversion\n0\0core.bare\nfalse\0core.filemode\ntrue\0";
     assert!(strict_config(valid,"sha1").is_ok());let mut include=valid.to_vec();include.extend(b"include.path\n/never-read\0");assert!(strict_config(&include,"sha1").is_err());
     let mut duplicate=valid.to_vec();duplicate.extend(b"core.bare\nfalse\0");assert!(strict_config(&duplicate,"sha1").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn private_ordered_bootstrap_raw_ref_guard_rejects_wrong_state(){
+    use std::os::unix::fs::symlink;
+    for len in [40,64]{
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();
+        let (_sender,c)=tokio::sync::watch::channel(false);
+        std::fs::create_dir_all(root.join("refs/heads")).unwrap();
+        std::fs::write(root.join("config"),b"[core]\n bare = true\n").unwrap();
+        let head=root.join("HEAD");let branch=root.join("refs/heads/main");
+        let symbolic=b"ref: refs/heads/main\n";let direct=format!("{}\n","1".repeat(len));
+        std::fs::write(&head,symbolic).unwrap();let seal=PrivateSeal::capture(&root,&c).unwrap();
+        assert!(seal.require_bootstrap_refs(&root,symbolic,None,&c).is_ok());
+        assert!(seal.require_bootstrap_refs(&root,direct.as_bytes(),None,&c).is_err());
+        std::fs::write(&branch,direct.as_bytes()).unwrap();
+        assert!(seal.require_bootstrap_refs(&root,symbolic,None,&c).is_err());
+        assert!(seal.require_bootstrap_refs(&root,symbolic,Some(direct.as_bytes()),&c).is_ok());
+        std::fs::write(&head,direct.as_bytes()).unwrap();
+        assert!(seal.require_bootstrap_refs(&root,direct.as_bytes(),Some(direct.as_bytes()),&c).is_ok());
+        std::fs::remove_file(&branch).unwrap();
+        assert!(seal.require_bootstrap_refs(&root,direct.as_bytes(),None,&c).is_ok());
+        // Even same bytes via a symlink cannot satisfy the exact raw seal.
+        symlink(&head,&branch).unwrap();
+        assert!(seal.require_bootstrap_refs(&root,direct.as_bytes(),None,&c).is_err());
+        assert!(seal.require_bootstrap_refs(&root,direct.as_bytes(),Some(direct.as_bytes()),&c).is_err());
+        assert_eq!(std::fs::read(&head).unwrap(),direct.as_bytes());
+    }
 }

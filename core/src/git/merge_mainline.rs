@@ -86,6 +86,31 @@ mod linux {
         async fn ok(&self,args:&[&str],work:bool)->Result<Vec<u8>>{
             let (code,out,_)=self.call(args,work).await?;if code!=Some(0){return Err(denied());}Ok(out)
         }
+        async fn bootstrap_detached_head(&self,target:&str,len:usize)->Result<()>{
+            if !is_oid(target,len)||target.bytes().all(|b|b==b'0'){return Err(denied());}
+            let symbolic=b"ref: refs/heads/main\n";let direct=format!("{target}\n");
+            let zero="0".repeat(len);
+            self.seal.require_bootstrap_refs(self.dir,symbolic,None,self.c)?;
+            if self.ok(&["symbolic-ref","HEAD"],false).await?!=b"refs/heads/main\n"{return Err(denied());}
+            let absent=self.call(&["show-ref","--verify","--quiet","refs/heads/main"],false).await?;
+            if absent.0!=Some(1)||!absent.1.is_empty()||!absent.2.is_empty(){return Err(denied());}
+            self.seal.require_bootstrap_refs(self.dir,symbolic,None,self.c)?;
+            // A newly initialized HEAD is an existing dangling symref, not
+            // a missing direct ref. First CAS-create its exact private branch
+            // from absence, then CAS-detach using the verified target as old.
+            if !self.ok(&["update-ref","--no-deref","refs/heads/main",target,&zero],false).await?.is_empty(){return Err(denied());}
+            self.seal.require_bootstrap_refs(self.dir,symbolic,Some(direct.as_bytes()),self.c)?;
+            if self.ok(&["rev-parse","HEAD"],false).await?!=direct.as_bytes(){return Err(denied());}
+            if !self.ok(&["update-ref","--no-deref","HEAD",target,target],false).await?.is_empty(){return Err(denied());}
+            self.seal.require_bootstrap_refs(self.dir,direct.as_bytes(),Some(direct.as_bytes()),self.c)?;
+            let detached=self.call(&["symbolic-ref","-q","HEAD"],false).await?;
+            if detached.0!=Some(1)||!detached.1.is_empty()||!detached.2.is_empty()||self.ok(&["rev-parse","HEAD"],false).await?!=direct.as_bytes(){return Err(denied());}
+            if !self.ok(&["update-ref","--no-deref","-d","refs/heads/main",target],false).await?.is_empty(){return Err(denied());}
+            let absent=self.call(&["show-ref","--verify","--quiet","refs/heads/main"],false).await?;
+            let detached=self.call(&["symbolic-ref","-q","HEAD"],false).await?;
+            if absent.0!=Some(1)||!absent.1.is_empty()||!absent.2.is_empty()||detached.0!=Some(1)||!detached.1.is_empty()||!detached.2.is_empty()||self.ok(&["rev-parse","HEAD"],false).await?!=direct.as_bytes(){return Err(denied());}
+            self.seal.require_bootstrap_refs(self.dir,direct.as_bytes(),None,self.c)
+        }
     }
     fn expected_cherry_conflict(raw:&[u8],oid:&str,subject:&[u8])->bool{
         let Some(raw)=raw.strip_suffix(b"\n")else{return false;};
@@ -170,8 +195,7 @@ mod linux {
             if total>INPUT_MAX{return Err(limited());}all_paths.extend(tree_paths(&raw)?);
         }
         if all_paths.len()>200||all_paths.iter().map(|v|v.to_ascii_lowercase()).collect::<BTreeSet<_>>().len()!=all_paths.len(){return Err(denied());}
-        let zero="0".repeat(ctx.oid_len);
-        guarded.ok(&["update-ref","--no-deref","HEAD",&q.head_oid,&zero],false).await?;
+        guarded.bootstrap_detached_head(&q.head_oid,ctx.oid_len).await.map_err(|e|ordered_stage(e,"私有 HEAD 初始化"))?;
         // No source alternate or selected source config is interpreted. A
         // bounded monitored native fsck checks the independent copied object
         // identities before any private checkout or generated object. Refuse
@@ -198,8 +222,8 @@ mod linux {
             let subject=guarded.ok(&["show","-s","--no-show-signature","--no-notes","--format=%s",oid],false).await?;
             let subject=subject.strip_suffix(b"\n").ok_or_else(denied)?;
             if subject.is_empty()||subject.len()>256||!subject.iter().all(|b|matches!(*b,32..=126)){return Err(denied());}
-            let (code,_,cherry_err)=guarded.call(&["-c","advice.resolveConflict=false","cherry-pick","--no-commit","--no-rerere-autoupdate",oid],true).await?;
-            if code==Some(1)&&!expected_cherry_conflict(&cherry_err,oid,subject){return Err(denied());}
+            let (code,_,cherry_err)=guarded.call(&["-c","advice.resolveConflict=false","-c","advice.mergeConflict=false","cherry-pick","--no-commit","--no-rerere-autoupdate",oid],true).await?;
+            if code==Some(1)&&!expected_cherry_conflict(&cherry_err,oid,subject){return Err(ordered_stage(denied(),"私有冲突诊断"));}
             if code!=expected_code||line(&guarded.ok(&["rev-parse","HEAD"],false).await?)?!=input{return Err(denied());}
             let actual=stages(&guarded.ok(&["ls-files","-u","-z"],true).await?,ctx.oid_len)?;
             if actual!=expected{return Err(denied());}
