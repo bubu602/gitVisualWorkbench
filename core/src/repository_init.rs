@@ -28,7 +28,7 @@ pub(crate) fn inspect(q:&InitPreflightQuery,cancel:&Cancel)->Result<InitPrefligh
         let seal=linux::observe(std::path::Path::new(&q.directory),cancel,false)?;
         Ok(InitPreflight{directory:q.directory.clone(),branch:q.branch.clone(),object_format:q.object_format.clone(),
             files:seal.files, directories:seal.directories, total_bytes:seal.bytes,
-            read_only:true, production_create_available:false})
+            read_only:true, production_create_available:false,entries:seal.preview,preview_truncated:seal.preview_truncated})
     }
     #[cfg(not(target_os="linux"))]
     {let _=cancel;Err(blocked())}
@@ -68,8 +68,8 @@ mod linux{
     }
     fn hash(h:&mut Sha256,bytes:&[u8]){h.update((bytes.len() as u64).to_be_bytes());h.update(bytes);}
     fn identity(h:&mut Sha256,i:Id){h.update(i.0.to_be_bytes());h.update(i.1.to_be_bytes());}
-    pub(super) struct Seal{pub files:u32,pub directories:u32,pub bytes:u64,seal:[u8;32]}
-    impl PartialEq for Seal{fn eq(&self,o:&Self)->bool{self.seal==o.seal&&self.files==o.files&&self.directories==o.directories&&self.bytes==o.bytes}}
+    pub(super) struct Seal{pub files:u32,pub directories:u32,pub bytes:u64,seal:[u8;32],root:Id,chain:[u8;32],pub preview:Vec<crate::pb::InitPreviewEntry>,pub preview_truncated:bool}
+    impl PartialEq for Seal{fn eq(&self,o:&Self)->bool{self.seal==o.seal&&self.root==o.root&&self.chain==o.chain&&self.files==o.files&&self.directories==o.directories&&self.bytes==o.bytes}}
     impl Eq for Seal{}
     fn open_chain(path:&Path,c:&Cancel,budget:&mut u32)->Result<(Dir,Sha256)>{
         // Reject lexical aliases (including trailing slashes, dot and dot-dot),
@@ -81,7 +81,25 @@ mod linux{
         for part in path.components(){
             let Component::Normal(name)=part else{if part==Component::RootDir{continue;}return Err(blocked());};
             let names=entries(&dir,c,budget)?;
-            if marker(&names){return Err(exists());}
+            if marker(&names){
+                // An exact empty .git directory in an ancestor is not a Git
+                // repository. Treat it as a bound observation, not a bypass:
+                // aliases, files, links, malformed nonempty metadata, and bare
+                // markers are all rejected. The selected root and descendants
+                // never receive this exception.
+                let bare_markers=[b"HEAD".as_slice(),b"objects".as_slice(),b"refs".as_slice()]
+                    .iter().all(|n|names.iter().any(|p|p.as_bytes().eq_ignore_ascii_case(n)));
+                let git_names:Vec<_>=names.iter().filter(|p|p.as_bytes().eq_ignore_ascii_case(b".git")).collect();
+                if bare_markers||git_names.len()!=1||git_names[0].as_bytes()!=b".git"{return Err(exists());}
+                let before=dir.symlink_metadata(".git").map_err(|_|stale())?;
+                if !before.is_dir(){return Err(exists());}
+                let empty=dir.open_dir_nofollow(".git").map_err(|_|exists())?;
+                let actual=empty.dir_metadata().map_err(|_|io_failed())?;
+                if id(&before)!=id(&actual)||!entries(&empty,c,budget)?.is_empty(){return Err(exists());}
+                hash(&mut digest,b"ancestor-empty-marker");
+                identity(&mut digest,id(&actual));
+                digest.update(mount(&empty.into_std_file())?.to_be_bytes());
+            }else{hash(&mut digest,b"ancestor-no-marker");}
             if !names.iter().any(|n|n==name){return Err(stale());}
             let before=dir.symlink_metadata(name).map_err(|_|stale())?;
             if !before.is_dir(){return Err(blocked());}
@@ -102,6 +120,15 @@ mod linux{
             check(c)?;hash(h,name.as_bytes());
             let meta=dir.symlink_metadata(&name).map_err(|_|stale())?;
             identity(h,id(&meta));
+            if depth==0 {
+                if seal.preview.len()<100 {
+                    let display_name:String=name.to_string_lossy().chars().flat_map(|ch|
+                        if ch.is_control()||matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'){
+                            ch.escape_unicode().collect::<Vec<_>>()
+                        }else{vec![ch]}).collect();
+                    seal.preview.push(crate::pb::InitPreviewEntry{display_name,directory:meta.is_dir()});
+                }else{seal.preview_truncated=true;}
+            }
             if id(&meta).0!=root.0{return Err(blocked());}
             if meta.is_dir(){
                 h.update(b"D");seal.directories+=1;
@@ -116,7 +143,7 @@ mod linux{
                 let mut opts=OpenOptions::new();opts.read(true).follow(FollowSymlinks::No).custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);
                 let file=dir.open_with(&name,&opts).map_err(|_|blocked())?.into_std();
                 let pre=file.metadata().map_err(|_|io_failed())?;
-                if !pre.is_file()||pre.nlink()!=1||(pre.dev(),pre.ino())!=id(&meta)||pre.len()!=meta.len()||mount(&file)?!=root_mount{return Err(stale());}
+                if !pre.is_file()||StdMetadataExt::nlink(&pre)!=1||(StdMetadataExt::dev(&pre),StdMetadataExt::ino(&pre))!=id(&meta)||pre.len()!=meta.len()||mount(&file)?!=root_mount{return Err(stale());}
                 let mut bytes=Vec::new();(&file).take(meta.len()+1).read_to_end(&mut bytes).map_err(|_|io_failed())?;
                 let post=file.metadata().map_err(|_|io_failed())?;
                 if bytes.len() as u64!=meta.len()||pre.ctime()!=post.ctime()||pre.ctime_nsec()!=post.ctime_nsec()||
@@ -139,7 +166,7 @@ mod linux{
         if unsafe{libc::syscall(libc::SYS_faccessat2,root_file.as_raw_fd(),c"".as_ptr(),
             libc::W_OK|libc::X_OK,libc::AT_EMPTY_PATH|libc::AT_EACCESS)}!=0{return Err(blocked());}
         let root_mount=mount(&dir.try_clone().map_err(|_|io_failed())?.into_std_file())?;
-        let mut seal=Seal{files:0,directories:0,bytes:0,seal:[0;32]};
+        let mut seal=Seal{files:0,directories:0,bytes:0,seal:[0;32],root,chain:chain.into(),preview:Vec::new(),preview_truncated:false};
         walk(&dir,&mut h,c,&mut budget,&mut seal,0,root,root_mount,skip_root_git)?;
         // Reopen the full no-follow chain and compare directory inode after scan.
         let (again,again_chain)=open_chain(path,c,&mut budget)?;

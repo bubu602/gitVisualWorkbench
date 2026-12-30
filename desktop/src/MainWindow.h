@@ -29,10 +29,13 @@ private:
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
 #endif
-    enum class Kind { InitPreflight, MaintenanceSpace, MaintenancePack, FileHash, RefNameCheck, HistoricalChanges, LastModified, Replacements, CommitNote, TrackingDraft, CommitAncestors, PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, AliasConfig, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectDraft, CommitAttributes, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { MaintenancePrunePacked, CherryReview, ObjectInspect, IndexInspect, MaintenanceConfig, MaintenanceIndex, InitPreflight, MaintenanceSpace, MaintenancePack, FileHash, RefNameCheck, HistoricalChanges, LastModified, Replacements, CommitNote, TrackingDraft, CommitAncestors, PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, AliasConfig, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectDraft, CommitAttributes, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
+    void showMaintenanceConfig(const gitdock::v1::MaintenanceConfigOverview &config);
+    void showBatchCheck();
+    QPushButton *maintenanceConfig_=nullptr,*batchCheck_=nullptr;
     void showCommandCenter(bool helpMode=false);
     void loadRecents();
     void saveRecent(const QString &path);
@@ -107,6 +110,7 @@ private:
     void inspectPatch();
     void presentPatch(const gitdock::v1::PatchIdentity &left, const gitdock::v1::PatchIdentity *right);
     QPushButton *patchButton_ = nullptr;
+    QPushButton *cherryReviewButton_ = nullptr;
     QPushButton *patchRangeButton_ = nullptr;
     void inspectPatchRange();
     void presentPatchRange(const gitdock::v1::PatchRangeComparison &result);
@@ -129,6 +133,8 @@ private:
     quint32 observedProtocol_=0;
     QPushButton *environment_=nullptr;
     void showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space);
+    void showMaintenancePrunePacked(const gitdock::v1::MaintenancePrunePacked &preview);
+    void showMaintenanceIndex(const gitdock::v1::MaintenanceIndex &index);
     void showMaintenancePack(const gitdock::v1::MaintenancePack &pack);
     void showAliasConfig(const gitdock::v1::AliasConfigOverview &config);
     void showRemoteConfig(const gitdock::v1::RemoteConfigOverview &config);
@@ -147,8 +153,12 @@ private:
     void showResetRisk(const gitdock::v1::ResetRisk &risk);
     void showBranchDraft(const gitdock::v1::BranchDraft &draft);
     void searchCommitContents();
+    void advancedContentSearch();
+    std::optional<gitdock::v1::CommitContentSearch> rememberedSearch_;
     void requestCommitTree(const std::string &directory={}, uint32_t offset=0);
     void showCommitTree(const gitdock::v1::CommitTreePage &page);
+    void queryCherryReview();
+    void showCherryReview(const gitdock::v1::CherryReviewQuery &,const gitdock::v1::CherryReview &);
     void queryHistoricalChanges();
     void showHistoricalChanges(const gitdock::v1::HistoricalChangesQuery &,const gitdock::v1::HistoricalChanges &);
     void queryLastModified();
@@ -197,7 +207,7 @@ private:
     QTableWidget *files_ = nullptr, *stagedFiles_ = nullptr;
     QPushButton *openRecent_ = nullptr, *recentRemove_ = nullptr, *refresh_ = nullptr,
         *cancel_ = nullptr, *moreButton_ = nullptr, *swapButton_ = nullptr,
-        *maintenanceSpace_ = nullptr, *trackingGraph_ = nullptr, *ancestorGraph_ = nullptr, *localConfig_ = nullptr, *aliasConfig_ = nullptr, *remoteConfig_ = nullptr, *exactRefs_ = nullptr, *replacements_ = nullptr, *commitNote_ = nullptr, *signature_ = nullptr, *contributors_ = nullptr, *version_ = nullptr, *copyOid_ = nullptr, *branchDraft_ = nullptr, *resetRisk_ = nullptr, *tagDraft_ = nullptr, *switchRisk_ = nullptr, *contentSearch_ = nullptr, *largeFiles_ = nullptr, *historicalChanges_ = nullptr, *lastModified_ = nullptr, *commitTree_ = nullptr, *cherryPickPreview_ = nullptr, *revertPreview_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
+        *maintenanceSpace_ = nullptr, *trackingGraph_ = nullptr, *ancestorGraph_ = nullptr, *localConfig_ = nullptr, *aliasConfig_ = nullptr, *remoteConfig_ = nullptr, *reachableRefs_ = nullptr, *exactRefs_ = nullptr, *replacements_ = nullptr, *commitNote_ = nullptr, *signature_ = nullptr, *contributors_ = nullptr, *version_ = nullptr, *copyOid_ = nullptr, *branchDraft_ = nullptr, *resetRisk_ = nullptr, *tagDraft_ = nullptr, *switchRisk_ = nullptr, *advancedSearch_ = nullptr, *contentSearch_ = nullptr, *largeFiles_ = nullptr, *historicalChanges_ = nullptr, *lastModified_ = nullptr, *commitTree_ = nullptr, *cherryPickPreview_ = nullptr, *revertPreview_ = nullptr, *historyNav_ = nullptr, *indexButton_ = nullptr, *messageSearch_ = nullptr,
         *workspaceNav_ = nullptr, *tagList_ = nullptr, *remoteRefs_ = nullptr, *reflog_ = nullptr, *stashList_ = nullptr, *worktreeList_ = nullptr, *submoduleList_ = nullptr, *repoOverview_ = nullptr, *topStash_ = nullptr, *topMerge_ = nullptr, *bisectDraft_ = nullptr, *branchCompare_ = nullptr, *stagedRefresh_ = nullptr, *commitReview_=nullptr, *amendDraft_=nullptr, *previewOpen_=nullptr,
         *stagedPreviewOpen_=nullptr, *previewBack_=nullptr,
         *previewNext_=nullptr, *previewRetry_=nullptr;

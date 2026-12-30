@@ -35,6 +35,8 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
                 })
             }
         },
+        Some(Action::Environment(q)) if git.is_some() && ctx.is_none() =>
+            Box::pin(git.unwrap().environment(&q, cancel)).await.map(Reply::Environment),
         Some(Action::InitPreflight(q)) if git.is_some() => Box::pin(git.unwrap().init_preflight(&q, cancel)).await.map(Reply::InitPreflight),
         Some(Action::Open(o)) if git.is_some() => Box::pin(git.unwrap().open(&o.directory, o.trusted, cancel)).await.map(|c| {
             let repo = c.repo.clone();
@@ -43,11 +45,18 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         }),
         Some(Action::MaintenanceSpace(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().maintenance_space(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceSpace),
+        Some(Action::MaintenancePrunePacked(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().maintenance_prune_packed(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenancePrunePacked),
+        Some(Action::MaintenanceIndex(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().maintenance_index(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceIndex),
         Some(Action::MaintenancePack(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().maintenance_pack(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenancePack),
         Some(Action::LocalConfig(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().local_config_overview(&ctx.unwrap(), &q, cancel)).await.map(Reply::LocalConfig)
         },
+        Some(Action::MaintenanceConfig(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().maintenance_config_overview(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceConfig)
+        }
         Some(Action::AliasConfig(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().alias_config_overview(&ctx.unwrap(), &q, cancel)).await.map(Reply::AliasConfig)
         }
@@ -106,6 +115,7 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
             Box::pin(git.unwrap().commit_file_context(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitFileContext)
         },
         Some(Action::HistoricalChanges(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().historical_changes(&ctx.unwrap(),&q,cancel)).await.map(Reply::HistoricalChanges),
+        Some(Action::CherryReview(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().cherry_review(&ctx.unwrap(),&q,cancel)).await.map(Reply::CherryReview),
         Some(Action::LastModified(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().last_modified(&ctx.unwrap(),&q,cancel)).await.map(Reply::LastModified),
         Some(Action::CommitTree(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().commit_tree(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitTree)
@@ -118,6 +128,12 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         }
         Some(Action::CommitAttributes(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().commit_attributes(&ctx.unwrap(), &q, cancel)).await.map(Reply::CommitAttributes)
+        }
+        Some(Action::ObjectInspect(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().object_inspect(&ctx.unwrap(), &q, cancel)).await.map(Reply::ObjectInspect)
+        }
+        Some(Action::IndexInspect(q)) if git.is_some() && ctx.is_some() => {
+            Box::pin(git.unwrap().index_inspect(&ctx.unwrap(), &q, cancel)).await.map(Reply::IndexInspect)
         }
         Some(Action::FileHash(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().file_hash(&ctx.unwrap(), &q, cancel)).await.map(Reply::FileHash)
@@ -246,6 +262,7 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::Detail(d)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().detail(&ctx.unwrap(), &d, cancel)).await.map(Reply::Detail)
         },
+        Some(Action::FirstCommitReview(_)|Action::FirstCommitConfirm(_)|Action::FirstCommitStatus(_)|Action::FirstCommitReconcile(_)) => Err(git::failure(ErrorCode::Unsupported, "写事务尚未开放")),
         _ => Err(git::failure(ErrorCode::InvalidRequest, "请先握手并打开可信仓库"))
     };
     Completion { response: reply(&r, result.unwrap_or_else(Reply::Failure)), update }
@@ -321,7 +338,7 @@ async fn main() -> std::io::Result<()> {
                 // A new open attempt invalidates the previous context, even if opening fails.
                 if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                    matches!(&r.action,Some(Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
                         Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
                         Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}

@@ -73,7 +73,7 @@ pub(super) fn paths(ctx:&Context,id:&str)->Result<(Dir,PathBuf)>{
 }
 // Normalize common credential assignments, including JSON/YAML and whitespace.
 // Do not partially disclose a note when any line looks sensitive.
-fn sensitive_note(text:&str)->bool{
+pub(super) fn sensitive_note(text:&str)->bool{
     if !matches!(crate::commit_review::content_hint(text.as_bytes()),crate::commit_review::ContentHint::Clear)
         ||text.contains("://")||display(text,512)=="[敏感内容已隐藏]"{return true;}
     text.lines().any(|line|{

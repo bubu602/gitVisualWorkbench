@@ -15,11 +15,12 @@ fn armor(raw:&[u8])->&'static str{
 }
 impl Git{
     pub async fn exact_refs(&self,ctx:&Context,q:&ExactRefQuery,cancel:Cancel)->Result<ExactRefResults>{
-        if q.inputs.is_empty()||q.inputs.len()>10{return Err(invalid());}
+        if q.inputs.is_empty()||q.inputs.len()>10||q.tags_only&&!q.reachable{return Err(invalid());}
+        if q.reachable{return Box::pin(self.reachable_ref_names(ctx,q,cancel)).await;}
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         let scratch=self.private_object_view(ctx,&cancel).await?;
         let private=scratch.path();
-        let mut result=ExactRefResults{tree_id:q.tree_id.clone(),rows:vec![]};
+        let mut result=ExactRefResults{tree_id:q.tree_id.clone(),rows:vec![],..Default::default()};
         for name in &q.inputs{
             let mut row=ExactRefRow{input:name.clone(),..Default::default()};
             if is_oid(name,ctx.oid_len){
@@ -70,6 +71,53 @@ impl Git{
             result.rows.push(row);
         }
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        Ok(result)
+    }
+    async fn reachable_ref_names(&self,ctx:&Context,q:&ExactRefQuery,c:Cancel)->Result<ExactRefResults>{
+        if q.inputs.iter().any(|s|!is_oid(s,ctx.oid_len)){return Err(invalid());}
+        if ctx.repo.tree_id!=q.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
+        super::fixed_graph::graph_layout(ctx)?;let cfg=self.draft_config(ctx,&c).await?;
+        self.check_context(ctx,&q.tree_id,&c).await?;self.graph_shallow_guard(ctx,&c).await?;
+        let view=self.private_object_view(ctx,&c).await?;let dir=view.path();
+        let mut args=vec!["for-each-ref","--sort=refname","--count=201","--format=%(refname)%00%(objectname)%00%(symref)","refs/tags"];
+        if !q.tags_only{args.extend(["refs/heads","refs/remotes"]);}
+        let raw=self.query(&ctx.cwd,&args,&c).await?;
+        let mut seed=vec![];let mut seen=HashSet::new();
+        for line in raw.split(|b|*b==b'\n').filter(|v|!v.is_empty()){
+            if seen.len()==200{return Err(limited());}
+            let f=line.split(|b|*b==0).collect::<Vec<_>>();if f.len()!=3{return Err(failed());}
+            let name=std::str::from_utf8(f[0]).map_err(|_|unsupported())?;let id=std::str::from_utf8(f[1]).map_err(|_|failed())?;
+            if !safe_name(name)||display(name,240)!=name||name.bytes().any(|b|b.is_ascii_whitespace())||!is_oid(id,ctx.oid_len)||!seen.insert(name){return Err(unsupported());}
+            if !f[2].is_empty(){continue;}
+            seed.extend_from_slice(format!("create {name} {id}\n").as_bytes());
+        }
+        if !seed.is_empty(){let (code,_)=self.run_child(self.command(Some(dir),&["update-ref".into(),"--stdin".into()]),Some(seed),c.clone(),Duration::from_secs(8),true,None,4096).await?;
+            if code!=Some(0){return Err(failed());}}
+        let mut result=ExactRefResults{tree_id:q.tree_id.clone(),rows:vec![],reachable:true,tags_only:q.tags_only};
+        for oid in &q.inputs{
+            let mut row=ExactRefRow{input:oid.clone(),oid:oid.clone(),..Default::default()};
+            let (code,raw)=self.run_status(Some(dir),&["cat-file".into(),"-t".into(),oid.clone()],c.clone()).await?;
+            if code!=Some(0){result.rows.push(row);continue;}
+            row.object_type=line(&raw)?;if row.object_type!="commit"{result.rows.push(row);continue;}
+            row.commit_oid=oid.clone();
+            let value=line(&self.query(dir,&["name-rev","--name-only",oid],&c).await?)?;
+            if value!="undefined"||seen.contains("refs/heads/undefined"){
+                let split=value.find(['~','^']).unwrap_or(value.len());let base=&value[..split];
+                if !safe_name(base)||display(&value,512)!=value||value.len()>512{return Err(unsupported());}
+                let mut rest=&value[split..];let mut distance=0u32;
+                while !rest.is_empty(){
+                    let op=rest.as_bytes()[0];rest=&rest[1..];let end=rest.find(['~','^']).unwrap_or(rest.len());let num=&rest[..end];
+                    let count=num.parse::<u32>().ok().filter(|v|*v<=100000).ok_or_else(failed)?;
+                    distance=distance.checked_add(if op==b'~'{count}else{u32::from(count!=0)}).ok_or_else(limited)?;rest=&rest[end..];
+                }
+                if distance>100000{return Err(limited());}
+                let expr=format!("{value}^{{commit}}");let out=self.query(dir,&["rev-parse","--verify",&expr],&c).await?;
+                if line(&out)?!=*oid{return Err(failed());}row.reachable_name=value;row.distance=distance;
+            }
+            result.rows.push(row);
+        }
+        if self.query(&ctx.cwd,&args,&c).await?!=raw{return Err(failure(ErrorCode::StaleContext,"引用已变化，请刷新"));}
+        self.graph_shallow_guard(ctx,&c).await?;self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;
         Ok(result)
     }
     pub async fn signature_metadata(&self,ctx:&Context,q:&SignatureMetadataQuery,cancel:Cancel)->Result<SignatureMetadata>{

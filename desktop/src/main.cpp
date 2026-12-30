@@ -4,6 +4,7 @@
 #include <QSettings>
 #include <QFileInfo>
 #include <QDir>
+int runV3EvidenceProbe(QApplication &, MainWindow &, const QString &);
 #endif
 #include <QApplication>
 #include "AppTheme.h"
@@ -13,6 +14,17 @@ int main(int argc, char **argv) {
     app.setApplicationName("GitDock");
     applyGitDockTheme(app);
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
+    if (app.arguments().contains(QStringLiteral("--v3-evidence-probe"))) {
+        if(app.arguments().size()!=3)return 2;
+        QFileInfo output(app.arguments().at(2));auto p=output.canonicalFilePath();
+        if(!output.isAbsolute()||!output.isDir()||output.isSymLink()||p.isEmpty()||
+           !QDir(p).entryList(QDir::AllEntries|QDir::Hidden|QDir::System|QDir::NoDotAndDotDot).isEmpty())return 2;
+        app.setApplicationName("GitDock-V3-Evidence-Probe");
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,p);
+        MainWindow window;
+        return runV3EvidenceProbe(app,window,p);
+    }
     if (app.arguments().contains(QStringLiteral("--acceptance-smoke"))) {
         if (app.arguments().size()!=5) return 2;
         const QFileInfo fixture(app.arguments().at(3)), report(app.arguments().at(4));

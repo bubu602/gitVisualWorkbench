@@ -164,6 +164,8 @@ pub struct Pending{receipt:Receipt,candidate:CommitStamp,ticket:ledger::Ticket}
 pub struct Active{receipt:Receipt,candidate:CommitStamp,running:ledger::Running}
 impl Prepared{
     pub fn receipt(&self)->&Receipt{&self.receipt}
+    #[cfg(all(test, unix))]
+    pub(crate) fn candidate_stamp(&self)->&CommitStamp{&self.candidate}
     pub fn confirm(self,ledger:&mut Ledger,stored:&[u8])->Result<(Task,Option<Pending>)>{
         if stored!=self.receipt.encode(){return Err(Error::Unverified);}
         let submitted=ledger.submit(&self.receipt.confirmation())?;

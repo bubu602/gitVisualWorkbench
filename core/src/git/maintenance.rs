@@ -1,7 +1,7 @@
 //! Maintenance diagnostics run on an independent bounded object-store copy.
 //! Only exact object filenames from the opened ordinary repository are read.
 use super::*;
-use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow};
+use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenanceIndex,MaintenanceIndexRow,MaintenancePrunePacked,MaintenancePrunePackedRow};
 use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt};
 use cap_std::fs::{Dir,OpenOptions};
 use std::{collections::BTreeMap,io::{Read,Write}};
@@ -98,29 +98,117 @@ impl Git{
         if snapshot(ctx,&q.tree_id,&cancel,None)?!=files{return Err(failure(ErrorCode::StaleContext,"对象目录已变化，请刷新"));}
         Ok(out)
     }
+
+    async fn verify_capture(&self,ctx:&Context,pack_id:&str,scratch:&Path,cancel:&Cancel)->Result<Option<Vec<MaintenancePackRow>>>{
+        let idx=format!("objects/pack/pack-{pack_id}.idx");
+        let args=vec!["verify-pack".into(),"-v".into(),idx];
+        let (code,raw)=self.run_child(self.command(Some(scratch),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        if code!=Some(0){return Ok(None);}
+        let text=std::str::from_utf8(&raw).map_err(|_|failed())?;
+        let mut rows=Vec::new();
+        for line in text.lines(){
+            let cols=line.split_ascii_whitespace().collect::<Vec<_>>();
+            if cols.is_empty()||!hex(cols[0],ctx.oid_len){continue;}
+            if cols.len()<5||!matches!(cols[1],"commit"|"tree"|"blob"|"tag"){return Err(failed());}
+            if rows.len()>=ROW_CAP{return Err(limited());}
+            let number=|i:usize|cols[i].parse::<u64>().map_err(|_|failed());
+            rows.push(MaintenancePackRow{oid:cols[0].into(),object_type:cols[1].into(),bytes:number(2)?,packed_bytes:number(3)?,offset:number(4)?});
+        }
+        if rows.is_empty(){return Err(failed());}
+        Ok(Some(rows))
+    }
     pub async fn maintenance_pack(&self,ctx:&Context,q:&MaintenancePackQuery,cancel:Cancel)->Result<MaintenancePack>{
         if !hex(&q.pack_id,ctx.oid_len){return Err(invalid());}
         let files=snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?;
         let mut out=MaintenancePack{tree_id:q.tree_id.clone(),pack_id:q.pack_id.clone(),..Default::default()};
         if !files.contains_key(&format!("pack/pack-{}.idx",q.pack_id))||!files.contains_key(&format!("pack/pack-{}.pack",q.pack_id)){out.missing_pair=true;return Ok(out);}
         let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
-        let idx=format!("objects/pack/pack-{}.idx",q.pack_id);
-        let args=vec!["verify-pack".into(),"-v".into(),idx];
-        let (code,raw)=self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
-        if code==Some(0){
-            let text=std::str::from_utf8(&raw).map_err(|_|failed())?;
-            for line in text.lines(){
-                let cols=line.split_ascii_whitespace().collect::<Vec<_>>();
-                if cols.is_empty()||!hex(cols[0],ctx.oid_len){continue;}
-                if cols.len()<5||!matches!(cols[1],"commit"|"tree"|"blob"|"tag"){return Err(failed());}
-                if out.rows.len()>=ROW_CAP{return Err(limited());}
-                let number=|i:usize|cols[i].parse::<u64>().map_err(|_|failed());
-                out.rows.push(MaintenancePackRow{oid:cols[0].into(),object_type:cols[1].into(),bytes:number(2)?,packed_bytes:number(3)?,offset:number(4)?});
-            }
-            if out.rows.is_empty(){return Err(failed());}
-            out.verified=true;
+        if let Some(rows)=self.verify_capture(ctx,&q.pack_id,scratch.path(),&cancel).await?{
+            out.rows=rows;out.verified=true;
         }
         if snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?!=files{return Err(failure(ErrorCode::StaleContext,"包文件已变化，请刷新"));}
         Ok(out)
+    }
+    pub async fn maintenance_index(&self,ctx:&Context,q:&MaintenancePackQuery,cancel:Cancel)->Result<MaintenanceIndex>{
+        if !hex(&q.pack_id,ctx.oid_len){return Err(invalid());}
+        let files=snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?;
+        let mut out=MaintenanceIndex{tree_id:q.tree_id.clone(),pack_id:q.pack_id.clone(),..Default::default()};
+        let Some(idx)=files.get(&format!("pack/pack-{}.idx",q.pack_id))else{out.missing_pair=true;return Ok(out)};
+        if !files.contains_key(&format!("pack/pack-{}.pack",q.pack_id)){out.missing_pair=true;return Ok(out);}
+        let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
+        let verified=self.verify_capture(ctx,&q.pack_id,scratch.path(),&cancel).await?;
+        if let Some(rows)=verified{
+            let mut expected:BTreeMap<_,_>=rows.iter().map(|row|(row.oid.as_str(),row)).collect();
+            if expected.len()!=rows.len(){return Err(failed());}
+            // Decode only the exact captured index. Verify-pack already read
+            // the associated complete pack in the same immutable copy.
+            let args=vec!["show-index".into(),format!("--object-format={}",ctx.repo.object_format)];
+            let (code,raw)=self.run_child(self.command(Some(scratch.path()),&args),Some(idx.clone()),cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+            if code==Some(0){
+                let text=std::str::from_utf8(&raw).map_err(|_|failed())?;
+                for line in text.lines(){
+                    let cols=line.split_ascii_whitespace().collect::<Vec<_>>();
+                    if !(2..=3).contains(&cols.len())||!hex(cols[1],ctx.oid_len){return Err(failed());}
+                    let row=expected.remove(cols[1]).ok_or_else(failed)?;
+                    let offset=cols[0].parse::<u64>().map_err(|_|failed())?;
+                    if offset!=row.offset{return Err(failed());}
+                    let crc=match cols.get(2){
+                        None=>"",
+                        Some(s)=>{let value=s.strip_prefix('(').and_then(|v|v.strip_suffix(')')).ok_or_else(failed)?;
+                            if !hex(value,8){return Err(failed());}value}
+                    };
+                    out.rows.push(MaintenanceIndexRow{oid:row.oid.clone(),offset,crc32:crc.into(),object_type:row.object_type.clone(),bytes:row.bytes});
+                }
+                if !expected.is_empty(){return Err(failed());}
+                out.verified=true;
+            }
+        }
+        if snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?!=files{return Err(failure(ErrorCode::StaleContext,"包索引已变化，请刷新"));}
+        Ok(out)
+    }
+
+    pub async fn maintenance_prune_packed(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<MaintenancePrunePacked>{
+        let files=snapshot(ctx,&q.tree_id,&cancel,None)?;
+        let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
+        let pack_ids=files.keys().filter_map(|name|name.strip_prefix("pack/pack-").and_then(|s|s.strip_suffix(".idx"))).collect::<Vec<_>>();
+        let packs=files.keys().filter(|name|name.ends_with(".pack")).count();
+        // Do not use an index-only observation as authority to remove anything.
+        // Incomplete, damaged or unsupported pairs block the entire preview.
+        if pack_ids.len()!=packs{return Err(failure(ErrorCode::GitFailed,"包索引或关联包缺失，停止副本预演"));}
+        if packs>8{return Err(limited());}
+        let start=Instant::now();let mut packed=BTreeMap::new();
+        let mut verified_rows=0;
+        for id in pack_ids{
+            if *cancel.borrow(){return Err(canceled());}
+            if start.elapsed()>Duration::from_secs(20){return Err(limited());}
+            let Some(rows)=self.verify_capture(ctx,id,scratch.path(),&cancel).await?else{return Err(failure(ErrorCode::GitFailed,"对象包未通过完整校验，停止副本预演"))};
+            verified_rows+=rows.len();if verified_rows>ROW_CAP{return Err(limited());}
+            for row in rows{packed.entry(row.oid).or_insert(id.to_owned());}
+        }
+        let mut loose=BTreeMap::new();
+        for name in files.keys().filter(|n|!n.starts_with("pack/")){
+            let oid=name.replace('/',"");
+            if !hex(&oid,ctx.oid_len){return Err(failed());}
+            loose.insert(oid,name.as_str());
+        }
+        if loose.len()>ROW_CAP{return Err(limited());}
+        // Only the dry-run form is ever invoked, against an independent copy.
+        let args=vec!["prune-packed".into(),"-n".into()];
+        let (code,raw)=self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        if code!=Some(0){return Err(failed());}
+        let text=std::str::from_utf8(&raw).map_err(|_|failed())?;
+        let mut actual=std::collections::BTreeSet::new();
+        for line in text.lines(){
+            let path=line.strip_prefix("rm -f ").ok_or_else(failed)?.replace('\\',"/");
+            let name=path.rsplit_once("/objects/").map(|(_,s)|s).or_else(||path.strip_prefix("objects/")).ok_or_else(failed)?;
+            let oid=name.replace('/',"");
+            if loose.get(&oid).copied()!=Some(name)||!packed.contains_key(&oid)||!actual.insert(oid){return Err(failed());}
+        }
+        let expected:std::collections::BTreeSet<_>=loose.keys().filter(|oid|packed.contains_key(*oid)).cloned().collect();
+        if actual!=expected{return Err(failed());}
+        if snapshot(ctx,&q.tree_id,&cancel,None)?!=files{return Err(failure(ErrorCode::StaleContext,"对象目录已变化；旧预演无效，请刷新"));}
+        let rows=loose.into_keys().map(|oid|{let pack=packed.get(&oid).cloned().unwrap_or_default();
+            MaintenancePrunePackedRow{candidate:actual.contains(&oid),oid,verified_pack_id:pack}}).collect();
+        Ok(MaintenancePrunePacked{tree_id:q.tree_id.clone(),rows,candidate_count:actual.len() as u32,verified:true})
     }
 }

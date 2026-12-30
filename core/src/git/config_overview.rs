@@ -58,6 +58,22 @@ impl Git{
         if *cancel.borrow(){return Err(canceled());}
         Ok(records)
     }
+    pub async fn maintenance_config_overview(&self,ctx:&Context,q:&LocalConfigQuery,cancel:Cancel)->Result<crate::pb::MaintenanceConfigOverview>{
+        let raw=self.direct_config_records(ctx,q,&cancel).await?;
+        let mut result=crate::pb::MaintenanceConfigOverview{tree_id:q.tree_id.clone(),..Default::default()};
+        let mut registrations=std::collections::BTreeSet::new();
+        for (key,value) in records(&raw)?{
+            match key {
+                b"maintenance.repo"=>{result.registration_count+=1;if value.is_empty(){result.empty_registration_count+=1;}else if !registrations.insert(value){result.duplicate_registration_count+=1;}},
+                b"maintenance.auto"=>result.auto_count+=1,
+                b"maintenance.strategy"=>result.strategy_count+=1,
+                key if key.starts_with(b"maintenance.")=>result.task_setting_count+=1,
+                key if is_include(key)=>result.include_count+=1,
+                _=>{}
+            }
+        }
+        Ok(result)
+    }
     pub async fn local_config_overview(&self,ctx:&Context,q:&LocalConfigQuery,cancel:Cancel)->Result<LocalConfigOverview>{
         let raw=self.direct_config_records(ctx,q,&cancel).await?;
         let mut result=LocalConfigOverview{tree_id:q.tree_id.clone(),..Default::default()};

@@ -292,7 +292,7 @@ mod tests{
     // Adapter rehearsal through the existing first_commit state machine,
     // durable store, independently rebuilt archive and real Git ref gate.
     use crate::{backup_archive::{Archive,write_archive},backup_manifest as bm,first_commit as fc,
-        task_ledger::{Ledger,State,Task},task_store::{Store,RecordSpec,Kind},
+        task_ledger::{Ledger,Task},task_store::{Store,RecordSpec,Kind},
         unborn_restore::{UnbornImage,UnbornRestoreTarget,restore_unborn}};
     use std::{io::Cursor,collections::BTreeMap,os::unix::fs::PermissionsExt};
     fn identity(root:&Path)->(Key,Key){
@@ -384,6 +384,13 @@ mod tests{
             })
         }
     }
+    fn wire<M:prost::Message+Default>(m:M)->M{
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{
+            let (mut output,mut input)=tokio::io::duplex(64);
+            let (_,decoded)=tokio::join!(crate::framing::write(&mut output,&m),crate::framing::read(&mut input));
+            decoded.unwrap().unwrap()
+        })
+    }
     #[test]
     fn actual_gate_claims_durable_receipt_and_reconciles_lost_completion(){
         for format in ["sha1","sha256"]{
@@ -407,17 +414,48 @@ mod tests{
             let prepared=rv.verify(&source,&restored,&mut archive,||false).unwrap();
             let receipt=prepared.receipt().clone();let bytes=receipt.encode();let stored=spec(Kind::Receipt,plan,&bytes);
             store.publish(stored,Cursor::new(&bytes),||false).unwrap();
-            let mut exact=Vec::new();store.read(stored,||false).unwrap().read_to_end(&mut exact).unwrap();
             let db=root.join("ledger.sqlite");let mut ledger=Ledger::create_private(&db).unwrap();
-            let (_,pending)=prepared.confirm(&mut ledger,&exact).unwrap();let active=pending.unwrap().claim(&mut ledger).unwrap();
-            let task=active.execute(&mut ledger,||Ok(Publisher{guard:Guard{f:&f,store:&store,archive:backup},expected,loss:true}),||panic!("lost receipt")).unwrap();
-            assert_eq!(task.state,State::Unknown);drop(ledger);
+            // Actual wire frames over a private duplex stream. Neither side
+            // obtains a raw execution ticket from serialization.
+            use crate::{first_commit_ipc::Session,pb::{self,request::Action,response::Result as Reply}};
+            let mut session=Session::prepared(7,prepared).unwrap();
+            let guard=Guard{f:&f,store:&store,archive:backup};
+            let deny=|_:fc::Active,_:&mut Ledger|->Result<Task>{panic!("unauthorized request reached execution")};
+            let request=|id,generation,action|pb::Request{request_id:id,generation,action:Some(action)};
+            let call=|s:&mut Session,r:pb::Request,l:&mut Ledger,run:bool|{
+                let r=wire(r);
+                let response=if run{s.dispatch(r,l,&store,stored,|active,ledger|active.execute(ledger,||Ok(Publisher{
+                    guard:Guard{f:&f,store:&store,archive:backup},expected,loss:true}),||panic!("lost receipt")),&guard)}
+                else{s.dispatch(r,l,&store,stored,deny,&guard)};
+                wire(response).result.unwrap()
+            };
+            let plan=match call(&mut session,request(1,7,Action::FirstCommitReview(pb::FirstCommitReviewRequest{})),&mut ledger,false){
+                Reply::FirstCommitReview(plan)=>plan,_=>panic!("no bound review")};
+            assert!(plan.independently_restored);
+            let confirm=pb::FirstCommitConfirmRequest{plan_id:plan.plan_id.clone(),receipt_digest:plan.receipt_digest.clone(),
+                challenge:plan.challenge,explicitly_confirmed:true};
+            let mut bad=confirm.clone();bad.explicitly_confirmed=false;
+            assert!(matches!(call(&mut session,request(2,7,Action::FirstCommitConfirm(bad)),&mut ledger,false),Reply::Failure(_)));
+            let mut forged=confirm.clone();forged.receipt_digest[0]^=1;
+            assert!(matches!(call(&mut session,request(3,7,Action::FirstCommitConfirm(forged)),&mut ledger,false),Reply::Failure(_)));
+            assert!(matches!(call(&mut session,request(4,6,Action::FirstCommitConfirm(confirm.clone())),&mut ledger,false),Reply::Failure(_)));
+            assert!(!f.head().status.success());assert!(ledger.unresolved(source.repository,0,10).unwrap().is_empty());
+            let task=match call(&mut session,request(5,7,Action::FirstCommitConfirm(confirm.clone())),&mut ledger,true){
+                Reply::FirstCommitConfirm(t)=>t,_=>panic!("confirmation failed")};
+            assert_eq!(task.state,pb::FirstCommitTaskState::Unknown as i32);
+            assert!(matches!(call(&mut session,request(5,7,Action::FirstCommitConfirm(confirm.clone())),&mut ledger,false),Reply::Failure(_)));
+            assert!(matches!(call(&mut session,request(6,7,Action::FirstCommitConfirm(confirm.clone())),&mut ledger,false),Reply::FirstCommitConfirm(t) if t.task_id==task.task_id));
+            drop(session);drop(guard);drop(ledger);
             let registration=store.registration();drop(store);let store=Store::open(&root,&[f.root()],registration).unwrap();
             let mut ledger=Ledger::open_private(&db).unwrap();let unresolved=ledger.unresolved(source.repository,0,10).unwrap();
-            let mut exact=Vec::new();store.read(stored,||false).unwrap().read_to_end(&mut exact).unwrap();
-            let receipt=fc::Receipt::load_unresolved(&ledger,&unresolved[0],&exact).unwrap();
-            let done=receipt.reconcile(&mut ledger,task.id,&Guard{f:&f,store:&store,archive:backup}).unwrap();
-            assert_eq!(done.state,State::Completed);
+            let mut session=Session::recovery(8,&ledger,&unresolved[0],&store,stored).unwrap();
+            let guard=Guard{f:&f,store:&store,archive:backup};
+            let query=pb::FirstCommitTaskRequest{plan_id:confirm.plan_id.clone()};
+            let check=|s:&mut Session,r:pb::Request,l:&mut Ledger|wire(s.dispatch(wire(r),l,&store,stored,deny,&guard)).result.unwrap();
+            assert!(matches!(check(&mut session,request(1,8,Action::FirstCommitConfirm(confirm)),&mut ledger),Reply::Failure(_)));
+            assert!(matches!(check(&mut session,request(2,8,Action::FirstCommitStatus(query.clone())),&mut ledger),Reply::FirstCommitStatus(t) if t.state==pb::FirstCommitTaskState::Unknown as i32));
+            assert!(matches!(check(&mut session,request(3,8,Action::FirstCommitReconcile(query.clone())),&mut ledger),Reply::FirstCommitReconcile(t) if t.state==pb::FirstCommitTaskState::Completed as i32));
+            assert!(matches!(check(&mut session,request(4,8,Action::FirstCommitStatus(query)),&mut ledger),Reply::FirstCommitStatus(t) if t.state==pb::FirstCommitTaskState::Completed as i32));
             let now=capture(&f.git,f.root()).0;
             assert_eq!(now.index_image,source.index_image);
             assert_eq!(now.catalog.worktree,source.catalog.worktree);

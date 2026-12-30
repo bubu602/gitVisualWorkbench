@@ -1,0 +1,13 @@
+# Formal V3 GD095 / GD097 functional wave
+
+Reference: supplied GitDock-V3 PDF physical pages 136 and 138, both rendered and visually reviewed, and GitDock-SPEC corresponding operations, fields and acceptance. This is a functional dialog adaptation; the two-column integrated page design and exact pixel parity are not complete.
+
+## GD095: exact object inspection
+
+Accepts complete non-zero SHA1/SHA256 object IDs, no revision expressions or abbreviated IDs. Private object view; actual type and size. Commits show tree and parent IDs, author display name (no email) and bounded redacted message. Annotated tags show verified target type and ID. Trees show bounded children by name, mode and ID; Gitlinks are not queried as local objects. Blob preview is bounded and sensitive/binary content concealed. Size-only mode does not read content. Header object links are checked using one bounded private batch; missing objects are identified without traversing them. The Qt actual workflow supports selecting a tree/object link and navigating back through the exact OID trail. Source Git commands, live content and writes are absent. Abbreviations require full ID rather than offering an interactive candidate picker in this wave. Dedicated late-result acceptance fixture and integrated pixel parity remain pending.
+
+## GD097: index file
+
+Read only fixed `index` as bounded data, copy to private Git directory, interpret with fixed `ls-files --stage --sparse -z` and parse validated records. Literal path/directory scope and conflict-only selection. Distinguish absent index, stage 0, stages 1 (ancestor), 2 (ours) and 3 (theirs). Missing stages of a conflict are explicitly shown as absent, never fabricated object IDs. Return source index digest after second direct observation; refuse changed index or lock, external config includes and unsupported private index layouts. No working tree file reads and no writes to repository. No source fallback on split index failure. Sparse-directory records remain tree metadata. Bounded output fails closed instead of silently truncating; local index snapshot is not a transaction lock. User-facing dialog shows complete OIDs/modes.
+
+Both have dual-format subprocess protocol and Qt flow fixtures. Exact UI response tree and request selectors are checked; the general dispatcher generation guard prevents late replies from changing current context. The dedicated real delayed-response desktop test navigates away while all four formal object/reference requests are active and checks no dialog or context overwrite; cross-platform native execution remains outstanding.

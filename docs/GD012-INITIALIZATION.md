@@ -10,7 +10,7 @@ request exists in the production protocol.
 
 Linux preflight pins the literal path through nofollow directory descriptors,
 checks ancestors and nested directories for existing Git metadata and case
-aliases, refuses symlink/hardlink/special files and mount crossings, and hashes
+aliases (an exact, fd-verified, empty ancestor-only .git directory is not a repository; its identity and observed emptiness are bound into each check; all target/nested markers remain blocked), refuses symlink/hardlink/special files and mount crossings, and hashes
 bounded source contents (4096 entries, 16 MiB, 32 levels) without exporting
 content or hashes. Git itself validates the initial branch by fixed
 check-ref-format invocation. Directory access permission is checked without
@@ -24,9 +24,9 @@ guidance banner, not a simulated completed wizard.
 A Linux-only unit-test adapter owns a newly-created isolated fixture directory,
 uses a consumable plan and separate confirmation, runs actual Git init with
 empty templates in a same-filesystem private staging directory, verifies
-branch/format/unborn state, rechecks source and publishes the complete
+branch/format/unborn state, flushes generated files and directories, rechecks source and publishes the complete
 Git-generated metadata with fd-relative renameat2(RENAME_NOREPLACE). After
-publication it verifies actual Git and source bytes again; unknown postreadback
+publication it flushes both pinned rename parents and verifies actual Git and source bytes again; unknown postreadback
 must not retry or remove created metadata. Test adapter is excluded from
 production builds and cannot accept user directory paths. Real source
 preservation, conflict and reinitialization rejection, symlink and replacement

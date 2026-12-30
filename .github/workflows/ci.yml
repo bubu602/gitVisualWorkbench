@@ -2,7 +2,7 @@ name: GitDock P0 build and tests
 on:
   push:
     # Only an explicit push to ci/macos opts into the separate macOS regression.
-    branches: [main, ci/linux-fast, ci/native, ci/macos]
+    branches: [main, ci/linux-fast, ci/native, ci/macos, ci/v3-native, ci/v3-macos]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
@@ -105,7 +105,7 @@ jobs:
       fail-fast: false
       matrix:
         # Select hosts before expanding jobs. Automatic builds never queue a Mac.
-        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/ci/macos' && '["macos-15"]' || '["ubuntu-24.04","windows-2025"]') }}
+        os: ${{ fromJSON(github.event_name == 'push' && (github.ref == 'refs/heads/ci/macos' || github.ref == 'refs/heads/ci/v3-macos') && '["macos-15"]' || '["ubuntu-24.04","windows-2025"]') }}
     runs-on: ${{ matrix.os }}
     # Allow a cold Windows dependency build, but keep Linux/macOS bounded.
     timeout-minutes: ${{ matrix.os == 'windows-2025' && 45 || 30 }}
@@ -278,7 +278,7 @@ jobs:
     # The macOS regression produces no Linux or Windows packages.
     if: >-
       always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped' &&
-      (github.event_name != 'push' || github.ref != 'refs/heads/ci/macos')
+      (github.event_name != 'push' || (github.ref != 'refs/heads/ci/macos' && github.ref != 'refs/heads/ci/v3-macos'))
     strategy:
       fail-fast: false
       matrix:
@@ -291,6 +291,7 @@ jobs:
     timeout-minutes: 20
     env:
       FIXTURE_COMMITS: ${{ matrix.fixture_commits }}
+      GITDOCK_V3_EVIDENCE_PROBE: ${{ github.ref == 'refs/heads/ci/v3-native' }}
       EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
     steps:
       # Separate runner. No checkout, Qt SDK, Protobuf SDK, Rust, vcpkg or build toolchain setup.
@@ -317,19 +318,22 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: GitDock-acceptance-${{ matrix.os }}-${{ matrix.fixture_commits }}-${{ github.run_attempt }}
-          path: acceptance/report.json
+          path: |
+            acceptance/report.json
+            acceptance/v3-partial/
           if-no-files-found: warn
           retention-days: 30
   installed-preview-macos:
     needs: test
     # One separate runner checks all three scales against the same DMG.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/macos' && needs.test.result == 'success'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/ci/macos' || github.ref == 'refs/heads/ci/v3-macos') && needs.test.result == 'success'
     name: installed-preview (macos-15)
     runs-on: macos-15
     # Allow three 20-minute scales plus download and report upload.
     timeout-minutes: 65
     env:
       EXPECTED_COMMIT: ${{ github.sha }}
+      GITDOCK_V3_EVIDENCE_PROBE: ${{ github.ref == 'refs/heads/ci/v3-macos' }}
     steps:
       # Separate runner. No checkout, Qt SDK, Protobuf SDK, Rust, vcpkg or build toolchain setup.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -401,7 +405,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: GitDock-acceptance-macos-15-20000-${{ github.run_attempt }}
-          path: acceptance/20000/report.json
+          path: |
+            acceptance/20000/report.json
+            acceptance/20000/v3-partial/
           if-no-files-found: warn
           retention-days: 30
       - name: Upload acceptance report (100000 commits)
@@ -409,7 +415,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: GitDock-acceptance-macos-15-100000-${{ github.run_attempt }}
-          path: acceptance/100000/report.json
+          path: |
+            acceptance/100000/report.json
+            acceptance/100000/v3-partial/
           if-no-files-found: warn
           retention-days: 30
       - name: Upload acceptance report (1000000 commits)
@@ -417,6 +425,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: GitDock-acceptance-macos-15-1000000-${{ github.run_attempt }}
-          path: acceptance/1000000/report.json
+          path: |
+            acceptance/1000000/report.json
+            acceptance/1000000/v3-partial/
           if-no-files-found: warn
           retention-days: 30

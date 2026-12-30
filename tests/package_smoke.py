@@ -462,6 +462,65 @@ def sample_app(exe, git, fixture, state, env, label):
                 peak_sampled_other_children_mib=round(peak_git/MIB, 2), sample_interval_ms=20)
     return data
 
+# Deliberately partial evidence export, separate from release_manifest.json.
+# Canonical reference digests are checked against the pinned CSVs in unit tests.
+V3_PARTIAL_REFERENCES = {
+    "GD-017": "b56aa4fa7827cfcbdb6b854da0b3c1c482aac38ce9b59ee03783eae578d52559",
+    "GD-017-B": "eee5c8522517f7147311e1c5725f96420e6ed7d2a949e3384d5b01ceaac3b3b1",
+}
+
+def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_installed):
+    """Run explicit real-app evidence probe; do not promote any ledger row."""
+    probe = state / "v3-partial-probe"
+    probe.mkdir()
+    original = snapshot(fixture)
+    execute([exe, "--v3-evidence-probe", probe], cwd=exe.parent, env=env, timeout=30)
+    observed = snapshot(fixture)
+    if original != observed:
+        raise RuntimeError("V3 probe changed repository")
+    raw = json.loads((probe / "probe.json").read_text(encoding="utf-8"))
+    if (raw.get("schema") != "v3-partial-probe-1" or raw.get("probe_completed") is not True
+            or raw.get("release_eligible") is not False or not raw.get("assertions")
+            or not all(a.get("pass") is True for a in raw["assertions"])):
+        raise RuntimeError("V3 partial evidence failed")
+    if native_installed:
+        validate_display_backend(raw, env)
+    platform_id = {"Linux":"linux-x64","Windows":"windows-x64","Darwin":"macos-arm64"}[platform.system()]
+    actual_arch = platform.machine().lower()
+    if (platform_id == "macos-arm64" and actual_arch not in ("arm64","aarch64")
+            or platform_id != "macos-arm64" and actual_arch not in ("amd64","x86_64")):
+        raise RuntimeError("V3 probe platform architecture mismatch")
+    output.mkdir(parents=True, exist_ok=False)
+    before = hashlib.sha256(json.dumps(original,sort_keys=True).encode()).hexdigest()
+    after = hashlib.sha256(json.dumps(observed,sort_keys=True).encode()).hexdigest()
+    results = {}
+    for identifier,reference_sha in V3_PARTIAL_REFERENCES.items():
+        png = probe / (identifier + ".png")
+        if png.stat().st_size < 32 or png.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+            raise RuntimeError("V3 probe screenshot missing or malformed")
+        shutil.copyfile(png, output / png.name)
+        obs = output / (identifier + ".json")
+        obs.write_text(json.dumps({
+            "id":identifier,"candidate":identity["candidate_sha"],"platform":platform_id,
+            "reference_sha256":reference_sha,"result":"partial","release_eligible":False,
+            "assertions":raw["assertions"],"capture_method":raw["screenshot_method"],
+            "scope":raw["scope"],"side_effects":{"before":before,"after":after,
+                "expected":"unchanged fixture","observed":"unchanged fixture"}
+        },ensure_ascii=False,indent=2),encoding="utf-8")
+        results[identifier] = {"reference_sha256":reference_sha,"result":"partial",
+            "observations":{"path":obs.name,"sha256":digest(obs)},
+            "screenshot":{"path":png.name,"sha256":digest(output/png.name)}}
+    manifest = {
+        "schema":"v3-partial-evidence-1","candidate":identity["candidate_sha"],
+        "platform":platform_id,"package_sha256":identity["package_sha256"],
+        "run_id":identity["run_id"],"native_installed":bool(native_installed),
+        "display_backend":raw["display_backend"],"release_eligible":False,
+        "results":results,"limitations":["fallback viewer absence not independently probed",
+        "visual reference review and full cases not performed","no independent manifest attestation"]
+    }
+    (output/"partial-manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")
+    return manifest
+
 def artifact_identity(package_dir, expected_commit, expected_run, expected_runner):
     """Bind the downloaded package and harness to the verified checkout/run.
 
@@ -541,6 +600,9 @@ def test(package_dir, count, report):
                 result["native_evidence"]["repository_snapshot_rounds"] += 1
                 if list((state / "temp").glob("gitdock-private-index-*")):
                     raise RuntimeError("private index not removed on normal exit")
+            if os.environ.get("GITDOCK_V3_EVIDENCE_PROBE") == "true":
+                probe = capture_v3_partial(exe,fixture,state,env,report.parent / "v3-partial",identity,native_installed=True)
+                result["v3_partial_probe"] = {"release_eligible":False,"ids":list(probe["results"])}
             # Verify removal separately from normal application exit.
             # Upgrade/rollback between different signed releases is intentionally not claimed.
             installer.uninstall()

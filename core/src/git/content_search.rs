@@ -192,17 +192,32 @@ impl Git{
             display_directory:if q.directory.is_empty(){"/".into()}else{path_display(&q.directory)},offset:q.offset,total,entries})
     }
     pub async fn commit_content_search(&self,ctx:&Context,q:&CommitContentSearchQuery,cancel:Cancel)->Result<CommitContentSearch>{
+        if !q.path.is_empty()&&!valid_path(&q.path){return Err(invalid());}
         if q.literal.trim().is_empty()||q.literal.len()>256||q.literal.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return Err(invalid());}
+        if ctx.repo.tree_id!=q.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
+        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         self.revision(ctx,&q.oid,&cancel).await?;
         let scratch=self.private_object_view(ctx,&cancel).await?;
-        let args=["grep","--no-textconv","--no-recurse-submodules","-I","-n","-z","--fixed-strings","--ignore-case",
-            "--no-color","--no-heading","--no-break","--full-name","--threads=1","--max-count=101","-e",&q.literal,&q.oid,"--"]
-            .iter().map(|s|s.to_string()).collect::<Vec<_>>();
-        let (code,raw)=self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        if q.regex{
+            // Validate Git's actual POSIX ERE using a generated empty tree
+            // owned by this private lease, independent of source contents.
+            let (code,raw)=Box::pin(self.run_child(self.command(Some(scratch.path()),&["mktree".to_owned()]),Some(vec![]),cancel.clone(),Duration::from_secs(5),true,None,256)).await?;
+            if code!=Some(0){return Err(failed());}let empty=line(&raw)?;if !is_oid(&empty,ctx.oid_len){return Err(failed());}
+            let args=["grep","--quiet","--extended-regexp","-e",&q.literal,&empty,"--"].map(str::to_owned);
+            let (code,_)=Box::pin(self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(5),true,None,256)).await?;
+            if code==Some(128){return Err(failure(ErrorCode::InvalidRequest,"正则表达式无效"));}if code!=Some(1){return Err(failed());}
+        }
+        let mut options=vec!["--literal-pathspecs","grep","--no-textconv","--no-recurse-submodules","-I","-n","-z",if q.regex{"--extended-regexp"}else{"--fixed-strings"}];
+        if !q.case_sensitive{options.push("--ignore-case");}
+        options.extend(["--no-color","--no-heading","--no-break","--full-name","--threads=1","--max-count=101","-e",&q.literal,&q.oid,"--"]);
+        let args=options.iter().map(|s|s.to_string()).collect::<Vec<_>>();let mut cmd=self.command(Some(scratch.path()),&args);
+        if !q.path.is_empty(){cmd.arg(literal_os_path(&q.path)?);}
+        let (code,raw)=self.run_child(cmd,None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
         let (hits,truncated)=match code{Some(0)=>parse_hits(&raw,&q.oid)?,Some(1) if raw.is_empty()=>(vec![],false),_=>return Err(failed())};
         self.check_context(ctx,&q.tree_id,&cancel).await?;
-        Ok(CommitContentSearch{tree_id:q.tree_id.clone(),oid:q.oid.clone(),hits,truncated})
+        cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+        Ok(CommitContentSearch{tree_id:q.tree_id.clone(),oid:q.oid.clone(),hits,truncated,query:Some(q.clone())})
     }
     async fn committed_text(&self,private:&Path,commit:&str,path:&[u8],oid_len:usize,cancel:&Cancel)->Result<Vec<u8>>{
         let args=["--literal-pathspecs","ls-tree","-z","--full-tree",commit,"--"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
@@ -220,7 +235,7 @@ impl Git{
         if q.start_line==0||q.end_line<q.start_line||q.end_line>MAX_SOURCE_LINES as u32||
             q.end_line-q.start_line+1>BLAME_LINE_MAX||!valid_path(&q.path_key){return Err(invalid());}
         if ctx.repo.tree_id!=q.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
-        super::fixed_graph::graph_layout(ctx)?;let cfg=self.draft_config(ctx,&cancel).await?;
+        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;self.graph_shallow_guard(ctx,&cancel).await?;
         if ctx.repo.shallow{return Err(failure(ErrorCode::Unsupported,"浅克隆历史不完整，暂不提供行归属")); }
         self.revision(ctx,&q.oid,&cancel).await?;

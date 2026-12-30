@@ -28,3 +28,5 @@ pub mod branch_create;
 
 #[cfg(all(test, unix))]
 mod first_commit_cli;
+#[cfg(all(test, unix))]
+mod first_commit_ipc;

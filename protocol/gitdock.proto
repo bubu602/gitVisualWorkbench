@@ -7,10 +7,18 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    EnvironmentQuery environment = 79;
     MaintenanceSpaceQuery maintenance_space = 101;
     MaintenancePackQuery maintenance_pack = 102;
     InitPreflightQuery init_preflight = 77;
+    FirstCommitReviewRequest first_commit_review = 87;
+    FirstCommitConfirmRequest first_commit_confirm = 88;
+    FirstCommitTaskRequest first_commit_status = 89;
+    FirstCommitTaskRequest first_commit_reconcile = 90;
+    MaintenancePackQuery maintenance_index = 103;
+    MaintenanceSpaceQuery maintenance_prune_packed = 104;
     LocalConfigQuery local_config = 61;
+    LocalConfigQuery maintenance_config = 91;
     LocalConfigQuery alias_config = 71;
     LocalConfigQuery remote_config = 62;
     ExactRefQuery exact_refs = 51;
@@ -19,6 +27,7 @@ message Request {
     VersionQuery version_description = 44;
     TrackingDraftQuery tracking_draft = 67;
     CommitAncestorsQuery commit_ancestors = 73;
+    CherryReviewQuery cherry_review = 85;
     LastModifiedQuery last_modified = 81;
     HistoricalChangesQuery historical_changes = 83;
     Hello hello = 10;
@@ -52,6 +61,8 @@ message Request {
     FileHistoryQuery file_history = 37;
     LargeFilesQuery large_files = 59;
     CommitAttributesQuery commit_attributes = 49;
+    ObjectInspectQuery object_inspect = 96;
+    IndexInspectQuery index_inspect = 95;
     FileHashQuery file_hash = 94;
     RefNameQuery ref_name_check = 93;
     ReplacementQuery replacements = 69;
@@ -96,14 +107,19 @@ message RemoteConfigRow {
 message AliasConfigRow {
   string display_name = 1; uint32 definitions = 2; uint32 empty_count = 3; uint32 shell_like_count = 4;
 }
+message MaintenanceConfigOverview {
+ string tree_id = 1; uint32 registration_count = 2; uint32 empty_registration_count = 3;
+ uint32 duplicate_registration_count = 4; uint32 auto_count = 5; uint32 strategy_count = 6;
+ uint32 task_setting_count = 7; uint32 include_count = 8;
+}
 message AliasConfigOverview { string tree_id = 1; repeated AliasConfigRow aliases = 2; uint32 include_count = 3; }
 message RemoteConfigOverview { string tree_id = 1; repeated RemoteConfigRow remotes = 2; uint32 include_count = 3; bool rewrite_rules_present = 4; }
-message ExactRefQuery { string tree_id = 1; repeated string inputs = 2; }
+message ExactRefQuery { string tree_id = 1; repeated string inputs = 2; bool reachable = 3; bool tags_only = 4; }
 message ExactRefRow {
   string input = 1; string oid = 2; string commit_oid = 3; string object_type = 4;
-  repeated string names = 5; bool ambiguous = 6; bool truncated = 7;
+  repeated string names = 5; bool ambiguous = 6; bool truncated = 7; string reachable_name = 8; uint32 distance = 9;
 }
-message ExactRefResults { string tree_id = 1; repeated ExactRefRow rows = 2; }
+message ExactRefResults { string tree_id = 1; repeated ExactRefRow rows = 2; bool reachable = 3; bool tags_only = 4; }
 message SignatureMetadataQuery { string tree_id = 1; string oid = 2; }
 message SignatureMetadata {
   string tree_id = 1; string oid = 2; string object_type = 3; string target_oid = 4;
@@ -139,10 +155,18 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    EnvironmentResult environment = 80;
     MaintenanceSpace maintenance_space = 101;
     MaintenancePack maintenance_pack = 102;
     InitPreflight init_preflight = 78;
+    FirstCommitPlan first_commit_review = 87;
+    FirstCommitTask first_commit_confirm = 88;
+    FirstCommitTask first_commit_status = 89;
+    FirstCommitTask first_commit_reconcile = 90;
+    MaintenanceIndex maintenance_index = 103;
+    MaintenancePrunePacked maintenance_prune_packed = 104;
     LocalConfigOverview local_config = 62;
+    MaintenanceConfigOverview maintenance_config = 92;
     AliasConfigOverview alias_config = 72;
     RemoteConfigOverview remote_config = 63;
     ExactRefResults exact_refs = 52;
@@ -176,6 +200,7 @@ message Response {
     CommitBlame commit_blame = 34;
     TrackingDraft tracking_draft = 68;
     CommitAncestors commit_ancestors = 74;
+    CherryReview cherry_review = 86;
     LastModifiedResult last_modified = 82;
     HistoricalChanges historical_changes = 84;
     MergePreview merge_preview = 35;
@@ -184,6 +209,8 @@ message Response {
     FileHistoryResults file_history = 38;
     LargeFiles large_files = 60;
     CommitAttributes commit_attributes = 50;
+    ObjectInspectResult object_inspect = 96;
+    IndexInspectResult index_inspect = 95;
     FileHashResult file_hash = 94;
     RefNameCheck ref_name_check = 93;
     ReplacementOverview replacements = 70;
@@ -233,9 +260,9 @@ enum BranchDraftStatus {
 }
 message BranchDraft { string tree_id = 1; string target_oid = 2; string name = 3; BranchDraftStatus status = 4; }
 // Search immutable commit contents only. The source working tree is never read.
-message CommitContentSearchQuery { string tree_id = 1; string oid = 2; string literal = 3; }
+message CommitContentSearchQuery { string tree_id = 1; string oid = 2; string literal = 3; bool regex = 4; bool case_sensitive = 5; bytes path = 6; }
 message CommitContentHit { bytes path_key = 1; string display_path = 2; uint32 line = 3; string snippet = 4; }
-message CommitContentSearch { string tree_id = 1; string oid = 2; repeated CommitContentHit hits = 3; bool truncated = 4; }
+message CommitContentSearch { string tree_id = 1; string oid = 2; repeated CommitContentHit hits = 3; bool truncated = 4; CommitContentSearchQuery query = 5; }
 message CommitFileContextQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; uint32 center_line = 4; uint32 radius = 5; }
 message CommitSourceLine { uint32 line = 1; string text = 2; bool masked = 3; }
 message CommitFileContext {
@@ -299,6 +326,12 @@ message LargeFiles { string tree_id = 1; string oid = 2; uint32 regular_count = 
 message CommitAttributesQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; }
 message CommitAttribute { string name = 1; string value = 2; bool masked = 3; }
 message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4; string blob_oid = 5; repeated CommitAttribute attributes = 6; }
+message ObjectInspectQuery { string tree_id=1; string oid=2; bool size_only=3; repeated string trail=4; }
+message ObjectInspectResult { ObjectInspectQuery selection=1; string kind=2; uint64 size=3; repeated ObjectInspectField fields=4; }
+message ObjectInspectField { string name=1; string value=2; string kind=3; string target_oid=4; }
+message IndexInspectQuery { string tree_id=1; bytes path_prefix=2; bool conflicts_only=3; }
+message IndexInspectResult { string tree_id=1; bytes path_prefix=2; bool conflicts_only=3; bool index_present=4; string snapshot_id=5; repeated IndexInspectRow rows=6; }
+message IndexInspectRow { bytes path_key=1; string display_path=2; repeated IndexStage stages=3; }
 message FileHashQuery { string tree_id=1; bytes path_key=2; bool confirm_raw=3; bool use_filters=4; bool write_object=5; bool committed_only=6; }
 message FileHashResult { string tree_id=1; bytes path_key=2; string oid=3; uint64 size=4; string object_format=5; bool committed_only=6; }
 message RefNameQuery { string tree_id=1; string name=2; bool branch=3; }
@@ -689,7 +722,8 @@ message TagDraft {
 message AmendDraftQuery { string tree_id = 1; string staged_snapshot_id = 2; string message = 3; string head_oid = 4; }
 // Two first-parent ranges, oldest first; each excludes its base and includes its tip.
 message PatchRangeQuery { string tree_id = 1; string left_base = 2; string left_tip = 3; string right_base = 4; string right_tip = 5; }
-message PatchRangeComparison { PatchRangeQuery query = 1; repeated PatchIdentity left = 2; repeated PatchIdentity right = 3; }
+message PatchRangeComparison { PatchRangeQuery query = 1; repeated PatchIdentity left = 2; repeated PatchIdentity right = 3; repeated PatchRangePair pairs = 4; }
+message PatchRangePair { uint32 left_index = 1; uint32 right_index = 2; string left_oid = 3; string right_oid = 4; string relation = 5; string subject = 6; repeated string difference = 7; bool truncated = 8; }
 
 // GD-037/038: a fixed commit or a local short branch at an expected OID.
 // No checkout, switch, stash, force, confirmation token or execution endpoint.
@@ -738,4 +772,68 @@ message MaintenancePack {
 }
 // Read-only preflight; there is deliberately no production initialization command.
 message InitPreflightQuery { string directory = 1; string branch = 2; string object_format = 3; bool bare = 4; bool trusted = 5; }
-message InitPreflight { string directory = 1; string branch = 2; string object_format = 3; uint32 files = 4; uint32 directories = 5; uint64 total_bytes = 6; bool read_only = 7; bool production_create_available = 8; }
+message InitPreflight { string directory = 1; string branch = 2; string object_format = 3; uint32 files = 4; uint32 directories = 5; uint64 total_bytes = 6; bool read_only = 7; bool production_create_available = 8; repeated InitPreviewEntry entries = 9; bool preview_truncated = 10; }
+message InitPreviewEntry { string display_name = 1; bool directory = 2; }
+
+// Reserved write-transaction contract. The normal installed dispatcher remains
+// read-only and rejects these actions. Private disposable verification uses a
+// server-prepared independent backup/candidate; no repository path, command,
+// raw receipt, execution ticket or mutable object selector crosses this boundary.
+message FirstCommitReviewRequest {}
+message FirstCommitConfirmRequest {
+  bytes plan_id = 1;
+  bytes receipt_digest = 2;
+  bytes challenge = 3;
+  bool explicitly_confirmed = 4;
+}
+message FirstCommitTaskRequest { bytes plan_id = 1; }
+message FirstCommitPlan {
+  bytes plan_id = 1;
+  bytes receipt_digest = 2;
+  bytes challenge = 3;
+  string candidate_oid = 4;
+  string tree_oid = 5;
+  bool independently_restored = 6;
+}
+enum FirstCommitTaskState {
+  FIRST_COMMIT_TASK_STATE_UNSPECIFIED = 0;
+  FIRST_COMMIT_TASK_STATE_QUEUED = 1;
+  FIRST_COMMIT_TASK_STATE_RUNNING = 2;
+  FIRST_COMMIT_TASK_STATE_CANCEL_REQUESTED = 3;
+  FIRST_COMMIT_TASK_STATE_PAUSED = 4;
+  FIRST_COMMIT_TASK_STATE_PARTIAL = 5;
+  FIRST_COMMIT_TASK_STATE_UNKNOWN = 6;
+  FIRST_COMMIT_TASK_STATE_COMPLETED = 7;
+  FIRST_COMMIT_TASK_STATE_FAILED = 8;
+  FIRST_COMMIT_TASK_STATE_CANCELED = 9;
+  FIRST_COMMIT_TASK_STATE_ABANDONED = 10;
+}
+message FirstCommitTask {
+  bytes plan_id = 1;
+  int64 task_id = 2;
+  int64 sequence = 3;
+  FirstCommitTaskState state = 4;
+}
+
+// Fixed executable-only diagnostics; no repository, external program or free argv.
+message EnvironmentQuery { bool build_options = 1; }
+message EnvironmentCapability { string command = 1; string state = 2; string entry = 3; }
+message EnvironmentResult { string git_version = 1; repeated EnvironmentCapability capabilities = 2; string redacted_build_output = 3; bool build_options_observed = 4; }
+
+message MaintenanceIndexRow {
+  string oid = 1; uint64 offset = 2; string crc32 = 3;
+  string object_type = 4; uint64 bytes = 5;
+}
+message MaintenanceIndex {
+  string tree_id = 1; string pack_id = 2; bool verified = 3;
+  bool missing_pair = 4; repeated MaintenanceIndexRow rows = 5;
+}
+
+message CherryReviewQuery { string tree_id = 1; string upstream_oid = 2; string target_oid = 3; }
+message CherryReviewRow { string oid = 1; bool equivalent = 2; string subject = 3; }
+message CherryReview { CherryReviewQuery query = 1; repeated CherryReviewRow rows = 2; }
+message MaintenancePrunePackedRow { string oid = 1; string verified_pack_id = 2; bool candidate = 3; }
+message MaintenancePrunePacked {
+  string tree_id = 1; repeated MaintenancePrunePackedRow rows = 2;
+  uint32 candidate_count = 3; bool verified = 4;
+}

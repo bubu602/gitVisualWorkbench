@@ -1,3 +1,5 @@
+#[path = "protocol/environment.rs"]
+mod environment;
 #[path = "protocol/maintenance.rs"]
 mod maintenance;
 // Real core subprocess, real local disposable Git repositories, no network.
@@ -16,6 +18,8 @@ mod commit_note;
 mod ref_check;
 #[path = "protocol/file_hash.rs"]
 mod file_hash;
+#[path = "protocol/object_diagnostics.rs"]
+mod object_diagnostics;
 #[path = "protocol/replacements.rs"]
 mod replacements;
 #[path = "protocol/attr_object.rs"]
@@ -405,7 +409,7 @@ fn immutable_commit_content_search_and_exact_line_context_do_not_touch_worktree(
         std::fs::write(dir.join(name),b"only live marker exists here\n").unwrap();git(dir,&["add","--",name]);
         std::fs::write(dir.join("live.txt"),b"live-only-unique\n").unwrap();
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
-        let search=|literal:&str,oid:&str|Action::CommitContentSearch(CommitContentSearchQuery{tree_id:repo.tree_id.clone(),oid:oid.into(),literal:literal.into()});
+        let search=|literal:&str,oid:&str|Action::CommitContentSearch(CommitContentSearchQuery{tree_id:repo.tree_id.clone(),oid:oid.into(),literal:literal.into(),..Default::default()});
         let Reply::CommitContentSearch(result)=c.call(search("MARKER",&target)) else{panic!("search")};
         assert_eq!(result.hits.len(),if cfg!(unix){4}else{3});assert!(!result.truncated);
         let lines=result.hits.iter().filter(|h|h.path_key==name.as_bytes()).map(|h|h.line).collect::<Vec<_>>();assert_eq!(lines,vec![2,4]);
@@ -413,6 +417,9 @@ fn immutable_commit_content_search_and_exact_line_context_do_not_touch_worktree(
         assert!(!result.encode_to_vec().windows(b"fixture-marker-secret".len()).any(|x|x==b"fixture-marker-secret"));
         assert!(matches!(c.call(search("live-only-unique",&target)),Reply::CommitContentSearch(r) if r.hits.is_empty()));
         assert!(matches!(c.call(search(".*",&target)),Reply::CommitContentSearch(r) if r.hits.is_empty()));
+        let re=CommitContentSearchQuery{tree_id:repo.tree_id.clone(),oid:target.clone(),literal:"MARKER [a-z]+".into(),regex:true,case_sensitive:true,path:name.as_bytes().to_vec()};
+        let Reply::CommitContentSearch(r)=c.call(Action::CommitContentSearch(re.clone()))else{panic!("regex")};assert_eq!(r.hits.len(),1);assert_eq!(r.hits[0].line,4);
+        assert!(matches!(c.call(Action::CommitContentSearch(CommitContentSearchQuery{literal:"[".into(),..re})),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
         assert!(matches!(c.call(search("--no-index",&target)),Reply::CommitContentSearch(r) if r.hits.is_empty()));
         assert!(matches!(c.call(search("x\ny",&target)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
         let context=|key:&[u8],line:u32|Action::CommitFileContext(CommitFileContextQuery{tree_id:repo.tree_id.clone(),oid:target.clone(),path_key:key.to_vec(),center_line:line,radius:2});
@@ -1495,7 +1502,7 @@ fn exact_local_refs_and_unverified_signature_metadata_both_formats(){
         let signed_tag=String::from_utf8(git(dir,&["hash-object","-w","-t","tag","tag-object"])).unwrap().trim().to_owned();
         git(dir,&["update-ref","refs/tags/signed-tag",&signed_tag]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
-        let resolve=|names:&[&str]|Action::ExactRefs(ExactRefQuery{tree_id:repo.tree_id.clone(),inputs:names.iter().map(|x|x.to_string()).collect()});
+        let resolve=|names:&[&str]|Action::ExactRefs(ExactRefQuery{tree_id:repo.tree_id.clone(),inputs:names.iter().map(|x|x.to_string()).collect(),..Default::default()});
         let sig=|oid:&str|Action::SignatureMetadata(SignatureMetadataQuery{tree_id:repo.tree_id.clone(),oid:oid.into()});
         let before=snapshot(dir);
         let Reply::ExactRefs(result)=c.call(resolve(&["same","refs/heads/same","annotated","signed-tag","missing",&base]))else{panic!("resolve")};
@@ -1602,6 +1609,7 @@ fn patch_ranges_preserve_order_and_do_not_force_matches(){
         assert_eq!(r.left.iter().map(|p|p.oid.as_str()).collect::<Vec<_>>(),[first.as_str(),old.as_str()]);
         assert_eq!(r.right.iter().map(|p|p.oid.as_str()).collect::<Vec<_>>(),[newfirst.as_str(),new.as_str()]);
         assert_eq!(r.left[0].stable_id,r.right[0].stable_id);assert_ne!(r.left[1].stable_id,r.right[1].stable_id);
+        assert!(r.pairs.iter().any(|p|p.relation=="<"&&p.left_oid==old));assert!(r.pairs.iter().any(|p|p.relation==">"&&p.right_oid==new));
         assert!(matches!(c.call(query(&base,&base,&new,&new)),Reply::PatchRange(r) if r.left.is_empty()&&r.right.is_empty()));
         assert!(matches!(c.call(query(&new,&old,&base,&new)),Reply::Failure(_)));
         assert!(matches!(c.call(query("HEAD",&old,&base,&new)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
@@ -1855,6 +1863,84 @@ fn historical_changes_filters_deletions_and_preserves_parent(){
         let Reply::HistoricalChanges(r)=c.call(Action::HistoricalChanges(q.clone()))else{panic!("deleted history")};
         assert_eq!(r.rows.len(),1);assert_eq!(r.rows[0].parent_oid,parent);assert_eq!(r.rows[0].commit_oid,tip);assert_eq!(r.rows[0].path_key,b"deleted");
         let Reply::HistoricalChanges(r)=c.call(Action::HistoricalChanges(HistoricalChangesQuery{deletions_only:false,..q}))else{panic!("full history")};assert_eq!(r.rows.len(),3);
+        assert_unchanged(&before,p);
+    }
+}
+
+#[test]
+fn direct_maintenance_registration_metadata_is_bounded_and_redacted(){
+    use gitdock_core::pb::LocalConfigQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","base"]);
+        for value in ["private-directory with space","private-directory with space",""]{
+            git(dir,&["config","--local","--add","maintenance.repo",value]);
+        }
+        git(dir,&["config","--local","maintenance.auto","false"]);
+        git(dir,&["config","--local","maintenance.strategy","private-strategy"]);
+        git(dir,&["config","--local","maintenance.commit-graph.enabled","true"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let before=snapshot(dir);let q=||Action::MaintenanceConfig(LocalConfigQuery{tree_id:repo.tree_id.clone()});
+        let Reply::MaintenanceConfig(m)=c.call(q())else{panic!("maintenance metadata")};
+        assert_eq!((m.registration_count,m.empty_registration_count,m.duplicate_registration_count,m.auto_count,m.strategy_count,m.task_setting_count),(3,1,1,1,1,1));
+        assert!(!m.encode_to_vec().windows(8).any(|s|s==b"private-"));
+        assert_eq!(snapshot(dir),before);
+        std::fs::write(dir.join(".git/config.lock"),b"fixture").unwrap();
+        let before=snapshot(dir);assert!(matches!(c.call(q()),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn cherry_review_marks_equivalent_and_unapplied_in_real_branch_order(){
+    use gitdock_core::pb::CherryReviewQuery;
+    for fmt in ["sha1","sha256"]{
+        let r=workspace_fixture(fmt);let p=r.path();
+        git(p,&["commit","--allow-empty","-qm","base"]);git(p,&["branch","feature"]);
+        std::fs::write(p.join("same"),"same patch").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","upstream applied"]);let upstream=oid(p);
+        git(p,&["switch","-q","feature"]);std::fs::write(p.join("same"),"same patch").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","equivalent different ID"]);let eq=oid(p);assert_ne!(eq,upstream);
+        std::fs::write(p.join("new"),"new patch").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","new feature"]);let target=oid(p);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let q=CherryReviewQuery{tree_id:repo.tree_id,upstream_oid:upstream.clone(),target_oid:target.clone()};
+        let Reply::CherryReview(r)=c.call(Action::CherryReview(q.clone()))else{panic!("cherry")};assert_eq!(r.rows.len(),2);
+        assert_eq!((&r.rows[0].oid,r.rows[0].equivalent),(&eq,true));assert_eq!((&r.rows[1].oid,r.rows[1].equivalent),(&target,false));
+        let Reply::CherryReview(r)=c.call(Action::CherryReview(CherryReviewQuery{upstream_oid:target,..q}))else{panic!("empty")};assert!(r.rows.is_empty());
+        assert_unchanged(&before,p);
+    }
+}
+
+#[test]
+fn reachable_name_preserves_objects_order_tag_filter_and_unreachable(){
+    use gitdock_core::pb::ExactRefQuery;
+    for fmt in ["sha1","sha256"]{
+        let r=workspace_fixture(fmt);let p=r.path();git(p,&["commit","--allow-empty","-qm","base"]);let base=oid(p);
+        git(p,&["commit","--allow-empty","-qm","tip"]);let tip=oid(p);git(p,&["tag","v-tip"]);
+        // An unreferenced root object has no reachable ref name.
+        let tree=String::from_utf8(git(p,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
+        let orphan=String::from_utf8(git(p,&["commit-tree",&tree,"-m","orphan"])).unwrap().trim().to_owned();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let q=ExactRefQuery{tree_id:repo.tree_id,inputs:vec![base.clone(),orphan.clone(),tip.clone()],reachable:true,tags_only:true};
+        let Reply::ExactRefs(r)=c.call(Action::ExactRefs(q))else{panic!("name-rev")};
+        assert_eq!(r.rows.len(),3);assert_eq!(r.rows[0].input,base);assert!(r.rows[0].reachable_name.contains("v-tip"));assert_eq!(r.rows[0].distance,1);
+        assert_eq!(r.rows[1].input,orphan);assert_eq!(r.rows[1].reachable_name,"");
+        assert_eq!(r.rows[2].input,tip);assert!(r.rows[2].reachable_name.contains("v-tip"));assert_eq!(r.rows[2].distance,0);
+        assert_unchanged(&before,p);
+    }
+}
+
+#[test]
+fn range_diff_returns_changed_pair_and_bounded_interdiff(){
+    use gitdock_core::pb::PatchRangeQuery;
+    for fmt in ["sha1","sha256"]{
+        let r=workspace_fixture(fmt);let p=r.path();git(p,&["commit","--allow-empty","-qm","base"]);let base=oid(p);git(p,&["branch","new"]);
+        let old_text=(0..25).map(|i|format!("shared line {i}\n")).collect::<String>();
+        std::fs::write(p.join("file"),&old_text).unwrap();git(p,&["add","."]);git(p,&["commit","-qm","same subject"]);let left=oid(p);
+        git(p,&["switch","-q","new"]);std::fs::write(p.join("file"),old_text.replace("shared line 12","updated line 12")).unwrap();
+        git(p,&["add","."]);git(p,&["commit","-qm","same subject"]);let right=oid(p);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        let q=PatchRangeQuery{tree_id:repo.tree_id,left_base:base.clone(),left_tip:left.clone(),right_base:base,right_tip:right.clone()};
+        let Reply::PatchRange(r)=c.call(Action::PatchRange(q))else{panic!("range diff")};
+        assert_eq!(r.pairs.len(),1);let row=&r.pairs[0];assert_eq!(row.relation,"!");assert_eq!(row.left_oid,left);assert_eq!(row.right_oid,right);
+        assert!(row.difference.iter().any(|s|s.contains("updated line 12")));
         assert_unchanged(&before,p);
     }
 }

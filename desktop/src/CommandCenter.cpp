@@ -35,6 +35,8 @@ void MainWindow::showCommandCenter(bool helpMode) {
         {"config",tr("仓库配置与身份"),"GD-014 GD-015 config 配置 身份",tr("仅查询直接配置的脱敏元数据，不展开 include。"),localConfig_},
         {"config",tr("本地别名"),"GD-016 alias 别名",tr("仅统计别名元数据，不执行或展开命令。"),aliasConfig_},
         {"remote",tr("本地远端"),"GD-047 remote 远端",tr("查看直接配置的脱敏元数据，不访问网络。"),remoteConfig_},
+        {"scalar",tr("大型仓库维护诊断"),"GD-019 scalar maintenance 大型仓库",tr("只检查直接本地维护配置，不注册、不执行维护。"),maintenanceConfig_},
+        {"for-each-repo",tr("批量检查仓库"),"GD-020 batch 批量 仓库检查",tr("逐项选择已知仓库，仅检查分支与暂存状态。"),batchCheck_},
         {"version",tr("版本与环境"),"GD-018 version 环境 版本",tr("只展示成功握手和当前已验证清单的实际能力。"),environment_},
         {"restore",tr("恢复文件"),"GD-026 restore 恢复 撤销",tr("恢复可能覆盖索引或工作树。尚未开放写入执行。"),nullptr},
         {"reset",tr("重置风险预览"),"GD-043 reset restore 重置",tr("仅检查重置风险；不会移动 HEAD 或覆盖文件。"),resetRisk_},

@@ -184,9 +184,50 @@ impl Git {
         let mut budget=PatchBudget::new();
         let left=Box::pin(self.collect_range(ctx,view.path(),&q.left_base,&q.left_tip,&cancel,&mut budget)).await?;
         let right=Box::pin(self.collect_range(ctx,view.path(),&q.right_base,&q.right_tip,&cancel,&mut budget)).await?;
+        let pairs=if left.is_empty()||right.is_empty(){
+            let left_pairs=left.iter().enumerate().map(|(i,p)|crate::pb::PatchRangePair{left_index:i as u32+1,left_oid:p.oid.clone(),relation:"<".into(),..Default::default()});
+            let right_pairs=right.iter().enumerate().map(|(i,p)|crate::pb::PatchRangePair{right_index:i as u32+1,right_oid:p.oid.clone(),relation:">".into(),..Default::default()});
+            left_pairs.chain(right_pairs).collect()
+        }else{
+            let l=format!("{}..{}",q.left_base,q.left_tip);let r=format!("{}..{}",q.right_base,q.right_tip);let abbr=format!("--abbrev={}",ctx.oid_len);
+            let raw=Box::pin(self.patch_step(view.path(),&["range-diff","--no-color","--no-dual-color","--no-notes","--no-ext-diff","--no-textconv",&abbr,&l,&r],None,&cancel,&budget)).await?;
+            parse_range_diff(&raw,&left,&right,ctx.oid_len)?
+        };
         self.check_context(ctx,&q.tree_id,&cancel).await?;
-        Ok(PatchRangeComparison{query:Some(q.clone()),left,right})
+        Ok(PatchRangeComparison{query:Some(q.clone()),left,right,pairs})
     }
+}
+
+fn parse_range_diff(raw:&[u8],left:&[PatchIdentity],right:&[PatchIdentity],len:usize)->Result<Vec<crate::pb::PatchRangePair>>{
+    let mut seen_l=HashSet::new();let mut seen_r=HashSet::new();let mut rows:Vec<crate::pb::PatchRangePair>=vec![];
+    let body=raw.strip_suffix(b"\n").ok_or_else(failed)?;
+    let masked=crate::commit_review::content_hint(body)!=crate::commit_review::ContentHint::Clear;
+    for line in body.split(|b|*b==b'\n'){
+        if line.is_empty(){continue;}
+        if line[0].is_ascii_whitespace(){
+            let row=rows.last_mut().filter(|p|p.relation=="!").ok_or_else(failed)?;
+            if row.difference.len()==160{row.truncated=true;continue;}
+            // Raw author addresses and suspected credentials are not a product
+            // output. Preserve line structure while masking sensitive chunks.
+            let value=if masked||line.contains(&b'@'){"[敏感内容已隐藏]".into()}
+                else{super::content_search::snippet(line).0};
+            row.difference.push(value);continue;
+        }
+        let text=std::str::from_utf8(line).map_err(|_|unsupported())?;
+        let f=text.split_ascii_whitespace().collect::<Vec<_>>();
+        if f.len()<5||!matches!(f[2],"="|"!"|"<"|">"){return Err(failed());}
+        let side=|n:&str,id:&str,entries:&[PatchIdentity],seen:&mut HashSet<u32>|->Result<(u32,String)>{
+            let n=n.strip_suffix(':').ok_or_else(failed)?;
+            if n=="-"&&id.len()==len&&id.bytes().all(|b|b==b'-'){return Ok((0,String::new()));}
+            let i=n.parse::<u32>().ok().filter(|i|*i>0&&(*i as usize)<=entries.len()).ok_or_else(failed)?;
+            if entries[i as usize-1].oid!=id||!seen.insert(i){return Err(failed());}Ok((i,id.into()))
+        };
+        let (li,lo)=side(f[0],f[1],left,&mut seen_l)?;let (ri,ro)=side(f[3],f[4],right,&mut seen_r)?;
+        if !match f[2]{"<"=>li>0&&ri==0,">"=>li==0&&ri>0,_=>li>0&&ri>0}{return Err(failed());}
+        let subject=if masked||f[5..].iter().any(|v|v.contains('@')){"[敏感内容已隐藏]".into()}else{display(&f[5..].join(" "),256)};
+        rows.push(crate::pb::PatchRangePair{left_index:li,right_index:ri,left_oid:lo,right_oid:ro,relation:f[2].into(),subject,..Default::default()});
+    }
+    if seen_l.len()!=left.len()||seen_r.len()!=right.len(){return Err(failed());}Ok(rows)
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import v3_release_gate as g
+import package_smoke as smoke
 
 
 class ReleaseGateTests(unittest.TestCase):
@@ -15,7 +16,7 @@ class ReleaseGateTests(unittest.TestCase):
         items = g.load_ledger(ROOT)
         counts = {kind: sum(x["kind"] == kind for x in items.values()) for kind in ("page", "test", "flow")}
         self.assertEqual(counts, {"page": 235, "test": 705, "flow": 15})
-        self.assertFalse(any(x["level"] == "verified" for x in items.values()))
+        self.assertTrue(all(x["level"] in g.LEVELS for x in items.values()))
         self.assertTrue(all(x["reference"]["执行状态"] == "待执行" for x in items.values() if x["kind"] != "page"))
 
     def setUp(self):
@@ -68,6 +69,19 @@ class ReleaseGateTests(unittest.TestCase):
         path.write_bytes(path.read_bytes() + b"\n")
         with self.assertRaisesRegex(g.GateError, "reference changed"):
             g.load_ledger(self.root)
+
+    def test_current_ledger_may_be_promoted_after_independent_review(self):
+        self.data["items"]["GD-017"][2] = "verified"
+        self.save()
+        self.assertEqual(g.load_ledger(self.root)["GD-017"]["level"], "verified")
+        with self.assertRaises((g.GateError, OSError)):
+            g.verify(self.root, self.root, self.root / "manifest.json", "", g.BASE)
+
+    def test_partial_probe_reference_binding(self):
+        design = g.design(ROOT)
+        self.assertEqual(set(smoke.V3_PARTIAL_REFERENCES), {"GD-017", "GD-017-B"})
+        for key, sha in smoke.V3_PARTIAL_REFERENCES.items():
+            self.assertEqual(design[key]["reference_sha256"], sha)
 
     def test_blanket_claim_does_not_release(self):
         for item in self.data["items"].values():

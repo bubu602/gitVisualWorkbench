@@ -1,5 +1,6 @@
 //! Read-only Git allowlist. Never forward arbitrary CLI arguments or raw stderr.
 mod unstage;
+mod environment;
 mod workspace;
 mod branch_draft;
 mod reset_draft;
@@ -13,10 +14,13 @@ mod commit_note;
 mod ref_check;
 mod file_hash;
 mod maintenance;
+mod index_inspect;
+mod object_inspect;
 mod replacements;
 mod bisect;
 mod fixed_graph;
 mod last_modified;
+mod cherry_review;
 mod merge_preview;
 mod local_inventory;
 mod commit_inventory;
@@ -421,7 +425,8 @@ pub(crate) fn history_roots(ctx: &Context, scope: &str) -> Result<Vec<String>> {
 
 async fn collect<R: AsyncRead + Unpin>(mut r: R, cap: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let mut chunk = [0_u8; 8192];
+    // Heap-backed chunks keep composed subprocess futures small on Tokio workers.
+    let mut chunk = vec![0_u8; 8192];
     loop {
         let n = r.read(&mut chunk).await.map_err(|_| failed())?;
         if n == 0 { return Ok(bytes); }
