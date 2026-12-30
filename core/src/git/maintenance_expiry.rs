@@ -5,7 +5,7 @@ use super::*;
 use super::maintenance::{snapshot,hex};
 use super::maintenance_integrity::capture_roots;
 use super::maintenance_preview::write_roots;
-use crate::pb::{MaintenanceSpaceQuery,MaintenanceIntegrityQuery,MaintenanceIntegrityKind as K,MaintenanceExpiryQuery,MaintenanceExpiryPreview,MaintenanceExpiryRow};
+use crate::pb::{MaintenancePrunePackedQuery,MaintenanceIntegrityQuery,MaintenanceIntegrityKind as K,MaintenanceExpiryQuery,MaintenanceExpiryPreview,MaintenanceExpiryRow};
 use cap_fs_ext::DirExt;
 use std::{collections::{BTreeMap,BTreeSet},time::{SystemTime,UNIX_EPOCH}};
 
@@ -38,7 +38,7 @@ impl Git{
         let integrity=Box::pin(self.maintenance_integrity(ctx,&MaintenanceIntegrityQuery{tree_id:q.tree_id.clone(),ignore_reflogs:false,reachability:true},cancel.clone())).await?;
         if !integrity.complete{return Err(failure(ErrorCode::GitFailed,"完整性检查未通过，不能生成不可达对象预演"));}
         let unreachable=integrity.rows.iter().filter(|r|matches!(r.kind,k if k==K::Unreachable as i32||k==K::Dangling as i32)).map(|r|(r.oid.as_str(),r.object_type.as_str())).collect::<BTreeMap<_,_>>();
-        let duplicates=Box::pin(self.maintenance_prune_packed(ctx,&MaintenanceSpaceQuery{tree_id:q.tree_id.clone()},cancel.clone())).await?;
+        let duplicates=Box::pin(self.maintenance_prune_packed(ctx,&MaintenancePrunePackedQuery{tree_id:q.tree_id.clone(),..Default::default()},cancel.clone())).await?;
         if !duplicates.verified{return Err(failed());}
         let duplicate_ids=duplicates.rows.iter().filter(|row|row.candidate).map(|row|row.oid.as_str()).collect::<BTreeSet<_>>();
         let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;

@@ -129,11 +129,14 @@ void MainWindow::showTransportSecurity(const gitdock::v1::TransportSecurity &v){
     if(v.kind()==2){
         auto *push=new QPushButton(tr("查看所选远端的推送风险（无写入授权）"));push->setObjectName("transportPushRisk");l->addWidget(push);
         connect(push,&QPushButton::clicked,&d,[&]{destination=3;d.accept();});
+        auto *workbench=new QPushButton(tr("打开完整工作台（重新核对）"));workbench->setObjectName("transportHttpPushWorkbench");l->addWidget(workbench);
+        connect(workbench,&QPushButton::clicked,&d,[&]{destination=5;d.accept();});
     }
     if(v.kind()==8){auto *task=new QPushButton(tr("原始任务日志（未收集）"));task->setEnabled(false);l->addWidget(task);}
     auto *log=new QPushButton(tr("历史操作日志（未收集）"));log->setEnabled(false);l->addWidget(log);auto *close=new QPushButton(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
     const auto gen=generation_;if(d.exec()==QDialog::Accepted&&destination>=0&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_){
         if(destination==4){openRemoteEndpointDraft(v.remote_name(),v.tree_id());return;}
+        if(destination==5&&v.kind()==2){openLegacyHttpPushWorkbench(cs(v.remote_name()));return;}
         remoteReviewTab_=destination;
         gitdock::v1::Request req;auto *q=req.mutable_remote_review();q->set_tree_id(v.tree_id());q->set_remote_name(v.remote_name());queue({Kind::RemoteReview,std::move(req)});
     }

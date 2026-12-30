@@ -10,8 +10,19 @@ void MainWindow::buildContributorWorkbench(){
     // This actual narrow document contains full fixed IDs on both sides,
     // plus the ranked overview. Keep both panes proportionate and compact
     // instead of letting one be squeezed to the shared default minimum.
-    f.outer->setContentsMargins(12,12,12,12);f.outer->setSpacing(6);
-    for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(8,8,8,8);pane->setSpacing(6);}
+    // The genuine expanded group must remain visible together with the
+    // ranked rows at both workbench sizes. Reserve vertical space in this
+    // page only; keep each table's own scrollbars for larger real samples.
+    f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);
+    for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,6,6,6);pane->setSpacing(4);}
+    f.resultActions->setSpacing(4);f.actions->setSpacing(4);
+    f.page->setStyleSheet(QStringLiteral(
+        "QWidget#contributorWorkbench QLabel#section {font-size:15px;}"
+        "QWidget#contributorWorkbench QLabel#info, QWidget#contributorWorkbench QLabel#contributorWorkbenchSummary {padding:3px 4px;}"
+        "QWidget#contributorWorkbench QLabel[commandPreview=\"true\"] {padding:3px 6px;}"
+        "QWidget#contributorWorkbench QPushButton {padding:4px 8px;}"
+        "QWidget#contributorWorkbench QHeaderView::section {padding:3px 4px;}"
+        "QWidget#contributorWorkbench QTableView::item {padding:2px;}"));
     f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({440,460});
     auto oidFont=QFontDatabase::systemFont(QFontDatabase::FixedFont);oidFont.setPixelSize(13);
     f.conditions->addWidget(label(tr("查询条件 · 固定修订区间"),"section"));
@@ -30,17 +41,23 @@ void MainWindow::buildContributorWorkbench(){
     f.conditions->addWidget(label(tr("分组依据")));contributorWorkbenchBasis_=new QComboBox;contributorWorkbenchBasis_->setObjectName("contributorWorkbenchBasis");contributorWorkbenchBasis_->addItems({tr("原始作者名"),tr("原始提交者名")});f.conditions->addWidget(contributorWorkbenchBasis_);
     f.conditions->addWidget(label(tr("最多统计 100 次提交。原始姓名分组，不使用邮箱或身份映射；同名显示不代表同一分组。浅克隆或无效区间不自动回退。"),"info"));
     contributorWorkbenchStatus_=label(tr("请选择完整固定范围。"),"info");contributorWorkbenchStatus_->setObjectName("contributorWorkbenchStatus");contributorWorkbenchStatus_->setTextFormat(Qt::PlainText);f.conditions->addWidget(contributorWorkbenchStatus_);f.conditions->addStretch();
-    f.results->addWidget(label(tr("贡献者排名与样本计数"),"section"));
-    contributorWorkbenchSummary_=label(tr("尚未统计"),"info");contributorWorkbenchSummary_->setObjectName("contributorWorkbenchSummary");contributorWorkbenchSummary_->setTextFormat(Qt::PlainText);contributorWorkbenchSummary_->setWordWrap(true);f.results->addWidget(contributorWorkbenchSummary_);
+    auto *rankHeading=new QHBoxLayout;rankHeading->setSpacing(4);
+    rankHeading->addWidget(label(tr("贡献者排名与样本计数"),"section"));
+    contributorWorkbenchSummary_=label(tr("尚未统计"),"info");contributorWorkbenchSummary_->setObjectName("contributorWorkbenchSummary");contributorWorkbenchSummary_->setTextFormat(Qt::PlainText);contributorWorkbenchSummary_->setWordWrap(true);rankHeading->addWidget(contributorWorkbenchSummary_,1);f.results->addLayout(rankHeading);
     auto makeTable=[&](const QString &name,const QStringList &headers){
-        auto *table=new QTableWidget(0,headers.size());table->setObjectName(name);table->setHorizontalHeaderLabels(headers);table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->verticalHeader()->hide();table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);table->setTextElideMode(Qt::ElideNone);table->setWordWrap(false);table->verticalHeader()->setDefaultSectionSize(std::max(30,table->fontMetrics().height()+10));table->setMinimumHeight(106);return table;
+        auto *table=new QTableWidget(0,headers.size(),f.results->parentWidget());table->setObjectName(name);table->setHorizontalHeaderLabels(headers);table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->verticalHeader()->hide();table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);table->setTextElideMode(Qt::ElideNone);table->setWordWrap(false);table->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
+        table->ensurePolished();table->horizontalHeader()->ensurePolished();const int rowHeight=std::max(27,table->fontMetrics().height()+8);
+        table->verticalHeader()->setDefaultSectionSize(rowHeight);table->verticalHeader()->setMinimumSectionSize(rowHeight);
+        table->setMinimumHeight(table->horizontalHeader()->sizeHint().height()+2*rowHeight+2*table->frameWidth()+table->horizontalScrollBar()->sizeHint().height()+2);return table;
     };
     contributorWorkbenchGroups_=makeTable("contributorWorkbenchGroups",{tr("排名"),tr("贡献者"),tr("提交数"),tr("占样本")});f.results->addWidget(contributorWorkbenchGroups_,1);
     f.results->addWidget(label(tr("所选贡献者 · 同一样本内的独立复核提交"),"section"));
     contributorWorkbenchCommits_=makeTable("contributorWorkbenchCommits",{tr("完整提交 ID")});contributorWorkbenchCommits_->setFont(oidFont);contributorWorkbenchCommits_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);f.results->addWidget(contributorWorkbenchCommits_,1);
     contributorWorkbenchExpand_=button(tr("核对并展开"));contributorWorkbenchExpand_->setObjectName("contributorWorkbenchExpand");f.resultActions->addWidget(contributorWorkbenchExpand_);
     f.resultActions->addStretch();contributorWorkbenchOpen_=button(tr("查看所选提交"));contributorWorkbenchOpen_->setObjectName("contributorWorkbenchOpen");f.resultActions->addWidget(contributorWorkbenchOpen_);
-    f.actions->addWidget(commandPreviewPane(commandPreviewLabel(tr("固定提交区间 · 只读样本 · 不采集原始输出"),"contributorWorkbenchCommand"),"contributorWorkbenchCommandScroll"),1);
+    auto *command=commandPreviewLabel(tr("固定提交区间 · 只读样本 · 不采集原始输出"),"contributorWorkbenchCommand");command->setWordWrap(false);command->ensurePolished();
+    auto *commandScroll=commandPreviewPane(command,"contributorWorkbenchCommandScroll");f.actions->addWidget(commandScroll,1);commandScroll->ensurePolished();command->ensurePolished();commandScroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+    commandScroll->setFixedHeight(std::max(command->minimumHeight(),command->sizeHint().height())+commandScroll->horizontalScrollBar()->sizeHint().height()+2);
     contributorWorkbenchClose_=button(tr("返回历史"));contributorWorkbenchClose_->setObjectName("contributorWorkbenchClose");f.actions->addWidget(contributorWorkbenchClose_);
     contributorWorkbenchRun_=button(tr("运行统计"),true);contributorWorkbenchRun_->setObjectName("contributorWorkbenchRun");f.actions->addWidget(contributorWorkbenchRun_);
     pages_->addWidget(f.page);

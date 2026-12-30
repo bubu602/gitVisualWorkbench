@@ -64,6 +64,94 @@ def validate_rows(log, success):
                  "foreign PASS or terminal outside invocation")
 
 
+def windows_binary_digest(path, expected_size):
+    """Bounded no-follow digest using one consistent Win32 identity API.
+
+    Python 3.15 Windows path-stat/fd-stat identity representations can differ
+    on the same file. Use handle-native observations for the independent path
+    open, held read, and final reopen, not a relaxed tuple comparison.
+    """
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class HandleInfo(c.Structure):
+        _fields_=[("attributes",w.DWORD),("creation",w.FILETIME),
+                  ("access",w.FILETIME),("write",w.FILETIME),("volume",w.DWORD),
+                  ("size_high",w.DWORD),("size_low",w.DWORD),("links",w.DWORD),
+                  ("index_high",w.DWORD),("index_low",w.DWORD)]
+
+    class FileIdInfo(c.Structure):
+        _fields_=[("volume",c.c_uint64),("identifier",c.c_ubyte*16)]
+
+    kernel=c.WinDLL("kernel32",use_last_error=True)
+    create=kernel.CreateFileW
+    create.argtypes=[w.LPCWSTR,w.DWORD,w.DWORD,w.LPVOID,w.DWORD,w.DWORD,w.HANDLE]
+    create.restype=w.HANDLE
+    close=kernel.CloseHandle
+    close.argtypes=[w.HANDLE];close.restype=w.BOOL
+    file_type=kernel.GetFileType
+    file_type.argtypes=[w.HANDLE];file_type.restype=w.DWORD
+    get=kernel.GetFileInformationByHandle
+    get.argtypes=[w.HANDLE,c.POINTER(HandleInfo)];get.restype=w.BOOL
+    get_id=kernel.GetFileInformationByHandleEx
+    get_id.argtypes=[w.HANDLE,c.c_int,w.LPVOID,w.DWORD];get_id.restype=w.BOOL
+    read=kernel.ReadFile
+    read.argtypes=[w.HANDLE,w.LPVOID,w.DWORD,c.POINTER(w.DWORD),w.LPVOID]
+    read.restype=w.BOOL
+
+    def observe(handle):
+        raw,physical=HandleInfo(),FileIdInfo()
+        gate.require(file_type(handle)==1 and get(handle,c.byref(raw)) and
+                     get_id(handle,18,c.byref(physical),c.sizeof(physical)),
+                     "native pinned binary identity unavailable")
+        size=(raw.size_high<<32)|raw.size_low
+        gate.require(physical.volume!=0 and any(physical.identifier) and
+                     not raw.attributes&0x410 and raw.links==1 and 0<size<=2*1024**3,
+                     "unsafe native pinned binary")
+        # Access time can change due to the verified read; other identity and
+        # observed metadata remain identical using the same kernel API.
+        return (physical.volume,bytes(physical.identifier),raw.volume,
+                (raw.index_high<<32)|raw.index_low,size,raw.links,raw.attributes,
+                (raw.creation.dwHighDateTime<<32)|raw.creation.dwLowDateTime,
+                (raw.write.dwHighDateTime<<32)|raw.write.dwLowDateTime)
+
+    def open_named(want_read):
+        # OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | BACKUP_SEMANTICS.
+        # During the actual read hold only FILE_SHARE_READ; no mutation.
+        h=create(str(path),0x80000000 if want_read else 0x80,
+                 1 if want_read else 7,None,3,0x00200000|0x02000000,None)
+        gate.require(h not in (None,c.c_void_p(-1).value),"native pinned binary open refused")
+        return h
+
+    named=open_named(False)
+    try:
+        initial=observe(named)
+    finally:
+        close(named)
+    gate.require(initial[4]==expected_size,"native pinned binary size changed")
+    held=open_named(True)
+    try:
+        gate.require(observe(held)==initial,"native pinned binary identity changed")
+        h=hashlib.sha256();remaining=expected_size
+        buf=c.create_string_buffer(1024*1024)
+        while remaining:
+            n=w.DWORD()
+            gate.require(read(held,buf,min(len(buf),remaining),c.byref(n),None)
+                         and 0<n.value<=remaining,"short native pinned binary")
+            h.update(buf.raw[:n.value]);remaining-=n.value
+        n=w.DWORD()
+        gate.require(read(held,buf,1,c.byref(n),None) and n.value==0 and
+                     observe(held)==initial,"native pinned binary changed")
+        again=open_named(False)
+        try:
+            gate.require(observe(again)==initial,"native pinned binary name changed")
+        finally:
+            close(again)
+        return h.hexdigest()
+    finally:
+        close(held)
+
+
 def binary_digest(path):
     # Streaming bounded direct regular-file observation. Check the handle and
     # its named identity before/after; never follow a substituted final link.
@@ -72,6 +160,10 @@ def binary_digest(path):
     stamp=lambda s:(s.st_dev,s.st_ino,s.st_mode,s.st_nlink,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
     gate.require(path.is_absolute() and path.resolve(strict=True)==path and stat.S_ISREG(before.st_mode)
                  and 0<before.st_size<=2*1024**3,"unsafe pinned binary")
+    if os.name=="nt":
+        gate.require(not path.is_symlink() and not getattr(before,"st_file_attributes",0)&0x400
+                     and before.st_nlink==1,"unsafe Windows pinned binary name")
+        return windows_binary_digest(path,before.st_size)
     fd=os.open(path,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0))
     with os.fdopen(fd,"rb") as f:
         gate.require(stamp(os.fstat(f.fileno()))==stamp(before),"pinned binary identity changed")

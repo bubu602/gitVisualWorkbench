@@ -1,5 +1,5 @@
 use super::*;
-use gitdock_core::pb::{MaintenanceSpaceQuery,MaintenancePackQuery};
+use gitdock_core::pb::{MaintenanceSpaceQuery,MaintenancePackQuery,MaintenancePrunePackedQuery};
 #[test]
 fn maintenance_real_protocol_both_formats(){
     use gitdock_core::pb::{MaintenancePackIndexState as I,MaintenancePackFileState as P};
@@ -76,7 +76,7 @@ fn maintenance_prune_packed_preview_both_formats(){
         git(dir,&["repack","-a"]);
         let mut c=Client::new();c.hello();
         let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
-        let q=||Action::MaintenancePrunePacked(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()});
+        let q=||Action::MaintenancePrunePacked(MaintenancePrunePackedQuery{tree_id:repo.tree_id.clone(),..Default::default()});
         let before=snapshot(dir);
         let Reply::MaintenancePrunePacked(v)=c.call(q())else{panic!("preview")};
         assert!(v.verified&&v.candidate_count>0);
@@ -86,7 +86,7 @@ fn maintenance_prune_packed_preview_both_formats(){
             assert!(dir.join(".git/objects").join(&row.oid[..2]).join(&row.oid[2..]).is_file());
         }
         assert_eq!(before,snapshot(dir));
-        assert!(matches!(c.call(Action::MaintenancePrunePacked(MaintenanceSpaceQuery{tree_id:"stale".into()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::MaintenancePrunePacked(MaintenancePrunePackedQuery{tree_id:"stale".into(),..Default::default()})),Reply::Failure(_)));
         let id=&v.rows.iter().find(|row|row.candidate).unwrap().verified_pack_id;
         let file=dir.join(".git/objects/pack").join(format!("pack-{id}.pack"));
         let data=std::fs::read(&file).unwrap();let mut perms=std::fs::metadata(&file).unwrap().permissions();
@@ -99,6 +99,67 @@ fn maintenance_prune_packed_preview_both_formats(){
         assert_eq!(corrupted,snapshot(dir));
     }
 }
+#[test]
+fn maintenance_prune_packed_bound_observation_stale_both_formats(){
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","bound duplicate fixture"]);
+        git(dir,&["repack","-a"]);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let query=|bind,expected:&str|Action::MaintenancePrunePacked(MaintenancePrunePackedQuery{tree_id:repo.tree_id.clone(),bind_observation:bind,expected_observation_id:expected.into()});
+        let before=snapshot(dir);
+        let Reply::MaintenancePrunePacked(legacy)=c.call(query(false,""))else{panic!("legacy")};
+        assert!(legacy.verified&&legacy.observation_id.is_empty()&&legacy.candidate_count>0);
+        let Reply::MaintenancePrunePacked(old)=c.call(query(true,""))else{panic!("bound initial")};
+        assert!(old.verified&&old.observation_id.len()==64&&old.candidate_count==legacy.candidate_count&&old.rows==legacy.rows);
+        let Reply::MaintenancePrunePacked(same)=c.call(query(true,&old.observation_id))else{panic!("bound unchanged recheck")};
+        assert_eq!(same,old);
+        assert!(matches!(c.call(query(false,&old.observation_id)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(query(true,"bad")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert_unchanged(&before,dir);
+        // Independent generated fixture actor only: remove one confirmed
+        // loose duplicate, with the verified pack and all other bytes intact.
+        let chosen=old.rows.iter().find(|r|r.candidate).unwrap();
+        let relative=PathBuf::from(".git/objects").join(&chosen.oid[..2]).join(&chosen.oid[2..]);
+        let path=dir.join(&relative);let saved=std::fs::read(&path).unwrap();let original=std::fs::metadata(&path).unwrap().permissions();
+        #[cfg(windows)] {let mut writable=original.clone();writable.set_readonly(false);std::fs::set_permissions(&path,writable).unwrap();}
+        std::fs::remove_file(&path).unwrap();
+        let mut changed=before.clone();assert_eq!(changed.remove(&relative),Some(Some(saved.clone())));assert_unchanged(&changed,dir);
+        assert!(!git(dir,&["cat-file","-t",&chosen.oid]).is_empty());
+        assert!(matches!(c.call(query(true,&old.observation_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&changed,dir);
+        let Reply::MaintenancePrunePacked(fresh)=c.call(query(true,""))else{panic!("explicit fresh")};
+        assert!(fresh.verified&&fresh.observation_id.len()==64&&fresh.observation_id!=old.observation_id&&fresh.candidate_count+1==old.candidate_count);
+        assert_eq!(fresh.rows,old.rows.iter().filter(|row|row.oid!=chosen.oid).cloned().collect::<Vec<_>>());
+        assert_unchanged(&changed,dir);
+        assert!(matches!(c.call(query(true,&old.observation_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        use std::io::Write;
+        let mut output=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();output.write_all(&saved).unwrap();drop(output);
+        std::fs::set_permissions(&path,original.clone()).unwrap();assert_eq!(std::fs::read(&path).unwrap(),saved);
+        let restored=std::fs::metadata(&path).unwrap().permissions();
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;assert_eq!(restored.mode(),original.mode());}
+        #[cfg(windows)] assert_eq!(restored.readonly(),original.readonly());
+        assert_unchanged(&before,dir);
+        // Independent ref-only actor: exact same tip, no object file touched.
+        let alias=PathBuf::from(".git/refs/heads/prune-observation-fixture");
+        assert!(!dir.join(&alias).exists());let head=oid(dir);assert_eq!(head.len(),if fmt=="sha1"{40}else{64});let ref_bytes=format!("{head}\n").into_bytes();
+        std::fs::write(dir.join(&alias),&ref_bytes).unwrap();
+        let with_alias=snapshot(dir);let mut expected=before.clone();expected.insert(alias.clone(),Some(ref_bytes));assert_eq!(with_alias,expected);
+        assert!(matches!(c.call(query(true,&old.observation_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&with_alias,dir);
+        let Reply::MaintenancePrunePacked(ref_fresh)=c.call(query(true,""))else{panic!("explicit ref-only fresh")};
+        assert!(ref_fresh.verified&&ref_fresh.observation_id!=old.observation_id&&ref_fresh.rows==old.rows);assert_unchanged(&with_alias,dir);
+        // Symbolic HEAD changes to the same object; the opened context is no
+        // longer the same. Even an explicit fresh read must refuse until reopen.
+        let head_path=dir.join(".git/HEAD");let raw_head=std::fs::read(&head_path).unwrap();
+        std::fs::write(&head_path,b"ref: refs/heads/prune-observation-fixture\n").unwrap();
+        let switched=snapshot(dir);let mut expected=with_alias.clone();expected.insert(PathBuf::from(".git/HEAD"),Some(b"ref: refs/heads/prune-observation-fixture\n".to_vec()));assert_eq!(switched,expected);
+        assert_eq!(oid(dir),head);
+        assert!(matches!(c.call(query(true,&ref_fresh.observation_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&switched,dir);
+        assert!(matches!(c.call(query(true,"")),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&switched,dir);
+        std::fs::write(&head_path,raw_head).unwrap();std::fs::remove_file(dir.join(alias)).unwrap();assert_unchanged(&before,dir);
+    }
+}
+
 #[test]
 fn maintenance_derived_indexes_real_protocol_both_formats(){
     use gitdock_core::pb::{MaintenanceGraphQuery,MaintenanceIndexCheck};

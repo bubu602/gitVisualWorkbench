@@ -1,7 +1,7 @@
 //! Maintenance diagnostics run on an independent bounded object-store copy.
 //! Only exact object filenames from the opened ordinary repository are read.
 use super::*;
-use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenancePackFileState as PackState,MaintenanceIndex,MaintenanceIndexRow,MaintenancePackIndexState as IndexState,MaintenancePrunePacked,MaintenancePrunePackedRow,MaintenanceGraphQuery,MaintenanceIndexDiagnostic,MaintenanceIndexLayer,MaintenanceIndexCheck};
+use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenancePackFileState as PackState,MaintenanceIndex,MaintenanceIndexRow,MaintenancePackIndexState as IndexState,MaintenancePrunePacked,MaintenancePrunePackedQuery,MaintenancePrunePackedRow,MaintenanceGraphQuery,MaintenanceIndexDiagnostic,MaintenanceIndexLayer,MaintenanceIndexCheck};
 use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt};
 use cap_std::fs::{Dir,OpenOptions};
 use std::{collections::BTreeMap,io::{Read,Write}};
@@ -328,8 +328,37 @@ impl Git{
         Ok(out)
     }
 
-    pub async fn maintenance_prune_packed(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<MaintenancePrunePacked>{
+    pub async fn maintenance_prune_packed(&self,ctx:&Context,q:&MaintenancePrunePackedQuery,cancel:Cancel)->Result<MaintenancePrunePacked>{
+        use sha2::{Digest,Sha256};
+        use super::maintenance_integrity::capture_roots;
+        let stale=||failure(ErrorCode::StaleContext,"已观察对象或仓库范围发生变化；旧副本预演失效，请重新检查");
+        if !q.expected_observation_id.is_empty()&&(!q.bind_observation||!hex(&q.expected_observation_id,64)){return Err(invalid());}
+        if *cancel.borrow(){return Err(canceled());}
+        // Opt-in guard only; historical unbound dry-run and internal expiry
+        // call retain their original read-only scope and wire field 1.
+        let scope=if q.bind_observation{
+            let identity=preview_context_identity(ctx)?;
+            if ctx.opened_identity!=Some(identity){return Err(stale());}
+            let roots=capture_roots(ctx,&q.tree_id,true,&cancel)?;
+            if !roots.matches_opened_head(ctx)||preview_context_identity(ctx)?!=identity{return Err(stale());}
+            Some((identity,roots))
+        }else{None};
         let files=snapshot(ctx,&q.tree_id,&cancel,None)?;
+        let observation_id=if let Some((identity,roots))=&scope{
+            let mut h=Sha256::new();h.update(b"gitdock/prune-packed/read-observation/v1");
+            h.update((q.tree_id.len() as u64).to_be_bytes());h.update(q.tree_id.as_bytes());
+            for (dev,ino) in identity{h.update(dev.to_be_bytes());h.update(ino.to_be_bytes());}
+            h.update(roots.observation_digest());h.update((files.len() as u64).to_be_bytes());
+            for (name,bytes) in &files{
+                if *cancel.borrow(){return Err(canceled());}
+                h.update((name.len() as u64).to_be_bytes());h.update(name.as_bytes());h.update((bytes.len() as u64).to_be_bytes());h.update(bytes);
+            }
+            let id=format!("{:x}",h.finalize());
+            // Old input cannot become a fresh preview implicitly. No private
+            // native command is executed on mismatch, still less source write.
+            if !q.expected_observation_id.is_empty()&&q.expected_observation_id!=id{return Err(stale());}
+            id
+        }else{String::new()};
         let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
         let pack_ids=files.keys().filter_map(|name|name.strip_prefix("pack/pack-").and_then(|s|s.strip_suffix(".idx"))).collect::<Vec<_>>();
         let packs=files.keys().filter(|name|name.ends_with(".pack")).count();
@@ -368,9 +397,14 @@ impl Git{
         let expected:std::collections::BTreeSet<_>=loose.keys().filter(|oid|packed.contains_key(*oid)).cloned().collect();
         if actual!=expected{return Err(failed());}
         if snapshot(ctx,&q.tree_id,&cancel,None)?!=files{return Err(failure(ErrorCode::StaleContext,"对象目录已变化；旧预演无效，请刷新"));}
+        if let Some((identity,roots))=&scope{
+            let after=capture_roots(ctx,&q.tree_id,true,&cancel)?;
+            if &after!=roots||!after.matches_opened_head(ctx)||preview_context_identity(ctx)?!=*identity{return Err(stale());}
+        }
+        if *cancel.borrow(){return Err(canceled());}
         let rows=loose.into_keys().map(|oid|{let pack=packed.get(&oid).cloned().unwrap_or_default();
             MaintenancePrunePackedRow{candidate:actual.contains(&oid),oid,verified_pack_id:pack}}).collect();
-        Ok(MaintenancePrunePacked{tree_id:q.tree_id.clone(),rows,candidate_count:actual.len() as u32,verified:true})
+        Ok(MaintenancePrunePacked{tree_id:q.tree_id.clone(),rows,candidate_count:actual.len() as u32,verified:true,observation_id})
     }
 
     pub async fn maintenance_graph(&self,ctx:&Context,q:&MaintenanceGraphQuery,cancel:Cancel)->Result<MaintenanceIndexDiagnostic>{

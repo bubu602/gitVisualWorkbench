@@ -187,7 +187,7 @@ message Request {
     FirstCommitTaskRequest first_commit_status = 89;
     FirstCommitTaskRequest first_commit_reconcile = 90;
     MaintenancePackQuery maintenance_index = 103;
-    MaintenanceSpaceQuery maintenance_prune_packed = 104;
+    MaintenancePrunePackedQuery maintenance_prune_packed = 104;
     MaintenanceGraphQuery maintenance_graph = 107;
     MaintenanceSpaceQuery maintenance_midx = 108;
     MaintenanceIntegrityQuery maintenance_integrity = 109;
@@ -1650,10 +1650,17 @@ message MaintenanceIndex {
 message CherryReviewQuery { string tree_id = 1; string upstream_oid = 2; string target_oid = 3; }
 message CherryReviewRow { string oid = 1; bool equivalent = 2; string subject = 3; }
 message CherryReview { CherryReviewQuery query = 1; repeated CherryReviewRow rows = 2; }
+// Read-only observation binding only. Field 1 retains the historical wire shape.
+message MaintenancePrunePackedQuery {
+  string tree_id = 1; bool bind_observation = 2;
+  string expected_observation_id = 3;
+}
 message MaintenancePrunePackedRow { string oid = 1; string verified_pack_id = 2; bool candidate = 3; }
 message MaintenancePrunePacked {
   string tree_id = 1; repeated MaintenancePrunePackedRow rows = 2;
   uint32 candidate_count = 3; bool verified = 4;
+  // Snapshot fingerprint, never an execution ticket or cleanup authority.
+  string observation_id = 5;
 }
 
 // GD-233: read only the current trusted worktree index-lock metadata. This

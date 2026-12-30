@@ -28,6 +28,14 @@ pub(super) struct Roots{
     pub(super) effective:BTreeMap<String,(String,bool,bool,bool)>,
 }
 impl Roots{
+    // Deterministic bounded raw reference inventory digest; no paths or raw
+    // contents leave the native reader. Reflogs are included only if captured.
+    pub(super) fn observation_digest(&self)->[u8;32]{
+        let mut h=Sha256::new();h.update(b"gitdock/observed-roots/v1");
+        for (name,digest) in &self.observed{h.update((name.len() as u64).to_be_bytes());h.update(name.as_bytes());h.update(digest);}
+        h.finalize().into()
+    }
+
     // Compare the captured raw HEAD spelling (allow the existing parser's
     // optional final LF) and resolved exact commit against the opened scope.
     // No source Git invocation or independent reader is introduced.

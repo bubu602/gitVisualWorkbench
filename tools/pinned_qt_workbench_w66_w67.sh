@@ -149,7 +149,7 @@ for row in \
     codes=("${PIPESTATUS[@]}")
     row_rc="${codes[0]}"
     if (( codes[1] != 0 )); then row_rc=1; fi
-    printf 'actual row %s exit=%s\n' "$row" | tee -a "$log"
+    printf 'actual row %s exit=%d\n' "$row" "$row_rc" | tee -a "$log"
     if (( rc == 0 && row_rc != 0 )); then rc=$row_rc; fi
 done
 set -e

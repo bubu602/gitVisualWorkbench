@@ -144,6 +144,21 @@ for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("n
 # GD124 real selected dangling commit from bounded integrity read, not full health.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-124-dangling-{_variant}--integrityWorkbenchActualDanglingAndLateScope--sha1.png"]=(_scope,"integrity_dangling_local_page",_size)
+# GD108 actual immutable tree comparison selected native unified patch, not split view.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-108-unified-selected-patch-{_variant}--treeCompareWorkbenchActualImmutableDirectionsAndLateScope--sha1.png"]=(_scope,"tree_compare_unified_selected_patch_page",_size)
+# GD133 exact independently verified selected private pack-index observation.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-133-verified-index-{_variant}--packIndexWorkbenchActualPairsAndLateScope--sha1.png"]=(_scope,"verified_pack_index_page",_size)
+# GD170 actual selected masked HTTP push policy, no connection or write.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-170-masked-policy-{_variant}--legacyHttpPushWorkbenchActualSelectedPolicyAndPassiveAudit--sha1.png"]=(_scope,"legacy_http_push_masked_policy_page",_size)
+# GD080 actual immutable commit envelope metadata; no cryptographic verification.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-080-unverified-metadata-{_variant}--commitSignatureWorkbenchActualMetadataAndLateScope--sha1.png"]=(_scope,"commit_signature_unverified_page",_size)
+# GD199 actual bounded Qt locale and fixed source fallback, not script execution.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-199-source-fallback-{_variant}--scriptLocaleWorkbenchActualFallbackAndPassiveAudit--sha1.png"]=(_scope,"script_locale_source_fallback_page",_size)
 # GD193 strict current-state readback, never historical worker or checkout receipt.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-193-current-state-{_variant}--checkoutStateWorkbenchActualCurrentOnly--sha1.png"]=(_scope,"checkout_current_state_page",_size)

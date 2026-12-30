@@ -4,7 +4,7 @@
 use super::*;
 use super::maintenance::snapshot;
 use super::maintenance_integrity::capture_roots;
-use crate::pb::{LocalConfigQuery,MaintenanceSpaceQuery,MaintenanceIntegrityQuery,MaintenanceGcPlan,MaintenanceRedundant,MaintenanceIntegrityKind as K};
+use crate::pb::{LocalConfigQuery,MaintenanceSpaceQuery,MaintenancePrunePackedQuery,MaintenanceIntegrityQuery,MaintenanceGcPlan,MaintenanceRedundant,MaintenanceIntegrityKind as K};
 use std::collections::BTreeSet;
 
 fn policy_value(raw:&[u8])->String{
@@ -59,7 +59,7 @@ impl Git{
         if !integrity.complete{
             plan.blocker="限定完整性检查未完成，暂停回收复核".into();
         }else{
-            match Box::pin(self.maintenance_prune_packed(ctx,q,cancel.clone())).await{
+            match Box::pin(self.maintenance_prune_packed(ctx,&MaintenancePrunePackedQuery{tree_id:q.tree_id.clone(),..Default::default()},cancel.clone())).await{
                 Ok(v)=>{plan.duplicates_known=v.verified;plan.duplicate_count=v.candidate_count;}
                 Err(e) if matches!(e.code,k if k==ErrorCode::Unsupported as i32||k==ErrorCode::ResourceLimit as i32||k==ErrorCode::GitFailed as i32)=>{
                     plan.blocker="重复副本未通过安全预演，暂停回收复核".into();

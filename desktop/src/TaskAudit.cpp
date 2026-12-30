@@ -1050,7 +1050,7 @@ QString TaskAudit::actionName(int n){
         case R::kMaintenanceRegistration:return tr("本仓库注册配置只读复核");case R::kOrdinaryBatchStatus:return tr("所选仓库原始状态独立核验");
         case R::kRebaseStagedContinue:return tr("继续前完整暂存路径只读核对");case R::kOrdinaryRebaseAction:return tr("实际变基现场私有继续 / 跳过复核");case R::kFlow10StashPreview:return tr("所选贮藏固定目标私有预演");case R::kFlow08Review:return tr("分离提交与分支占用复核");case R::kWorktreeOpen:return tr("打开关联工作树");case R::kLinkedStagePreview:return tr("关联工作树原始选行预览");case R::kLinkedStageGuard:return tr("关联工作树暂存请求（写入阻止核查）");case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");
         case R::kAdvancedLog:return tr("高级只读日志查询");
-        case R::kStorageCapability:return tr("传输组件只读诊断（非业务任务）");case R::kSnapshotExport:return tr("本机私有版本候选（非远程归档）");case R::kStorageIndex:return tr("选定包私有索引校验");case R::kStoragePack:return tr("选定对象包私有生成及输入核对");case R::kStoragePackPublish:return tr("已核验对象包/索引本机输出");
+        case R::kStorageCapability:return tr("传输组件只读诊断（非业务任务）");case R::kTransportSecurity:return tr("传输组件只读诊断（非业务任务）");case R::kSnapshotExport:return tr("本机私有版本候选（非远程归档）");case R::kStorageIndex:return tr("选定包私有索引校验");case R::kStoragePack:return tr("选定对象包私有生成及输入核对");case R::kStoragePackPublish:return tr("已核验对象包/索引本机输出");
         case R::kStorageStreamPublish:return tr("本机历史流输出及读回");
         case R::kSelectedPackUnpack:return tr("所选对象包严格解包预检");
         case R::kSelectedStreamTarget:return tr("所选历史流与实际空目标只读核验");

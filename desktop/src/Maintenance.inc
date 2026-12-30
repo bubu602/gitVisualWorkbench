@@ -1,6 +1,7 @@
 #include <QPointer>
 // GD-125: one captured statistics result, presentation-only unit changes.
 void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space){
+    const auto pruneGeneration=generation_,pruneNavigation=maintenancePruneNavigation_;
     QDialog dialog(this);dialog.setWindowTitle(tr("对象空间统计（只读）"));dialog.resize(980,620);
     auto *outer=column(&dialog,14);outer->setSpacing(8);outer->addWidget(label(tr("维护与诊断 / GD-125"),"section"));
     // Keep the captured object-space summary as the dominant surface. The
@@ -41,10 +42,11 @@ void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space
     syncPack();connect(packList,&QComboBox::currentIndexChanged,&dialog,[syncPack](int){syncPack();});
     connect(copyPack,&QPushButton::clicked,&dialog,[packList,copyPack]{if(copyPack->isEnabled())QApplication::clipboard()->setText(packList->currentData().toString());});
     outer->addWidget(label(tr("关联诊断（只读或独立副本模拟）"),"section"));auto *diagnostics=new QGridLayout;diagnostics->setHorizontalSpacing(6);diagnostics->setVerticalSpacing(5);outer->addLayout(diagnostics);
-    auto *prune=button(tr("清理已打包副本（仅预览）"));auto *graph=button(tr("验证提交图索引"));auto *midx=button(tr("验证多包索引"));
+    auto *prune=button(tr("清理已打包副本（仅预览）"));auto *bindPrune=new QCheckBox(tr("绑定副本预演以复核当前输入"));bindPrune->setObjectName("maintenancePruneBindObservation");bindPrune->setChecked(false);auto *graph=button(tr("验证提交图索引"));auto *midx=button(tr("验证多包索引"));
     auto *integrity=button(tr("仓库完整性（限定范围）"));auto *repack=button(tr("重新打包（独立副本模拟）"));auto *packRefs=button(tr("打包引用（独立副本模拟）"));
     const QList<QPushButton*> related{prune,graph,midx,integrity,repack,packRefs};
     for(int i=0;i<related.size();++i){auto *b=related[i];b->setToolTip(b->text());b->setAccessibleName(b->text());diagnostics->addWidget(b,i/3,i%3);diagnostics->setColumnStretch(i%3,1);}
+    diagnostics->addWidget(bindPrune,2,0,1,3);
     // Expanding existing redacted counters does not execute another command.
     // Keep the exact values available for keyboard selection even when units
     // display a rounded number. The primary table keeps its four-row minimum.
@@ -95,7 +97,7 @@ void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space
     if(next==Integrity){gitdock::v1::Request q;auto *v=q.mutable_maintenance_integrity();v->set_tree_id(space.tree_id());v->set_reachability(true);queue({Kind::MaintenanceIntegrity,std::move(q)});}
     if(next==Graph){gitdock::v1::Request q;q.mutable_maintenance_graph()->set_tree_id(space.tree_id());queue({Kind::MaintenanceGraph,std::move(q)});}
     if(next==Midx){gitdock::v1::Request q;q.mutable_maintenance_midx()->set_tree_id(space.tree_id());queue({Kind::MaintenanceMidx,std::move(q)});}
-    if(next==Prune){gitdock::v1::Request q;q.mutable_maintenance_prune_packed()->set_tree_id(space.tree_id());queue({Kind::MaintenancePrunePacked,std::move(q)});}
+    if(next==Prune){const bool bind=bindPrune->isChecked();if(bind&&(generation_!=pruneGeneration||maintenancePruneNavigation_!=pruneNavigation||pending_)){setStatus(tr("原选择已失效；关闭后重新读取并选择。"));return;}gitdock::v1::Request q;auto *v=q.mutable_maintenance_prune_packed();v->set_tree_id(space.tree_id());v->set_bind_observation(bind);queue({Kind::MaintenancePrunePacked,std::move(q)});}
     if(next==Index&&!selected.isEmpty()){gitdock::v1::Request q;auto *p=q.mutable_maintenance_index();p->set_tree_id(space.tree_id());p->set_pack_id(utf8(selected));queue({Kind::MaintenanceIndex,std::move(q)});}
     if(next==Verify&&!selected.isEmpty()){gitdock::v1::Request q;auto *p=q.mutable_maintenance_pack();p->set_tree_id(space.tree_id());p->set_pack_id(utf8(selected));queue({Kind::MaintenancePack,std::move(q)});}
 }
@@ -238,13 +240,30 @@ void MainWindow::showMaintenancePrunePacked(const gitdock::v1::MaintenancePruneP
         table->setItem(i,2,new QTableWidgetItem(o.candidate()?tr("候选副本（未清理）"):tr("保留")));
     }
     connect(onlyCandidates,&QCheckBox::toggled,&dialog,[&](bool v){for(int i=0;i<table->rowCount();++i)table->setRowHidden(i,v&&!preview.rows(i).candidate());});
-    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *cancel=button(tr("取消"));auto *refresh=button(tr("重新预览可清理项"));actions->addWidget(cancel);actions->addWidget(refresh);
+    const bool bound=QRegularExpression("^[0-9a-f]{64}$").match(qs(preview.observation_id())).hasMatch()&&preview.verified();
+    const auto generation=generation_,navigation=maintenancePruneNavigation_;
+    if(bound){auto *scope=label(tr("本次只读观察已绑定；重新核对仅接受相同已观察输入。变化时旧结果失效，不执行或自动重试。"));scope->setObjectName("maintenancePruneObservationBound");scope->setTextFormat(Qt::PlainText);scope->setWordWrap(true);l->addWidget(scope);}
+    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *cancel=button(tr("取消"));auto *refresh=button(bound?tr("核对原只读观察"):tr("重新预览可清理项"));refresh->setObjectName("maintenancePruneObservationRecheck");actions->addWidget(cancel);actions->addWidget(refresh);
     connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);connect(refresh,&QPushButton::clicked,&dialog,&QDialog::accept);
-    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==preview.tree_id()&&pages_->currentWidget()==historyPage_){
-        gitdock::v1::Request q;q.mutable_maintenance_prune_packed()->set_tree_id(preview.tree_id());queue({Kind::MaintenancePrunePacked,std::move(q)});
+    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&!pending_&&generation_==generation&&(!bound||maintenancePruneNavigation_==navigation)&&repo_.tree_id()==preview.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request q;auto *v=q.mutable_maintenance_prune_packed();v->set_tree_id(preview.tree_id());if(bound){v->set_bind_observation(true);v->set_expected_observation_id(preview.observation_id());}queue({Kind::MaintenancePrunePacked,std::move(q)});
     }
 }
 
+// The old reviewed snapshot is unusable. A distinct fresh read-only check
+// must be chosen explicitly; no automatic retry, cleanup or execution token.
+void MainWindow::showMaintenancePruneObservationStale(const gitdock::v1::MaintenancePrunePackedQuery &q){
+    const auto generation=generation_,navigation=maintenancePruneNavigation_;
+    QDialog dialog(this);dialog.setObjectName("maintenancePruneObservationStale");dialog.setWindowTitle(tr("GD-127 · 原副本预演不可继续"));dialog.resize(650,270);auto *l=column(&dialog);
+    auto *status=label(tr("旧预演无法再次核验，已失效。未提供可用旧候选，不执行清理、不自动重试。"));status->setObjectName("maintenancePruneStaleStatus");status->setTextFormat(Qt::PlainText);status->setWordWrap(true);l->addWidget(status);
+    auto *blocked=button(tr("继续旧预演（不可用）"));blocked->setObjectName("maintenancePruneStaleBlocked");blocked->setEnabled(false);l->addWidget(blocked);
+    auto *fresh=button(tr("重新检查当前输入（仅预览）"));fresh->setObjectName("maintenancePruneStaleFresh");fresh->setAutoDefault(false);fresh->setDefault(false);l->addWidget(fresh);
+    auto *close=button(tr("取消"));close->setObjectName("maintenancePruneStaleClose");close->setAutoDefault(true);close->setDefault(true);l->addWidget(close);connect(fresh,&QPushButton::clicked,&dialog,&QDialog::accept);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    close->setFocus();
+    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&!pending_&&generation_==generation&&maintenancePruneNavigation_==navigation&&repo_.tree_id()==q.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request request;auto *next=request.mutable_maintenance_prune_packed();next->set_tree_id(q.tree_id());next->set_bind_observation(true);queue({Kind::MaintenancePrunePacked,std::move(request)});
+    }
+}
 // GD-129 / GD-130: real derived-index verification, never generation or repair.
 void MainWindow::showMaintenanceDerived(const gitdock::v1::MaintenanceIndexDiagnostic &data,bool graph){
     QDialog dialog(this);dialog.setWindowTitle(graph?tr("提交图索引（只读）"):tr("多包索引（只读）"));dialog.resize(900,490);

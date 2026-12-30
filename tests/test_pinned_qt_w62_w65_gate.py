@@ -1,5 +1,6 @@
 """Synthetic parser/identity tests only; never actual product execution evidence."""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -101,6 +102,33 @@ class W62W65GateTest(unittest.TestCase):
         for raw in (crlf+b"\0",crlf.replace(b"\r\n",b"\r",1),crlf+b"\xff"):
             self.log.write_bytes(raw);self.bind()
             with self.assertRaises((g.GateError,UnicodeDecodeError)):self.validate()
+
+    def test_shell_records_the_actual_pipeline_exit(self):
+        # Shell wiring regression only. Never substitute synthetic output
+        # for actual executed Qt rows on a hosted candidate.
+        root=Path(__file__).resolve().parents[1]/"tools"
+        for lane in ("w62_w65","w66_w67","w68_w69","w70","w71"):
+            source=(root/f"pinned_qt_workbench_{lane}.sh").read_text()
+            self.assertEqual(source.count('codes=("${PIPESTATUS[@]}")'),1,lane)
+            self.assertEqual(source.count('row_rc="${codes[0]}"'),1,lane)
+            self.assertEqual(source.count('if (( codes[1] != 0 )); then row_rc=1; fi'),1,lane)
+            self.assertEqual(source.count("printf 'actual row %s exit=%d\\n' " + '"$row" "$row_rc" | tee -a "$log"'),1,lane)
+            self.assertNotIn("printf 'actual row %s exit=%s\\n' " + '"$row" | tee -a "$log"',source,lane)
+
+    def test_direct_binary_digest_and_windows_native_name_boundaries(self):
+        self.assertEqual(u.binary_digest(self.core),g.file_sha(self.core))
+        if os.name=="nt":
+            # Native fixture only: alias creation must make observation fail
+            # closed. No installed or production file is involved.
+            alias=self.core.with_name("core-linked")
+            os.link(self.core,alias)
+            try:
+                with self.assertRaises(g.GateError):u.binary_digest(self.core)
+                with self.assertRaises(g.GateError):u.binary_digest(alias)
+            finally:
+                alias.unlink()
+            self.assertEqual(u.binary_digest(self.core),g.file_sha(self.core))
+            self.assertEqual(self.validate()["diagnostics_bound"],"true")
 
     def test_exact_identity_and_independent_executables(self):
         for field,value in (("candidate","a"*64),("platform","macos-15"),("run_id","124"),("run_attempt","2"),
