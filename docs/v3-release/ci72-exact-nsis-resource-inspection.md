@@ -1,0 +1,24 @@
+# CI72 exact Windows candidate NSIS static inspection
+
+CI72 independent reviewer run 52722789758 / job 163183031914 for candidate 7251468cd9ecfdb8dbdbdc3f14eab531aab4f4dd0b496d7110d9b13fe3b29f80 failed `unknown_nsis_member_kind` after the first provisional InstallOptions entry. Reviewer artifact 18229104779 ZIP SHA256 c9d3c858f0d169594b75ef9fa5b78d765fdd9cde8f75a7357666270ffe748158, CRC clean, exact immutable run/attempt/candidate matched. The next path hash was 987fabafbe68b8006e62d57a23caa0b77615eedbe97c551c61cfdcbd54d7dfcf, precisely StartMenu.dll under the NSIS internal plugin directory. The Windows report did not independently verify either extracted member.
+
+Downloaded immutable candidate artifact 18230981115 ZIP SHA256 b15d1552c09470d5ce8331646d4c01567a2e9ae7ed1af5734f6e92ae8952d46f, CRC clean; installer 26,167,581 bytes SHA256 638a19a594bd7f68e7c9f08144c9785246a6ecf704824369972168dd93ecca7b. No execution. Independently downloaded official NSIS3.13 ZIP SHA256 ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8, CRC clean; CI72 toolchain observation ZIP SHA d6e48433d8866157fbd2d202147fbcb52cfdab3471d32041889b3b703c104376 matched. Official 7-Zip Linux25.01 tool release asset tar SHA256 4ca3b7c6f2f67866b92622818b58233dc70367be2f36b498eb0bdeaaa44b53f4 verified before static listing and extraction. Independent Linux technical listing SHA256 1676879a6eb79cf0fbb96d3438d59afe62ec49474f469c1edad6438c1f972d51 (not the Windows listing hash).
+
+Eight exact known internal members were separately extracted into fresh directories, exact literal single-member path set, regular single-link file, no symlinks. All eight actual updated verification helpers passed, independently matching the following pins:
+
+| Literal basename under `$PLUGINSDIR/` | Bytes | SHA256 | Independent source/type |
+|---|---:|---|---|
+| InstallOptions.dll | 15872 | a778d3d9855d5c28a0ffcbc7d21c33a99beef4bf9587a7d7a65c65745801a29c | official NSIS Unicode x86, PE 0x14c |
+| StartMenu.dll | 7680 | 39870682e7d1c026cd2b33ca25591db28250dde17de7eb1feec404222d534ffc | official NSIS Unicode x86, PE 0x14c |
+| System.dll | 12288 | afe032f942e2ed0bf7494ec08ba813f5739fb522c640bde81d30ecaf9f894432 | official NSIS Unicode x86, PE 0x14c |
+| UserInfo.dll | 4096 | c6b9748fbe62c736231fa18a4660ac8a80b62fc5f1afd90326dc699e47c086a7 | official NSIS Unicode x86, PE 0x14c |
+| ioSpecial.ini | 211 | d95aed234f932a1c48a2b1b0d98c60ca31f962310c03158e2884ab4ddd3ea1e0 | official NSIS Contrib/Modern UI/ioSpecial.ini, ASCII CRLF |
+| modern-wizard.bmp | 26494 | 3ad2dc318056d0a2024af1804ea741146cfc18cc404649a44610cbf8b2056cf2 | official NSIS Contrib/Graphics/Wizard/win.bmp, BM 164×314 |
+| modern-header.bmp | 9744 | 766a893fe962aefd27c574cb05f25cf895d3fc70a00db5a6fa73d573f571aefc | official NSIS Contrib/Graphics/Header/nsis.bmp, BM 150×57 |
+| NSIS.InstallOptions.ini | 646 | ad2e6d3658af5a73d384d117d0342b81345dadceaa3c91709b43b9aae62d884f | exact independently derived CPack GitDock candidate template, ASCII CRLF |
+
+The fourth resource is not in the NSIS ZIP. The exact build log used CMake 4.5 template path. Official Kitware CMake v4.5.0 and v4.5.1 `Modules/Internal/CPack/NSIS.InstallOptions.ini.in` were byte-identical 678 LF bytes, SHA256 8875db4e5bf7815cea267bce87cb947994a2e55e09e0edf0f728871bb5cffd7e. The exact event packaging configuration sets only two substitutions (CPACK_PACKAGE_NAME and formal CPACK_PACKAGE_INSTALL_DIRECTORY) to the literal GitDock. Independently substituting those and rendering CRLF gives precisely 646 bytes / expected hash, byte-for-byte equal to extracted candidate. Runner exact patch version was not logged; both examined official v4.5 tags are identical. No generalized template or arbitrary INI allowance.
+
+The parser admits only the individually pinned exact names with the previously observed bounded blank unpacked-size/attributes grammar. Known plugins and inert resources use separate exact rules, fresh separate extraction, physical no-follow regular-file snapshot and bounded native handle readback with verified digest, x86 PE or fixed BMP/INI structural type and unchanged snapshot. No app payload closure, signing or release authorization relaxed. Other unrecognized blank-size entries fail closed. The actual full candidate Linux listing advances past all eight then refuses a manifest payload member (path SHA256 e463045d5067e2fe8b4c620eb08e33f846e61b47d7ef303278786d70c2e965ac, prior member count 8; same blank-size shape). Its independent stage manifest currently has hashes only, not trusted member size; no generic blank-size payload allowance is introduced. Full independent Windows archive inspection remains unverified.
+
+13/13 Python parser, physical identity, exact type/digest/shape and refusal tests passed locally; eight actual independent static candidate verification helpers passed. No Windows native runtime or installer execution, signature, interactive desktop or formal acceptance claim.

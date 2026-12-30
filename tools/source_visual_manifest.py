@@ -65,7 +65,7 @@ def capture_scope(sidecar, file, width, height, digest, candidate, platform, run
             "logical_height":actual_logical[1],"pixel_width":width,"pixel_height":height}
 
 
-def manifest(directory, candidate, platform, run_id, test_status):
+def manifest(directory, candidate, platform, run_id, test_status, *, recheck_existing_manifest=False):
     gate.require(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", candidate), "exact candidate required")
     gate.require(platform and run_id and test_status in ("success", "failure", "cancelled", "skipped"),
                  "native runner/run/test status required")
@@ -73,6 +73,10 @@ def manifest(directory, candidate, platform, run_id, test_status):
     captures = []
     gate.require(directory.is_dir() and not directory.is_symlink(), "source visual directory missing")
     members={p.name:p for p in directory.iterdir()}
+    if recheck_existing_manifest:
+        existing=members.pop("source-visual-manifest.json",None)
+        gate.require(existing is not None and existing.is_file() and not existing.is_symlink(),
+                     "expected bound visual manifest missing")
     # Artifact membership is now PNG plus its explicitly bound optional
     # sidecar only. Unknown files and orphan sidecars are never smuggled into
     # the visual archive as separate hidden data.

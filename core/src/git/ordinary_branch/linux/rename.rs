@@ -43,7 +43,28 @@ pub(in crate::git) async fn prepare(g:&Git,ctx:&Context,q:OrdinaryRenamePrepare,
     let report=OrdinaryRenamePlan{query:Some(q.clone()),plan_id:plan.0.to_vec(),receipt_digest:receipt.digest.0.to_vec(),challenge:challenge.to_vec(),independent_two_ref_restore:true,source_match_verified:true};let p=RenamePlan{report,query:q,generation,image:before,registration:store.registration(),backup,receipt,record,plan};verify_stored_rename(&p,&store,&c)?;Ok(p)
 }
 pub(in crate::git) async fn confirm(g:&Git,ctx:&Context,p:&RenamePlan,q:OrdinaryRenameConfirm,generation:u64,c:Cancel)->Result<OrdinaryRenameResult>{
-    if !q.explicitly_confirmed||q.tree_id!=p.query.tree_id||q.old_name!=p.query.old_name||q.new_name!=p.query.new_name||q.target_oid!=p.query.target_oid||q.plan_id!=p.plan.0||q.receipt_digest!=p.report.receipt_digest||q.challenge!=p.report.challenge||p.generation.checked_add(1)!=Some(generation){return Err(invalid());}
+    if q.explicitly_confirmed==q.explicitly_declined||q.tree_id!=p.query.tree_id||q.old_name!=p.query.old_name||q.new_name!=p.query.new_name||q.target_oid!=p.query.target_oid||q.plan_id!=p.plan.0||q.receipt_digest!=p.report.receipt_digest||q.challenge!=p.report.challenge||p.generation.checked_add(1)!=Some(generation){return Err(invalid());}
+    if q.explicitly_declined{
+        // The dispatcher already retired the original session plan before
+        // starting this worker. No task submission, native Git execution,
+        // source locks or ref/index/worktree writes can occur on this branch.
+        let s=input(&p.query);let v=vault(&s,ctx,false)?;let store=Store::open(&v,&[&ctx.cwd],p.registration).map_err(|_|stale())?;
+        verify_stored_rename(p,&store,&c)?;
+        // The exact immutable bytes were independently restored by prepare.
+        // Verify both the selected GDA and its durable stored copy are still
+        // exactly those bytes, not a regenerated or unrelated backup.
+        let selected=selected_bytes(&s,&c)?;
+        if key(&selected)!=p.backup.digest{return Err(stale());}
+        let mut archive=Archive::open(Cursor::new(&selected),||*c.borrow()).map_err(|_|stale())?;
+        archive.verify(||*c.borrow()).map_err(|_|stale())?;
+        let mut record=b"ordinary-rename-declined-v1\0".to_vec();
+        record.extend(p.plan.0);record.extend(p.receipt.digest.0);record.extend(p.backup.digest.0);
+        let receipt=spec(Kind::Receipt,key(&record),&record);
+        store.publish(receipt,record.as_slice(),||*c.borrow()).map_err(|_|failed())?;
+        if read(&store,receipt,&c)?!=record||key(&selected_bytes(&s,&c)?)!=p.backup.digest{return Err(stale());}
+        verify_stored_rename(p,&store,&c)?;
+        return Ok(OrdinaryRenameResult{query:Some(q),state:"declined".into(),declined_before_execution:true,retained_backup_verified:true,decline_receipt_digest:receipt.digest.0.to_vec(),..Default::default()});
+    }
     let no=BTreeSet::new();preflight(ctx,&c)?;if stable_image(ctx,&no,&c)?!=p.image{return Err(stale());}let s=input(&p.query);let v=vault(&s,ctx,false)?;let store=Store::open(&v,&[&ctx.cwd],p.registration).map_err(|_|stale())?;verify_stored_rename(p,&store,&c)?;if key(&selected_bytes(&s,&c)?)!=p.backup.digest{return Err(stale());}let (_private,native)=private_git(g,ctx)?;
     let mut ledger=Ledger::open_private(&v.join("tasks.sqlite")).map_err(|_|stale())?;let repository=key(ctx.repo.tree_id.as_bytes());let submission=ledger.submit(&Confirmation{plan:p.plan,dedup:p.plan,fingerprint:digest_image(&p.image),repository,intent:Intent::Branch,resources:vec![repository]}).map_err(|_|stale())?;let ticket=submission.ticket.ok_or_else(stale)?;let running=ledger.claim(ticket).map_err(|_|stale())?;
     let publication=async{if *c.borrow()||attest(&native).is_err()||stable_image(ctx,&no,&c).ok().as_ref()!=Some(&p.image){return Publication::Unknown;}
@@ -53,5 +74,5 @@ pub(in crate::git) async fn confirm(g:&Git,ctx:&Context,p:&RenamePlan,q:Ordinary
         if *c.borrow()||attest(&native).is_err()||stable_image(ctx,&locks,&c).ok().as_ref()!=Some(&p.image){prepared.abort().await;return Publication::Unknown;}prepared.commit().await}.await;
     let mut verified=None;if matches!(publication,Publication::Published)&&attest(&native).is_ok(){let never=watch::channel(false).1;if let Ok(mut after)=stable_image(ctx,&no,&never){let old=format!(".git/refs/heads/{}",p.query.old_name);let new=format!(".git/refs/heads/{}",p.query.new_name);let mut expected=p.image.clone();let original=expected.remove(&old);let actual=after.remove(&new);
         if let (Some(a),Some(b))=(original,actual){if !a.dir&&!b.dir&&a.size==b.size&&a.digest==b.digest&&b.digest==key(format!("{}\n",p.query.target_oid).as_bytes())&&after==expected{let mut evidence=p.plan.0.to_vec();evidence.extend(digest_image(&after).0);evidence.extend(a.digest.0);evidence.extend(b.digest.0);evidence.extend(a.id.0.to_be_bytes());evidence.extend(a.id.1.to_be_bytes());evidence.extend(b.id.0.to_be_bytes());evidence.extend(b.id.1.to_be_bytes());let id=key(&evidence);let spec=spec(Kind::Receipt,id,&evidence);if store.publish(spec,evidence.as_slice(),||false).is_ok()&&read(&store,spec,&never).ok().as_deref()==Some(evidence.as_slice()){verified=Some(id);}}}}}
-    let task=ledger.record_outcome(running,verified.map(Outcome::Completed).unwrap_or(Outcome::Unknown)).map_err(|_|stale())?;let done=task.state==State::Completed;Ok(OrdinaryRenameResult{query:Some(q),task_id:task.id,state:if done{"completed"}else{"unknown"}.into(),confirmed_renamed:done,verified_new_ref:if done{format!("refs/heads/{}",p.query.new_name)}else{String::new()},verified_oid:if done{p.query.target_oid.clone()}else{String::new()},verified_old_absent:done,index_head_worktree_unchanged:done})
+    let task=ledger.record_outcome(running,verified.map(Outcome::Completed).unwrap_or(Outcome::Unknown)).map_err(|_|stale())?;let done=task.state==State::Completed;Ok(OrdinaryRenameResult{query:Some(q),task_id:task.id,state:if done{"completed"}else{"unknown"}.into(),confirmed_renamed:done,verified_new_ref:if done{format!("refs/heads/{}",p.query.new_name)}else{String::new()},verified_oid:if done{p.query.target_oid.clone()}else{String::new()},verified_old_absent:done,index_head_worktree_unchanged:done,..Default::default()})
 }

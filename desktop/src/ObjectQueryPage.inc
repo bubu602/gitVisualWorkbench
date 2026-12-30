@@ -121,9 +121,14 @@ void MainWindow::updateObjectQueryPage(){
 void MainWindow::submitObjectQueryPage(const gitdock::v1::ObjectInspectQuery &q){
     if(!hasRepo_||active_||pages_->currentWidget()!=objectQueryPage_||q.tree_id()!=repo_.tree_id()||!queryPageOid(q.oid(),repo_.object_format())||q.trail_size()>12)return;
     for(const auto &id:q.trail())if(!queryPageOid(id,repo_.object_format()))return;
-    objectQueryResult_.reset();objectQueryPending_=q;objectQueryGeneration_=generation_+1;
-    {QSignalBlocker a(objectQueryOid_),b(objectQuerySize_);objectQueryOid_->setText(qs(q.oid()));objectQuerySize_->setChecked(q.size_only());}
-    objectQueryRows_->setRowCount(0);objectQuerySummary_->setText(tr("正在读取所选对象…"));objectQueryStatus_->setText(tr("查询进行中，可使用顶部取消查询。"));
+    objectQueryResult_.reset();objectQueryPending_.reset();
+    // A selected result row emits itemSelectionChanged synchronously when
+    // the table is cleared. Do not expose a future-generation pending query
+    // to updateObjectQueryPage before queue() advances that generation.
+    // This occurs on drilldown/back, not an initial empty-table query.
+    {QSignalBlocker a(objectQueryOid_),b(objectQuerySize_),c(objectQueryRows_);objectQueryOid_->setText(qs(q.oid()));objectQuerySize_->setChecked(q.size_only());objectQueryRows_->setRowCount(0);}
+    objectQuerySummary_->setText(tr("正在读取所选对象…"));objectQueryStatus_->setText(tr("查询进行中，可使用顶部取消查询。"));
+    objectQueryPending_=q;objectQueryGeneration_=generation_+1;
     gitdock::v1::Request req;*req.mutable_object_inspect()=q;queue({Kind::ObjectInspect,std::move(req)});
 }
 void MainWindow::showObjectQueryPage(const gitdock::v1::ObjectInspectResult &v){

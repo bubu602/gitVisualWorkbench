@@ -732,14 +732,7 @@ void MainWindow::buildUi() {
         queue({Kind::RevisionFormat,std::move(r)});
     });
     auto *identityVariable=button(tr("Git 逻辑变量"));identityVariable->setObjectName("identityVariableButton");side->addWidget(identityVariable);
-    connect(identityVariable,&QPushButton::clicked,this,[this]{
-        if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
-        const auto tree=repo_.tree_id();QDialog dlg(this);dlg.setWindowTitle(tr("Git 逻辑变量"));auto *l=column(&dlg);
-        l->addWidget(label(tr("变量：GIT_AUTHOR_IDENT；范围：当前仓库直接配置（不读取环境覆盖或外部配置，邮箱原值隐藏）。")));
-        auto *run=button(tr("查看作者设置"));run->setObjectName("identityVariableRun");l->addWidget(run);connect(run,&QPushButton::clicked,&dlg,&QDialog::accept);
-        if(dlg.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
-        gitdock::v1::Request r;r.mutable_identity_variable()->set_tree_id(tree);queue({Kind::IdentityVariable,std::move(r)});
-    });
+    connect(identityVariable,&QPushButton::clicked,this,&MainWindow::openIdentityVariableReview);
     auto *urlInspect=button(tr("解析远程地址"));urlInspect->setObjectName("urlParseButton");side->addWidget(urlInspect);
     connect(urlInspect,&QPushButton::clicked,this,[this]{
         if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
@@ -776,20 +769,11 @@ void MainWindow::buildUi() {
         gitdock::v1::Request r;auto *q=r.mutable_ref_update_review();q->set_tree_id(tree);q->set_name(utf8(name->text()));q->set_expected_old(utf8(old->text()));q->set_target_oid(utf8(target->text()));queue({Kind::RefUpdateReview,std::move(r)});
     });
     auto *symbolic=button(tr("符号引用"));symbolic->setObjectName("symbolicQueryButton");side->addWidget(symbolic);
-    connect(symbolic,&QPushButton::clicked,this,[this]{
-        if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
-        const auto tree=repo_.tree_id();QDialog dlg(this);dlg.setWindowTitle(tr("符号引用"));auto *l=column(&dlg);
-        auto *name=new QLineEdit("HEAD");name->setObjectName("symbolicName");l->addWidget(name);
-        auto *recursive=new QCheckBox(tr("递归解析"));recursive->setChecked(true);recursive->setObjectName("symbolicRecursive");l->addWidget(recursive);
-        l->addWidget(label(tr("显示完整路径和短名称；分离 HEAD 显示实际对象，不修改引用。")));
-        auto *run=button(tr("查看目标"));l->addWidget(run);connect(run,&QPushButton::clicked,&dlg,&QDialog::accept);
-        if(dlg.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
-        gitdock::v1::Request r;auto *q=r.mutable_symbolic_query();q->set_tree_id(tree);q->set_name(utf8(name->text()));q->set_recursive(recursive->isChecked());queue({Kind::SymbolicQuery,std::move(r)});
-    });
+    connect(symbolic,&QPushButton::clicked,this,[this]{openRevisionQueryInput(Kind::SymbolicQuery);});
     auto *range=button(tr("提交遍历"));range->setObjectName("revisionRangeButton");side->addWidget(range);
-    connect(range,&QPushButton::clicked,this,[this]{openRevisionQueryInput(true);});
+    connect(range,&QPushButton::clicked,this,[this]{openRevisionQueryInput(Kind::RevisionRange);});
     auto *resolve=button(tr("解析修订表达式"));resolve->setObjectName("revisionResolveButton");side->addWidget(resolve);
-    connect(resolve,&QPushButton::clicked,this,[this]{openRevisionQueryInput(false);});
+    connect(resolve,&QPushButton::clicked,this,[this]{openRevisionQueryInput(Kind::RevisionResolve);});
     auto *storageCheck=button(tr("引用存储检查"));storageCheck->setObjectName("refStorageButton");side->addWidget(storageCheck);
     connect(storageCheck,&QPushButton::clicked,this,[this]{
         if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
@@ -2341,10 +2325,15 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         bool responseMatched=false;
         if(r.has_failure()) {responseMatched=true;
             setStatus(qs(r.failure().message()));
+            if(kind==Kind::OrdinaryRenameConfirm&&finished.request.ordinary_rename_confirm().explicitly_declined()&&hasRepo_&&pages_->currentWidget()==historyPage_){
+                setStatus(tr("重命名已拒绝，不启动源任务；保留原备份，取消凭据未能核验。不要重试旧计划。"));
+            }
             if(kind==Kind::MergeMessage&&hasRepo_&&pages_->currentWidget()==historyPage_&&finished.request.merge_message().tree_id()==repo_.tree_id())showMergeMessageFailure(qs(r.failure().message()),finished.mergeMessageCandidate);
             if(kind==Kind::ObjectInspect&&pages_->currentWidget()==objectQueryPage_)failObjectQueryPage(finished.request.object_inspect(),r.failure());
+            if(kind==Kind::IdentityVariable&&identityVariableSink_)identityVariableSink_(finished.request.identity_variable(),nullptr,qs(r.failure().message()));
+
             if(kind==Kind::TextPresentation&&finished.request.text_presentation().mode()=="column"&&columnReviewSink_)columnReviewSink_(finished.request.text_presentation(),nullptr,qs(r.failure().message()));
-            if(kind==Kind::RevisionRange||kind==Kind::RevisionResolve)completeRevisionQueryInput(finished,cancellationRequested,r.failure().message().empty()?tr("查询未完成，请重新运行。"):qs(r.failure().message()));
+            if(kind==Kind::RevisionRange||kind==Kind::RevisionResolve||kind==Kind::SymbolicQuery)completeRevisionQueryInput(finished,cancellationRequested,r.failure().message().empty()?tr("查询未完成，请重新运行。"):qs(r.failure().message()));
             if(kind==Kind::PrivateExport&&hasRepo_&&pages_->currentWidget()==historyPage_&&r.failure().code()!=gitdock::v1::CANCELED){
                 const auto &q=finished.request.private_export();const auto &oid=q.blob_oid();const auto len=repo_.object_format()=="sha256"?64u:40u;
                 if(q.tree_id()==repo_.tree_id()&&q.mode()=="blob"&&q.confirm_private()&&!q.external_destination()&&!q.auto_open()&&oid.size()==len&&oid.find_first_not_of("0123456789abcdef")==std::string::npos&&oid.find_first_not_of('0')!=std::string::npos){
@@ -3334,7 +3323,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             if(!cancellationRequested&&pages_->currentWidget()==historyPage_)showLocalIdentityDraft(r.identity_local_draft_read());
         }
         if(!responseMatched&&(kind==Kind::IdentityVariable&&r.has_identity_variable()&&r.identity_variable().tree_id()==repo_.tree_id()&&r.identity_variable().tree_id()==finished.request.identity_variable().tree_id())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_){
+            if(identityVariableSink_){if(cancellationRequested)identityVariableSink_(finished.request.identity_variable(),nullptr,tr("原查询已取消。"));else identityVariableSink_(finished.request.identity_variable(),&r.identity_variable(),{});}
+            else if(pages_->currentWidget()==historyPage_){
                 const auto &v=r.identity_variable();QDialog dlg(this);dlg.setWindowTitle(tr("Git 逻辑变量结果"));auto *l=column(&dlg);
                 auto *state=label(v.status()=="local_pair_verified"?tr("本地身份对通过隔离原生校验；有效环境身份未观察"):v.status()=="missing"?tr("本地身份缺少必要配置"):v.status()=="ambiguous"?tr("本地身份配置重复"):tr("本地身份对未通过校验"));state->setObjectName("identityVariableStatus");l->addWidget(state);
                 auto *table=new QTableWidget(3,3);table->setObjectName("identityVariableRows");table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("字段"),tr("内容"),tr("来源")});
@@ -3385,16 +3375,19 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             }
         }
         if(!responseMatched&&(kind==Kind::SymbolicQuery&&r.has_symbolic_query()&&r.symbolic_query().has_selection()&&r.symbolic_query().selection().tree_id()==repo_.tree_id()&&r.symbolic_query().selection().SerializeAsString()==finished.request.symbolic_query().SerializeAsString())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_){
-                const auto &v=r.symbolic_query();QDialog dlg(this);dlg.setWindowTitle(tr("符号引用结果"));dlg.resize(820,450);auto *l=column(&dlg);
-                const QString state=v.status()=="detached"?tr("分离 HEAD，提交仍可保留"):v.status()=="resolved"?tr("已解析"):v.status()=="symbolic"?tr("仅直接目标"):v.status()=="dangling"?tr("目标尚不存在或悬空"):v.status()=="cycle"?tr("引用循环"):tr("无法解析引用");
-                auto *status=label(state+tr("；短名称：%1；对象：%2").arg(qs(v.short_name()),qs(v.oid())));status->setObjectName("symbolicStatus");l->addWidget(status);
+            if(pages_->currentWidget()==historyPage_&&completeRevisionQueryInput(finished,cancellationRequested)){
+                const auto gen=generation_;const auto &v=r.symbolic_query();QDialog dlg(this);dlg.setWindowTitle(tr("符号引用结果"));dlg.resize(820,450);auto *l=column(&dlg);
+                const QString state=v.status()=="detached"?tr("分离 HEAD，提交仍可保留"):v.status()=="resolved"?tr("已解析"):v.status()=="symbolic"?tr("仅直接目标"):v.status()=="dangling"?tr("目标尚不存在或悬空"):v.status()=="cycle"?tr("引用循环"):v.status()=="missing_object"?tr("引用记录的对象尚不可读取"):v.status()=="missing"?tr("所选引用不存在"):v.status()=="depth_limit"?tr("符号引用超过查询深度"):tr("无法解析引用");
+                auto *scope=label(tr("所选引用：%1 · %2").arg(v.steps_size()?qs(v.steps(0).name()):visiblePath(qs(v.selection().name())),v.selection().recursive()?tr("递归解析"):tr("仅直接目标")));scope->setObjectName("symbolicSelectedScope");l->addWidget(scope);
+                auto *status=label(state+tr("；短名称：%1；对象：%2").arg(qs(v.short_name()),v.oid().empty()?tr("未知 / 未解析"):qs(v.oid())));status->setObjectName("symbolicStatus");l->addWidget(status);
                 auto *table=new QTableWidget(v.steps_size(),3);table->setObjectName("symbolicSteps");table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("节点"),tr("解析结果"),tr("类型")});
                 for(int i=0;i<v.steps_size();i++){const auto &step=v.steps(i);table->setItem(i,0,new QTableWidgetItem(qs(step.name())));table->setItem(i,1,new QTableWidgetItem(qs(step.target())));table->setItem(i,2,new QTableWidgetItem(qs(step.kind())));}
                 table->horizontalHeader()->setStretchLastSection(true);l->addWidget(table);
-                auto *open=button(v.status()=="detached"?tr("查看提交和保留分支草稿入口"):tr("查看目标提交"));open->setEnabled(v.object_type()=="commit"&&!v.oid().empty());l->addWidget(open);connect(open,&QPushButton::clicked,&dlg,&QDialog::accept);
+                const auto width=repo_.object_format()=="sha256"?64u:40u;const bool full=v.oid().size()==width&&v.oid().find_first_not_of("0123456789abcdef")==std::string::npos&&v.oid().find_first_not_of('0')!=std::string::npos;
+                const bool actionable=(v.status()=="resolved"||v.status()=="detached")&&v.object_type()=="commit"&&full;bool openRequested=false;
+                auto *open=button(v.status()=="detached"?tr("查看提交和保留分支草稿入口"):tr("查看目标提交"));open->setObjectName("symbolicOpenTarget");open->setEnabled(actionable);l->addWidget(open);connect(open,&QPushButton::clicked,&dlg,[&]{if(actionable){openRequested=true;dlg.accept();}});
                 auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
-                if(dlg.exec()==QDialog::Accepted&&hasRepo_&&repo_.tree_id()==v.selection().tree_id()&&pages_->currentWidget()==historyPage_&&!v.oid().empty())openListedDetail(qs(v.oid()));
+                if(dlg.exec()==QDialog::Accepted&&hasRepo_&&!active_&&!pending_&&generation_==gen&&repo_.tree_id()==v.selection().tree_id()&&pages_->currentWidget()==historyPage_&&actionable&&openRequested)openListedDetail(qs(v.oid()));
             }
         }
         if(!responseMatched&&(kind==Kind::ReplayBasePreview&&r.has_revision_resolve()&&r.revision_resolve().has_selection()&&r.revision_resolve().selection().SerializeAsString()==finished.request.revision_resolve().SerializeAsString())){responseMatched=true;
@@ -3720,7 +3713,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         if(!responseMatched&&(kind==Kind::Contributors && r.has_contributors() &&
                   r.contributors().tree_id()==repo_.tree_id() && r.contributors().tree_id()==finished.request.contributors().tree_id() &&
                   r.contributors().scope()==finished.request.contributors().scope()&&r.contributors().base_oid()==finished.request.contributors().base_oid()&&r.contributors().tip_oid()==finished.request.contributors().tip_oid()&&r.contributors().committer()==finished.request.contributors().committer()&&r.contributors().sample_limit()==finished.request.contributors().sample_limit())) {responseMatched=true;
-            if(pages_->currentWidget()==historyPage_&&(!r.contributors().base_oid().empty()||r.contributors().scope()==utf8(scope_->currentData().toString())))showContributors(r.contributors(),finished.request.contributors());
+            if(!cancellationRequested&&pages_->currentWidget()==historyPage_&&(!r.contributors().base_oid().empty()||r.contributors().scope()==utf8(scope_->currentData().toString())))showContributors(r.contributors(),finished.request.contributors());
         }
         if(!responseMatched&&(kind==Kind::VersionDescription && r.has_version_description() &&
                   r.version_description().tree_id()==repo_.tree_id() && r.version_description().tree_id()==finished.request.version_description().tree_id() &&
@@ -6827,35 +6820,49 @@ void MainWindow::showContributors(const gitdock::v1::ContributorStats &stats,con
     scopeLabel->setObjectName("contributorSelectedRange");layout->addWidget(scopeLabel);
     auto *body=new QSplitter(Qt::Horizontal,&dialog);body->setChildrenCollapsible(false);layout->addWidget(body,1);
     auto *left=new QWidget;auto *ll=column(left,8);ll->addWidget(label(tr("贡献者与样本计数"),"section"));
-    auto *groups=new QListWidget;groups->setObjectName("contributorGroups");groups->setAccessibleName(tr("贡献者与提交数"));ll->addWidget(groups,1);body->addWidget(left);
+    auto *groups=new QListWidget;groups->setObjectName("contributorGroups");groups->setAccessibleName(tr("贡献者与提交数"));groups->setSelectionMode(QAbstractItemView::SingleSelection);ll->addWidget(groups,1);body->addWidget(left);
     auto *right=new QWidget;auto *rr=column(right,8);rr->addWidget(label(tr("所选贡献者的固定提交"),"section"));
     auto *status=label(tr("点击贡献者行，独立重新核对相同范围和样本计数。"),"info");status->setObjectName("contributorExpansionStatus");rr->addWidget(status);
-    auto *commits=new QListWidget;commits->setObjectName("contributorExpandedCommits");commits->setAccessibleName(tr("所选作者在同一样本内的提交"));rr->addWidget(commits,1);body->addWidget(right);body->setSizes({300,600});body->setStretchFactor(1,1);
+    auto *commits=new QListWidget;commits->setObjectName("contributorExpandedCommits");commits->setAccessibleName(tr("所选作者在同一样本内的提交"));commits->setSelectionMode(QAbstractItemView::SingleSelection);rr->addWidget(commits,1);body->addWidget(right);body->setSizes({300,600});body->setStretchFactor(1,1);
     auto *footer=new QHBoxLayout;auto *expand=button(tr("核对并展开所选贡献者"),true);expand->setObjectName("contributorExpand");footer->addWidget(expand);
     auto *open=button(tr("查看所选提交"));open->setObjectName("contributorOpenCommit");footer->addWidget(open);footer->addStretch();
     auto *close=button(tr("关闭"));footer->addWidget(close);layout->addLayout(footer);open->setEnabled(false);expand->setEnabled(false);
-    bool expandRequested=false,openRequested=false;int groupSelected=-1;
-    auto current=[&]{return hasRepo_&&!active_&&generation_==gen&&pages_->currentWidget()==historyPage_&&stats.tree_id()==repo_.tree_id()&&(!stats.base_oid().empty()||stats.scope()==utf8(scope_->currentData().toString()));};
-    auto update=[&](int i){
-        commits->clear();open->setEnabled(false);expand->setEnabled(current()&&i>=0&&i<stats.groups_size());groupSelected=i;
+    bool expandRequested=false;int groupSelected=-2,requestedGroup=-1;QString chosenOid;
+    auto current=[&]{return hasRepo_&&!active_&&!pending_&&generation_==gen&&pages_->currentWidget()==historyPage_&&stats.tree_id()==repo_.tree_id()&&(!stats.base_oid().empty()||stats.scope()==utf8(scope_->currentData().toString()));};
+    auto selectedGroup=[&]{const auto *item=groups->currentItem();const int i=groups->currentRow();return item&&item->isSelected()&&i>=0&&i<stats.groups_size()?i:-1;};
+    auto selectedCommit=[&]()->QString{
+        const auto *item=commits->currentItem();const int i=commits->currentRow();
+        if(!current()||selectedGroup()!=expandedIndex||expandedIndex<0||!item||!item->isSelected()||i<0||i>=stats.expanded_group().commit_oids_size())return {};
+        const auto exact=qs(stats.expanded_group().commit_oids(i));return item->data(Qt::UserRole).toString()==exact?exact:QString{};
+    };
+    auto refreshOpen=[&]{open->setEnabled(!expandRequested&&chosenOid.isEmpty()&&!selectedCommit().isEmpty());};
+    auto update=[&]{
+        const int i=selectedGroup();
+        if(i==groupSelected){expand->setEnabled(current()&&i>=0&&!expandRequested&&chosenOid.isEmpty());refreshOpen();return;}
+        groupSelected=i;commits->clear();open->setEnabled(false);expand->setEnabled(current()&&i>=0&&!expandRequested&&chosenOid.isEmpty());
         if(i>=0&&i==expandedIndex&&current()){
-            for(const auto &oid:stats.expanded_group().commit_oids()){auto *item=new QListWidgetItem(qs(oid));item->setToolTip(qs(oid));commits->addItem(item);}
+            for(const auto &oid:stats.expanded_group().commit_oids()){auto *item=new QListWidgetItem(qs(oid));item->setData(Qt::UserRole,qs(oid));item->setToolTip(qs(oid));commits->addItem(item);}
             status->setText(tr("同一固定%1已独立复核：所选贡献者 %2 次提交，计数与原结果一致。").arg(stats.truncated()?tr("截断样本"):tr("范围")).arg(commits->count()));commits->setCurrentRow(0);
         }else status->setText(stats.groups_size()?tr("点击贡献者行，独立重新核对相同范围和样本计数。"):tr("该范围没有提交。"));
+        refreshOpen();
     };
-    connect(groups,&QListWidget::currentRowChanged,&dialog,update);
-    connect(commits,&QListWidget::currentRowChanged,&dialog,[&](int i){open->setEnabled(current()&&groupSelected==expandedIndex&&i>=0&&i<commits->count());});
-    auto requestExpand=[&]{if(current()&&groupSelected>=0&&groupSelected<stats.groups_size()){expandRequested=true;dialog.accept();}};
+    // Qt can change the current row and selection in either order. Always
+    // derive actionable scope from actual selected items, not a stale row.
+    connect(groups,&QListWidget::currentRowChanged,&dialog,[&](int){update();});
+    connect(groups,&QListWidget::itemSelectionChanged,&dialog,update);
+    connect(commits,&QListWidget::currentRowChanged,&dialog,[&](int){refreshOpen();});
+    connect(commits,&QListWidget::itemSelectionChanged,&dialog,refreshOpen);
+    auto requestExpand=[&]{if(!expandRequested&&chosenOid.isEmpty()&&current()&&selectedGroup()>=0){expandRequested=true;requestedGroup=selectedGroup();expand->setEnabled(false);open->setEnabled(false);dialog.accept();}};
     connect(expand,&QPushButton::clicked,&dialog,requestExpand);connect(groups,&QListWidget::itemClicked,&dialog,[&](QListWidgetItem*){requestExpand();});
-    connect(open,&QPushButton::clicked,&dialog,[&]{if(current()&&groupSelected==expandedIndex&&commits->currentRow()>=0){openRequested=true;dialog.accept();}});
+    connect(open,&QPushButton::clicked,&dialog,[&]{if(!expandRequested&&chosenOid.isEmpty()&&open->isEnabled()){const auto exact=selectedCommit();if(!exact.isEmpty()){chosenOid=exact;open->setEnabled(false);expand->setEnabled(false);dialog.accept();}}});
     connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     for(const auto &g:stats.groups())groups->addItem(tr("%1 · %2 次提交 · %3%").arg(qs(g.display_author())).arg(g.commit_oids_size()).arg(100.0*g.commit_oids_size()/std::max(1u,stats.sampled()),0,'f',1));
-    if(groups->count())groups->setCurrentRow(expandedIndex>=0?expandedIndex:0);else update(-1);
+    if(groups->count())groups->setCurrentRow(expandedIndex>=0?expandedIndex:0);update();
     if(dialog.exec()!=QDialog::Accepted||!current())return;
-    if(expandRequested&&groupSelected>=0&&groupSelected<stats.groups_size()){
+    if(expandRequested&&requestedGroup>=0&&requestedGroup==selectedGroup()&&requestedGroup<stats.groups_size()){
         gitdock::v1::Request r;auto *next=r.mutable_contributors();*next=q;auto *e=next->mutable_expansion();e->set_expected_sample_id(stats.sample_id());e->clear_expected_group_oids();
-        for(const auto &id:stats.groups(groupSelected).commit_oids())e->add_expected_group_oids(id);queue({Kind::Contributors,std::move(r)});
-    }else if(openRequested&&groupSelected==expandedIndex&&commits->currentItem()&&commits->currentRow()<stats.expanded_group().commit_oids_size())openListedDetail(qs(stats.expanded_group().commit_oids(commits->currentRow())));
+        for(const auto &id:stats.groups(requestedGroup).commit_oids())e->add_expected_group_oids(id);queue({Kind::Contributors,std::move(r)});
+    }else if(!chosenOid.isEmpty()&&chosenOid==selectedCommit())openListedDetail(chosenOid);
 }
 void MainWindow::showVersion(const gitdock::v1::VersionDescription &version){
     const auto gen=generation_;const auto &abbr=version.abbreviation();
@@ -7323,6 +7330,7 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "RevisionQueryInput.inc"
 #include "ReferenceLookupReview.inc"
 #include "ColumnReview.inc"
+#include "IdentityVariableReview.inc"
 #include "PatchMail.inc"
 #include "StoragePack.inc"
 

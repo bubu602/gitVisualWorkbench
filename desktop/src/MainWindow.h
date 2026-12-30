@@ -41,7 +41,7 @@ private:
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus, ExternalDiffConfig };
     enum class MergeDraftMode { Commit, Squash, FastForward };
     struct Job { Kind kind; gitdock::v1::Request request; bool auditedHookPresence=false; MergeDraftMode mergeDraftMode=MergeDraftMode::Commit; std::optional<gitdock::v1::PreviewObjectScope> externalDiffScope; std::optional<QString> mergeMessageCandidate; };
-    void openRevisionQueryInput(bool range);
+    void openRevisionQueryInput(Kind kind);
     bool completeRevisionQueryInput(const Job &,bool canceled,const QString &failure={});
     QDialog *revisionQueryInput_=nullptr;
     quint64 revisionQueryGeneration_=0;
@@ -232,6 +232,8 @@ private:
     void showContributors(const gitdock::v1::ContributorStats &,const gitdock::v1::ContributorQuery &);
     void showLocalConfig(const gitdock::v1::LocalConfigOverview &config);
     void showLocalIdentityDraft(const gitdock::v1::IdentityLocalDraftReadResult &identity);
+    void openIdentityVariableReview();
+    std::function<void(const gitdock::v1::IdentityVariableQuery&,const gitdock::v1::IdentityVariableResult*,const QString&)> identityVariableSink_;
     void openColumnReview();
     std::function<void(const gitdock::v1::TextPresentationQuery&,const gitdock::v1::TextPresentationResult*,const QString&)> columnReviewSink_;
 

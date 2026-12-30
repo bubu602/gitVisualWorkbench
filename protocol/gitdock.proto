@@ -1043,8 +1043,8 @@ message IdentityLocalDraftReadResult {
 message IdentityNativeObservation {
  string stage=1; bool exit_observed=2; int32 exit_status=3; uint32 stdout_bytes=4; uint32 stderr_bytes=5;
 }
-message IdentityVariableQuery { string tree_id=1; }
-message IdentityVariableResult { string tree_id=1; string status=2; uint32 name_count=3; uint32 email_count=4; bool include_present=5; bool effective_available=6; string display_name=7; bool email_configured=8; bool native_local_check=9; }
+message IdentityVariableQuery { string tree_id=1; string role=2; }
+message IdentityVariableResult { string tree_id=1; string status=2; uint32 name_count=3; uint32 email_count=4; bool include_present=5; bool effective_available=6; string display_name=7; bool email_configured=8; bool native_local_check=9; string role=10; }
 message TextPresentationQuery { string tree_id=1; string mode=2; string text=3; uint32 width=4; bool column_major=5; bool compact=6; string input_blob_oid=7; }
 message TextPresentationResult { string tree_id=1; string mode=2; string status=3; string scheme=4; string host=5; string port=6; string path_hint=7; bool local=8; bool credentials_hidden=9; bool native_confirmed=10; string output=11;
  // Exact selected column scope; raw UTF-8 source only for successful,
@@ -2767,8 +2767,8 @@ message OrdinaryRenameBackupQuery { string tree_id=1; string old_name=2; string 
 message OrdinaryRenameBackupResult { OrdinaryRenameBackupQuery query=1; string status=2; string manifest_digest=3; string archive_sha256=4; uint64 archive_bytes=5; bool independent_two_ref_restore=6; bool source_match_verified=7; }
 message OrdinaryRenamePrepare { string tree_id=1; string old_name=2; string new_name=3; string target_oid=4; string backup_path=5; string manifest_digest=6; string archive_sha256=7; string vault_path=8; bool explicit_backup_and_vault=9; bool ref_only=10; }
 message OrdinaryRenamePlan { OrdinaryRenamePrepare query=1; bytes plan_id=2; bytes receipt_digest=3; bytes challenge=4; bool independent_two_ref_restore=5; bool source_match_verified=6; }
-message OrdinaryRenameConfirm { string tree_id=1; string old_name=2; string new_name=3; string target_oid=4; bytes plan_id=5; bytes receipt_digest=6; bytes challenge=7; bool explicitly_confirmed=8; }
-message OrdinaryRenameResult { OrdinaryRenameConfirm query=1; int64 task_id=2; string state=3; bool confirmed_renamed=4; string verified_new_ref=5; string verified_oid=6; bool verified_old_absent=7; bool index_head_worktree_unchanged=8; }
+message OrdinaryRenameConfirm { string tree_id=1; string old_name=2; string new_name=3; string target_oid=4; bytes plan_id=5; bytes receipt_digest=6; bytes challenge=7; bool explicitly_confirmed=8; bool explicitly_declined=9; }
+message OrdinaryRenameResult { OrdinaryRenameConfirm query=1; int64 task_id=2; string state=3; bool confirmed_renamed=4; string verified_new_ref=5; string verified_oid=6; bool verified_old_absent=7; bool index_head_worktree_unchanged=8; bool declined_before_execution=9; bool retained_backup_verified=10; bytes decline_receipt_digest=11; }
 
 message OrdinaryFirstHookPlanRequest { OrdinaryFirstFourPlanRequest scope=1; bool explicitly_run_audited_commit_msg=2; }
 message OrdinaryFirstHookPlan { OrdinaryFirstPlan plan=1; bytes hook_digest=2; bytes interpreter_digest=3; bool exact_policy_verified=4; bool hook_run_pending=5; }

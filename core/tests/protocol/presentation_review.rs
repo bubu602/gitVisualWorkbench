@@ -47,12 +47,18 @@ fn local_identity_url_privacy_and_native_columns_real_protocol_both_formats(){
     for fmt in ["sha1","sha256"]{
         let d=workspace_fixture(fmt);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
-        let identity=||Action::IdentityVariable(IdentityVariableQuery{tree_id:repo.tree_id.clone()});
+        let identity=||Action::IdentityVariable(IdentityVariableQuery{tree_id:repo.tree_id.clone(),role:String::new()});
         let req=|mode:&str,text:&str,width,column_major|Action::TextPresentation(TextPresentationQuery{tree_id:repo.tree_id.clone(),mode:mode.into(),text:text.into(),width,column_major,compact:false,input_blob_oid:String::new()});
         let column_blob=blob(dir,b"first\nsecond\nthird\n");let secret_blob=blob(dir,b"password=hidden-fixture\n");
         let before=snapshot(dir);
         let Reply::IdentityVariable(v)=c.call(identity())else{panic!("identity")};assert_eq!(v.status,"local_pair_verified");assert!(v.native_local_check&&v.email_configured&&!v.effective_available);assert_eq!(v.display_name,"Fixture");
         assert!(!format!("{v:?}").contains("fixture@example.invalid"));
+        assert_eq!(v.role,"author");
+        let selected_role=|role:&str|Action::IdentityVariable(IdentityVariableQuery{tree_id:repo.tree_id.clone(),role:role.into()});
+        let Reply::IdentityVariable(committer)=c.call(selected_role("committer"))else{panic!("actual selected committer")};
+        assert_eq!(committer.role,"committer");assert_eq!(committer.status,"local_pair_verified");assert!(committer.native_local_check&&!committer.effective_available&&committer.email_configured);
+        assert!(!format!("{committer:?}").contains("fixture@example.invalid"));assert_eq!(before,snapshot(dir));
+        assert!(matches!(c.call(selected_role("GIT_EDITOR")),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
         let mut native=Command::new(executable());for(k,_)in std::env::vars_os(){if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){native.env_remove(k);}}
         let help=native.current_dir(dir).args(["url-parse","-h"]).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).output().unwrap();
         let native_supported=help.stdout.windows(b"git url-parse".len()).chain(help.stderr.windows(b"git url-parse".len())).any(|p|p==b"git url-parse");
@@ -68,6 +74,6 @@ fn local_identity_url_privacy_and_native_columns_real_protocol_both_formats(){
         assert!(v.output.contains("first")&&v.output.contains("third"));assert_eq!(v.column_input_blob_oid,column_blob);assert_eq!(v.column_source_text,"first\nsecond\nthird\n");
         let Reply::TextPresentation(v)=c.call(Action::TextPresentation(TextPresentationQuery{tree_id:repo.tree_id.clone(),mode:"column".into(),width:60,input_blob_oid:secret_blob,..Default::default()}))else{panic!("secret blob")};assert_eq!(v.status,"sensitive_hidden");assert!(v.output.is_empty()&&v.column_source_text.is_empty()&&!v.native_confirmed);assert_eq!(v.column_width,60);
         assert_eq!(before,snapshot(dir));git(dir,&["config","--unset-all","user.email"]);
-        let Reply::IdentityVariable(v)=c.call(identity())else{panic!("missing identity")};assert_eq!(v.status,"missing");assert!(!v.effective_available);
+        let Reply::IdentityVariable(v)=c.call(selected_role("committer"))else{panic!("missing identity")};assert_eq!(v.role,"committer");assert_eq!(v.status,"missing");assert!(!v.effective_available&&!v.email_configured&&!v.native_local_check);
     }
 }

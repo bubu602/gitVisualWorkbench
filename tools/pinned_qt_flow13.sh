@@ -26,7 +26,7 @@ finish() {
       --run-id "${GITHUB_RUN_ID:-local-source}" --test-status "$status"
   local visual_rc=$?
   if (( visual_rc != 0 )); then rc=1; fi
-  python3 - "$out" "$commit" "$rc" "$core_sha" "$qt_sha" "$git_pin" <<'PY'
+  python3 - "$out" "$commit" "$rc" "$core_sha" "$qt_sha" "$git_pin" "$visual_rc" <<'PY'
 import hashlib,json,pathlib,sys
 out=pathlib.Path(sys.argv[1]); code=int(sys.argv[3]); log=out/'qt-flow13.log'; visual=out/'visual'/'source-visual-manifest.json'
 (out/'manifest.json').write_text(json.dumps({
@@ -36,11 +36,19 @@ out=pathlib.Path(sys.argv[1]); code=int(sys.argv[3]); log=out/'qt-flow13.log'; v
   'core_sha256':sys.argv[4],'workspace_flow_test_sha256':sys.argv[5],
   'fixture_git_sha256':sys.argv[6],'hook_interpreter_required':False,
   'log_sha256':hashlib.sha256(log.read_bytes()).hexdigest() if log.is_file() else None,
-  'source_visual_manifest_sha256':hashlib.sha256(visual.read_bytes()).hexdigest() if visual.is_file() else None,
+  'source_visual_manifest_sha256':hashlib.sha256(visual.read_bytes()).hexdigest() if sys.argv[-1]=='0' and visual.is_file() else None,
 },indent=2)+'\n')
 PY
   local manifest_rc=$?
-  if (( manifest_rc != 0 )); then rc=1; fi
+  if (( manifest_rc != 0 )); then rc=1
+  else
+    # Upload exactly the validated log/manifest, and include visual files
+    # only when the prior binding and independent post-binding recheck pass.
+    python3 tools/pinned_qt_upload_gate.py --directory "$out" --lane "flow13" --candidate "$commit" \
+      --platform "${PINNED_QT_FIXTURE_PLATFORM:-${RUNNER_OS:-Linux}}" --run-id "${GITHUB_RUN_ID:-local-source}" \
+      --test-status "$status" --visual-rc "$visual_rc" --exit-code "$rc"
+    if (( $? != 0 )); then rc=1; fi
+  fi
   rm -rf -- "$work"
   exit "$rc"
 }

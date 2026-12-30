@@ -3046,7 +3046,7 @@ fn explicit_selected_direct_identity_pair_and_separate_native_author_committer_b
         let q=||Action::IdentityLocalDraftRead(IdentityLocalDraftReadQuery{tree_id:repo.tree_id.clone(),explicitly_read_direct_identity:true});
         let before=snapshot(dir);
         assert!(matches!(c.call(Action::IdentityLocalDraftRead(IdentityLocalDraftReadQuery{tree_id:repo.tree_id.clone(),explicitly_read_direct_identity:false})),Reply::Failure(f) if f.code==ErrorCode::TrustRequired as i32));
-        let Reply::IdentityVariable(redacted)=c.call(Action::IdentityVariable(IdentityVariableQuery{tree_id:repo.tree_id.clone()}))else{panic!("legacy redacted identity")};
+        let Reply::IdentityVariable(redacted)=c.call(Action::IdentityVariable(IdentityVariableQuery{tree_id:repo.tree_id.clone(),role:String::new()}))else{panic!("legacy redacted identity")};
         assert!(!redacted.encode_to_vec().windows(b"fixture-original@example.invalid".len()).any(|v|v==b"fixture-original@example.invalid"));
         let Reply::IdentityLocalDraftRead(v)=c.call(q())else{panic!("explicit actual local pair")};
         assert_eq!(v.tree_id,repo.tree_id);assert!(v.direct_scope_observed&&!v.effective_available);

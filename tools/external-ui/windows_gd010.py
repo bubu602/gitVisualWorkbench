@@ -37,6 +37,8 @@ REFERENCE = {
 }
 MAX_FILES = 4096
 MAX_BYTES = 2 * 1024**3
+STREAM_MEMBER_BYTES = 128 * 1024**2
+STREAM_TOTAL_BYTES = 512 * 1024**2
 
 
 class Refusal(RuntimeError):
@@ -52,7 +54,7 @@ def stamp(md):
     return (md.st_dev, md.st_ino, md.st_size, md.st_mtime_ns, md.st_mode, md.st_nlink)
 
 
-def windows_observation(path, read=False, expect=None, is_dir=False):
+def windows_observation(path, read=False, expect=None, is_dir=False, capture_small=False, capture_manifest=False):
     """No-follow Win32 handle identity and bounded optional bytes.
 
     Python's Windows path-stat and fd-stat may report inequivalent metadata
@@ -123,6 +125,8 @@ def windows_observation(path, read=False, expect=None, is_dir=False):
         demand(handle not in (None, c.c_void_p(-1).value), "native_file_open_refused")
         return handle
 
+    capture_bound=32768 if capture_small else 2**20 if capture_manifest else 0
+    demand(not (capture_small and capture_manifest) and (not capture_bound or (read and not is_dir)), "invalid_small_native_read")
     handle = opened(read)
     try:
         initial = observed(handle)
@@ -132,7 +136,10 @@ def windows_observation(path, read=False, expect=None, is_dir=False):
             return initial
         h = hashlib.sha256()
         total = 0
-        buffer = c.create_string_buffer(1024 * 1024)
+        if capture_bound:
+            demand(initial[4] <= capture_bound, "small_native_read_bound")
+        captured = bytearray() if capture_bound else None
+        buffer = c.create_string_buffer(32768 if capture_bound else 1024 * 1024)
         while True:
             count = w.DWORD()
             demand(read_file(handle, buffer, len(buffer), c.byref(count), None),
@@ -142,6 +149,9 @@ def windows_observation(path, read=False, expect=None, is_dir=False):
             total += count.value
             demand(total <= initial[4] <= MAX_BYTES, "file_changed_during_read")
             h.update(buffer.raw[:count.value])
+            if captured is not None:
+                demand(total <= capture_bound, "small_native_read_bound")
+                captured.extend(buffer.raw[:count.value])
         demand(total == initial[4] and observed(handle) == initial,
                "file_changed_during_read")
         again = opened(False)
@@ -149,7 +159,7 @@ def windows_observation(path, read=False, expect=None, is_dir=False):
             demand(observed(again) == initial, "file_path_changed")
         finally:
             close(again)
-        return h.hexdigest()
+        return (h.hexdigest(),bytes(captured)) if captured is not None else h.hexdigest()
     finally:
         close(handle)
 
@@ -228,14 +238,17 @@ def relative_member(name):
                 for part in PurePosixPath(name).parts))
 
 
-def unique_json(p):
+def unique_json_text(text):
     def pairs(entries):
         result={}
         for key,value in entries:
             demand(key not in result,"duplicate_json_key")
             result[key]=value
         return result
-    return json.loads(p.read_text(encoding="utf-8"),object_pairs_hook=pairs)
+    return json.loads(text,object_pairs_hook=pairs)
+
+def unique_json(p):
+    return unique_json_text(p.read_text(encoding="utf-8"))
 
 
 def pe_machine(path):
@@ -249,13 +262,60 @@ def pe_machine(path):
         return struct.unpack("<H",f.read(2))[0]
 
 
+def file_identity_size(identity):
+    # Windows uses the same kernel HandleInfo size in snapshot/readback;
+    # Unix uses the exact stat stamp. Never derive expectation from extraction.
+    return identity[4] if os.name=="nt" else identity[2]
+
+
+def validate_manifest_sizes(files,sizes):
+    demand(isinstance(files,dict) and isinstance(sizes,dict) and set(files)==set(sizes)
+           and len(sizes)<=MAX_FILES and all(relative_member(k) for k in sizes)
+           and len({k.casefold() for k in sizes})==len(sizes)
+           and all(type(v) is int and 0<=v<=STREAM_MEMBER_BYTES for v in sizes.values())
+           and sum(sizes.values())<=STREAM_TOTAL_BYTES,"unsafe_staged_payload_sizes")
+
+
+def read_bound_json_record(path,expected_digest,limit,code):
+    # Only bounded manifest/context reads. Return exact bytes' digest and
+    # physical identity alongside parsed JSON, with one no-follow read.
+    demand(limit in (32768,2**20),"invalid_json_read_bound")
+    path=canonical(path);before=path.lstat()
+    demand(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and 0<before.st_size<=limit,code)
+    if os.name=="nt":
+        identity=windows_observation(path)
+        demand(identity[4]==before.st_size,code)
+        actual,body=windows_observation(path,read=True,expect=identity,
+                                        capture_small=limit==32768,capture_manifest=limit==2**20)
+        demand(windows_observation(path)==identity,code)
+    else:
+        demand(hasattr(os,"O_NOFOLLOW"),"json_nofollow_unavailable")
+        identity=stamp(before)
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+        try:
+            demand(stamp(os.fstat(fd))==identity,code)
+            with os.fdopen(os.dup(fd),"rb") as f:body=f.read(limit+1)
+            demand(stamp(os.fstat(fd))==identity and stamp(path.lstat())==identity,code)
+        finally:os.close(fd)
+        actual=hashlib.sha256(body).hexdigest()
+    demand(len(body)==before.st_size and (expected_digest is None or actual==expected_digest),code)
+    try:return unique_json_text(body.decode("utf-8")),actual,identity
+    except (UnicodeError,ValueError):raise Refusal("manifest_json_invalid" if expected_digest is not None else "candidate_context_json_invalid") from None
+
+
+def read_bound_manifest(path,digest):
+    return read_bound_json_record(path,digest,2**20,"manifest_digest_mismatch")[0]
+
+
 def load_manifest(path, digest, candidate, package):
     demand(HEX64.fullmatch(digest) and COMMIT.fullmatch(candidate), "invalid_expected_digest")
-    demand(hash_file(path) == digest and path.stat().st_size <= 2**20, "manifest_digest_mismatch")
-    data = unique_json(path)
-    demand(set(data) == {"schema", "candidate", "package_sha256", "files"}
-           and data["schema"] == "gitdock-external-native-payload-v1"
-           and data["candidate"] == candidate and HEX64.fullmatch(data["package_sha256"])
+    data = read_bound_manifest(path,digest)
+    demand(isinstance(data,dict),"candidate_package_mismatch")
+    base={"schema","candidate","package_sha256","files"}
+    sized=data.get("schema")=="gitdock-external-native-payload-v2"
+    demand(set(data)==(base|{"sizes"} if sized else base)
+           and (sized or data.get("schema")=="gitdock-external-native-payload-v1")
+           and data["candidate"] == candidate and isinstance(data["package_sha256"],str) and HEX64.fullmatch(data["package_sha256"])
            and hash_file(package) == data["package_sha256"], "candidate_package_mismatch")
     files = data["files"]
     demand(isinstance(files, dict) and REQUIRED <= files.keys() and len(files) <= MAX_FILES,
@@ -263,6 +323,10 @@ def load_manifest(path, digest, candidate, package):
     demand(all(relative_member(k) and isinstance(v, str) and HEX64.fullmatch(v) for k,v in files.items())
            and len({k.casefold() for k in files}) == len(files)
            and not any(k.casefold() == "uninstall.exe" for k in files), "unsafe_manifest_member")
+    if sized:
+        validate_manifest_sizes(files,data["sizes"])
+        demand(0<data["sizes"][PROVENANCE]<=2**20 and data["sizes"][UI]>=64 and data["sizes"][CORE]>=64,
+               "unsafe_staged_payload_sizes")
     return data
 
 
@@ -272,6 +336,9 @@ def verify_payload(root, data, candidate):
     # NSIS generates the one known uninstaller; no extra runtime files allowed.
     uninstaller = actual_files.pop("Uninstall.exe", None)
     demand(uninstaller is not None and actual_files == data["files"], "installed_payload_digest_mismatch")
+    if data.get("schema")=="gitdock-external-native-payload-v2":
+        actual_sizes={k:file_identity_size(v[1]) for k,v in actual.items() if v[0]=="file" and k!="Uninstall.exe"}
+        demand(actual_sizes==data["sizes"],"installed_payload_size_mismatch")
     provenance = unique_json(root / PROVENANCE)
     demand(provenance.get("schema") == "gitdock-native-candidate-build-v1"
            and provenance.get("candidate") == candidate

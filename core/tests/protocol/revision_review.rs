@@ -95,3 +95,30 @@ fn revision_gd115_gd116_old_and_new_exact_selected_receipts_both_formats(){
         assert_unchanged(&before,dir);c.close_cleanly();
     }
 }
+
+#[test]
+fn symbolic_gd114_selected_chain_mode_and_unknown_receipts_both_formats(){
+    use gitdock_core::pb::SymbolicQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","older"]);let older=oid(dir);
+        git(dir,&["branch","previous"]);git(dir,&["commit","--allow-empty","-qm","head"]);let tip=oid(dir);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        git(dir,&["symbolic-ref","refs/heads/review","refs/heads/previous"]);
+        git(dir,&["symbolic-ref","refs/heads/dangling-review","refs/heads/not-there"]);
+        let before=snapshot(dir);
+        let q=|name:&str,recursive|SymbolicQuery{tree_id:repo.tree_id.clone(),name:name.into(),recursive};
+        let old=q("HEAD",true);let Reply::SymbolicQuery(a)=c.call(Action::SymbolicQuery(old.clone()))else{panic!("HEAD")};
+        assert_eq!(a.selection,Some(old));assert_eq!(a.status,"resolved");assert_eq!(a.oid,tip);assert_eq!(a.steps[0].target,"refs/heads/main");
+        let selected=q("refs/heads/review",true);let Reply::SymbolicQuery(b)=c.call(Action::SymbolicQuery(selected.clone()))else{panic!("selected chain")};
+        assert_eq!(b.selection,Some(selected));assert_eq!(b.status,"resolved");assert_eq!(b.object_type,"commit");assert_eq!(b.oid,older);
+        assert_eq!(b.steps.len(),2);assert_eq!(b.steps[0].name,"refs/heads/review");assert_eq!(b.steps[0].target,"refs/heads/previous");assert_eq!(b.steps[1].target,older);
+        let direct=q("refs/heads/review",false);let Reply::SymbolicQuery(c1)=c.call(Action::SymbolicQuery(direct.clone()))else{panic!("single step")};
+        assert_eq!(c1.selection,Some(direct));assert_eq!(c1.status,"symbolic");assert!(c1.oid.is_empty()&&c1.object_type.is_empty());assert_eq!(c1.steps.len(),1);
+        let missing=q("refs/heads/dangling-review",true);let Reply::SymbolicQuery(c2)=c.call(Action::SymbolicQuery(missing.clone()))else{panic!("dangling")};
+        assert_eq!(c2.selection,Some(missing));assert_eq!(c2.status,"dangling");assert!(c2.oid.is_empty()&&c2.object_type.is_empty());assert_eq!(c2.steps.len(),1);assert_eq!(c2.steps[0].target,"refs/heads/not-there");
+        let unlisted=q("refs/heads/not-there",true);let Reply::SymbolicQuery(c3)=c.call(Action::SymbolicQuery(unlisted.clone()))else{panic!("missing selected ref")};
+        assert_eq!(c3.selection,Some(unlisted));assert_eq!(c3.status,"missing");assert!(c3.oid.is_empty()&&c3.steps.is_empty());
+        assert!(matches!(c.call(Action::SymbolicQuery(q("previous",true))),Reply::Failure(_)));
+        assert_unchanged(&before,dir);c.close_cleanly();
+    }
+}

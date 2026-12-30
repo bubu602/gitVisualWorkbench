@@ -764,7 +764,8 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
         case R::kOrdinaryRenameConfirm:
             if(q.has_ordinary_rename_confirm()){
                 const auto &v=q.ordinary_rename_confirm();
-                if(v.has_query()&&sameTree(v.query().tree_id())&&v.state()=="completed"&&v.confirmed_renamed()&&v.verified_old_absent()&&v.index_head_worktree_unchanged()&&v.verified_oid()==v.query().target_oid())r->state=Completed;
+                if(v.has_query()&&sameTree(v.query().tree_id())&&v.query().explicitly_confirmed()&&!v.query().explicitly_declined()&&v.state()=="completed"&&v.confirmed_renamed()&&v.verified_old_absent()&&v.index_head_worktree_unchanged()&&v.verified_oid()==v.query().target_oid()&&!v.declined_before_execution()&&!v.retained_backup_verified()&&v.decline_receipt_digest().empty())r->state=Completed;
+                else if(v.has_query()&&sameTree(v.query().tree_id())&&v.query().explicitly_declined()&&!v.query().explicitly_confirmed()&&v.state()=="declined"&&v.task_id()==0&&v.declined_before_execution()&&v.retained_backup_verified()&&v.decline_receipt_digest().size()==32&&!v.confirmed_renamed()&&!v.verified_old_absent()&&!v.index_head_worktree_unchanged()&&v.verified_new_ref().empty()&&v.verified_oid().empty())r->state=Canceled;
             }break;
         case R::kOrdinaryUnstageLinesBackup:
             if(q.has_ordinary_unstage_lines_backup()){

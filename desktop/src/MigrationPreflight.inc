@@ -394,7 +394,8 @@ void MainWindow::prepareMigrationWeb(){
     leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_migration_web();v->set_tree_id(tree);v->set_port(port->value());queue({Kind::MigrationWeb,std::move(q)});
 }
 void MainWindow::showMigrationWeb(const gitdock::v1::MigrationWeb &web){
-    QDialog dialog(this);dialog.setWindowTitle(tr("本地网页预览预检结果"));auto *l=column(&dialog);
+    QDialog dialog(this);dialog.setWindowTitle(tr("本地网页预览预检结果"));dialog.resize(760,440);auto *l=column(&dialog);
+    const auto gen=generation_;const auto tree=web.tree_id();auto current=[&]{return hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==tree&&pages_->currentWidget()==historyPage_;};
     auto *project=label(tr("项目：%1\n打开时 HEAD：%2").arg(visiblePath(qs(repo_.root())),qs(repo_.head_oid())));project->setObjectName("migrationWebProject");l->addWidget(project);
     const auto state=web.port_state()==gitdock::v1::MIGRATION_PORT_STATE_AVAILABLE?tr("瞬时可用"):
         web.port_state()==gitdock::v1::MIGRATION_PORT_STATE_OCCUPIED?tr("占用"):tr("未知（权限或其他错误）");
@@ -402,7 +403,18 @@ void MainWindow::showMigrationWeb(const gitdock::v1::MigrationWeb &web){
         .arg(web.port()).arg(state,web.instaweb_present()?tr("已检测"):tr("未检测")).arg(web.visible_server_candidates()));
     status->setObjectName("migrationWebStatus");l->addWidget(status);
     l->addWidget(label(tr("检测后立即释放端口。结果不保证随后可用、服务依赖完整、权限或 LAN 暴露安全。没有启动任何网页服务。")));
-    auto *again=button(tr("重新选择端口"));l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,&QDialog::accept);
+    l->addWidget(label(tr("重新预检端口（仅回环地址）")));
+    auto *port=new QSpinBox;port->setRange(1,65535);port->setValue(int(web.port()));port->setObjectName("migrationWebRecheckPort");port->setAccessibleName(tr("重新选择本机预检端口"));l->addWidget(port);
+    auto *retired=label(tr("以上仅为端口 %1 的瞬时观察；不能启动服务。").arg(web.port()));retired->setObjectName("migrationWebObservationScope");l->addWidget(retired);
+    auto *again=button(tr("重新核对所选端口"),true);again->setObjectName("migrationWebRecheck");l->addWidget(again);
+    // Reverting to the original port does not restore a retired observation:
+    // the native bind-and-release snapshot is tied to the old request only.
+    auto retire=[&]{status->setText(tr("旧端口 %1 的观察已失效；当前输入尚未重新预检，不判断可用或占用。").arg(web.port()));retired->setText(tr("必须明确重新核对当前输入；不会启动服务。"));again->setEnabled(current()&&port->hasAcceptableInput());};
+    connect(port,&QSpinBox::valueChanged,&dialog,[&](int){retire();});
+    if(auto *editor=port->findChild<QLineEdit*>())connect(editor,&QLineEdit::textEdited,&dialog,[&](const QString &){retire();});
+    unsigned selected=0;connect(again,&QPushButton::clicked,&dialog,[&]{if(!current()||!port->hasAcceptableInput())return;port->interpretText();if(!current()||!port->hasAcceptableInput())return;selected=unsigned(port->value());dialog.accept();});
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==web.tree_id())prepareMigrationWeb();
+    if(dialog.exec()==QDialog::Accepted&&selected>0&&selected<=65535&&current()){
+        gitdock::v1::Request q;auto *v=q.mutable_migration_web();v->set_tree_id(tree);v->set_port(selected);queue({Kind::MigrationWeb,std::move(q)});
+    }
 }

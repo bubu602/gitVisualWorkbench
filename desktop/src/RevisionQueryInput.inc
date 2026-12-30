@@ -1,24 +1,28 @@
 // A real editable query form stays open while its selected read-only native
 // revision request is pending. No result is retained across any scope edit.
-void MainWindow::openRevisionQueryInput(bool range){
+void MainWindow::openRevisionQueryInput(Kind kind){
+    const bool range=kind==Kind::RevisionRange,symbolic=kind==Kind::SymbolicQuery;
+    if(!range&&!symbolic&&kind!=Kind::RevisionResolve)return;
     if(!hasRepo_||active_||pending_||revisionQueryInput_)return;
     leavePreview();pages_->setCurrentWidget(historyPage_);
     const auto tree=repo_.tree_id();
-    const auto kind=range?Kind::RevisionRange:Kind::RevisionResolve;
-    QDialog dlg(this);dlg.setWindowTitle(range?tr("提交遍历"):tr("解析修订表达式"));
+    QDialog dlg(this);dlg.setWindowTitle(range?tr("提交遍历"):symbolic?tr("符号引用"):tr("解析修订表达式"));
     dlg.setObjectName("revisionEditableQuery");dlg.resize(660,380);auto *l=column(&dlg);
-    QLineEdit *first=new QLineEdit("HEAD~1");first->setObjectName(range?"revisionRangeStart":"revisionExpression");l->addWidget(first);
-    QLineEdit *end=nullptr;QCheckBox *merges=nullptr;QComboBox *type=nullptr;
+    QLineEdit *first=new QLineEdit(symbolic?"HEAD":"HEAD~1");first->setObjectName(range?"revisionRangeStart":symbolic?"symbolicName":"revisionExpression");l->addWidget(first);
+    QLineEdit *end=nullptr;QCheckBox *merges=nullptr,*recursive=nullptr;QComboBox *type=nullptr;
     if(range){
         end=new QLineEdit("HEAD");end->setObjectName("revisionRangeEnd");l->addWidget(end);
         merges=new QCheckBox(tr("仅显示合并提交"));merges->setObjectName("revisionRangeMerges");l->addWidget(merges);
         l->addWidget(label(tr("修订范围：排除端 .. 包含端；固定拓扑顺序，显示父对象。")));
+    }else if(symbolic){
+        recursive=new QCheckBox(tr("递归解析"));recursive->setChecked(true);recursive->setObjectName("symbolicRecursive");l->addWidget(recursive);
+        l->addWidget(label(tr("显示完整路径和短名称；分离 HEAD 显示实际对象，不修改引用。")));
     }else{
         type=new QComboBox;type->setObjectName("revisionExpectedType");for(auto t:{"commit","tree","blob","tag","object"})type->addItem(QString::fromLatin1(t));l->addWidget(type);
         l->addWidget(label(tr("只解析单一修订；有界父级表达式与对象类型校验，不执行命令参数或路径表达式。")));
     }
     auto *state=label(tr("选择参数后显式运行；查询中仍可更改选择。"),"info");state->setObjectName("revisionQueryInputStatus");l->addWidget(state);
-    auto *run=button(range?tr("在提交图中查看"):tr("解析完整标识"));run->setObjectName("revisionQueryRun");l->addWidget(run);
+    auto *run=button(range?tr("在提交图中查看"):symbolic?tr("查看目标"):tr("解析完整标识"));run->setObjectName("revisionQueryRun");l->addWidget(run);
     auto *close=button(tr("取消 / 关闭"));close->setObjectName("revisionQueryClose");l->addWidget(close);
     QSet<quint64> owned;
     revisionQueryInput_=&dlg;revisionQueryGeneration_=0;revisionQuerySelection_.Clear();
@@ -38,12 +42,14 @@ void MainWindow::openRevisionQueryInput(bool range){
     connect(first,&QLineEdit::textChanged,&dlg,[&](const QString &){changed();});
     if(end)connect(end,&QLineEdit::textChanged,&dlg,[&](const QString &){changed();});
     if(merges)connect(merges,&QCheckBox::toggled,&dlg,[&](bool){changed();});
+    if(recursive)connect(recursive,&QCheckBox::toggled,&dlg,[&](bool){changed();});
     if(type)connect(type,&QComboBox::currentTextChanged,&dlg,[&](const QString &){changed();});
     connect(run,&QPushButton::clicked,&dlg,[&]{
         if(!hasRepo_||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_||revisionQueryInput_!=&dlg||
             (active_&&!isOwned(active_))||(pending_&&!isOwned(pending_)))return;
         gitdock::v1::Request r;
         if(range){auto *q=r.mutable_revision_range();q->set_tree_id(tree);q->set_start(utf8(first->text()));q->set_end(utf8(end->text()));q->set_merges_only(merges->isChecked());q->set_limit(100);}
+        else if(symbolic){auto *q=r.mutable_symbolic_query();q->set_tree_id(tree);q->set_name(utf8(first->text()));q->set_recursive(recursive->isChecked());}
         else{auto *q=r.mutable_revision_resolve();q->set_tree_id(tree);q->set_expression(utf8(first->text()));q->set_expected_type(utf8(type->currentText()));}
         // Bounded ownership history: at most one active and one pending
         // request exist. Trim obsolete generations before a new request.
@@ -74,6 +80,10 @@ bool MainWindow::completeRevisionQueryInput(const Job &job,bool canceled,const Q
         const auto &v=q.revision_range();
         same=first&&end&&merges&&v.SerializeAsString()==revisionQuerySelection_.revision_range().SerializeAsString()&&
             v.tree_id()==repo_.tree_id()&&v.start()==utf8(first->text())&&v.end()==utf8(end->text())&&v.merges_only()==merges->isChecked();
+    }else if(job.kind==Kind::SymbolicQuery&&revisionQuerySelection_.has_symbolic_query()){
+        auto *name=dlg->findChild<QLineEdit*>("symbolicName");auto *recursive=dlg->findChild<QCheckBox*>("symbolicRecursive");const auto &v=q.symbolic_query();
+        same=name&&recursive&&v.SerializeAsString()==revisionQuerySelection_.symbolic_query().SerializeAsString()&&
+            v.tree_id()==repo_.tree_id()&&v.name()==utf8(name->text())&&v.recursive()==recursive->isChecked();
     }else if(!range&&job.kind==Kind::RevisionResolve&&revisionQuerySelection_.has_revision_resolve()){
         auto *expr=dlg->findChild<QLineEdit*>("revisionExpression");auto *type=dlg->findChild<QComboBox*>("revisionExpectedType");
         const auto &v=q.revision_resolve();

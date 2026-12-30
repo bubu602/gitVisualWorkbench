@@ -771,7 +771,13 @@ fn migration_quilt_cvs_web_actual_preflight_both_formats(){
         assert_eq!(v.commit_oid,head);assert!(v.stats_available&&v.files.len()==1&&v.files[0].display_path=="focus.txt"&&v.files[0].added==1&&v.files[0].deleted==1);
         let socket=std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).unwrap();let port=u32::from(socket.local_addr().unwrap().port());
         let web=|port|Action::MigrationWeb(MigrationWebQuery{tree_id:repo.tree_id.clone(),port});
-        let Reply::MigrationWeb(v)=c.call(web(port))else{panic!("occupied")};assert_eq!(v.port_state,P::Occupied as i32);
+        let Reply::MigrationWeb(v)=c.call(web(port))else{panic!("occupied")};assert_eq!(v.port_state,P::Occupied as i32);assert_eq!(v.port,port);assert_eq!(v.tree_id,repo.tree_id);
+        // A different selected port must use a new actual typed observation;
+        // the first fixture listener remains held while the second is released.
+        let other=std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).unwrap();let next=u32::from(other.local_addr().unwrap().port());assert_ne!(next,port);drop(other);
+        let Reply::MigrationWeb(fresh)=c.call(web(next))else{panic!("changed port observation")};assert_eq!(fresh.tree_id,repo.tree_id);assert_eq!(fresh.port,next);assert_eq!(fresh.port_state,P::Available as i32);
+        let independently_reopened=std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,next as u16)).unwrap();drop(independently_reopened);
+        let Reply::MigrationWeb(old)=c.call(web(port))else{panic!("original port remains occupied")};assert_eq!(old.port,port);assert_eq!(old.port_state,P::Occupied as i32);
         drop(socket);
         let Reply::MigrationWeb(v)=c.call(web(port))else{panic!("available")};assert_eq!(v.port_state,P::Available as i32);
         let again=std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,port as u16)).unwrap();drop(again);

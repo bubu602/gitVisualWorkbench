@@ -11,7 +11,7 @@ fn build(exe:&Path,p:&Path,fmt:&str,old:&str){fixture_git(exe,p,&["init","-q","-
 fn open_seed(exe:&Path,p:&Path,seed_path:&Path)->(Client,gitdock_core::pb::Repository,gitdock_core::pb::DurableBackupExportResult){let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(_)));let Reply::Repository(repo)=c.open(p,true)else{panic!("actual ordinary Open")};let Reply::ResetRehearsal(r)=c.call(Action::ResetRehearsal(ResetRehearsalQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),..Default::default()}))else{panic!("seed plan")};let Reply::DurableBackupExport(b)=c.call(Action::DurableBackupExport(DurableBackupExportQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),expected_lease:r.lease,destination_path:seed_path.to_str().unwrap().into(),explicitly_selected:true}))else{panic!("actual seed GDA")};assert!(b.raw_index_verified&&b.logical_restore_verified&&b.source_match_at_readback);(c,repo,b)}
 fn query(repo:&gitdock_core::pb::Repository,old:&str,new:&str,seed:&Path,dest:&Path,b:&gitdock_core::pb::DurableBackupExportResult)->OrdinaryRenameBackupQuery{OrdinaryRenameBackupQuery{tree_id:repo.tree_id.clone(),old_name:old.into(),new_name:new.into(),target_oid:repo.head_oid.clone(),seed_path:seed.to_str().unwrap().into(),seed_manifest_digest:b.manifest_digest.clone(),seed_archive_sha256:b.archive_sha256.clone(),destination_path:dest.to_str().unwrap().into(),explicitly_selected:true}}
 fn prepare(q:&OrdinaryRenameBackupQuery,b:&gitdock_core::pb::OrdinaryRenameBackupResult,v:&Path)->OrdinaryRenamePrepare{OrdinaryRenamePrepare{tree_id:q.tree_id.clone(),old_name:q.old_name.clone(),new_name:q.new_name.clone(),target_oid:q.target_oid.clone(),backup_path:q.destination_path.clone(),manifest_digest:b.manifest_digest.clone(),archive_sha256:b.archive_sha256.clone(),vault_path:v.to_str().unwrap().into(),explicit_backup_and_vault:true,ref_only:true}}
-fn confirm(p:&gitdock_core::pb::OrdinaryRenamePlan)->OrdinaryRenameConfirm{let q=p.query.as_ref().unwrap();OrdinaryRenameConfirm{tree_id:q.tree_id.clone(),old_name:q.old_name.clone(),new_name:q.new_name.clone(),target_oid:q.target_oid.clone(),plan_id:p.plan_id.clone(),receipt_digest:p.receipt_digest.clone(),challenge:p.challenge.clone(),explicitly_confirmed:true}}
+fn confirm(p:&gitdock_core::pb::OrdinaryRenamePlan)->OrdinaryRenameConfirm{let q=p.query.as_ref().unwrap();OrdinaryRenameConfirm{tree_id:q.tree_id.clone(),old_name:q.old_name.clone(),new_name:q.new_name.clone(),target_oid:q.target_oid.clone(),plan_id:p.plan_id.clone(),receipt_digest:p.receipt_digest.clone(),challenge:p.challenge.clone(),explicitly_confirmed:true,explicitly_declined:false}}
 #[test]
 fn ordinary_selected_ref_rename_two_ref_backup_and_atomic_readback_both_formats(){
     let exe=pin_exe();for fmt in ["sha1","sha256"]{let root=private_dir();let p=root.path().canonicalize().unwrap();let p=&p;let old=if fmt=="sha1"{"old"}else{"a-old"};let new="renamed";build(&exe,p,fmt,old);assert!(!p.join(".git/logs/HEAD").exists());let before=snapshot(p);let external=private_dir();let parent=external.path().canonicalize().unwrap();let seed=parent.join("seed.gda");let output=parent.join("both-refs.gda");let (mut c,repo,b)=open_seed(&exe,p,&seed);let q=query(&repo,old,new,&seed,&output,&b);let seed_bytes=std::fs::read(&seed).unwrap();let original=Archive::open(std::fs::File::open(&seed).unwrap(),||false).unwrap();assert_eq!(original.manifest().refs.len(),1);
@@ -32,5 +32,40 @@ fn ordinary_selected_ref_rename_stale_or_external_collision_refused_both_formats
         std::fs::write(p.join(".git/refs/heads/old.lock"),b"foreign lock").unwrap();let lock=snapshot(p);assert!(matches!(c.call(Action::OrdinaryRenameBackup(q.clone())),Reply::Failure(_)));assert_unchanged(&lock,p);assert!(!output.exists());std::fs::remove_file(p.join(".git/refs/heads/old.lock")).unwrap();assert_unchanged(&before,p);
         let actual=c.call(Action::OrdinaryRenameBackup(q.clone()));if !pinned(&exe){assert!(matches!(actual,Reply::Failure(_)));continue;}let Reply::OrdinaryRenameBackup(backup)=actual else{panic!("actual backup {actual:?}")};assert_eq!(backup.status,"published_verified");let vault=private_dir();let Reply::OrdinaryRenamePrepare(plan)=c.call(Action::OrdinaryRenamePrepare(prepare(&q,&backup,&vault.path().canonicalize().unwrap())))else{panic!("actual rename plan")};
         if fmt=="sha1"{std::fs::write(p.join("file.txt"),b"external worktree edit\n").unwrap();}else{fixture_git(&exe,p,&["-c","core.logAllRefUpdates=false","update-ref","refs/heads/new",&repo.head_oid,&"0".repeat(repo.head_oid.len())]);}let after=snapshot(p);assert!(matches!(c.call(Action::OrdinaryRenameConfirm(confirm(&plan))),Reply::Failure(_)));assert_unchanged(&after,p);assert!(p.join(".git/refs/heads/old").is_file());assert_eq!(p.join(".git/refs/heads/new").exists(),fmt=="sha256");
+    }
+}
+
+#[test]
+fn ordinary_selected_ref_rename_final_decline_retains_verified_backup_and_never_replays_both_formats(){
+    let exe=pin_exe();if std::env::var_os("GITDOCK_REQUIRE_PINNED_OWNED_TEST").is_some(){assert!(pinned(&exe),"mandatory pinned Git mismatch");}
+    for fmt in ["sha1","sha256"]{
+        let root=private_dir();let p=root.path().canonicalize().unwrap();build(&exe,&p,fmt,"old");let before=snapshot(&p);
+        let ext=private_dir();let parent=ext.path().canonicalize().unwrap();let seed=parent.join("seed.gda");let output=parent.join("two.gda");
+        let (mut c,repo,b)=open_seed(&exe,&p,&seed);let q=query(&repo,"old","new",&seed,&output,&b);
+        let actual=c.call(Action::OrdinaryRenameBackup(q.clone()));
+        if !pinned(&exe){assert!(matches!(actual,Reply::Failure(_)));assert_unchanged(&before,&p);continue;}
+        let Reply::OrdinaryRenameBackup(backup)=actual else{panic!("real two-ref GDA {actual:?}")};assert!(backup.independent_two_ref_restore&&backup.source_match_verified);
+        let original=std::fs::read(&output).unwrap();let seed_bytes=std::fs::read(&seed).unwrap();
+        let storage=private_dir();let vault=storage.path().canonicalize().unwrap();
+        let Reply::OrdinaryRenamePrepare(plan)=c.call(Action::OrdinaryRenamePrepare(prepare(&q,&backup,&vault)))else{panic!("actual pending plan")};
+        let positive=confirm(&plan);let decline=OrdinaryRenameConfirm{explicitly_confirmed:false,explicitly_declined:true,..positive.clone()};
+        let records=vault.join("gitdock-task-store-v1");let old_records=snapshot(&records);
+        let Reply::OrdinaryRenameConfirm(v)=c.call(Action::OrdinaryRenameConfirm(decline.clone()))else{panic!("explicit final decline")};
+        assert_eq!(v.state,"declined");assert_eq!(v.task_id,0);assert!(v.declined_before_execution&&v.retained_backup_verified);assert!(!v.confirmed_renamed&&!v.verified_old_absent&&!v.index_head_worktree_unchanged);assert!(v.verified_new_ref.is_empty()&&v.verified_oid.is_empty());
+        let digest=v.decline_receipt_digest.iter().map(|b|format!("{b:02x}")).collect::<String>();let name=PathBuf::from(format!("receipt-{digest}.bin"));
+        let mut new_records=snapshot(&records);let bytes=new_records.remove(&name).unwrap().unwrap();assert_eq!(new_records,old_records);assert_eq!(Sha256::digest(&bytes).to_vec(),v.decline_receipt_digest);assert!(bytes.starts_with(b"ordinary-rename-declined-v1\0"));
+        assert_eq!(std::fs::read(&output).unwrap(),original);assert_eq!(std::fs::read(&seed).unwrap(),seed_bytes);
+        let mut archive=Archive::open(std::fs::File::open(&output).unwrap(),||false).unwrap();archive.verify(||false).unwrap();assert_eq!(archive.manifest().refs.len(),2);
+        assert_unchanged(&before,&p);assert!(matches!(c.call(Action::OrdinaryRenameConfirm(positive)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert!(matches!(c.call(Action::OrdinaryRenameConfirm(decline)),Reply::Failure(_)));assert_unchanged(&before,&p);
+        // A different prepared plan whose selected archive is altered by
+        // the disposable fixture actor cannot issue a verified cancellation
+        // receipt, and neither its positive nor negative action can replay.
+        let storage=private_dir();let vault=storage.path().canonicalize().unwrap();
+        let Reply::OrdinaryRenamePrepare(plan)=c.call(Action::OrdinaryRenamePrepare(prepare(&q,&backup,&vault)))else{panic!("second actual plan")};
+        let positive=confirm(&plan);let decline=OrdinaryRenameConfirm{explicitly_confirmed:false,explicitly_declined:true,..positive.clone()};
+        let records=vault.join("gitdock-task-store-v1");let before_records=snapshot(&records);
+        std::fs::write(&output,b"external changed archive").unwrap();
+        assert!(matches!(c.call(Action::OrdinaryRenameConfirm(decline)),Reply::Failure(_)));assert_eq!(snapshot(&records),before_records);assert!(matches!(c.call(Action::OrdinaryRenameConfirm(positive)),Reply::Failure(_)));
+        assert_unchanged(&before,&p);assert_eq!(std::fs::read(&seed).unwrap(),seed_bytes);
     }
 }

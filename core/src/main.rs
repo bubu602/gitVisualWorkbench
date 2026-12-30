@@ -51,7 +51,7 @@ fn mutation_outcome_required(action:Option<&Action>)->bool{
         Some(Action::UnbornUnstageConfirm(q))|Some(Action::UnbornStageConfirm(q))|Some(Action::OrdinaryStagePublicationConfirm(q))=>q.explicitly_confirmed&&q.explicitly_recheck_selected,
         Some(Action::OrdinaryRenameBackup(q))=>q.explicitly_selected,
         Some(Action::OrdinaryRenamePrepare(q))=>q.explicit_backup_and_vault&&q.ref_only,
-        Some(Action::OrdinaryRenameConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::OrdinaryRenameConfirm(q))=>q.explicitly_confirmed!=q.explicitly_declined,
         Some(Action::OrdinaryDeleteBackup(q))=>q.explicitly_selected&&q.local_only,
         Some(Action::OrdinaryDeletePrepare(q))=>q.explicit_backup_and_vault&&q.local_only,
         Some(Action::OrdinaryDeleteConfirm(q))=>q.explicitly_confirmed&&q.local_only,

@@ -118,31 +118,44 @@ impl Git{
         self.revision_recheck(ctx,&q.tree_id,true,&snapshot,&config,&cancel).await?;Ok(result)
     }
     pub async fn identity_variable(&self,ctx:&Context,q:&IdentityVariableQuery,cancel:Cancel)->Result<IdentityVariableResult>{
+        let (role,var)=match q.role.as_str(){""|"author"=>("author","GIT_AUTHOR_IDENT"),"committer"=>("committer","GIT_COMMITTER_IDENT"),_=>return Err(invalid())};
         let request=LocalConfigQuery{tree_id:q.tree_id.clone()};
-        let raw=self.direct_config_records(ctx,&request,&cancel).await?;
+        let (raw,seal)=Box::pin(self.direct_config_records_observed(ctx,&request,&cancel)).await?;
         let rows=records(&raw)?;
         let names=rows.iter().filter(|(key,_)|*key==b"user.name").map(|(_,v)|*v).collect::<Vec<_>>();
         let emails=rows.iter().filter(|(key,_)|*key==b"user.email").map(|(_,v)|*v).collect::<Vec<_>>();
         let includes=rows.iter().any(|(k,_)|k.starts_with(b"include.")||k.starts_with(b"includeif."));
-        let mut result=IdentityVariableResult{tree_id:q.tree_id.clone(),name_count:names.len() as u32,email_count:emails.len() as u32,include_present:includes,effective_available:false,..Default::default()};
-        if names.len()==1&&!names[0].is_empty(){result.display_name=safe_text(names[0]);}
+        let mut result=IdentityVariableResult{tree_id:q.tree_id.clone(),role:role.into(),name_count:names.len() as u32,email_count:emails.len() as u32,include_present:includes,effective_available:false,..Default::default()};
+        if names.len()==1&&!names[0].is_empty(){
+            result.display_name=safe_text(names[0]);
+            // A name configured as the actual email must not defeat the
+            // deliberately masked email field in this broad diagnostic.
+            if emails.iter().any(|raw|std::str::from_utf8(raw).ok().is_some_and(|email|!email.is_empty()&&result.display_name.to_ascii_lowercase().contains(&email.to_ascii_lowercase()))){result.display_name="[敏感内容已隐藏]".into();}
+        }
         if emails.len()==1&&!emails[0].is_empty(){result.email_configured=true;}
         if names.len()>1||emails.len()>1{result.status="ambiguous".into();}
         else if names.len()!=1||emails.len()!=1||names[0].is_empty()||emails[0].is_empty(){result.status="missing".into();}
         else{
             let (name,email)=(std::str::from_utf8(names[0]).map_err(|_|unsupported())?,std::str::from_utf8(emails[0]).map_err(|_|unsupported())?);
             if [name,email].iter().any(|s|s.len()>512||s.trim()!=*s||s.chars().any(char::is_control)||s.contains(['<','>'])){return Err(unsupported());}
-            let scratch=Self::private_git_cache(ctx,None)?;
-            self.query(scratch.path(),&["init","--bare","--template=","--initial-branch=main","."],&cancel).await?;
-            let mut command=self.command(Some(scratch.path()),&["var".into(),"GIT_AUTHOR_IDENT".into()]);
-            command.env("GIT_DIR",crate::history_index::git_path(scratch.path())?).env("GIT_AUTHOR_NAME",name).env("GIT_AUTHOR_EMAIL",email);
-            let(code,output)=self.run_child(command,None,cancel.clone(),Duration::from_secs(12),true,None,2048).await?;
-            let ident=std::str::from_utf8(&output).map_err(|_|failed())?;
-            let expected=format!("{name} <{email}> ");
-            result.native_local_check=code==Some(0)&&ident.starts_with(&expected);
+            let scratch=Self::private_git_cache(ctx,None)?;let path=scratch.path();
+            let config=path.join("empty-global-variable");std::fs::OpenOptions::new().write(true).create_new(true).open(&config).map_err(|_|failed())?;
+            let native_path=crate::history_index::git_path(path)?;let native_config=crate::history_index::git_path(&config)?;
+            let isolated=|args:&[String]|{let mut cmd=self.command(Some(path),args);cmd.env("HOME",&native_path).env("USERPROFILE",&native_path).env("XDG_CONFIG_HOME",&native_path).env("GIT_CONFIG_GLOBAL",&native_config);cmd};
+            let init=["init","--bare","--quiet","--template=","--initial-branch=main",&format!("--object-format={}",ctx.repo.object_format),"."].map(str::to_owned);
+            let (init_status,init_out,init_err)=Box::pin(self.run_child_diagnostic(isolated(&init),None,cancel.clone(),Duration::from_secs(8),true,None,2048,true)).await?;
+            if init_status==Some(0)&&init_out.is_empty()&&init_err.is_empty(){
+                let mut command=isolated(&["var".into(),var.into()]);
+                command.env("GIT_DIR",&native_path);
+                let (name_key,email_key,date_key)=if role=="author"{("GIT_AUTHOR_NAME","GIT_AUTHOR_EMAIL","GIT_AUTHOR_DATE")}else{("GIT_COMMITTER_NAME","GIT_COMMITTER_EMAIL","GIT_COMMITTER_DATE")};
+                command.env(name_key,name).env(email_key,email).env(date_key,"@1700000000 +0000");
+                let (code,output,err)=Box::pin(self.run_child_diagnostic(command,None,cancel.clone(),Duration::from_secs(8),true,None,2048,true)).await?;
+                let expected=format!("{name} <{email}> 1700000000 +0000");
+                result.native_local_check=code==Some(0)&&err.is_empty()&&std::str::from_utf8(&output).ok().is_some_and(|s|s.strip_suffix("\r\n").or_else(||s.strip_suffix('\n')).is_some_and(|line|line==expected));
+            }
             result.status=if result.native_local_check{"local_pair_verified"}else{"local_pair_invalid"}.into();
         }
-        if self.direct_config_records(ctx,&request,&cancel).await?!=raw{return Err(failure(ErrorCode::StaleContext,"身份配置变化，请重试"));}
+        let (again,again_seal)=Box::pin(self.direct_config_records_observed(ctx,&request,&cancel)).await?;if raw!=again||seal!=again_seal{return Err(failure(ErrorCode::StaleContext,"身份配置变化，请重试"));}
         Ok(result)
     }
     pub async fn text_presentation(&self,ctx:&Context,q:&TextPresentationQuery,cancel:Cancel)->Result<TextPresentationResult>{
