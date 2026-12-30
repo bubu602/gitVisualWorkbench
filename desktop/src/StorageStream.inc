@@ -52,9 +52,25 @@ void MainWindow::prepareStorageStreamImport(){
     l->addWidget(label(tr("选择明确可信的本机历史流。仅接受有限单一替代分支的兼容命令子集，最大 384 KiB；不会导入当前仓库。")));
     auto *path=new QLineEdit;path->setObjectName("storageStreamInputPath");l->addWidget(path);
     auto *browse=button(tr("选择历史流…"));l->addWidget(browse);connect(browse,&QPushButton::clicked,&dialog,[&]{auto s=QFileDialog::getOpenFileName(&dialog,tr("选择兼容历史流"),{},tr("历史流 (*.stream)"));if(!s.isEmpty())path->setText(s);});
-    auto *ok=button(tr("核对独立空目标"));ok->setObjectName("storageStreamImportConfirm");l->addWidget(ok);connect(ok,&QPushButton::clicked,&dialog,&QDialog::accept);
+    auto *target=new QLineEdit;target->setObjectName("storageStreamSelectedTarget");l->addWidget(label(tr("可选：明确选择一个实际空目录，只读核验（不会向该目录导入）")));l->addWidget(target);
+    auto *chooseTarget=button(tr("选择迁移目标目录…"));chooseTarget->setObjectName("storageStreamChooseTarget");l->addWidget(chooseTarget);
+    connect(chooseTarget,&QPushButton::clicked,&dialog,[&]{const auto selected=QFileDialog::getExistingDirectory(&dialog,tr("选择空迁移目标（只读观察）"));if(!selected.isEmpty())target->setText(selected);});
+    auto *readConsent=new QCheckBox(tr("同意读取所选本机流的完整有限字节，并核验实际目标目录；不导入该目录"));readConsent->setObjectName("storageStreamTargetConsent");l->addWidget(readConsent);
+    auto *selectedReview=button(tr("核对所选实际目标（只读）"));selectedReview->setObjectName("storageStreamTargetReview");selectedReview->setEnabled(false);l->addWidget(selectedReview);
+#ifdef Q_OS_LINUX
+    auto update=[&]{selectedReview->setEnabled(readConsent->isChecked()&&!target->text().isEmpty()&&!path->text().isEmpty());};
+    connect(path,&QLineEdit::textChanged,&dialog,[&]{readConsent->setChecked(false);update();});connect(target,&QLineEdit::textChanged,&dialog,[&]{readConsent->setChecked(false);update();});connect(readConsent,&QCheckBox::toggled,&dialog,[&]{update();});
+#else
+    target->setEnabled(false);chooseTarget->setEnabled(false);readConsent->setEnabled(false);l->addWidget(label(tr("当前平台未验证实际目标的无链接物理身份；仍可使用独立生成的空目标预检。")));
+#endif
+    connect(selectedReview,&QPushButton::clicked,&dialog,[&]{if(selectedReview->isEnabled())dialog.done(2);});
+    auto *ok=button(tr("仅核对独立生成的空目标"));ok->setObjectName("storageStreamImportConfirm");l->addWidget(ok);connect(ok,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *cancel=button(tr("取消"));l->addWidget(cancel);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree)return;
+    const auto chosen=dialog.exec();if(!hasRepo_||active_||repo_.tree_id()!=tree)return;
+    if(chosen==2&&readConsent->isChecked()&&selectedReview->isEnabled()){
+        leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_selected_stream_target();v->set_tree_id(tree);v->set_stream_path(utf8(path->text()));v->set_target_directory(utf8(target->text()));v->set_explicitly_read_selected(true);queue({Kind::SelectedStreamTarget,std::move(q)});return;
+    }
+    if(chosen!=QDialog::Accepted)return;
     auto bytes=readStorageStreamFile(path->text());if(bytes.isEmpty()){setStatus(tr("输入文件不可读、超限、发生变化或不是兼容历史流；未启动预检。"));return;}
     leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_storage_stream_import();v->set_tree_id(tree);v->set_stream(bytes.constData(),size_t(bytes.size()));queue({Kind::StorageStreamImport,std::move(q)});
 }
@@ -65,8 +81,25 @@ void MainWindow::showStorageStreamImport(const gitdock::v1::StorageStreamImportR
     auto *status=label(valid?tr("受限语法与实际独立空目标读回校验通过；没有导入当前仓库或覆盖引用。"):tr("预检失败；不允许正式导入。"));status->setObjectName("storageStreamImportStatus");l->addWidget(status);
     l->addWidget(label(tr("输入摘要：%1").arg(qs(result.sha256()))));
     l->addWidget(label(tr("私有目标分支：%1\n私有读回提交：%2\n实际提交数：%3；blob 记录：%4").arg(qs(result.synthetic_ref()),qs(result.private_tip())).arg(result.commits()).arg(result.blobs())));
-    l->addWidget(label(tr("目标始终为独立空仓库，不提供真实目标目录或强制分支覆盖选项。更换输入须重新预检。")));
+    l->addWidget(label(tr("本次仅核对独立生成的空仓库；真实目录可另行明确选择只读核对，不提供强制分支覆盖。更换输入须重新预检。")));
     auto *again=button(tr("重选历史流"));l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *close=button(tr("取消"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==result.tree_id())prepareStorageStreamImport();
+}
+
+void MainWindow::showSelectedStreamTarget(const gitdock::v1::SelectedStreamTargetReview &review){
+    using namespace gitdock::v1;const auto &q=review.selection();const auto target=review.target_state();
+    const bool ready=q.explicitly_read_selected()&&target==MIGRATION_PATH_STATE_EMPTY&&review.independently_verified()&&review.selected_target_rechecked()&&!review.execution_allowed()&&QRegularExpression("^[0-9a-f]{64}$").match(qs(review.observation_id())).hasMatch()&&QRegularExpression("^[0-9a-f]{64}$").match(qs(review.stream_sha256())).hasMatch()&&review.stream_bytes()>0&&review.stream_bytes()<=384*1024&&review.commits()>0&&fullStorageOid(qs(review.private_tip()),repo_.object_format()=="sha256"?64:40);
+    QDialog d(this);d.setWindowTitle(tr("GD-141 · 所选实际迁移目标核对（只读）"));d.resize(880,540);auto *l=column(&d);
+    l->addWidget(label(tr("存储与传输 / 所选文件与实际空目录"),"section"));
+    for(const auto &line:{tr("所选输入：%1").arg(visiblePath(qs(q.stream_path()))),tr("所选目标：%1").arg(visiblePath(qs(q.target_directory())))}){auto *text=label(line);text->setTextFormat(Qt::PlainText);text->setToolTip(line);l->addWidget(text);}
+    QString state=tr("未通过安全核验；不可依赖");switch(target){case MIGRATION_PATH_STATE_NONEMPTY:state=tr("实际目录非空；禁止覆盖");break;case MIGRATION_PATH_STATE_OVERLAP:state=tr("与当前仓库或输入重叠；禁止使用");break;case MIGRATION_PATH_STATE_MISSING:state=tr("目录不存在；不会创建");break;case MIGRATION_PATH_STATE_INACCESSIBLE:state=tr("目录不可访问；不能判断为空");break;case MIGRATION_PATH_STATE_UNSAFE:state=tr("目录链接、挂载或仓库边界不安全；未核验");break;default:break;}
+    auto *status=label(ready?tr("所选目录确认为空且身份再次核验；输入在独立私有空仓库实际读回通过。没有导入所选目录；不代表写入授权。\nSHA-256: %1 · %2 字节").arg(qs(review.stream_sha256())).arg(review.stream_bytes()):state);status->setObjectName("storageSelectedTargetStatus");status->setTextFormat(Qt::PlainText);l->addWidget(status);
+    if(ready){auto *details=label(tr("私有预计引用：%1\n实际私有读回：%2\n提交数 %3，blob 记录 %4\n预检标识：%5").arg(qs(review.synthetic_ref()),qs(review.private_tip())).arg(review.commits()).arg(review.blobs()).arg(qs(review.observation_id())));details->setTextFormat(Qt::PlainText);details->setObjectName("storageSelectedTargetDetails");l->addWidget(details);}
+    l->addWidget(label(tr("任何输入、所选目录身份或状态变化均使原预检失效。仅重新核对，不启动正式导入或覆盖分支。")));l->addStretch();
+    auto *recheck=button(tr("重新核对原选择（不导入）"));recheck->setObjectName("storageSelectedTargetRecheck");recheck->setEnabled(ready);l->addWidget(recheck);connect(recheck,&QPushButton::clicked,&d,[&]{if(recheck->isEnabled())d.done(2);});
+    auto *choose=button(tr("重新选择输入和目标…"));choose->setObjectName("storageSelectedTargetChoose");l->addWidget(choose);connect(choose,&QPushButton::clicked,&d,[&]{d.done(3);});auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    const auto gen=generation_;const auto answer=d.exec();if(!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=q.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    if(answer==2&&ready){Request request;*request.mutable_selected_stream_target()=q;request.mutable_selected_stream_target()->set_expected_observation_id(review.observation_id());queue({Kind::SelectedStreamTarget,std::move(request)});}
+    if(answer==3)prepareStorageStreamImport();
 }

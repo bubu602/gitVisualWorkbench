@@ -3,11 +3,20 @@
 //! content read, bridge invocation, or execution token.
 use super::*;
 use crate::pb::{MigrationBridgeKind as B, MigrationSourceKind as S,
-    MigrationTargetReviewQuery, MigrationTargetReview};
+    MigrationTargetReviewQuery, MigrationTargetReview, SelectedStreamTargetQuery, SelectedStreamTargetReview};
 use prost::Message;
 use sha2::{Digest,Sha256};
 
 impl Git {
+    pub async fn selected_stream_target(&self,ctx:&Context,q:&SelectedStreamTargetQuery,c:Cancel)->Result<SelectedStreamTargetReview>{
+        if !q.explicitly_read_selected||(!q.expected_observation_id.is_empty()&&!is_oid(&q.expected_observation_id,64)){return Err(invalid());}
+        super::config_overview::direct_context(ctx,&q.tree_id)?;
+        if ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(stale_selection());}
+        #[cfg(target_os="linux")]
+        {Box::pin(self.selected_stream_target_linux(ctx,q,c)).await}
+        #[cfg(not(target_os="linux"))]
+        {let _=c;Err(failure(ErrorCode::Unsupported,"当前平台未验证真实目标与输入文件的无链接物理身份；不会将其视为空目标"))}
+    }
     pub async fn migration_target_review(&self,ctx:&Context,q:&MigrationTargetReviewQuery,c:Cancel)->Result<MigrationTargetReview>{
         let kind=B::try_from(q.kind).map_err(|_|invalid())?;
         let source=S::try_from(q.source).map_err(|_|invalid())?;
@@ -217,6 +226,72 @@ fn inputs(ctx:&Context,source:&Option<PathBuf>,target:&Path,name:&str,c:&Cancel)
     if protected.iter().any(|r|overlap(&dst.seal,r))||overlap(&dst.seal,&src.seal){dst=issue(P::Overlap,vec![],None);}
     Ok(Inputs{source:observe(src,false,c)?,target:observe(dst,true,c)?,dependency:dependency(name,&table,c)?,
         protected:protected.iter().map(|v|v.leaf.unwrap().identity).collect()})
+}
+// GD141 shares the exact no-follow path/mount walk, but never scans PATH,
+// invokes a bridge, reads a directory's entry names or writes the selected target.
+fn stream_roots(ctx:&Context,table:&[Mount],c:&Cancel)->Result<Vec<Seal>>{
+    [ctx.cwd.as_path(),Path::new(&ctx.repo.git_dir),Path::new(&ctx.repo.common_dir)].into_iter().map(|root|{
+        let w=walk(root,table,c)?;if w.dir.is_none(){return Err(unsupported());}Ok(w.seal)
+    }).collect()
+}
+fn selected_target(ctx:&Context,p:&Path,table:&[Mount],protected:&[Seal],c:&Cancel)->Result<Seal>{
+    if [ctx.cwd.as_path(),Path::new(&ctx.repo.git_dir),Path::new(&ctx.repo.common_dir)].into_iter().any(|r|lexical(p,r)){return Ok(issue(P::Overlap,vec![],None).seal);}
+    let w=walk(p,table,c)?;
+    if protected.iter().any(|r|overlap(&w.seal,r)){return Ok(issue(P::Overlap,vec![],None).seal);}
+    // Do not treat an empty subdirectory of another ordinary/bare repo as an
+    // independent migration directory. Observe only fixed metadata names.
+    if w.dir.is_some(){for ancestor in p.ancestors(){
+        cancel(c)?;let a=walk(ancestor,table,c)?;let Some(dir)=a.dir else{return Ok(issue(P::Unsafe,vec![],None).seal)};
+        if ancestor.file_name().is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(".git")){return Ok(issue(P::Unsafe,vec![],None).seal);}
+        let exists=|name:&str|->Result<bool>{match dir.symlink_metadata(name){Ok(_)=>Ok(true),Err(e)if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(_)=>Err(unsupported())}};
+        if exists(".git")?||(exists("HEAD")?&&exists("objects")?&&exists("refs")?){return Ok(issue(P::Unsafe,vec![],None).seal);}
+    }}
+    observe(w,true,c)
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct StreamSeal{parent:Seal,stamp:Stamp,bytes:u64,digest:String}
+fn stream_capture(ctx:&Context,p:&Path,table:&[Mount],protected:&[Seal],c:&Cancel)->Result<(StreamSeal,Vec<u8>)>{
+    use cap_fs_ext::{FollowSymlinks,OpenOptionsFollowExt};use cap_std::fs::{OpenOptions,OpenOptionsExt};
+    if p.extension().and_then(|x|x.to_str())!=Some("stream")||[ctx.cwd.as_path(),Path::new(&ctx.repo.git_dir),Path::new(&ctx.repo.common_dir)].into_iter().any(|r|lexical(p,r)){return Err(invalid());}
+    let parent=p.parent().ok_or_else(invalid)?;let name=p.file_name().ok_or_else(invalid)?;let w=walk(parent,table,c)?;let dir=w.dir.ok_or_else(unsupported)?;
+    if protected.iter().any(|r|r.leaf.is_some_and(|leaf|w.seal.chain.iter().any(|v|same_physical(*v,leaf.identity)))){return Err(unsupported());}
+    let selected=dir.symlink_metadata(name).map_err(|_|unsupported())?;
+    const CAP:u64=384*1024;
+    if !selected.is_file()||selected.file_type().is_symlink()||UnixCapMetadata::nlink(&selected)!=1||selected.len()<13||selected.len()>CAP{return Err(unsupported());}
+    let mut opts=OpenOptions::new();opts.read(true).follow(FollowSymlinks::No).custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);
+    let mut f=dir.open_with(name,&opts).map_err(|_|unsupported())?.into_std();
+    let capture=|f:&fs::File|->Result<(Stamp,u64)>{let m=f.metadata().map_err(|_|failed())?;if !m.is_file()||std::os::unix::fs::MetadataExt::nlink(&m)!=1||m.len()<13||m.len()>CAP{return Err(unsupported());}
+        let mount=crate::worktree_capture::mount_id(f)?;if Some(mount)!=w.seal.leaf.map(|v|v.identity.2){return Err(unsupported());}
+        let absolute=fs::read_link(format!("/proc/self/fd/{}",f.as_raw_fd())).map_err(|_|unsupported())?;if absolute!=p{return Err(stale_selection());}
+        Ok((Stamp{identity:(std::os::unix::fs::MetadataExt::dev(&m),std::os::unix::fs::MetadataExt::ino(&m),mount),mode:m.mode(),nlink:std::os::unix::fs::MetadataExt::nlink(&m),mtime:(m.mtime(),m.mtime_nsec()),ctime:(m.ctime(),m.ctime_nsec())},m.len()))};
+    let exact_meta=|m:&CapMetadata,stamp:&Stamp,size:u64|m.is_file()&&meta_id(m)==(stamp.identity.0,stamp.identity.1)&&m.len()==size&&UnixCapMetadata::nlink(m)==stamp.nlink&&UnixCapMetadata::mode(m)==stamp.mode&&(UnixCapMetadata::mtime(m),UnixCapMetadata::mtime_nsec(m))==stamp.mtime&&(UnixCapMetadata::ctime(m),UnixCapMetadata::ctime_nsec(m))==stamp.ctime;
+    let (before,size)=capture(&f)?;if !exact_meta(&selected,&before,size){return Err(stale_selection());}
+    cancel(c)?;let mut bytes=Vec::new();(&mut f).take(CAP+1).read_to_end(&mut bytes).map_err(|_|failed())?;cancel(c)?;
+    if bytes.len()as u64!=size||!bytes.starts_with(b"feature done\n")||capture(&f)?!=(before,size)||stamp(&dir)?!=w.seal.leaf.ok_or_else(stale_selection)?{return Err(stale_selection());}
+    let end=dir.symlink_metadata(name).map_err(|_|stale_selection())?;if !exact_meta(&end,&before,size){return Err(stale_selection());}
+    let digest=format!("{:x}",Sha256::digest(&bytes));Ok((StreamSeal{parent:w.seal,stamp:before,bytes:size,digest},bytes))
+}
+impl Git{
+    pub(super) async fn selected_stream_target_linux(&self,ctx:&Context,q:&SelectedStreamTargetQuery,c:Cancel)->Result<SelectedStreamTargetReview>{
+        let src=path(&q.stream_path)?;let dst=path(&q.target_directory)?;let table=mounts()?;let protected=stream_roots(ctx,&table,&c)?;
+        let target=selected_target(ctx,&dst,&table,&protected,&c)?;
+        if target.state!=P::Empty||src.starts_with(&dst){
+            if !q.expected_observation_id.is_empty(){return Err(stale_selection());}
+            return Ok(SelectedStreamTargetReview{selection:Some(q.clone()),target_state:if src.starts_with(&dst){P::Overlap as i32}else{target.state as i32},..Default::default()});
+        }
+        let temp=std::env::temp_dir().canonicalize().map_err(|_|unsupported())?;let temp_walk=walk(&temp,&table,&c)?;
+        if temp_walk.dir.is_none()||temp.starts_with(&dst)||target.leaf.is_some_and(|leaf|temp_walk.seal.chain.iter().any(|v|same_physical(*v,leaf.identity))){return Err(unsupported());}
+        drop(temp_walk);
+        let (seal,bytes)=stream_capture(ctx,&src,&table,&protected,&c)?;
+        let mut selection=q.clone();selection.expected_observation_id.clear();let mut hash=Sha256::new();hash.update(b"gitdock/selected-stream-target/v1");hash.update(selection.encode_to_vec());hash.update(format!("{:?}{:?}{:?}",target,seal,protected.iter().map(|v|v.leaf.map(|s|s.identity)).collect::<Vec<_>>()).as_bytes());
+        let id=format!("{:x}",hash.finalize());if !q.expected_observation_id.is_empty()&&q.expected_observation_id!=id{return Err(stale_selection());}
+        let verified=Box::pin(self.storage_stream_import(ctx,&crate::pb::StorageStreamInput{tree_id:q.tree_id.clone(),stream:bytes.clone()},c.clone())).await?;
+        let after_table=mounts()?;let after_roots=stream_roots(ctx,&after_table,&c)?;
+        let after_target=selected_target(ctx,&dst,&after_table,&after_roots,&c)?;let (after_seal,after_bytes)=stream_capture(ctx,&src,&after_table,&after_roots,&c)?;
+        if target!=after_target||seal!=after_seal||bytes!=after_bytes||verified.sha256!=seal.digest||!verified.verified||ctx.opened_identity!=Some(preview_context_identity(ctx)?)||protected.iter().map(|v|v.leaf.map(|s|s.identity)).collect::<Vec<_>>()!=after_roots.iter().map(|v|v.leaf.map(|s|s.identity)).collect::<Vec<_>>(){return Err(stale_selection());}
+        super::super::config_overview::direct_context(ctx,&q.tree_id)?;cancel(&c)?;
+        Ok(SelectedStreamTargetReview{selection:Some(q.clone()),target_state:P::Empty as i32,observation_id:id,stream_sha256:seal.digest,stream_bytes:seal.bytes,synthetic_ref:verified.synthetic_ref,private_tip:verified.private_tip,commits:verified.commits,blobs:verified.blobs,independently_verified:true,selected_target_rechecked:true,execution_allowed:false})
+    }
 }
 impl Git{
     pub(super) async fn migration_target_review_linux(&self,ctx:&Context,q:&MigrationTargetReviewQuery,kind:B,source:S,c:Cancel)->Result<MigrationTargetReview>{

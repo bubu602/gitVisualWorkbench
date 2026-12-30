@@ -170,3 +170,5 @@ pub(in crate::git) mod detached;
 pub(in crate::git) mod same_tip_switch;
 
 pub(in crate::git) mod ignore_create;
+
+pub(in crate::git) mod notes;

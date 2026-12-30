@@ -541,6 +541,33 @@ fn storage_stream_export_import_real_protocol_both_formats(){
         assert_eq!(before,snapshot(dir));
     }
 }
+#[cfg(target_os="linux")]
+#[test]
+fn gd141_selected_real_stream_and_empty_target_identity_both_formats(){
+    use gitdock_core::pb::{StorageStreamQuery,SelectedStreamTargetQuery,MigrationPathState as P};
+    use std::os::unix::fs::symlink;
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let source=d.path();std::fs::write(source.join("f.txt"),b"source file bytes\n").unwrap();git(source,&["add","f.txt"]);git(source,&["commit","-qm","stream proof"]);
+        let head=oid(source);let before=snapshot(source);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(source,true)else{panic!("open")};
+        let Reply::StorageStream(v)=c.call(Action::StorageStream(StorageStreamQuery{tree_id:repo.tree_id.clone(),commit_oid:head.clone(),anonymize:false}))else{panic!("actual stream")};
+        let external=TempDir::new().unwrap();let base=external.path().canonicalize().unwrap();let src=base.join("selected input.stream");let dst=base.join("selected empty directory");std::fs::write(&src,&v.stream).unwrap();std::fs::create_dir(&dst).unwrap();
+        let q=SelectedStreamTargetQuery{tree_id:repo.tree_id.clone(),stream_path:src.to_str().unwrap().into(),target_directory:dst.to_str().unwrap().into(),explicitly_read_selected:true,expected_observation_id:String::new()};
+        let request=|q:&SelectedStreamTargetQuery|Action::SelectedStreamTarget(q.clone());
+        let r=c.call(request(&q));let Reply::SelectedStreamTarget(ready)=r else{panic!("actual selected target {r:?}")};
+        assert_eq!(ready.selection.as_ref(),Some(&q));assert_eq!(ready.target_state,P::Empty as i32);assert!(ready.independently_verified&&ready.selected_target_rechecked&&!ready.execution_allowed);assert_eq!(ready.observation_id.len(),64);assert_eq!(ready.private_tip,head);assert_eq!(ready.stream_sha256,v.sha256);assert_eq!(ready.stream_bytes,v.stream.len()as u64);assert_eq!(ready.synthetic_ref,v.synthetic_ref);assert_eq!(ready.commits,v.commits);assert!(std::fs::read_dir(&dst).unwrap().next().is_none());
+        let again=SelectedStreamTargetQuery{expected_observation_id:ready.observation_id.clone(),..q.clone()};let Reply::SelectedStreamTarget(rechecked)=c.call(request(&again))else{panic!("same actual input and target recheck")};assert_eq!(rechecked.observation_id,ready.observation_id);
+        let marker=dst.join("keep existing");std::fs::write(&marker,b"must remain").unwrap();assert!(matches!(c.call(request(&again)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let Reply::SelectedStreamTarget(blocked)=c.call(request(&q))else{panic!("actual nonempty target")};assert_eq!(blocked.target_state,P::Nonempty as i32);assert!(!blocked.independently_verified&&!blocked.execution_allowed&&blocked.observation_id.is_empty());assert_eq!(std::fs::read(&marker).unwrap(),b"must remain");std::fs::remove_file(&marker).unwrap();
+        let Reply::SelectedStreamTarget(overlap)=c.call(request(&SelectedStreamTargetQuery{target_directory:source.to_str().unwrap().into(),..q.clone()}))else{panic!("actual source overlap")};assert_eq!(overlap.target_state,P::Overlap as i32);assert!(!overlap.independently_verified);
+        let Reply::SelectedStreamTarget(fresh)=c.call(request(&q))else{panic!("fresh actual target")};let fresh_again=SelectedStreamTargetQuery{expected_observation_id:fresh.observation_id.clone(),..q.clone()};
+        let mut altered=v.stream.clone();altered.extend_from_slice(b"\n");std::fs::write(&src,&altered).unwrap();assert!(matches!(c.call(request(&fresh_again)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_eq!(std::fs::read(&src).unwrap(),altered);assert!(std::fs::read_dir(&dst).unwrap().next().is_none());
+        std::fs::write(&src,&v.stream).unwrap();let Reply::SelectedStreamTarget(fresh)=c.call(request(&q))else{panic!("fresh input")};std::fs::rename(&dst,base.join("old empty directory")).unwrap();std::fs::create_dir(&dst).unwrap();assert!(matches!(c.call(request(&SelectedStreamTargetQuery{expected_observation_id:fresh.observation_id,..q.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let alias=base.join("alias.stream");symlink(&src,&alias).unwrap();assert!(matches!(c.call(request(&SelectedStreamTargetQuery{stream_path:alias.to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));
+        let linked=base.join("hardlink.stream");std::fs::hard_link(&src,&linked).unwrap();assert!(matches!(c.call(request(&q)),Reply::Failure(_)));std::fs::remove_file(&linked).unwrap();
+        let target_link=base.join("target alias");symlink(&dst,&target_link).unwrap();let Reply::SelectedStreamTarget(blocked)=c.call(request(&SelectedStreamTargetQuery{target_directory:target_link.to_str().unwrap().into(),..q.clone()}))else{panic!("unsafe selected directory")};assert_eq!(blocked.target_state,P::Unsafe as i32);assert!(!blocked.independently_verified);
+        assert!(matches!(c.call(request(&SelectedStreamTargetQuery{explicitly_read_selected:false,..q})),Reply::Failure(_)));assert!(std::fs::read_dir(&dst).unwrap().next().is_none());assert_eq!(std::fs::read(&src).unwrap(),v.stream);assert_unchanged(&before,source);
+    }
+}
 #[test]
 fn migration_bridge_and_tools_actual_capability_both_formats(){
     use gitdock_core::pb::{MigrationBridgeQuery,MigrationBridgeKind as B,MigrationSourceKind as S,MigrationToolQuery,MigrationToolKind as T};

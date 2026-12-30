@@ -402,6 +402,21 @@ jobs:
           path: acceptance/pinned-qt-flow02/
           if-no-files-found: error
           retention-days: 30
+      - name: Isolated build-pinned native Qt FLOW03 source fixture
+        id: pinned_qt_flow03
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+        run: bash tools/pinned_qt_flow03.sh
+      - name: Upload pinned Qt FLOW03 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_flow03.outcome != 'skipped' && steps.pinned_qt_flow03.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-flow03-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/pinned-qt-flow03/
+          if-no-files-found: error
+          retention-days: 30
       - name: Prepare optional source-build visual evidence directory
         if: ${{ !cancelled() && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
         shell: bash

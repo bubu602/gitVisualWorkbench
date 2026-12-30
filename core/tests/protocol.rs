@@ -2646,3 +2646,6 @@ mod history_c_scope;
 
 #[path = "protocol/commit_line_scope.rs"]
 mod commit_line_scope;
+
+#[path = "protocol/history_fallback_boundaries.rs"]
+mod history_fallback_boundaries;

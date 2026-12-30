@@ -62,6 +62,8 @@ impl Git{
     pub async fn historical_changes(&self,ctx:&Context,q:&crate::pb::HistoricalChangesQuery,c:Cancel)->Result<crate::pb::HistoricalChanges>{
         if !is_oid(&q.oid,ctx.oid_len)||q.limit==0||q.limit>30||(!q.path.is_empty()&&!valid_path(&q.path)){return Err(invalid());}
         if ctx.repo.tree_id!=q.tree_id{return Err(failure(ErrorCode::StaleContext,"仓库已切换"));}
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"历史文件仓库已改变，请重新打开"));}
         super::fixed_graph::graph_layout(ctx)?;let cfg=self.draft_config(ctx,&c).await?;
         self.check_context(ctx,&q.tree_id,&c).await?;self.graph_shallow_guard(ctx,&c).await?;
         let scratch=self.private_object_view(ctx,&c).await?;let dir=scratch.path();
@@ -93,6 +95,7 @@ impl Git{
             }
         }
         self.graph_shallow_guard(ctx,&c).await?;self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"历史文件仓库已改变，请重新打开"));}
         Ok(crate::pb::HistoricalChanges{query:Some(q.clone()),rows})
     }
 }

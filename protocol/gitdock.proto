@@ -44,6 +44,8 @@ message Request {
     OrdinaryRenameConfirm ordinary_rename_confirm = 373;
     OrdinaryBranchPrepare ordinary_branch_prepare = 326;
     OrdinaryBranchConfirm ordinary_branch_confirm = 327;
+    OrdinaryNotePrepare ordinary_note_prepare = 694;
+    OrdinaryNoteConfirm ordinary_note_confirm = 695;
     // Separate action namespace; common fixed create-only request shape.
     OrdinaryBranchPrepare ordinary_lightweight_tag_prepare = 676;
     OrdinaryBranchConfirm ordinary_lightweight_tag_confirm = 677;
@@ -197,6 +199,7 @@ message Request {
     OwnedProtectedReviewQuery owned_protected_review = 485;
     StorageStreamQuery storage_stream = 157;
     StorageStreamInput storage_stream_import = 158;
+    SelectedStreamTargetQuery selected_stream_target = 700;
     IgnoreEditorOpenQuery ignore_editor_open = 250;
     IgnoreEditorPreviewQuery ignore_editor_preview = 251;
     IgnoreEditorSaveQuery ignore_editor_save = 252;
@@ -496,6 +499,8 @@ message Response {
     OrdinaryRenamePlan ordinary_rename_prepare = 372;
     OrdinaryRenameResult ordinary_rename_confirm = 374;
     OrdinaryBranchPlan ordinary_branch_prepare = 328;
+    OrdinaryNotePlan ordinary_note_prepare = 696;
+    OrdinaryNoteResult ordinary_note_confirm = 697;
     OrdinaryBranchPlan ordinary_lightweight_tag_prepare = 678;
     OrdinaryBranchResult ordinary_lightweight_tag_confirm = 679;
     OrdinaryBranchResult ordinary_branch_confirm = 329;
@@ -638,6 +643,7 @@ message Response {
     OwnedRemoteStatus owned_remote_status = 169;
     StorageStreamResult storage_stream = 157;
     StorageStreamImportResult storage_stream_import = 158;
+    SelectedStreamTargetReview selected_stream_target = 700;
     IgnoreEditorState ignore_editor_open = 250;
     IgnoreEditorPreview ignore_editor_preview = 251;
     IgnoreEditorSave ignore_editor_save = 252;
@@ -1823,6 +1829,20 @@ message OrdinaryUpstreamObservation {
 
 message StorageStreamQuery { string tree_id = 1; string commit_oid = 2; bool anonymize = 3; }
 message StorageStreamInput { string tree_id = 1; bytes stream = 2; }
+// GD141: explicitly selected local stream and empty directory, observation
+// only. No execution token; no source or selected target mutation.
+message SelectedStreamTargetQuery {
+  string tree_id = 1; string stream_path = 2; string target_directory = 3;
+  bool explicitly_read_selected = 4; string expected_observation_id = 5;
+}
+message SelectedStreamTargetReview {
+  SelectedStreamTargetQuery selection = 1; MigrationPathState target_state = 2;
+  string observation_id = 3; string stream_sha256 = 4; uint64 stream_bytes = 5;
+  string synthetic_ref = 6; string private_tip = 7; uint32 commits = 8; uint32 blobs = 9;
+  bool independently_verified = 10; bool selected_target_rechecked = 11;
+  bool execution_allowed = 12;
+}
+
 message StorageStreamResult {
   string tree_id = 1; string commit_oid = 2; bool anonymize = 3; bytes stream = 4; string sha256 = 5;
   string synthetic_ref = 6; string private_tip = 7; uint32 commits = 8; uint32 blobs = 9;
@@ -2604,3 +2624,24 @@ message OrdinaryBornFourPlanRequest { string tree_id=1; OrdinaryBornPlanRequest 
 message RebaseStagedContinueQuery { string tree_id=1; string index_snapshot_id=2; string expected_head_oid=3; string expected_current_oid=4; string expected_original_oid=5; string expected_onto_oid=6; uint32 expected_step=7; uint32 expected_total=8; bool explicitly_review_staged=9; }
 message RebaseStagedContinuePath { bytes path_key=1; string display_path=2; string old_oid=3; string new_oid=4; uint32 old_mode=5; uint32 new_mode=6; string status=7; }
 message RebaseStagedContinueReview { RebaseStagedContinueQuery query=1; repeated RebaseStagedContinuePath paths=2; uint32 remaining_after_current=3; bool source_metadata_rechecked=4; bool source_worktree_not_read=5; bool execution_allowed=6; bool complete_index_catalog=7; }
+
+
+// Strict first default notes ref only, current commit, no overwrite.
+message OrdinaryNotePrepare {
+  string tree_id=1; string target_oid=2; bytes note=3; string author_name=4; string author_email=5;
+  string backup_path=6; string manifest_digest=7; string archive_sha256=8; string vault_path=9;
+  bool explicitly_first_default_note=10; bool explicit_backup_and_vault=11;
+}
+message OrdinaryNotePlan {
+  string tree_id=1; string target_oid=2; string candidate_notes_oid=3; string candidate_tree_oid=4; string note_blob_oid=5;
+  bytes note_sha256=6; bytes plan_id=7; bytes receipt_digest=8; bytes challenge=9;
+  bool independently_restored=10; bool source_unchanged=11;
+}
+message OrdinaryNoteConfirm {
+  string tree_id=1; string target_oid=2; string candidate_notes_oid=3; bytes plan_id=4; bytes receipt_digest=5; bytes challenge=6;
+  bool explicitly_confirmed=7;
+}
+message OrdinaryNoteResult {
+  OrdinaryNoteConfirm query=1; int64 task_id=2; string state=3; string verified_notes_oid=4; string verified_blob_oid=5;
+  bool source_unchanged_except_notes_and_objects=6; bool independently_readback_verified=7;
+}

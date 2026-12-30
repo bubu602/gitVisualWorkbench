@@ -106,3 +106,56 @@ fn ordinary_lightweight_tag_actual_gda_bound_decline_cross_scope_stale_and_singl
         assert_unchanged(&published,p);assert_eq!(std::fs::read(&file).unwrap(),gda);
     }
 }
+
+#[test]
+fn ordinary_first_default_note_actual_native_gda_and_no_replay_dual_format(){
+    use gitdock_core::pb::{OrdinaryNotePrepare,OrdinaryNoteConfirm,CommitNoteQuery};
+    let exe=pin_exe();let pinned=option_env!("GITDOCK_OWNED_GIT_SHA256")==Some(format!("{:x}",Sha256::digest(std::fs::read(&exe).unwrap())).as_str());
+    if !pinned{assert!(std::env::var_os("GITDOCK_REQUIRE_PINNED_OWNED_TEST").is_none());}
+    for fmt in ["sha1","sha256"]{
+        let root=private_dir();let p=root.path().canonicalize().unwrap();let p=&p;
+        fixture_git(&exe,p,&["init","-q","--template=","-b","main",&format!("--object-format={fmt}")]);
+        std::fs::write(p.join("file.txt"),b"base\n").unwrap();fixture_git(&exe,p,&["add","file.txt"]);fixture_git(&exe,p,&["-c","core.logAllRefUpdates=false","-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","base"]);
+        std::fs::write(p.join("file.txt"),b"staged\n").unwrap();fixture_git(&exe,p,&["add","file.txt"]);std::fs::write(p.join("file.txt"),b"working\n").unwrap();
+        let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(_)));let Reply::Repository(repo)=c.open(p,true)else{panic!("ordinary open")};
+        let before=snapshot(p);let backup=private_dir();let path=backup.path().canonicalize().unwrap().join("proof.gda");
+        let Reply::ResetRehearsal(r)=c.call(Action::ResetRehearsal(ResetRehearsalQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),..Default::default()}))else{panic!("backup review")};
+        let Reply::DurableBackupExport(b)=c.call(Action::DurableBackupExport(DurableBackupExportQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),expected_lease:r.lease,destination_path:path.to_str().unwrap().into(),explicitly_selected:true}))else{panic!("backup export")};
+        assert!(b.raw_index_verified&&b.logical_restore_verified&&b.source_match_at_readback);
+        let gda=std::fs::read(&path).unwrap();let note="  关联验收记录 EX-318\n下一行保留空格  ".as_bytes().to_vec();
+        let request=|v:&Path|OrdinaryNotePrepare{tree_id:repo.tree_id.clone(),target_oid:repo.head_oid.clone(),note:note.clone(),author_name:"Fixture Reviewer".into(),author_email:"review@example.invalid".into(),backup_path:path.to_str().unwrap().into(),manifest_digest:b.manifest_digest.clone(),archive_sha256:b.archive_sha256.clone(),vault_path:v.canonicalize().unwrap().to_str().unwrap().into(),explicitly_first_default_note:true,explicit_backup_and_vault:true};
+        let v=private_dir();let q=request(v.path());
+        assert!(matches!(c.call(Action::OrdinaryNotePrepare(OrdinaryNotePrepare{explicitly_first_default_note:false,..q.clone()})),Reply::Failure(_)));
+        let reply=c.call(Action::OrdinaryNotePrepare(q));
+        if !pinned{assert!(matches!(reply,Reply::Failure(_)));assert_unchanged(&before,p);continue;}
+        let Reply::OrdinaryNotePrepare(plan)=reply else{panic!("native first note plan: {reply:?}")};
+        assert!(plan.independently_restored&&plan.source_unchanged);assert_eq!(plan.note_sha256,Sha256::digest(&note).to_vec());assert_unchanged(&before,p);
+        let confirm=|v:&gitdock_core::pb::OrdinaryNotePlan|OrdinaryNoteConfirm{tree_id:v.tree_id.clone(),target_oid:v.target_oid.clone(),candidate_notes_oid:v.candidate_notes_oid.clone(),plan_id:v.plan_id.clone(),receipt_digest:v.receipt_digest.clone(),challenge:v.challenge.clone(),explicitly_confirmed:true};
+        let declined=confirm(&plan);assert!(matches!(c.call(Action::OrdinaryNoteConfirm(OrdinaryNoteConfirm{explicitly_confirmed:false,..declined.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::OrdinaryNoteConfirm(declined)),Reply::Failure(_)));assert_unchanged(&before,p);
+        let v=private_dir();let Reply::OrdinaryNotePrepare(plan)=c.call(Action::OrdinaryNotePrepare(request(v.path())))else{panic!("fresh note plan")};
+        std::fs::write(p.join("file.txt"),b"foreign work edit\n").unwrap();let changed=snapshot(p);
+        assert!(matches!(c.call(Action::OrdinaryNoteConfirm(confirm(&plan))),Reply::Failure(_)));assert_unchanged(&changed,p);
+        std::fs::write(p.join("file.txt"),b"working\n").unwrap();assert_unchanged(&before,p);
+        let v=private_dir();let Reply::OrdinaryNotePrepare(plan)=c.call(Action::OrdinaryNotePrepare(request(v.path())))else{panic!("fresh after change")};
+        let yes=confirm(&plan);let reply=c.call(Action::OrdinaryNoteConfirm(yes.clone()));let Reply::OrdinaryNoteConfirm(done)=reply else{panic!("native note result {reply:?}")};
+        assert_eq!(done.state,"completed");assert!(done.source_unchanged_except_notes_and_objects&&done.independently_readback_verified);
+        assert_eq!(done.verified_notes_oid,plan.candidate_notes_oid);assert_eq!(done.verified_blob_oid,plan.note_blob_oid);
+        let mut after=snapshot(p);
+        assert_eq!(after.remove(Path::new(".git/refs/notes/commits")),Some(Some(format!("{}\n",plan.candidate_notes_oid).into_bytes())));
+        if !before.contains_key(Path::new(".git/refs/notes")){assert_eq!(after.remove(Path::new(".git/refs/notes")),Some(None));}
+        for object in [&plan.note_blob_oid,&plan.candidate_tree_oid,&plan.candidate_notes_oid]{
+            let dir=PathBuf::from(format!(".git/objects/{}",&object[..2]));let leaf=dir.join(&object[2..]);
+            assert!(after.remove(&leaf).unwrap().is_some());if !before.contains_key(&dir){after.remove(&dir);}
+        }
+        assert_eq!(after,before);assert_eq!(fixture_git(&exe,p,&["notes","--ref=commits","show",&repo.head_oid]),note);
+        let Reply::CommitNote(n)=c.call(Action::CommitNote(CommitNoteQuery{tree_id:repo.tree_id.clone(),oid:repo.head_oid.clone()}))else{panic!("actual note readback")};
+        assert_eq!(n.notes_tip,plan.candidate_notes_oid);assert_eq!(n.blob_oid,plan.note_blob_oid);assert_eq!(n.text.as_bytes(),note);assert!(!n.masked);
+        assert!(matches!(c.call(Action::OrdinaryNoteConfirm(yes.clone())),Reply::Failure(_)));c.close_cleanly();
+        let db=rusqlite::Connection::open_with_flags(v.path().join("tasks.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let count:i64=db.query_row("SELECT COUNT(*) FROM task WHERE state='completed'",[],|r|r.get(0)).unwrap();assert_eq!(count,1);drop(db);
+        let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(_)));let Reply::Repository(_)=c.open(p,true)else{panic!("reopen")};
+        let published=snapshot(p);assert!(matches!(c.call(Action::OrdinaryNoteConfirm(yes)),Reply::Failure(_)));
+        let other=private_dir();assert!(matches!(c.call(Action::OrdinaryNotePrepare(request(other.path()))),Reply::Failure(_)));assert_unchanged(&published,p);assert_eq!(std::fs::read(&path).unwrap(),gda);
+    }
+}

@@ -60,8 +60,22 @@ void MainWindow::queryStorageCapability(){
     if(i<4||i==6||i==7){const auto gen=generation_;core_.taskAudit().showTransferDiagnostic(this,i+1,[this](const QString &workspace,const QString &plan){
         showOwnedRemoteDialog(this,gitPath_,&core_.taskAudit(),workspace,plan,true);
     },[this,tree,gen]{if(hasRepo_&&!active_&&repo_.tree_id()==tree&&generation_==gen)openConnectionSecurity();});return;}
-    uint port=0;if(i==5){bool portOk=false;const auto chosen=QInputDialog::getInt(this,tr("选择本机监听端口"),tr("只读本机当前网络命名空间 TCP 监听表，不绑定、不连接、不识别服务归属："),9418,1,65535,1,&portOk);
-        if(!portOk||!hasRepo_||active_||repo_.tree_id()!=tree)return;port=uint(chosen);}
+    uint port=0;if(i==5){
+        // A named native widget form exposes the same actual integer control
+        // and explicit OK on all platforms; do not rely on QInputDialog's
+        // platform-specific integer-edit/implicit acceptance semantics.
+        const auto gen=generation_;
+        QDialog selector(this);selector.setObjectName("storageListenerPortSelector");selector.setWindowTitle(tr("选择本机监听端口"));
+        auto *layout=column(&selector);
+        layout->addWidget(label(tr("只读本机当前网络命名空间 TCP 监听表，不绑定、不连接、不识别服务归属。")));
+        auto *entry=new QSpinBox(&selector);entry->setObjectName("storageListenerPort");entry->setAccessibleName(tr("本机 TCP 端口"));
+        entry->setRange(1,65535);entry->setValue(9418);entry->setKeyboardTracking(true);layout->addWidget(entry);
+        auto *buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&selector);
+        buttons->setObjectName("storageListenerPortActions");connect(buttons,&QDialogButtonBox::accepted,&selector,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&selector,&QDialog::reject);
+        layout->addWidget(buttons);selector.resize(540,180);
+        if(selector.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree||generation_!=gen)return;
+        entry->interpretText();const int chosen=entry->value();if(chosen<1||chosen>65535)return;port=uint(chosen);
+    }
     leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_storage_capability();v->set_tree_id(tree);
     v->set_kind(static_cast<gitdock::v1::StorageComponentKind>(i+1));v->set_listener_port(port);queue({Kind::StorageCapability,std::move(q)});
 }
@@ -82,7 +96,7 @@ void MainWindow::showStorageCapability(const gitdock::v1::StorageCapability &cap
     if(kind==6&&cap.listener_port()){
         auto *listener=label(tr("本机 TCP 端口 %1：IPv4 %2；IPv6 %3。仅观察当前网络命名空间监听表，未识别进程/服务归属；零条记录不能宣称 Git 服务已停止。未绑定、未连接。")
             .arg(cap.listener_port()).arg(cap.ipv4_observed()?tr("观测监听记录 %1").arg(cap.ipv4_listening()):tr("未知"),cap.ipv6_observed()?tr("观测监听记录 %1").arg(cap.ipv6_listening()):tr("未知")));
-        listener->setObjectName("storageListenerObservation");r->addWidget(listener);
+        listener->setObjectName("storageListenerObservation");listener->setAccessibleName(tr("选定本机 TCP 端口监听观察（只读）"));r->addWidget(listener);
     }
     r->addWidget(label(tr("当前仓库：本地诊断范围（未采集服务器记录）")));
     auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *again=button(tr("选择其他组件"));

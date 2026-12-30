@@ -52,6 +52,8 @@ impl Git {
     pub async fn version_description(&self, ctx:&Context, q:&VersionQuery, cancel:Cancel)->Result<VersionDescription>{
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         if !is_oid(&q.oid,ctx.oid_len){return Err(invalid());}
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"版本描述仓库已改变，请重新打开"));}
         super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;self.graph_shallow_guard(ctx,&cancel).await?;
         let tag_args=["for-each-ref","--count=201","--sort=refname","--format=%(refname)%00%(objectname)%00%(symref)","refs/tags"];let before=self.query(&ctx.cwd,&tag_args,&cancel).await?;if before.split(|b|*b==b'\n').filter(|v|!v.is_empty()).count()>200{return Err(limited());}
         if line(&self.query(&ctx.cwd,&["cat-file","-t",&q.oid],&cancel).await?)?!="commit"{return Err(invalid());}
@@ -74,6 +76,7 @@ impl Git {
         }
         if self.query(&ctx.cwd,&tag_args,&cancel).await?!=before{return Err(failure(ErrorCode::StaleContext,"标签已变化，请刷新"));}
         self.graph_shallow_guard(ctx,&cancel).await?;self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"版本描述仓库已改变，请重新打开"));}
         Ok(result)
     }
 }

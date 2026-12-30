@@ -97,3 +97,20 @@ impl Git{
         #[cfg(not(target_os="linux"))]{let _=(p,q,generation,audited,c);Err(unsupported())}
     }
 }
+
+
+#[cfg(target_os="linux")] pub(super) use linux::notes::NotePlan;
+#[cfg(not(target_os="linux"))] pub(super) struct NotePlan;
+impl Context{pub fn discard_ordinary_note(&mut self){self.ordinary_note=None;}}
+impl Git{
+    pub async fn ordinary_note_prepare(&self,ctx:&mut Context,q:crate::pb::OrdinaryNotePrepare,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryNotePlan>{
+        ctx.discard_ordinary_note();
+        #[cfg(target_os="linux")]{let p=Box::pin(linux::notes::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_note=Some(Arc::new(p));Ok(report)}
+        #[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}
+    }
+    pub async fn ordinary_note_confirm(&self,ctx:&mut Context,q:crate::pb::OrdinaryNoteConfirm,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryNoteResult>{
+        let p=ctx.ordinary_note.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性注释计划；不要重复执行"))?;
+        #[cfg(target_os="linux")]{Box::pin(linux::notes::confirm(self,ctx,&p,q,generation,c)).await}
+        #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
+    }
+}
