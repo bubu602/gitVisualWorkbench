@@ -1,6 +1,7 @@
 #pragma once
 #include "gitdock.pb.h"
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <QHash>
 #include <functional>
@@ -32,6 +33,10 @@ public:
     void ownedRemotePolicyObserved(const gitdock::v1::OwnedProtectedReviewObservation &);
     void invalidateOwnedInspection(const QString &workspace,const QString &plan);
     QVector<OwnedRemoteRecord> ownedRemoteRecords() const;
+    // Exact existing generated task projection; never inserts an audit row or
+    // performs a native request. The caller must separately guard page scope.
+    bool ownedDiagnosticDetails(const OwnedRemoteRecord &,QStringList &facts) const;
+    void showSelectedOwnedLog(QWidget *,const OwnedRemoteRecord &,const std::function<bool()> &currentScope);
     bool ownedRetentionEnabled() const;
     bool setOwnedRetention(bool);
 
@@ -52,6 +57,11 @@ public:
     void showTransferDiagnostic(QWidget *parent,int kind,
                     const std::function<void(const QString &,const QString &)> &ownedRecheck={},
                     const std::function<void()> &authSettings={},const std::function<bool()> &currentScope={},const QString &selectedTaskId={});
+    // Redacted read-only workbench projection; validates the original immutable
+    // record against the current audit scope on each selected action.
+    bool fetchScopeMatches(const std::string &treeId) const{return !treeId.empty()&&treeId==treeId_&&!tree_.isEmpty();}
+    QVector<Record> fetchTaskRecords() const;
+    bool fetchTaskDetails(const Record &,bool local,QString &detail,QStringList &facts) const;
     static QString actionName(int);
     static QString stateName(int);
     static QString redacted(const Record &);
@@ -63,7 +73,7 @@ private:
     struct OwnedDiagnosticEvidence {qint64 task=0,sequence=0,queried=0;int state=0;QString candidate,observed;bool privateRejected=false;quint32 remoteOnly=0,candidateOnly=0;};
     QHash<QString,OwnedDiagnosticEvidence> ownedDiagnostics_;
     void persistOwned(const OwnedRemoteRecord &);
-    void showOwnedDialog(QWidget *,const std::function<void(const QString &,const QString &)> &,int component=0,const std::function<bool()> &currentScope={});
+    void showOwnedDialog(QWidget *,const std::function<void(const QString &,const QString &)> &,int component=0,const std::function<bool()> &currentScope={},const OwnedRemoteRecord *selectedRecord=nullptr);
     QHash<quint64,QString> pending_;
     // Fetch result bytes are bounded verified observation metadata, current
     // session only. Never retain the request, challenge, remote name or OIDs.

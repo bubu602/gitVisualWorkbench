@@ -69,6 +69,9 @@ git_pin="$(sha256sum "$(readlink -f "$(command -v git)")" | cut -d' ' -f1)"
 # rebuilding, GITHUB_ENV, or modifying the release package/core.
 export GITDOCK_REQUIRE_PINNED_OWNED_TEST=1
 export GITDOCK_COMMON_SOURCE_CAPTURE="$out/visual" GITDOCK_SOURCE_CAPTURE_UNIQUE=1
+export GITDOCK_CAPTURE_CANDIDATE="$commit"
+export GITDOCK_CAPTURE_PLATFORM="${PINNED_QT_FIXTURE_PLATFORM:-${RUNNER_OS:-Linux}}"
+export GITDOCK_CAPTURE_RUN="${GITHUB_RUN_ID:-local-source}"
 export QT_QPA_PLATFORM=offscreen HOME="$work/home" XDG_CACHE_HOME="$work/cache" XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config"
 set +e
 timeout 1200 "$work/workspace_flow_test" \
@@ -106,8 +109,9 @@ if (( rc == 0 )); then
     if ! test -s "$out/visual/$pair.png"; then rc=1; fi
   done
   for format in sha1 sha256; do
-    for name in GD-142-local-verified-pack GD-143-local-verified-receipt GD-144-server-unobservable GD-142-selected-task-existing-receipt GD-144-selected-task-server-unobservable; do
+    for name in GD-142-local-verified-pack GD-143-local-verified-receipt GD-144-server-unobservable GD-142-selected-task-existing-receipt GD-144-selected-task-server-unobservable GD-142-full-workbench GD-142-narrow-workbench GD-144-full-workbench GD-144-narrow-workbench; do
       if ! test -s "$out/visual/$name--selectedLiveRemoteFetchPreviewRequiresSeparateConsentAndRealPack--$format.png"; then rc=1; fi
+      if [[ "$name" == *-workbench ]] && ! test -s "$out/visual/$name--selectedLiveRemoteFetchPreviewRequiresSeparateConsentAndRealPack--$format.png.scope.json"; then rc=1; fi
     done
   done
   for format in sha1 sha1-new sha256 sha256-new; do

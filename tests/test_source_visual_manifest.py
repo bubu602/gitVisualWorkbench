@@ -105,6 +105,83 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.assertEqual(out["source_test_status"],"failure")
             self.assertTrue(all(x["visual_review"]=="pending" for x in out["captures"]))
 
+    def test_batch_workbench_both_formats_and_viewports_remain_source_only(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name)
+            for fmt,suffix in (("sha1",""),("sha256","-sha256")):
+                for label,kind,dims in (("wide","workbench_wide",(1600,900)),("compact","workbench_narrow",(1100,650))):
+                    self.scope_fixture(d,f"GD-020-batch-workbench-{label}{suffix}--batchRepositoryFullWorkbenchActualSelectedRows--{fmt}.png",kind,"batch_repository_page",dims,dims)
+            # The previous actual modal stays unclassified, even at a full
+            # viewport size, and cannot promote itself into workbench scope.
+            old=d/"GD-020--maintenanceAndBatchReadOnlyChecks--sha1.png";old.write_bytes(png(1600,900))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+            scope=out["source_capture_scope_coverage"]
+            self.assertEqual(scope["workbench_wide"]["captures"],2)
+            self.assertEqual(scope["workbench_narrow"]["captures"],2)
+            self.assertEqual(scope["workbench_both_viewports"]["captured_page_ids"],["GD-020"])
+            self.assertEqual(out["source_capture_coverage"]["page"]["distinct_captured"],1)
+            self.assertEqual(next(x for x in out["captures"] if x["path"]==old.name)["capture_scope"]["kind"],"unknown")
+            self.assertFalse(out["native_installed"]);self.assertFalse(out["release_eligible"])
+            self.assertTrue(all(x["visual_review"]=="pending" for x in out["captures"]))
+            self.scope_fixture(d,old.name,"workbench_wide","batch_repository_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+            old.with_name(old.name+".scope.json").unlink();old.unlink()
+            path=d/"GD-020-batch-workbench-wide-sha256--batchRepositoryFullWorkbenchActualSelectedRows--sha256.png.scope.json"
+            data=json.loads(path.read_text());data["logical_width"]=1100;path.write_text(json.dumps(data))
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+    def test_fetch_workbench_explicit_distinct_page_scopes(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name)
+            for gd,surface in (("142","fetch_receive_page"),("144","fetch_server_page")):
+                for fmt in ("sha1","sha256"):
+                    for variant,kind,size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                        self.scope_fixture(d,f"GD-{gd}-{variant}--selectedLiveRemoteFetchPreviewRequiresSeparateConsentAndRealPack--{fmt}.png",kind,surface,size,size)
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+            scope=out["source_capture_scope_coverage"]
+            self.assertEqual(scope["workbench_both_viewports"]["captured_page_ids"],["GD-142","GD-144"])
+            self.assertEqual(scope["workbench_wide"]["captures"],4)
+            self.assertEqual(scope["workbench_narrow"]["captures"],4)
+            self.assertFalse(out["release_eligible"])
+            p=next(d.glob("GD-144-full-workbench*sha1.png.scope.json"))
+            data=json.loads(p.read_text());data["surface"]="fetch_receive_page";p.write_text(json.dumps(data))
+            with self.assertRaises(Exception):
+                v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_history_and_push_exact_mode_workbench_scopes(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name)
+            fixtures=[]
+            for gd,surface in (("067","history_branch_comparison_page"),("068","history_cherry_review_page"),("069","history_patch_range_page"),("143","push_send_page"),("145","push_receive_page")):
+                push=gd.startswith("14")
+                function="pinnedFlow03ActualGeneratedPolicyPreview" if push else "historyComparisonWorkbenchActualScopes"
+                for wide,size,kind in ((True,(1600,900),"workbench_wide"),(False,(1100,650),"workbench_narrow")):
+                    variant=("actual-workbench-wide" if wide else "actual-workbench-narrow") if push else ("full-workbench" if wide else "narrow-workbench")
+                    fixtures.append(self.scope_fixture(d,f"GD-{gd}-{variant}--{function}--sha1.png",kind,surface,size,size))
+            legacy=["GD-067-actual-divergent-membership--divergentHistoryMembershipCherryAndRangeActualViews--sha1.png",
+                    "GD-143-actual-confirmed-send-changed-target--pinnedFlow03ActualGeneratedPolicyPreview--sha1.png"]
+            for file in legacy:(d/file).write_bytes(png(1600,900))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+            cover=out["source_capture_scope_coverage"]
+            self.assertEqual(cover["workbench_both_viewports"]["captured_page_ids"],["GD-067","GD-068","GD-069","GD-143","GD-145"])
+            self.assertEqual(cover["workbench_wide"]["captures"],5)
+            self.assertEqual(cover["workbench_narrow"]["captures"],5)
+            self.assertEqual(cover["unknown"]["captures"],2)
+            self.assertFalse(out["native_installed"]);self.assertFalse(out["release_eligible"])
+            self.assertTrue(all(x["visual_review"]=="pending" for x in out["captures"]))
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","object_query_page"),("logical_width",900),("candidate","f"*64)):
+                    with self.subTest(file=p.name,field=field):
+                        altered=dict(data);altered[field]=value;q.write_text(json.dumps(altered))
+                        with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                        q.write_text(json.dumps(data))
+            for file,surface in zip(legacy,("history_branch_comparison_page","push_send_page")):
+                _,q,_=self.scope_fixture(d,file,"workbench_wide",surface)
+                with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                q.unlink()
+            self.scope_fixture(d,"GD-069-full-workbench--historyComparisonWorkbenchActualScopes--sha256.png",
+                               "workbench_wide","history_patch_range_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_refuse_scope_mismatch_wrong_context_or_unrecognized_fixture(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name)

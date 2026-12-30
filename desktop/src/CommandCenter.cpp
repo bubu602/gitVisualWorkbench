@@ -86,7 +86,7 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
     QDialog dialog(this);dialog.setWindowTitle(helpMode?tr("Git 帮助"):tr("命令中心"));dialog.resize(1220,650);
     auto *layout=new QVBoxLayout(&dialog);
     auto *title=new QLabel(helpMode?tr("Git 帮助 · git help"):tr("命令中心 · 安全业务入口"));layout->addWidget(title);
-    auto *context=new QLabel(tr("来源：%1 · %2").arg(source==historyPage_?tr("提交历史"):source==workspacePage_?tr("工作区"):source==worktreePage_?tr("文件清单"):source==previewPage_?tr("差异预览"):source==objectQueryPage_?tr("对象检查器"):tr("最近仓库"),hasRepo_?repoName_->text():tr("未打开仓库")));
+    auto *context=new QLabel(tr("来源：%1 · %2").arg(source==historyPage_?tr("提交历史"):source==workspacePage_?tr("工作区"):source==worktreePage_?tr("文件清单"):source==previewPage_?tr("差异预览"):source==objectQueryPage_?tr("对象检查器"):source==historyComparisonPage_?historyComparisonPage_->accessibleName():tr("最近仓库"),hasRepo_?repoName_->text():tr("未打开仓库")));
     context->setTextFormat(Qt::PlainText);layout->addWidget(context);
     auto *columns=new QHBoxLayout;layout->addLayout(columns,1);
     auto *filters=new QVBoxLayout;columns->addLayout(filters,2);

@@ -20,7 +20,36 @@ SCOPED_FIXTURES = {
         ("workbench_narrow", "object_query_page", (1100, 650)),
     "GD-095-quick-dialog--objectInspectorNavigatesTreeAndReturns.png":
         ("modal_dialog", "object_inspector_quick_dialog", None),
+    "GD-035--branchSelectionActualOccupiedDetailNoSwitch--sha1.png":
+        ("workbench_wide", "branch_management_page", (1600,900)),
+    "GD-035-branch-management-compact--branchSelectionActualOccupiedDetailNoSwitch--sha1.png":
+        ("workbench_narrow", "branch_management_page", (1100,650)),
+    "GD-060--detailMergeParentControlsRefreshExactStatuses--sha1.png":
+        ("workbench_wide", "commit_files_page", (1600,900)),
+    "GD-060-focused-compact--detailMergeParentControlsRefreshExactStatuses--sha1.png":
+        ("workbench_narrow", "commit_files_page", (1100,650)),
+    "GD-020-batch-workbench-wide--batchRepositoryFullWorkbenchActualSelectedRows--sha1.png":
+        ("workbench_wide", "batch_repository_page", (1600, 900)),
+    "GD-020-batch-workbench-compact--batchRepositoryFullWorkbenchActualSelectedRows--sha1.png":
+        ("workbench_narrow", "batch_repository_page", (1100, 650)),
+    "GD-020-batch-workbench-wide-sha256--batchRepositoryFullWorkbenchActualSelectedRows--sha256.png":
+        ("workbench_wide", "batch_repository_page", (1600, 900)),
+    "GD-020-batch-workbench-compact-sha256--batchRepositoryFullWorkbenchActualSelectedRows--sha256.png":
+        ("workbench_narrow", "batch_repository_page", (1100, 650)),
 }
+# Both real native data rows use the explicit active-page capture contract.
+for _format in ("sha1","sha256"):
+    for _gd,_surface in (("142","fetch_receive_page"),("144","fetch_server_page")):
+        for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+            SCOPED_FIXTURES[f"GD-{_gd}-{_variant}--selectedLiveRemoteFetchPreviewRequiresSeparateConsentAndRealPack--{_format}.png"]=(_scope,_surface,_size)
+# Exact SHA-1 full-window call sites; SHA-256 exercises the same real
+# mode and viewport assertions but does not emit these variant captures.
+for _gd,_surface in (("067","history_branch_comparison_page"),("068","history_cherry_review_page"),("069","history_patch_range_page")):
+    for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-{_gd}-{_variant}--historyComparisonWorkbenchActualScopes--sha1.png"]=(_scope,_surface,_size)
+for _gd,_surface in (("143","push_send_page"),("145","push_receive_page")):
+    for _variant,_scope,_size in (("actual-workbench-wide","workbench_wide",(1600,900)),("actual-workbench-narrow","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-{_gd}-{_variant}--pinnedFlow03ActualGeneratedPolicyPreview--sha1.png"]=(_scope,_surface,_size)
 SCOPE_KINDS=("workbench_wide","workbench_narrow","modal_dialog","other","unknown")
 SCOPE_KEYS={"schema","file","candidate","runner","run_id","scope","surface",
             "logical_width","logical_height","pixel_width","pixel_height","sha256"}

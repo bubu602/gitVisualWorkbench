@@ -456,6 +456,7 @@ void MainWindow::buildUi() {
         gitdock::v1::Request r;r.mutable_maintenance_config()->set_tree_id(repo_.tree_id());queue({Kind::MaintenanceConfig,std::move(r)});
     });
     batchCheck_=button(tr("批量检查仓库"));side->addWidget(batchCheck_);connect(batchCheck_,&QPushButton::clicked,this,&MainWindow::showBatchCheck);
+    batchCheck_->setObjectName("batchRepositoryQuick");batchPageNav_=button(tr("批量检查工作台"));batchPageNav_->setObjectName("batchRepositoryPageNav");side->addWidget(batchPageNav_);connect(batchPageNav_,&QPushButton::clicked,this,&MainWindow::openBatchCheckPage);
     connectionSecurity_=button(tr("身份与连接安全诊断"));connectionSecurity_->setObjectName("connectionSecurityButton");side->addWidget(connectionSecurity_);
     connect(connectionSecurity_,&QPushButton::clicked,this,&MainWindow::openConnectionSecurity);
     transportSecurity_=button(tr("传输组件安全诊断"));transportSecurity_->setObjectName("transportSecurityButton");side->addWidget(transportSecurity_);
@@ -557,6 +558,9 @@ void MainWindow::buildUi() {
     storageStatic_=button(tr("静态服务元数据（模拟）"));storageStatic_->setObjectName("storageStaticButton");side->addWidget(storageStatic_);
     connect(storageStatic_,&QPushButton::clicked,this,[this]{if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
         gitdock::v1::Request q;q.mutable_storage_static_info()->set_tree_id(repo_.tree_id());queue({Kind::StorageStaticInfo,std::move(q)});});
+    fetchDiagnosticNav_=button(tr("接收 / 服务端记录"));fetchDiagnosticNav_->setObjectName("fetchDiagnosticPageNav");side->addWidget(fetchDiagnosticNav_);connect(fetchDiagnosticNav_,&QPushButton::clicked,this,&MainWindow::openFetchDiagnosticPage);
+    pushDiagnosticNav_=button(tr("推送诊断 · 既有本地任务"));pushDiagnosticNav_->setObjectName("pushDiagnosticPageNav");side->addWidget(pushDiagnosticNav_);
+    connect(pushDiagnosticNav_,&QPushButton::clicked,this,&MainWindow::openPushDiagnosticPage);
     storageCapability_=button(tr("传输组件兼容诊断"));storageCapability_->setObjectName("storageCapabilityButton");side->addWidget(storageCapability_);connect(storageCapability_,&QPushButton::clicked,this,&MainWindow::queryStorageCapability);
     auto *maintenanceHeading=label(tr("维护与诊断"),"section");side->addWidget(maintenanceHeading);
     maintenanceTask_=button(tr("仓库维护（副本模拟）"));maintenanceTask_->setObjectName("maintenanceTaskButton");side->addWidget(maintenanceTask_);
@@ -612,7 +616,8 @@ void MainWindow::buildUi() {
     connect(remoteConfig_,&QPushButton::clicked,this,&MainWindow::requestRemoteConfiguration);
     historyNav_ = button(tr("◷  提交历史"));historyNav_->setObjectName("historyNav");side->addWidget(historyNav_);
     connect(recentNav,&QPushButton::clicked,this,[this]{ leavePreview();pages_->setCurrentWidget(recentPage_); });
-    connect(historyNav_,&QPushButton::clicked,this,[this]{ leavePreview();if(hasRepo_) pages_->setCurrentWidget(historyPage_); });
+    connect(historyNav_,&QPushButton::clicked,this,[this]{ leavePreview();if(hasRepo_){setCommitFilesFocus(false);pages_->setCurrentWidget(historyPage_);} });
+    historyComparisonNav_=button(tr("分支 / 补丁对照"));historyComparisonNav_->setObjectName("historyComparisonPageNav");side->addWidget(historyComparisonNav_);connect(historyComparisonNav_,&QPushButton::clicked,this,&MainWindow::openHistoryComparisonPage);
     workspaceNav_=button(tr("▤  工作区"));workspaceNav_->setObjectName("workspaceNav");side->addWidget(workspaceNav_);
     auto *objectHeading=label(tr("对象、索引与引用"),"section");side->addWidget(objectHeading);
     objectQueryNav_=button(tr("对象检查器"));objectQueryNav_->setObjectName("objectQueryPageNav");side->addWidget(objectQueryNav_);connect(objectQueryNav_,&QPushButton::clicked,this,&MainWindow::openObjectQueryPage);
@@ -805,6 +810,7 @@ void MainWindow::buildUi() {
     reflog_=button(tr("引用日志（HEAD）"));side->addWidget(reflog_);
     connect(reflog_,&QPushButton::clicked,this,[this]{browseRefs(gitdock::v1::REF_LIST_HEAD_REFLOG);});side->addWidget(line());
     auto *branchHeading=label(tr("本地分支"),"section");side->addWidget(branchHeading);
+    branchManagementNav_=button(tr("本地分支管理"));branchManagementNav_->setObjectName("branchManagementNav");side->addWidget(branchManagementNav_);connect(branchManagementNav_,&QPushButton::clicked,this,&MainWindow::openBranchManagementPage);
     branches_ = new QListWidget; branches_->setSelectionMode(QAbstractItemView::SingleSelection);
     branches_->setAccessibleName(tr("本地分支"));branches_->setMinimumHeight(100);side->addWidget(branches_,1);
     branchSelectionStatus_=label(tr("选择分支以查看本地详情；选择不会切换分支。"),"info");branchSelectionStatus_->setObjectName("branchSelectionStatus");branchSelectionStatus_->setTextFormat(Qt::PlainText);branchSelectionStatus_->setWordWrap(true);side->addWidget(branchSelectionStatus_);
@@ -848,6 +854,7 @@ void MainWindow::buildUi() {
         side->removeWidget(b);side->insertWidget(commonPosition++,b);
     }
     side->removeWidget(branchHeading);side->insertWidget(commonPosition++,branchHeading);
+    side->removeWidget(branchManagementNav_);side->insertWidget(commonPosition++,branchManagementNav_);
     side->removeWidget(branches_);side->insertWidget(commonPosition++,branches_);
 #ifdef Q_OS_LINUX
     for(auto *b:{ordinaryRename,ordinaryDelete,ordinarySwitch,ordinaryDetached}){
@@ -1003,7 +1010,7 @@ void MainWindow::buildUi() {
     historyPage_ = new QWidget; auto *histOuter = new QVBoxLayout(historyPage_);
     histOuter->setContentsMargins(0,0,0,0); histOuter->setSpacing(0);
     auto *histSplit = new QSplitter(Qt::Horizontal);
-    auto *histCenter = new QWidget; auto *hc = column(histCenter,18);
+    auto *histCenter = new QWidget;historyGraphCenter_=histCenter; auto *hc = column(histCenter,18);
     auto *header = new QHBoxLayout;
     header->addWidget(label(tr("提交历史"),"title"));
     scope_=new QComboBox; scope_->setAccessibleName(tr("分支范围")); header->addWidget(scope_);
@@ -1011,6 +1018,8 @@ void MainWindow::buildUi() {
     search_=new QLineEdit; search_->setPlaceholderText(tr("定位已加载的提交、作者或哈希"));
     search_->setAccessibleName(tr("定位已加载的历史")); header->addWidget(search_,1);
     auto *find=button(tr("查找")); header->addWidget(find);
+    detailFilesFocus_=button(tr("打开提交详情"));detailFilesFocus_->setObjectName("commitFilesFocus");
+    connect(detailFilesFocus_,&QPushButton::clicked,this,[this]{setCommitFilesFocus(true);});
     messageSearch_=button(tr("搜索提交说明")); header->addWidget(messageSearch_);
     messageSearch_->setToolTip(tr("在打开时的当前分支范围内按字面匹配完整提交说明，不限已加载记录；最多显示 100 条。"));
     connect(messageSearch_,&QPushButton::clicked,this,&MainWindow::searchMessages);
@@ -1019,7 +1028,7 @@ void MainWindow::buildUi() {
     connect(scope_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this](int){if(hasRepo_) resetHistory();});
     connect(find,&QPushButton::clicked,this,&MainWindow::search);
     connect(search_,&QLineEdit::returnPressed,this,&MainWindow::search);
-    historyBanner_=label({}, "info"); hc->addWidget(historyBanner_);
+    historyBanner_=label({}, "info"); hc->addWidget(historyBanner_);auto *detailActions=new QHBoxLayout;detailActions->addStretch();detailActions->addWidget(detailFilesFocus_);hc->addLayout(detailActions);
     historyUnbornGuide_=button(tr("打开空仓库起步引导"),true);historyUnbornGuide_->setObjectName("historyUnbornGuide");historyUnbornGuide_->hide();hc->addWidget(historyUnbornGuide_);connect(historyUnbornGuide_,&QPushButton::clicked,this,&MainWindow::showUnbornGuide);
     history_=new QTableView; history_->setModel(&model_); configureTable(history_);
     history_->setAccessibleName(tr("提交历史与拓扑")); history_->setSelectionMode(QAbstractItemView::ExtendedSelection);
@@ -1151,10 +1160,11 @@ void MainWindow::buildUi() {
     historyToolScroll->setAccessibleName(tr("更多历史只读查询"));historyToolScroll->setWidget(historyTools);historyToolScroll->setWidgetResizable(true);
     historyToolScroll->setFrameShape(QFrame::NoFrame);historyToolScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     historyToolScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);historyToolScroll->setFixedHeight(76);hc->addWidget(historyToolScroll);
-    auto *detailPane = new QWidget; detailPane->setMinimumWidth(280); auto *dr = column(detailPane,20);
+    auto *detailPane = new QWidget;detailToolPane_=detailPane; detailPane->setMinimumWidth(280); auto *dr = column(detailPane,20);
     dr->addWidget(label(tr("提交详情"),"section")); dr->addWidget(line());
     detailTitle_=label(tr("请选择提交"),"title"); dr->addWidget(detailTitle_);
     detailMeta_=label(); dr->addWidget(detailMeta_);
+    detailFocusedMeta_=new QPlainTextEdit;detailFocusedMeta_->setObjectName("commitFilesExactMetadata");detailFocusedMeta_->setReadOnly(true);detailFocusedMeta_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);detailFocusedMeta_->setAccessibleName(tr("完整所选提交与比较基准（可复制）"));detailFocusedMeta_->setFixedHeight(detailFocusedMeta_->fontMetrics().lineSpacing()*8+18);detailFocusedMeta_->hide();dr->addWidget(detailFocusedMeta_);
     copyOid_=button(tr("复制完整对象标识")); dr->addWidget(copyOid_);
     historyEditPreview_=button(tr("编辑提交历史 · 拆分预览"));historyEditPreview_->setObjectName("historyEditPreviewButton");dr->addWidget(historyEditPreview_);connect(historyEditPreview_,&QPushButton::clicked,this,&MainWindow::requestHistoryEditPreview);
     connect(copyOid_,&QPushButton::clicked,this,[this]{if(!detailOid_.isEmpty()) QApplication::clipboard()->setText(detailOid_);});
@@ -1241,20 +1251,20 @@ void MainWindow::buildUi() {
     detailDirection_=label({}, "info"); dr->addWidget(detailDirection_);
     swapButton_=button(tr("交换比较方向")); dr->addWidget(swapButton_);
     connect(swapButton_,&QPushButton::clicked,this,[this]{swap_=!swap_;requestDetail();});
-    dr->addWidget(line()); detailFileCount_=label(tr("变更文件"),"section"); dr->addWidget(detailFileCount_);
-    detailStatBar_=new QProgressBar;detailStatBar_->setObjectName("commitChangeRatio");detailStatBar_->setRange(0,1000);detailStatBar_->setTextVisible(false);detailStatBar_->setFixedHeight(8);detailStatBar_->setStyleSheet("QProgressBar{background:#D95B61;border:0;border-radius:4px;} QProgressBar::chunk{background:#39AF70;border-radius:4px;}");detailStatBar_->hide();dr->addWidget(detailStatBar_);
-    files_=new QTableWidget(0,4); configureTable(files_);
+    dr->addWidget(line()); detailFileSection_=new QWidget;auto *fileLayout=column(detailFileSection_,0);fileLayout->setSpacing(8);detailFileSectionIndex_=dr->count();dr->addWidget(detailFileSection_,1);detailFileCount_=label(tr("变更文件"),"section"); fileLayout->addWidget(detailFileCount_);
+    detailStatBar_=new QProgressBar;detailStatBar_->setObjectName("commitChangeRatio");detailStatBar_->setRange(0,1000);detailStatBar_->setTextVisible(false);detailStatBar_->setFixedHeight(8);detailStatBar_->setStyleSheet("QProgressBar{background:#D95B61;border:0;border-radius:4px;} QProgressBar::chunk{background:#39AF70;border-radius:4px;}");detailStatBar_->hide();fileLayout->addWidget(detailStatBar_);
+    files_=new QTableWidget(0,4);files_->setObjectName("commitDetailChangedFiles"); configureTable(files_);
     files_->setHorizontalHeaderLabels({tr("文件"),tr("新增"),tr("删除"),tr("更改")});
-    auto *showStats=new QCheckBox(tr("显示变动统计"));showStats->setChecked(true);dr->addWidget(showStats);connect(showStats,&QCheckBox::toggled,this,[this](bool on){files_->setColumnHidden(1,!on);files_->setColumnHidden(2,!on);});
+    auto *showStats=new QCheckBox(tr("显示变动统计"));showStats->setChecked(true);fileLayout->addWidget(showStats);connect(showStats,&QCheckBox::toggled,this,[this](bool on){files_->setColumnHidden(1,!on);files_->setColumnHidden(2,!on);});
     files_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
     files_->setColumnWidth(1,55); files_->setColumnWidth(2,55);files_->setColumnWidth(3,65); files_->setSelectionMode(QAbstractItemView::SingleSelection);
     files_->setAccessibleName(tr("提交变更文件"));
-    previewOpen_=button(tr("查看文件差异"),true);dr->addWidget(previewOpen_);
-    dr->addWidget(files_,1);
+    previewOpen_=button(tr("查看文件差异"),true);fileLayout->addWidget(previewOpen_);
+    fileLayout->addWidget(files_,1);
     connect(previewOpen_,&QPushButton::clicked,this,&MainWindow::openFilePreview);
     connect(files_,&QTableWidget::cellDoubleClicked,this,[this](int,int){openFilePreview();});
     connect(files_,&QTableWidget::itemSelectionChanged,this,&MainWindow::updateControls);
-    dr->addWidget(label(tr("只读预览；完整上下文及写入操作尚未开放。"),"info"));
+    fileLayout->addWidget(label(tr("只读预览；完整上下文及写入操作尚未开放。"),"info"));
     // Keep commit inspection and file comparison reachable on small displays.
     // As the read-only catalog grows, secondary operations must not squeeze out
     // the ordinary file list, or impose a window minimum taller than the screen.
@@ -1264,11 +1274,16 @@ void MainWindow::buildUi() {
     for(int i=0;i<dr->count();++i)if(auto *b=qobject_cast<QPushButton*>(dr->itemAt(i)->widget()))
         if(b!=copyOid_&&b!=swapButton_&&b!=previewOpen_)secondaryDetail<<b;
     for(auto *secondary:secondaryDetail){dr->removeWidget(secondary);dr->addWidget(secondary);}
+    detailFileSectionIndex_=dr->indexOf(detailFileSection_);
     auto *detailScroll=new QScrollArea;detailScroll->setObjectName("commitDetailScroll");
     detailScroll->setAccessibleName(tr("提交详情与只读工具"));
     detailScroll->setWidget(detailPane);detailScroll->setWidgetResizable(true);
     detailScroll->setFrameShape(QFrame::NoFrame);sizeToolScroll(detailScroll,280,380);
-    histSplit->addWidget(histCenter);histSplit->addWidget(detailScroll);histSplit->setSizes({920,398});histSplit->setStretchFactor(0,1);
+    historyCenterViews_=new QStackedWidget;historyCenterViews_->setObjectName("historyCenterViews");historyCenterViews_->addWidget(histCenter);
+    historyFilesCenter_=new QWidget;historyFilesCenter_->setObjectName("commitFilesCenter");auto *focus=column(historyFilesCenter_,18);focus->setSpacing(8);
+    auto *focusHeader=new QHBoxLayout;auto *back=button(tr("返回提交历史"));back->setObjectName("commitFilesBack");focusHeader->addWidget(back);focusHeader->addWidget(label(tr("提交详情 · GD-060"),"title"));focusHeader->addStretch();focus->addLayout(focusHeader);
+    connect(back,&QPushButton::clicked,this,[this]{setCommitFilesFocus(false);});
+    historyCenterViews_->addWidget(historyFilesCenter_);histSplit->addWidget(historyCenterViews_);histSplit->addWidget(detailScroll);histSplit->setSizes({920,398});histSplit->setStretchFactor(0,1);
     histOuter->addWidget(histSplit,1); pages_->addWidget(historyPage_);
 
     // GD-025: fixed direction above, literal files at left, virtual code
@@ -1461,11 +1476,21 @@ void MainWindow::buildUi() {
     auto *pageContext=label({}, "shellPageContext");pageContext->setWordWrap(false);sl->addWidget(pageContext);
     sl->addWidget(label(tr("本机范围 · 授权按操作核验")));outer->addWidget(statusBar);
     buildObjectQueryPage();
+    buildBranchManagementPage();
+    buildHistoryComparisonPage();
+    buildBatchCheckPage();
+    buildFetchDiagnosticPage();
+    buildPushDiagnosticPage();
     buildUnbornGuidePage();
     const auto syncNavigation=[this,recentNav,pageContext]{
         const auto *page=pages_->currentWidget();QPushButton *active=nullptr;QString context;
         if(page==recentPage_){active=recentNav;context=tr("最近仓库");}
+        else if(page==fetchDiagnosticPage_){active=fetchDiagnosticNav_;context=tr("接收 / 服务端记录");}
         else if(page==objectQueryPage_){active=objectQueryNav_;context=tr("对象检查器");}
+        else if(page==branchManagementPage_){active=branchManagementNav_;context=tr("本地分支管理");}
+        else if(page==historyComparisonPage_){active=historyComparisonNav_;context=page->accessibleName();}
+        else if(page==batchPage_){active=batchPageNav_;context=tr("批量检查仓库");}
+        else if(page==pushDiagnosticPage_){active=pushDiagnosticNav_;context=tr("推送诊断");}
         else if(page==historyPage_){active=historyNav_;context=tr("提交历史");}
         else if(page==unbornGuidePage_){active=historyNav_;context=tr("空仓库起步");}
         else if(page==structurePage_){active=repoOverview_;context=tr("仓库结构");}
@@ -1473,7 +1498,7 @@ void MainWindow::buildUi() {
         else if(page==previewPage_)context=tr("文件预览");
         else if(page==recoveryPage_)context=tr("恢复现场");
         else if(page)context=page->accessibleName();
-        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_}){
+        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_}){
             const bool selected=entry==active;
             if(entry->property("shellNavActive").isNull()||entry->property("shellNavActive").toBool()!=selected){
                 entry->setProperty("shellNavActive",selected);entry->style()->unpolish(entry);entry->style()->polish(entry);entry->update();
@@ -2331,6 +2356,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             }
             if(kind==Kind::MergeMessage&&hasRepo_&&pages_->currentWidget()==historyPage_&&finished.request.merge_message().tree_id()==repo_.tree_id())showMergeMessageFailure(qs(r.failure().message()),finished.mergeMessageCandidate);
             if(kind==Kind::ObjectInspect&&pages_->currentWidget()==objectQueryPage_)failObjectQueryPage(finished.request.object_inspect(),r.failure());
+            if((kind==Kind::BranchComparison||kind==Kind::CherryReview||kind==Kind::PatchRange)&&pages_->currentWidget()==historyComparisonPage_)failHistoryComparisonPage(finished.request,r.failure());
             if(kind==Kind::IdentityVariable&&identityVariableSink_)identityVariableSink_(finished.request.identity_variable(),nullptr,qs(r.failure().message()));
 
             if(kind==Kind::TextPresentation&&finished.request.text_presentation().mode()=="column"&&columnReviewSink_)columnReviewSink_(finished.request.text_presentation(),nullptr,qs(r.failure().message()));
@@ -3399,11 +3425,16 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         }
         if(!responseMatched&&(kind==Kind::RevisionResolve&&r.has_revision_resolve()&&r.revision_resolve().has_selection()&&r.revision_resolve().selection().tree_id()==repo_.tree_id()&&r.revision_resolve().selection().SerializeAsString()==finished.request.revision_resolve().SerializeAsString())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_&&completeRevisionQueryInput(finished,cancellationRequested)){
-                const auto gen=generation_;const auto &v=r.revision_resolve();QDialog dlg(this);dlg.setWindowTitle(tr("解析修订表达式结果"));auto *l=column(&dlg);
+                const auto gen=generation_;const auto &v=r.revision_resolve();QDialog dlg(this);dlg.setWindowTitle(tr("解析修订表达式结果"));
+                // Stable product-owned readout: the abbreviated SHA-1 layout
+                // formerly auto-sized to 423 px, clipping the result surface
+                // below the documented capture and reading width.
+                dlg.resize(760,350);auto *l=column(&dlg);
                 const QString state=v.status()=="resolved"?tr("解析成功"):v.status()=="ambiguous"?tr("名称有歧义，请选择完整名称或对象标识"):v.status()=="type_mismatch"?tr("对象类型不匹配"):v.status()=="expression_invalid"?tr("父级表达式无法解析"):tr("对象或引用无法解析");
                 auto *status=label(state);status->setObjectName("revisionResolveStatus");l->addWidget(status);
-                l->addWidget(label(tr("基础对象：%1；最终类型：%2").arg(qs(v.base_oid()),qs(v.object_type()))));
-                auto *oid=new QLineEdit(qs(v.oid()));oid->setObjectName("revisionResolvedOid");oid->setReadOnly(true);l->addWidget(oid);
+                auto *base=label(tr("基础对象：%1；最终类型：%2").arg(qs(v.base_oid()),qs(v.object_type())));base->setTextFormat(Qt::PlainText);base->setWordWrap(true);base->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(base);
+                auto *oid=new QLineEdit(qs(v.oid()));oid->setObjectName("revisionResolvedOid");oid->setReadOnly(true);oid->setAccessibleName(tr("完整解析对象标识"));l->addWidget(oid);
+                setStatus(tr("当前修订解析：%1；未修改仓库。").arg(state));
                 auto *list=new QListWidget;list->setObjectName("revisionCandidates");for(const auto &c:v.candidates())list->addItem(qs(c));list->setVisible(v.candidates_size()>0);l->addWidget(list);
                 const auto width=repo_.object_format()=="sha256"?64u:40u;const bool full=v.oid().size()==width&&v.oid().find_first_not_of("0123456789abcdef")==std::string::npos&&v.oid().find_first_not_of('0')!=std::string::npos;bool copyRequested=false;
                 auto *copy=button(tr("复制完整标识"));copy->setObjectName("revisionResolvedCopy");copy->setEnabled(v.status()=="resolved"&&full);l->addWidget(copy);connect(copy,&QPushButton::clicked,&dlg,[&]{copyRequested=true;dlg.accept();});
@@ -3416,6 +3447,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                 const auto gen=generation_;const auto &v=r.revision_range();QDialog dlg(this);dlg.setWindowTitle(tr("提交遍历结果"));dlg.resize(900,520);auto *l=column(&dlg);
                 const QString state=v.status()=="invalid_start"?tr("排除端无法解析"):v.status()=="invalid_end"?tr("包含端无法解析"):v.status()=="unrelated"?tr("两端无共同历史"):v.status()=="empty"?tr("提交范围为空"):v.status()=="bounded"?tr("达到范围预算，请缩小范围"):tr("拓扑结果");
                 auto *status=label(state+tr("；排除：%1；包含：%2").arg(qs(v.start_oid()),qs(v.end_oid())));status->setObjectName("revisionRangeStatus");l->addWidget(status);
+                setStatus(tr("当前提交遍历：%1；未修改仓库。").arg(state));
                 auto *table=new QTableWidget(v.rows_size(),3);table->setObjectName("revisionRangeRows");table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("对象"),tr("父对象"),tr("顺序")});
                 for(int i=0;i<v.rows_size();i++){const auto &row=v.rows(i);QStringList parents;for(const auto &p:row.parents())parents.append(qs(p));
                     table->setItem(i,0,new QTableWidgetItem(qs(row.oid())));table->setItem(i,1,new QTableWidgetItem(parents.join(" ")));table->setItem(i,2,new QTableWidgetItem(QString::number(v.selection().offset()+i+1)));}
@@ -3819,7 +3851,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                   r.branch_comparison().head_reflog_row()==finished.request.branch_comparison().head_reflog_row()&&
                   r.branch_comparison().left_oid()==finished.request.branch_comparison().left_oid()&&
                   r.branch_comparison().right_oid()==finished.request.branch_comparison().right_oid())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_)showBranchComparison(r.branch_comparison());
+            if(pages_->currentWidget()==historyComparisonPage_)showHistoryComparisonPage(finished.request,r,cancellationRequested);
+            else if(pages_->currentWidget()==historyPage_)showBranchComparison(r.branch_comparison());
         }
         if(!responseMatched&&(kind==Kind::SwitchRisk&&r.has_switch_risk()&&r.switch_risk().has_impact()&&
                   r.switch_risk().impact().tree_id()==repo_.tree_id()&&r.switch_risk().impact().head_oid()==repo_.head_oid()&&
@@ -3931,7 +3964,9 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                   (finished.request.commit_tree().expected_directory_oid().empty()?!r.commit_tree().missing_directory():r.commit_tree().directory_oid()==finished.request.commit_tree().expected_directory_oid()))){responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showCommitTree(r.commit_tree());
         }
-        if(!responseMatched&&(kind==Kind::CherryReview&&r.has_cherry_review())){responseMatched=true;showCherryReview(finished.request.cherry_review(),r.cherry_review());
+        if(!responseMatched&&(kind==Kind::CherryReview&&r.has_cherry_review())){responseMatched=true;
+            if(pages_->currentWidget()==historyComparisonPage_)showHistoryComparisonPage(finished.request,r,cancellationRequested);
+            else showCherryReview(finished.request.cherry_review(),r.cherry_review());
         }
         if(!responseMatched&&(kind==Kind::HistoricalChanges&&r.has_historical_changes())){responseMatched=true;showHistoricalChanges(finished.request.historical_changes(),r.historical_changes());
         }
@@ -4019,7 +4054,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         if(!responseMatched&&(kind==Kind::PatchRange && r.has_patch_range()&&r.patch_range().has_query()&&
                   r.patch_range().query().SerializeAsString()==finished.request.patch_range().SerializeAsString()&&
                   r.patch_range().query().tree_id()==repo_.tree_id())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_)presentPatchRange(r.patch_range());
+            if(pages_->currentWidget()==historyComparisonPage_)showHistoryComparisonPage(finished.request,r,cancellationRequested);
+            else if(pages_->currentWidget()==historyPage_)presentPatchRange(r.patch_range());
         }
         if(!responseMatched&&(kind==Kind::PatchIdentity && r.has_patch_identity()&&
                   r.patch_identity().tree_id()==repo_.tree_id()&&r.patch_identity().oid()==finished.request.patch_identity().oid())){responseMatched=true;
@@ -4239,6 +4275,7 @@ void MainWindow::prepareIndex() {
     queue({Kind::Index,std::move(r)});
 }
 void MainWindow::resetHistory() {
+    setCommitFilesFocus(false);
     if(!hasRepo_)return;
     if(indexScope_!=scope_->currentData().toString()) {indexId_=0;indexScope_.clear();}
     {QSignalBlocker block(history_->selectionModel());model_.clear();}
@@ -4255,10 +4292,23 @@ void MainWindow::loadPage() {
     queue({Kind::History,std::move(r)});
 }
 void MainWindow::selectionChanged() { if(!hasRepo_) return;listedDetailOid_.clear();swap_=false;requestDetail(); }
+void MainWindow::setCommitFilesFocus(bool focused) {
+    if(!historyCenterViews_||!detailFileSection_||!detailToolPane_)return;
+    if(focused&&(!hasRepo_||active_||detailOid_.isEmpty()||pages_->currentWidget()!=historyPage_))return;
+    auto *target=focused?historyFilesCenter_:historyGraphCenter_;
+    if(historyCenterViews_->currentWidget()==target)return;
+    auto *old=detailFileSection_->parentWidget();
+    if(old&&old->layout())old->layout()->removeWidget(detailFileSection_);
+    if(focused){qobject_cast<QVBoxLayout*>(historyFilesCenter_->layout())->addWidget(detailFileSection_,1);}
+    else {auto *layout=qobject_cast<QVBoxLayout*>(detailToolPane_->layout());layout->insertWidget(detailFileSectionIndex_,detailFileSection_,1);}
+    detailFileSection_->show();detailMeta_->setVisible(!focused);detailFocusedMeta_->setVisible(focused);
+    historyCenterViews_->setCurrentWidget(target);
+    if(focused){if(auto *scroll=historyPage_->findChild<QScrollArea*>("commitDetailScroll"))scroll->verticalScrollBar()->setValue(0);files_->setFocus();}
+}
 void MainWindow::clearDetail() {
     clearPreview();
     if(pages_->currentWidget()==previewPage_) pages_->setCurrentWidget(historyPage_);
-    detailOid_.clear();baseOid_.clear();detailTitle_->setText(tr("请选择提交"));detailMeta_->clear();
+    detailOid_.clear();baseOid_.clear();detailTitle_->setText(tr("请选择提交"));detailMeta_->clear();if(detailFocusedMeta_){detailFocusedMeta_->clear();detailFocusedMeta_->setToolTip({});}
     detailDirection_->clear();detailDirection_->setToolTip({});detailMeta_->setToolTip({});detailFileCount_->setText(tr("变更文件"));detailStatBar_->hide();files_->setRowCount(0);
     QSignalBlocker block(parents_);parents_->clear();updateControls();
 }
@@ -4297,6 +4347,7 @@ void MainWindow::showDetail(const gitdock::v1::CommitDetail &detail) {
     const auto fullDirection=tr("%1 → %2").arg(baseOid_.isEmpty()?tr("空树"):baseOid_,detailOid_);
     detailDirection_->setText(tr("%1 → %2").arg(baseOid_.isEmpty()?tr("空树"):baseOid_.left(12),detailOid_.left(12)));
     detailDirection_->setToolTip(QStringLiteral("<qt>%1</qt>").arg(fullDirection.toHtmlEscaped()));
+    if(detailFocusedMeta_){detailFocusedMeta_->setPlainText(fullMeta+tr("\n比较基准：%1").arg(baseOid_.isEmpty()?tr("空树"):baseOid_));detailFocusedMeta_->setToolTip(QStringLiteral("<qt>%1</qt>").arg(detailFocusedMeta_->toPlainText().toHtmlEscaped().replace("\n","<br>")));}
     {QSignalBlocker block(parents_);parents_->clear();if(r.parents().empty()) parents_->addItem(tr("空树"),QString());
         for(const auto &p:r.parents()) {parents_->addItem(qs(p).left(12),qs(p));parents_->setItemData(parents_->count()-1,qs(p),Qt::ToolTipRole);}
         auto i=parents_->findData(baseOid_);if(i>=0) parents_->setCurrentIndex(i);else parents_->setCurrentIndex(-1);
@@ -5517,7 +5568,7 @@ void MainWindow::showBranchSelection(const gitdock::v1::BranchSelectionResult &v
     for(const auto &w:v.occupied_worktrees())if(w.current_path()||w.branch()!=q.selected_ref()||w.head_oid()!=q.expected_tip_oid()||w.path_key().empty())return;
     QString upstream=v.upstream_state()=="none"?tr("无配置"):v.upstream_state()=="missing"?tr("跟踪引用缺失：%1").arg(qs(v.upstream_ref())):v.upstream_state()=="unsupported"?tr("不支持的配置/符号映射"):v.upstream_state()=="local_tracking"&&v.upstream_counts_known()?tr("%1 · 领先 %2 / 落后 %3").arg(qs(v.upstream_ref())).arg(v.ahead()).arg(v.behind()):QString();
     if(upstream.isEmpty()||(v.upstream_state()!="local_tracking"&&v.upstream_counts_known())||(v.upstream_counts_known()&&v.upstream_oid().size()!=q.expected_tip_oid().size()))return;
-    branchSelection_=v;QStringList occupied;for(const auto &w:v.occupied_worktrees())occupied<<qs(w.display_path())+(w.locked()||w.prunable()?tr("（锁定/失效）"):QString());
+    branchSelection_=v;branchManagementGeneration_=generation_;QStringList occupied;for(const auto &w:v.occupied_worktrees())occupied<<qs(w.display_path())+(w.locked()||w.prunable()?tr("（锁定/失效）"):QString());
     branchSelectionStatus_->setText(tr("当前：%1\n所选：%2%3\n最新：%4 · %5\n%6\n相对当前：领先 %7 / 落后 %8\n上游：%9\n最后抓取：未知（仅本地引用）\n工作树：%10")
       .arg(v.current_ref().empty()?tr("分离 HEAD"):qs(v.current_ref()),qs(q.selected_ref()),v.selected_is_current()?tr("（当前）"):QString(),qs(q.expected_tip_oid()).left(12),QDateTime::fromSecsSinceEpoch(v.latest_commit_unix()).toString(Qt::ISODate),qs(v.latest_subject())).arg(v.selected_ahead_current()).arg(v.selected_behind_current()).arg(upstream,occupied.isEmpty()?tr("未发现其他占用"):occupied.join(", ")));
     updateControls();
@@ -6655,6 +6706,10 @@ void MainWindow::updateControls() {
 #endif
 
     updateObjectQueryPage();
+    updateBranchManagementPage();
+    updateHistoryComparisonPage();
+    updateFetchDiagnosticPage();
+    updatePushDiagnosticPage();
     if(auto *attributes=findChild<QPushButton*>("liveAttributesButton")){
         const bool replace=active_&&active_->kind==Kind::LiveAttributes&&!pending_&&!cancelSent_&&
             active_->request.generation()==generation_&&active_->request.live_attributes().tree_id()==repo_.tree_id();
@@ -6734,7 +6789,7 @@ void MainWindow::updateControls() {
     maintenanceGc_->setEnabled(hasRepo_&&!active_);maintenanceRedundant_->setEnabled(hasRepo_&&!active_);
     maintenanceIntegrity_->setEnabled(hasRepo_&&!active_);
     maintenanceSpace_->setEnabled(hasRepo_&&!active_);
-    configDraft_->setEnabled(hasRepo_&&!active_);maintenanceConfig_->setEnabled(hasRepo_&&!active_);batchCheck_->setEnabled(!active_);for(auto *b:{fetchReview_,pullReview_,pushReview_})b->setEnabled(hasRepo_&&!active_);localConfig_->setEnabled(hasRepo_&&!active_);aliasConfig_->setEnabled(hasRepo_&&!active_);remoteConfig_->setEnabled(hasRepo_&&!active_);
+    configDraft_->setEnabled(hasRepo_&&!active_);maintenanceConfig_->setEnabled(hasRepo_&&!active_);batchCheck_->setEnabled(!active_);batchPageNav_->setEnabled(!active_);for(auto *b:{fetchReview_,pullReview_,pushReview_})b->setEnabled(hasRepo_&&!active_);localConfig_->setEnabled(hasRepo_&&!active_);aliasConfig_->setEnabled(hasRepo_&&!active_);remoteConfig_->setEnabled(hasRepo_&&!active_);
     replacements_->setEnabled(hasRepo_&&!active_);
     commitNote_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     reachableRefs_->setEnabled(hasRepo_&&!active_&&!repo_.shallow());
@@ -6752,6 +6807,7 @@ void MainWindow::updateControls() {
     advancedSearch_->setEnabled(contentSearch_->isEnabled());
     largeFiles_->setEnabled(commitTree_->isEnabled());
     switchRisk_->setEnabled(resetRisk_->isEnabled());
+    if(detailFilesFocus_)detailFilesFocus_->setEnabled(hasRepo_&&!active_&&!detailOid_.isEmpty());
     if(previewOpen_)previewOpen_->setEnabled(hasRepo_&&!detailOid_.isEmpty()&&files_->currentRow()>=0&&files_->item(files_->currentRow(),0));
     // A confirmed unborn repository cannot supply a parent or selected
     // historical commit. Hide the actual history-detail/compare surfaces,
@@ -7337,7 +7393,11 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "IndexModeReview.inc"
 #include "IndexBlockerReview.inc"
 #include "ObjectQueryPage.inc"
+#include "HistoryComparisonPage.inc"
+#include "FetchDiagnosticPage.inc"
+#include "PushDiagnosticPage.inc"
 #include "RevisionQueryInput.inc"
+#include "BranchManagementPage.inc"
 #include "ReferenceLookupReview.inc"
 #include "ColumnReview.inc"
 #include "IdentityVariableReview.inc"

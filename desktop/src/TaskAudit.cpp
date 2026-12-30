@@ -1106,6 +1106,27 @@ bool sameAuditTask(const TaskAudit::Record &a,const TaskAudit::Record &b){
         a.generation==b.generation&&a.action==b.action&&a.started==b.started;
 }
 }
+QVector<TaskAudit::Record> TaskAudit::fetchTaskRecords() const{
+    QVector<Record> result;
+    for(const auto &r:records())if(!tree_.isEmpty()&&r.tree==tree_&&r.repository==repository_&&r.action==gitdock::v1::Request::kLiveFetchPreview)result.push_back(r);
+    return result;
+}
+bool TaskAudit::fetchTaskDetails(const Record &selected,bool local,QString &detail,QStringList &facts) const{
+    detail.clear();facts.clear();
+    for(const auto &r:fetchTaskRecords())if(sameAuditTask(r,selected)){
+        detail=redacted(r);
+        const auto v=verifiedFetchObservations_.value(r.id);
+        if(local&&r.state==Completed&&v.packBytes){
+            facts={tr("独立接收器：已核验并释放"),tr("本地包：%1 字节").arg(v.packBytes),
+                tr("对象格式：%1").arg(v.format),
+                tr("固定提交树比较：新增 %1，删除 %2，修改 %3，未变 %4").arg(v.added).arg(v.removed).arg(v.modified).arg(v.unchanged),
+                tr("源配置及 HEAD 核验不变；未联网；不代表源仓库已更新。")};
+        }else if(local)facts={tr("本地详细接收观察未核实或已不在当前会话。")};
+        facts<<tr("服务端统计：未提供；服务端进程及日志：不可观测。")<<tr("认证及协议负载未采集；远端完成状态未知。");
+        return true;
+    }
+    return false;
+}
 void TaskAudit::showDialog(QWidget *parent,const std::function<void()> &recheck,const std::function<void(const QString &,const QString &)> &ownedRecheck,const Record *selectedTask,const std::function<bool()> &currentScope){
     const auto exact=selectedTask?std::optional<Record>(*selectedTask):std::nullopt;
     const auto exactCurrent=[&]{return !exact||(!tree_.isEmpty()&&exact->tree==tree_&&exact->repository==repository_&&(!currentScope||currentScope()));};
@@ -1123,7 +1144,7 @@ void TaskAudit::showDialog(QWidget *parent,const std::function<void()> &recheck,
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("仓库"),tr("操作"),tr("状态"),tr("开始时间"),tr("耗时")});
     table->horizontalHeader()->setStretchLastSection(true);l->addWidget(table,1);
     auto *detail=new QLabel(&dialog);detail->setObjectName("taskAuditDetail");detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);detail->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(detail);
-    auto *actions=new QHBoxLayout;auto *copy=new QPushButton(tr("复制脱敏记录"),&dialog);auto *undo=new QPushButton(tr("撤销策略"),&dialog);
+    auto *actions=new QHBoxLayout;auto *copy=new QPushButton(tr("复制脱敏记录"),&dialog);copy->setObjectName("taskAuditCopy");auto *undo=new QPushButton(tr("撤销策略"),&dialog);
     auto *owned=new QPushButton(tr("应用自有转移记录"),&dialog);owned->setObjectName("ownedRemoteAuditEntry");
     auto *lock=new QPushButton(tr("检查当前工作树写入占用"),&dialog);auto *retention=new QPushButton(&dialog);auto *close=new QPushButton(tr("关闭"),&dialog);
     close->setObjectName("taskAuditClose");
@@ -1154,13 +1175,15 @@ void TaskAudit::showDialog(QWidget *parent,const std::function<void()> &recheck,
     QObject::connect(table,&QTableWidget::itemSelectionChanged,&dialog,refreshDetail);QObject::connect(table,&QTableWidget::currentCellChanged,&dialog,[&]{refreshDetail();});
     QObject::connect(copy,&QPushButton::clicked,&dialog,[&]{if(auto r=selection())QApplication::clipboard()->setText(redacted(*r));});
     QObject::connect(undo,&QPushButton::clicked,&dialog,[&]{if(exact||!selection())return;QMessageBox::information(&dialog,tr("撤销策略"),tr("这条脱敏记录不提供执行授权。只读查询无需撤销；若涉及持久备份或受限写入，请使用对应任务的独立核验与备份恢复入口。不会自动恢复或重放。"));});
-    bool check=false;QObject::connect(lock,&QPushButton::clicked,&dialog,[&]{auto r=selection();if(!tree_.isEmpty()&&(!r||r->tree==tree_)){check=true;dialog.accept();}});
+    bool check=false;QObject::connect(lock,&QPushButton::clicked,&dialog,[&]{if(exact)return;auto r=selection();if(!tree_.isEmpty()&&(!r||r->tree==tree_)){check=true;dialog.accept();}});
     QObject::connect(retention,&QPushButton::clicked,&dialog,[&]{if(exact)return;const bool enabled=retentionEnabled();
         if(QMessageBox::question(&dialog,tr("本地日志保存"),enabled?tr("停止持久化并清除此前保存的脱敏历史？当前会话记录仍在内存中。"):
             tr("仅在此设备保存最多 256 条脱敏查询记录（包括当前会话）；不保存参数、路径、分支名称或输出。是否启用？"))==QMessageBox::Yes){setRetention(!enabled);refresh();}});
     QObject::connect(owned,&QPushButton::clicked,&dialog,[&]{if(!exact)showOwnedDialog(&dialog,ownedRecheck);});
     auto showSelectedTransfer=[&](int kind){const auto *r=selection();if(!eligibleTransfer(r))return;
-        const QString exactTask=r->id;const auto repo=r->repository,tree=r->tree;showTransferDiagnostic(&dialog,kind,{}, {},[&]{return repository_==repo&&tree_==tree&&(!currentScope||currentScope());},exactTask);};
+        const Record bound=*r;showTransferDiagnostic(&dialog,kind,{}, {},[&]{
+            const auto *current=selection();return current&&sameAuditTask(*current,bound)&&repository_==bound.repository&&tree_==bound.tree&&(!currentScope||currentScope());
+        },bound.id);};
     QObject::connect(receiveDetail,&QPushButton::clicked,&dialog,[&]{showSelectedTransfer(1);});
     QObject::connect(serverDetail,&QPushButton::clicked,&dialog,[&]{showSelectedTransfer(3);});
     QObject::connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
@@ -1293,7 +1316,32 @@ void TaskAudit::ownedRemotePolicyObserved(const gitdock::v1::OwnedProtectedRevie
 void TaskAudit::invalidateOwnedInspection(const QString &workspace,const QString &plan){
     if(workspaceId(workspace)&&digest(plan))ownedDiagnostics_.remove(workspace+"-"+plan);
 }
-void TaskAudit::showOwnedDialog(QWidget *parent,const std::function<void(const QString &,const QString &)> &recheck,int component,const std::function<bool()> &currentScope){
+bool TaskAudit::ownedDiagnosticDetails(const OwnedRemoteRecord &selected,QStringList &facts)const{
+    facts.clear();
+    const auto rows=ownedRemoteRecords();const auto current=std::find_if(rows.begin(),rows.end(),[&](const auto &r){
+        return ownedKey(r)==ownedKey(selected)&&r.candidate==selected.candidate&&r.task==selected.task&&r.sequence==selected.sequence&&r.started==selected.started&&r.checked==selected.checked&&r.verified==selected.verified&&r.observed==selected.observed;});
+    if(current==rows.end())return false;
+    const auto &r=*current;
+    using namespace gitdock::v1;
+    const auto e=ownedDiagnostics_.value(ownedKey(r));
+    const bool bound=e.candidate==r.candidate&&e.task>0&&(!r.task||r.task==e.task)&&e.sequence>=r.sequence&&e.queried>0;
+    QString readback=tr("未采集或已失效；进入 GD-226 核验。");
+    QString policy=tr("未证实；未知回执不能归类为权限拒绝。");
+    QString when=tr("未核实");
+    if(bound){
+        if(e.state==OWNED_REMOTE_RESULT_STATE_MATCH)readback=tr("最近独立读回：目标匹配期望（仅该次观测）。");
+        else if(e.state==OWNED_REMOTE_RESULT_STATE_CHANGED)readback=tr("最近独立读回：目标已变化 %1。").arg(e.observed);
+        else if(e.state==OWNED_REMOTE_RESULT_STATE_ABSENT)readback=tr("最近独立读回：明确不存在目标引用。");
+        else readback=tr("最近独立读回：未核实，结果未知。");
+        when=tr("任务 %1，序号 %2，%3 UTC").arg(e.task).arg(e.sequence).arg(QDateTime::fromMSecsSinceEpoch(e.queried,Qt::UTC).toString("yyyy-MM-dd HH:mm:ss"));
+        if(e.privateRejected)policy=tr("独立临时接收库明确拒绝：non-fast-forward（远端独有 %1，本地独有 %2）。仅隔离策略演练，不能认定目标服务器拒绝。").arg(e.remoteOnly).arg(e.candidateOnly);
+    }
+    facts={r.workspace,r.plan,r.candidate,tr("生成本地接收库 · refs/heads/main"),
+           r.verified?tr("上次独立本地接收回执已确认（不是当前状态）。"):tr("确认结果未知；不能推定已发送或被拒绝。"),
+           r.observed.isEmpty()?tr("未返回回执"):r.observed,readback,when,policy,tr("服务端统计、进程与敏感钩子输出：不可观测。")};
+    return true;
+}
+void TaskAudit::showOwnedDialog(QWidget *parent,const std::function<void(const QString &,const QString &)> &recheck,int component,const std::function<bool()> &currentScope,const OwnedRemoteRecord *selectedRecord){
     const auto scoped=[&]{return !currentScope||currentScope();};
     QDialog d(parent);d.setWindowTitle(component==2?tr("GD-143 · 发送对象包（既有本地任务）"):component==4?tr("GD-145 · 推送接收端（既有本地任务）"):tr("应用自有本地远端任务记录"));d.resize(1040,540);auto *l=new QVBoxLayout(&d);
     auto *note=new QLabel(tr("真实确认与核验记录；只含显式生成工作区/计划标识、固定对象标识、已观察的回执和时间。没有网络传输、凭据或原始输出。上次记录不是当前远端证明。"),&d);note->setWordWrap(true);l->addWidget(note);
@@ -1324,7 +1372,9 @@ void TaskAudit::showOwnedDialog(QWidget *parent,const std::function<void(const Q
             detail->setText(detail->text()+"\n"+send+"\n"+readback+"\n"+policy);
         }
         retain->setText(ownedRetentionEnabled()?tr("停止保存并清除核验标识"):tr("启用本地保存核验标识"));};
-    auto refresh=[&]{shown=scoped()?ownedRemoteRecords():QVector<OwnedRemoteRecord>{};table->blockSignals(true);table->setRowCount(shown.size());int i=0;for(const auto &r:shown){
+    auto refresh=[&]{shown=scoped()?ownedRemoteRecords():QVector<OwnedRemoteRecord>{};
+        if(selectedRecord){for(int i=shown.size()-1;i>=0;--i)if(!same(shown[i],*selectedRecord))shown.removeAt(i);}
+        table->blockSignals(true);table->setRowCount(shown.size());int i=0;for(const auto &r:shown){
         const QStringList cells{r.workspace,r.task?QString::number(r.task):tr("未返回回执"),r.verified?tr("上次读回通过"):tr("待只读核验"),r.sequence?QString::number(r.sequence):tr("未核实"),QDateTime::fromMSecsSinceEpoch(r.started).toString(Qt::ISODate)};
         for(int j=0;j<cells.size();++j){auto *item=new QTableWidgetItem(cells[j]);if(j==0)item->setData(Qt::UserRole,ownedKey(r));table->setItem(i,j,item);}++i;}if(!shown.isEmpty())table->selectRow(0);else table->clearSelection();table->blockSignals(false);detailUpdate();};
     QObject::connect(table,&QTableWidget::itemSelectionChanged,&d,detailUpdate);QObject::connect(table,&QTableWidget::currentCellChanged,&d,[&]{detailUpdate();});QObject::connect(go,&QPushButton::clicked,&d,[&]{if(auto r=selected()){requested=*r;d.accept();}});
@@ -1332,6 +1382,12 @@ void TaskAudit::showOwnedDialog(QWidget *parent,const std::function<void(const Q
     QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);QTimer timer;QObject::connect(&timer,&QTimer::timeout,&d,detailUpdate);timer.start(500);refresh();const bool accepted=d.exec()==QDialog::Accepted;timer.stop();if(accepted&&scoped()&&requested&&recheck){for(const auto &r:ownedRemoteRecords())if(same(r,*requested)){recheck(r.workspace,r.plan);break;}}
 }
 
+void TaskAudit::showSelectedOwnedLog(QWidget *parent,const OwnedRemoteRecord &selected,const std::function<bool()> &currentScope){
+    QStringList facts;if(!currentScope||!currentScope()||!ownedDiagnosticDetails(selected,facts))return;
+    // Existing log view, restricted to the same original row. No retention
+    // controls or recovery action inside this selected log.
+    showOwnedDialog(parent,{},2,currentScope,&selected);
+}
 void TaskAudit::showTransferDiagnostic(QWidget *parent,int kind,const std::function<void(const QString &,const QString &)> &ownedRecheck,const std::function<void()> &authSettings,const std::function<bool()> &currentScope,const QString &selectedTaskId){
     if(kind==7||kind==8){showAuthTransferDiagnostic(parent,kind,authSettings,currentScope);return;}
     if(kind==2||kind==4){showOwnedDialog(parent,ownedRecheck,kind,currentScope);return;}
@@ -1362,7 +1418,7 @@ void TaskAudit::showTransferDiagnostic(QWidget *parent,int kind,const std::funct
         if(table->item(table->currentRow(),1))table->item(table->currentRow(),1)->setText(stateName(r->state));
         QString evidence=tr("本地接收结果未核实或详细观察已不在当前会话；服务端统计未提供。");
         const auto observation=verifiedFetchObservations_.value(r->id);
-        if(local&&r->state==Completed&&observation.packBytes)evidence=tr("上次实际独立接收器核验：%1 字节（仅本地包）；源配置及 HEAD 已核验不变，未联网。接收器已释放；不代表实际源仓库已更新，亦不证明现在的远端状态。\n对象格式：%2；固定提交树比较：新增 %3，删除 %4，修改 %5，未变 %6（仅本地观察，不是服务端统计）。")
+        if(local&&r->state==Completed&&observation.packBytes)evidence=tr("上次实际独立接收器核验：%1 字节（仅本地包）；源配置及 HEAD 已核验不变，未联网。接收器已释放；不代表实际源仓库已更新，亦不证明现在的远端状态。\n对象格式：%2；固定提交树比较：新增 %3，删除 %4，修改 %5，未变 %6（仅本地观察，非服务端统计）。")
             .arg(observation.packBytes).arg(observation.format).arg(observation.added).arg(observation.removed).arg(observation.modified).arg(observation.unchanged);
         else if(!local)evidence=tr("服务端进程与日志不可观测；可展开同一任务的本地接收记录，不重新连接。");
         detail->setText(redacted(*r)+"\n"+evidence);

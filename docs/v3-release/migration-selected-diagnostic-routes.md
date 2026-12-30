@@ -32,3 +32,20 @@ the diagnostic or opening the log performs no business operation, tool launch,
 browser navigation, service startup or remote transfer. Observation records
 are labeled non-business diagnostics. Native availability and complete formal
 screen acceptance still require actual CI and installed-product evidence.
+
+### Held GD020 workbench prototype (source only)
+
+Physical reference page 61 (fundamental conditions/results screen) uses
+the persistent workbench shell: navigation, two-pane conditions/results,
+and a bottom command/action strip. The actual batch checker now shares
+one independent CoreClient panel between its original quick modal and
+a persistent page in the real shell. Both use the same explicitly checked
+recent-directory inventory, per-row canonical identity, original path copy,
+read-only query chain, result binding, cancellation epoch and independent
+failure retry. Leaving the workbench retires the independent process and
+old results; reopening creates a fresh unchecked inventory. No global
+`maintenance.repo` values or for-each-repo execution are inferred or added.
+The footer describes the supported typed read-only chain rather than offering
+an unsupported shell command. The supplied reference artwork is not part of
+the implementation. Native and actual compact/wide rendering proof remain
+pending; this prototype is held separately from the formal release path.
