@@ -35,6 +35,29 @@ fn pointer(bytes:&[u8])->Option<(String,u64)>{
     if size.is_empty()||!size.bytes().all(|b|b.is_ascii_digit())||lines.next().is_some(){return None;}
     Some((hash.into(),size.parse().ok()?))
 }
+// Preserve the original typed failure, without native stderr/paths/values.
+fn pointer_stage(stage:&'static str,mut failure:Failure)->Failure{
+    failure.message=format!("LFS 固定对象核对：{stage}");failure
+}
+fn catalog_observation(code:Option<i32>,out:&[u8],stderr:&[u8])->Option<bool>{
+    if code!=Some(0)||!stderr.is_empty()||out.is_empty(){return None;}
+    let body=out.strip_suffix(b"\n")?;let mut found=false;
+    for row in body.split(|b|*b==b'\n'){
+        let row=row.strip_suffix(b"\r").unwrap_or(row);
+        if row.is_empty()||row.len()>256||!row.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.')){return None;}
+        found|=row==b"lfs";
+    }
+    Some(found)
+}
+#[cfg(test)]
+#[test]
+fn lfs_catalog_unknown_is_not_absence_and_pointer_keeps_literal_bytes(){
+    assert_eq!(catalog_observation(Some(0),b"add\nlfs\n",b""),Some(true));
+    assert_eq!(catalog_observation(Some(0),b"add\r\nstatus\r\n",b""),Some(false));
+    for (code,out,err) in [(Some(1),b"add\nlfs\n".as_slice(),b"".as_slice()),(Some(0),b"add\nlfs\n",b"warning"),(Some(0),b"",b""),(Some(0),b"add\0lfs\n",b""),(Some(0),b"add\nlfs",b"")]{assert_eq!(catalog_observation(code,out,err),None);}
+    let oid="a".repeat(64);let pointer_text=format!("version https://git-lfs.github.com/spec/v1\r\noid sha256:{oid}\r\nsize 6\r\n");assert_eq!(pointer(pointer_text.as_bytes()),Some((oid,6)));
+    assert!(pointer(b"version https://git-lfs.github.com/spec/v1\noid sha256:bad\nsize 6\n").is_none());
+}
 fn lfs_local_state(ctx:&Context,id:&str,size:u64)->Result<String>{
     use cap_fs_ext::DirExt;
     let(root,_)=paths(ctx,&ctx.repo.tree_id)?;
@@ -158,9 +181,9 @@ impl Git{
     }
     pub async fn collaboration_local(&self,ctx:&Context,q:&CollaborationLocalQuery,cancel:Cancel)->Result<CollaborationLocalResult>{
         if !matches!(q.screen,54..=57){return Err(invalid());}
-        let(snapshot,config,view)=self.revision_context(ctx,&q.tree_id,true,&cancel).await?;let dir=view.path();
-        let all=refs(&snapshot,ctx.oid_len)?;
-        let oid=self.local_resolve(ctx,dir,&snapshot,&all,&q.revision,"commit",&cancel).await?;
+        let(snapshot,config,view)=self.revision_context(ctx,&q.tree_id,true,&cancel).await.map_err(|e|if q.screen==57{pointer_stage("固定仓库与私有对象目录",e)}else{e})?;let dir=view.path();
+        let all=refs(&snapshot,ctx.oid_len).map_err(|e|if q.screen==57{pointer_stage("固定引用目录",e)}else{e})?;
+        let oid=self.local_resolve(ctx,dir,&snapshot,&all,&q.revision,"commit",&cancel).await.map_err(|e|if q.screen==57{pointer_stage("固定提交解析",e)}else{e})?;
         let mut v=CollaborationLocalResult{tree_id:q.tree_id.clone(),screen:q.screen,resolved_oid:oid.clone(),..Default::default()};
         match q.screen{
             54=>{
@@ -231,13 +254,13 @@ impl Git{
                 }
             }
             57=>{
-                safe_path(&q.path_key)?;
-                let rows=self.collab_rows(dir,&oid,ctx.oid_len,&cancel).await?;let row=rows.iter().find(|r|r.path_key==q.path_key&&r.state=="file").ok_or_else(invalid)?;
+                safe_path(&q.path_key).map_err(|e|pointer_stage("所选路径",e))?;
+                let rows=self.collab_rows(dir,&oid,ctx.oid_len,&cancel).await.map_err(|e|pointer_stage("提交文件目录",e))?;let row=rows.iter().find(|r|r.path_key==q.path_key&&r.state=="file").ok_or_else(||pointer_stage("未找到所选普通文件",invalid()))?;
                 v.rows.push(row.clone());v.total=1;
-                let args=["cat-file","-s",&row.oid].map(str::to_owned);let raw=self.run(Some(dir),&args,cancel.clone()).await?;
-                let size=line(&raw)?.parse::<usize>().map_err(|_|failed())?;
+                let args=["cat-file","-s",&row.oid].map(str::to_owned);let raw=self.run(Some(dir),&args,cancel.clone()).await.map_err(|e|pointer_stage("固定 blob 大小",e))?;
+                let size=line(&raw).map_err(|e|pointer_stage("固定 blob 大小格式",e))?.parse::<usize>().map_err(|_|pointer_stage("固定 blob 大小格式",failed()))?;
                 if size<=4096{
-                    let data=self.read_presentation_blob(dir,&row.oid,ctx.oid_len,4096,&cancel).await?;
+                    let data=self.read_presentation_blob(dir,&row.oid,ctx.oid_len,4096,&cancel).await.map_err(|e|pointer_stage("固定 blob 原始字节",e))?;
                     if let Some((hash,size))=pointer(&data){
                         v.pointer_hash=hash;v.pointer_size=size;
                         v.local_object_state=lfs_local_state(ctx,&v.pointer_hash,size).unwrap_or_else(|_|"unknown_or_unsafe".into());v.status="pointer".into();
@@ -247,21 +270,32 @@ impl Git{
                 // in this isolated view; never use live .gitattributes,
                 // global attributes, filter commands, or LFS executable.
                 let source=format!("--source={oid}");
-                let args=["check-attr",&source,"-z","--stdin","filter"].map(str::to_owned);
-                let mut input=q.path_key.clone();input.push(0);
-                let(code,raw)=self.run_child(self.command(Some(dir),&args),Some(input),cancel.clone(),Duration::from_secs(12),true,None,4096).await?;
+                // There is exactly one safe tree-derived path. Use the native
+                // fixed literal operand after --; no Windows stdin pipe or
+                // path reinterpretation. Check the same exact returned bytes.
+                let args=["check-attr",&source,"-z","filter","--"].map(str::to_owned);
+                let mut command=self.command(Some(dir),&args);command.arg(super::content_search::literal_os_path(&q.path_key).map_err(|e|pointer_stage("提交属性路径",e))?);
+                let(code,raw)=self.run_child(command,None,cancel.clone(),Duration::from_secs(12),true,None,8192).await.map_err(|e|pointer_stage("固定提交属性原生查询",e))?;
                 v.committed_filter=if code!=Some(0){"unavailable".into()}else{
-                    let parts=raw.strip_suffix(b"\0").ok_or_else(failed)?.split(|b|*b==0).collect::<Vec<_>>();
-                    if parts.len()!=3||parts[0]!=q.path_key||parts[1]!=b"filter"{return Err(failed());}
+                    let parts=raw.strip_suffix(b"\0").ok_or_else(||pointer_stage("固定提交属性终止符",failed()))?.split(|b|*b==0).collect::<Vec<_>>();
+                    if parts.len()!=3||parts[0]!=q.path_key||parts[1]!=b"filter"{return Err(pointer_stage("固定提交属性路径/属性名不一致",failed()));}
                     match parts[2]{b"lfs"=>"lfs",b"unspecified"=>"unspecified",b"unset"=>"unset",b"set"=>"set",_=>"other_hidden"}.into()
                 };
-                let args=["--list-cmds=main,others".to_owned()];
-                let(code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(10),false,None,65536).await?;
-                v.lfs_catalog_listed=code==Some(0)&&raw.split(|b|*b==b'\n').any(|b|b.strip_suffix(b"\r").unwrap_or(b)==b"lfs");
+                // Optional local command discovery is independent of the
+                // immutable pointer and fixed committed attribute observations.
+                // A normally unsuccessful/unclean catalog cannot establish
+                // absence. A resource, timeout, isolation or canceled process
+                // remains a typed failure; never execute a helper.
+                let args=["--list-cmds=main,others".to_owned()];let mut catalog=self.command(Some(dir),&args);catalog.env("GIT_DIR",history_index::git_path(dir).map_err(|e|pointer_stage("私有目录定位",e))?);
+                match self.run_child_diagnostic(catalog,None,cancel.clone(),Duration::from_secs(10),false,None,65536,false).await{
+                    Ok((code,raw,stderr))=>if let Some(listed)=catalog_observation(code,&raw,&stderr){v.lfs_catalog_known=true;v.lfs_catalog_listed=listed;},
+                    Err(e)=>return Err(pointer_stage("本机命令目录资源/进程核对",e)),
+                }
+                if *cancel.borrow(){return Err(canceled());}
             }
             _=>return Err(invalid())
         }
-        self.revision_recheck(ctx,&q.tree_id,true,&snapshot,&config,&cancel).await?;Ok(v)
+        self.revision_recheck(ctx,&q.tree_id,true,&snapshot,&config,&cancel).await.map_err(|e|if q.screen==57{pointer_stage("最终源引用/配置核对",e)}else{e})?;Ok(v)
     }
     pub async fn snapshot_export(&self,ctx:&Context,q:&SnapshotExportQuery,cancel:Cancel)->Result<SnapshotExportResult>{
         if !q.confirm_private||q.external_destination||q.include_worktree||!name_ok(&q.file_name)||!matches!(q.mode.as_str(),"bundle"|"zip"){return Err(unsupported());}

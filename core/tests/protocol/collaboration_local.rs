@@ -66,12 +66,19 @@ fn local_sparse_gitlink_lfs_and_missing_estimate_actual_both_formats(){
         let d=workspace_fixture(fmt);let root=d.path();
         for dir in ["src","docs","other"]{std::fs::create_dir(root.join(dir)).unwrap();std::fs::write(root.join(dir).join("f"),dir.as_bytes()).unwrap();}
         std::fs::write(root.join("root.txt"),b"root").unwrap();git(root,&["add","."]);git(root,&["commit","-qm","base"]);let prior=oid(root);
-        let hash="a".repeat(64);std::fs::write(root.join("pointer"),format!("version https://git-lfs.github.com/spec/v1\noid sha256:{hash}\nsize 6\n")).unwrap();
+        let hash="a".repeat(64);let literal=format!("version https://git-lfs.github.com/spec/v1\noid sha256:{hash}\nsize 6\n").into_bytes();std::fs::write(root.join("pointer"),&literal).unwrap();
         std::fs::write(root.join(".gitmodules"),b"[submodule \"focus\"]\n path = libs/focus\n url = https://user:secret@example.invalid/proj\n").unwrap();
         std::fs::write(root.join(".gitattributes"),b"pointer filter=lfs
 root.txt filter=private-hidden-value
 ").unwrap();
-        git(root,&["add","pointer",".gitmodules",".gitattributes"]);input_git(root,&["update-index","--index-info"],format!("160000 {prior}\tlibs/focus\n").as_bytes());git(root,&["commit","-qm","pointers"]);
+        // Build the intended immutable literal pointer, not the output of
+        // any machine's Git LFS/clean/text conversion. Native write and read
+        // here occur only in the disposable test fixture.
+        let blob=String::from_utf8(git(root,&["hash-object","--no-filters","-w","--","pointer"])).unwrap().trim().to_owned();
+        assert_eq!(git(root,&["cat-file","blob",&blob]),literal,"native fixture literal blob readback {fmt}");
+        git(root,&["add","--",".gitmodules",".gitattributes"]);input_git(root,&["update-index","--index-info"],format!("100644 {blob}\tpointer\n160000 {prior}\tlibs/focus\n").as_bytes());git(root,&["commit","-qm","pointers"]);
+        let tip=oid(root);assert_eq!(String::from_utf8(git(root,&["rev-parse","HEAD:pointer"])).unwrap().trim(),blob);assert_eq!(git(root,&["cat-file","blob","HEAD:pointer"]),literal);
+        let source=format!("--source={tip}");assert_eq!(git(root,&["check-attr",&source,"-z","filter","--","pointer"]),b"pointer\0filter\0lfs\0","native committed attribute oracle {fmt}");
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open")};
         let q=|screen|CollaborationLocalQuery{tree_id:repo.tree_id.clone(),screen,revision:"HEAD".into(),..Default::default()};
         // A working copy attribute override must not affect fixed commit.
@@ -82,15 +89,15 @@ root.txt filter=private-hidden-value
         assert_eq!(v.status,"recorded_gitlink_only");assert_eq!(v.rows[0].oid,prior);assert_eq!(v.transport,"https");
         let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{rules:vec!["src".into(),"docs".into()],cone:true,..q(55)}))else{panic!("sparse")};
         assert_eq!(v.status,"immutable_rule_preview");assert_eq!(v.rows.iter().find(|r|r.path_key==b"src/f").unwrap().state,"included");assert_eq!(v.rows.iter().find(|r|r.path_key==b"root.txt").unwrap().state,"included");assert_eq!(v.rows.iter().find(|r|r.path_key==b"other/f").unwrap().state,"excluded_not_deleted");
-        let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"pointer".to_vec(),..q(57)}))else{panic!("pointer")};
-        assert_eq!(v.status,"pointer");assert_eq!(v.pointer_hash,hash);assert_eq!(v.pointer_size,6);assert_eq!(v.local_object_state,"missing");assert_eq!(v.committed_filter,"lfs");
-        let Reply::CollaborationLocal(other)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"root.txt".to_vec(),..q(57)}))else{panic!("other attr")};assert_eq!(other.committed_filter,"other_hidden");assert!(!format!("{other:?}").contains("private-hidden-value"));
+        let v=match c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"pointer".to_vec(),..q(57)})){Reply::CollaborationLocal(v)=>v,Reply::Failure(f)=>panic!("pointer {fmt}: code={} {}",f.code,f.message),_=>panic!("pointer {fmt}: unexpected reply")};
+        assert_eq!(v.status,"pointer");assert_eq!(v.rows.len(),1);assert_eq!(v.rows[0].oid,blob);assert_eq!(v.pointer_hash,hash);assert!(!v.lfs_catalog_listed||v.lfs_catalog_known);assert_eq!(v.pointer_size,6);assert_eq!(v.local_object_state,"missing");assert_eq!(v.committed_filter,"lfs");
+        let other=match c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"root.txt".to_vec(),..q(57)})){Reply::CollaborationLocal(v)=>v,Reply::Failure(f)=>panic!("other committed attr {fmt}: code={} {}",f.code,f.message),_=>panic!("other attr unexpected reply")};assert_eq!(other.committed_filter,"other_hidden");assert!(!format!("{other:?}").contains("private-hidden-value"));
         let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{batch_size:500,..q(56)}))else{panic!("missing estimate")};
         assert_eq!(v.status,"not_confirmed_partial_clone");assert_eq!(v.total,0);
         assert!(matches!(c.call(Action::CollaborationLocal(CollaborationLocalQuery{rules:vec!["../bad".into()],cone:true,..q(55)})),Reply::Failure(_)));
         assert_eq!(before,snapshot(root));
         let lfs=root.join(".git/lfs/objects/aa/aa");std::fs::create_dir_all(&lfs).unwrap();std::fs::write(lfs.join(&hash),b"abcdef").unwrap();
-        let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"pointer".to_vec(),..q(57)}))else{panic!("pointer available")};assert_eq!(v.local_object_state,"present_size_only");
+        let v=match c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"pointer".to_vec(),..q(57)})){Reply::CollaborationLocal(v)=>v,Reply::Failure(f)=>panic!("pointer available {fmt}: code={} {}",f.code,f.message),_=>panic!("pointer available unexpected reply")};assert_eq!(v.local_object_state,"present_size_only");assert_eq!(v.rows[0].oid,blob);
         let object=String::from_utf8(git(root,&["rev-parse","HEAD:other/f"])).unwrap().trim().to_owned();
         let loose=root.join(".git/objects").join(&object[..2]).join(&object[2..]);std::fs::remove_file(loose).unwrap();
         git(root,&["config","remote.origin.promisor","true"]);

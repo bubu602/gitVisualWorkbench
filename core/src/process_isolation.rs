@@ -11,6 +11,8 @@ pub(crate) const FILE_LIMIT: u64 = 128 * MIB;
 const ADDRESS_SPACE_LIMIT: u64 = 2048 * MIB;
 #[cfg(windows)]
 const JOB_MEMORY_LIMIT: usize = 768 * MIB as usize;
+#[cfg(windows)]
+const JOB_ACTIVE_PROCESS_LIMIT:u32=16;
 
 pub(crate) struct Isolation {
     #[cfg(unix)]
@@ -19,6 +21,31 @@ pub(crate) struct Isolation {
     active: bool,
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+// An observer has no termination or admission rights. On Windows the
+// already admitted kernel job is the authoritative membership boundary;
+// parent-PID snapshots can contain stale/reused identifiers.
+pub(crate) struct ResourceObservation {
+    #[cfg(unix)]
+    pub(crate) pid:u32,
+    #[cfg(windows)]
+    inner:windows::JobObservation,
+}
+#[cfg(windows)]
+pub(crate) struct ResourceMembers {
+    pub(crate) ids:Vec<u32>,
+    inner:windows::PinnedMembers,
+}
+#[cfg(windows)]
+impl ResourceMembers {
+    pub(crate) fn is_live(&self,id:u32)->io::Result<bool>{self.inner.is_live(id)}
+}
+impl ResourceObservation {
+    #[cfg(windows)]
+    pub(crate) fn members(&self)->io::Result<ResourceMembers>{
+        let inner=self.inner.members()?;let ids=inner.ids();Ok(ResourceMembers{ids,inner})
+    }
 }
 
 pub(crate) async fn spawn(mut command: Command) -> io::Result<(Child, Isolation)> {
@@ -53,6 +80,11 @@ pub(crate) async fn spawn(mut command: Command) -> io::Result<(Child, Isolation)
 }
 
 impl Isolation {
+    pub(crate) fn resource_observation(&self,child:&Child)->io::Result<ResourceObservation>{
+        #[cfg(unix)] {let pid=child.id().ok_or_else(||io::Error::other("child PID missing"))?;if pid!=self.pid as u32{return Err(io::Error::other("child PID changed"));}Ok(ResourceObservation{pid})}
+        #[cfg(windows)] {let job=self.job.as_ref().ok_or_else(||io::Error::other("job unavailable"))?;Ok(ResourceObservation{inner:windows::JobObservation::new(job,child)?})}
+    }
+
     /// Stop only the process group/job created by this exact spawn. Unix checks
     /// that the PID is still an unreaped direct child before signalling.
     pub(crate) fn stop(&mut self) -> io::Result<()> {
@@ -211,15 +243,108 @@ mod windows {
     use super::*;
     use std::{mem::{size_of, zeroed}, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, ptr};
     use windows_sys::Win32::{
-        Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+        Foundation::{DuplicateHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD},
             JobObjects::{AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject, TerminateJobObject,
-                JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, QueryInformationJobObject, JobObjectBasicProcessIdList, IsProcessInJob,
                 JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
-            Threading::{GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME},
+            Threading::{GetCurrentProcess,GetProcessId,GetProcessIdOfThread,OpenProcess,OpenThread,ResumeThread,WaitForSingleObject,PROCESS_QUERY_LIMITED_INFORMATION,THREAD_QUERY_LIMITED_INFORMATION,THREAD_SUSPEND_RESUME},
         },
     };
+
+    // Documented job query access right; duplicate with only this right,
+    // not DUPLICATE_SAME_ACCESS. The root handle is query/synchronize only.
+    const JOB_QUERY_RIGHT:u32=0x0004;
+    const SYNCHRONIZE_RIGHT:u32=0x00100000;
+    const MEMBER_LIMIT:usize=128;
+    #[repr(C)]
+    struct BasicProcessIdList { assigned:u32, listed:u32, ids:[usize;MEMBER_LIMIT] }
+    pub(super) struct JobObservation {job:OwnedHandle,root:OwnedHandle,root_pid:u32}
+    pub(super) struct PinnedMembers { entries:Vec<(u32,OwnedHandle)> }
+    fn duplicate(raw:HANDLE,rights:u32)->io::Result<OwnedHandle>{
+        let current=unsafe{GetCurrentProcess()};let mut out=ptr::null_mut();
+        if unsafe{DuplicateHandle(current,raw,current,&mut out,rights,0,0)}==0{return Err(io::Error::last_os_error());}
+        if out.is_null(){return Err(io::Error::other("empty observer handle"));}
+        Ok(unsafe{OwnedHandle::from_raw_handle(out)})
+    }
+    fn live(handle:&OwnedHandle)->io::Result<bool>{
+        match unsafe{WaitForSingleObject(handle.as_raw_handle(),0)}{WAIT_OBJECT_0=>Ok(false),WAIT_TIMEOUT=>Ok(true),_=>Err(io::Error::last_os_error())}
+    }
+    fn member_of(process:&OwnedHandle,job:&OwnedHandle)->io::Result<bool>{
+        let mut yes=0;
+        if unsafe{IsProcessInJob(process.as_raw_handle(),job.as_raw_handle(),&mut yes)}==0{return Err(io::Error::last_os_error());}
+        Ok(yes!=0)
+    }
+    fn checked_ids(assigned:u32,listed:u32,ids:&[usize])->io::Result<Vec<u32>>{
+        if assigned!=listed||assigned>JOB_ACTIVE_PROCESS_LIMIT||listed as usize>MEMBER_LIMIT||listed as usize>ids.len(){return Err(io::Error::other("job membership unavailable or truncated"));}
+        let mut out=Vec::new();
+        for &raw in &ids[..listed as usize]{let id=u32::try_from(raw).map_err(|_|io::Error::other("job PID out of range"))?;
+            if id<=1||out.contains(&id){return Err(io::Error::other("invalid job member identity"));}out.push(id);}
+        out.sort_unstable();Ok(out)
+    }
+    impl JobObservation {
+        pub(super) fn new(job:&OwnedHandle,child:&Child)->io::Result<Self>{
+            let root_pid=child.id().ok_or_else(||io::Error::other("child PID missing"))?;
+            let raw=child.raw_handle().ok_or_else(||io::Error::other("child handle missing"))?;
+            let root=duplicate(raw,PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE_RIGHT)?;
+            let job=duplicate(job.as_raw_handle(),JOB_QUERY_RIGHT)?;
+            if unsafe{GetProcessId(root.as_raw_handle())}!=root_pid{return Err(io::Error::other("child identity changed"));}
+            if live(&root)?&&!member_of(&root,&job)?{return Err(io::Error::other("live child not admitted to observer job"));}
+            Ok(Self{job,root,root_pid})
+        }
+        fn listed_ids(&self)->io::Result<Vec<u32>>{
+            let mut out:BasicProcessIdList=unsafe{zeroed()};let mut returned=0u32;
+            if unsafe{QueryInformationJobObject(self.job.as_raw_handle(),JobObjectBasicProcessIdList,
+                (&mut out as *mut BasicProcessIdList).cast(),size_of::<BasicProcessIdList>()as u32,&mut returned)}==0{return Err(io::Error::last_os_error());}
+            let needed=8usize.checked_add((out.listed as usize).checked_mul(size_of::<usize>()).ok_or_else(||io::Error::other("job list size"))?).ok_or_else(||io::Error::other("job list size"))?;
+            if (returned as usize)<needed||(returned as usize)>size_of::<BasicProcessIdList>(){return Err(io::Error::other("incomplete observer job list"));}
+            let ids=checked_ids(out.assigned,out.listed,&out.ids)?;
+            if live(&self.root)?&&!ids.contains(&self.root_pid){return Err(io::Error::other("live root missing from job list"));}
+            Ok(ids)
+        }
+        pub(super) fn members(&self)->io::Result<PinnedMembers>{
+            // Brief membership churn (a helper exits during handle opening)
+            // is retried once with a fresh bounded exact list, never replaced
+            // by a parent-PID graph or a larger budget.
+            for attempt in 0..2 {
+                let ids=self.listed_ids()?;let mut entries=Vec::new();let mut inconsistent=false;
+                for id in &ids{
+                    let raw=unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE_RIGHT,0,*id)};
+                    if raw.is_null(){inconsistent=true;break;}
+                    let handle=unsafe{OwnedHandle::from_raw_handle(raw)};
+                    if unsafe{GetProcessId(handle.as_raw_handle())}!=*id||!member_of(&handle,&self.job)?{inconsistent=true;break;}
+                    entries.push((*id,handle));
+                }
+                let after=self.listed_ids()?;
+                if !inconsistent&&after==ids{return Ok(PinnedMembers{entries});}
+                if attempt==1||after==ids{return Err(io::Error::other("job membership identity inconsistent"));}
+            }
+            Err(io::Error::other("job membership unavailable"))
+        }
+    }
+    impl PinnedMembers {
+        pub(super) fn ids(&self)->Vec<u32>{self.entries.iter().map(|(id,_)|*id).collect()}
+        pub(super) fn is_live(&self,id:u32)->io::Result<bool>{
+            let (_,handle)=self.entries.iter().find(|(pid,_)|*pid==id).ok_or_else(||io::Error::other("not an admitted sampled PID"))?;
+            if unsafe{GetProcessId(handle.as_raw_handle())}!=id{return Err(io::Error::other("sample member identity changed"));}live(handle)
+        }
+    }
+    #[cfg(test)]
+    mod membership_tests {
+        use super::*;
+        #[test]
+        fn stale_parent_pids_do_not_expand_authoritative_job_membership(){
+            // An untrusted system PID snapshot can attribute >128 old
+            // parent identifiers to a recycled root. Only the two actual
+            // kernel-listed member IDs are eligible in the observer.
+            let root=400usize;let admitted=[root,401];
+            let stale:Vec<_>=(1000..1200).map(|pid|(pid,root)).collect();
+            let observed=checked_ids(2,2,&admitted).unwrap();
+            assert!(stale.len()+1>MEMBER_LIMIT);assert_eq!(observed,vec![400,401]);assert!(stale.iter().all(|(id,_)|!observed.contains(&(*id as u32))));
+            assert!(checked_ids(129,129,&[2;128]).is_err());assert!(checked_ids(3,2,&admitted).is_err());assert!(checked_ids(2,2,&[400,400]).is_err());
+        }
+    }
 
     pub(super) fn terminate(job: &OwnedHandle) -> io::Result<()> {
         if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
@@ -235,7 +360,7 @@ mod windows {
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
         limits.BasicLimitInformation.LimitFlags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-        limits.BasicLimitInformation.ActiveProcessLimit = 16;
+        limits.BasicLimitInformation.ActiveProcessLimit = JOB_ACTIVE_PROCESS_LIMIT;
         // This is aggregate committed memory, not resident memory.
         limits.JobMemoryLimit = JOB_MEMORY_LIMIT;
         if unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation,
@@ -334,6 +459,30 @@ mod tests {
                 std::thread::sleep(DELAY);
                 std::fs::write(root.join("survived"), b"unexpected").unwrap();
             },
+            #[cfg(windows)]
+            "observer-descendant-hold" => {
+                std::fs::write(root.join("descendant-pid"),std::process::id().to_string()).unwrap();
+                std::fs::write(root.join("ready"),b"ready").unwrap();
+                let start=std::time::Instant::now();
+                // The test stops its exact owned job after observing both
+                // members. Keep the descendant alive until that cleanup,
+                // independent of normal runner scheduling delays.
+                while !root.join("release").exists(){assert!(start.elapsed()<Duration::from_secs(60));std::thread::sleep(Duration::from_millis(10));}
+                std::fs::write(root.join("survived"),b"unexpected release").unwrap();
+            },
+            #[cfg(windows)]
+            "observer-leader-hold" => {
+                let mut grandchild=helper("observer-descendant-hold",&root).spawn().unwrap();
+                wait_ready_sync(&root);let _=grandchild.wait();
+                std::fs::write(root.join("leader-completed"),b"unexpected release").unwrap();
+            },
+            #[cfg(windows)]
+            "observer-outsider" => {
+                std::fs::write(root.join("ready"),b"ready").unwrap();
+                let start=std::time::Instant::now();
+                while !root.join("release").exists(){assert!(start.elapsed()<Duration::from_secs(60));std::thread::sleep(Duration::from_millis(10));}
+                std::fs::write(root.join("survived"),b"unrelated test child").unwrap();
+            },
             "leader-wait" | "leader-exit" => {
                 let mut grandchild = helper("descendant", &root).spawn().unwrap();
                 wait_ready_sync(&root);
@@ -388,6 +537,26 @@ mod tests {
             },
             _ => panic!("unknown test-only mode"),
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_observer_samples_only_actual_admitted_job_members(){
+        let other=tempfile::tempdir().unwrap();let d=tempfile::tempdir().unwrap();
+        let mut outsider=Command::from(helper("observer-outsider",other.path())).kill_on_drop(true).spawn().unwrap();
+        let outside_pid=outsider.id().unwrap();ready(other.path()).await;
+        let (mut child,mut guard)=spawn(Command::from(helper("observer-leader-hold",d.path()))).await.unwrap();
+        let root=child.id().unwrap();let observation=guard.resource_observation(&child).unwrap();ready(d.path()).await;
+        let descendant=std::fs::read_to_string(d.path().join("descendant-pid")).unwrap().parse::<u32>().unwrap();
+        let sample=observation.members().unwrap();let mut expected=vec![root,descendant];expected.sort_unstable();
+        assert_eq!(sample.ids,expected);assert!(sample.is_live(root).unwrap()&&sample.is_live(descendant).unwrap());assert!(!sample.ids.contains(&outside_pid));
+        drop(sample);guard.stop().unwrap();assert!(!tokio::time::timeout(Duration::from_secs(10),child.wait()).await.unwrap().unwrap().success());
+        assert!(!d.path().join("release").exists()&&!d.path().join("survived").exists()&&!d.path().join("leader-completed").exists());
+        // Only the owned admitted job was stopped. The unrelated disposable
+        // process is released normally and proves it was not affected.
+        std::fs::write(other.path().join("release"),b"release").unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(10),outsider.wait()).await.unwrap().unwrap().success());
+        assert!(other.path().join("survived").exists());
     }
 
     #[tokio::test]

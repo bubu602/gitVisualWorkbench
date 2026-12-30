@@ -73,6 +73,55 @@ class CandidateInspectionSource(unittest.TestCase):
             self.assertNotIn("secret",json.dumps(report))
             self.assertEqual("known_metadata_name" in item,role=="known_metadata")
 
+    def test_observed_install_options_blank_size_requires_exact_literal_and_shape(self):
+        def blank(name=candidate.INSTALL_OPTIONS_MEMBER,packed="12345",attributes="",extra=""):
+            return ("Type = Nsis\n----------\nPath = "+name+"\nSize = \nPacked Size = "+packed+
+                    "\nAttributes = "+attributes+"\nMethod = LZMA\nOffset = 0\nSolid = +\nModified = 2026-01-01"+extra+"\n")
+        report={}
+        values=candidate.archive_listing(blank(),report,{"bin/GitDock.exe":"a"*64})
+        self.assertTrue(values[candidate.INSTALL_OPTIONS_MEMBER]["verify_install_options"])
+        self.assertFalse(values[candidate.INSTALL_OPTIONS_MEMBER]["directory"])
+        self.assertFalse(report["install_options_observation"]["official_bytes_verified"])
+        for text in (blank("$PLUGINSDIR/other.dll"),blank("$PLUGINSDIR/installoptions.dll"),
+                     blank("bin/GitDock.exe"),blank(packed=""),
+                     blank(packed="x"),blank(packed="0"),blank(packed="99999999999"),
+                     blank(extra="\nUnknown = private"),blank(extra="\nFolder = -"),
+                     blank(attributes="A")):
+            with self.subTest(text=text),self.assertRaises(pilot.Refusal):
+                candidate.archive_listing(text)
+        # Exact known plugin path does not satisfy missing or additional app
+        # payload and remains separately excluded from selected app members.
+        combined=blank()+"\nPath = bin/GitDock.exe\nSize = 10\nAttributes = A\n"
+        prefix,members=candidate.select_archive_payload(candidate.archive_listing(combined),{"bin/GitDock.exe":"a"*64})
+        self.assertEqual(prefix,"");self.assertEqual(members,["bin/GitDock.exe"])
+        with self.assertRaises(pilot.Refusal):candidate.select_archive_payload(values,{"bin/GitDock.exe":"a"*64})
+
+    def test_install_options_regular_exact_file_and_mismatch_refusal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve();(root/"$PLUGINSDIR").mkdir()
+            plugin=root/candidate.INSTALL_OPTIONS_MEMBER
+            plugin.write_bytes(b"not the official plugin")
+            with self.assertRaisesRegex(pilot.Refusal,"official_install_options_bytes_mismatch"):
+                candidate.verify_install_options(root)
+            # Actual wrong file with exact expected byte count still fails.
+            plugin.write_bytes(b"x"*candidate.INSTALL_OPTIONS_BYTES)
+            with self.assertRaisesRegex(pilot.Refusal,"official_install_options_bytes_mismatch"):
+                candidate.verify_install_options(root)
+            # Source guard unit: even a digest matching the regular file
+            # cannot bypass the independent native architecture check. Test
+            # bytes are synthetic, never an installer or trusted plugin.
+            from unittest.mock import patch
+            data=bytearray(candidate.INSTALL_OPTIONS_BYTES)
+            data[:2]=b"MZ";data[0x3c:0x40]=(64).to_bytes(4,"little")
+            data[64:70]=b"PE\0\0\x64\x86" # deliberately x64, not x86
+            plugin.write_bytes(data)
+            with patch.object(candidate,"INSTALL_OPTIONS_SHA256",hashlib.sha256(data).hexdigest()):
+                with self.assertRaisesRegex(pilot.Refusal,"official_install_options_bytes_mismatch"):
+                    candidate.verify_install_options(root)
+            (root/"extra").write_bytes(b"extra")
+            with self.assertRaisesRegex(pilot.Refusal,"unexpected_install_options_extraction"):
+                candidate.verify_install_options(root)
+
     def test_reject_partial_or_additional_runtime(self):
         files={"bin/GitDock.exe":"a"*64,"bin/gitdock-core.exe":"b"*64}
         for names in (["bin/GitDock.exe"],["bin/GitDock.exe","bin/gitdock-core.exe","bin/unknown.dll"],

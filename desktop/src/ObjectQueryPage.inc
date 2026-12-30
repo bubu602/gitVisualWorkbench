@@ -4,7 +4,7 @@
 namespace {
 struct ReadOnlyQueryFrame {
     QWidget *page=nullptr;QVBoxLayout *conditions=nullptr,*results=nullptr,*outer=nullptr;
-    QHBoxLayout *actions=nullptr;
+    QHBoxLayout *actions=nullptr,*resultActions=nullptr;
 };
 ReadOnlyQueryFrame makeReadOnlyQueryFrame(QWidget *parent,const QString &title,const QString &command){
     ReadOnlyQueryFrame f;f.page=new QWidget(parent);f.outer=column(f.page,18);f.outer->setSpacing(10);
@@ -17,6 +17,11 @@ ReadOnlyQueryFrame makeReadOnlyQueryFrame(QWidget *parent,const QString &title,c
     // Retain narrow viewport scrolling without forcing the entire shell wider.
     auto wrap=[](QWidget *pane){auto *scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);scroll->setWidget(pane);scroll->setMinimumWidth(180);return scroll;};
     split->addWidget(wrap(left));split->addWidget(wrap(right));split->setSizes({440,740});split->setStretchFactor(1,1);f.outer->addWidget(split,1);
+    // Selected-result actions must never live inside either scrollable
+    // splitter pane: native CJK metrics can make their horizontal group
+    // wider than that pane at 1100x650. Anchor the actual buttons in the
+    // full document-width footer, separate from scrollable result content.
+    f.resultActions=new QHBoxLayout;f.resultActions->setSpacing(8);f.outer->addLayout(f.resultActions);
     f.outer->addWidget(line());f.outer->addWidget(label(QObject::tr("命令范围（只读说明，不直接执行）")));
     f.actions=new QHBoxLayout;f.outer->addLayout(f.actions);return f;
 }
@@ -41,9 +46,9 @@ void MainWindow::buildObjectQueryPage(){
     objectQueryRows_->setSelectionBehavior(QAbstractItemView::SelectRows);objectQueryRows_->setSelectionMode(QAbstractItemView::SingleSelection);objectQueryRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     objectQueryRows_->verticalHeader()->hide();objectQueryRows_->verticalHeader()->setDefaultSectionSize(42);objectQueryRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);objectQueryRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);objectQueryRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);
     f.results->addWidget(objectQueryRows_,1);
-    auto *links=new QHBoxLayout;objectQueryBack_=button(tr("返回上一对象"));objectQueryBack_->setObjectName("objectQueryPageBack");links->addWidget(objectQueryBack_);
+    auto *links=f.resultActions;objectQueryBack_=button(tr("返回上一对象"));objectQueryBack_->setObjectName("objectQueryPageBack");links->addWidget(objectQueryBack_);
     objectQueryCopy_=button(tr("复制所选完整值"));objectQueryCopy_->setObjectName("objectQueryPageCopy");links->addWidget(objectQueryCopy_);links->addStretch();
-    objectQueryOpen_=button(tr("进入所选对象"),true);objectQueryOpen_->setObjectName("objectQueryPageOpen");links->addWidget(objectQueryOpen_);f.results->addLayout(links);
+    objectQueryOpen_=button(tr("进入所选对象"),true);objectQueryOpen_->setObjectName("objectQueryPageOpen");links->addWidget(objectQueryOpen_);
     objectQueryCommand_=commandPreviewLabel(QStringLiteral("git cat-file"),"objectQueryPageCommand");objectQueryCommand_->setMinimumHeight(44);f.actions->addWidget(commandPreviewPane(objectQueryCommand_,"objectQueryPageCommandScroll"),1);
     objectQueryClose_=button(tr("返回历史"));objectQueryClose_->setObjectName("objectQueryPageClose");f.actions->addWidget(objectQueryClose_);
     objectQueryRun_=button(tr("查看对象"),true);objectQueryRun_->setObjectName("objectQueryPageRun");f.actions->addWidget(objectQueryRun_);

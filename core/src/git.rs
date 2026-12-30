@@ -670,7 +670,7 @@ impl Git {
         let (mut child, mut isolation) = process_isolation::spawn(command).await.map_err(|_| {
             failure(ErrorCode::GitUnavailable, "无法启动受资源约束的 Git 进程；未降级为非隔离执行")
         })?;
-        let pid = child.id().ok_or_else(failed)?;
+        let observation=isolation.resource_observation(&child).map_err(|_|failure(ErrorCode::ResourceLimit,"无法核验隔离 Git 进程资源观察"))?;
         let stdout = child.stdout.take().ok_or_else(failed)?;
         let stderr = child.stderr.take().ok_or_else(failed)?;
         let stdin = child.stdin.take();
@@ -694,7 +694,7 @@ impl Git {
                 if monitor && !allow_success_stderr && !err.is_empty() && status.success() { return Err(failed()); }
                 Ok((status.code(), out,err))
             }) => result.unwrap_or_else(|_| Err(failure(ErrorCode::Timeout, "查询超时；未自动重试"))),
-            result = history_index::watch_resources(pid, cache_dir, monitor) => result.map(|(code,out)|(code,out,Vec::new()))
+            result = history_index::watch_resources(observation, cache_dir, monitor) => result.map(|(code,out)|(code,out,Vec::new()))
         };
         if outcome.is_err() {
             // Signal the job/group before reaping the leader. On Unix the

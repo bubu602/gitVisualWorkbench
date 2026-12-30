@@ -392,6 +392,8 @@ jobs:
                       contributor_expansion::contributor_expansion_gd065_exact_masked_group_count_and_fixed_range_both_formats \
                       isolated_merge_preview_distinguishes_conflict_clean_fast_forward_and_refuses_unsupported \
                       private_objects::gd100_fresh_private_read_tree_and_independent_real_staged_both_formats \
+                      collaboration_local::local_sparse_gitlink_lfs_and_missing_estimate_actual_both_formats \
+                      commit_line_scope::commit_line_scope_gd061_gd062_actual_binary_empty_range_and_missing_object_both_formats \
                       ordinary_file::actual_move_target_compare_retires_old_plan_without_overwrite_both_formats; do
             run_native "$case" --test protocol "$case"
           done
@@ -405,6 +407,7 @@ jobs:
           run_native selected-tag-annotation-boundary --lib bounded_annotation_never_includes_armor_or_suspect_body
           run_native verified-merge-relative-catalog --lib relative_catalog_requires_every_native_change
           run_native private-read-tree-slot-collision --lib actual_generated_slot_collision_lock_and_source_alias_refused
+          run_native selected-lfs-catalog-known-boundary --lib lfs_catalog_unknown_is_not_absence_and_pointer_keeps_literal_bytes
           if (( failures != 0 )); then
             echo "::error::Pinned native groups failed: $failures"
             exit 1

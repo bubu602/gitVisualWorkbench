@@ -160,29 +160,51 @@ fn reserve_memory() -> Result<()> {
 }
 // Monitoring is best-effort sampling, not a kernel hard cap. The hard bounded
 // commit-count, time and output limits apply independently. No fake RSS claims.
-pub(crate) async fn watch_resources(pid: u32, cache_dir: Option<&Path>, index_mode: bool) -> Result<(Option<i32>, Vec<u8>)> {
+pub(crate) async fn watch_resources(observation:crate::process_isolation::ResourceObservation, cache_dir: Option<&Path>, index_mode: bool) -> Result<(Option<i32>, Vec<u8>)> {
     let mut system = System::new();
-    let pid = Pid::from_u32(pid);
+    #[cfg(unix)]let pid=Pid::from_u32(observation.pid);
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
         system.refresh_memory();
         // Slow queries (including the non-indexed fallback) receive process-tree
         // sampling. The monitor only returns a failure; it never kills by PID.
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true,
+        #[cfg(windows)]
+        let rss={
+            let members=observation.members().map_err(|_|resource("无法核验隔离 Git 作业内进程，已停止"))?;
+            if members.ids.len()>128{return Err(resource("Git 子进程数量超过采样预算，已停止"));}
+            let ids=members.ids.iter().map(|id|Pid::from_u32(*id)).collect::<Vec<_>>();
+            // Do not retain a sysinfo process cache across Windows samples:
+            // a numeric PID could have been reused between admitted lists.
+            let mut sampled=System::new();
+            if !ids.is_empty(){sampled.refresh_processes_specifics(ProcessesToUpdate::Some(&ids),true,ProcessRefreshKind::nothing().with_memory());}
+            let mut rss=0u64;
+            for id in &members.ids{
+                if !members.is_live(*id).map_err(|_|resource("隔离 Git 进程身份无法核验，已停止"))?{continue;}
+                let p=sampled.process(Pid::from_u32(*id)).ok_or_else(||resource("隔离 Git 进程内存无法核验，已停止"))?;
+                let bytes=p.memory();if bytes==0{return Err(resource("隔离 Git 进程内存无法核验，已停止"));}
+                rss=rss.saturating_add(bytes);
+            }
+            rss
+        };
+        #[cfg(unix)]
+        let rss={
+            system.refresh_processes_specifics(ProcessesToUpdate::All, true,
             ProcessRefreshKind::nothing().with_memory());
-        let mut children = std::collections::HashMap::<Pid, Vec<Pid>>::new();
-        for (id, p) in system.processes() {
-            if let Some(parent) = p.parent() { children.entry(parent).or_default().push(*id); }
-        }
-        let mut stack = vec![pid];
-        let mut seen = std::collections::HashSet::new();
-        let mut rss = 0u64;
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) { continue; }
-            if seen.len() > 128 { return Err(resource("Git 子进程数量超过采样预算，已停止")); }
-            if let Some(p) = system.process(id) { rss = rss.saturating_add(p.memory()); }
-            if let Some(ids) = children.get(&id) { stack.extend(ids); }
-        }
+            let mut children = std::collections::HashMap::<Pid, Vec<Pid>>::new();
+            for (id, p) in system.processes() {
+                if let Some(parent) = p.parent() { children.entry(parent).or_default().push(*id); }
+            }
+            let mut stack = vec![pid];
+            let mut seen = std::collections::HashSet::new();
+            let mut rss = 0u64;
+            while let Some(id) = stack.pop() {
+                if !seen.insert(id) { continue; }
+                if seen.len() > 128 { return Err(resource("Git 子进程数量超过采样预算，已停止")); }
+                if let Some(p) = system.process(id) { rss = rss.saturating_add(p.memory()); }
+                if let Some(ids) = children.get(&id) { stack.extend(ids); }
+            }
+            rss
+        };
         if (index_mode && system.available_memory() < MIN_RUNNING_RAM) || rss > MAX_GIT_RSS {
             return Err(resource("Git 查询进程树内存采样超过预算，已停止"));
         }

@@ -2304,6 +2304,7 @@ message CollaborationLocalResult {
   string transport = 10; string pointer_hash = 11; uint64 pointer_size = 12;
   string local_object_state = 13;
   string committed_filter = 14; // lfs, unspecified, unset, set, other_hidden, unavailable
+  bool lfs_catalog_known = 15; // completed clean fixed catalog query; false is unknown, not absence
 }
 // GD058/059: private bounded output only. Never accepts a destination path.
 message SnapshotExportQuery {

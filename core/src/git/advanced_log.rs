@@ -98,7 +98,7 @@ impl Git{
     async fn run_log_output(&self,command:Command,mut cancel:Cancel)->Result<(ExitStatus,Vec<u8>,Vec<u8>)>{
         if *cancel.borrow(){return Err(canceled());}
         let (mut child,mut isolation)=process_isolation::spawn(command).await.map_err(|_|failure(ErrorCode::GitUnavailable,"无法启动受资源约束的 Git 进程"))?;
-        let pid=child.id().ok_or_else(failed)?;
+        let observation=isolation.resource_observation(&child).map_err(|_|failure(ErrorCode::ResourceLimit,"无法核验隔离 Git 进程资源观察"))?;
         let stdout=child.stdout.take().ok_or_else(failed)?;let stderr=child.stderr.take().ok_or_else(failed)?;
         let result=tokio::select!{
             biased;
@@ -107,7 +107,7 @@ impl Git{
                 let(out,err,status)=tokio::try_join!(collect(stdout,128*1024),collect(stderr,8*1024),async{isolation.wait(&mut child).await.map_err(|_|failed())})?;
                 Ok((status,out,err))
             })=>result.unwrap_or_else(|_|Err(failure(ErrorCode::Timeout,"只读查询超时，未重试"))),
-            resource=history_index::watch_resources(pid,None,true)=>match resource{Err(e)=>Err(e),Ok(_)=>Err(failed())}
+            resource=history_index::watch_resources(observation,None,true)=>match resource{Err(e)=>Err(e),Ok(_)=>Err(failed())}
         };
         if result.is_err(){let _=isolation.stop();let _=child.start_kill();let _=child.wait().await;}
         result

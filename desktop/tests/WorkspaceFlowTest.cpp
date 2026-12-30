@@ -5351,11 +5351,13 @@ private slots:
                 input->setPlainText(text);if(!postModal(d,"accept"))fail("could not submit selected manifest");return;
             }
             auto *id=d->findChild<QLineEdit*>("treeConstructOid");auto *list=d->findChild<QListWidget*>("treeConstructRows");auto *copy=d->findChild<QPushButton*>("treeConstructCopy");
-            if(!id||!list||!copy){fail("actual tree result controls absent");return;}
+            auto *selected=d->findChild<QPlainTextEdit*>("treeConstructSelectedRow");auto *status=d->findChild<QLabel*>("treeConstructStatus");d->layout()->activate();
+            if(!id||!list||!copy||!selected||!selected->isReadOnly()||!status||!id->isReadOnly()||id->toolTip()!=id->text()||list->viewport()->width()<480||list->count()==0||!list->item(0)||selected->toPlainText()!=list->item(0)->text()||list->item(0)->toolTip()!=list->item(0)->text()||selected->toolTip()!=selected->toPlainText()){fail("actual tree result controls or readable exact identity layout absent");return;}
             if(stage==0){
-                if(!id->text().isEmpty()||copy->isEnabled()||list->count()!=2||!list->item(0)->text().contains(QStringLiteral("第 2 行"))||!list->item(0)->text().contains("tree")||!list->item(0)->text().contains("blob")||!list->item(1)->text().contains(QStringLiteral("第 3 行"))){fail("actual tree blocker row/type mismatch");return;}
+                if(!status->text().contains(QStringLiteral("未生成树"))||!id->text().isEmpty()||copy->isEnabled()||list->count()!=2||!list->item(0)->text().contains(QStringLiteral("第 2 行"))||!list->item(0)->text().contains("tree")||!list->item(0)->text().contains("blob")||!list->item(1)->text().contains(QStringLiteral("第 3 行"))){fail("actual tree blocker row/type mismatch");return;}
+                list->setCurrentRow(1);if(selected->toPlainText()!=list->item(1)->text()||!selected->toPlainText().contains(QStringLiteral("第 3 行"))){fail("actual selected invalid row detail mismatch");return;}
             }else if(stage==1){
-                if(id->text()!=oid||!copy->isEnabled()||list->count()!=1||!list->item(0)->text().contains(blob)||!list->item(0)->text().contains("exact-name")){fail("actual tree readback mismatch");return;}
+                if(!status->text().contains(QStringLiteral("未发布到实际仓库"))||id->text()!=oid||!copy->isEnabled()||list->count()!=1||!list->item(0)->text().contains(blob)||!list->item(0)->text().contains("exact-name")){fail("actual tree readback mismatch");return;}
                 if(width==40&&!captureCommonFixture(d,"GD-102")){fail("actual tree capture failed");return;}
                 // Isolate the same-path UI generation boundary while the native result modal is open.
                 ++window.generation_;stage++;if(!postModal(copy,"click"))fail("could not exercise stale tree copy");return;
@@ -5490,7 +5492,10 @@ private slots:
             }
             auto *path=d->findChild<QLineEdit*>("privateExportPath");auto *rows=d->findChild<QListWidget*>("privateExportRows");auto *fresh=d->findChild<QPushButton*>("privateExtractNewLocation");
             if((stage!=2&&stage!=3)||!path||path->text().isEmpty()||!rows||rows->count()!=1||!rows->item(0)->toolTip().contains(blob)||!fresh||!fresh->isEnabled()){fail("verified extraction controls absent");return;}
-            QFile f(path->text());if(!f.open(QIODevice::ReadOnly)||f.readAll()!=QByteArray("head\nkeep\n")){fail("actual extracted bytes mismatch");return;}f.close();
+            QFile f(path->text());if(!f.open(QIODevice::ReadOnly)){fail("actual extracted file unreadable");return;}const auto extracted=f.readAll();f.close();if(extracted!=QByteArray("head\nkeep\n")){fail("actual extracted bytes mismatch");return;}
+            auto *selected=d->findChild<QPlainTextEdit*>("privateExportSelectedEvidence");auto *copyPath=d->findChild<QPushButton*>("privateExportCopyPath");d->layout()->activate();const auto sha=QString::fromLatin1(QCryptographicHash::hash(extracted,QCryptographicHash::Sha256).toHex());
+            if(!path->isReadOnly()||path->toolTip()!=path->text()||!selected||!selected->isReadOnly()||selected->toPlainText()!=rows->item(0)->toolTip()||!selected->toPlainText().contains(blob)||!selected->toPlainText().contains(sha)||!selected->toPlainText().contains(QStringLiteral("对象类型：blob"))||selected->toolTip()!=selected->toPlainText()||rows->viewport()->width()<480||!copyPath||!copyPath->isEnabled()){fail("actual selected extraction evidence or result viewport clipped");return;}
+            copyPath->click();if(QApplication::clipboard()->text()!=path->text()){fail("actual full private temporary path copy mismatch");return;}
             if(stage==2){first=path->text();if(width==40&&!captureCommonFixture(d,"GD-105")){fail("actual GD105 capture failed");return;}stage++;if(!postModal(fresh,"click"))fail("cannot explicitly request distinct copy");return;}
             second=path->text();QFile old(first);if(first==second||!old.open(QIODevice::ReadOnly)||old.readAll()!=QByteArray("head\nkeep\n")){fail("new extraction overwritten first copy");return;}stage++;if(!postModal(d,"reject"))fail("cannot close second result");
         });
@@ -5829,10 +5834,25 @@ private slots:
         oid->setText(head);QVERIFY(run->isEnabled());run->click();QVERIFY(w.active_&&!nav->isEnabled()&&activeObjectPage());QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&w.objectQueryResultCurrent(),30000);QVERIFY(activeObjectPage());
         QVERIFY(rows->rowCount()>=2&&rows->item(0,0)->text()=="tree"&&rows->item(0,1)->text()==tree&&rows->item(0,2)->text()=="tree"&&summary->text().contains("commit"));
         rows->setCurrentCell(0,1);rows->selectRow(0);QVERIFY(open->isEnabled()&&copy->isEnabled()&&!back->isEnabled());copy->click();QCOMPARE(QApplication::clipboard()->text(),tree);
-        QCOMPARE(w.size(),QSize(1600,900));if(width==40)QVERIFY(captureCommonFixture(&w,"GD-095"));
-        w.resize(1100,650);QTRY_COMPARE_WITH_TIMEOUT(w.size(),QSize(1100,650),5000);
         auto visibleInPage=[&](QWidget *control){if(!control->isVisible()||!w.objectQueryPage_->rect().contains(control->mapTo(w.objectQueryPage_,control->rect().topLeft()))||!w.objectQueryPage_->rect().contains(control->mapTo(w.objectQueryPage_,control->rect().bottomRight())))return false;return control->visibleRegion().boundingRect().size()==control->rect().size();};
-        QTRY_VERIFY_WITH_TIMEOUT(visibleInPage(run)&&visibleInPage(open)&&visibleInPage(back)&&visibleInPage(copy)&&rows->isVisible()&&nav->isVisible()&&activeObjectPage(),5000);if(width==40)QVERIFY(captureCommonFixture(&w,"GD-095-narrow-full-page"));
+        auto *close=w.findChild<QPushButton*>("objectQueryPageClose");QVERIFY(close);
+        const auto allControls=[&]{return visibleInPage(run)&&visibleInPage(open)&&visibleInPage(back)&&visibleInPage(copy)&&visibleInPage(close)&&rows->isVisible()&&nav->isVisible()&&activeObjectPage();};
+        // Bounded geometry only (no private values): identify each actual
+        // clipped widget, local visible region and mapped page rectangle on
+        // a platform-specific failure rather than a generic boolean.
+        auto geometryDiagnostic=[&]{
+            auto rect=[](const QRect &r){return QStringLiteral("%1,%2 %3x%4").arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height());};
+            QStringList parts{QStringLiteral("window=%1 page=%2 activeNav=%3").arg(rect(w.rect()),rect(w.objectQueryPage_->rect())).arg(activeObjectPage())};
+            for(auto *control:QList<QWidget*>{run,open,back,copy,close,rows,nav}){
+                const QRect mapped(control->mapToGlobal(QPoint(0,0))-w.objectQueryPage_->mapToGlobal(QPoint(0,0)),control->size());
+                parts<<QStringLiteral("%1 visible=%2 enabled=%3 pageRect=%4 visibleLocal=%5 parent=%6").arg(control->objectName()).arg(control->isVisible()).arg(control->isEnabled()).arg(rect(mapped),rect(control->visibleRegion().boundingRect()),control->parentWidget()->objectName());
+            }
+            for(auto *split:w.objectQueryPage_->findChildren<QSplitter*>())parts<<QStringLiteral("split=%1 rect=%2 sizes=%3").arg(split->objectName(),rect(split->rect()),QString::number(split->sizes().value(0))+","+QString::number(split->sizes().value(1)));
+            return parts.join("; ");
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(w.size(),QSize(1600,900),5000);QTRY_VERIFY2_WITH_TIMEOUT(allControls(),qPrintable(geometryDiagnostic()),5000);if(width==40)QVERIFY(captureCommonFixture(&w,"GD-095"));
+        w.resize(1100,650);QTRY_COMPARE_WITH_TIMEOUT(w.size(),QSize(1100,650),5000);
+        QTRY_VERIFY2_WITH_TIMEOUT(allControls(),qPrintable(geometryDiagnostic()),5000);if(width==40)QVERIFY(captureCommonFixture(&w,"GD-095-narrow-full-page"));
         open->click();QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&w.objectQueryResultCurrent(),30000);QCOMPARE(oid->text(),tree);QVERIFY(rows->rowCount()==1&&rows->item(0,0)->text()=="focus.txt"&&rows->item(0,1)->text().contains(blob)&&back->isEnabled());back->click();QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&w.objectQueryResultCurrent(),30000);QCOMPARE(oid->text(),head);
         oid->setText(blob);size->setChecked(true);QVERIFY(rows->rowCount()==0&&!copy->isEnabled()&&run->isEnabled());run->click();QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&w.objectQueryResultCurrent(),30000);QVERIFY(rows->rowCount()==0&&summary->text().contains("blob")&&summary->text().contains(QString::fromLatin1(nativeSize)));
         oid->setText(QString(width,QChar('f')));run->click();QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&!w.objectQueryPending_,30000);QVERIFY(!w.objectQueryResultCurrent()&&rows->rowCount()==0&&!copy->isEnabled()&&summary->text()==QStringLiteral("查询未完成"));
@@ -6208,7 +6228,13 @@ private slots:
     void branchSelectionActualOccupiedDetailNoSwitch(){
         QFETCH(QString,format);const auto base=read(".git/refs/heads/main"),index=read(".git/index"),head=read(".git/HEAD"),work=read("focus.txt");
         QVERIFY(git({"-c","core.logAllRefUpdates=false","branch","other"}));
-        const auto linked=temp_.filePath("selected occupied worktree");QVERIFY(git({"worktree","add","-q",linked,"other"}));
+        // QTemporaryDir is owned by the test object, not each data row:
+        // SHA1 must not leave a linked destination reused by SHA256.
+        const auto linked=temp_.filePath(QStringLiteral("selected occupied worktree %1").arg(fixture_));
+        const QFileInfo linkedBefore(linked);QVERIFY(!linkedBefore.exists()&&!linkedBefore.isSymLink());
+        QProcess linkedAdd;linkedAdd.setProcessEnvironment(fixtureGitEnvironment());linkedAdd.setWorkingDirectory(root_);linkedAdd.setStandardInputFile(QProcess::nullDevice());
+        linkedAdd.start(git_,{"-c","core.autocrlf=false","-c","commit.gpgsign=false","-c","user.name=Fixture","-c","user.email=test@example.invalid","-c","maintenance.auto=false","-c","gc.auto=0","worktree","add","-q",linked,"other"});
+        QVERIFY(fixtureNativeSucceeded(linkedAdd));QVERIFY(QFileInfo(linked).isDir());
         QVERIFY(git({"update-ref","refs/remotes/origin/other",QString::fromLatin1(base.trimmed())}));QVERIFY(git({"config","remote.origin.fetch","+refs/heads/*:refs/remotes/origin/*"}));
         QVERIFY(git({"config","branch.other.remote","origin"}));QVERIFY(git({"config","branch.other.merge","refs/heads/other"}));
         MainWindow w;w.show();w.gitPath_=git_;w.pendingOpen_=root_;w.core_.start();QTRY_VERIFY_WITH_TIMEOUT(w.hasRepo_&&!w.active_,30000);QCOMPARE(QString::fromStdString(w.repo_.object_format()),format);

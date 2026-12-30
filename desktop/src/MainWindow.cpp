@@ -3159,15 +3159,26 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                     if(dlg.exec()==QDialog::Accepted&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==q.tree_id()&&pages_->currentWidget()==historyPage_){
                         gitdock::v1::Request req;auto *next=req.mutable_object_inspect();next->set_tree_id(q.tree_id());next->set_oid(oid);queue({Kind::ObjectInspect,std::move(req)});
                     }
-                }else if(v.status()=="blocked_special_or_conflict"){showPrivateExportBlocked(v);}else{if(!exactPrivateExportOutput(v,repo_.object_format()=="sha256"?64u:40u)){offline(tr("私有导出回读证据不一致"));return;}QDialog dlg(this);dlg.setWindowTitle(tr("临时副本结果"));auto *l=column(&dlg);
+                }else if(v.status()=="blocked_special_or_conflict"){showPrivateExportBlocked(v);}else{if(!exactPrivateExportOutput(v,repo_.object_format()=="sha256"?64u:40u)){offline(tr("私有导出回读证据不一致"));return;}QDialog dlg(this);dlg.setWindowTitle(tr("临时副本结果"));dlg.setMinimumSize(560,440);dlg.resize(880,620);auto *l=column(&dlg,14);l->setSpacing(8);l->addWidget(label(v.selection().mode()=="blob"?tr("对象检查 / GD-105 · 私有临时提取"):tr("索引检查 · 私有临时导出"),"section"));
                 const QString stateText=v.status()=="private_exported"?tr("已创建私有临时副本并逐项回读核验"):v.status()=="blocked_special_or_conflict"?tr("存在未合并或特殊条目，已停止"):tr("没有可导出条目");
                 auto *state=label(tr("状态：%1；临时副本关闭仓库后清理").arg(stateText));state->setObjectName("privateExportStatus");l->addWidget(state);
-                auto *path=new QLineEdit(qs(v.output_path()));path->setObjectName("privateExportPath");path->setReadOnly(true);l->addWidget(path);
-                auto *list=new QListWidget;list->setObjectName("privateExportRows");for(const auto &row:v.rows()){auto *item=new QListWidgetItem(qs(row.display_path())+tr(" · %1 字节 · 已回读").arg(qulonglong(row.size())));item->setToolTip(tr("完整对象：%1\nSHA-256：%2").arg(qs(row.oid()),qs(row.sha256())));list->addItem(item);}for(const auto &conflict:v.conflicts())list->addItem(tr("阻止：%1").arg(qs(conflict)));l->addWidget(list);
-                auto *copy=button(tr("复制临时路径"));copy->setEnabled(!v.output_path().empty());l->addWidget(copy);connect(copy,&QPushButton::clicked,&dlg,[&v]{QApplication::clipboard()->setText(qs(v.output_path()));});
+                l->addWidget(label(tr("实际私有临时路径")));
+                auto *path=new QLineEdit(qs(v.output_path()));path->setObjectName("privateExportPath");path->setReadOnly(true);path->setToolTip(path->text());path->setAccessibleName(tr("完整私有临时路径（可选择复制）"));l->addWidget(path);
+                l->addWidget(label(tr("实际回读成员"),"section"));auto *list=new QListWidget;list->setObjectName("privateExportRows");list->setTextElideMode(Qt::ElideNone);list->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);list->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+                for(const auto &row:v.rows()){
+                    auto *item=new QListWidgetItem(qs(row.display_path())+tr(" · %1 字节 · 已回读").arg(qulonglong(row.size())));
+                    const auto proof=tr("成员：%1\n对象类型：blob\n完整对象：%2\nSHA-256：%3\n实际大小：%4 字节 · 已回读核验").arg(qs(row.display_path()),qs(row.oid()),qs(row.sha256())).arg(qulonglong(row.size()));
+                    item->setToolTip(proof);item->setData(Qt::AccessibleTextRole,proof);list->addItem(item);
+                }
+                for(const auto &conflict:v.conflicts()){auto *item=new QListWidgetItem(tr("阻止：%1").arg(qs(conflict)));item->setToolTip(item->text());list->addItem(item);}l->addWidget(list,1);
+                l->addWidget(label(tr("所选成员 · 完整回读证据（可选择复制）")));
+                auto *selected=new QPlainTextEdit;selected->setObjectName("privateExportSelectedEvidence");selected->setReadOnly(true);selected->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);selected->setAccessibleName(tr("所选完整成员和回读摘要"));selected->setMinimumHeight(selected->fontMetrics().lineSpacing()*5+16);selected->setMaximumHeight(selected->fontMetrics().lineSpacing()*8+20);l->addWidget(selected);
+                connect(list,&QListWidget::currentItemChanged,&dlg,[selected](QListWidgetItem *current,QListWidgetItem *){selected->setPlainText(current?current->toolTip():QString());selected->setToolTip(selected->toPlainText());});if(list->count())list->setCurrentRow(0);
+                auto *actions=new QHBoxLayout;actions->addStretch();l->addLayout(actions);
+                auto *copy=button(tr("复制临时路径"));copy->setObjectName("privateExportCopyPath");copy->setEnabled(!v.output_path().empty());actions->addWidget(copy);connect(copy,&QPushButton::clicked,&dlg,[&v]{QApplication::clipboard()->setText(qs(v.output_path()));});
                 bool another=false;const auto gen=generation_;
-                if(v.selection().mode()=="blob"&&v.private_output_verified()){auto *fresh=button(tr("重新选择并创建另一份独立临时副本"));fresh->setObjectName("privateExtractNewLocation");l->addWidget(fresh);connect(fresh,&QPushButton::clicked,&dlg,[&]{another=true;dlg.accept();});}
-                auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::accept);
+                auto *close=button(tr("关闭"));actions->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::accept);
+                if(v.selection().mode()=="blob"&&v.private_output_verified()){auto *fresh=button(tr("重新选择并创建另一份独立临时副本"),true);fresh->setObjectName("privateExtractNewLocation");actions->addWidget(fresh);connect(fresh,&QPushButton::clicked,&dlg,[&]{another=true;dlg.accept();});}
                 dlg.exec();if(another&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==v.selection().tree_id()&&pages_->currentWidget()==historyPage_){
                     if(auto *action=findChild<QPushButton*>("blobExtractButton"))action->click();
                 }
@@ -3198,9 +3209,14 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             }
             if(!exact){offline(tr("私有树响应与请求不一致，请重新打开仓库。"));return;}
             if(pages_->currentWidget()==historyPage_){
-                const auto gen=generation_;QDialog dlg(this);dlg.setWindowTitle(tr("构建目录树结果"));auto *l=column(&dlg);
-                auto *id=new QLineEdit(qs(v.tree_oid()));id->setObjectName("treeConstructOid");id->setReadOnly(true);l->addWidget(id);
-                auto *list=new QListWidget;list->setObjectName("treeConstructRows");
+                const auto gen=generation_;QDialog dlg(this);dlg.setWindowTitle(tr("构建目录树结果"));dlg.setMinimumSize(560,440);dlg.resize(880,590);auto *l=column(&dlg,14);l->setSpacing(8);
+                l->addWidget(label(tr("对象检查 / GD-102 · 构建目录树"),"section"));
+                auto *status=label(blocked?tr("严格校验未通过；未生成树。请修正所列清单行后重新核对。"):tr("已在私有对象库构建并独立核对标识及成员；未发布到实际仓库。"),"info");
+                status->setObjectName("treeConstructStatus");l->addWidget(status);
+                l->addWidget(label(tr("构建结果 · 完整树标识")));
+                auto *id=new QLineEdit(qs(v.tree_oid()));id->setObjectName("treeConstructOid");id->setReadOnly(true);id->setToolTip(id->text());id->setAccessibleName(tr("完整树标识（仅私有核验）"));id->setPlaceholderText(tr("未生成树"));l->addWidget(id);
+                l->addWidget(label(blocked?tr("需要修正的实际清单行"):tr("已核验树成员"),"section"));
+                auto *list=new QListWidget;list->setObjectName("treeConstructRows");list->setTextElideMode(Qt::ElideNone);list->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);list->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
                 if(blocked){for(const auto &issue:v.issues()){
                     const auto reason=issue.reason();QString why;
                     if(reason=="type_mismatch")why=tr("类型不符：需要 %1，实际 %2").arg(qs(issue.expected_type()),qs(issue.actual_type()));
@@ -3210,8 +3226,14 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                     else why=tr("重复或大小写冲突的名称");
                     list->addItem(tr("非空清单第 %1 行：%2").arg(issue.row()).arg(why));
                 }}else for(const auto &row:v.members())list->addItem(qs(row.name())+" "+QString::number(row.mode(),8)+" "+qs(row.oid()));
-                l->addWidget(list);l->addWidget(label(blocked?tr("严格校验未通过；未生成树。请修正所列清单行后重新核对。"):tr("已在私有对象库构建并独立核对标识及成员；未发布到实际仓库。")));
-                auto *copy=button(tr("复制完整树标识"));copy->setObjectName("treeConstructCopy");copy->setEnabled(!blocked);l->addWidget(copy);connect(copy,&QPushButton::clicked,&dlg,&QDialog::accept);auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
+                for(int i=0;i<list->count();++i){auto *item=list->item(i);item->setToolTip(item->text());item->setData(Qt::AccessibleTextRole,item->text());}
+                l->addWidget(list,1);
+                l->addWidget(label(tr("所选清单行 · 完整内容（可选择复制）")));
+                auto *selected=new QPlainTextEdit;selected->setObjectName("treeConstructSelectedRow");selected->setReadOnly(true);selected->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);selected->setAccessibleName(tr("所选完整清单行"));selected->setFixedHeight(selected->fontMetrics().lineSpacing()*3+16);l->addWidget(selected);
+                connect(list,&QListWidget::currentItemChanged,&dlg,[selected](QListWidgetItem *current,QListWidgetItem *){selected->setPlainText(current?current->text():QString());selected->setToolTip(selected->toPlainText());});if(list->count())list->setCurrentRow(0);
+                auto *actions=new QHBoxLayout;actions->addStretch();l->addLayout(actions);
+                auto *close=button(tr("关闭"));actions->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
+                auto *copy=button(tr("复制完整树标识"),true);copy->setObjectName("treeConstructCopy");copy->setEnabled(!blocked);actions->addWidget(copy);connect(copy,&QPushButton::clicked,&dlg,&QDialog::accept);
                 if(dlg.exec()==QDialog::Accepted&&!blocked&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_)QApplication::clipboard()->setText(qs(v.tree_oid()));
             }
         }
@@ -7504,7 +7526,7 @@ void MainWindow::showLocalCollaboration(const gitdock::v1::CollaborationLocalRes
             v.committed_filter()=="unspecified"?tr("未指定"):v.committed_filter()=="unset"?tr("明确取消"):
             v.committed_filter()=="set"?tr("已设置但不是 LFS 值"):v.committed_filter()=="other_hidden"?tr("其他值（已隐藏）"):tr("未能核对");
         l->addWidget(label(tr("LFS 目录列出：%1\n指针 SHA256：%2\n指针大小：%3\n本地对象：%4（仅大小元数据，不读取负载）。未下载。\n固定提交 filter 属性：%5")
-            .arg(v.lfs_catalog_listed()?tr("是"):tr("未列出"),qs(v.pointer_hash())).arg(qulonglong(v.pointer_size())).arg(qs(v.local_object_state())).arg(attribute)));
+            .arg(!v.lfs_catalog_known()?tr("未能核对（未知）"):v.lfs_catalog_listed()?tr("是"):tr("未列出"),qs(v.pointer_hash())).arg(qulonglong(v.pointer_size())).arg(qs(v.local_object_state())).arg(attribute)));
     }
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);d.exec();
 }

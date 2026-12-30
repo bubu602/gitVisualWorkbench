@@ -145,7 +145,7 @@ impl Git{
         let args=args.iter().map(|s|s.to_string()).collect::<Vec<_>>();
         let mut command=self.command(Some(dir),&args);command.env("GIT_DIR",crate::history_index::git_path(dir)?);
         let (mut child,mut isolation)=process_isolation::spawn(command).await.map_err(|_|failed())?;
-        let pid=child.id().ok_or_else(failed)?;
+        let observation=isolation.resource_observation(&child).map_err(|_|failure(ErrorCode::ResourceLimit,"无法核验隔离 Git 进程资源观察"))?;
         let stdout=child.stdout.take().ok_or_else(failed)?;let stderr=child.stderr.take().ok_or_else(failed)?;
         let outcome=tokio::select!{
             biased;
@@ -154,7 +154,7 @@ impl Git{
                 let(out,err,status)=tokio::try_join!(collect(stdout,32768),collect(stderr,65536),async{isolation.wait(&mut child).await.map_err(|_|failed())})?;
                 let mut data=out;data.push(b'\n');data.extend(err);Ok((status.code(),data))
             })=>done.unwrap_or_else(|_|Err(failure(ErrorCode::Timeout,"引用校验超时"))),
-            checked=history_index::watch_resources(pid,None,true)=>checked
+            checked=history_index::watch_resources(observation,None,true)=>checked
         };
         if outcome.is_err(){let _=isolation.stop();let _=child.start_kill();let _=child.wait().await;}outcome
     }

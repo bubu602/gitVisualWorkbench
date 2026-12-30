@@ -24,6 +24,13 @@ CONTEXT_SCHEMA="gitdock-windows-unsigned-candidate-artifact-v1"
 REPORT_SCHEMA="gitdock-windows-unsigned-package-inspection-v1"
 VERSION=re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 RUN=re.compile(r"[1-9][0-9]*\Z")
+# Independently read from the exact pinned official NSIS 3.13 ZIP
+# (ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8).
+# Only the unicode x86 installer plugin; this is not installed app payload.
+INSTALL_OPTIONS_MEMBER="$PLUGINSDIR/InstallOptions.dll"
+INSTALL_OPTIONS_BYTES=15872
+INSTALL_OPTIONS_SHA256="a778d3d9855d5c28a0ffcbc7d21c33a99beef4bf9587a7d7a65c65745801a29c"
+INSTALL_OPTIONS_FIELDS={"Path","Size","Packed Size","Attributes","Method","Offset","Solid","Modified"}
 
 
 def require(condition,code):
@@ -102,7 +109,7 @@ def unknown_member_observation(name,fields,files):
     # known metadata names can be reported literally, while other names are
     # represented by a hash and their role relative to the independent manifest.
     canonical_name=name.removeprefix("$INSTDIR/")
-    known={"[NSIS].nsi","$INSTDIR","$PLUGINSDIR","Uninstall.exe","$INSTDIR/Uninstall.exe"}
+    known={"[NSIS].nsi","$INSTDIR","$PLUGINSDIR","Uninstall.exe","$INSTDIR/Uninstall.exe",INSTALL_OPTIONS_MEMBER}
     role=("known_metadata" if name in known else
           "manifest_payload" if canonical_name in files else
           "plugin_member" if name.startswith("$PLUGINSDIR/") else "unrecognized")
@@ -124,6 +131,20 @@ def unknown_member_observation(name,fields,files):
             "attributes_kind":("absent" if "Attributes" not in fields else
                                "empty" if fields["Attributes"]=="" else
                                "directory_prefix" if fields["Attributes"].startswith("D") else "other")}
+
+
+def install_options_blank_size(name,fields):
+    # Exact CI71 observed technical listing shape: no folder field, empty
+    # Size and Attributes, decimal Packed Size, and precisely these fields.
+    # Do not treat packed size as an unpacked size. Mark only this literal
+    # member for actual independent extraction/official digest verification.
+    packed=fields.get("Packed Size","")
+    return (name==INSTALL_OPTIONS_MEMBER and set(fields)==INSTALL_OPTIONS_FIELDS and
+            fields["Size"]=="" and fields["Attributes"]=="" and
+            packed.isascii() and packed.isdecimal() and len(packed)<=10 and
+            0<int(packed)<=pilot.MAX_BYTES and
+            all(len(fields[k])<=128 and all(0x20<=ord(c)<0x7f for c in fields[k])
+                for k in ("Method","Offset","Solid","Modified")))
 
 
 def archive_listing(text,report=None,files=()):
@@ -152,7 +173,8 @@ def archive_listing(text,report=None,files=()):
               or name=="$INSTDIR" or name=="$PLUGINSDIR")
         require(safe,"unsafe_nsis_member_name")
         directory=fields.get("Folder")=="+" or fields.get("Attributes","").startswith("D")
-        if not (directory or fields.get("Size","").isdigit()):
+        exact_plugin=install_options_blank_size(name,fields)
+        if not (directory or fields.get("Size","").isdigit() or exact_plugin):
             if report is not None:
                 report["nsis_listing_observation"]={
                     "listing_sha256":hashlib.sha256(text.encode("utf-8")).hexdigest(),
@@ -160,6 +182,12 @@ def archive_listing(text,report=None,files=()):
                     "first_unknown_member":unknown_member_observation(name,fields,files)}
             raise pilot.Refusal("unknown_nsis_member_kind")
         entries[name]={"raw":raw,"directory":directory}
+        if exact_plugin:
+            entries[name]["verify_install_options"]=True
+            if report is not None:
+                # A listing match is provisional, never an accepted plugin.
+                report["install_options_observation"]={"path":INSTALL_OPTIONS_MEMBER,
+                    "listing_shape_matched":True,"official_bytes_verified":False}
         require(len(entries)<=pilot.MAX_FILES+128,"nsis_archive_member_bound")
     require(bool(entries),"empty_nsis_archive")
     return entries
@@ -200,6 +228,22 @@ def bounded_command(command,cwd):
     return result.stdout.decode("utf-8",errors="strict")
 
 
+def verify_install_options(root):
+    root=pilot.canonical(root,True)
+    first=pilot.snapshot(root)
+    require(set(first)=={".","$PLUGINSDIR",INSTALL_OPTIONS_MEMBER} and
+            first["."][0]=="dir" and first["$PLUGINSDIR"][0]=="dir" and
+            first[INSTALL_OPTIONS_MEMBER][0]=="file","unexpected_install_options_extraction")
+    plugin=pilot.canonical(root/INSTALL_OPTIONS_MEMBER)
+    require(plugin.stat().st_size==INSTALL_OPTIONS_BYTES and
+            first[INSTALL_OPTIONS_MEMBER][2]==INSTALL_OPTIONS_SHA256 and
+            pilot.pe_machine(plugin)==0x14c and pilot.snapshot(root)==first,
+            "official_install_options_bytes_mismatch")
+    return {"path":INSTALL_OPTIONS_MEMBER,"listing_shape_matched":True,
+            "official_bytes_verified":True,"size":INSTALL_OPTIONS_BYTES,
+            "sha256":INSTALL_OPTIONS_SHA256,"pe_machine":"x86"}
+
+
 def inspect(args,report):
     require(os.name=="nt" and pilot.COMMIT.fullmatch(args.candidate) and
             RUN.fullmatch(args.run_id) and RUN.fullmatch(args.run_attempt),"native_inspection_context_invalid")
@@ -226,7 +270,17 @@ def inspect(args,report):
     temp=Path(tempfile.mkdtemp(prefix="gitdock-nsis-review-"))
     extracted=temp/"payload";extracted.mkdir()
     text=bounded_command([seven,"l","-slt","-sccUTF-8","--",package],temp)
-    prefix,members=select_archive_payload(archive_listing(text,report,data["files"]),data["files"])
+    entries=archive_listing(text,report,data["files"])
+    prefix,members=select_archive_payload(entries,data["files"])
+    if entries.get(INSTALL_OPTIONS_MEMBER,{}).get("verify_install_options"):
+        # Unpacked size was absent from the listing. Extract only the exact
+        # independently pinned literal plugin into a separate fresh directory.
+        # Never execute it and never include it in the app payload closure.
+        plugin_root=temp/"installer-plugin";plugin_root.mkdir()
+        plugin_list=temp/"known-plugin.txt"
+        plugin_list.write_text(entries[INSTALL_OPTIONS_MEMBER]["raw"]+"\n",encoding="utf-8")
+        bounded_command([seven,"x","-y","-spd","-scsUTF-8","-sccUTF-8","-o"+str(plugin_root),package,"@"+str(plugin_list)],temp)
+        report["install_options_observation"]=verify_install_options(plugin_root)
     # Extract ONLY exact reviewed payload members. No installer invocation,
     # no arbitrary archive paths, wildcard expansion, or metadata extraction.
     selection=temp/"members.txt"
