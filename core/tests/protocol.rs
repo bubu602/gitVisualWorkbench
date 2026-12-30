@@ -52,9 +52,13 @@ mod amend_draft;
 
 #[path = "protocol/rebase_draft.rs"]
 mod rebase_draft;
+#[path = "protocol/native_history_preview.rs"]
+mod native_history_preview;
 
 #[path = "protocol/unstage.rs"]
 mod unstage;
+#[path="protocol/ordinary_stage.rs"]
+mod ordinary_stage;
 #[path = "protocol/ordinary_raw.rs"]
 mod ordinary_raw;
 #[path = "protocol/workspace.rs"]
@@ -62,6 +66,8 @@ mod workspace;
 
 #[path = "protocol/ordinary_file.rs"]
 mod ordinary_file;
+#[path = "protocol/ordinary_untrack.rs"]
+mod ordinary_untrack;
 
 fn workspace_fixture(format: &str) -> TempDir {
     let dir = TempDir::new().unwrap();
@@ -2433,5 +2439,56 @@ fn durable_backup_new_only_raw_index_publication_and_independent_reopen(){
         std::fs::write(p.join("loose"),"external edit\n").unwrap();let before=snapshot(p);let stale=parent.join("stale.gda");
         assert!(matches!(c.call(Action::DurableBackupExport(DurableBackupExportQuery{destination_path:stale.to_str().unwrap().into(),..q})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         assert!(!stale.exists());assert_unchanged(&before,p);assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    }
+}
+
+#[cfg(target_os="linux")]
+#[test]
+fn durable_restore_new_directory_is_independent_no_overwrite_and_rejects_changed_lease(){
+    use gitdock_core::pb::{ResetRehearsalQuery,DurableBackupExportQuery,DurableRestoreTargetQuery,BackupInspectQuery};
+    use std::os::unix::fs::PermissionsExt;
+    for format in ["sha1","sha256"]{
+        let r=workspace_fixture(format);let p=r.path();
+        std::fs::write(p.join("focus.txt"),"target\n").unwrap();git(p,&["add","focus.txt"]);git(p,&["commit","-qm","target"]);let target=oid(p);
+        std::fs::write(p.join("focus.txt"),"head\n").unwrap();git(p,&["commit","-qam","head"]);let head=oid(p);
+        std::fs::write(p.join("focus.txt"),"staged\n").unwrap();git(p,&["add","focus.txt"]);std::fs::write(p.join("focus.txt"),"live\n").unwrap();std::fs::write(p.join("loose"),"untracked\n").unwrap();
+        let original_index=std::fs::read(p.join(".git/index")).unwrap();let original=snapshot(p);
+        let backups=tempfile::tempdir().unwrap();let archive_path=backups.path().canonicalize().unwrap().join("restore.gda");
+        let targets=tempfile::tempdir().unwrap();let parent=targets.path().canonicalize().unwrap();let final_path=parent.join("restored");
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
+        let cap=ResetRehearsalQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),target_oid:target.clone(),..Default::default()};
+        let Reply::ResetRehearsal(v)=c.call(Action::ResetRehearsal(cap))else{panic!("capture")};
+        let Reply::DurableBackupExport(v)=c.call(Action::DurableBackupExport(DurableBackupExportQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),target_oid:target,expected_lease:v.lease,destination_path:archive_path.to_str().unwrap().into(),explicitly_selected:true}))else{panic!("export")};
+        assert_eq!(v.status,"published_verified");let archive_bytes=std::fs::read(&archive_path).unwrap();
+        let b=BackupInspectQuery{tree_id:repo.tree_id,archive_path:archive_path.to_str().unwrap().into(),explicitly_selected:true};
+        let Reply::BackupInspect(v)=c.call(Action::BackupInspect(b.clone()))else{panic!("inspect")};
+        let q=DurableRestoreTargetQuery{backup:Some(b.clone()),expected_manifest_digest:v.manifest_digest,target_parent:parent.to_str().unwrap().into(),target_leaf:"restored".into(),branch_name:"recovered".into(),explicitly_selected:true,..Default::default()};
+        assert!(matches!(c.call(Action::DurableRestoreTarget(DurableRestoreTargetQuery{explicitly_selected:false,..q.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::DurableRestoreTarget(DurableRestoreTargetQuery{branch_name:"main".into(),..q.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::DurableRestoreTarget(DurableRestoreTargetQuery{target_parent:p.to_str().unwrap().into(),..q.clone()})),Reply::Failure(_)));
+        let Reply::DurableRestoreTarget(pre)=c.call(Action::DurableRestoreTarget(q.clone()))else{panic!("ready")};
+        assert_eq!(pre.status,"ready");assert!(pre.logical_verified&&pre.raw_index_verified&&!pre.destination_created);assert!(!final_path.exists());
+        std::fs::create_dir(&final_path).unwrap();std::fs::write(final_path.join("sentinel"),b"external").unwrap();
+        assert!(matches!(c.call(Action::DurableRestoreTarget(DurableRestoreTargetQuery{execute:true,expected_lease:pre.lease.clone(),..q.clone()})),Reply::Failure(_)));
+        assert_eq!(std::fs::read(final_path.join("sentinel")).unwrap(),b"external");
+        // Only this disposable test removes its own generated competing fixture.
+        std::fs::remove_dir_all(&final_path).unwrap();
+        std::fs::write(parent.join("other"),b"parent changed").unwrap();
+        assert!(matches!(c.call(Action::DurableRestoreTarget(DurableRestoreTargetQuery{execute:true,expected_lease:pre.lease,..q.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert!(!final_path.exists());
+        let Reply::DurableRestoreTarget(pre)=c.call(Action::DurableRestoreTarget(q.clone()))else{panic!("new lease")};
+        let Reply::DurableRestoreTarget(done)=c.call(Action::DurableRestoreTarget(DurableRestoreTargetQuery{execute:true,expected_lease:pre.lease,..q.clone()}))else{panic!("actual restore")};
+        assert_eq!(done.status,"published_verified");assert!(done.destination_created&&done.destination_verified&&done.archive_unchanged);
+        assert_eq!(std::fs::metadata(&final_path).unwrap().permissions().mode()&0o777,0o700);
+        assert_eq!(String::from_utf8(git(&final_path,&["symbolic-ref","HEAD"])).unwrap().trim(),"refs/heads/recovered");
+        assert_eq!(oid(&final_path),head);assert_eq!(String::from_utf8(git(&final_path,&["rev-parse","refs/heads/main"])).unwrap().trim(),head);
+        assert_eq!(git(&final_path,&["show",":focus.txt"]),b"staged\n");assert_eq!(std::fs::read(final_path.join("focus.txt")).unwrap(),b"live\n");assert_eq!(std::fs::read(final_path.join("loose")).unwrap(),b"untracked\n");
+        assert_eq!(std::fs::read(final_path.join(".git/raw-index-archive")).unwrap(),original_index);assert!(!final_path.join(".git/objects/info/alternates").exists());
+        let destination_before=snapshot(&final_path);assert!(matches!(c.call(Action::DurableRestoreTarget(DurableRestoreTargetQuery{execute:true,expected_lease:done.lease,..q.clone()})),Reply::Failure(_)));assert_unchanged(&destination_before,&final_path);
+        assert_eq!(std::fs::read(&archive_path).unwrap(),archive_bytes);assert_unchanged(&original,p);
+        let q2=DurableRestoreTargetQuery{target_leaf:"archive-stale".into(),..q};
+        let Reply::DurableRestoreTarget(pre)=c.call(Action::DurableRestoreTarget(q2.clone()))else{panic!("archive lease")};
+        let saved=archive_path.with_file_name("original-retained.gda");std::fs::rename(&archive_path,&saved).unwrap();std::fs::write(&archive_path,&archive_bytes).unwrap();
+        assert!(matches!(c.call(Action::DurableRestoreTarget(DurableRestoreTargetQuery{execute:true,expected_lease:pre.lease,..q2})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(!parent.join("archive-stale").exists());assert_eq!(std::fs::read(saved).unwrap(),archive_bytes);assert_unchanged(&original,p);
     }
 }

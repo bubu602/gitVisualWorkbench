@@ -83,6 +83,9 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(set(smoke.V3_PARTIAL_REFERENCES), {"GD-001", "GD-002", "GD-010", "GD-013", "GD-017", "GD-017-B"})
         for key, sha in smoke.V3_PARTIAL_REFERENCES.items():
             self.assertEqual(design[key]["reference_sha256"], sha)
+        self.assertEqual(set(smoke.V3_PRIVATE_STAGE_REFERENCES), {"GD-219", "GD-219-A"})
+        for key, sha in smoke.V3_PRIVATE_STAGE_REFERENCES.items():
+            self.assertEqual(design[key]["reference_sha256"], sha)
 
     def test_module_accounting_covers_every_exact_identifier(self):
         report = progress.summarize(ROOT)
@@ -111,6 +114,75 @@ class ReleaseGateTests(unittest.TestCase):
             g.validate_artifact(self.root, {**entry, "sha256": "0" * 64}, set(), "observation")
         with self.assertRaisesRegex(g.GateError, "relative"):
             g.safe_file(self.root, str(p))
+
+    def native_evidence_fixture(self, platform):
+        # Synthetic validator-unit-test input only; never release evidence.
+        def artifact(name, payload):
+            p = self.root / name
+            p.write_bytes(payload if isinstance(payload, bytes) else g.canonical(payload))
+            return {"path": name, "sha256": g.file_sha(p)}
+        pkg = artifact("candidate.pkg", b"synthetic-package")
+        identity = {
+            "candidate": g.BASE, "platform": platform,
+            "run_id": "fixture-run", "job_id": "fixture-job",
+            "runner_id": "fixture-runner", "package_sha256": pkg["sha256"],
+        }
+        checks = {k: {"result": "pass", "observed": f"fixture {k}",
+                      "log": artifact(k + ".log", k.encode())}
+                  for k in g.NATIVE_CHECKS}
+        checks["signature"].update(scheme=g.SIGNATURE_SCHEMES[platform], signer="fixture-signer")
+        if platform == "linux-x64":
+            checks["signature"]["detached_signature"] = artifact("candidate.sig", b"fixture-sig")
+        if platform == "macos-arm64":
+            checks["signature"].update(notarized=True, staple_verified=True)
+        native = {**identity, "checks": checks}
+        review = {**identity, "result": "pass", "reviewer": "fixture-reviewer",
+                  "source_run_verified": True, "package_signature_verified": True}
+        run = {**identity, "native_installed": True, "package": pkg,
+               "native_report": artifact("native.json", native),
+               "independent_review": artifact("review.json", review)}
+        return run, native, review, artifact
+
+    def test_native_provenance_requires_exact_package_and_all_lifecycle_checks(self):
+        for platform in g.PLATFORMS:
+            run, report, _, artifact = self.native_evidence_fixture(platform)
+            with self.subTest(platform=platform):
+                identity = g.native_provenance(self.root, platform, run, g.BASE, set())
+                self.assertEqual(identity["package_sha256"], run["package_sha256"])
+                for key in ("package", "native_report", "independent_review"):
+                    omitted = dict(run)
+                    omitted.pop(key)
+                    with self.assertRaises(g.GateError):
+                        g.native_provenance(self.root, platform, omitted, g.BASE, set())
+                with self.assertRaisesRegex(g.GateError, "package hash"):
+                    g.native_provenance(self.root, platform, {**run, "package_sha256": "0" * 64},
+                                        g.BASE, set())
+                report["checks"].pop("uninstallation")
+                report_entry = artifact("native.json", report)
+                with self.assertRaisesRegex(g.GateError, "lifecycle checks incomplete"):
+                    g.native_provenance(self.root, platform, {**run, "native_report": report_entry},
+                                        g.BASE, set())
+
+    def test_native_provenance_rejects_unsigned_unreviewed_wrong_candidate_and_platform(self):
+        run, report, review, artifact = self.native_evidence_fixture("macos-arm64")
+        report["checks"]["signature"]["notarized"] = False
+        bad = artifact("native-bad.json", report)
+        with self.assertRaisesRegex(g.GateError, "notarized"):
+            g.native_provenance(self.root, "macos-arm64", {**run, "native_report": bad}, g.BASE, set())
+        review["package_signature_verified"] = False
+        bad = artifact("review-bad.json", review)
+        with self.assertRaisesRegex(g.GateError, "independent"):
+            g.native_provenance(self.root, "macos-arm64", {**run, "independent_review": bad}, g.BASE, set())
+        with self.assertRaisesRegex(g.GateError, "candidate"):
+            g.native_provenance(self.root, "macos-arm64", run, "0" * 64, set())
+        with self.assertRaisesRegex(g.GateError, "identity mismatch"):
+            g.native_provenance(self.root, "linux-x64", run, g.BASE, set())
+
+    def test_native_provenance_rejects_tampered_actual_package_bytes(self):
+        run, _, _, _ = self.native_evidence_fixture("windows-x64")
+        (self.root / "candidate.pkg").write_bytes(b"substituted bytes")
+        with self.assertRaisesRegex(g.GateError, "bad package hash"):
+            g.native_provenance(self.root, "windows-x64", run, g.BASE, set())
 
 
 if __name__ == "__main__":

@@ -1,17 +1,17 @@
 name: GitDock P0 build and tests
 on:
   push:
-    # Only an explicit push to ci/macos opts into the separate macOS regression.
-    branches: [main, ci/linux-fast, ci/native, ci/macos, ci/v3-native, ci/v3-macos]
+    # Only explicit CI branches or an all-native dispatch opt into macOS.
+    branches: [main, ci/linux-fast, ci/native, ci/macos, ci/v3-native, ci/v3-macos, ci/v3-all]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Windows and Linux build and acceptance, or Linux core feedback only'
+        description: 'Windows/Linux preview, all three native previews, or Linux core feedback only'
         type: choice
         default: native
-        options: [native, linux-fast]
+        options: [native, v3-all, linux-fast]
       fixture_commits:
         description: 'Synthetic history size for Windows and Linux acceptance'
         type: choice
@@ -104,11 +104,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Select hosts before expanding jobs. Automatic builds never queue a Mac.
-        os: ${{ fromJSON(github.event_name == 'push' && (github.ref == 'refs/heads/ci/macos' || github.ref == 'refs/heads/ci/v3-macos') && '["macos-15"]' || '["ubuntu-24.04","windows-2025"]') }}
+        # Select hosts before expanding jobs. Explicit V3 all-platform runs build one exact SHA on all three.
+        os: ${{ fromJSON((github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) && '["ubuntu-24.04","windows-2025","macos-15"]' || (github.event_name == 'push' && (github.ref == 'refs/heads/ci/macos' || github.ref == 'refs/heads/ci/v3-macos')) && '["macos-15"]' || '["ubuntu-24.04","windows-2025"]') }}
     runs-on: ${{ matrix.os }}
-    # Allow a cold Windows dependency build, but keep Linux/macOS bounded.
-    timeout-minutes: ${{ matrix.os == 'windows-2025' && 45 || 30 }}
+    # The V3 typed schema and full tests are much larger than the original preview.
+    # Bound cold native builds without cutting off actual validation prematurely.
+    timeout-minutes: ${{ matrix.os == 'windows-2025' && 75 || 60 }}
     steps:
       - name: Detect repository object format
         id: object_format
@@ -157,6 +158,8 @@ jobs:
           python tests/verify_object_preview.py
           python tests/verify_smoke_diagnostics.py
           python -m unittest discover -s tests -p test_acceptance_report.py
+          PYTHONPATH=tests python -m unittest test_v3_release_gate
+          python tools/v3_release_gate.py --check-ledger
           PYTHONPATH=tests python -m unittest test_package_smoke.ArtifactIdentityTest
           python tests/verify_worktree_attributes.py
           python tests/verify_worktree_raw_policy.py
@@ -230,7 +233,7 @@ jobs:
         shell: pwsh
         run: cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-gitdock-release -DVCPKG_HOST_TRIPLET=x64-windows-gitdock-release "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE/cmake/triplets" -DCMAKE_CONFIGURATION_TYPES=Release -DBUILD_TESTING=ON -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=ON -DGITDOCK_ENABLE_PREVIEW_PACKAGING=ON
       - name: Explicit isolated owned-workspace normal-binary transaction proof
-        if: runner.os == 'Linux' && github.ref == 'refs/heads/ci/v3-native'
+        if: runner.os == 'Linux' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
         shell: bash
         run: |
           set -euo pipefail
@@ -241,6 +244,11 @@ jobs:
           GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
             CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
             cargo test --locked --manifest-path core/Cargo.toml --test owned_first_runtime --test owned_remote_runtime \
+              --config 'profile.dev.package.sha2.opt-level=3' \
+              --config 'profile.dev.package.digest.opt-level=3'
+          GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
+            CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
+            cargo test --locked --manifest-path core/Cargo.toml --test protocol ordinary_untrack_ \
               --config 'profile.dev.package.sha2.opt-level=3' \
               --config 'profile.dev.package.digest.opt-level=3'
       - name: Build desktop and core
@@ -305,7 +313,8 @@ jobs:
     timeout-minutes: 20
     env:
       FIXTURE_COMMITS: ${{ matrix.fixture_commits }}
-      GITDOCK_V3_EVIDENCE_PROBE: ${{ github.ref == 'refs/heads/ci/v3-native' }}
+      GITDOCK_V3_EVIDENCE_PROBE: ${{ github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all') }}
+      GITDOCK_V3_PRIVATE_STAGE_PROBE: ${{ matrix.os == 'ubuntu-24.04' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
       EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
     steps:
       # Separate runner. No checkout, Qt SDK, Protobuf SDK, Rust, vcpkg or build toolchain setup.
@@ -340,14 +349,18 @@ jobs:
   installed-preview-macos:
     needs: test
     # One separate runner checks all three scales against the same DMG.
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/ci/macos' || github.ref == 'refs/heads/ci/v3-macos') && needs.test.result == 'success'
+    if: >-
+      always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped' &&
+      ((github.event_name == 'push' && (github.ref == 'refs/heads/ci/macos' || github.ref == 'refs/heads/ci/v3-macos' || github.ref == 'refs/heads/ci/v3-all')) ||
+      (github.event_name == 'workflow_dispatch' && (inputs.mode == 'v3-all' || github.ref == 'refs/heads/ci/v3-all')))
     name: installed-preview (macos-15)
     runs-on: macos-15
     # Allow three 20-minute scales plus download and report upload.
     timeout-minutes: 65
     env:
       EXPECTED_COMMIT: ${{ github.sha }}
-      GITDOCK_V3_EVIDENCE_PROBE: ${{ github.ref == 'refs/heads/ci/v3-macos' }}
+      MACOS_SCALES: ${{ github.event_name == 'workflow_dispatch' && inputs.fixture_commits != 'all' && inputs.fixture_commits || github.ref == 'refs/heads/ci/v3-all' && github.event_name == 'push' && '20000' || '20000 100000 1000000' }}
+      GITDOCK_V3_EVIDENCE_PROBE: ${{ github.ref == 'refs/heads/ci/v3-macos' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all') }}
     steps:
       # Separate runner. No checkout, Qt SDK, Protobuf SDK, Rust, vcpkg or build toolchain setup.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -365,7 +378,8 @@ jobs:
           import sys
           from pathlib import Path
 
-          selected = ("20000", "100000", "1000000")
+          selected = tuple(os.environ["MACOS_SCALES"].split())
+          assert selected and set(selected) <= {"20000", "100000", "1000000"}
           passed = []
           failed = []
           missing = []

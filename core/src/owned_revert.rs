@@ -30,10 +30,10 @@ fn inverse(n:&Native,s:&Source,i:&Image,c:&Cancel)->Result<Inverse>{
     if bytes.is_empty()||bytes.len()>MAX_TEXT||bytes.contains(&0)||std::str::from_utf8(&bytes).is_err(){return Err(unverified());}
     Ok(Inverse{old,parent,tree,blob,bytes})
 }
-fn prior_anchors(root:&Path,e:&Enrollment,c:&Cancel)->Result<(Vec<Store>,bc::Receipt)>{
+pub(super) fn prior_anchors(root:&Path,e:&Enrollment,c:&Cancel)->Result<(Vec<Store>,bc::Receipt)>{
     let (stage,_)=stage_anchor(root,e,c)?;let (born,r)=born_anchor(root,e,c)?;Ok((vec![stage,born],r))
 }
-fn revert_stage_anchor(root:&Path,e:&Enrollment,c:&Cancel)->Result<(Store,bs::Receipt)>{
+pub(super) fn revert_stage_anchor(root:&Path,e:&Enrollment,c:&Cancel)->Result<(Store,bs::Receipt)>{
     let rec=StageRecords::open(root,e,"revert-stage-enrollment")?;let v=root.join("revert-stage-vault");
     let store=Store::open(&v,&[&e.source.root],rec.registration).map_err(|_|unverified())?;
     let l=Ledger::open_private(&v.join("tasks.sqlite")).map_err(|_|unverified())?;

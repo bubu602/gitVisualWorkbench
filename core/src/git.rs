@@ -54,6 +54,7 @@ mod merge_preview;
 mod merge_strategy;
 mod local_inventory;
 mod ordinary_file_preflight;
+mod ordinary_untrack;
 mod repository_structure;
 mod commit_inventory;
 mod merge_conflict;
@@ -68,6 +69,7 @@ mod file_operations;
 mod commit_ignore;
 mod ignore_editor;
 mod undo_preflight;
+mod native_history_preview;
 mod patch_identity;
 mod history_stats;
 mod ref_signature;
@@ -115,6 +117,8 @@ pub struct Context {
     opened_identity:Option<[(u64,u64);3]>,
     ordinary_preflight:Option<Arc<ordinary_file_preflight::PlanSeal>>,
     ordinary_raw_plan:Option<Arc<ordinary_raw::RawPlan>>,
+    ordinary_stage_plan:Option<Arc<ordinary_raw::StagePlan>>,
+    ordinary_untrack:Option<Arc<std::sync::Mutex<ordinary_untrack::Session>>>,
     pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String,
     index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>>,
     unstage: Option<unstage::Cursor>,
@@ -122,6 +126,10 @@ pub struct Context {
     file_operation: Option<Arc<file_operations::FileLab>>,
     ignore_editor: Option<Arc<ignore_editor::Editor>>,
     rebase_plan: Option<Arc<crate::pb::RebasePlan>>,
+    live_remote: Option<Arc<config_overview::LiveRemotePrepared>>,
+    live_fetch: Option<Arc<config_overview::LiveFetchPrepared>>,
+    live_publication_offer: Option<Arc<config_overview::LivePublicationOffer>>,
+    live_publication_plan: Option<Arc<config_overview::LivePublicationPlan>>,
     merge_preview: Option<Arc<crate::pb::MergePreview>>,
     private_exports: Arc<std::sync::Mutex<Vec<cache_lease::Cache>>>,
 }
@@ -487,6 +495,7 @@ impl Git {
     pub async fn owned_upstream_recover(&self,q:crate::pb::OwnedUpstreamRecheck,cancel:Cancel)->Result<crate::pb::OwnedUpstreamStatus>{
         crate::owned_remote::Session::upstream_recover(self.exe.clone(),q,cancel).await
     }
+    pub async fn owned_fetch_profile(&self,q:crate::pb::OwnedFetchProfile,generation:u64,cancel:Cancel)->Result<(crate::pb::OwnedRemotePlan,crate::owned_remote::Session)>{crate::owned_remote::Session::prepare_profile(self.exe.clone(),q,generation,cancel).await}
     pub async fn owned_remote_plan(&self,q:crate::pb::OwnedRemotePrepare,generation:u64,cancel:Cancel)->Result<(crate::pb::OwnedRemotePlan,crate::owned_remote::Session)>{
         crate::owned_remote::Session::prepare(self.exe.clone(),q,generation,cancel).await
     }
@@ -574,7 +583,14 @@ impl Git {
         self.run_child_diagnostic(command,input,cancel,timeout,monitor,cache_dir,stdout_cap,false).await.map(|(code,out,_)|(code,out))
     }
     // Private integrity diagnostics classify bounded stderr without publishing raw messages.
-    async fn run_child_diagnostic(&self, mut command: Command, input: Option<Vec<u8>>, mut cancel: Cancel,
+    fn run_child_diagnostic<'a>(&'a self, command: Command, input: Option<Vec<u8>>, cancel: Cancel,
+        timeout: Duration, monitor: bool, cache_dir: Option<&'a Path>, stdout_cap: usize, allow_success_stderr:bool)
+        -> std::pin::Pin<Box<dyn std::future::Future<Output=Result<(Option<i32>,Vec<u8>,Vec<u8>)>> + Send + 'a>> {
+        // Keep native child, bounded stdio, cancellation and timeout state
+        // heap-owned, rather than nesting it in ordinary Open's worker stack.
+        Box::pin(self.run_child_diagnostic_inner(command,input,cancel,timeout,monitor,cache_dir,stdout_cap,allow_success_stderr))
+    }
+    async fn run_child_diagnostic_inner(&self, mut command: Command, input: Option<Vec<u8>>, mut cancel: Cancel,
         timeout: Duration, monitor: bool, cache_dir: Option<&Path>, stdout_cap: usize, allow_success_stderr:bool) -> Result<(Option<i32>, Vec<u8>,Vec<u8>)> {
         if *cancel.borrow() { return Err(canceled()); }
         if stdout_cap > PREVIEW_BLOB_LIMIT { return Err(limited()); }
@@ -693,7 +709,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,ordinary_preflight:None,ordinary_raw_plan:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,ordinary_preflight:None,ordinary_untrack:None,ordinary_raw_plan:None,ordinary_stage_plan:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None, private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

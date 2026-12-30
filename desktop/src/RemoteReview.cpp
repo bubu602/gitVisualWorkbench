@@ -1,6 +1,9 @@
 #include "MainWindow.h"
 #include <QDialog>
 #include <QComboBox>
+#include <QCheckBox>
+#include <QApplication>
+#include <QClipboard>
 #include <QLineEdit>
 #include <QHeaderView>
 #include <QLabel>
@@ -83,12 +86,21 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     auto *send=new QPushButton(tr("推送（尚未开放写入）"));send->setObjectName("pushReviewExecuteBlocked");send->setEnabled(false);push->addWidget(send);
     push->addWidget(plain(p.graph_known()&&p.behind()?tr("观测到本地上游存在本地没有的提交，目标若仍是该尖端，普通推送可能非快进被拒绝。"):tr("服务器尖端、保护规则、租约和认证状态未知；没有观察到实际服务器拒绝结果。")));
     push->addWidget(plain(tr("不会自动强推、使用租约、重放旧请求或把局部快照称为实际发布成功。独立推送 URL 与抓取 URL 可能不同。")));push->addStretch();
-    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *edit=new QPushButton(tr("编辑选中远端（草稿）"));actions->addWidget(edit);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
-    bool retry=false,editing=false;connect(edit,&QPushButton::clicked,&dialog,[&]{editing=true;dialog.accept();});connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *edit=new QPushButton(tr("编辑选中远端（草稿）"));actions->addWidget(edit);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *live=new QPushButton(tr("实时读取资格复核"));live->setObjectName("liveRemotePrepare");live->setEnabled(p.fetch_urls()==1&&p.include_count()==0&&!p.rewrite_rules_present());actions->addWidget(live);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
+    auto *publicationRecover=new QPushButton(tr("跟踪发布只读核验"));publicationRecover->setObjectName("liveFetchPublicationRecover");
+    publicationRecover->setEnabled(p.remote_name()=="owned"&&repo_.root().rfind("/tmp/gitdock-owned-remote-",0)==0);actions->addWidget(publicationRecover);
+    bool publicationReadback=false;connect(publicationRecover,&QPushButton::clicked,&dialog,[&]{publicationReadback=true;dialog.accept();});
+    bool retry=false,editing=false,liveRead=false;connect(live,&QPushButton::clicked,&dialog,[&]{liveRead=true;dialog.accept();});connect(edit,&QPushButton::clicked,&dialog,[&]{editing=true;dialog.accept();});connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     tabs->setCurrentIndex(qBound(0,remoteReviewTab_,tabs->count()-1));
     dialog.resize(1050,620);dialog.exec();
     remoteReviewTab_=tabs->currentIndex();
     if(editing&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openRemoteEndpointDraft(p.remote_name(),p.tree_id());
+    if(publicationReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openLiveFetchPublicationRecheck();
+    if(liveRead&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request r;auto *next=r.mutable_live_remote_prepare();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());
+        if(p.upstream_ref()=="refs/remotes/"+p.remote_name()+"/main")next->set_previously_observed_oid(p.observed_upstream_oid());
+        queue({Kind::LiveRemotePrepare,std::move(r)});
+    }
     if(retry&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request r;auto *next=r.mutable_remote_review();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());next->set_previously_observed_oid(p.observed_upstream_oid());queue({Kind::RemoteReview,std::move(r)});
     }
@@ -140,4 +152,106 @@ void MainWindow::showRemoteEndpointDraft(const gitdock::v1::RemoteEndpointDraft 
     v->addWidget(plain(tr("未展开 include %1 条；URL 重写规则：%2。不能推断继承或重写后目标。多值替换需逐项复核；此结果不是保存、连通或写入授权。")
         .arg(p.include_count()).arg(p.rewrite_rules_present()?tr("存在"):tr("直接配置未发现"))));
     auto *close=new QPushButton(tr("关闭（不保存）"));v->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.resize(690,360);dialog.exec();
+}
+
+
+void MainWindow::showLiveRemotePlan(const gitdock::v1::LiveRemotePlan &p,const gitdock::v1::LiveRemotePrepare &q){
+    const auto &id=p.workspace_id();if(p.challenge().size()!=32||id.size()!=16||id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")!=std::string::npos){
+        offline(tr("实时读取复核结果不一致。"));return;
+    }
+    const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(tr("实时读取 · 明确确认"));auto *layout=new QVBoxLayout(&dialog);
+    layout->addWidget(plain(tr("所选远端：%1\n仅已登记的应用自有本地接收器：%2。此次实际读取接收器的 HEAD/main 公告；不下载对象、不抓取、不推送、不改变引用/配置、不联网。HTTPS、SSH 与外部认证尚未开放。").arg(text(p.remote_name()),text(id))));
+    auto *consent=new QCheckBox(tr("明确同意读取上述选中接收器的实时引用"));consent->setObjectName("liveRemoteConsent");layout->addWidget(consent);
+    auto *row=new QHBoxLayout;layout->addLayout(row);auto *read=new QPushButton(tr("读取实时引用"));read->setObjectName("liveRemoteRead");read->setEnabled(false);read->setAutoDefault(false);row->addWidget(read);auto *cancel=new QPushButton(tr("取消"));cancel->setDefault(true);row->addWidget(cancel);
+    connect(consent,&QCheckBox::toggled,read,&QPushButton::setEnabled);connect(read,&QPushButton::clicked,&dialog,&QDialog::accept);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
+    dialog.resize(640,300);
+    if(dialog.exec()!=QDialog::Accepted||!consent->isChecked()||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=p.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request r;auto *next=r.mutable_live_remote_read();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());next->set_workspace_id(p.workspace_id());next->set_challenge(p.challenge());next->set_explicitly_consented(true);next->set_previously_observed_oid(q.previously_observed_oid());
+    queue({Kind::LiveRemoteRead,std::move(r)});
+}
+
+void MainWindow::showLiveRemoteObservation(const gitdock::v1::LiveRemoteObservation &p,const gitdock::v1::LiveRemoteRead &q){
+    const auto &oid=p.observed_main_oid();const auto len=repo_.object_format()=="sha256"?64u:40u;
+    bool valid=p.object_format()==repo_.object_format()&&p.source_config_unchanged()&&!p.network_used()&&p.observed_head_oid()==oid&&
+     (p.receiver_empty()?oid.empty():oid.size()==len&&oid.find_first_not_of("0123456789abcdef")==std::string::npos&&oid.find_first_not_of('0')!=std::string::npos)&&
+     p.snapshot_changed()==(!q.previously_observed_oid().empty()&&q.previously_observed_oid()!=oid);
+    valid&=p.fetch_challenge().empty()?p.local_head_oid().empty():p.fetch_challenge().size()==32&&!p.receiver_empty()&&p.local_head_oid()==repo_.head_oid()&&p.local_head_oid().size()==len;
+    if(!valid){offline(tr("实时远端引用结果不一致。"));return;}
+    const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(tr("已观察接收器实时引用"));auto *layout=new QVBoxLayout(&dialog);
+    auto *status=plain(tr("接收器：%1 · %2\n%3\n%4\n直接源配置未改变；未抓取、未更新本地引用、未联网。外部服务器及认证状态未知。")
+        .arg(text(p.remote_name()),text(p.workspace_id()),p.receiver_empty()?tr("接收器实际尚无 main 提交。"):tr("HEAD → refs/heads/main\n当前尖端：%1").arg(text(oid)),p.snapshot_changed()?tr("与之前核对的尖端不同；请重新复核。"):tr("本次实际观察不保证将来尖端。")));
+    status->setObjectName("liveRemoteStatus");status->setTextInteractionFlags(Qt::TextSelectableByMouse);layout->addWidget(status);
+    auto *row=new QHBoxLayout;layout->addLayout(row);auto *again=new QPushButton(tr("重新生成读取复核"));again->setObjectName("liveRemoteAgain");row->addWidget(again);auto *close=new QPushButton(tr("关闭"));close->setDefault(true);row->addWidget(close);bool retry=false;
+    bool preview=false;
+    auto *previewButton=new QPushButton(tr("私有抓取预核验"));previewButton->setObjectName("liveFetchPreview");previewButton->setEnabled(false);row->insertWidget(1,previewButton);
+    auto *consent=new QCheckBox(tr("独立同意将实际远端对象传入一次性私有接收器，仅比较固定提交，不写当前仓库"));consent->setObjectName("liveFetchConsent");consent->setEnabled(p.fetch_challenge().size()==32);layout->insertWidget(layout->count()-1,consent);
+    connect(consent,&QCheckBox::toggled,&dialog,[&](bool checked){previewButton->setEnabled(checked&&p.fetch_challenge().size()==32);});
+    connect(previewButton,&QPushButton::clicked,&dialog,[&]{if(consent->isChecked()){preview=true;dialog.accept();}});
+    connect(again,&QPushButton::clicked,&dialog,[&]{retry=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(780,400);dialog.exec();
+    if(preview&&consent->isChecked()&&p.fetch_challenge().size()==32&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request r;auto *next=r.mutable_live_fetch_preview();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());next->set_workspace_id(p.workspace_id());next->set_challenge(p.fetch_challenge());next->set_explicitly_consented(true);next->set_reviewed_remote_oid(p.observed_main_oid());next->set_reviewed_local_oid(p.local_head_oid());queue({Kind::LiveFetchPreview,std::move(r)});
+    }
+    if(retry&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request r;auto *next=r.mutable_live_remote_prepare();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());next->set_previously_observed_oid(p.observed_main_oid());queue({Kind::LiveRemotePrepare,std::move(r)});
+    }
+}
+
+
+void MainWindow::showLiveFetchObservation(const gitdock::v1::LiveFetchObservation &p,const gitdock::v1::LiveFetchPreview &q){
+    const auto len=repo_.object_format()=="sha256"?64u:40u;
+    auto oid=[&](const std::string &s){return s.size()==len&&s.find_first_not_of("0123456789abcdef")==std::string::npos&&s.find_first_not_of('0')!=std::string::npos;};
+    const bool valid=(p.publication_challenge().empty()||p.publication_challenge().size()==32&&p.local_oid()==p.remote_oid()&&p.remote_name()=="owned")&&p.object_format()==repo_.object_format()&&p.local_oid()==q.reviewed_local_oid()&&p.remote_oid()==q.reviewed_remote_oid()&&p.local_oid()==repo_.head_oid()&&oid(p.local_oid())&&oid(p.remote_oid())&&oid(p.local_tree_oid())&&oid(p.remote_tree_oid())&&
+      !p.local_author().empty()&&!p.remote_author().empty()&&p.local_author().size()<=256&&p.remote_author().size()<=256&&p.pack_bytes()>0&&p.pack_bytes()<=4*1024*1024&&
+      p.private_receiver_verified()&&p.source_config_unchanged()&&p.source_head_unchanged()&&!p.network_used()&&p.added()+p.modified()+p.unchanged()<=2000&&p.removed()+p.modified()+p.unchanged()<=2000&&
+      (p.local_tree_oid()!=p.remote_tree_oid()||(p.added()==0&&p.removed()==0&&p.modified()==0));
+    if(!valid){offline(tr("独立抓取预核验结果不一致。"));return;}
+    QDialog dialog(this);dialog.setWindowTitle(tr("实际私有抓取预核验"));auto *v=new QVBoxLayout(&dialog);
+    auto *status=plain(tr("已将实际 Git pack（%1 字节）传入并核验一次性私有接收器。当前仓库未抓取、未写对象/引用/工作区。\n本地提交：%2\n远端提交：%3\n本地作者：%4；远端作者：%5；身份%6\n树比较：新增 %7，删除 %8，修改 %9，未变 %10。仅比较固定提交树，不推断祖先/合并关系。")
+     .arg(p.pack_bytes()).arg(text(p.local_oid()),text(p.remote_oid()),text(p.local_author()),text(p.remote_author()),p.author_same()?tr("相同"):tr("不同")).arg(p.added()).arg(p.removed()).arg(p.modified()).arg(p.unchanged()));
+    status->setObjectName("liveFetchStatus");status->setTextInteractionFlags(Qt::TextSelectableByMouse);v->addWidget(status);
+    v->addWidget(plain(tr("未联网，私有接收器已释放。远端重新变化须重新读取；此结果不代表实际仓库已更新。")));
+    auto *review=new QPushButton(tr("复核固定本地跟踪发布及持久备份"));review->setObjectName("liveFetchPublishPrepare");review->setEnabled(p.publication_challenge().size()==32);v->addWidget(review);
+    auto *close=new QPushButton(tr("关闭"));close->setDefault(true);v->addWidget(close);bool proceed=false;const auto gen=generation_;
+    connect(review,&QPushButton::clicked,&dialog,[&]{proceed=true;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(780,430);dialog.exec();
+    if(proceed&&p.publication_challenge().size()==32&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request r;auto *next=r.mutable_live_fetch_publish_prepare();next->set_tree_id(p.tree_id());next->set_workspace_id(p.workspace_id());next->set_challenge(p.publication_challenge());next->set_explicitly_review(true);queue({Kind::LiveFetchPublishPrepare,std::move(r)});
+    }
+}
+
+
+void MainWindow::showLiveFetchPublication(const gitdock::v1::LiveFetchPublication &p,const gitdock::v1::Request &q){
+    const auto len=repo_.object_format()=="sha256"?64u:40u;const auto &id=p.workspace_id();
+    const bool common=id.size()==16&&id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")==std::string::npos&&
+      p.plan_id().size()==32&&p.receipt_digest().size()==32&&p.candidate_oid().size()==len&&p.candidate_oid().find_first_not_of("0123456789abcdef")==std::string::npos&&p.tracking_ref()=="refs/remotes/owned/main"&&p.absence_backed_up()&&
+      repo_.root()=="/tmp/gitdock-owned-remote-"+id+"/source";
+    const bool preparing=q.has_live_fetch_publish_prepare();
+    const auto expectedWorkspace=preparing?q.live_fetch_publish_prepare().workspace_id():q.has_live_fetch_publish_confirm()?q.live_fetch_publish_confirm().workspace_id():q.live_fetch_publish_recheck().workspace_id();
+    const auto expectedPlan=preparing?p.plan_id():q.has_live_fetch_publish_confirm()?q.live_fetch_publish_confirm().plan_id():q.live_fetch_publish_recheck().plan_id();
+    if(!common||id!=expectedWorkspace||p.plan_id()!=expectedPlan||
+       (preparing?(!p.plan_ready()||p.challenge().size()!=32||p.task_id()!=0||p.completed()||p.unknown()||p.candidate_oid()!=repo_.head_oid()):
+       (p.plan_ready()||!p.challenge().empty()||p.task_id()<=0||p.sequence()<=0||p.completed()==p.unknown()||p.completed()&&(!p.other_source_bytes_unchanged()||!p.receiver_unchanged()||p.observed_tracking_oid()!=p.candidate_oid())))){offline(tr("本地跟踪发布证据不一致。"));return;}
+    const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(preparing?tr("固定跟踪引用发布 · 独立确认"):tr("固定本地跟踪发布核验"));auto *layout=new QVBoxLayout(&dialog);
+    const QString planId=QString::fromLatin1(QByteArray(p.plan_id().data(),qsizetype(p.plan_id().size())).toHex());
+    auto *status=plain(preparing?tr("已持久保存旧引用不存在的备份。仅在预期旧值为不存在时，通过 CAS 建立 %1 → %2；不写对象、配置、HEAD 或工作区，也不联网。\n请保留计划标识：%3").arg(text(p.tracking_ref()),text(p.candidate_oid()),planId):
+     tr("任务 %1 · 序号 %2\n%3\n跟踪尖端：%4\n计划标识：%5").arg(p.task_id()).arg(p.sequence()).arg(p.completed()?tr("已实际核验固定本地跟踪引用；其他源内容及接收库未改变。"):tr("结果未知或引用已变化；不会重放。"),p.observed_tracking_oid().empty()?tr("未核实"):text(p.observed_tracking_oid()),planId));
+    status->setObjectName("liveFetchPublicationStatus");status->setTextInteractionFlags(Qt::TextSelectableByMouse);layout->addWidget(status);
+    auto *copy=new QPushButton(tr("复制核验计划标识"));layout->addWidget(copy);connect(copy,&QPushButton::clicked,&dialog,[&]{QApplication::clipboard()->setText(planId);});
+    auto *consent=new QCheckBox(tr("独立确认仅建立上述预期不存在的本地 tracking 引用"));consent->setObjectName("liveFetchPublishConsent");consent->setVisible(preparing);layout->addWidget(consent);
+    auto *action=new QPushButton(preparing?tr("确认固定引用发布"):tr("只读重新核验"));action->setObjectName(preparing?"liveFetchPublishConfirm":"liveFetchPublishRecheck");action->setEnabled(!preparing);layout->addWidget(action);
+    connect(consent,&QCheckBox::toggled,action,&QPushButton::setEnabled);bool proceed=false;connect(action,&QPushButton::clicked,&dialog,[&]{proceed=true;dialog.accept();});
+    auto *close=new QPushButton(tr("关闭"));close->setDefault(true);layout->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.resize(760,390);dialog.exec();
+    if(!proceed||!hasRepo_||active_||gen!=generation_||repo_.tree_id()!=p.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request r;
+    if(preparing&&consent->isChecked()){auto *n=r.mutable_live_fetch_publish_confirm();n->set_tree_id(p.tree_id());n->set_workspace_id(id);n->set_plan_id(p.plan_id());n->set_receipt_digest(p.receipt_digest());n->set_challenge(p.challenge());n->set_explicitly_confirmed(true);queue({Kind::LiveFetchPublishConfirm,std::move(r)});}
+    else if(!preparing){auto *n=r.mutable_live_fetch_publish_recheck();n->set_tree_id(p.tree_id());n->set_workspace_id(id);n->set_plan_id(p.plan_id());queue({Kind::LiveFetchPublishRecheck,std::move(r)});}
+}
+void MainWindow::openLiveFetchPublicationRecheck(){
+    const std::string root=repo_.root(),prefix="/tmp/gitdock-owned-remote-",suffix="/source";
+    if(root.rfind(prefix,0)!=0||root.size()!=prefix.size()+16+suffix.size()||root.substr(root.size()-suffix.size())!=suffix)return;
+    const auto id=root.substr(prefix.size(),16);if(id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")!=std::string::npos)return;
+    const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(tr("跟踪发布只读核验"));auto *layout=new QVBoxLayout(&dialog);auto *plan=new QLineEdit;plan->setMaxLength(64);plan->setPlaceholderText(tr("此前持久计划标识（64 位十六进制）"));layout->addWidget(plan);
+    auto *go=new QPushButton(tr("只读核验"));go->setEnabled(false);layout->addWidget(go);auto *close=new QPushButton(tr("取消"));layout->addWidget(close);
+    connect(plan,&QLineEdit::textChanged,&dialog,[&]{const auto s=plan->text().toStdString();go->setEnabled(s.size()==64&&s.find_first_not_of("0123456789abcdef")==std::string::npos);});connect(go,&QPushButton::clicked,&dialog,&QDialog::accept);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    if(dialog.exec()!=QDialog::Accepted||!go->isEnabled()||!hasRepo_||active_||generation_!=gen||repo_.root()!=root||pages_->currentWidget()!=historyPage_)return;
+    gitdock::v1::Request r;auto *n=r.mutable_live_fetch_publish_recheck();n->set_tree_id(repo_.tree_id());n->set_workspace_id(id);n->set_plan_id(QByteArray::fromHex(plan->text().toLatin1()).toStdString());queue({Kind::LiveFetchPublishRecheck,std::move(r)});
 }

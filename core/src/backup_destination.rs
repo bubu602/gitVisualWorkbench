@@ -169,27 +169,35 @@ mod native{
             outcome
         }
     }
-    pub(crate) struct Selected {pub(crate) archive:Archive<File>,parent:PathBuf,leaf:String,dir:Dir,parent_id:Id,file_id:Id,size:u64}
+    pub(crate) struct Selected {pub(crate) archive:Archive<File>,parent:PathBuf,leaf:String,dir:Dir,parent_id:Id,file_id:Id,size:u64,stamp:[i64;4]}
     impl Selected{
         pub(crate) fn open(path:&str,c:&Cancel)->Result<Self>{
             let (parent,leaf,dir,parent_id)=canonical_parent(Path::new(path))?;
             let (file,file_id,size)=read_file(&dir,&leaf)?;
+            let m=file.metadata().map_err(|_|changed())?;let stamp=[m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()];
             let archive=Archive::open(file,||*c.borrow()).map_err(|_|failed())?;
-            let result=Self{archive,parent,leaf,dir,parent_id,file_id,size};
+            let result=Self{archive,parent,leaf,dir,parent_id,file_id,size,stamp};
             check_parent(&result.parent,&result.dir,result.parent_id)?;
             check_file(&result.dir,&result.leaf,result.file_id,result.size,1)?;
             Ok(result)
+        }
+        pub(crate) fn identity_token(&self)->String{
+            let mut h=Sha256::new();h.update(b"gitdock/selected-archive-identity/v1");h.update(self.parent.as_os_str().as_encoded_bytes());h.update(self.leaf.as_bytes());
+            for n in [self.parent_id.0,self.parent_id.1,self.file_id.0,self.file_id.1,self.size]{h.update(n.to_be_bytes());}for n in self.stamp{h.update(n.to_be_bytes());}hex(&h.finalize())
         }
         pub(crate) fn recheck(&mut self,c:&Cancel)->Result<VerifiedContent>{
             let report=self.archive.verify(||*c.borrow()).map_err(|_|failed())?;
             check_parent(&self.parent,&self.dir,self.parent_id)?;
             check_file(&self.dir,&self.leaf,self.file_id,self.size,1)?;
             let (f,id,size)=read_file(&self.dir,&self.leaf)?;
-            if id!=self.file_id||size!=self.size{return Err(changed());}
+            let m=f.metadata().map_err(|_|changed())?;
+            if id!=self.file_id||size!=self.size||[m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()]!=self.stamp{return Err(changed());}
             let other=Archive::open(f,||*c.borrow()).map_err(|_|failed())?;
             if other.initial_report()!=report||other.manifest()!=self.archive.manifest(){return Err(changed());}
             check_parent(&self.parent,&self.dir,self.parent_id)?;
             check_file(&self.dir,&self.leaf,self.file_id,self.size,1)?;
+            let (final_file,id,size)=read_file(&self.dir,&self.leaf)?;let m=final_file.metadata().map_err(|_|changed())?;
+            if id!=self.file_id||size!=self.size||[m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()]!=self.stamp{return Err(changed());}
             Ok(report)
         }
     }
@@ -207,6 +215,7 @@ pub(crate) struct Selected{pub(crate) archive:Archive<File>}
 #[cfg(not(unix))]
 impl Selected{
     pub(crate) fn open(_:&str,_:&Cancel)->Result<Self>{Err(unsupported())}
+    pub(crate) fn identity_token(&self)->String{String::new()}
     pub(crate) fn recheck(&mut self,_:&Cancel)->Result<VerifiedContent>{Err(unsupported())}
 }
 

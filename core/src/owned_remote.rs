@@ -6,12 +6,73 @@
 use crate::{pb,git::{Cancel,failure}};
 pub type Result<T>=std::result::Result<T,pb::Failure>;
 fn denied()->pb::Failure{failure(pb::ErrorCode::Unsupported,"应用自有远端能力未通过当前安装登记；普通仓库仍只读")}
+// Bounded immutable commit facts used exclusively for tree-to-tree comparison.
+// Author identity is compared internally; email and paths never enter IPC.
+pub(crate) struct CommitSnapshot{
+    pub tree:String,pub author:String,pub author_identity:Vec<u8>,
+    pub entries:std::collections::BTreeMap<Vec<u8>,(String,String)>,
+}
+pub(crate) struct FetchSnapshot{pub pack_bytes:u64,pub commit:CommitSnapshot}
+pub(crate) fn commit_snapshot(commit:&[u8],tree_rows:&[u8],format:&str)->Result<CommitSnapshot>{
+    let fail=||failure(pb::ErrorCode::Unsupported,"提交或树条目超出可安全比较的范围");
+    let len=match format{"sha1"=>40,"sha256"=>64,_=>return Err(fail())};
+    let valid_oid=|s:&[u8]|s.len()==len&&s.iter().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))&&s.iter().any(|b|*b!=b'0');
+    if commit.len()>128*1024||tree_rows.len()>256*1024{return Err(fail());}
+    let headers=commit.windows(2).position(|w|w==b"\n\n").ok_or_else(fail)?;
+    let mut tree=None;let mut identity=None;
+    for row in commit[..headers].split(|b|*b==b'\n'){
+        if let Some(v)=row.strip_prefix(b"tree "){
+            if tree.is_some()||!valid_oid(v){return Err(fail());}tree=Some(String::from_utf8(v.to_vec()).map_err(|_|fail())?);
+        }
+        if let Some(v)=row.strip_prefix(b"author "){
+            if identity.is_some()||v.len()>2048{return Err(fail());}
+            let close=v.iter().rposition(|b|*b==b'>').ok_or_else(fail)?;
+            let open=v[..close].iter().rposition(|b|*b==b'<').ok_or_else(fail)?;
+            if open==0||v[open-1]!=b' '||v.get(close+1)!=Some(&b' '){return Err(fail());}
+            let raw_name=&v[..open-1];
+            let name=std::str::from_utf8(raw_name).ok().filter(|n|!n.is_empty()&&n.len()<=160&&!n.contains("://")&&!n.contains('@')&&!n.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))).unwrap_or("[作者名称已隐藏]").to_owned();
+            identity=Some((name,v[..=close].to_vec()));
+        }
+    }
+    let tree=tree.ok_or_else(fail)?;let (author,author_identity)=identity.ok_or_else(fail)?;
+    let mut entries=std::collections::BTreeMap::new();
+    if !tree_rows.is_empty(){
+        let body=tree_rows.strip_suffix(b"\0").ok_or_else(fail)?;
+        for row in body.split(|b|*b==0){
+            if entries.len()>=2000{return Err(fail());}
+            let tab=row.iter().position(|b|*b==b'\t').ok_or_else(fail)?;
+            let fields=row[..tab].split(|b|*b==b' ').collect::<Vec<_>>();let path=&row[tab+1..];
+            if fields.len()!=3||!valid_oid(fields[2])||path.is_empty()||path.len()>4096||path.split(|b|*b==b'/').any(|s|s.is_empty()||s==b"."||s==b".."){return Err(fail());}
+            if !matches!((fields[0],fields[1]),(b"100644"|b"100755"|b"120000",b"blob")|(b"160000",b"commit")){return Err(fail());}
+            let mode=String::from_utf8(fields[0].to_vec()).map_err(|_|fail())?;let object=String::from_utf8(fields[2].to_vec()).map_err(|_|fail())?;
+            if entries.insert(path.to_vec(),(mode,object)).is_some(){return Err(fail());}
+        }
+    }
+    Ok(CommitSnapshot{tree,author,author_identity,entries})
+}
 #[cfg(not(target_os="linux"))]
 pub async fn policy_probe(_:std::path::PathBuf,_:pb::OwnedPolicyProbe,_:Cancel)->Result<pb::OwnedPolicyObservation>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) struct LiveTarget;
+#[cfg(not(target_os="linux"))]
+impl LiveTarget{
+    pub async fn check_install(_:std::path::PathBuf)->Result<()>{Err(denied())}
+    pub async fn prepare(_:std::path::PathBuf,_:String,_:Cancel)->Result<Self>{Err(denied())}
+    pub fn workspace_id(&self)->&str{""}
+    pub async fn read(&self,_:std::path::PathBuf,_:Cancel)->Result<(String,Option<String>)>{Err(denied())}
+    pub async fn fetch(&self,_:std::path::PathBuf,_:String,_:Cancel)->Result<FetchSnapshot>{Err(denied())}
+}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn publication_prepare(_:std::path::PathBuf,_:String,_:String,_:String,_:Cancel)->Result<pb::LiveFetchPublication>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn publication_confirm(_:std::path::PathBuf,_:String,_:pb::LiveFetchPublishConfirm,_:Cancel)->Result<pb::LiveFetchPublication>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn publication_recheck(_:std::path::PathBuf,_:String,_:pb::LiveFetchPublishRecheck,_:Cancel)->Result<pb::LiveFetchPublication>{Err(denied())}
 #[cfg(not(target_os="linux"))]
 pub struct Session;
 #[cfg(not(target_os="linux"))]
 impl Session {
+    pub async fn prepare_profile(_:std::path::PathBuf,_:pb::OwnedFetchProfile,_:u64,_:Cancel)->Result<(pb::OwnedRemotePlan,Self)>{Err(denied())}
     pub async fn prepare(_:std::path::PathBuf,_:pb::OwnedRemotePrepare,_:u64,_:Cancel)->Result<(pb::OwnedRemotePlan,Self)>{Err(denied())}
     pub async fn confirm(self,_:pb::OwnedRemoteConfirm,_:u64,_:Cancel)->(Result<pb::OwnedRemoteStatus>,Self){(Err(denied()),self)}
     pub async fn recheck(self,_:pb::OwnedRemoteRecheck,_:u64,_:Cancel)->(Result<pb::OwnedRemoteStatus>,Self){(Err(denied()),self)}
@@ -34,6 +95,11 @@ use tokio::{io::{AsyncReadExt,AsyncWriteExt},process::Command};
 const REF:&str="refs/heads/main";
 const TRACKING:&str="refs/remotes/owned/main";
 const UPSTREAM_SUFFIX:&[u8]=b"[remote \"owned\"]\n\turl = ../receiver.git\n\tfetch = +refs/heads/main:refs/remotes/owned/main\n[branch \"main\"]\n\tremote = owned\n\tmerge = refs/heads/main\n";
+fn fetch_profile_config(root:&Path)->Result<Vec<u8>>{
+    let id=root.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix(PREFIX)).filter(|s|valid_id(s)).ok_or_else(stale)?;
+    if root!=root_parent()?.join(format!("{PREFIX}{id}")){return Err(stale());}
+    Ok(format!("[remote \"owned\"]\n\turl = file:///tmp/{PREFIX}{id}/receiver.git\n\tfetch = +refs/heads/*:refs/remotes/owned/*\n").into_bytes())
+}
 const MAX_PACK:usize=4*1024*1024;
 const MAX_EXE:usize=64*1024*1024;
 const MAX_TREE:usize=16*1024*1024;
@@ -102,7 +168,7 @@ fn snapshot_mode(root:&Path,mode:u8,c:&Cancel)->Result<Key>{
             let p=e.path();let rel=p.strip_prefix(root).map_err(|_|stale())?;let name=rel.to_str().ok_or_else(stale)?;
             let basename=e.file_name();let basename=basename.to_str().ok_or_else(stale)?;
             if basename.ends_with(".lock")||basename.starts_with("tmp_pack_")||basename.starts_with("tmp_idx_"){return Err(busy());}
-            if mode==1&&(name=="objects"||name==REF)||mode==2&&(name==".git/config"||name==".git/refs/remotes"){continue;}
+            if mode==1&&(name=="objects"||name==REF)||mode==2&&(name==".git/config"||name==".git/refs/remotes")||mode==3&&name==".git/refs/remotes"{continue;}
             // Git may never operate on symlinked, hard-linked or foreign files.
             let m=fs::symlink_metadata(&p).map_err(|_|stale())?;
             if !owner_md(&m)||m.dev()!=device{return Err(stale());}
@@ -120,7 +186,7 @@ fn oid(value:&str,format:&str)->bool{
     value.len()==if format=="sha256"{64}else{40}&&value.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))&&value.bytes().any(|b|b!=b'0')
 }
 fn line(bytes:Vec<u8>)->Result<String>{String::from_utf8(bytes.strip_suffix(b"\n").ok_or_else(stale)?.to_vec()).map_err(|_|stale())}
-struct Native{exe:PathBuf,home:PathBuf,pin:Key,root:PathBuf,root_id:Key}
+struct Native{exe:PathBuf,home:PathBuf,pin:Key,root:PathBuf,root_id:Key,no_external:bool,fetch_bin:Option<PathBuf>}
 #[derive(Clone,Copy)]enum Repo{Source,Receiver,Independent}
 impl Native{
     // Test fixture enrollment is private; a normal runtime must supply the
@@ -133,12 +199,13 @@ impl Native{
         if bytes.len()>MAX_EXE||key(&bytes)!=pin{return Err(denied());}
         let exe=root.join("pinned-git");let mut out=fs::OpenOptions::new().write(true).create_new(true).mode(0o500).open(&exe).map_err(|_|stale())?;
         out.write_all(&bytes).and_then(|_|out.sync_all()).map_err(|_|stale())?;drop(out);
-        let home=root.join("home");create_private(&home)?;let n=Self{exe,home,pin,root:root.to_owned(),root_id};n.attest()?;Ok(n)
+        let home=root.join("home");create_private(&home)?;let n=Self{exe,home,pin,root:root.to_owned(),root_id,no_external:false,fetch_bin:None};n.attest()?;Ok(n)
     }
     fn path(&self,repo:Repo)->PathBuf{self.root.join(match repo{Repo::Source=>"source",Repo::Receiver=>"receiver.git",Repo::Independent=>"independent.git"})}
     fn attest(&self)->Result<()>{
         if private(&self.root)?!=self.root_id{return Err(stale());}
         private(&self.home)?;
+        if self.no_external&&fs::read_dir(&self.home).map_err(|_|stale())?.next().is_some(){return Err(stale());}
         let m=fs::symlink_metadata(&self.exe).map_err(|_|stale())?;
         if m.mode()&0o777!=0o500||key(&regular(&self.exe,MAX_EXE)?)!=self.pin{return Err(denied());}
         Ok(())
@@ -153,7 +220,8 @@ impl Native{
         // Git 2.56 emits the same SHA-256 init fields in extensions-first
         // order; accept only these exact generated forms, no extra keys.
         let extensions_first=format!("[extensions]\n\tobjectformat = sha256\n[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = {bare}\n");
-        let core_cfg=if matches!(repo,Repo::Source){cfg.strip_suffix(UPSTREAM_SUFFIX).unwrap_or(&cfg)}else{&cfg};
+        let fetch_profile=if matches!(repo,Repo::Source){fetch_profile_config(&self.root).ok()}else{None};
+        let core_cfg=if matches!(repo,Repo::Source){cfg.strip_suffix(UPSTREAM_SUFFIX).or_else(||fetch_profile.as_ref().and_then(|suffix|cfg.strip_suffix(suffix.as_slice()))).unwrap_or(&cfg)}else{&cfg};
         if core_cfg!=simple.as_bytes()&&core_cfg!=extended.as_bytes()&&core_cfg!=extensions_first.as_bytes(){return Err(stale());}
         if regular(&gitdir.join("HEAD"),128)?!=b"ref: refs/heads/main\n"{return Err(stale());}
         for p in ["commondir","worktrees","packed-refs","shallow","config.worktree","objects/info/alternates","objects/info/http-alternates","info/grafts","info/attributes","refs/replace","reftable","MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer","rebase-merge","rebase-apply"]{
@@ -186,11 +254,17 @@ impl Native{
         self.attest()?;check(cancel)?;let cwd=self.path(repo);let id=private(&cwd)?;
         let policy_receive=args.get(4)==Some(&"receive-pack");
         let policy_bin=self.root.join("policy-bin");
+        let fetch_bin=if args==["upload-pack","--stateless-rpc","."]{Some(self.fetch_bin.as_ref().ok_or_else(denied)?)}else{None};
         let attest_policy=||->Result<()>{
             if policy_receive{
                 private(&policy_bin)?;let git=policy_bin.join("git");
                 if fs::symlink_metadata(&git).map_err(|_|stale())?.mode()&0o777!=0o500||key(&regular(&git,MAX_EXE)?)!=self.pin{return Err(denied());}
                 if fs::read_dir(&policy_bin).map_err(|_|stale())?.count()!=1{return Err(stale());}
+            }
+            if let Some(bin)=fetch_bin{
+                private(bin)?;let git=bin.join("git");
+                if fs::symlink_metadata(&git).map_err(|_|stale())?.mode()&0o777!=0o500||key(&regular(&git,MAX_EXE)?)!=self.pin{return Err(denied());}
+                if fs::read_dir(bin).map_err(|_|stale())?.count()!=1{return Err(stale());}
             }Ok(())
         };
         attest_policy()?;
@@ -203,10 +277,18 @@ impl Native{
                 .env("GIT_TERMINAL_PROMPT","0").env("GIT_OPTIONAL_LOCKS","0").env("LC_ALL","C")
                 .args(["--no-pager","--no-replace-objects","-c","core.autocrlf=false","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",
                     "-c","core.logAllRefUpdates=false","-c","core.fsync=all","-c","core.fsyncMethod=fsync","-c","maintenance.auto=false","-c","gc.auto=0","-c","receive.autogc=false","-c","commit.gpgsign=false","-c","user.name=GitDock Owned","-c","user.email=owned@example.invalid"])
-                .args(args).stdin(if input.is_some(){Stdio::piped()}else{Stdio::null()}).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+                .stdin(if input.is_some(){Stdio::piped()}else{Stdio::null()}).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+            // These auxiliary indexes are not present in generated receivers.
+            // Git fsck otherwise spawns commit-graph and multi-pack-index.
+            if self.no_external{cmd.args(["-c","core.commitGraph=false","-c","core.multiPackIndex=false"]);}
+            cmd.args(args);
             // receive-pack can spawn Git unpack/index subprocesses; resolve
             // those only through the independent pinned generated executable.
             if policy_receive{cmd.env("GIT_EXEC_PATH",&policy_bin).env("PATH",&policy_bin);}
+            // Live ref advertisement requires no Git child/helper at all. Empty
+            // verified private home is the entire helper/child search path.
+            if self.no_external{cmd.env("GIT_EXEC_PATH",&self.home).env("PATH",&self.home);}
+            if let Some(bin)=fetch_bin{cmd.env("GIT_EXEC_PATH",bin).env("PATH",bin);}
             let (mut child,mut isolation)=process_isolation::spawn(cmd).await.map_err(|_|stale())?;
             let mut stdout=child.stdout.take().ok_or_else(stale)?;let mut stdin=child.stdin.take();let mut watch=cancel.clone();
             let work=async{
@@ -368,6 +450,118 @@ impl Enrollment {
         Ok(Self{root_id,registration:k(32)?,record:RecordSpec{kind:Kind::Receipt,id:k(64)?,digest:k(96)?,len}})
     }
 }
+// Read-only companion for the explicitly selected, generated local profile.
+#[derive(Clone)]
+pub(crate) struct LiveTarget{workspace:String,root_id:Key,registration:Key,record:RecordSpec}
+impl LiveTarget{
+    pub async fn check_install(exe:PathBuf)->Result<()>{
+        tokio::task::spawn_blocking(move||{let pin=build_pin()?;if digest_executable(&exe)?!=pin{return Err(denied());}Ok(())}).await.map_err(|_|stale())?
+    }
+    pub fn workspace_id(&self)->&str{&self.workspace}
+    pub async fn prepare(exe:PathBuf,url:String,c:Cancel)->Result<Self>{
+        tokio::task::spawn_blocking(move||{
+            check(&c)?;
+            // No generic path parsing/canonicalization of caller-supplied URLs.
+            let id=url.strip_prefix("file:///tmp/gitdock-owned-remote-").and_then(|s|s.strip_suffix("/receiver.git")).filter(|s|valid_id(s)).ok_or_else(||failure(pb::ErrorCode::Unsupported,"实时读取仅支持已登记的应用自有本地接收器；HTTPS 等其他地址尚未通过安全验证"))?;
+            let pin=build_pin()?;if digest_executable(&exe)?!=pin{return Err(denied());}
+            let root=root_parent()?.join(format!("{PREFIX}{id}"));let e=Enrollment::open(&root)?;
+            // No repository refs, object data or transport are read at preflight.
+            Ok(Self{workspace:id.into(),root_id:e.root_id,registration:e.registration,record:e.record})
+        }).await.map_err(|_|stale())?
+    }
+    pub async fn read(&self,exe:PathBuf,c:Cancel)->Result<(String,Option<String>)>{
+        let (format,tip,_)=self.inspect(exe,None,c).await?;Ok((format,tip))
+    }
+    pub async fn fetch(&self,exe:PathBuf,expected:String,c:Cancel)->Result<FetchSnapshot>{
+        let (_,_,fetched)=self.inspect(exe,Some(expected),c).await?;fetched.ok_or_else(stale)
+    }
+    async fn inspect(&self,exe:PathBuf,expected:Option<String>,c:Cancel)->Result<(String,Option<String>,Option<FetchSnapshot>)>{
+        let target=self.clone();
+        tokio::task::spawn_blocking(move||{
+            check(&c)?;
+            let pin=build_pin()?;if digest_executable(&exe)?!=pin{return Err(denied());}
+            let root=root_parent()?.join(format!("{PREFIX}{}",target.workspace));let e=Enrollment::open(&root)?;
+            if e.root_id!=target.root_id||e.registration!=target.registration||e.record.id!=target.record.id||e.record.digest!=target.record.digest||e.record.len!=target.record.len{return Err(stale());}
+            let n=Native{exe:root.join("pinned-git"),home:root.join("home"),root:root.clone(),root_id:e.root_id,pin,no_external:true,fetch_bin:None};
+            n.attest()?;
+            let receiver=n.path(Repo::Receiver);let source=n.path(Repo::Source);let independent=n.path(Repo::Independent);
+            for p in [&receiver,&source,&independent]{private(p)?;}
+            // Obtain existing exclusive lease; never invoke the ledger, publish
+            // receipt, acquire a write task, or create anything in either repo.
+            let store=Store::open(&root,&[&source,&receiver,&independent],e.registration).map_err(store_err)?;
+            let mut bytes=Vec::new();store.read(e.record,||*c.borrow()).map_err(store_err)?.read_to_end(&mut bytes).map_err(|_|stale())?;
+            let receipt=Receipt::decode(&bytes)?;if receipt.plan()!=e.record.id||receipt.record().digest!=e.record.digest{return Err(stale());}
+            let stable=||->Result<Key>{
+                n.attest()?;n.safe_layout(Repo::Receiver,&c)?;
+                for path in ["objects/pack/multi-pack-index","objects/info/commit-graph","objects/info/commit-graphs"]{
+                    if !matches!(fs::symlink_metadata(receiver.join(path)),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(stale());}
+                }
+                if dir_id(&receiver)?!=receipt.receiver_id||dir_id(&receiver.join("objects"))?!=receipt.receiver_objects||dir_id(&receiver.join("refs/heads"))?!=receipt.receiver_heads||snapshot(&receiver,true,&c)?!=receipt.receiver_meta{return Err(stale());}
+                snapshot(&receiver,false,&c)
+            };
+            let before=stable()?;
+            let advertisement=||n.run(Repo::Receiver,&["upload-pack","--stateless-rpc","--advertise-refs","."],None,&c);
+            let first=advertisement()?;
+            let tip=parse_live_advertisement(&first,&receipt.format)?;
+            // Independently resolve actual loose main and verify objects; no pack
+            // download, ref update, negotiation or persistent operation.
+            if n.read_ref(Repo::Receiver,&receipt.format,&c)?!=tip{return Err(stale());}
+            if tip.is_some(){n.run(Repo::Receiver,&["fsck","--full","--strict"],None,&c)?;}
+            let fetched=if let Some(id)=expected{
+                if tip.as_deref()!=Some(id.as_str())||!oid(&id,&receipt.format){return Err(stale());}
+                // Fresh isolated receiver; neither existing repository is an
+                // alternate or pack destination. All temp contents auto-drop.
+                let quarantine=tempfile::Builder::new().prefix("gitdock-owned-fetch-").permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root_parent()?).map_err(|_|stale())?;
+                let mut fresh=Native::install(quarantine.path(),&exe,pin)?;fresh.no_external=true;
+                fresh.init(Repo::Receiver,&receipt.format,&c)?;
+                let bin=fresh.root.join("fetch-bin");create_private(&bin)?;
+                let bytes=regular(&fresh.exe,MAX_EXE)?;if key(&bytes)!=pin{return Err(denied());}
+                let mut child=fs::OpenOptions::new().create_new(true).write(true).mode(0o500).custom_flags(libc::O_NOFOLLOW).open(bin.join("git")).map_err(|_|stale())?;
+                child.write_all(&bytes).and_then(|_|child.sync_all()).map_err(|_|stale())?;drop(child);
+                let serving=Native{exe:n.exe.clone(),home:n.home.clone(),root:n.root.clone(),root_id:n.root_id,pin,no_external:true,fetch_bin:Some(bin)};
+                if stable()?!=before||advertisement()?!=first{return Err(stale());}
+                let want=format!("want {id} no-progress object-format={}\n",receipt.format);
+                let mut request=format!("{:04x}",want.len()+4).into_bytes();request.extend(want.as_bytes());request.extend(b"00000009done\n");
+                let served=serving.run(Repo::Receiver,&["upload-pack","--stateless-rpc","."],Some(&request),&c)?;
+                let pack=served.strip_prefix(b"0008NAK\n").filter(|v|v.starts_with(b"PACK")&&v.len()<=MAX_PACK).ok_or_else(stale)?;
+                if advertisement()?!=first||stable()?!=before{return Err(stale());}
+                fresh.run(Repo::Receiver,&["index-pack","--stdin","--strict"],Some(pack),&c)?;
+                let zero="0".repeat(id.len());fresh.run(Repo::Receiver,&["update-ref","--no-deref",REF,&id,&zero],None,&c)?;
+                if fresh.read_ref(Repo::Receiver,&receipt.format,&c)?.as_deref()!=Some(id.as_str()){return Err(stale());}
+                fresh.run(Repo::Receiver,&["fsck","--full","--strict"],None,&c)?;
+                let commit=fresh.run(Repo::Receiver,&["cat-file","commit",&id],None,&c)?;
+                let rows=fresh.run(Repo::Receiver,&["ls-tree","-r","-z","--full-tree",&id],None,&c)?;
+                let commit=commit_snapshot(&commit,&rows,&receipt.format)?;
+                if fresh.read_ref(Repo::Receiver,&receipt.format,&c)?.as_deref()!=Some(id.as_str()){return Err(stale());}
+                Some(FetchSnapshot{pack_bytes:pack.len() as u64,commit})
+            }else{None};
+            if advertisement()?!=first||stable()?!=before{return Err(stale());}
+            let current=Enrollment::open(&root)?;
+            if current.root_id!=e.root_id||current.registration!=e.registration||current.record.id!=e.record.id||current.record.digest!=e.record.digest||current.record.len!=e.record.len{return Err(stale());}
+            check(&c)?;Ok((receipt.format,tip,fetched))
+        }).await.map_err(|_|stale())?
+    }
+}
+// Only native generated main/HEAD and the native unborn capability row
+// are valid; no arbitrary remote-supplied ref names or capability text leave core.
+fn parse_live_advertisement(raw:&[u8],format:&str)->Result<Option<String>>{
+    if raw.len()>4096{return Err(stale());}
+    let mut rest=raw;let mut lines=vec![];
+    loop{
+        if rest.len()<4{return Err(stale());}
+        let len=usize::from_str_radix(std::str::from_utf8(&rest[..4]).map_err(|_|stale())?,16).map_err(|_|stale())?;
+        if len==0{if rest.len()!=4{return Err(stale());}break;}
+        if len<4||len>rest.len()||lines.len()>=2{return Err(stale());}
+        let row=std::str::from_utf8(&rest[4..len]).map_err(|_|stale())?.strip_suffix('\n').ok_or_else(stale)?;lines.push(row);rest=&rest[len..];
+    }
+    let (head,caps)=lines.first().and_then(|s|s.split_once('\0')).ok_or_else(stale)?;
+    let expected_format=format!("object-format={format}");
+    if !caps.split_ascii_whitespace().any(|s|s==expected_format){return Err(stale());}
+    let (id,name)=head.split_once(' ').ok_or_else(stale)?;
+    if lines.len()==1 && name=="capabilities^{}"&&id.len()==if format=="sha256"{64}else{40}&&id.bytes().all(|b|b==b'0'){return Ok(None);}
+    if lines.len()!=2||name!="HEAD"||!oid(id,format)||lines[1]!=format!("{id} {REF}")||!caps.split_ascii_whitespace().any(|s|s=="symref=HEAD:refs/heads/main"){return Err(stale());}
+    Ok(Some(id.into()))
+}
 const UP_ENROLL:&[u8]=b"GITDOCK-OWNED-UPSTREAM-ENROLLMENT-V1\0";
 const UP_RECEIPT:&[u8]=b"GITDOCK-OWNED-UPSTREAM-RECEIPT-V1\0";
 #[derive(Clone)]
@@ -408,6 +602,127 @@ impl UpstreamReceipt{
     }
 }
 struct UpstreamDraft{receipt:UpstreamReceipt,challenge:[u8;32],generation:u64,task:Option<i64>}
+const FETCH_PUB_MAGIC:&[u8]=b"GITDOCK-FETCH-PUBLICATION-V1\0";
+const FETCH_PUB_ENROLL:&[u8]=b"GITDOCK-FETCH-PUBLICATION-ENROLLED-V1\0";
+const FETCH_OLD_ABSENT:&[u8]=b"GITDOCK-TRACKING-BACKUP-V1\nrefs/remotes/owned/main\nexpected=absent\n";
+#[derive(Clone)]
+struct FetchPublicationReceipt{base:Key,source_other:Key,receiver:Key,candidate:String}
+impl FetchPublicationReceipt{
+    fn encode(&self)->Vec<u8>{
+        let mut b=FETCH_PUB_MAGIC.to_vec();for k in [self.base,self.source_other,self.receiver]{b.extend(k.0);}b.extend(self.candidate.as_bytes());b
+    }
+    fn decode(b:&[u8],base:&Receipt)->Result<Self>{
+        let raw=b.strip_prefix(FETCH_PUB_MAGIC).ok_or_else(stale)?;
+        if raw.len()!=96+base.candidate.len(){return Err(stale());}
+        let at=|i:usize|raw[i..i+32].try_into().map(Key).map_err(|_|stale());
+        let r=Self{base:at(0)?,source_other:at(32)?,receiver:at(64)?,candidate:std::str::from_utf8(&raw[96..]).map_err(|_|stale())?.into()};
+        if r.base!=base.plan()||r.candidate!=base.candidate||r.encode()!=b{return Err(stale());}Ok(r)
+    }
+    fn plan(&self)->Key{domain(b"gitdock/fetch-publication-plan/v1",&self.encode())}
+    fn record(&self)->RecordSpec{let b=self.encode();RecordSpec{kind:Kind::Receipt,id:self.plan(),len:b.len() as u64,digest:key(&b)}}
+    fn backup(&self)->RecordSpec{RecordSpec{kind:Kind::Backup,id:self.plan(),len:FETCH_OLD_ABSENT.len() as u64,digest:key(FETCH_OLD_ABSENT)}}
+    fn confirmation(&self,base:&Receipt)->Confirmation{Confirmation{plan:self.plan(),dedup:domain(b"gitdock/fetch-publication-once/v1",&self.plan().0),fingerprint:key(&self.encode()),repository:base.source_id,intent:Intent::Branch,resources:vec![base.source_id,base.receiver_id]}}
+    fn save(&self,root:&Path)->Result<()>{
+        let spec=self.record();let mut b=FETCH_PUB_ENROLL.to_vec();for k in [spec.id,spec.digest]{b.extend(k.0);}b.extend(spec.len.to_be_bytes());
+        let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(root.join("fetch-publication-enrollment")).map_err(|_|stale())?;
+        f.write_all(&b).and_then(|_|f.sync_all()).map_err(|_|stale())?;fs::File::open(root).and_then(|f|f.sync_all()).map_err(|_|stale())
+    }
+    fn load(s:&Session,plan:&[u8],c:&Cancel)->Result<Self>{
+        let path=s.root.join("fetch-publication-enrollment");if fs::symlink_metadata(&path).map_err(|_|stale())?.mode()&0o777!=0o600{return Err(stale());}
+        let bytes=regular(&path,512)?;let b=bytes.strip_prefix(FETCH_PUB_ENROLL).ok_or_else(stale)?;
+        if b.len()!=72||b[..32]!=*plan{return Err(stale());}
+        let spec=RecordSpec{kind:Kind::Receipt,id:Key(b[..32].try_into().map_err(|_|stale())?),digest:Key(b[32..64].try_into().map_err(|_|stale())?),len:u64::from_be_bytes(b[64..].try_into().map_err(|_|stale())?)};
+        if spec.len==0||spec.len>512{return Err(stale());}
+        let store=s.store.as_ref().ok_or_else(stale)?;let mut raw=Vec::new();store.read(spec,||*c.borrow()).map_err(store_err)?.read_to_end(&mut raw).map_err(|_|stale())?;
+        let receipt=Self::decode(&raw,&s.receipt)?;if receipt.plan()!=spec.id||receipt.record().digest!=spec.digest{return Err(stale());}
+        let mut backup=Vec::new();store.read(receipt.backup(),||*c.borrow()).map_err(store_err)?.read_to_end(&mut backup).map_err(|_|stale())?;
+        if backup!=FETCH_OLD_ABSENT{return Err(stale());}Ok(receipt)
+    }
+}
+// All publication authority originates in exact generated source enrollment,
+// not a normal Open or an IPC path. The selected ordinary path must equal it.
+fn publication_session(exe:&Path,source:&str,workspace:&str,c:&Cancel)->Result<Session>{
+    if !valid_id(workspace){return Err(invalid());}
+    let root=root_parent()?.join(format!("{PREFIX}{workspace}"));
+    if Path::new(source)!=root.join("source"){return Err(denied());}
+    let e=Enrollment::open(&root)?;
+    let mut s=Session::open_recovery(exe,&pb::OwnedRemoteRecheck{workspace_id:workspace.into(),plan_id:e.record.id.0.to_vec()},c)?;
+    s.native.no_external=true;
+    if dir_id(&s.native.path(Repo::Source))?!=s.receipt.source_id||!s.config_bytes()?.ends_with(&fetch_profile_config(&root)?){return Err(denied());}
+    let base=s.ledger.as_ref().ok_or_else(stale)?.verify_identity(s.task.ok_or_else(stale)?,&s.receipt.confirmation()).map_err(ledger_err)?;
+    if base.state!=State::Completed{return Err(stale());}Ok(s)
+}
+fn publication_scene(s:&Session,r:&FetchPublicationReceipt,c:&Cancel)->Result<Option<String>>{
+    let source=s.native.path(Repo::Source);let receiver=s.native.path(Repo::Receiver);
+    s.native.safe_layout(Repo::Source,c)?;s.native.safe_layout(Repo::Receiver,c)?;
+    if dir_id(&source)?!=s.receipt.source_id||dir_id(&receiver)?!=s.receipt.receiver_id||dir_id(&receiver.join("objects"))?!=s.receipt.receiver_objects||
+       dir_id(&receiver.join("refs/heads"))?!=s.receipt.receiver_heads||snapshot_mode(&source,3,c)?!=r.source_other||snapshot(&receiver,false,c)?!=r.receiver||
+       snapshot(&receiver,true,c)?!=s.receipt.receiver_meta{return Err(stale());}
+    if line(s.native.run(Repo::Source,&["rev-parse","--verify","HEAD^{commit}"],None,c)?)?!=r.candidate||
+        s.native.read_ref(Repo::Receiver,&s.receipt.format,c)?.as_deref()!=Some(r.candidate.as_str()){return Err(stale());}
+    let tip=s.tracking(c)?;
+    if tip.as_ref().is_some_and(|v|v!=&r.candidate){return Err(stale());}
+    // Existing closure in source is a hard gate: no objects are copied here.
+    s.native.run(Repo::Source,&["fsck","--full","--strict"],None,c)?;
+    if snapshot_mode(&source,3,c)?!=r.source_other||snapshot(&receiver,false,c)?!=r.receiver||s.tracking(c)?!=tip{return Err(stale());}
+    Ok(tip)
+}
+fn publication_status(s:&Session,r:&FetchPublicationReceipt,qtree:String,t:Task,observed:Result<Option<String>>)->pb::LiveFetchPublication{
+    let verified=observed.is_ok();let tip=observed.ok().flatten().unwrap_or_default();let completed=t.state==State::Completed&&verified&&tip==r.candidate;
+    pb::LiveFetchPublication{tree_id:qtree,workspace_id:s.id.clone(),plan_id:r.plan().0.to_vec(),receipt_digest:r.record().digest.0.to_vec(),candidate_oid:r.candidate.clone(),tracking_ref:TRACKING.into(),
+      absence_backed_up:true,task_id:t.id,sequence:t.sequence,observed_tracking_oid:tip,completed,unknown:!completed,other_source_bytes_unchanged:verified,receiver_unchanged:verified,..Default::default()}
+}
+pub(crate) async fn publication_prepare(exe:PathBuf,source:String,workspace:String,candidate:String,c:Cancel)->Result<pb::LiveFetchPublication>{
+    tokio::task::spawn_blocking(move||{
+        let s=publication_session(&exe,&source,&workspace,&c)?;
+        if candidate!=s.receipt.candidate||s.tracking(&c)?.is_some()||s.observe(&c)?.as_deref()!=Some(candidate.as_str())||
+            !matches!(fs::symlink_metadata(s.root.join("fetch-publication-enrollment")),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(stale());}
+        let r=FetchPublicationReceipt{base:s.receipt.plan(),source_other:snapshot_mode(&s.native.path(Repo::Source),3,&c)?,receiver:snapshot(&s.native.path(Repo::Receiver),false,&c)?,candidate};
+        if publication_scene(&s,&r,&c)?.is_some(){return Err(stale());}
+        let store=s.store.as_ref().ok_or_else(stale)?;
+        store.publish(r.backup(),Cursor::new(FETCH_OLD_ABSENT),||*c.borrow()).map_err(store_err)?;
+        store.publish(r.record(),Cursor::new(r.encode()),||*c.borrow()).map_err(store_err)?;r.save(&s.root)?;
+        let mut challenge=[0;32];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut challenge)).map_err(|_|denied())?;
+        check(&c)?;
+        Ok(pb::LiveFetchPublication{workspace_id:workspace,plan_id:r.plan().0.to_vec(),receipt_digest:r.record().digest.0.to_vec(),challenge:challenge.to_vec(),candidate_oid:r.candidate.clone(),tracking_ref:TRACKING.into(),absence_backed_up:true,plan_ready:true,..Default::default()})
+    }).await.map_err(|_|stale())?
+}
+pub(crate) async fn publication_confirm(exe:PathBuf,source:String,q:pb::LiveFetchPublishConfirm,c:Cancel)->Result<pb::LiveFetchPublication>{
+    tokio::task::spawn_blocking(move||{
+        if !q.explicitly_confirmed{return Err(invalid());}
+        let mut s=publication_session(&exe,&source,&q.workspace_id,&c)?;
+        let r=FetchPublicationReceipt::load(&s,&q.plan_id,&c)?;
+        if q.receipt_digest!=r.record().digest.0||publication_scene(&s,&r,&c)?.is_some(){return Err(stale());}
+        let confirm=r.confirmation(&s.receipt);let ledger=s.ledger.as_mut().ok_or_else(stale)?;
+        let submitted=ledger.submit(&confirm).map_err(ledger_err)?;
+        let Some(ticket)=submitted.ticket else{return Ok(publication_status(&s,&r,q.tree_id,submitted.task,publication_scene(&s,&r,&c)));};
+        let running=ledger.claim(ticket).map_err(ledger_err)?;
+        let result=(||{check(&c)?;
+            if publication_scene(&s,&r,&c)?.is_some(){return Err(stale());}
+            let zero="0".repeat(r.candidate.len());
+            s.native.run(Repo::Source,&["update-ref","--no-deref",TRACKING,&r.candidate,&zero],None,&c)?;
+            publication_scene(&s,&r,&c)
+        })();
+        let success=result.as_ref().is_ok_and(|tip|tip.as_deref()==Some(r.candidate.as_str()));
+        let observed=if result.is_ok(){result}else{publication_scene(&s,&r,&c)};
+        let outcome=if success{Outcome::Completed(domain(b"gitdock/fetch-publication-observed/v1",&r.encode()))}else{Outcome::Unknown};
+        let task=s.ledger.as_mut().ok_or_else(stale)?.record_outcome(running,outcome).map_err(ledger_err)?;
+        Ok(publication_status(&s,&r,q.tree_id,task,observed))
+    }).await.map_err(|_|stale())?
+}
+pub(crate) async fn publication_recheck(exe:PathBuf,source:String,q:pb::LiveFetchPublishRecheck,c:Cancel)->Result<pb::LiveFetchPublication>{
+    tokio::task::spawn_blocking(move||{
+        let mut s=publication_session(&exe,&source,&q.workspace_id,&c)?;let r=FetchPublicationReceipt::load(&s,&q.plan_id,&c)?;
+        let ledger=s.ledger.as_ref().ok_or_else(stale)?;
+        let t=ledger.lookup_plan(s.receipt.source_id,r.plan()).map_err(ledger_err)?.ok_or_else(stale)?;
+        let task=ledger.verify_identity(t.id,&r.confirmation(&s.receipt)).map_err(ledger_err)?;
+        let observed=publication_scene(&s,&r,&c);
+        let task=if observed.as_ref().is_ok_and(|tip|tip.as_deref()==Some(r.candidate.as_str()))&&matches!(task.state,State::Unknown|State::Running|State::CancelRequested|State::Partial|State::Paused){
+            s.ledger.as_mut().ok_or_else(stale)?.reconcile_after_verification(task,Outcome::Completed(domain(b"gitdock/fetch-publication-observed/v1",&r.encode()))).map_err(ledger_err)?
+        }else{task};
+        Ok(publication_status(&s,&r,q.tree_id,task,observed))
+    }).await.map_err(|_|stale())?
+}
 struct ConfigurationLock{path:PathBuf,id:(u64,u64),published:bool}
 impl Drop for ConfigurationLock{
     fn drop(&mut self){
@@ -448,11 +763,18 @@ impl Session{
         tokio::task::spawn_blocking(move||{
             if !q.explicitly_create_owned{return Err(invalid());}
             let pin=build_pin()?;
-            let session=Self::prepare_sync(&exe,pin,&q.object_format,generation,&cancel,true)?;
+            let session=Self::prepare_sync(&exe,pin,&q.object_format,generation,&cancel,true,false)?;
             Ok((session.plan(),session))
         }).await.map_err(|_|stale())?
     }
-    fn prepare_sync(exe:&Path,pin:Key,format:&str,generation:u64,c:&Cancel,persist:bool)->Result<Self>{
+    pub async fn prepare_profile(exe:PathBuf,q:pb::OwnedFetchProfile,generation:u64,cancel:Cancel)->Result<(pb::OwnedRemotePlan,Self)>{
+        tokio::task::spawn_blocking(move||{
+            if !q.explicitly_create_owned{return Err(invalid());}
+            let pin=build_pin()?;let session=Self::prepare_sync(&exe,pin,&q.object_format,generation,&cancel,true,true)?;
+            Ok((session.plan(),session))
+        }).await.map_err(|_|stale())?
+    }
+    fn prepare_sync(exe:&Path,pin:Key,format:&str,generation:u64,c:&Cancel,persist:bool,fetch_profile:bool)->Result<Self>{
         if !matches!(format,"sha1"|"sha256")||generation==0{return Err(invalid());}
         check(c)?;
         let temp=tempfile::Builder::new().prefix(PREFIX).rand_bytes(16).permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root_parent()?).map_err(|_|stale())?;
@@ -460,6 +782,10 @@ impl Session{
         let native=Native::install(&root,exe,pin)?;
         native.init(Repo::Source,format,c)?;native.init(Repo::Receiver,format,c)?;native.init(Repo::Independent,format,c)?;
         let source=native.path(Repo::Source);let receiver=native.path(Repo::Receiver);let independent=native.path(Repo::Independent);
+        if fetch_profile{
+            let old=regular(&source.join(".git/config"),1024)?;let mut new=old.clone();new.extend(fetch_profile_config(&root)?);
+            config_cas(&source.join(".git"),&old,&new,c)?;
+        }
         let body=b"generated transfer fixture\n";
         for(name,bytes)in [("draft.txt",body.as_slice()),("loose.txt",b"untracked remains local\n".as_slice())]{
             let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(source.join(name)).map_err(|_|stale())?;
@@ -581,7 +907,7 @@ impl Session{
         let root=root_parent()?.join(format!("{PREFIX}{}",q.workspace_id));
         let enrollment=Enrollment::open(&root)?;
         if q.plan_id!=enrollment.record.id.0{return Err(stale());}
-        let native=Native{exe:root.join("pinned-git"),home:root.join("home"),root:root.clone(),root_id:enrollment.root_id,pin};
+        let native=Native{exe:root.join("pinned-git"),home:root.join("home"),root:root.clone(),root_id:enrollment.root_id,pin,no_external:false,fetch_bin:None};
         native.attest()?;
         let source=native.path(Repo::Source);let receiver=native.path(Repo::Receiver);let independent=native.path(Repo::Independent);
         for p in [&source,&receiver,&independent]{private(p)?;}
@@ -657,7 +983,7 @@ impl Session{
         self.verify_receipt(c)?;
         let task=self.ledger.as_ref().ok_or_else(stale)?.verify_identity(self.task.ok_or_else(stale)?,&self.receipt.confirmation()).map_err(ledger_err)?;
         if task.state!=State::Completed||self.observe(c)?.as_deref()!=Some(self.receipt.candidate.as_str())||self.tracking(c)?.is_some(){return Err(stale());}
-        let config=self.config_bytes()?;if config.ends_with(UPSTREAM_SUFFIX)||config.len()>1024{return Err(stale());}
+        let config=self.config_bytes()?;if config.ends_with(UPSTREAM_SUFFIX)||config.ends_with(&fetch_profile_config(&self.root)?)||config.len()>1024{return Err(stale());}
         let mut after=config.clone();after.extend(UPSTREAM_SUFFIX);
         let receipt=UpstreamReceipt{base:self.receipt.plan(),other:source_unaffected(&self.native.path(Repo::Source),c)?,before:key(&config),after:key(&after),config_len:config.len() as u64,candidate:self.receipt.candidate.clone()};
         let store=self.store.as_ref().ok_or_else(stale)?;
@@ -783,7 +1109,7 @@ mod tests{
         // Only this test-only enrollment calculates a fixture pin; runtime
         // pinning is a separate reviewed install-attestation requirement.
         let (tx,c)=tokio::sync::watch::channel(false);
-        (Session::prepare_sync(&exe,pin,format,7,&c,false).unwrap(),c,tx)
+        (Session::prepare_sync(&exe,pin,format,7,&c,false,false).unwrap(),c,tx)
     }
     fn request(id:u64,action:Action)->pb::Request{pb::Request{request_id:id,generation:7,action:Some(action)}}
     fn plan(s:&mut Session,c:&Cancel,format:&str)->pb::OwnedRemotePlan{
@@ -861,3 +1187,5 @@ mod tests{
 }
 #[cfg(target_os="linux")]
 pub use linux::{Session,policy_probe};
+#[cfg(target_os="linux")]
+pub(crate) use linux::{LiveTarget,publication_prepare,publication_confirm,publication_recheck};

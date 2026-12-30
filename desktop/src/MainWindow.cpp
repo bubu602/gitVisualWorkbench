@@ -240,6 +240,7 @@ void MainWindow::buildUi() {
     side->addWidget(label(tr("迁移与集成"),"section"));
     ignoreEditor_=button(tr("编辑忽略规则 · 私有练习"));ignoreEditor_->setObjectName("ignoreEditorButton");side->addWidget(ignoreEditor_);connect(ignoreEditor_,&QPushButton::clicked,this,&MainWindow::queryIgnoreEditor);
     undoPreflight_=button(tr("撤销操作 · 证据预检"));undoPreflight_->setObjectName("undoPreflightButton");side->addWidget(undoPreflight_);connect(undoPreflight_,&QPushButton::clicked,this,&MainWindow::queryUndoPreflight);
+    ordinaryUntrack_=button(tr("停止跟踪 · 受限普通事务"));ordinaryUntrack_->setObjectName("ordinaryUntrackButton");side->addWidget(ordinaryUntrack_);connect(ordinaryUntrack_,&QPushButton::clicked,this,[this]{queryOrdinaryUntrack();});
     fileOperation_=button(tr("文件与贮藏 · 私有练习"));fileOperation_->setObjectName("fileOperationButton");side->addWidget(fileOperation_);connect(fileOperation_,&QPushButton::clicked,this,[this]{queryFileOperation();});
     commitIgnore_=button(tr("提交忽略规则检查"));commitIgnore_->setObjectName("commitIgnoreButton");side->addWidget(commitIgnore_);connect(commitIgnore_,&QPushButton::clicked,this,&MainWindow::queryCommitIgnore);
     recoveryLive_=button(tr("未完成变基 · 现场核对"));recoveryLive_->setObjectName("recoveryLiveButton");side->addWidget(recoveryLive_);connect(recoveryLive_,&QPushButton::clicked,this,&MainWindow::queryRecoveryLive);
@@ -1261,6 +1262,7 @@ void MainWindow::beginHello() {
     queue({Kind::Hello,std::move(request)});
 }
 void MainWindow::openTrusted(const QString &path) {
+    ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;
     ordinaryFileInput_.Clear();ordinaryStashOid_.clear();ordinaryApplySelected_=false;
     ignoreEditorState_.Clear();ignoreEditorDraft_.Clear();fileOperationState_.Clear();fileOperationOriginal_.Clear();recoveryLabSnapshot_.Clear();recoveryAutoPending_=false;recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;
     replaySelection_.reset();rememberedSearch_.reset();if(path!=authorizedPath_){commitMessageDraft_.clear();mergeMessageDraft_.clear();mergeMessageTree_.clear();mergeMessageLeft_.clear();mergeMessageRight_.clear();}
@@ -1308,6 +1310,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             setStatus(qs(r.failure().message()));
             if(kind==Kind::AdvancedLog&&hasRepo_&&finished.request.advanced_log().tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_&&!terminalDialogOpen_)
                 showTerminalSessions(finished.request.advanced_log().session_id());
+            if(kind==Kind::RawWorktreePrepare)ordinaryStageIntent_.reset();
             if(kind==Kind::RepositoryStructure&&pages_->currentWidget()==structurePage_)structureStatus_->setText(qs(r.failure().message()));
             if(kind==Kind::Hello) {handshaken_=false;pendingOpen_.clear();pendingInit_.reset();relocateFrom_.clear();}
             if(kind==Kind::Open) {relocateFrom_.clear();hasRepo_=false;repoName_->setText(tr("未打开仓库"));}
@@ -1319,6 +1322,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             if(kind==Kind::Detail) detailDirection_->setText(qs(r.failure().message()));
             if(kind==Kind::HistoryEditPreview&&pages_->currentWidget()==historyPage_)QMessageBox::information(this,tr("拆分预览不可用"),qs(r.failure().message())+tr("。当前未更改任何引用；可使用分支比较中的交互式变基草稿。"));
             if((kind==Kind::ReplayBasePreview||kind==Kind::ReplayRangePreview)&&pages_->currentWidget()==historyPage_)showReplayFailure(qs(r.failure().message()));
+            if((kind==Kind::NativeHistorySplit||kind==Kind::NativeReplay)&&pages_->currentWidget()==historyPage_)QMessageBox::information(this,tr("私有实验性预演未完成"),qs(r.failure().message())+tr("。没有可应用的结果；未开放源仓库写入。"));
             if(kind==Kind::Staged) stagedBanner_->setText(qs(r.failure().message()));
             if(kind==Kind::CommitReview && pages_->currentWidget()==workspacePage_) {
                 stagedBanner_->setText(qs(r.failure().message())+tr("。草稿保留在本次会话内，请刷新暂存区后重试。"));
@@ -1359,6 +1363,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.connection_security().tree_id()==finished.request.connection_security().tree_id()&&
                   r.connection_security().kind()==finished.request.connection_security().kind()){
             if(pages_->currentWidget()==historyPage_)showConnectionSecurity(r.connection_security());
+        } else if(kind==Kind::OrdinaryStagePreview&&r.has_ordinary_stage_preview()){
+            showOrdinaryStagePreview(r.ordinary_stage_preview(),finished.request.ordinary_stage_preview(),r.request_id());
+        } else if(kind==Kind::OrdinaryStageBuild&&r.has_ordinary_stage_candidate()){
+            showOrdinaryStageCandidate(r.ordinary_stage_candidate(),finished.request.ordinary_stage_build());
         } else if(kind==Kind::RawWorktreePrepare&&r.has_raw_worktree_plan()){
             showRawWorktreePlan(r.raw_worktree_plan(),finished.request.raw_worktree_prepare(),r.request_id());
         } else if(kind==Kind::RawWorktreeRead&&r.has_raw_worktree_read()){
@@ -1405,6 +1413,18 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                 else if(v.digest()==q.expected_digest()&&v.preview_available()&&v.has_preview()&&v.preview().head_oid()==repo_.head_oid())showCommitReplayPreview(v.preview(),true);}
         } else if(kind==Kind::UndoBackup&&r.has_undo_backup()&&r.undo_backup().tree_id()==repo_.tree_id()&&r.undo_backup().tree_id()==finished.request.undo_backup().tree_id()){
             if(pages_->currentWidget()==historyPage_)showUndoBackup(r.undo_backup());
+        } else if(kind==Kind::OrdinaryUntrackReview&&r.has_ordinary_untrack_review()&&r.ordinary_untrack_review().tree_id()==repo_.tree_id()&&r.ordinary_untrack_review().path_key()==finished.request.ordinary_untrack_review().path_key()){
+            const auto &v=r.ordinary_untrack_review();
+            if(v.plan_id().size()==32&&v.raw_equal_head_index_live()&&v.candidate_verified()&&v.working_file_retained()){
+                ordinaryUntrackReview_=v;ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;if(pages_->currentWidget()==historyPage_)showOrdinaryUntrackReview(v);
+            }
+        } else if(kind==Kind::OrdinaryUntrackBackup&&r.has_ordinary_untrack_backup()&&r.ordinary_untrack_backup().tree_id()==repo_.tree_id()&&r.ordinary_untrack_backup().plan_id()==finished.request.ordinary_untrack_backup().plan_id()){
+            const auto &v=r.ordinary_untrack_backup();if(v.independently_verified()&&v.challenge().size()==32&&v.receipt_digest().size()==32&&v.backup_digest().size()==32){
+                ordinaryUntrackBackup_=v;if(pages_->currentWidget()==historyPage_)showOrdinaryUntrackBackup(v);}
+        } else if((kind==Kind::OrdinaryUntrackConfirm&&r.has_ordinary_untrack_confirm())||(kind==Kind::OrdinaryUntrackStatus&&r.has_ordinary_untrack_status())){
+            const auto &v=kind==Kind::OrdinaryUntrackConfirm?r.ordinary_untrack_confirm():r.ordinary_untrack_status();
+            const auto &id=kind==Kind::OrdinaryUntrackConfirm?finished.request.ordinary_untrack_confirm().plan_id():finished.request.ordinary_untrack_status().plan_id();
+            if(v.tree_id()==repo_.tree_id()&&v.plan_id()==id&&v.plan_id()==ordinaryUntrackReview_.plan_id()&&pages_->currentWidget()==historyPage_)showOrdinaryUntrackStatus(v);
         } else if((kind==Kind::FileOperationPlan&&r.has_file_operation_plan())||(kind==Kind::FileOperationRead&&r.has_file_operation_read())||(kind==Kind::FileOperationExecute&&r.has_file_operation_execute())){
             const auto &v=kind==Kind::FileOperationPlan?r.file_operation_plan():kind==Kind::FileOperationRead?r.file_operation_read():r.file_operation_execute();
             bool same=v.tree_id()==repo_.tree_id()&&!v.session_id().empty()&&!v.snapshot().empty();
@@ -1510,6 +1530,14 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         } else if(kind==Kind::AliasConfig && r.has_alias_config()&&
                   r.alias_config().tree_id()==repo_.tree_id()&&r.alias_config().tree_id()==finished.request.alias_config().tree_id()) {
             if(pages_->currentWidget()==historyPage_)showAliasConfig(r.alias_config());
+        } else if((kind==Kind::LiveFetchPublishPrepare||kind==Kind::LiveFetchPublishConfirm||kind==Kind::LiveFetchPublishRecheck)&&r.has_live_fetch_publication()&&r.live_fetch_publication().tree_id()==repo_.tree_id()){
+            if(pages_->currentWidget()==historyPage_)showLiveFetchPublication(r.live_fetch_publication(),finished.request);
+        } else if(kind==Kind::LiveFetchPreview&&r.has_live_fetch_observation()&&r.live_fetch_observation().tree_id()==repo_.tree_id()&&r.live_fetch_observation().tree_id()==finished.request.live_fetch_preview().tree_id()&&r.live_fetch_observation().remote_name()==finished.request.live_fetch_preview().remote_name()&&r.live_fetch_observation().workspace_id()==finished.request.live_fetch_preview().workspace_id()){
+            if(pages_->currentWidget()==historyPage_)showLiveFetchObservation(r.live_fetch_observation(),finished.request.live_fetch_preview());
+        } else if(kind==Kind::LiveRemotePrepare && r.has_live_remote_plan()&&r.live_remote_plan().tree_id()==repo_.tree_id()&&r.live_remote_plan().tree_id()==finished.request.live_remote_prepare().tree_id()&&r.live_remote_plan().remote_name()==finished.request.live_remote_prepare().remote_name()){
+            if(pages_->currentWidget()==historyPage_)showLiveRemotePlan(r.live_remote_plan(),finished.request.live_remote_prepare());
+        } else if(kind==Kind::LiveRemoteRead && r.has_live_remote_observation()&&r.live_remote_observation().tree_id()==repo_.tree_id()&&r.live_remote_observation().tree_id()==finished.request.live_remote_read().tree_id()&&r.live_remote_observation().remote_name()==finished.request.live_remote_read().remote_name()&&r.live_remote_observation().workspace_id()==finished.request.live_remote_read().workspace_id()){
+            if(pages_->currentWidget()==historyPage_)showLiveRemoteObservation(r.live_remote_observation(),finished.request.live_remote_read());
         } else if(kind==Kind::RemoteEndpointDraft && r.has_remote_endpoint_draft()&&r.remote_endpoint_draft().tree_id()==repo_.tree_id()&&r.remote_endpoint_draft().tree_id()==finished.request.remote_endpoint_draft().tree_id()&&r.remote_endpoint_draft().remote_name()==finished.request.remote_endpoint_draft().remote_name()&&r.remote_endpoint_draft().operation()==finished.request.remote_endpoint_draft().operation()){
             if(pages_->currentWidget()==historyPage_)showRemoteEndpointDraft(r.remote_endpoint_draft(),finished.request.remote_endpoint_draft());
         } else if(kind==Kind::RemoteReview && r.has_remote_review()&&r.remote_review().tree_id()==repo_.tree_id()&&r.remote_review().tree_id()==finished.request.remote_review().tree_id()&&r.remote_review().remote_name()==finished.request.remote_review().remote_name()){
@@ -1942,6 +1970,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.tag_draft().target_oid()==finished.request.tag_draft().target_oid()&&
                   r.tag_draft().name()==finished.request.tag_draft().name()&&r.tag_draft().annotated()==finished.request.tag_draft().annotated()){
             if(pages_->currentWidget()==historyPage_&&qs(r.tag_draft().target_oid())==detailOid_)showTagDraft(r.tag_draft());
+        } else if(kind==Kind::DurableRestoreTarget&&r.has_durable_restore_target()){showDurableRestoreTarget(finished.request.durable_restore_target(),r.durable_restore_target());
         } else if(kind==Kind::DurableBackupExport&&r.has_durable_backup_export()){showDurableBackupExport(finished.request.durable_backup_export(),r.durable_backup_export());
         } else if(kind==Kind::DurableBackupRestore&&r.has_durable_backup_restore()){showDurableBackupRestore(finished.request.durable_backup_restore(),r.durable_backup_restore());
         } else if(kind==Kind::ResetRehearsal&&r.has_reset_rehearsal()){showResetRehearsal(finished.request.reset_rehearsal(),r.reset_rehearsal());
@@ -2039,6 +2068,10 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                   r.patch_equivalence().left().oid()==finished.request.patch_equivalence().left_oid()&&r.patch_equivalence().right().oid()==finished.request.patch_equivalence().right_oid()&&
                   r.patch_equivalence().equivalent()==(r.patch_equivalence().left().stable_id()==r.patch_equivalence().right().stable_id())){
             presentPatch(r.patch_equivalence().left(),&r.patch_equivalence().right());
+        } else if(kind==Kind::NativeHistorySplit&&r.has_native_history_split()&&r.native_history_split().has_selection()&&r.native_history_split().selection().SerializeAsString()==finished.request.native_history_split().SerializeAsString()){
+            if(pages_->currentWidget()==historyPage_&&qs(r.native_history_split().selection().commit_oid())==detailOid_)showNativeHistorySplit(r.native_history_split());
+        } else if(kind==Kind::NativeReplay&&r.has_native_replay()&&r.native_replay().has_selection()&&r.native_replay().selection().SerializeAsString()==finished.request.native_replay().SerializeAsString()){
+            if(pages_->currentWidget()==historyPage_)showNativeReplay(r.native_replay());
         } else if(kind==Kind::HistoryEditPreview&&r.has_detail()&&r.detail().has_revision()&&r.detail().tree_id()==finished.request.detail().tree_id()&&r.detail().tree_id()==repo_.tree_id()&&r.detail().revision().oid()==finished.request.detail().oid()&&finished.request.detail().base_oid().empty()){
             if(pages_->currentWidget()==historyPage_&&qs(r.detail().revision().oid())==detailOid_)showHistoryEditPreview(r.detail());
         } else if(kind==Kind::Detail && r.has_detail() && r.detail().tree_id()==repo_.tree_id()) {
@@ -2090,6 +2123,7 @@ void MainWindow::result(const gitdock::v1::Response &r) {
     updateControls();
 }
 void MainWindow::offline(const QString &message) {
+    ordinaryUntrackReview_.Clear();ordinaryUntrackBackup_.Clear();ordinaryUntrackConfirmed_=false;
     ordinaryFileInput_.Clear();ordinaryStashOid_.clear();ordinaryApplySelected_=false;
     for(auto &session:querySessions_)if(!session.finished){session.finished=true;session.error=tr("核心离线，未收到进程退出结果。");}
     ignoreEditorState_.Clear();ignoreEditorDraft_.Clear();fileOperationState_.Clear();fileOperationOriginal_.Clear();recoveryLabSnapshot_.Clear();recoveryAutoPending_=false;recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;
@@ -3533,10 +3567,11 @@ void MainWindow::showBackupInspection(const gitdock::v1::BackupInspection &v,con
     l->addWidget(label(v.raw_index_present()?tr("包含原始索引字节；可独立恢复检验。"):tr("未包含原始索引字节；此版本不能通过完整物理索引核验。")));
     int action=0;auto *next=button(tr("预检查新恢复目录（不创建）"));l->addWidget(next);connect(next,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
     auto *independent=button(tr("独立恢复校验（仅私有临时目录）"));independent->setEnabled(v.raw_index_present());l->addWidget(independent);connect(independent,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
+    auto *restore=button(tr("恢复到全新独立仓库（先复核）"));restore->setEnabled(v.raw_index_present());l->addWidget(restore);connect(restore,&QPushButton::clicked,&dialog,[&]{action=3;dialog.accept();});
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);close->setFocus();
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=q.tree_id())return;
     if(action==2){gitdock::v1::Request req;auto *p=req.mutable_durable_backup_restore();*p->mutable_backup()=q;p->set_expected_manifest_digest(v.manifest_digest());queue({Kind::DurableBackupRestore,std::move(req)});return;}
-    if(action!=1)return;
+    if(action!=1&&action!=3)return;
     const auto selectedParent=QFileDialog::getExistingDirectory(this,tr("选择计划恢复目录的现有父目录"));
     if(selectedParent.isEmpty())return;const auto parent=QFileInfo(selectedParent).canonicalFilePath();if(parent.isEmpty())return;
     bool ok=false;
@@ -3545,6 +3580,7 @@ void MainWindow::showBackupInspection(const gitdock::v1::BackupInspection &v,con
     const auto branch=QInputDialog::getText(this,tr("恢复分支草稿"),tr("输入计划使用的新本地分支名称"),QLineEdit::Normal,{},&ok);
     if(!ok||branch.isEmpty())return;
     if(!hasRepo_||active_||repo_.tree_id()!=q.tree_id())return;
+    if(action==3){gitdock::v1::Request req;auto *p=req.mutable_durable_restore_target();*p->mutable_backup()=q;p->set_expected_manifest_digest(v.manifest_digest());p->set_target_parent(utf8(parent));p->set_target_leaf(utf8(leaf));p->set_branch_name(utf8(branch));p->set_explicitly_selected(true);queue({Kind::DurableRestoreTarget,std::move(req)});return;}
     gitdock::v1::Request r;auto *p=r.mutable_backup_restore_precheck();*p->mutable_backup()=q;p->set_tree_id(q.tree_id());
     p->set_expected_manifest_digest(v.manifest_digest());p->set_target_parent(utf8(parent));p->set_target_leaf(utf8(leaf));p->set_branch_name(utf8(branch));p->set_explicitly_selected(true);
     queue({Kind::BackupRestorePrecheck,std::move(r)});
@@ -4034,6 +4070,7 @@ void MainWindow::updateControls() {
     trackingGraph_->setEnabled(hasRepo_&&!active_);ancestorGraph_->setEnabled(hasRepo_&&!active_);
     ignoreEditor_->setEnabled(hasRepo_&&!active_);undoPreflight_->setEnabled(hasRepo_&&!active_);
     fileOperation_->setEnabled(hasRepo_&&!active_);commitIgnore_->setEnabled(hasRepo_&&!active_);
+    ordinaryUntrack_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     recoveryLive_->setEnabled(hasRepo_&&!active_&&!repo_.bare());recoveryLab_->setEnabled(hasRepo_&&!active_);
     ordinaryFile_->setEnabled(hasRepo_&&!active_&&!repo_.bare());ordinaryStash_->setEnabled(hasRepo_&&!active_&&!repo_.bare());
     migrationBridge_->setEnabled(hasRepo_&&!active_);migrationQuilt_->setEnabled(hasRepo_&&!active_);migrationCvs_->setEnabled(hasRepo_&&!active_);migrationTool_->setEnabled(hasRepo_&&!active_);migrationWeb_->setEnabled(hasRepo_&&!active_);
@@ -4823,3 +4860,4 @@ void MainWindow::showTerminalSessions(quint64 preferred){
 #include "HistoryEditReplay.inc"
 #include "PrivateAuth.inc"
 #include "OrdinaryFilePreflight.inc"
+#include "OrdinaryUntrack.inc"

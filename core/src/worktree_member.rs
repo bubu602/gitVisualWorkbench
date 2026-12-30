@@ -129,6 +129,25 @@ pub(crate) fn exact_member(key: &[u8], oid_len: usize, output: &[u8]) -> Result<
     Ok(record.member())
 }
 
+/// Exact logical record readback of all unselected entries, including native
+/// stat/debug flags, in order. Only a single ordinary selected stage-0 record
+/// is elided. The caller compares complete before/after private index views.
+pub(crate) fn other_records(mut output:&[u8],key:&[u8],oid_len:usize)->Result<Vec<Vec<u8>>,MemberError>{
+    if output.len()>MAX_INVENTORY_OUTPUT||key.is_empty(){return Err(MemberError::Limit);}
+    let mut others=Vec::new();let mut selected=false;let mut count=0;
+    while !output.is_empty(){
+        count+=1;if count>MAX_INVENTORY_RECORDS{return Err(MemberError::Limit);}
+        let(record,rest)=index_record(output,oid_len)?;
+        let size=output.len()-rest.len();
+        if record.key==key{
+            if selected||!record.regular_candidate(){return Err(MemberError::Unsupported);}selected=true;
+        }else{others.push(output[..size].to_vec());}
+        output=rest;
+    }
+    if !selected{return Err(MemberError::Missing);}
+    Ok(others)
+}
+
 /// A raw key and index header from a verified private index. The caller must
 /// still verify its exact membership, blob and worktree policy before use.
 pub(crate) struct TrackedCandidate {

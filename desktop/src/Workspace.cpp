@@ -4,6 +4,9 @@
 
 #include <QListWidget>
 #include <QDialog>
+#include <QDialogButtonBox>
+#include <QItemSelectionModel>
+#include <QSet>
 #include <QMessageBox>
 #include <QVBoxLayout>
 #include <QHeaderView>
@@ -211,7 +214,7 @@ void MainWindow::showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 
     if(list.raw_selected_available()&&!list.preview_available()){
         worktreePane_->setRawReadRequest([this](const Pane::Selection &selection){
             if(active_||!hasRepo_||pages_->currentWidget()!=worktreePage_)return;
-            gitdock::v1::Request r;auto *q=r.mutable_raw_worktree_prepare();
+            ordinaryStageIntent_.reset();gitdock::v1::Request r;auto *q=r.mutable_raw_worktree_prepare();
             q->set_tree_id(selection.treeId.toStdString());q->set_staged_snapshot_id(selection.stagedSnapshotId.toStdString());q->set_path_key(selection.pathKey.toStdString());
             if(!rawSelectionMatches(*q)){setStatus(tr("所选索引路径已变化，未读取。"));return;}
             queue({Kind::RawWorktreePrepare,std::move(r)});
@@ -390,20 +393,22 @@ bool MainWindow::rawSelectionMatches(const gitdock::v1::RawWorktreePrepareQuery 
 void MainWindow::showRawWorktreePlan(const gitdock::v1::RawWorktreePlan &plan,const gitdock::v1::RawWorktreePrepareQuery &q,quint64 id){
     if(!plan.has_selection()||plan.selection().SerializeAsString()!=q.SerializeAsString()||
        plan.plan_id()!=id||!plan.raw_only()||plan.max_rows()!=200||plan.index_oid().size()!=(repo_.object_format()=="sha256"?64u:40u)||plan.index_oid().find_first_not_of("0123456789abcdef")!=std::string::npos){offline(tr("原始字节比较预检响应与所选路径不一致。"));return;}
+    const bool stage=ordinaryStageIntent_&&ordinaryStageIntent_->SerializeAsString()==q.SerializeAsString();
+    ordinaryStageIntent_.reset();
     auto reply=[&](bool confirm){
         if(active_)return;
-        gitdock::v1::Request request;auto *read=request.mutable_raw_worktree_read();
-        *read->mutable_selection()=q;read->set_plan_id(plan.plan_id());read->set_confirm_raw_read(confirm);
-        queue({Kind::RawWorktreeRead,std::move(request)});
+        gitdock::v1::Request request;
+        if(stage){auto *preview=request.mutable_ordinary_stage_preview();*preview->mutable_selection()=q;preview->set_raw_plan_id(plan.plan_id());preview->set_confirm_private_preview(confirm);queue({Kind::OrdinaryStagePreview,std::move(request)});}
+        else{auto *read=request.mutable_raw_worktree_read();*read->mutable_selection()=q;read->set_plan_id(plan.plan_id());read->set_confirm_raw_read(confirm);queue({Kind::RawWorktreeRead,std::move(request)});}
     };
     if(!rawSelectionMatches(q)){reply(false);return;}
     const auto path=QString::fromUtf8(QByteArray::fromStdString(q.path_key()));
-    QMessageBox prompt(QMessageBox::Question,tr("授权读取单个已跟踪文件"),
+    QMessageBox prompt(QMessageBox::Question,stage?tr("授权读取单个文件以预览私有分块候选"):tr("授权读取单个已跟踪文件"),
         tr("仓库：%1\n确切路径：%2\n索引对象：%3\n\n只读取此文件并与已核对的索引 blob 比较原始字节。未证明全局/系统转换规则等价，不代表 Git 工作树状态，也不提供暂存或写入权限。仅展示最多 200 个脱敏差异行。")
-            .arg(QString::fromStdString(repo_.root()),path,QString::fromStdString(plan.index_oid())),
+            .arg(QString::fromStdString(repo_.root()),path,QString::fromStdString(plan.index_oid()))+(stage?tr("\n仅生成独立候选选区；任何实际索引修改均禁止。"):QString()),
         QMessageBox::Yes|QMessageBox::Cancel,this);
     prompt.setObjectName("rawWorktreeConsent");prompt.setTextFormat(Qt::PlainText);prompt.setDefaultButton(QMessageBox::Cancel);
-    auto *accept=prompt.button(QMessageBox::Yes);if(accept)accept->setText(tr("授权仅此文件的原始字节读取"));
+    auto *accept=prompt.button(QMessageBox::Yes);if(accept)accept->setText(stage?tr("授权此文件，仅预览私有分块"):tr("授权仅此文件的原始字节读取"));
     const auto decision=prompt.exec();reply(decision==QMessageBox::Yes&&rawSelectionMatches(q));
 }
 void MainWindow::showRawWorktreeRead(const gitdock::v1::RawWorktreeRead &result,const gitdock::v1::RawWorktreeReadQuery &q){
@@ -439,6 +444,101 @@ void MainWindow::showRawWorktreeRead(const gitdock::v1::RawWorktreeRead &result,
         const auto ending=row.ending()==PREVIEW_LF?QStringLiteral("LF"):row.ending()==PREVIEW_CRLF?QStringLiteral("CRLF"):row.ending()==PREVIEW_NO_FINAL_NEWLINE?tr("无末尾换行"):QString();
         if(ending.isEmpty()){offline(tr("原始字节行尾格式不一致。"));return;}
         table->setItem(i,2,new QTableWidgetItem(ending));if(row.truncated())value+=tr("（截断）");if(row.escaped_controls())value+=tr("（控制字符已转义）");table->setItem(i,3,new QTableWidgetItem(value));
+    }
+    auto *stageButton=new QPushButton(tr("打开分块候选（仅私有）"));stageButton->setObjectName("ordinaryStageCandidateOpen");stageButton->setEnabled(result.disposition()==WORKTREE_TEXT&&!result.truncated());l->addWidget(stageButton);
+    auto *close=new QPushButton(tr("关闭"));l->addWidget(close);bool stage=false;
+    connect(stageButton,&QPushButton::clicked,&d,[&]{stage=true;d.accept();});connect(close,&QPushButton::clicked,&d,&QDialog::reject);close->setFocus();
+    if(d.exec()==QDialog::Accepted&&stage&&!active_&&rawSelectionMatches(q.selection())){
+        ordinaryStageIntent_=q.selection();gitdock::v1::Request request;*request.mutable_raw_worktree_prepare()=q.selection();queue({Kind::RawWorktreePrepare,std::move(request)});
+    }
+}
+
+void MainWindow::showOrdinaryStagePreview(const gitdock::v1::OrdinaryStagePreview &p,const gitdock::v1::OrdinaryStagePreviewQuery &q,quint64 id){
+    using namespace gitdock::v1;
+    if(!q.confirm_private_preview()||!q.has_selection()||!p.has_selection()||p.selection().SerializeAsString()!=q.selection().SerializeAsString()||
+       p.session_id()!=id||!p.raw_only()||p.execution_allowed()||!p.total_rows()||p.total_rows()>200||p.lines_size()!=int(p.total_rows())){
+        offline(tr("分块私有预览响应与选区不一致"));return;
+    }
+    auto decline=[&]{
+        if(active_)return;gitdock::v1::Request r;auto *build=r.mutable_ordinary_stage_build();*build->mutable_selection()=q.selection();
+        build->set_session_id(id);build->set_total_rows(p.total_rows());build->set_confirm_private_candidate(false);queue({Kind::OrdinaryStageBuild,std::move(r)});
+    };
+    if(!rawSelectionMatches(q.selection())){decline();return;}
+    QDialog d(this);d.setWindowTitle(tr("原始字节分块候选（非实际暂存）"));d.resize(1050,640);auto *l=new QVBoxLayout(&d);
+    auto *info=new QLabel(tr("文件：%1\n索引对象：%2\n仅生成应用私有索引候选，实际索引、HEAD、工作树绝不写入。完整差异最多 200 行；遮盖行需额外私有确认；截断及非 UTF-8 行不允许选取。")
+        .arg(QString::fromUtf8(QByteArray::fromStdString(q.selection().path_key())),QString::fromStdString(p.old_index_oid())));
+    info->setWordWrap(true);info->setTextFormat(Qt::PlainText);l->addWidget(info);
+    auto *table=new QTableWidget(p.lines_size(),4);table->setObjectName("ordinaryStageSelectionRows");table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    table->setHorizontalHeaderLabels({tr("块"),tr("侧"),tr("原行号"),tr("脱敏行")});table->horizontalHeader()->setSectionResizeMode(3,QHeaderView::Stretch);l->addWidget(table,1);
+    QSet<QString> seen;
+    for(int i=0;i<p.lines_size();++i){
+        const auto &row=p.lines(i);const auto identifier=QStringLiteral("%1/%2/%3").arg(row.hunk()).arg(row.added()).arg(row.ordinal());
+        if(row.hunk()>=p.total_rows()||row.ordinal()>=p.total_rows()||seen.contains(identifier)||!row.source_line()||row.source_line()>100000||row.display_text().size()>1024||
+           (row.kind()!=PREVIEW_TEXT&&row.kind()!=PREVIEW_MASKED&&row.kind()!=PREVIEW_NON_UTF8)||(row.kind()!=PREVIEW_TEXT&&!row.display_text().empty())){offline(tr("分块预览行身份无效"));return;}
+        seen.insert(identifier);QString value=row.kind()==PREVIEW_TEXT?QString::fromStdString(row.display_text()):row.kind()==PREVIEW_MASKED?tr("[敏感内容已隐藏]"):tr("[非 UTF-8 内容未展示]");
+        if(row.truncated())value+=tr("（截断）");if(row.escaped_controls())value+=tr("（控制字符转义）");
+        const QStringList cells={QString::number(row.hunk()+1),row.added()?"+":"−",QString::number(row.source_line()),value};
+        for(int j=0;j<4;j++){auto *item=new QTableWidgetItem(cells[j]);if((row.kind()!=PREVIEW_TEXT&&row.kind()!=PREVIEW_MASKED)||row.truncated())item->setFlags(item->flags()&~Qt::ItemIsSelectable);table->setItem(i,j,item);}
+    }
+    auto *buttons=new QDialogButtonBox;l->addWidget(buttons);
+    auto *block=buttons->addButton(tr("选择当前完整块"),QDialogButtonBox::ActionRole);block->setObjectName("ordinaryStageSelectBlock");
+    connect(block,&QPushButton::clicked,&d,[&]{
+        const int row=table->currentRow();if(row<0||row>=p.lines_size())return;const auto hunk=p.lines(row).hunk();
+        for(int i=0;i<p.lines_size();++i)if(p.lines(i).hunk()==hunk&&!(table->item(i,0)->flags()&Qt::ItemIsSelectable)){info->setText(tr("当前块包含截断或非 UTF-8 行，不能选择完整块。"));return;}
+        table->clearSelection();
+        for(int i=0;i<p.lines_size();++i)if(p.lines(i).hunk()==hunk)table->selectionModel()->select(table->model()->index(i,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);
+    });
+    auto *run=buttons->addButton(tr("创建所选行的私有候选"),QDialogButtonBox::AcceptRole);run->setObjectName("ordinaryStageBuild");run->setEnabled(false);
+    auto *close=buttons->addButton(tr("取消"),QDialogButtonBox::RejectRole);close->setDefault(true);
+    connect(table,&QTableWidget::itemSelectionChanged,&d,[&]{run->setEnabled(!table->selectionModel()->selectedRows().isEmpty());});
+    connect(run,&QPushButton::clicked,&d,&QDialog::accept);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    if(d.exec()!=QDialog::Accepted||active_||!rawSelectionMatches(q.selection())){decline();return;}
+    const auto rows=table->selectionModel()->selectedRows();
+    if(rows.isEmpty()){decline();return;}
+    QMessageBox consent(QMessageBox::Question,tr("确认创建私有分块候选"),tr("仅使用选定的 %1 行共 %2 行，在应用私有对象及索引副本中构建并回读。实际仓库绝不写入；不会自动替换整文件。")
+       .arg(rows.size()).arg(p.total_rows()),QMessageBox::Yes|QMessageBox::Cancel,this);
+    consent.setObjectName("ordinaryStageBuildConsent");consent.setTextFormat(Qt::PlainText);consent.setDefaultButton(QMessageBox::Cancel);
+    if(consent.exec()!=QMessageBox::Yes||active_||!rawSelectionMatches(q.selection())){decline();return;}
+    gitdock::v1::Request r;auto *build=r.mutable_ordinary_stage_build();*build->mutable_selection()=q.selection();build->set_session_id(id);build->set_total_rows(p.total_rows());build->set_confirm_private_candidate(true);
+    int masked=0;
+    for(const auto &index:rows){
+        if(index.row()<0||index.row()>=p.lines_size()){decline();return;}
+        const auto &row=p.lines(index.row());if((row.kind()!=PREVIEW_TEXT&&row.kind()!=PREVIEW_MASKED)||row.truncated()){decline();return;}
+        if(row.kind()==PREVIEW_MASKED)++masked;
+        auto *edit=build->add_selected();edit->set_hunk(row.hunk());edit->set_added(row.added());edit->set_ordinal(row.ordinal());
+    }
+    if(masked){
+        QMessageBox extra(QMessageBox::Question,tr("确认遮盖行"),tr("所选行含 %1 条遮盖内容。仅在私有候选保留其原始字节，内容不会显示，不修改实际仓库。").arg(masked),QMessageBox::Yes|QMessageBox::Cancel,this);
+        extra.setObjectName("ordinaryStageMaskedConsent");extra.setTextFormat(Qt::PlainText);extra.setDefaultButton(QMessageBox::Cancel);
+        if(extra.exec()!=QMessageBox::Yes||active_||!rawSelectionMatches(q.selection())){decline();return;}
+        build->set_confirm_masked_rows(true);
+    }
+    queue({Kind::OrdinaryStageBuild,std::move(r)});
+}
+void MainWindow::showOrdinaryStageCandidate(const gitdock::v1::OrdinaryStageCandidate &v,const gitdock::v1::OrdinaryStageBuildQuery &q){
+    using namespace gitdock::v1;
+    if(!q.confirm_private_candidate()||!q.has_selection()||!v.has_selection()||v.selection().SerializeAsString()!=q.selection().SerializeAsString()||
+       v.session_id()!=q.session_id()||!v.raw_only()||v.execution_allowed()||!v.private_index_verified()||!v.blob_readback_verified()||
+       uint32_t(q.selected_size())>q.total_rows()||v.unselected_edits()!=q.total_rows()-uint32_t(q.selected_size())||v.preview_rows_size()>200||
+       (v.preview_truncated()?uint32_t(v.preview_rows_size())>=v.result_lines():uint32_t(v.preview_rows_size())!=v.result_lines())){
+        offline(tr("私有索引候选回读响应不一致"));return;
+    }
+    if(!rawSelectionMatches(q.selection())){setStatus(tr("候选属于旧选择，未展示。"));return;}
+    QDialog d(this);d.setWindowTitle(tr("私有分块候选回读通过"));d.resize(900,620);auto *l=new QVBoxLayout(&d);
+    auto *status=new QLabel(tr("实际私有 Git 对象：%1\n旧索引对象：%2\n候选大小：%3 字节 / %4 行\n未选差异行：%5；其他索引记录原样回读：%6\n真实索引与工作区未修改。候选不可执行、未形成发布权限。")
+        .arg(QString::fromStdString(v.candidate_oid()),QString::fromStdString(v.old_index_oid())).arg(v.result_bytes()).arg(v.result_lines()).arg(v.unselected_edits()).arg(v.other_index_records_verified()));
+    status->setObjectName("ordinaryStageCandidateResult");status->setWordWrap(true);status->setTextFormat(Qt::PlainText);l->addWidget(status);
+    auto *heading=new QLabel(v.preview_truncated()?tr("实际私有索引回读（仅前 200 行）"):tr("实际私有索引回读"));l->addWidget(heading);
+    auto *table=new QTableWidget(v.preview_rows_size(),3);table->setObjectName("ordinaryStageCandidateRows");table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setHorizontalHeaderLabels({tr("候选行"),tr("行尾"),tr("脱敏回读")});table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);l->addWidget(table,1);
+    for(int i=0;i<v.preview_rows_size();++i){
+        const auto &row=v.preview_rows(i);if(row.line_number()!=uint32_t(i+1)||row.display_text().size()>1024||(row.kind()!=PREVIEW_TEXT&&row.kind()!=PREVIEW_MASKED&&row.kind()!=PREVIEW_NON_UTF8)||(row.kind()!=PREVIEW_TEXT&&!row.display_text().empty())){offline(tr("候选回读行格式不一致"));return;}
+        const auto ending=row.ending()==PREVIEW_LF?QStringLiteral("LF"):row.ending()==PREVIEW_CRLF?QStringLiteral("CRLF"):row.ending()==PREVIEW_NO_FINAL_NEWLINE?tr("无末尾换行"):QString();
+        if(ending.isEmpty()){offline(tr("候选回读行尾格式不一致"));return;}
+        auto value=row.kind()==PREVIEW_TEXT?QString::fromStdString(row.display_text()):row.kind()==PREVIEW_MASKED?tr("[敏感内容已隐藏]"):tr("[非 UTF-8 内容未展示]");
+        if(row.truncated())value+=tr("（截断）");if(row.escaped_controls())value+=tr("（控制字符转义）");
+        table->setItem(i,0,new QTableWidgetItem(QString::number(row.line_number())));table->setItem(i,1,new QTableWidgetItem(ending));table->setItem(i,2,new QTableWidgetItem(value));
     }
     auto *close=new QPushButton(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::accept);d.exec();
 }

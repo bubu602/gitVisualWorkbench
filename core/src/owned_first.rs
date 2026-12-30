@@ -484,3 +484,14 @@ impl RevertSession{
     pub async fn confirm(self,_:pb::OwnedRevertConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedChangeStatus>,Self){(Err(denied()),self)}
     pub async fn recover(_:pb::OwnedRevertRecoverRequest,_:Cancel)->Result<pb::OwnedChangeStatus>{Err(denied())}
 }
+
+#[cfg(unix)]
+pub use unix::stage::replay::ReplaySession;
+#[cfg(not(unix))]
+pub struct ReplaySession;
+#[cfg(not(unix))]
+impl ReplaySession{
+    pub async fn prepare(_:pb::OwnedReplayPlanRequest,_:u64,_:Cancel)->Result<(pb::OwnedReplayPlan,Self)>{Err(denied())}
+    pub async fn confirm(self,_:pb::OwnedReplayConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedChangeStatus>,Self){(Err(denied()),self)}
+    pub async fn recover(_:pb::OwnedReplayRecoverRequest,_:Cancel)->Result<pb::OwnedChangeStatus>{Err(denied())}
+}

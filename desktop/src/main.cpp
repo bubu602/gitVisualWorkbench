@@ -6,6 +6,7 @@
 #include <QDir>
 int runV3EvidenceProbe(QApplication &, MainWindow &, const QString &);
 int runV3RepositoryEvidenceProbe(QApplication &, MainWindow &, const QString &, const QString &, const QString &);
+int runV3PrivateStageEvidenceProbe(QApplication &, MainWindow &, const QString &, const QString &);
 #endif
 #include <QApplication>
 #include "AppTheme.h"
@@ -15,6 +16,17 @@ int main(int argc, char **argv) {
     app.setApplicationName("GitDock");
     applyGitDockTheme(app);
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
+    if(app.arguments().contains(QStringLiteral("--v3-private-stage-evidence-probe"))){
+        if(app.arguments().size()!=4)return 2;
+        QFileInfo git(app.arguments().at(2)),output(app.arguments().at(3));
+        const auto gitPath=git.canonicalFilePath(),p=output.canonicalFilePath();
+        if(!git.isAbsolute()||!git.isFile()||gitPath.isEmpty()||!output.isAbsolute()||!output.isDir()||
+           output.isSymLink()||p.isEmpty()||!QDir(p).entryList(QDir::AllEntries|QDir::Hidden|QDir::System|QDir::NoDotAndDotDot).isEmpty())return 2;
+        app.setApplicationName("GitDock-V3-Private-Stage-Evidence-Probe");
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,p);QSettings::setPath(QSettings::IniFormat,QSettings::SystemScope,p);
+        MainWindow window;return runV3PrivateStageEvidenceProbe(app,window,gitPath,p);
+    }
     if(app.arguments().contains(QStringLiteral("--v3-repository-evidence-probe"))){
         if(app.arguments().size()!=5)return 2;
         QFileInfo git(app.arguments().at(2)),fixture(app.arguments().at(3)),output(app.arguments().at(4));

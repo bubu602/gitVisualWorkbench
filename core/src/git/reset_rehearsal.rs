@@ -2,7 +2,7 @@
 //! stream is independently reopened and reconstructed; all writes target fresh
 //! private leases. Not durable production backup or write authorization.
 use super::*;
-use crate::{backup_archive::{Archive,write_archive},backup_manifest::{Manifest,ContentRef,EntryKind,IndexEntry,WorktreeEntry,RefState,ObjectFormat,Platform},worktree_capture::{Reader,Body,Observation},backup_destination::{Destination,Selected},pb::{ResetRehearsalQuery,ResetRehearsalResult,ResetRehearsalPath,DurableBackupExportQuery,DurableBackupExportResult,DurableBackupRestoreQuery,DurableBackupRestoreResult}};
+use crate::{backup_archive::{Archive,write_archive},backup_manifest::{Manifest,ContentRef,EntryKind,IndexEntry,WorktreeEntry,RefState,ObjectFormat,Platform},worktree_capture::{Reader,Body,Observation},backup_destination::{Destination,Selected},backup_restore_destination::{DirectoryDestination,catalog as restore_catalog},pb::{ResetRehearsalQuery,ResetRehearsalResult,ResetRehearsalPath,DurableBackupExportQuery,DurableBackupExportResult,DurableBackupRestoreQuery,DurableBackupRestoreResult,DurableRestoreTargetQuery,DurableRestoreTargetResult,BackupRestorePrecheckQuery,BackupTargetState}};
 use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,BTreeSet},io::Cursor};
 const PATHS:usize=64;
@@ -174,6 +174,68 @@ impl Git{
         if selected.recheck(&c)?!=report||ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"备份或已打开仓库身份已改变"));}
         self.check_context(ctx,&input.tree_id,&c).await?;
         Ok(DurableBackupRestoreResult{query:Some(q.clone()),manifest_digest:hex(&report.manifest_digest),raw_index_digest:hex(&raw.digest),raw_index_verified:true,logical_restore_verified:true,head_oid:std::str::from_utf8(&m.head_oid).map_err(|_|failed())?.into(),index_entries:m.index.len() as u32,worktree_entries:m.worktree.len() as u32})
+    }
+    pub async fn durable_restore_target(&self,ctx:&Context,q:&DurableRestoreTargetQuery,c:Cancel)->Result<DurableRestoreTargetResult>{
+        let input=q.backup.as_ref().ok_or_else(invalid)?;
+        if !q.explicitly_selected||!input.explicitly_selected||input.tree_id!=ctx.repo.tree_id||q.expected_manifest_digest.len()!=32||
+            (q.execute&&q.expected_lease.len()!=64)||(!q.execute&&!q.expected_lease.is_empty())||ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(invalid());}
+        self.check_context(ctx,&input.tree_id,&c).await?;
+        let roots=vec![ctx.cwd.clone(),PathBuf::from(&ctx.repo.git_dir),PathBuf::from(&ctx.repo.common_dir),PathBuf::from(&ctx.repo.common_dir).join("objects")];
+        // Reuse existing no-write archive/target/branch rules, then pin the
+        // stricter owner-safe parent and selected archive for this workflow.
+        let pre=BackupRestorePrecheckQuery{backup:Some(input.clone()),expected_manifest_digest:q.expected_manifest_digest.clone(),tree_id:input.tree_id.clone(),
+            target_parent:q.target_parent.clone(),target_leaf:q.target_leaf.clone(),branch_name:q.branch_name.clone(),explicitly_selected:true};
+        let prechecked=self.backup_restore_precheck(ctx,pre,c.clone()).await?;
+        if prechecked.target_state!=BackupTargetState::AvailableObservation as i32||!prechecked.branch_name_eligible||prechecked.branch_collision_in_archive{
+            return Err(failure(ErrorCode::Unsupported,"新恢复目录已占用、重叠或分支名冲突；未创建目录"));
+        }
+        let dest=DirectoryDestination::prepare(&q.target_parent,&q.target_leaf,&roots,&input.archive_path,&c)?;
+        let mut selected=Selected::open(&input.archive_path,&c)?;
+        let report=selected.recheck(&c)?;
+        if report.manifest_digest.as_slice()!=q.expected_manifest_digest{return Err(failure(ErrorCode::StaleContext,"备份清单已改变，请重新检查"));}
+        let m=selected.archive.manifest().clone();let raw=m.raw_index.as_ref().ok_or_else(unsupported)?;
+        let mut lease=Sha256::new();lease.update(b"gitdock/durable-restore-target/v1");lease.update(report.manifest_digest);
+        for v in [selected.identity_token(),dest.identity_token(),q.branch_name.clone(),input.tree_id.clone()]{lease.update((v.len() as u64).to_be_bytes());lease.update(v.as_bytes());}
+        let lease=hex(&lease.finalize());
+        if q.execute&&q.expected_lease!=lease{return Err(failure(ErrorCode::StaleContext,"恢复目录、备份文件身份或分支选择已变化，请重新核验"));}
+        let scratch=Self::private_git_cache(ctx,None)?;let root=scratch.path().join("verified-new-repository");
+        if !Box::pin(self.restore_rehearsal(&root,&mut selected.archive,&c)).await?{return Err(failed());}
+        let len=match m.object_format(){ObjectFormat::Sha1=>40,ObjectFormat::Sha256=>64,_=>return Err(unsupported())};
+        let head=std::str::from_utf8(&m.head_oid).map_err(|_|failed())?;
+        let name=format!("refs/heads/{}",q.branch_name);
+        self.query(&root,&["check-ref-format",&name],&c).await?;
+        let index_before=self.rehearsal_index(&root,len,&c).await?;let files_before=private_files(&root)?;
+        // New recovery branch points to the archived head. Preserve the old
+        // archived current-branch ref too (or no old ref for detached state).
+        self.query(&root,&["update-ref",&name,head,&"0".repeat(len)],&c).await?;
+        self.query(&root,&["symbolic-ref","HEAD",&name],&c).await?;
+        self.verify_private_rehearsal_head(&root,head,&name,&c).await?;
+        if self.rehearsal_index(&root,len,&c).await?!=index_before||private_files(&root)?!=files_before||
+            reference(&std::fs::read(root.join(".git/raw-index-archive")).map_err(|_|failed())?)!=*raw{return Err(failed());}
+        let raw_refs=self.query(&root,&["for-each-ref","--format=%(refname)%00%(objectname)%00%(symref)"],&c).await?;
+        let raw_refs=std::str::from_utf8(&raw_refs).map_err(|_|failed())?;
+        let mut refs=BTreeSet::from([format!("{name}\0{head}\0")]);
+        for r in &m.refs{refs.insert(format!("{}\0{}\0",std::str::from_utf8(&r.name).map_err(|_|failed())?,std::str::from_utf8(&r.oid).map_err(|_|failed())?));}
+        if raw_refs.lines().map(str::to_owned).collect::<BTreeSet<_>>()!=refs{return Err(failed());}
+        let expected=restore_catalog(&root,&c)?;
+        if selected.recheck(&c)?!=report||ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"备份或已打开仓库身份已改变"));}
+        self.check_context(ctx,&input.tree_id,&c).await?;
+        let mut result=DurableRestoreTargetResult{query:Some(q.clone()),lease,status:"ready".into(),target_path:dest.path(),manifest_digest:hex(&report.manifest_digest),
+            raw_index_digest:hex(&raw.digest),head_oid:head.into(),logical_verified:true,raw_index_verified:true,archive_unchanged:true,..Default::default()};
+        if q.execute{
+            // Copy the complete verified private repo via anchored new-only
+            // files into a fresh sibling, atomically publish a directory, and
+            // byte-verify every final file. No Git runs in the user destination.
+            let publication=dest.publish(&root,&expected,&c,||{
+                if selected.recheck(&c)?!=report||ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"备份或已打开仓库身份已改变"));}
+                Ok(())
+            })?;
+            result.destination_created=publication.created;result.destination_verified=publication.verified;
+            result.staging_path=publication.staging_path;
+            result.archive_unchanged=selected.recheck(&c).is_ok_and(|v|v==report);
+            result.status=if !publication.created{"partial_staging_retained"}else if publication.verified&&result.archive_unchanged{"published_verified"}else{"published_unverified"}.into();
+        }
+        Ok(result)
     }
     async fn backup_rehearsal_inner(&self,ctx:&Context,q:&ResetRehearsalQuery,export:Option<(&DurableBackupExportQuery,Destination)>,c:Cancel)->Result<(ResetRehearsalResult,Option<DurableBackupExportResult>)>{
         if !cfg!(unix)||ctx.repo.git_dir!=ctx.repo.common_dir||!is_oid(&q.target_oid,ctx.oid_len)||q.head_oid!=ctx.repo.head_oid||q.rehearse&&q.expected_lease.len()!=64||!q.rehearse&&!q.expected_lease.is_empty(){return Err(unsupported());}

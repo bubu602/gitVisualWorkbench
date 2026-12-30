@@ -136,6 +136,66 @@ def validate_artifact(root, entry, used, kind):
     return target, digest
 
 
+# These checks bind the real signed package, the native runner's recorded
+# install/upgrade/uninstall and signature checks, and the independent review
+# to the same candidate. The trusted external manifest digest remains the
+# authority; this offline program is not a substitute for native signature
+# validation or a trusted reviewer's inspection of the original CI run.
+SIGNATURE_SCHEMES = {
+    "windows-x64": "authenticode",
+    "linux-x64": "detached-openpgp",
+    "macos-arm64": "codesign-notarized",
+}
+NATIVE_CHECKS = {
+    "installation", "launch", "upgrade", "uninstallation",
+    "signature", "architecture", "runtime_dependencies",
+}
+
+
+def native_provenance(root, platform, run, candidate, used):
+    prefix = f"{platform}: "
+    require(run.get("candidate") == candidate and run.get("native_installed") is True,
+            prefix + "missing installed candidate provenance")
+    for field in ("run_id", "job_id", "runner_id"):
+        require(isinstance(run.get(field), str) and run[field].strip(),
+                prefix + f"missing {field}")
+    pkg, package_sha = validate_artifact(root, run.get("package"), used, "package")
+    require(run.get("package_sha256") == package_sha, prefix + "package hash mismatch")
+    identity = {
+        "candidate": candidate, "platform": platform,
+        "run_id": run["run_id"], "job_id": run["job_id"],
+        "runner_id": run["runner_id"], "package_sha256": package_sha,
+    }
+    native, _ = validate_artifact(root, run.get("native_report"), used, "native report")
+    raw = json.loads(native.read_text(encoding="utf-8"))
+    require(all(raw.get(k) == v for k, v in identity.items()), prefix + "native report identity mismatch")
+    checks = raw.get("checks")
+    require(isinstance(checks, dict) and set(checks) == NATIVE_CHECKS,
+            prefix + "native lifecycle checks incomplete")
+    for check, observation in checks.items():
+        require(isinstance(observation, dict) and observation.get("result") == "pass"
+                and isinstance(observation.get("observed"), str) and observation["observed"].strip(),
+                prefix + f"native {check} not passed")
+        validate_artifact(root, observation.get("log"), used, "native check log")
+    signature = checks["signature"]
+    require(signature.get("scheme") == SIGNATURE_SCHEMES[platform]
+            and isinstance(signature.get("signer"), str) and signature["signer"].strip(),
+            prefix + "missing valid platform signature identity")
+    if platform == "linux-x64":
+        validate_artifact(root, signature.get("detached_signature"), used, "detached package signature")
+    if platform == "macos-arm64":
+        require(signature.get("notarized") is True and signature.get("staple_verified") is True,
+                prefix + "missing notarized and stapled package")
+    review, _ = validate_artifact(root, run.get("independent_review"), used, "independent review")
+    review_raw = json.loads(review.read_text(encoding="utf-8"))
+    require(all(review_raw.get(k) == v for k, v in identity.items()) and review_raw.get("result") == "pass"
+            and isinstance(review_raw.get("reviewer"), str) and review_raw["reviewer"].strip()
+            and review_raw.get("source_run_verified") is True
+            and review_raw.get("package_signature_verified") is True,
+            prefix + "independent native result review missing")
+    return identity
+
+
 def verify(root, refs_dir, evidence, attested_sha, candidate):
     items = load_ledger(root)
     require(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", candidate or ""), "specific candidate SHA required")
@@ -150,10 +210,7 @@ def verify(root, refs_dir, evidence, attested_sha, candidate):
     used = set()
     originals = {x["reference"]["原图 SHA256"] for x in items.values() if x["kind"] == "page"}
     for platform, run in platforms.items():
-        require(run.get("candidate") == candidate and run.get("native_installed") is True
-                and isinstance(run.get("run_id"), str) and run["run_id"].strip()
-                and re.fullmatch(r"[0-9a-f]{64}", run.get("package_sha256", "")),
-                f"{platform}: missing installed candidate provenance")
+        identity = native_provenance(evidence.parent, platform, run, candidate, used)
         results = run.get("results", {})
         require(set(results) == set(items), f"{platform}: incomplete or unknown coverage")
         for key, item in items.items():
@@ -164,7 +221,7 @@ def verify(root, refs_dir, evidence, attested_sha, candidate):
             log, _ = validate_artifact(evidence.parent, entry.get("observations"), used, "observations")
             raw = json.loads(log.read_text(encoding="utf-8"))
             require(all(raw.get(k) == v for k, v in {
-                "id": key, "candidate": candidate, "platform": platform,
+                **identity, "id": key,
                 "reference_sha256": item["reference_sha256"], "result": "pass",
             }.items()), f"{prefix}: observation identity mismatch")
             require(isinstance(raw.get("assertions"), list) and raw["assertions"] and all(

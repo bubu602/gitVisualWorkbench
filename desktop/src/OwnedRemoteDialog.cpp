@@ -38,6 +38,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
     auto *choose=new QPushButton(tr("选择可信 Git…"),&dialog);gitRow->addWidget(gitPath,1);gitRow->addWidget(choose);
     auto *format=new QComboBox(&dialog);format->setObjectName("ownedRemoteFormat");format->addItems({"sha1","sha256"});layout->addWidget(format);
     auto *create=new QCheckBox(tr("明确创建新的应用自有源仓库及本地裸接收库"),&dialog);create->setObjectName("ownedRemoteCreate");layout->addWidget(create);
+    auto *profile=new QCheckBox(tr("生成可普通打开的受控抓取源（仅后续经独立确认建立本地 tracking）"),&dialog);profile->setObjectName("ownedFetchProfile");layout->addWidget(profile);
     auto *prepare=new QPushButton(tr("生成独立校验转移计划"),&dialog);prepare->setObjectName("ownedRemotePrepare");layout->addWidget(prepare);
     auto *review=plain(tr("尚未生成候选。"),&dialog);review->setObjectName("ownedRemoteReview");layout->addWidget(review);
     auto *consent=new QCheckBox(tr("确认上述候选，只向生成裸仓库转移已核验对象并建立固定引用；不会覆盖现有引用"),&dialog);consent->setObjectName("ownedRemoteConsent");layout->addWidget(consent);
@@ -48,32 +49,33 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
     auto *copy=new QPushButton(tr("复制核验标识"),&dialog);auto *recover=new QPushButton(tr("只读核验已有工作区"),&dialog);recover->setObjectName("ownedRemoteRecover");recoveryRow->addWidget(copy);recoveryRow->addWidget(recover);
     auto *status=plain(QString(),&dialog);status->setObjectName("ownedRemoteStatus");layout->addWidget(status,1);
     auto *nextUpstream=new QPushButton(tr("另行核对本地跟踪配置…"),&dialog);nextUpstream->setObjectName("ownedRemoteNextUpstream");layout->addWidget(nextUpstream);
+    auto *copySource=new QPushButton(tr("复制受控普通源路径，关闭本窗口后在仓库入口打开"),&dialog);copySource->setObjectName("ownedFetchProfileCopySource");layout->addWidget(copySource);
     if(recoveryOnly){
-        nextUpstream->hide();create->hide();format->hide();prepare->hide();review->hide();consent->hide();confirm->hide();
+        nextUpstream->hide();profile->hide();copySource->hide();create->hide();format->hide();prepare->hide();review->hide();consent->hide();confirm->hide();
         workspace->setText(prefillWorkspace);planId->setText(prefillPlan);
         dialog.setWindowTitle(tr("只读核验选中自有远端任务"));
     }
     auto *close=new QPushButton(tr("关闭"),&dialog);close->setDefault(true);layout->addWidget(close);
-    for(auto *b:{choose,prepare,confirm,copy,recover,nextUpstream})b->setAutoDefault(false);
+    for(auto *b:{choose,prepare,confirm,copy,recover,nextUpstream,copySource})b->setAutoDefault(false);
     quint64 requestId=0,generation=0,pendingId=0,pendingGeneration=0,planGeneration=0;
     enum Phase{Idle,HelloPrepare,HelloRecover,Prepare,Confirm,Recover};Phase phase=Idle;
-    bool handshaken=false,submitted=false,offline=false,verifiedTransfer=false,openUpstream=false;std::optional<OwnedRemotePlan> plan;OwnedRemotePrepare input;OwnedRemoteRecheck recovery;
+    bool handshaken=false,submitted=false,offline=false,verifiedTransfer=false,openUpstream=false,profileSelected=false;std::optional<OwnedRemotePlan> plan;OwnedRemotePrepare input;OwnedRemoteRecheck recovery;
     auto idsValid=[&]{return idValid(workspace->text().toStdString())&&hex(planId->text().toStdString(),64);};
     auto refresh=[&]{
         const bool idle=phase==Idle&&!offline;
-        choose->setEnabled(idle&&!handshaken&&!plan);format->setEnabled(idle&&!plan);create->setEnabled(idle&&!plan);
+        choose->setEnabled(idle&&!handshaken&&!plan);format->setEnabled(idle&&!plan);create->setEnabled(idle&&!plan);profile->setEnabled(!recoveryOnly&&idle&&!plan);
         prepare->setEnabled(!recoveryOnly&&idle&&!plan&&create->isChecked()&&!gitPath->text().isEmpty());
         consent->setEnabled(!recoveryOnly&&idle&&plan&&!submitted&&handshaken);confirm->setEnabled(!recoveryOnly&&idle&&plan&&!submitted&&handshaken&&consent->isChecked());
         workspace->setReadOnly(recoveryOnly||!idle||plan.has_value());planId->setReadOnly(recoveryOnly||!idle||plan.has_value());
         copy->setEnabled(idsValid());recover->setEnabled(idle&&idsValid()&&!gitPath->text().isEmpty()&&(!plan||submitted));
-        nextUpstream->setEnabled(!recoveryOnly&&idle&&verifiedTransfer&&idsValid());
+        nextUpstream->setEnabled(!recoveryOnly&&idle&&verifiedTransfer&&idsValid()&&!profileSelected);copySource->setEnabled(!recoveryOnly&&idle&&verifiedTransfer&&idsValid()&&profileSelected);
     };
     auto send=[&](Request r,Phase p,quint64 gen){
         r.set_request_id(++requestId);r.set_generation(gen);pendingId=requestId;pendingGeneration=gen;phase=p;
         if(!core.send(r)){phase=Idle;offline=true;status->setText(tr("核心请求未完成。已发送的确认不自动重试；请保留核验标识。"));refresh();return false;}
         refresh();return true;
     };
-    auto sendPrepare=[&]{Request r;*r.mutable_owned_remote_prepare()=input;planGeneration=++generation;send(std::move(r),Prepare,planGeneration);};
+    auto sendPrepare=[&]{Request r;if(profileSelected){auto *q=r.mutable_owned_fetch_profile();q->set_object_format(input.object_format());q->set_explicitly_create_owned(true);}else *r.mutable_owned_remote_prepare()=input;planGeneration=++generation;send(std::move(r),Prepare,planGeneration);};
     auto sendRecover=[&]{Request r;*r.mutable_owned_remote_recheck()=recovery;send(std::move(r),Recover,++generation);};
     auto sendHello=[&](Phase p){Request r;auto *h=r.mutable_hello();h->set_major(1);h->set_git_executable(gitPath->text().toStdString());send(std::move(r),p,++generation);};
     auto hello=[&](Phase p){phase=p;refresh();if(!core.ready())core.start();else sendHello(p);};
@@ -124,7 +126,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
     auto trust=[&]{QMessageBox c(QMessageBox::Question,tr("确认可信 Git"),tr("只使用所选 Git。核心将检查安装期 executable 摘要；不会打开普通仓库或联网。"),QMessageBox::Yes|QMessageBox::No,&dialog);c.setDefaultButton(QMessageBox::No);return c.exec()==QMessageBox::Yes;};
     QObject::connect(prepare,&QPushButton::clicked,&dialog,[&]{
         if(!prepare->isEnabled()||!trust())return;
-        input.set_object_format(format->currentText().toStdString());input.set_explicitly_create_owned(true);
+        input.set_object_format(format->currentText().toStdString());input.set_explicitly_create_owned(true);profileSelected=profile->isChecked();
         status->setText(tr("生成源、独立校验和空接收库，未转移。"));if(handshaken)sendPrepare();else hello(HelloPrepare);
     });
     QObject::connect(confirm,&QPushButton::clicked,&dialog,[&]{
@@ -135,6 +137,7 @@ void showOwnedRemoteDialog(QWidget *parent,const QString &gitExecutableHint,Task
         if(audit)audit->ownedRemoteSubmitted(workspace->text(),planId->text(),QString::fromStdString(plan->candidate_oid()));
         status->setText(tr("确认已发送。关闭窗口不代表回滚；请保留核验标识。"));send(std::move(r),Confirm,planGeneration);
     });
+    QObject::connect(copySource,&QPushButton::clicked,&dialog,[&]{if(copySource->isEnabled())QApplication::clipboard()->setText("/tmp/gitdock-owned-remote-"+workspace->text()+"/source");});
     QObject::connect(copy,&QPushButton::clicked,&dialog,[&]{if(idsValid())QApplication::clipboard()->setText(workspace->text()+"\n"+planId->text());});
     QObject::connect(recover,&QPushButton::clicked,&dialog,[&]{
         if(!recover->isEnabled()||(!handshaken&&!trust()))return;

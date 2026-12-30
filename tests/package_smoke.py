@@ -473,6 +473,13 @@ V3_PARTIAL_REFERENCES = {
     "GD-017-B": "eee5c8522517f7147311e1c5725f96420e6ed7d2a949e3384d5b01ceaac3b3b1",
 }
 
+# The actual ordinary private stage candidate is Linux-only at this checkpoint.
+# Unsupported platforms must not silently report this slice as installed passed.
+V3_PRIVATE_STAGE_REFERENCES = {
+    "GD-219": "854a1909caf34ed343c85dcf8801af8020bd96afe127e78f6aacd3d24ade9c1e",
+    "GD-219-A": "c4f068e4a8c06a5e6ae785e374ae5e1d6e33ff7fb6ab5c050938b1682cb67e92",
+}
+
 def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_installed):
     """Run explicit real-app evidence probe; do not promote any ledger row."""
     probe = state / "v3-partial-probe"
@@ -500,9 +507,29 @@ def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_ins
             or any(not v.get("scope") or not v.get("assertions")
                    or not all(a.get("pass") is True for a in v["assertions"]) for v in repo_raw["results"].values())):
         raise RuntimeError("V3 repository partial evidence failed")
+    private_raw = None
+    if platform.system() == "Linux" and env.get("GITDOCK_V3_PRIVATE_STAGE_PROBE") == "true":
+        private_probe = state / "v3-private-stage-partial-probe"
+        private_probe.mkdir()
+        execute([exe, "--v3-private-stage-evidence-probe", git, private_probe],
+                cwd=exe.parent, env=env, timeout=130)
+        private_raw = json.loads((private_probe / "probe.json").read_text(encoding="utf-8"))
+        if (private_raw.get("schema") != "v3-private-stage-partial-probe-1"
+                or private_raw.get("probe_completed") is not True
+                or private_raw.get("release_eligible") is not False
+                or set(private_raw.get("results", {})) != set(V3_PRIVATE_STAGE_REFERENCES)
+                or private_raw.get("display_backend") != raw.get("display_backend")
+                or not re.fullmatch(r"[0-9a-f]{64}", private_raw.get("source_before_sha256", ""))
+                or private_raw["source_before_sha256"] != private_raw.get("source_after_sha256")
+                or any(not v.get("scope") or not v.get("assertions")
+                       or not all(a.get("pass") is True for a in v["assertions"])
+                       for v in private_raw["results"].values())):
+            raise RuntimeError("V3 ordinary private stage evidence failed")
     if native_installed:
         validate_display_backend(raw, env)
         validate_display_backend(repo_raw, env)
+        if private_raw:
+            validate_display_backend(private_raw, env)
     platform_id = {"Linux":"linux-x64","Windows":"windows-x64","Darwin":"macos-arm64"}[platform.system()]
     actual_arch = platform.machine().lower()
     if (platform_id == "macos-arm64" and actual_arch not in ("arm64","aarch64")
@@ -513,8 +540,17 @@ def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_ins
     after = hashlib.sha256(json.dumps(observed,sort_keys=True).encode()).hexdigest()
     results = {}
     screenshot_hashes = set()
-    for identifier,reference_sha in V3_PARTIAL_REFERENCES.items():
-        if identifier in repo_raw["results"]:
+    references = dict(V3_PARTIAL_REFERENCES)
+    if private_raw:
+        references.update(V3_PRIVATE_STAGE_REFERENCES)
+    for identifier,reference_sha in references.items():
+        case_before, case_after = before, after
+        if private_raw and identifier in private_raw["results"]:
+            case = private_raw["results"][identifier]
+            source = private_probe
+            capture_method = private_raw["screenshot_method"]
+            case_before, case_after = private_raw["source_before_sha256"], private_raw["source_after_sha256"]
+        elif identifier in repo_raw["results"]:
             case = repo_raw["results"][identifier]
             source = repo_probe
             capture_method = repo_raw["screenshot_method"]
@@ -535,7 +571,7 @@ def capture_v3_partial(exe, fixture, state, env, output, identity, *, native_ins
             "id":identifier,"candidate":identity["candidate_sha"],"platform":platform_id,
             "reference_sha256":reference_sha,"result":"partial","release_eligible":False,
             "assertions":case["assertions"],"capture_method":capture_method,
-            "scope":case["scope"],"side_effects":{"before":before,"after":after,
+            "scope":case["scope"],"side_effects":{"before":case_before,"after":case_after,
                 "expected":"unchanged fixture","observed":"unchanged fixture"}
         },ensure_ascii=False,indent=2),encoding="utf-8")
         results[identifier] = {"reference_sha256":reference_sha,"result":"partial",

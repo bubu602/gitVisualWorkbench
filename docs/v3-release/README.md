@@ -24,9 +24,10 @@ python tools/v3_release_gate.py --references /authorized/originals \
 
 证据目录中的 manifest 格式：
 - 顶层 `candidate` 和 `platforms` 三项：windows-x64、linux-x64、macos-arm64。
-- 每个平台必须有 `candidate`、`native_installed:true`、`run_id`、`package_sha256`、`results`；审核人独立核验签名/安装包哈希及 runner。
+- 每个平台必须有 `candidate`、`native_installed:true`、`run_id`、`job_id`、`runner_id`、`package_sha256`、`package:{path,sha256}`（实际签名安装包）、`native_report:{path,sha256}`、`independent_review:{path,sha256}` 和 `results`。实际文件 SHA 必须等于该平台声明包 SHA。报告与审核均绑定 candidate/platform/run_id/job_id/runner_id/package_sha256。
+- native_report 的 checks 必须恰含 installation、launch、upgrade、uninstallation、signature、architecture、runtime_dependencies；每项有 result:"pass"、非空 observed、独立 `log:{path,sha256}`。signature 还需非空 signer、对应平台 scheme（authenticode / detached-openpgp / codesign-notarized）；Linux 需 detached_signature 文件，macOS 需 notarized 和 staple_verified 均为 true。审核文件须 result:"pass"、非空 reviewer、source_run_verified 和 package_signature_verified 均为 true。审核人仍必须从可信 CI 来源核验实际日志、签名和安装包，不得把这些 JSON 字段自身作为签名真实性证明。
 - results 的键必须精确覆盖全部 955 个 ID。单项为 `reference_sha256`（账本原行摘要）、`result:"pass"`、`fixture_only:false`、`observations:{path,sha256}`，page 另要求 `screenshot:{path,sha256}`（独立本平台正式已安装应用截图）。真正的页面按设计物理页逐项核验，不以路由数、组件数或图稿复制替代。
-- observations 是独立 JSON，字段 `id,candidate,platform,reference_sha256,result` 与当前证据一致；`assertions` 列表每项包含 `expected,actual,pass:true`，`side_effects` 含 `before,after,expected,observed`，记录真实 Git 对象、引用、索引、工作树或服务端回读。page 额外包含 `visual_reference_page`（原 CSV 字符串）、`visual_review:"pass"`。证据不得跨 case 或跨平台复用同一文件哈希。
+- observations 是独立 JSON，字段 `id,candidate,platform,run_id,job_id,runner_id,package_sha256,reference_sha256,result` 与当前证据一致；`assertions` 列表每项包含 `expected,actual,pass:true`，`side_effects` 含 `before,after,expected,observed`，记录真实 Git 对象、引用、索引、工作树或服务端回读。page 额外包含 `visual_reference_page`（原 CSV 字符串）、`visual_review:"pass"`。证据不得跨 case 或跨平台复用同一文件哈希。
 - 原图哈希不能充当截图、不能用 mock/静态 UI；不可用能力屏应按规范实际探测，并完成其失败/阻塞/诊断场景。允许真实安装包使用可控可丢弃仓库、远端、故障注入；禁止把未接通的 fixture-only 实现称为生产路径。
 - 独立 CI 还须检查 Windows/Linux/macOS 的真实安装/卸载、包签名与升级、真实字体/键盘/窄窗布局、SHA-1/SHA-256、索引与引用并发、故障恢复、隔离与脱敏。远程场景必须使用可控服务端并验证真实回执与未知结果。保留测试环境、日志、截图、真值及不匹配说明。禁止在用户仓库验收危险动作。
 

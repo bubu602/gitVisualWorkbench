@@ -70,6 +70,47 @@ pub(super) fn direct_context(ctx:&Context,tree_id:&str)->Result<()>{
     if !md.file_type().is_dir()||expected.canonicalize().map_err(|_|stale())?!=expected{return Err(stale());}
     Ok(())
 }
+pub(super) struct LiveRemotePrepared{
+    config:LocalConfigObservation,target:crate::owned_remote::LiveTarget,
+    challenge:[u8;32],name:String,tree:String,
+}
+pub(super) struct LiveFetchPrepared{
+    live:Arc<LiveRemotePrepared>,challenge:[u8;32],local:String,remote:String,
+}
+pub(super) struct LivePublicationOffer{fetch:Arc<LiveFetchPrepared>,challenge:[u8;32]}
+pub(super) struct LivePublicationPlan{offer:Arc<LivePublicationOffer>,plan:crate::pb::LiveFetchPublication}
+impl Context{
+    pub fn discard_publication_offer(&mut self){self.live_publication_offer=None;}
+    pub fn discard_publication_plan(&mut self){self.live_publication_plan=None;}
+    pub fn discard_live_remote(&mut self){self.live_remote=None;}
+    pub fn discard_live_fetch(&mut self){self.live_fetch=None;}
+}
+fn live_challenge()->Result<[u8;32]>{
+    #[cfg(target_os="linux")]
+    {use std::io::Read;let mut c=[0;32];std::fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut c)).map_err(|_|unsupported())?;Ok(c)}
+    #[cfg(not(target_os="linux"))]
+    {Err(unsupported())}
+}
+fn live_endpoint(raw:&[u8],name:&str)->Result<String>{
+    let refused=||failure(ErrorCode::Unsupported,"实时读取仅支持唯一直接登记的应用自有本地接收器；不支持 include、重写、凭据或外部传输");
+    let prefix=format!("remote.{name}.");
+    let overlapping=format!("remote.{name}/");
+    let mut url=None;let mut fetch=0;
+    for (key,val) in records(raw)?{
+        if is_include(key)||key.starts_with(b"url.")||key.starts_with(b"credential.")||key.starts_with(b"http.")||key.starts_with(b"https.")||key.starts_with(b"protocol.")||
+            matches!(key,b"core.sshcommand"|b"core.gitproxy"|b"core.worktree"|b"extensions.worktreeconfig")||key.starts_with(overlapping.as_bytes()){return Err(refused());}
+        if let Some(field)=key.strip_prefix(prefix.as_bytes()){
+            match field{
+                b"url" if url.is_none()=>{url=Some(std::str::from_utf8(val).map_err(|_|refused())?.to_owned());},
+                b"fetch" if fetch==0=>{let canonical=format!("refs/heads/*:refs/remotes/{name}/*");if val!=canonical.as_bytes()&&val!=format!("+{canonical}").as_bytes(){return Err(refused());}fetch+=1;},
+                // Duplicate URL, push override, helper/uploadpack/proxy/mirror,
+                // unusual refspec or unfamiliar selected remote key: fail closed.
+                _=>return Err(refused()),
+            }
+        }
+    }
+    url.ok_or_else(refused)
+}
 impl Git{
     pub(super) async fn direct_config_records(&self,ctx:&Context,q:&LocalConfigQuery,cancel:&Cancel)->Result<Vec<u8>>{
         direct_context(ctx,&q.tree_id)?;
@@ -90,6 +131,125 @@ impl Git{
         direct_context(ctx,&q.tree_id)?;
         if *cancel.borrow(){return Err(canceled());}
         Ok(records)
+    }
+    pub async fn live_remote_prepare(&self,ctx:&mut Context,q:&crate::pb::LiveRemotePrepare,cancel:Cancel)->Result<crate::pb::LiveRemotePlan>{
+        ctx.discard_live_remote();
+        if !review_remote_name(&q.remote_name)||!q.previously_observed_oid.is_empty()&&!is_oid(&q.previously_observed_oid,ctx.oid_len){return Err(invalid());}
+        direct_context(ctx,&q.tree_id)?;
+        let stale=||failure(ErrorCode::StaleContext,"仓库配置或身份已变化，请重新复核");
+        if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(stale());}
+        crate::owned_remote::LiveTarget::check_install(self.exe.clone()).await?;
+        let git_dir=PathBuf::from(&ctx.repo.git_dir);let common=PathBuf::from(&ctx.repo.common_dir);let worker=cancel.clone();
+        let config=tokio::task::spawn_blocking(move||LocalConfigObservation::capture(&git_dir,&common,&worker)).await.map_err(|_|failed())??;
+        let raw=Box::pin(self.direct_config_records(ctx,&LocalConfigQuery{tree_id:q.tree_id.clone()},&cancel)).await?;
+        let url=live_endpoint(&raw,&q.remote_name)?;
+        let target=crate::owned_remote::LiveTarget::prepare(self.exe.clone(),url,cancel.clone()).await?;
+        let worker=cancel.clone();let config=tokio::task::spawn_blocking(move||{config.recheck(&worker)?;Ok::<_,Failure>(config)}).await.map_err(|_|failed())??;
+        direct_context(ctx,&q.tree_id)?;
+        if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(stale());}
+        let challenge=live_challenge()?;
+        let plan=crate::pb::LiveRemotePlan{tree_id:q.tree_id.clone(),remote_name:q.remote_name.clone(),challenge:challenge.to_vec(),workspace_id:target.workspace_id().into()};
+        ctx.live_remote=Some(Arc::new(LiveRemotePrepared{config,target,challenge,name:q.remote_name.clone(),tree:q.tree_id.clone()}));Ok(plan)
+    }
+    pub async fn live_remote_read(&self,ctx:&mut Context,q:&crate::pb::LiveRemoteRead,cancel:Cancel)->Result<crate::pb::LiveRemoteObservation>{
+        if !q.explicitly_consented||!review_remote_name(&q.remote_name)||q.challenge.len()!=32||!q.previously_observed_oid.is_empty()&&!is_oid(&q.previously_observed_oid,ctx.oid_len){return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"选中远端、配置或仓库身份已变化，请重新复核");
+        let p=ctx.live_remote.as_ref().filter(|p|p.tree==q.tree_id&&p.name==q.remote_name&&p.challenge==q.challenge.as_slice()&&p.target.workspace_id()==q.workspace_id).ok_or_else(stale)?.clone();
+        let recheck=|ctx:&Context|->Result<()>{
+            direct_context(ctx,&q.tree_id)?;
+            if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(stale());}Ok(())
+        };
+        recheck(ctx)?;
+        let worker=cancel.clone();let plan=p.clone();tokio::task::spawn_blocking(move||plan.config.recheck(&worker)).await.map_err(|_|failed())??;
+        let (format,tip)=p.target.read(self.exe.clone(),cancel.clone()).await?;
+        if format!=ctx.repo.object_format{return Err(failure(ErrorCode::Unsupported,"接收器对象格式与当前仓库不一致"));}
+        let worker=cancel.clone();let plan=p.clone();tokio::task::spawn_blocking(move||plan.config.recheck(&worker)).await.map_err(|_|failed())??;
+        recheck(ctx)?;
+        let empty=tip.is_none();let id=tip.unwrap_or_default();
+        ctx.discard_live_fetch();
+        let mut fetch_challenge=vec![];let mut local_head_oid=String::new();
+        if !empty&&is_oid(&ctx.repo.head_oid,ctx.oid_len){
+            let challenge=live_challenge()?;fetch_challenge=challenge.to_vec();local_head_oid=ctx.repo.head_oid.clone();
+            ctx.live_fetch=Some(Arc::new(LiveFetchPrepared{live:p.clone(),challenge,local:local_head_oid.clone(),remote:id.clone()}));
+        }
+        Ok(crate::pb::LiveRemoteObservation{tree_id:q.tree_id.clone(),remote_name:q.remote_name.clone(),workspace_id:p.target.workspace_id().into(),object_format:format,observed_head_oid:id.clone(),observed_main_oid:id.clone(),receiver_empty:empty,source_config_unchanged:true,snapshot_changed:!q.previously_observed_oid.is_empty()&&q.previously_observed_oid!=id,network_used:false,fetch_challenge,local_head_oid})
+    }
+    async fn live_local_snapshot(&self,ctx:&Context,oid:&str,c:&Cancel)->Result<crate::owned_remote::CommitSnapshot>{
+        // Avoid recursive object alternates and arbitrary backing directories.
+        for path in ["objects/info/alternates","objects/info/http-alternates"]{
+            if !matches!(std::fs::symlink_metadata(Path::new(&ctx.repo.common_dir).join(path)),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return Err(unsupported());}
+        }
+        let view=self.private_object_view(ctx,c).await?;let dir=view.path();
+        let read=|args:Vec<String>,cap|async move{
+            let (code,bytes)=self.run_child(self.command(Some(dir),&args),None,c.clone(),Duration::from_secs(15),true,None,cap).await?;
+            if code!=Some(0){return Err(failed());}Ok::<_,Failure>(bytes)
+        };
+        let commit=read(vec!["cat-file".into(),"commit".into(),oid.into()],128*1024).await?;
+        let rows=read(vec!["ls-tree".into(),"-r".into(),"-z".into(),"--full-tree".into(),oid.into()],256*1024).await?;
+        crate::owned_remote::commit_snapshot(&commit,&rows,&ctx.repo.object_format)
+    }
+    pub async fn live_fetch_preview(&self,ctx:&mut Context,q:&crate::pb::LiveFetchPreview,cancel:Cancel)->Result<crate::pb::LiveFetchObservation>{
+        if !q.explicitly_consented||!review_remote_name(&q.remote_name)||q.challenge.len()!=32||!is_oid(&q.reviewed_remote_oid,ctx.oid_len)||!is_oid(&q.reviewed_local_oid,ctx.oid_len){return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"抓取复核的配置、HEAD 或远端尖端已变化，请重新读取");
+        let p=ctx.live_fetch.as_ref().filter(|p|p.live.tree==q.tree_id&&p.live.name==q.remote_name&&p.live.target.workspace_id()==q.workspace_id&&p.challenge==q.challenge.as_slice()&&p.local==q.reviewed_local_oid&&p.remote==q.reviewed_remote_oid).ok_or_else(stale)?.clone();
+        let source_check=|ctx:&Context|->Result<()>{
+            direct_context(ctx,&q.tree_id)?;
+            if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(stale());}Ok(())
+        };
+        source_check(ctx)?;
+        crate::owned_remote::LiveTarget::check_install(self.exe.clone()).await?;
+        let worker=cancel.clone();let plan=p.clone();tokio::task::spawn_blocking(move||plan.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;
+        let local=Box::pin(self.live_local_snapshot(ctx,&p.local,&cancel)).await?;
+        let fetched=p.live.target.fetch(self.exe.clone(),p.remote.clone(),cancel.clone()).await?;
+        let worker=cancel.clone();let plan=p.clone();tokio::task::spawn_blocking(move||plan.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;source_check(ctx)?;
+        let again=Box::pin(self.live_local_snapshot(ctx,&p.local,&cancel)).await?;
+        if again.tree!=local.tree||again.author_identity!=local.author_identity||again.entries!=local.entries{return Err(stale());}
+        let worker=cancel.clone();let plan=p.clone();tokio::task::spawn_blocking(move||plan.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;source_check(ctx)?;
+        let remote=fetched.commit;
+        let mut added=0;let mut removed=0;let mut modified=0;let mut unchanged=0;
+        for (path,entry) in &remote.entries{match local.entries.get(path){None=>added+=1,Some(prior) if prior==entry=>unchanged+=1,Some(_)=>modified+=1}}
+        for path in local.entries.keys(){if !remote.entries.contains_key(path){removed+=1;}}
+        // This offer is not write authority. Only the exact normal source
+        // under the same durable enrollment can receive a publication plan.
+        ctx.discard_publication_offer();
+        let mut publication_challenge=vec![];
+        if q.remote_name=="owned"&&p.local==p.remote&&ctx.repo.root==format!("/tmp/gitdock-owned-remote-{}/source",q.workspace_id){
+            let challenge=live_challenge()?;publication_challenge=challenge.to_vec();
+            ctx.live_publication_offer=Some(Arc::new(LivePublicationOffer{fetch:p.clone(),challenge}));
+        }
+        Ok(crate::pb::LiveFetchObservation{tree_id:q.tree_id.clone(),remote_name:q.remote_name.clone(),workspace_id:q.workspace_id.clone(),object_format:ctx.repo.object_format.clone(),
+            remote_oid:p.remote.clone(),local_oid:p.local.clone(),remote_tree_oid:remote.tree,local_tree_oid:local.tree,remote_author:remote.author,local_author:local.author,
+            author_same:remote.author_identity==local.author_identity,added,removed,modified,unchanged,pack_bytes:fetched.pack_bytes,private_receiver_verified:true,source_config_unchanged:true,source_head_unchanged:true,network_used:false,publication_challenge})
+    }
+    pub async fn live_fetch_publish_prepare(&self,ctx:&mut Context,q:&crate::pb::LiveFetchPublishPrepare,cancel:Cancel)->Result<crate::pb::LiveFetchPublication>{
+        if !q.explicitly_review||q.challenge.len()!=32{return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"本地跟踪发布预核验已过期，请重新读取");
+        let offer=ctx.live_publication_offer.as_ref().filter(|p|p.challenge==q.challenge.as_slice()&&p.fetch.live.tree==q.tree_id&&p.fetch.live.target.workspace_id()==q.workspace_id).ok_or_else(stale)?.clone();
+        direct_context(ctx,&q.tree_id)?;if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(stale());}
+        let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;
+        let mut plan=crate::owned_remote::publication_prepare(self.exe.clone(),ctx.repo.root.clone(),q.workspace_id.clone(),offer.fetch.remote.clone(),cancel.clone()).await?;
+        plan.tree_id=q.tree_id.clone();
+        let worker=cancel.clone();let prior=offer.clone();tokio::task::spawn_blocking(move||prior.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;
+        ctx.live_publication_plan=Some(Arc::new(LivePublicationPlan{offer,plan:plan.clone()}));Ok(plan)
+    }
+    pub async fn live_fetch_publish_confirm(&self,ctx:&Context,q:crate::pb::LiveFetchPublishConfirm,cancel:Cancel)->Result<crate::pb::LiveFetchPublication>{
+        if !q.explicitly_confirmed||q.challenge.len()!=32||q.plan_id.len()!=32||q.receipt_digest.len()!=32{return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"本地跟踪发布确认已失效；不会重放");
+        let p=ctx.live_publication_plan.as_ref().filter(|p|p.plan.tree_id==q.tree_id&&p.plan.workspace_id==q.workspace_id&&p.plan.plan_id==q.plan_id&&p.plan.receipt_digest==q.receipt_digest&&p.plan.challenge==q.challenge).ok_or_else(stale)?.clone();
+        direct_context(ctx,&q.tree_id)?;if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(stale());}
+        let worker=cancel.clone();let plan=p.clone();tokio::task::spawn_blocking(move||plan.offer.fetch.live.config.recheck(&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.verify_staged_head(ctx,&cancel)).await?;
+        crate::owned_remote::publication_confirm(self.exe.clone(),ctx.repo.root.clone(),q,cancel).await
+    }
+    pub async fn live_fetch_publish_recheck(&self,ctx:&Context,q:crate::pb::LiveFetchPublishRecheck,cancel:Cancel)->Result<crate::pb::LiveFetchPublication>{
+        if q.plan_id.len()!=32{return Err(invalid());}direct_context(ctx,&q.tree_id)?;
+        if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(failure(ErrorCode::StaleContext,"源仓库身份已变化"));}
+        crate::owned_remote::publication_recheck(self.exe.clone(),ctx.repo.root.clone(),q,cancel).await
     }
     async fn remote_review_refs(&self,ctx:&Context,prefix:&str,cancel:&Cancel)->Result<Vec<u8>>{
         let args=["for-each-ref","--sort=refname","--count=101","--format=%(refname)%00%(objectname)%00%(symref)",prefix].map(str::to_owned);

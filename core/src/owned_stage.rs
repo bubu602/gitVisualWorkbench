@@ -369,3 +369,5 @@ pub mod branch { include!("owned_branch.rs"); }
 pub mod nav { include!("owned_nav.rs"); }
 
 pub mod revert { include!("owned_revert.rs"); }
+
+pub mod replay { include!("owned_replay.rs"); }

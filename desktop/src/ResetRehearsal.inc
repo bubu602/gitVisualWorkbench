@@ -7,7 +7,7 @@ void MainWindow::showResetRehearsal(const gitdock::v1::ResetRehearsalQuery &q,co
     if(pages_->currentWidget()!=historyPage_||detailOid_!=qs(q.target_oid()))return;const auto gen=generation_;
     QDialog d(this);d.resize(1040,660);d.setWindowTitle(q.rehearse()?tr("私有重置与再次恢复核对"):tr("私有备份独立核验"));auto *l=column(&d);
     l->addWidget(label(tr("源 HEAD：%1\n目标：%2\n备份清单：%3\n校验：归档内容与独立恢复通过；%4。").arg(qs(q.head_oid()),qs(q.target_oid()),qs(r.manifest_digest()),q.rehearse()?tr("私有硬重置和再次独立恢复通过"):tr("尚未执行硬重置预演"))));
-    l->addWidget(label(tr("仅支持有限的普通 Unix 根目录文件，不覆盖复杂目录、链接、Windows 模式或应用过滤器。归档和两份恢复目录均为临时私有副本，退出后不保留，不是生产可恢复凭据或写入授权。")));
+    l->addWidget(label(tr("仅支持有限的普通 Unix 根目录文件，不覆盖复杂目录、链接、Windows 模式或应用过滤器。当前预演归档和恢复目录为临时私有副本，退出后不保留；如需保留已校验新备份，另选“持久化新备份”。两者均不授予生产重置权限。")));
     auto *t=new QTableWidget(r.paths_size(),5,&d);t->setObjectName("resetRehearsalRows");t->setHorizontalHeaderLabels({tr("文件"),tr("旧暂存对象"),tr("旧工作区 SHA256"),tr("目标暂存对象"),tr("预演后工作区 SHA256")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);l->addWidget(t,1);
     for(int i=0;i<r.paths_size();++i){const auto &p=r.paths(i);const QStringList row={qs(p.path_key()),qs(p.before_index_oid()),qs(p.before_worktree_digest()),qs(p.target_index_oid()),qs(p.after_worktree_digest())};for(int j=0;j<5;++j)t->setItem(i,j,new QTableWidgetItem(row[j]));}
     int action=0;auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *run=b->addButton(tr("确认在私有副本硬重置并再次恢复"),QDialogButtonBox::AcceptRole);run->setEnabled(!q.rehearse());auto *save=b->addButton(tr("持久化新备份"),QDialogButtonBox::ActionRole);save->setEnabled(!q.rehearse());b->button(QDialogButtonBox::Cancel)->setDefault(true);l->addWidget(b);connect(run,&QPushButton::clicked,&d,[&]{action=1;d.accept();});connect(save,&QPushButton::clicked,&d,[&]{action=2;d.accept();});connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
@@ -34,4 +34,28 @@ void MainWindow::showDurableBackupRestore(const gitdock::v1::DurableBackupRestor
     const auto expected=QByteArray::fromStdString(q.expected_manifest_digest()).toHex();
     if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||!q.has_backup()||q.backup().tree_id()!=repo_.tree_id()||QByteArray::fromStdString(r.manifest_digest())!=expected||!r.raw_index_verified()||!r.logical_restore_verified()||r.raw_index_digest().size()!=64){offline(tr("独立恢复核验响应不一致"));return;}
     QMessageBox box(QMessageBox::Information,tr("持久备份独立恢复核验"),tr("历史、HEAD/当前分支、逻辑索引和工作区已在全新私有仓库独立恢复并核验；归档原始索引字节与逻辑阶段一致。\nHEAD：%1\n索引 %2 项 · 工作区 %3 项\n原始索引 SHA-256：%4\n持久备份保持不变，私有临时恢复已结束，不创建用户工作树、不执行源重置。").arg(qs(r.head_oid())).arg(r.index_entries()).arg(r.worktree_entries()).arg(qs(r.raw_index_digest())),QMessageBox::Close,this);box.setTextFormat(Qt::PlainText);box.exec();
+}
+
+void MainWindow::showDurableRestoreTarget(const gitdock::v1::DurableRestoreTargetQuery &q,const gitdock::v1::DurableRestoreTargetResult &r){
+    const bool ready=r.status()=="ready",verified=r.status()=="published_verified",partial=r.status()=="partial_staging_retained",uncertain=r.status()=="published_unverified";
+    auto valid=[](const std::string &v){return v.size()==64&&v.find_first_not_of("0123456789abcdef")==std::string::npos;};
+    const auto expectedPath=QDir(qs(q.target_parent())).filePath(qs(q.target_leaf()));
+    if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||!q.has_backup()||q.backup().tree_id()!=repo_.tree_id()||!valid(r.lease())||!valid(r.raw_index_digest())||
+       QByteArray::fromStdString(r.manifest_digest())!=QByteArray::fromStdString(q.expected_manifest_digest()).toHex()||qs(r.target_path())!=expectedPath||!r.logical_verified()||!r.raw_index_verified()||
+       (!ready&&!verified&&!partial&&!uncertain)||ready==q.execute()||(q.execute()&&r.lease()!=q.expected_lease())||
+       (ready&&(r.destination_created()||r.destination_verified()||!r.archive_unchanged()))||
+       (verified&&(!r.destination_created()||!r.destination_verified()||!r.archive_unchanged()))||
+       (partial&&(r.destination_created()||r.destination_verified()||r.staging_path().empty()))||(uncertain&&!r.destination_created())){
+        offline(tr("新目录恢复响应不一致；检查选定路径，不自动重试"));return;
+    }
+    auto details=tr("目标：%1\n新分支：%2\nHEAD：%3\n备份清单：%4\n原始索引 SHA-256：%5").arg(visiblePath(qs(r.target_path())),qs(q.branch_name()),qs(r.head_oid()),qs(r.manifest_digest()),qs(r.raw_index_digest()));
+    if(!ready){
+        auto status=verified?tr("新独立仓库已不可覆盖发布并逐文件回读；工作树、逻辑索引、原始索引副本及分支已验证。新分支指向原备份 HEAD，原归档分支引用保留。真实源仓库未改变。"):partial?tr("恢复未发布到最终目录。保留新建的部分暂存目录：%1。不要自动清理或重试。").arg(visiblePath(qs(r.staging_path()))):tr("最终目录可能已创建，但最终目录或原备份回读没有全部通过；保持所有副本，不自动覆盖或重试。");
+        QMessageBox box(verified?QMessageBox::Information:QMessageBox::Warning,tr("新目录恢复结果"),status+"\n"+details,QMessageBox::Close,this);box.setTextFormat(Qt::PlainText);box.exec();return;
+    }
+    const auto gen=generation_;
+    QMessageBox confirm(QMessageBox::Question,tr("确认创建全新独立恢复仓库"),tr("备份已独立校验；源仓库和目标尚未写入。确认后将实际创建以下全新独立 Git 仓库，原始索引另存于 .git/raw-index-archive，当前可用索引按已核验逻辑阶段重建。目标目录若被占用或租约变化将停止，不覆盖现存文件。\n")+details,QMessageBox::Yes|QMessageBox::No,this);
+    confirm.setTextFormat(Qt::PlainText);confirm.setDefaultButton(QMessageBox::No);
+    if(confirm.exec()!=QMessageBox::Yes||!hasRepo_||active_||gen!=generation_||q.backup().tree_id()!=repo_.tree_id())return;
+    gitdock::v1::Request req;*req.mutable_durable_restore_target()=q;req.mutable_durable_restore_target()->set_execute(true);req.mutable_durable_restore_target()->set_expected_lease(r.lease());queue({Kind::DurableRestoreTarget,std::move(req)});
 }

@@ -54,7 +54,7 @@ target_include_directories(gitdock_ui PUBLIC desktop/src)
 qt_add_executable(gitdock WIN32 MACOSX_BUNDLE desktop/src/main.cpp)
 target_link_libraries(gitdock PRIVATE gitdock_ui)
 if(GITDOCK_ENABLE_ACCEPTANCE_SMOKE)
-    target_sources(gitdock PRIVATE desktop/src/AcceptanceSmoke.cpp desktop/src/AcceptanceSmoke.h desktop/src/V3EvidenceProbe.cpp desktop/src/V3RepositoryEvidenceProbe.cpp)
+    target_sources(gitdock PRIVATE desktop/src/AcceptanceSmoke.cpp desktop/src/AcceptanceSmoke.h desktop/src/V3EvidenceProbe.cpp desktop/src/V3RepositoryEvidenceProbe.cpp desktop/src/V3PrivateStageEvidenceProbe.cpp)
     # MainWindow's acceptance-only friend declaration must be identical
     # across the UI library, MOC output and all linked consumers.
     target_compile_definitions(gitdock_ui PUBLIC GITDOCK_ACCEPTANCE_SMOKE)

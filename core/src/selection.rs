@@ -247,6 +247,14 @@ fn display_row(raw: &[u8], mask_all: bool, edit: &Edit, whitespace_only: bool) -
     row.display_text=Some(shown);
     row
 }
+// Presentation-only actual candidate readback; caller strips all internal edit
+// IDs. Use the same masking/escaping rules as the selection display.
+pub(crate) fn candidate_display(bytes:&[u8],limit:usize)->Vec<PreviewLine>{
+    let mask_all=contains_ascii_case(bytes,b"private key");
+    bytes.split_inclusive(|b|*b==b'\n').take(limit).enumerate().map(|(line,raw)|{
+        display_row(raw,mask_all,&Edit{id:EditId{hunk:0,side:Side::Add,ordinal:0},line},false)
+    }).collect()
+}
 fn whitespace_equivalent(a: &[&[u8]], b: &[&[u8]]) -> bool {
     a.len()==b.len() && a.iter().zip(b).all(|(x,y)|
         x.iter().filter(|c|!c.is_ascii_whitespace()).eq(y.iter().filter(|c|!c.is_ascii_whitespace())))
