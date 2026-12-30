@@ -80,6 +80,10 @@ fn ordinary_first_stale_and_foreign_lock_refusal(){
     let mut c=Client::new(&exe);
     let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("ordinary open")};
     let q=pb::OrdinaryFirstPlanRequest{tree_id:r.tree_id,path_key:b"draft.txt".to_vec(),author_name:"Fixture".into(),author_email:"fixture@example.invalid".into(),message:"first".into(),explicitly_review:true,explicitly_private_backup:true};
+    // No transient maintenance process may participate in this exact
+    // source-byte comparison. Never remove or ignore an unexpected lock.
+    let no_maintenance_lock=|| assert!(matches!(fs::symlink_metadata(root.join(".git/objects/maintenance.lock")),Err(e) if e.kind()==std::io::ErrorKind::NotFound),"unexpected fixture maintenance lock");
+    no_maintenance_lock();
     let before=snapshot(&root);
     for (generation,case) in [(3,"lock"),(4,"inode"),(5,"dirty"),(6,"winner")]{
         let reply=c.call(generation,Action::OrdinaryFirstPlan(q.clone()));let Reply::OrdinaryFirstPlan(p)=reply else{panic!("plan {case}: {reply:?}")};
@@ -88,15 +92,17 @@ fn ordinary_first_stale_and_foreign_lock_refusal(){
             "lock"=>fs::write(root.join(".git/index.lock"),b"external lock").unwrap(),
             "inode"=>{let raw=fs::read(root.join(".git/index")).unwrap();fs::write(root.join(".git/index.new"),raw).unwrap();fs::rename(root.join(".git/index.new"),root.join(".git/index")).unwrap();},
             "dirty"=>fs::write(root.join("draft.txt"),b"changed unstaged\n").unwrap(),
-            "winner"=>{git(&exe,&root,&["-c","user.name=External Fixture","-c","user.email=external@example.invalid","commit","-m","external winner"]);},
+            "winner"=>{git(&exe,&root,&["-c","maintenance.auto=false","-c","gc.auto=0","-c","user.name=External Fixture","-c","user.email=external@example.invalid","commit","-m","external winner"]);},
             _=>unreachable!()
         }
+        no_maintenance_lock();
         let changed=snapshot(&root);
         assert!(matches!(c.call(generation,Action::OrdinaryFirstConfirm(confirm.clone())),Reply::Failure(_)),"{case}");
         assert_eq!(changed,snapshot(&root));
         if case=="lock"{assert_eq!(fs::read(root.join(".git/index.lock")).unwrap(),b"external lock");fs::remove_file(root.join(".git/index.lock")).unwrap();}
         if case=="dirty"{fs::write(root.join("draft.txt"),b"first staged content\n").unwrap();}
         if case!="winner"{assert_eq!(before,snapshot(&root));}
+        no_maintenance_lock();
         let same=snapshot(&root);assert!(matches!(c.call(generation,Action::OrdinaryFirstConfirm(confirm)),Reply::Failure(_)));assert_eq!(same,snapshot(&root));
         let vault=Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-ordinary-first-{}",p.vault_id));
         // Drop the retained session/Store before removing disposable vault.

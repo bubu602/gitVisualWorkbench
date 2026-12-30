@@ -3,14 +3,43 @@
 //! or worktree writes, live file reads, or arbitrary output destination.
 use super::*;
 use super::{commit_note::{paths,strict_oid},index_inspect::parse_rows,content_search::literal_os_path,draft_guard::DraftConfig};
-use crate::pb::{IndexObjectQuery,IndexObjectResult,IndexInspectRow,PrivateExportQuery,PrivateExportResult,PrivateExportRow};
-use std::io::Write;
+use crate::pb::{IndexObjectQuery,IndexObjectResult,IndexInspectRow,IndexPreflightBlocker,IndexPreflightBlockerReason,PrivateExportQuery,PrivateExportResult,PrivateExportRow};
+use std::io::{Read,Write};
+use cap_fs_ext::{DirExt,FollowSymlinks,MetadataExt as CapMetadataExt,OpenOptionsFollowExt};
+use cap_std::fs::{Dir,OpenOptions};
 
 pub(super) fn safe_path(key:&[u8])->Result<()>{
     crate::backup_manifest::validate_path(key,if cfg!(windows){crate::backup_manifest::Platform::Windows}else{crate::backup_manifest::Platform::Unix}).map(|_|()).map_err(|_|invalid())
 }
 pub(super) fn digest_label(digest:Option<[u8;32]>)->String{
     digest.map(|s|s.iter().map(|b|format!("{b:02x}")).collect::<String>()).unwrap_or_default()
+}
+fn unresolved(row:&IndexInspectRow)->bool{row.stages.iter().any(|s|s.stage!=0)}
+fn blocker(row:&IndexInspectRow,reason:IndexPreflightBlockerReason)->IndexPreflightBlocker{IndexPreflightBlocker{row:Some(row.clone()),reason:reason as i32}}
+fn cap_identity(m:&cap_std::fs::Metadata)->(u64,u64){(CapMetadataExt::dev(m),CapMetadataExt::ino(m))}
+fn private_export_parent(root:&Dir,path:&Path,create:bool)->Result<(Dir,std::ffi::OsString)>{
+    let leaf=path.file_name().ok_or_else(invalid)?.to_owned();
+    let mut parent=root.try_clone().map_err(|_|failed())?;
+    for part in path.parent().ok_or_else(invalid)?.components(){
+        let std::path::Component::Normal(name)=part else{return Err(invalid());};
+        if create{match parent.create_dir(name){Ok(())=>(),Err(e)if e.kind()==std::io::ErrorKind::AlreadyExists=>(),_=>return Err(failed())}}
+        parent=parent.open_dir_nofollow(name).map_err(|_|unsupported())?;
+    }
+    Ok((parent,leaf))
+}
+fn private_export_readback(root:&Dir,relative:&Path,size:u64,expected_sha:&str,expected_identity:(u64,u64),c:&Cancel)->Result<()>{
+    if *c.borrow(){return Err(canceled());}
+    let(parent,leaf)=private_export_parent(root,relative,false)?;
+    let meta=parent.symlink_metadata(&leaf).map_err(|_|failed())?;
+    if !meta.is_file()||CapMetadataExt::nlink(&meta)!=1||meta.len()!=size||cap_identity(&meta)!=expected_identity{return Err(failed());}
+    let mut opt=OpenOptions::new();opt.read(true).follow(FollowSymlinks::No);
+    let file=parent.open_with(&leaf,&opt).map_err(|_|failed())?;
+    let opened=file.metadata().map_err(|_|failed())?;
+    if !opened.is_file()||CapMetadataExt::nlink(&opened)!=1||opened.len()!=size||cap_identity(&opened)!=expected_identity{return Err(failed());}
+    let mut raw=Vec::new();file.take(size+1).read_to_end(&mut raw).map_err(|_|failed())?;
+    let after=parent.symlink_metadata(&leaf).map_err(|_|failed())?;
+    if raw.len()as u64!=size||format!("{:x}",Sha256::digest(&raw))!=expected_sha||!after.is_file()||CapMetadataExt::nlink(&after)!=1||after.len()!=size||cap_identity(&after)!=expected_identity{return Err(failed());}
+    Ok(())
 }
 #[derive(Clone,PartialEq,Eq)]
 pub(super) struct TreePreview{
@@ -74,8 +103,8 @@ impl Git{
     /// explicit GD103 continuation; neither may fall back to source index.
     pub(super) async fn write_private_index_tree(&self,dir:&Path,len:usize,cancel:&Cancel)->Result<(String,Vec<IndexInspectRow>,String)>{
         let before=self.index_rows(dir,len,cancel).await?;
+        if before.iter().any(unresolved){return Ok(("conflict".into(),before,String::new()));}
         let inventory=self.verified_regular_inventory(dir,len,cancel).await?;
-        if before.iter().any(|r|r.stages.iter().any(|s|s.stage!=0)){return Ok(("conflict".into(),before,String::new()));}
         if inventory.excluded as usize!=inventory.exceptions.len()||inventory.exceptions.iter().any(|e|!matches!(e.kind,crate::pb::IndexExceptionKind::IndexSymlink|crate::pb::IndexExceptionKind::IndexSubmodule)){
             return Ok(("unsupported_index_flags".into(),before,String::new()));
         }
@@ -124,7 +153,7 @@ impl Git{
         let(view,config,copied_physical)=self.private_index_context_physical(ctx,&q.tree_id,copy,&cancel).await?;
         let digest=copied_physical.as_ref().map(|p|p.digest);
         if q.mode=="write_tree"&&physical!=copied_physical{return Err(failure(ErrorCode::StaleContext,"原索引物理快照已变化"));}
-        let mut result=IndexObjectResult{selection:Some(q.clone()),private_only:true,snapshot_id:digest_label(digest),..Default::default()};
+        let mut result=IndexObjectResult{selection:Some(q.clone()),private_only:true,snapshot_id:digest_label(digest),index_identity:copied_physical.as_ref().map(|p|p.identity_token()).unwrap_or_default(),..Default::default()};
         let dir=view.path();let mut guarded_live=None;
         if !q.expected_index_identity.is_empty()&&(!copy||copied_physical.as_ref().map(|p|p.identity_token()).as_ref()!=Some(&q.expected_index_identity)){return Err(failure(ErrorCode::StaleContext,"原索引文件身份已变化，请重新读取"));}
         if copy&&!q.expected_snapshot.is_empty()&&q.expected_snapshot!=result.snapshot_id{return Err(failure(ErrorCode::StaleContext,"索引快照不一致"));}
@@ -139,6 +168,7 @@ impl Git{
         else{
             if q.mode=="write_tree"{
                 let (status,rows,tree)=self.write_private_index_tree(dir,ctx.oid_len,&cancel).await?;
+                if status=="conflict"{result.blockers=rows.iter().filter(|r|unresolved(r)).map(|r|blocker(r,IndexPreflightBlockerReason::IndexPreflightUnmerged)).collect();}
                 result.status=status;result.rows=rows;result.tree_oid=tree;
             }else{
                 let before=self.index_rows(dir,ctx.oid_len,&cancel).await?;
@@ -189,55 +219,88 @@ impl Git{
         }
         Ok(result)
     }
+    async fn private_export_recheck(&self,ctx:&Context,q:&PrivateExportQuery,config:&DraftConfig,copy:bool,physical:&Option<staged_index::PhysicalSnapshot>,identity:[(u64,u64);3],c:&Cancel)->Result<()>{
+        self.private_index_recheck(ctx,&q.tree_id,config,copy,physical.as_ref().map(|p|p.digest),c).await?;
+        if (copy&&self.physical_index_preview(ctx,c).await?.as_ref()!=physical.as_ref())||preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"原索引或仓库身份已变化，未公布临时副本"));}
+        Ok(())
+    }
     pub async fn private_export(&self,ctx:&Context,q:&PrivateExportQuery,cancel:Cancel)->Result<PrivateExportResult>{
-        if !q.confirm_private||q.external_destination||q.auto_open||!matches!(q.mode.as_str(),"index"|"blob"){return Err(unsupported());}
+        use IndexPreflightBlockerReason as Reason;
+        if !q.confirm_private||q.external_destination||q.auto_open||!matches!(q.mode.as_str(),"index"|"blob"){return Err(failure(ErrorCode::Unsupported,"仅明确选定的应用私有临时副本；外部目录、真实工作树和自动打开未开放"));}
         if ctx.private_exports.lock().map_err(|_|failed())?.len()>=4{return Err(failure(ErrorCode::ResourceLimit,"本仓库临时副本达到四份；关闭仓库后清理"));}
+        let identity=preview_context_identity(ctx)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库身份已变化，请重新打开"));}
         let copy=q.mode=="index";
-        let(view,config,digest)=self.private_index_context(ctx,&q.tree_id,copy,&cancel).await?;
-        let mut result=PrivateExportResult{selection:Some(q.clone()),private_only:true,snapshot_id:digest_label(digest),..Default::default()};
+        let(view,config,physical)=self.private_index_context_physical(ctx,&q.tree_id,copy,&cancel).await?;
+        let digest=physical.as_ref().map(|p|p.digest);
+        let mut result=PrivateExportResult{selection:Some(q.clone()),private_only:true,snapshot_id:digest_label(digest),index_identity:physical.as_ref().map(|p|p.identity_token()).unwrap_or_default(),..Default::default()};
+        if !q.expected_index_identity.is_empty()&&q.expected_index_identity!=result.index_identity{return Err(failure(ErrorCode::StaleContext,"原索引文件身份已变化，请重新读取"));}
         let mut members=Vec::<(Vec<u8>,String,u32)>::new();
         if copy{
-            if digest.is_none(){result.status="index_absent".into();self.private_index_recheck(ctx,&q.tree_id,&config,copy,digest,&cancel).await?;return Ok(result);}
             if !q.expected_snapshot.is_empty()&&q.expected_snapshot!=result.snapshot_id{return Err(failure(ErrorCode::StaleContext,"索引快照不一致"));}
-            let rows=self.index_rows(view.path(),ctx.oid_len,&cancel).await?;
-            let inventory=self.verified_regular_inventory(view.path(),ctx.oid_len,&cancel).await?;
-            let regular=inventory.candidates.into_iter().map(|c|c.key).collect::<HashSet<_>>();
+            if digest.is_none(){result.status="index_absent".into();self.private_export_recheck(ctx,q,&config,copy,&physical,identity,&cancel).await?;return Ok(result);}
             if q.all==!q.paths.is_empty(){return Err(invalid());}
             let requested=q.paths.iter().collect::<HashSet<_>>();
             if requested.len()!=q.paths.len()||requested.len()>32{return Err(invalid());}
-            for row in rows{
-                if !q.all&&!requested.contains(&row.path_key){continue;}
-                if !regular.contains(&row.path_key)||row.stages.len()!=1||row.stages[0].stage!=0||!matches!(row.stages[0].mode,0o100644|0o100755){
-                    result.conflicts.push(row.display_path);continue;
+            for path in &q.paths{safe_path(path)?;}
+            let rows=self.index_rows(view.path(),ctx.oid_len,&cancel).await?;
+            let selected=rows.into_iter().filter(|r|q.all||requested.contains(&r.path_key)).collect::<Vec<_>>();
+            if !q.all&&selected.len()!=requested.len(){return Err(unsupported());}
+            // Inspect actual conflict stages before consulting the regular
+            // candidate filter; a mixed selection must not partially export
+            // its valid siblings or disguise an unresolved path as a flag.
+            for row in &selected{
+                if unresolved(row){result.blockers.push(blocker(row,Reason::IndexPreflightUnmerged));}
+                else if row.stages.len()!=1||!matches!(row.stages[0].mode,0o100644|0o100755){result.blockers.push(blocker(row,Reason::IndexPreflightSpecialOrFlags));}
+            }
+            if result.blockers.is_empty(){
+                let inventory=self.verified_regular_inventory(view.path(),ctx.oid_len,&cancel).await?;
+                let regular=inventory.candidates.into_iter().map(|c|c.key).collect::<HashSet<_>>();
+                for row in &selected{
+                    if !regular.contains(&row.path_key){result.blockers.push(blocker(row,Reason::IndexPreflightSpecialOrFlags));}
                 }
+            }
+            if !result.blockers.is_empty(){
+                result.conflicts=result.blockers.iter().filter_map(|b|b.row.as_ref().map(|r|r.display_path.clone())).collect();
+                result.status="blocked_special_or_conflict".into();self.private_export_recheck(ctx,q,&config,copy,&physical,identity,&cancel).await?;return Ok(result);
+            }
+            for row in selected{
                 safe_path(&row.path_key)?;members.push((row.path_key,row.stages[0].oid.clone(),row.stages[0].mode));
                 if members.len()>128{return Err(limited());}
             }
-            if !result.conflicts.is_empty(){result.status="blocked_special_or_conflict".into();self.private_index_recheck(ctx,&q.tree_id,&config,copy,digest,&cancel).await?;return Ok(result);}
-            if !q.all&&members.len()!=requested.len(){return Err(unsupported());}
         }else{
             strict_oid(q.blob_oid.as_bytes(),ctx.oid_len).map_err(|_|invalid())?;
-            if q.all||!q.paths.is_empty(){return Err(invalid());}
+            if q.all||!q.paths.is_empty()||!q.expected_snapshot.is_empty(){return Err(invalid());}
             members.push((b"blob.bin".to_vec(),q.blob_oid.clone(),0o100644));
         }
-        if members.is_empty(){result.status="empty".into();self.private_index_recheck(ctx,&q.tree_id,&config,copy,digest,&cancel).await?;return Ok(result);}
+        if members.is_empty(){result.status="empty".into();self.private_export_recheck(ctx,q,&config,copy,&physical,identity,&cancel).await?;return Ok(result);}
         let output=Self::private_git_cache(ctx,None)?;let root=output.path().join("files");std::fs::create_dir(&root).map_err(|_|failed())?;
-        let mut total=0usize;let started=Instant::now();
+        let dir=crate::worktree_capture::open_root(&root)?;let root_identity=cap_identity(&dir.dir_metadata().map_err(|_|failed())?);
+        let mut total=0usize;let started=Instant::now();let mut verified=Vec::new();
         for(key,oid,mode)in members{
             if started.elapsed()>Duration::from_secs(30){return Err(limited());}
             if *cancel.borrow(){return Err(canceled());}
-            let bytes=self.read_presentation_blob(view.path(),&oid,ctx.oid_len,4*1024*1024,&cancel).await?;
+            let selection::Blob::Regular{bytes,..}=Box::pin(self.preview_blob_bounded(view.path(),mode,&oid,4*1024*1024,&cancel)).await?else{return Err(unsupported());};
             total=total.checked_add(bytes.len()).ok_or_else(limited)?;if total>16*1024*1024{return Err(limited());}
-            let relative=literal_os_path(&key)?;let path=root.join(relative);
-            std::fs::create_dir_all(path.parent().ok_or_else(failed)?).map_err(|_|failed())?;
-            let mut options=std::fs::OpenOptions::new();options.write(true).create_new(true);
-            #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
-            let mut file=options.open(&path).map_err(|_|failed())?;file.write_all(&bytes).map_err(|_|failed())?;file.flush().map_err(|_|failed())?;
-            result.rows.push(PrivateExportRow{display_path:path_display(&key),oid,size:bytes.len() as u64,mode});
+            let relative=PathBuf::from(literal_os_path(&key)?);let(parent,leaf)=private_export_parent(&dir,&relative,true)?;
+            let mut options=OpenOptions::new();options.write(true).create_new(true).follow(FollowSymlinks::No);
+            #[cfg(unix)]{use cap_std::fs::OpenOptionsExt;options.mode(0o600);}
+            let mut file=parent.open_with(&leaf,&options).map_err(|_|failed())?;let metadata=file.metadata().map_err(|_|failed())?;
+            if !metadata.is_file()||CapMetadataExt::nlink(&metadata)!=1{return Err(failed());}let file_identity=cap_identity(&metadata);
+            file.write_all(&bytes).map_err(|_|failed())?;file.sync_all().map_err(|_|failed())?;drop(file);
+            let sha256=format!("{:x}",Sha256::digest(&bytes));let size=bytes.len()as u64;
+            private_export_readback(&dir,&relative,size,&sha256,file_identity,&cancel)?;
+            verified.push((relative,file_identity,sha256.clone(),size));
+            result.rows.push(PrivateExportRow{display_path:path_display(&key),oid,size,mode,sha256,readback_verified:true,path_key:key});
         }
-        self.private_index_recheck(ctx,&q.tree_id,&config,copy,digest,&cancel).await?;
+        // No private path is disclosed before all candidate files independently
+        // read back, the original source scope is rechecked and the output
+        // directory identity still matches. Never publish into a caller path.
+        let again=crate::worktree_capture::open_root(&root)?;
+        if cap_identity(&again.dir_metadata().map_err(|_|failed())?)!=root_identity{return Err(failed());}
+        for (path,id,sha,size) in &verified{private_export_readback(&again,path,*size,sha,*id,&cancel)?;}
+        self.private_export_recheck(ctx,q,&config,copy,&physical,identity,&cancel).await?;
         let published=if copy{root.clone()}else{root.join("blob.bin")};result.output_path=path_string(&published)?;
-        result.status="private_exported".into();
+        result.status="private_exported".into();result.private_output_verified=true;
         let mut retained=ctx.private_exports.lock().map_err(|_|failed())?;
         if retained.len()>=4{return Err(limited());}retained.push(output);
         Ok(result)

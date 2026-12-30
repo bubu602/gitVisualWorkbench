@@ -15,9 +15,9 @@ fn safe(path:&str)->bool{
         !matches!(p.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase().as_str(),"CON"|"PRN"|"AUX"|"NUL"|"COM1"|"COM2"|"COM3"|"COM4"|"COM5"|"COM6"|"COM7"|"COM8"|"COM9"|"LPT1"|"LPT2"|"LPT3"|"LPT4"|"LPT5"|"LPT6"|"LPT7"|"LPT8"|"LPT9")
     })
 }
-fn content(o:&Observation)->Option<&[u8]>{match &o.body{Body::Regular{bytes,..}=>Some(bytes),Body::Missing=>None}}
+pub(in crate::git) fn content(o:&Observation)->Option<&[u8]>{match &o.body{Body::Regular{bytes,..}=>Some(bytes),Body::Missing=>None}}
 fn checked_rule(o:&Observation,total:&mut usize)->Result<()>{if let Some(raw)=content(o){if raw.len()>RULE_CAP||raw.contains(&0){return Err(unsupported());}*total=total.checked_add(raw.len()).ok_or_else(limited)?;if *total>256*1024{return Err(limited());}}Ok(())}
-fn write_new(path:&Path,bytes:&[u8])->Result<()>{
+pub(in crate::git) fn write_new(path:&Path,bytes:&[u8])->Result<()>{
     let parent=path.parent().ok_or_else(failed)?;std::fs::create_dir_all(parent).map_err(|_|failed())?;
     let mut o=std::fs::OpenOptions::new();o.create_new(true).write(true);super::super::recovery_lab::nofollow(&mut o);
     o.open(path).and_then(|mut f|f.write_all(bytes)).map_err(|_|failed())
@@ -41,7 +41,7 @@ fn index_checksum(raw:&[u8],width:usize)->Result<()>{
     let (body,hash)=raw.split_at(raw.len()-width);
     if !(match width{20=>crate::staged_index::index_sha1(body).as_slice()==hash,32=>Sha256::digest(body).as_slice()==hash,_=>false}){return Err(unsupported());}Ok(())
 }
-fn tracked(raw:&[u8],selected:&str,len:usize)->Result<bool>{
+pub(in crate::git) fn tracked(raw:&[u8],selected:&str,len:usize)->Result<bool>{
     if raw.is_empty(){return Ok(false);}
     let mut members=BTreeSet::new();let mut found=false;let wanted=selected.as_bytes();let lower=selected.to_ascii_lowercase();
     for row in raw.strip_suffix(b"\0").ok_or_else(failed)?.split(|b|*b==0){
@@ -56,14 +56,22 @@ fn tracked(raw:&[u8],selected:&str,len:usize)->Result<bool>{
     }
     Ok(found)
 }
-struct Bound{
-    reader:Reader,meta:Reader,rules:BTreeMap<String,Observation>,local:Observation,index:Observation,target:EntryMetadata,refs:ref_diagnostics::Snapshot,
+pub(in crate::git) struct Bound{
+    reader:Reader,meta:Reader,pub(in crate::git) rules:BTreeMap<String,Observation>,pub(in crate::git) local:Observation,pub(in crate::git) index:Observation,pub(in crate::git) target:EntryMetadata,refs:ref_diagnostics::Snapshot,local_key:&'static [u8],
     config:LocalConfigObservation,identity:[(u64,u64);3]
 }
+#[derive(Clone,Copy)]
+pub(in crate::git) enum RuleKind{Ignore,Attributes}
+pub(in crate::git) fn rule_names(path:&str,kind:RuleKind)->Vec<String>{
+    let name=match kind{RuleKind::Ignore=>".gitignore",RuleKind::Attributes=>".gitattributes"};
+    let mut names=vec![name.to_owned()];let mut prefix=String::new();let parts=path.split('/').collect::<Vec<_>>();
+    for part in &parts[..parts.len()-1]{if !prefix.is_empty(){prefix.push('/');}prefix.push_str(part);names.push(format!("{prefix}/{name}"));}names
+}
 impl Bound{
-    fn capture(ctx:&Context,q:&LiveIgnoreQuery,c:&Cancel)->Result<Self>{
-        config_overview::direct_context(ctx,&q.tree_id)?;
-        if ctx.repo.bare||!ctx.repo.sequence.is_empty()||!q.explicitly_local_rules_only||!safe(&q.path){return Err(unsupported());}
+    fn capture(ctx:&Context,q:&LiveIgnoreQuery,c:&Cancel)->Result<Self>{Self::capture_scope(ctx,&q.tree_id,&q.path,q.explicitly_local_rules_only,RuleKind::Ignore,true,c)}
+    pub(in crate::git) fn capture_scope(ctx:&Context,tree:&str,path:&str,explicit:bool,kind:RuleKind,live_rules:bool,c:&Cancel)->Result<Self>{
+        config_overview::direct_context(ctx,tree)?;
+        if ctx.repo.bare||!ctx.repo.sequence.is_empty()||!explicit||!safe(path){return Err(unsupported());}
         let identity=ctx.opened_identity.ok_or_else(stale)?;
         if preview_context_identity(ctx)?!=identity{return Err(stale());}
         Git::staged_lock_free(ctx)?;
@@ -75,27 +83,26 @@ impl Bound{
         let index=meta.capture(b"index",c)?;
         if let Some(raw)=content(&index){index_checksum(raw,ctx.oid_len/2)?;}
         else if !ctx.repo.head_oid.is_empty(){return Err(unsupported());}
-        let target=reader.observe_entry_metadata(q.path.as_bytes(),c)?;
+        let target=reader.observe_entry_metadata(path.as_bytes(),c)?;
         if !matches!(target.kind,EntryKind::Missing|EntryKind::Regular){return Err(unsupported());}
-        let mut names=vec![".gitignore".to_owned()];let mut prefix=String::new();
-        let parts=q.path.split('/').collect::<Vec<_>>();
-        for part in &parts[..parts.len()-1]{if !prefix.is_empty(){prefix.push('/');}prefix.push_str(part);names.push(format!("{prefix}/.gitignore"));}
+        let local_key=match kind{RuleKind::Ignore=>b"info/exclude".as_slice(),RuleKind::Attributes=>b"info/attributes".as_slice()};
         let mut rules=BTreeMap::new();let mut total=0;
-        for name in names{let v=reader.capture(name.as_bytes(),c)?;checked_rule(&v,&mut total)?;rules.insert(name,v);}
-        let local=meta.capture(b"info/exclude",c)?;checked_rule(&local,&mut total)?;
-        let bound=Self{reader,meta,rules,local,index,target,refs,config,identity};bound.recheck(ctx,q,c)?;Ok(bound)
+        if live_rules{for name in rule_names(path,kind){let v=reader.capture(name.as_bytes(),c)?;checked_rule(&v,&mut total)?;rules.insert(name,v);}}
+        let local=meta.capture(local_key,c)?;checked_rule(&local,&mut total)?;
+        let bound=Self{reader,meta,rules,local,index,target,refs,config,identity,local_key};bound.recheck_scope(ctx,tree,path,c)?;Ok(bound)
     }
-    fn recheck(&self,ctx:&Context,q:&LiveIgnoreQuery,c:&Cancel)->Result<()>{
-        config_overview::direct_context(ctx,&q.tree_id)?;Git::staged_lock_free(ctx)?;
+    fn recheck(&self,ctx:&Context,q:&LiveIgnoreQuery,c:&Cancel)->Result<()>{self.recheck_scope(ctx,&q.tree_id,&q.path,c)}
+    pub(in crate::git) fn recheck_scope(&self,ctx:&Context,tree:&str,path:&str,c:&Cancel)->Result<()>{
+        config_overview::direct_context(ctx,tree)?;Git::staged_lock_free(ctx)?;
         self.reader.require_bound_identity(self.identity)?;
-        if preview_context_identity(ctx)?!=self.identity||metadata(ctx,c)?!=self.refs||self.reader.observe_entry_metadata(q.path.as_bytes(),c)?!=self.target{return Err(stale());}
-        self.meta.recheck(b"index",&self.index,c)?;self.meta.recheck(b"info/exclude",&self.local,c)?;
+        if preview_context_identity(ctx)?!=self.identity||metadata(ctx,c)?!=self.refs||self.reader.observe_entry_metadata(path.as_bytes(),c)?!=self.target{return Err(stale());}
+        self.meta.recheck(b"index",&self.index,c)?;self.meta.recheck(self.local_key,&self.local,c)?;
         for(name,o)in &self.rules{self.reader.recheck(name.as_bytes(),o,c)?;}
         self.config.recheck(c)?;Git::staged_lock_free(ctx)?;Ok(())
     }
 }
 impl Git{
-    async fn live_ignore_config(&self,ctx:&Context,b:&Bound,c:&Cancel)->Result<()>{
+    pub(in crate::git) async fn live_ignore_config(&self,ctx:&Context,b:&Bound,c:&Cancel)->Result<()>{
         let scratch=Self::private_git_cache(ctx,None)?;
         let mut cmd=self.command(Some(scratch.path()),&["config","--file","-","--no-includes","--null","--list"].map(str::to_owned));cmd.env("GIT_DIR",crate::history_index::git_path(scratch.path())?);
         let bytes=b.config.bytes()?;if bytes.contains(&0){return Err(unsupported());}

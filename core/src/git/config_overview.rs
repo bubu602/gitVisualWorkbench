@@ -2,7 +2,7 @@
 use super::*;
 use crate::pb::{LocalConfigQuery,LocalConfigOverview,RemoteConfigOverview,RemoteConfigRow};
 use crate::worktree_capture::{LocalConfigObservation,ObservationSeal};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,BTreeSet};
 
 pub(super) fn is_include(key:&[u8])->bool{
     key==b"include.path"||key.starts_with(b"includeif.")&&key.ends_with(b".path")
@@ -56,6 +56,38 @@ fn name_label(raw:&[u8])->String{
     if raw.len()>120||raw.is_empty()||!raw.iter().all(|b| b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-'|b'/')){
         "[远端名称已隐藏]".into()
     }else{display(&String::from_utf8_lossy(raw),120)}
+}
+// Exact direct literal only: deliberately not a complete Git alias parser,
+// not a safe execution allowlist. Arbitrary options/paths/quotes/values are
+// never sent to the UI, even if their first word looks familiar.
+fn alias_display_literal(raw:&[u8])->Option<&str>{
+    let value=std::str::from_utf8(raw).ok()?;
+    if matches!(value,"status"|"status -s"|"status --short"|"log"|"log --oneline"|"branch --list"|"show --stat"|"diff --stat"){return Some(value);}
+    let mut words=value.split(' ');
+    if words.next()!=Some("log"){return None;}
+    let count=words.next()?.strip_prefix('-')?;
+    if count.is_empty()||count.len()>3||count.starts_with('0')||!count.bytes().all(|b|b.is_ascii_digit())||!(1..=100).contains(&count.parse::<u32>().ok()?){return None;}
+    match (words.next(),words.next()){(None,None)|(Some("--oneline"),None)=>Some(value),_=>None}
+}
+#[derive(Default)]
+struct AliasHeadRisk{external:bool,cycle:bool,unknown:bool}
+fn alias_head_risk(name:&[u8],groups:&BTreeMap<Vec<u8>,Vec<&[u8]>>,visiting:&mut BTreeSet<Vec<u8>>,finished:&mut BTreeSet<Vec<u8>>,risk:&mut AliasHeadRisk){
+    if finished.contains(name){return;}
+    if !visiting.insert(name.to_vec()){risk.cycle=true;return;}
+    if let Some(values)=groups.get(name){
+        // Duplicate definitions are never resolved as an effective winner;
+        // conservatively inspect each possible literal first-word path.
+        if values.len()!=1{risk.unknown=true;}
+        for value in values{
+            let trimmed=value.iter().position(|b|!b.is_ascii_whitespace()).map(|i|&value[i..]).unwrap_or_default();
+            if trimmed.starts_with(b"!"){risk.external=true;continue;}
+            let head=trimmed.split(|b|b.is_ascii_whitespace()).next().unwrap_or_default().to_ascii_lowercase();
+            if head.is_empty()||!head.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_')){risk.unknown=true;continue;}
+            if groups.contains_key(&head){risk.unknown=true;alias_head_risk(&head,groups,visiting,finished,risk);}
+            else if alias_display_literal(value).is_none(){risk.unknown=true;}
+        }
+    }else{risk.unknown=true;}
+    visiting.remove(name);finished.insert(name.to_vec());
 }
 // Only ordinary in-place .git or bare repository layouts: no new Git
 // discovery on the source, since even rev-parse reads included config.
@@ -691,21 +723,29 @@ impl Git{
     pub async fn alias_config_overview(&self,ctx:&Context,q:&LocalConfigQuery,cancel:Cancel)->Result<crate::pb::AliasConfigOverview>{
         use crate::pb::{AliasConfigOverview,AliasConfigRow};
         let raw=self.direct_config_records(ctx,q,&cancel).await?;
-        let mut result=AliasConfigOverview{tree_id:q.tree_id.clone(),..Default::default()};
-        let mut groups=BTreeMap::<Vec<u8>,AliasConfigRow>::new();
+        let mut result=AliasConfigOverview{tree_id:q.tree_id.clone(),direct_source_observed:true,..Default::default()};
+        let mut groups=BTreeMap::<Vec<u8>,Vec<&[u8]>>::new();
         for (key,value) in records(&raw)?{
             if is_include(key){result.include_count+=1;}
-            let Some(name)=key.strip_prefix(b"alias.") else{continue};
-            let row=groups.entry(name.to_vec()).or_insert_with(||{
-                let safe=!name.is_empty() && name.len()<=64 && name.iter().all(|b| b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'));
-                AliasConfigRow{display_name:if safe {String::from_utf8_lossy(name).into_owned()}else{"[名称已隐藏]".into()},..Default::default()}
-            });
-            row.definitions+=1;
-            if value.is_empty(){row.empty_count+=1;}
-            else if value.first()==Some(&b'!'){row.shell_like_count+=1;}
-            if groups.len()>100{return Err(limited());}
+            if let Some(name)=key.strip_prefix(b"alias."){
+                groups.entry(name.to_vec()).or_default().push(value);
+                if groups.len()>100{return Err(limited());}
+            }
         }
-        result.aliases=groups.into_values().collect();
+        for (name,values) in &groups {
+            if *cancel.borrow(){return Err(canceled());}
+            let visible=!name.is_empty()&&name.len()<=64&&name.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'));
+            let mut risk=AliasHeadRisk{unknown:result.include_count!=0,..Default::default()};
+            alias_head_risk(name,&groups,&mut BTreeSet::new(),&mut BTreeSet::new(),&mut risk);
+            let literal=if visible&&values.len()==1&&!risk.external&&!risk.cycle{alias_display_literal(values[0]).unwrap_or_default()}else{""};
+            result.aliases.push(AliasConfigRow{
+                display_name:if visible{String::from_utf8_lossy(name).into_owned()}else{"[名称已隐藏]".into()},
+                definitions:values.len() as u32,empty_count:values.iter().filter(|v|v.is_empty()).count() as u32,
+                shell_like_count:values.iter().filter(|v|v.first()==Some(&b'!')).count() as u32,
+                external_possible:risk.external,cycle_possible:risk.cycle,expansion_unknown:risk.unknown,
+                safe_literal_preview:literal.into(),
+            });
+        }
         Ok(result)
     }
     pub async fn remote_config_overview(&self,ctx:&Context,q:&LocalConfigQuery,cancel:Cancel)->Result<RemoteConfigOverview>{

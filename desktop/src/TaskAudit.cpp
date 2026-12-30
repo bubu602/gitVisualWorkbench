@@ -258,6 +258,7 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
     if(find(q.request_id())){
         switch(q.action_case()){
         case R::kPatchInput:{const auto &v=q.patch_input();if(v.mode()==gitdock::v1::PATCH_MAIL_PARSE){const auto raw=QCryptographicHash::hash(QByteArray::fromStdString(v.input()),QCryptographicHash::Sha256).toHex().toStdString();sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+raw));}break;}
+        case R::kMaintenancePack:{const auto &v=q.maintenance_pack();if(validBornOid(v.pack_id()))sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.pack_id()));break;}
         case R::kMaintenanceIndex:{const auto &v=q.maintenance_index();if(validBornOid(v.pack_id()))sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.pack_id()));break;}
         case R::kStoragePackPublish:{const auto &v=q.storage_pack_publish();if(v.explicitly_publish_local()&&v.export_plan_id().size()==32){
             const auto base=v.export_plan_id()+v.pack_id()+"gitdock-pack-"+v.file_id()+"-"+v.pack_id();
@@ -443,6 +444,11 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                 if(sameTree(v.tree_id())&&v.verified()&&v.independent_ref_catalog_verified()&&v.source_snapshot_rechecked()&&v.peeled_refs()<=v.direct_refs()&&
                    digest(QString::fromStdString(v.info_refs_sha256()))&&digest(QString::fromStdString(v.info_packs_sha256())))r->state=Completed;
             }break;
+        case R::kMaintenancePack:
+            if(q.has_maintenance_pack()){const auto &v=q.maintenance_pack();if(sameTree(v.tree_id())&&validBornOid(v.pack_id())&&!sameTipDigest.isEmpty()&&scope(v.tree_id()+v.pack_id())==sameTipDigest){
+                if(v.state()==gitdock::v1::PACK_FILE_VERIFIED&&v.verified()&&v.pack_present()&&v.index_present()&&v.pack_checksum_checked()&&v.pack_checksum_matches()&&v.rows_size()>0&&v.declared_objects()==static_cast<unsigned>(v.rows_size()))r->state=Completed;
+                else if(v.state()!=gitdock::v1::PACK_FILE_VERIFIED&&v.state()!=gitdock::v1::MAINTENANCE_PACK_FILE_STATE_UNSPECIFIED&&!v.verified()&&v.rows_size()==0){r->state=Failed;r->error=int(gitdock::v1::GIT_FAILED);}
+            }}break;
         case R::kMaintenanceIndex:
             if(q.has_maintenance_index()){const auto &v=q.maintenance_index();if(sameTree(v.tree_id())&&validBornOid(v.pack_id())&&!sameTipDigest.isEmpty()&&scope(v.tree_id()+v.pack_id())==sameTipDigest){
                 if(v.state()==gitdock::v1::PACK_INDEX_VERIFIED&&v.verified()&&v.index_present()&&v.pack_present()&&v.rows_size()>0&&(!v.v2_checksum_checked()||v.v2_checksum_matches()))r->state=Completed;
@@ -990,7 +996,7 @@ QString TaskAudit::actionName(int n){
         case R::kBackupInspect:return tr("本地备份内容核验");case R::kBackupRestorePrecheck:return tr("恢复目录预检查");
         case R::kOrdinaryTwoLayer:return tr("所选文件两层原始差异复核");
         case R::kBinaryConflict:return tr("真实冲突整份版本私有复核");case R::kTextConflict:return tr("真实文本冲突私有复核");
-        case R::kMaintenanceIndex:return tr("选定包索引只读校验");case R::kMaintenanceRedundant:return tr("旧组件能力探测（非业务任务）");case R::kMaintenanceTask:return tr("维护任务独立副本模拟");case R::kMaintenanceGcPlan:return tr("垃圾回收只读预检");
+        case R::kMaintenancePack:return tr("选定对象包联合只读校验");case R::kMaintenanceIndex:return tr("选定包索引只读校验");case R::kMaintenanceRedundant:return tr("旧组件能力探测（非业务任务）");case R::kMaintenanceTask:return tr("维护任务独立副本模拟");case R::kMaintenanceGcPlan:return tr("垃圾回收只读预检");
         case R::kMaintenanceSpace:return tr("对象空间只读统计");case R::kMaintenanceExpiry:return tr("不可达对象候选预演");case R::kMaintenanceRepackPreview:return tr("独立副本重新打包模拟");
         case R::kMaintenanceDiagnosticArchive:return tr("统计诊断包内容准备（非文件输出）");case R::kMaintenanceIssueDraft:return tr("本地问题草稿内容准备（非文件输出）");
         case R::kMaintenanceRegistration:return tr("本仓库注册配置只读复核");case R::kOrdinaryBatchStatus:return tr("所选仓库原始状态独立核验");

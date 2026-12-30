@@ -2,7 +2,7 @@ use super::*;
 use gitdock_core::pb::{MaintenanceSpaceQuery,MaintenancePackQuery};
 #[test]
 fn maintenance_real_protocol_both_formats(){
-    use gitdock_core::pb::MaintenancePackIndexState as I;
+    use gitdock_core::pb::{MaintenancePackIndexState as I,MaintenancePackFileState as P};
     for fmt in ["sha1","sha256"]{
         let d=workspace_fixture(fmt);let dir=d.path();
         git(dir,&["commit","--allow-empty","-qm","maintenance fixture"]);
@@ -20,7 +20,7 @@ fn maintenance_real_protocol_both_formats(){
         let id=&p.pack_ids[0];
         let pack=|id:&str|Action::MaintenancePack(MaintenancePackQuery{tree_id:repo.tree_id.clone(),pack_id:id.into()});
         let Reply::MaintenancePack(v)=c.call(pack(id))else{panic!("verify")};
-        assert!(v.verified&&!v.rows.is_empty()&&v.rows.iter().all(|r|r.offset>0));
+        assert!(v.verified&&!v.rows.is_empty()&&v.rows.iter().all(|r|r.offset>0));assert_eq!(v.state,P::PackFileVerified as i32);assert!(v.pack_checksum_checked&&v.pack_checksum_matches&&v.pack_present&&v.index_present);assert_eq!(v.declared_objects,v.rows.len()as u32);
         let index=|id:&str|Action::MaintenanceIndex(MaintenancePackQuery{tree_id:repo.tree_id.clone(),pack_id:id.into()});
         let Reply::MaintenanceIndex(ix)=c.call(index(id))else{panic!("index")};
         assert!(ix.verified&&!ix.rows.is_empty()&&ix.rows.len()==v.rows.len());assert_eq!(ix.state,I::PackIndexVerified as i32);assert!(ix.v2_checksum_checked&&ix.v2_checksum_matches&&ix.index_present&&ix.pack_present);
@@ -39,7 +39,7 @@ fn maintenance_real_protocol_both_formats(){
         let before=snapshot(dir);
         let Reply::MaintenanceIndex(ix)=c.call(index(id))else{panic!("truncated index")};
         assert!(!ix.verified&&ix.rows.is_empty()&&ix.index_present&&ix.pack_present&&!ix.v2_checksum_checked);
-        assert_eq!(ix.state,I::PackIndexV2LengthMismatch as i32);assert_eq!(ix.observed_index_bytes,(index_bytes.len()/2)as u64);assert!(ix.required_minimum_bytes>ix.observed_index_bytes);assert_eq!(before,snapshot(dir));
+        assert_eq!(ix.state,I::PackIndexV2LengthMismatch as i32);let Reply::MaintenancePack(bad_index)=c.call(pack(id))else{panic!("pair index rejected")};assert_eq!(bad_index.state,P::PackFileIndexRejected as i32);assert!(!bad_index.verified&&bad_index.rows.is_empty()&&bad_index.pack_checksum_matches);assert_eq!(ix.observed_index_bytes,(index_bytes.len()/2)as u64);assert!(ix.required_minimum_bytes>ix.observed_index_bytes);assert_eq!(before,snapshot(dir));
         let mut corrupt=index_bytes.clone();*corrupt.last_mut().unwrap()^=1;std::fs::write(&idx,&corrupt).unwrap();
         let before=snapshot(dir);let Reply::MaintenanceIndex(ix)=c.call(index(id))else{panic!("index checksum mismatch")};
         assert_eq!(ix.state,I::PackIndexV2ChecksumMismatch as i32);assert!(!ix.verified&&ix.rows.is_empty()&&ix.v2_checksum_checked&&!ix.v2_checksum_matches&&ix.observed_index_bytes==index_bytes.len()as u64);assert_eq!(before,snapshot(dir));
@@ -53,11 +53,13 @@ fn maintenance_real_protocol_both_formats(){
         #[cfg(windows)] permissions.set_readonly(false);
         std::fs::set_permissions(&file,permissions).unwrap();
         std::fs::write(&file,&bytes[..bytes.len()/2]).unwrap();
-        let Reply::MaintenancePack(v)=c.call(pack(id))else{panic!("corrupt")};
-        assert!(!v.verified&&v.rows.is_empty());
+        let before=snapshot(dir);let Reply::MaintenancePack(v)=c.call(pack(id))else{panic!("corrupt")};
+        assert!(!v.verified&&v.rows.is_empty()&&v.pack_present&&v.index_present&&v.pack_checksum_checked&&!v.pack_checksum_matches);assert_eq!(v.state,P::PackFileChecksumMismatch as i32);assert_eq!(v.observed_pack_bytes,(bytes.len()/2)as u64);assert_eq!(before,snapshot(dir));
+        let mut altered=bytes.clone();*altered.last_mut().unwrap()^=1;std::fs::write(&file,&altered).unwrap();
+        let before=snapshot(dir);let Reply::MaintenancePack(v)=c.call(pack(id))else{panic!("same length damaged pack")};assert_eq!(v.state,P::PackFileChecksumMismatch as i32);assert!(!v.verified&&v.rows.is_empty()&&v.observed_pack_bytes==bytes.len()as u64);assert_eq!(before,snapshot(dir));
         std::fs::remove_file(&file).unwrap();
         let Reply::MaintenancePack(v)=c.call(pack(id))else{panic!("missing")};
-        assert!(!v.verified&&v.missing_pair);
+        assert!(!v.verified&&v.missing_pair&&v.index_present&&!v.pack_present);assert_eq!(v.state,P::PackFilePairMissing as i32);
         let Reply::MaintenanceIndex(ix)=c.call(index(id))else{panic!("missing pack index")};
         assert!(!ix.verified&&ix.missing_pair&&ix.rows.is_empty()&&ix.index_present&&!ix.pack_present);assert_eq!(ix.state,I::PackIndexPairMissing as i32);
         std::fs::rename(dir.join(".git/objects"),dir.join(".git/objects-away")).unwrap();

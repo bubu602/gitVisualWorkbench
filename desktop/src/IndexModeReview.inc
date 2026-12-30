@@ -46,7 +46,7 @@ void MainWindow::showGuardedIndexMode(const gitdock::v1::IndexObjectResult &v){
     const auto &q=v.selection();const auto len=repo_.object_format()=="sha256"?64u:40u;auto valid=[len](const std::string &id){return id.size()==len&&id.find_first_not_of("0123456789abcdef")==std::string::npos&&id.find_first_not_of('0')!=std::string::npos;};
     const bool matches=v.status()=="mode_simulated_live_verified",blockedState=v.status()=="mode_blocked_live_differs";
     if(!v.private_only()||!q.explicitly_verify_live()||q.mode()!="chmod"||!v.live_raw_verified()||v.live_bytes()>4*1024*1024||!valid(v.content_oid())||!valid(v.live_oid())||
-        (!matches&&!blockedState)||matches!=(v.live_oid()==v.content_oid())||matches!=v.private_mode_candidate_verified()||q.expected_snapshot()!=v.snapshot_id()||q.expected_index_identity().size()!=64||
+        (!matches&&!blockedState)||matches!=(v.live_oid()==v.content_oid())||matches!=v.private_mode_candidate_verified()||q.expected_snapshot()!=v.snapshot_id()||q.expected_index_identity().size()!=64||q.expected_index_identity()!=v.index_identity()||
         (v.old_mode()!=0100644&&v.old_mode()!=0100755)||v.new_mode()!=(q.executable()?0100755:0100644)||!v.tree_oid().empty()){offline(tr("模式核验响应不一致，未开放真实写入"));return;}
     bool selected=false;for(const auto &r:v.rows())if(r.path_key()==q.path_key()){
         if(selected||r.stages_size()!=1||r.stages(0).stage()!=0||r.stages(0).oid()!=v.content_oid()||r.stages(0).mode()!=(matches?v.new_mode():v.old_mode())){offline(tr("选中索引项与模式候选不一致"));return;}selected=true;

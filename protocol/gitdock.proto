@@ -309,6 +309,7 @@ message Request {
     FileHistoryQuery file_history = 37;
     LargeFilesQuery large_files = 59;
     CommitAttributesQuery commit_attributes = 49;
+    LiveAttributesQuery live_attributes = 858;
     AdvancedLogQuery advanced_log = 256;
     CollaborationLocalQuery collaboration_local = 221;
     SnapshotExportQuery snapshot_export = 223;
@@ -395,6 +396,10 @@ message RemoteConfigRow {
 }
 message AliasConfigRow {
   string display_name = 1; uint32 definitions = 2; uint32 empty_count = 3; uint32 shell_like_count = 4;
+  bool external_possible=5; bool cycle_possible=6; bool expansion_unknown=7;
+  // Exact unique direct literal from a narrow display-only allowlist.
+  // Empty means no value disclosure, not an empty configured value.
+  string safe_literal_preview=8;
 }
 enum ConfigDraftTarget { CONFIG_DRAFT_TARGET_UNSPECIFIED = 0; CONFIG_DRAFT_PULL_REBASE = 1; CONFIG_DRAFT_USER_NAME = 2; CONFIG_DRAFT_USER_EMAIL = 3; CONFIG_DRAFT_SIGNING = 4; CONFIG_DRAFT_ALIAS = 5; }
 enum RemoteEndpointOperation { REMOTE_ENDPOINT_OPERATION_UNSPECIFIED = 0; REMOTE_ENDPOINT_REPLACE_FETCH = 1; REMOTE_ENDPOINT_REPLACE_PUSH = 2; REMOTE_ENDPOINT_REMOVE_PUSH_OVERRIDE = 3; REMOTE_ENDPOINT_REMOVE_REMOTE_CONFIG = 4; }
@@ -442,7 +447,7 @@ message MaintenanceConfigOverview {
  uint32 duplicate_registration_count = 4; uint32 auto_count = 5; uint32 strategy_count = 6;
  uint32 task_setting_count = 7; uint32 include_count = 8;
 }
-message AliasConfigOverview { string tree_id = 1; repeated AliasConfigRow aliases = 2; uint32 include_count = 3; }
+message AliasConfigOverview { string tree_id = 1; repeated AliasConfigRow aliases = 2; uint32 include_count = 3; bool direct_source_observed=4; }
 message RemoteConfigOverview { string tree_id = 1; repeated RemoteConfigRow remotes = 2; uint32 include_count = 3; bool rewrite_rules_present = 4; }
 message ExactRefQuery { string tree_id = 1; repeated string inputs = 2; bool reachable = 3; bool tags_only = 4; }
 message ExactRefRow {
@@ -785,6 +790,7 @@ message Response {
     FileHistoryResults file_history = 38;
     LargeFiles large_files = 60;
     CommitAttributes commit_attributes = 50;
+    LiveAttributesResult live_attributes = 859;
     AdvancedLogResult advanced_log = 257;
     CollaborationLocalResult collaboration_local = 222;
     SnapshotExportResult snapshot_export = 224;
@@ -960,10 +966,12 @@ message CommitAttributesQuery { string tree_id = 1; string oid = 2; bytes path_k
 message CommitAttribute { string name = 1; string value = 2; bool masked = 3; }
 message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4; string blob_oid = 5; repeated CommitAttribute attributes = 6; }
 message IndexObjectQuery { string tree_id=1; string mode=2; string tree_oid=3; bytes path_key=4; bool executable=5; bool production_write=6; bool sync_worktree=7; string expected_snapshot=8; bool explicitly_verify_live=9; string expected_index_identity=10; }
-message IndexObjectResult { IndexObjectQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string tree_oid=5; uint32 old_mode=6; uint32 new_mode=7; string content_oid=8; repeated IndexInspectRow rows=9; string live_oid=10; uint64 live_bytes=11; bool live_raw_verified=12; bool private_mode_candidate_verified=13; }
-message PrivateExportQuery { string tree_id=1; string mode=2; repeated bytes paths=3; bool all=4; string blob_oid=5; bool confirm_private=6; bool external_destination=7; bool auto_open=8; string expected_snapshot=9; }
-message PrivateExportResult { PrivateExportQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string output_path=5; repeated PrivateExportRow rows=6; repeated string conflicts=7; }
-message PrivateExportRow { string display_path=1; string oid=2; uint64 size=3; uint32 mode=4; }
+enum IndexPreflightBlockerReason { INDEX_PREFLIGHT_UNSPECIFIED=0; INDEX_PREFLIGHT_UNMERGED=1; INDEX_PREFLIGHT_SPECIAL_OR_FLAGS=2; }
+message IndexPreflightBlocker { IndexInspectRow row=1; IndexPreflightBlockerReason reason=2; }
+message IndexObjectResult { IndexObjectQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string tree_oid=5; uint32 old_mode=6; uint32 new_mode=7; string content_oid=8; repeated IndexInspectRow rows=9; string live_oid=10; uint64 live_bytes=11; bool live_raw_verified=12; bool private_mode_candidate_verified=13; string index_identity=14; repeated IndexPreflightBlocker blockers=15; }
+message PrivateExportQuery { string tree_id=1; string mode=2; repeated bytes paths=3; bool all=4; string blob_oid=5; bool confirm_private=6; bool external_destination=7; bool auto_open=8; string expected_snapshot=9; string expected_index_identity=10; }
+message PrivateExportResult { PrivateExportQuery selection=1; string status=2; bool private_only=3; string snapshot_id=4; string output_path=5; repeated PrivateExportRow rows=6; repeated string conflicts=7; string index_identity=8; repeated IndexPreflightBlocker blockers=9; bool private_output_verified=10; }
+message PrivateExportRow { string display_path=1; string oid=2; uint64 size=3; uint32 mode=4; string sha256=5; bool readback_verified=6; bytes path_key=7; }
 message TreeConstructQuery { string tree_id=1; repeated TreeMember members=2; bool production_write=3; bool allow_missing=4; }
 message TreeMember { string name=1; uint32 mode=2; string oid=3; }
 message TreeConstructResult { string tree_id=1; string tree_oid=2; repeated TreeMember members=3; bool private_only=4; }
@@ -1461,10 +1469,26 @@ message MaintenancePackRow {
   string oid = 1; string object_type = 2;
   uint64 bytes = 3; uint64 packed_bytes = 4; uint64 offset = 5;
 }
+enum MaintenancePackFileState {
+  MAINTENANCE_PACK_FILE_STATE_UNSPECIFIED = 0;
+  PACK_FILE_VERIFIED = 1;
+  PACK_FILE_PAIR_MISSING = 2;
+  PACK_FILE_HEADER_INVALID = 3;
+  PACK_FILE_CHECKSUM_MISMATCH = 4;
+  PACK_FILE_NAME_ID_MISMATCH = 5;
+  PACK_FILE_INDEX_REJECTED = 6;
+  PACK_FILE_NATIVE_PAIR_REJECTED = 7;
+}
 message MaintenancePack {
   string tree_id = 1; string pack_id = 2; bool verified = 3;
   repeated MaintenancePackRow rows = 4;
   bool missing_pair = 5;
+  MaintenancePackFileState state = 6;
+  bool pack_present = 7; bool index_present = 8;
+  uint64 observed_pack_bytes = 9; uint64 observed_index_bytes = 10;
+  uint32 declared_objects = 11;
+  bool pack_checksum_checked = 12; bool pack_checksum_matches = 13;
+  MaintenancePackIndexState index_state = 14;
 }
 // Read-only preflight; there is deliberately no production initialization command.
 message InitPreflightQuery { string directory = 1; string branch = 2; string object_format = 3; bool bare = 4; bool trusted = 5; string previous_snapshot_id = 6; }
@@ -2863,3 +2887,10 @@ message OrdinaryMoveRecheck { string tree_id=1; bytes plan_id=2; bool source_mat
 // Existing default note conflict: actual comparison, never a write plan.
 message ExistingNoteCompareQuery { string tree_id=1; string target_oid=2; string expected_notes_tip=3; string expected_blob_oid=4; bytes draft=5; bool explicitly_compare_only=6; }
 message ExistingNoteCompareResult { string tree_id=1; string target_oid=2; string notes_tip=3; string blob_oid=4; bytes draft_sha256=5; string original_text=6; bool original_masked=7; bool comparison_available=8; bool identical=9; bool native_original_verified=10; bool source_unchanged=11; bool overwrite_allowed=12; }
+
+
+// Current local worktree/index attributes; no driver execution or source write.
+message LiveAttributesQuery { string tree_id=1; string path=2; bool explicitly_local_rules_only=3; bool staged_only=4; }
+message LiveAttributeValue { string name=1; string value=2; string native_state=3; bool masked=4; }
+message LiveAttributeRule { string path=1; string layer=2; bool present=3; string raw_sha256=4; string staged_blob_oid=5; repeated string redacted_lines=6; bool lines_truncated=7; }
+message LiveAttributesResult { LiveAttributesQuery selection=1; string head_oid=2; bool unborn=3; bool index_present=4; string raw_index_sha256=5; bool tracked=6; bool target_present=7; repeated LiveAttributeValue staged=8; repeated LiveAttributeValue working=9; uint32 staged_specified=10; uint32 working_specified=11; repeated LiveAttributeRule rule_sources=12; bool external_rules_excluded=13; bool source_unchanged=14; bool worktree_checked=15; }

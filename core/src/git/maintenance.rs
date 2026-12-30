@@ -1,7 +1,7 @@
 //! Maintenance diagnostics run on an independent bounded object-store copy.
 //! Only exact object filenames from the opened ordinary repository are read.
 use super::*;
-use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenanceIndex,MaintenanceIndexRow,MaintenancePackIndexState as IndexState,MaintenancePrunePacked,MaintenancePrunePackedRow,MaintenanceGraphQuery,MaintenanceIndexDiagnostic,MaintenanceIndexLayer,MaintenanceIndexCheck};
+use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenancePackFileState as PackState,MaintenanceIndex,MaintenanceIndexRow,MaintenancePackIndexState as IndexState,MaintenancePrunePacked,MaintenancePrunePackedRow,MaintenanceGraphQuery,MaintenanceIndexDiagnostic,MaintenanceIndexLayer,MaintenanceIndexCheck};
 use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt};
 use cap_std::fs::{Dir,OpenOptions};
 use std::{collections::BTreeMap,io::{Read,Write}};
@@ -202,13 +202,46 @@ impl Git{
         Ok(Some(rows))
     }
     pub async fn maintenance_pack(&self,ctx:&Context,q:&MaintenancePackQuery,cancel:Cancel)->Result<MaintenancePack>{
+        use sha2::{Digest,Sha256};
         if !hex(&q.pack_id,ctx.oid_len){return Err(invalid());}
         let files=snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?;
         let mut out=MaintenancePack{tree_id:q.tree_id.clone(),pack_id:q.pack_id.clone(),..Default::default()};
-        if !files.contains_key(&format!("pack/pack-{}.idx",q.pack_id))||!files.contains_key(&format!("pack/pack-{}.pack",q.pack_id)){out.missing_pair=true;return Ok(out);}
-        let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
-        if let Some(rows)=self.verify_capture(ctx,&q.pack_id,scratch.path(),&cancel).await?{
-            out.rows=rows;out.verified=true;
+        let idx=files.get(&format!("pack/pack-{}.idx",q.pack_id));let pack=files.get(&format!("pack/pack-{}.pack",q.pack_id));
+        out.index_present=idx.is_some();out.pack_present=pack.is_some();out.observed_index_bytes=idx.map_or(0,|b|b.len()as u64);out.observed_pack_bytes=pack.map_or(0,|b|b.len()as u64);
+        {
+            if let Some(index)=idx{
+                let mut diagnostic=MaintenanceIndex::default();Self::index_v2_diagnostic(ctx,index,&mut diagnostic)?;out.index_state=diagnostic.state;
+            }
+            if let Some(raw)=pack{
+                let width=ctx.oid_len/2;
+                if raw.len()<12+width||!raw.starts_with(b"PACK")||!matches!(u32::from_be_bytes(raw[4..8].try_into().map_err(|_|failed())?),2|3){
+                    out.state=PackState::PackFileHeaderInvalid as i32;
+                }else{
+                    out.declared_objects=u32::from_be_bytes(raw[8..12].try_into().map_err(|_|failed())?);
+                    if out.declared_objects==0{out.state=PackState::PackFileHeaderInvalid as i32;}
+                    else{
+                        let end=raw.len()-width;out.pack_checksum_checked=true;
+                        out.pack_checksum_matches=match width{20=>crate::staged_index::index_sha1(&raw[..end]).as_slice()==&raw[end..],32=>Sha256::digest(&raw[..end]).as_slice()==&raw[end..],_=>return Err(unsupported())};
+                        if !out.pack_checksum_matches{out.state=PackState::PackFileChecksumMismatch as i32;}
+                        else if raw[end..].iter().map(|b|format!("{b:02x}")).collect::<String>()!=q.pack_id{out.state=PackState::PackFileNameIdMismatch as i32;}
+                    }
+                }
+            }
+            // Mark the exact missing member even if another member is damaged.
+            // A matching trailer alone does not establish object validity.
+            if !out.index_present||!out.pack_present{out.missing_pair=true;out.state=PackState::PackFilePairMissing as i32;}
+            else if out.state==0&&out.index_state!=0{out.state=PackState::PackFileIndexRejected as i32;}
+            if out.state==0{
+                let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
+                out.state=PackState::PackFileNativePairRejected as i32;
+                if let Some(rows)=self.verify_capture(ctx,&q.pack_id,scratch.path(),&cancel).await?{
+                    let unique=rows.iter().map(|r|r.oid.as_str()).collect::<std::collections::BTreeSet<_>>();
+                    let limit=out.observed_pack_bytes-(ctx.oid_len/2)as u64;
+                    if rows.len()==out.declared_objects as usize&&unique.len()==rows.len()&&rows.iter().all(|r|r.offset>=12&&r.packed_bytes>0&&r.offset.checked_add(r.packed_bytes).is_some_and(|end|end<=limit)){
+                        out.rows=rows;out.verified=true;out.state=PackState::PackFileVerified as i32;
+                    }
+                }
+            }
         }
         if snapshot(ctx,&q.tree_id,&cancel,Some(&q.pack_id))?!=files{return Err(failure(ErrorCode::StaleContext,"包文件已变化，请刷新"));}
         Ok(out)

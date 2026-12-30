@@ -2832,3 +2832,38 @@ fn selected_native_builtin_help_no_repository_or_alias_execution_both_formats(){
 }
 #[path = "protocol/index_mode_boundaries.rs"]
 mod index_mode_boundaries;
+
+#[test]
+fn actual_selected_alias_risk_chain_and_unique_literal_are_display_only_both_formats(){
+    use gitdock_core::pb::LocalConfigQuery;
+    for format in ["sha1","sha256"] {
+        let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);
+        for (key,value) in [
+            ("alias.external","!echo gd-private-shell-marker > forbidden-alias-ran"),
+            ("alias.indirect","external --opaque-argument"),("alias.loopa","loopb"),("alias.loopb","loopa"),
+            ("alias.recent","log -5 --oneline"),("alias.secret","log -- gd-private-secret-path"),
+            ("alias.duplicate","status"),("alias.duplicate","external"),("alias.empty",""),
+            ("alias.leading","  !echo gd-private-shell-marker"),("alias.quoted","'external'"),
+        ]{git(dir,&["config","--local","--add",key,value]);}
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let before=snapshot(dir);let Reply::AliasConfig(v)=c.call(Action::AliasConfig(LocalConfigQuery{tree_id:repo.tree_id.clone()}))else{panic!("actual alias metadata")};
+        assert!(v.direct_source_observed);assert_eq!(v.tree_id,repo.tree_id);
+        let row=|name:&str|v.aliases.iter().find(|r|r.display_name==name).unwrap();
+        assert!(row("external").external_possible&&row("external").shell_like_count==1&&row("external").safe_literal_preview.is_empty());
+        assert!(row("indirect").external_possible&&row("indirect").shell_like_count==0&&row("indirect").expansion_unknown&&row("indirect").safe_literal_preview.is_empty());
+        assert!(row("loopa").cycle_possible&&row("loopa").safe_literal_preview.is_empty());
+        assert!(row("loopb").cycle_possible);
+        assert_eq!(row("recent").safe_literal_preview,"log -5 --oneline");assert!(!row("recent").external_possible&&!row("recent").cycle_possible);
+        assert!(row("secret").safe_literal_preview.is_empty()&&row("secret").expansion_unknown);
+        assert_eq!(row("duplicate").definitions,2);assert!(row("duplicate").external_possible&&row("duplicate").expansion_unknown&&row("duplicate").safe_literal_preview.is_empty());
+        assert_eq!(row("empty").empty_count,1);assert!(row("empty").safe_literal_preview.is_empty());
+        assert!(row("leading").external_possible&&row("leading").safe_literal_preview.is_empty());
+        assert!(row("quoted").expansion_unknown&&row("quoted").safe_literal_preview.is_empty());
+        let bytes=v.encode_to_vec();for marker in ["gd-private-shell-marker","gd-private-secret-path","--opaque-argument","forbidden-alias-ran"]{
+            assert!(!bytes.windows(marker.len()).any(|s|s==marker.as_bytes()));
+        }
+        assert_unchanged(&before,dir);assert!(!dir.join("forbidden-alias-ran").exists());c.close_cleanly();
+    }
+}
+#[path = "protocol/index_export_tree_boundaries.rs"]
+mod index_export_tree_boundaries;

@@ -101,35 +101,49 @@ void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space
 }
 // GD-132: object rows are emitted only following a successful verify-pack.
 void MainWindow::showMaintenancePack(const gitdock::v1::MaintenancePack &pack){
+    using namespace gitdock::v1;
+    const bool verified=pack.verified()&&pack.state()==PACK_FILE_VERIFIED&&pack.index_present()&&pack.pack_present()&&pack.pack_checksum_checked()&&pack.pack_checksum_matches()&&pack.rows_size()>0&&pack.declared_objects()==static_cast<unsigned>(pack.rows_size());
     QDialog dialog(this);dialog.setWindowTitle(tr("校验包文件（只读）"));dialog.resize(990,560);
     auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-132"),"section"));
     auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
-    l->addWidget(label(tr("包索引")));l->addWidget(label("pack-"+qs(pack.pack_id())+".idx"));
+    l->addWidget(label(tr("所选文件")));
+    for(const auto &suffix:{QStringLiteral(".pack"),QStringLiteral(".idx")}){auto *name=label("pack-"+qs(pack.pack_id())+suffix);name->setTextFormat(Qt::PlainText);name->setWordWrap(true);name->setToolTip(name->text());l->addWidget(name);}
     l->addWidget(label(tr("校验输出")));auto *mode=new QComboBox;mode->addItems({tr("逐对象详情"),tr("仅统计")});l->addWidget(mode);
     l->addWidget(label(tr("独立副本校验；不修改包文件。限制 64 MiB 和 5000 项。")));l->addStretch();
     auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
-    auto *status=label(pack.verified()?tr("校验通过：已核验 %1 个对象").arg(pack.rows_size()):pack.missing_pair()?tr("校验失败：所选包索引或关联包文件缺失"):tr("校验失败：所选包未通过完整校验"));
-    status->setObjectName("maintenancePackStatus");r->addWidget(status);
+    QString result=tr("校验失败：所选包未通过完整校验");
+    if(verified)result=tr("校验通过：已核验 %1 个对象").arg(pack.rows_size());
+    else switch(pack.state()){
+    case PACK_FILE_PAIR_MISSING:result=tr("校验失败：%1缺失").arg(!pack.pack_present()&&!pack.index_present()?tr("关联 .pack 文件及 .idx 索引"):!pack.pack_present()?tr("关联 .pack 文件"):tr(".idx 索引"));break;
+    case PACK_FILE_HEADER_INVALID:result=tr("校验失败：关联 .pack 文件头、计数或可读长度不符合格式");break;
+    case PACK_FILE_CHECKSUM_MISMATCH:result=tr("校验失败：关联 .pack 文件尾部校验值不匹配；无法确定具体损坏字节");break;
+    case PACK_FILE_NAME_ID_MISMATCH:result=tr("校验失败：关联 .pack 文件尾部标识与所选文件名不匹配");break;
+    case PACK_FILE_INDEX_REJECTED:result=tr("校验失败：所选 .idx 索引结构或校验值未通过");break;
+    case PACK_FILE_NATIVE_PAIR_REJECTED:result=tr("校验失败：原生包与索引联合校验未通过，不能确认具体损坏文件");break;
+    default:break;}
+    auto *status=label(result);status->setObjectName("maintenancePackStatus");status->setTextFormat(Qt::PlainText);status->setWordWrap(true);r->addWidget(status);
+    auto *evidence=label(tr(".pack：%1；.idx：%2；包尾部校验：%3").arg(pack.pack_present()?tr("%1 字节").arg(pack.observed_pack_bytes()):tr("缺失"),pack.index_present()?tr("%1 字节").arg(pack.observed_index_bytes()):tr("缺失"),!pack.pack_checksum_checked()?tr("未执行"):pack.pack_checksum_matches()?tr("匹配（非完整验证）"):tr("不匹配")));evidence->setObjectName("maintenancePackEvidence");evidence->setWordWrap(true);r->addWidget(evidence);
+    mode->setEnabled(verified);
     auto *summary=new QTableWidget(4,3);summary->setEditTriggers(QAbstractItemView::NoEditTriggers);
     summary->setHorizontalHeaderLabels({tr("对象类型"),tr("数量"),tr("状态")});r->addWidget(summary);
     const QStringList types={"commit","tree","blob","tag"};
     for(int i=0;i<types.size();++i){int count=0;for(const auto &o:pack.rows())if(qs(o.object_type())==types[i])++count;
-        summary->setItem(i,0,new QTableWidgetItem(types[i]));summary->setItem(i,1,new QTableWidgetItem(pack.verified()?QString::number(count):QString("—")));
-        summary->setItem(i,2,new QTableWidgetItem(pack.verified()?tr("通过"):tr("未完成")));}
+        summary->setItem(i,0,new QTableWidgetItem(types[i]));summary->setItem(i,1,new QTableWidgetItem(verified?QString::number(count):QString("—")));
+        summary->setItem(i,2,new QTableWidgetItem(verified?tr("通过"):tr("未完成")));}
     auto *raw=button(tr("原始输出（脱敏）"));r->addWidget(raw);auto *rawText=new QTextEdit;rawText->setReadOnly(true);rawText->hide();r->addWidget(rawText);
-    connect(raw,&QPushButton::clicked,&dialog,[&]{QStringList lines;for(const auto &o:pack.rows())lines<<QString("%1 %2 %3 %4 %5").arg(qs(o.oid()),qs(o.object_type())).arg(o.bytes()).arg(o.packed_bytes()).arg(o.offset());
-        rawText->setPlainText(pack.verified()?lines.join("\n"):tr("所选包未通过完整校验；没有发布偏移。"));rawText->setVisible(!rawText->isVisible());});
+    connect(raw,&QPushButton::clicked,&dialog,[&]{QStringList lines;if(verified)for(const auto &o:pack.rows())lines<<QString("%1 %2 %3 %4 %5").arg(qs(o.oid()),qs(o.object_type())).arg(o.bytes()).arg(o.packed_bytes()).arg(o.offset());
+        rawText->setPlainText(verified?lines.join("\n"):tr("所选包未通过完整校验；没有发布偏移。"));rawText->setVisible(!rawText->isVisible());});
 
-    auto *rows=new QTableWidget(pack.rows_size(),5);rows->setObjectName("maintenancePackRows");r->addWidget(rows);
+    auto *rows=new QTableWidget(verified?pack.rows_size():0,5);rows->setObjectName("maintenancePackRows");r->addWidget(rows);
     rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setSortingEnabled(false);
     rows->setHorizontalHeaderLabels({tr("对象"),tr("类型"),tr("字节"),tr("压缩字节"),tr("偏移（字节）")});
-    for(int i=0;i<pack.rows_size();++i){const auto &o=pack.rows(i);QStringList cols={qs(o.oid()),qs(o.object_type()),QString::number(o.bytes()),QString::number(o.packed_bytes()),QString::number(o.offset())};
+    for(int i=0;verified&&i<pack.rows_size();++i){const auto &o=pack.rows(i);QStringList cols={qs(o.oid()),qs(o.object_type()),QString::number(o.bytes()),QString::number(o.packed_bytes()),QString::number(o.offset())};
         for(int j=0;j<cols.size();++j)rows->setItem(i,j,new QTableWidgetItem(cols[j]));}
     rows->setSortingEnabled(true);rows->setSelectionBehavior(QAbstractItemView::SelectRows);
     connect(mode,&QComboBox::currentIndexChanged,&dialog,[&](int i){rows->setVisible(i==0);});
-    auto *copy=button(tr("复制所选对象标识"));copy->setEnabled(false);r->addWidget(copy);
-    connect(rows,&QTableWidget::itemSelectionChanged,&dialog,[&]{copy->setEnabled(pack.verified()&&rows->currentRow()>=0);});
-    connect(copy,&QPushButton::clicked,&dialog,[&]{if(auto *cell=rows->item(rows->currentRow(),0))QApplication::clipboard()->setText(cell->text());});
+    auto *copy=button(tr("复制所选对象标识"));copy->setObjectName("maintenancePackCopyObject");copy->setEnabled(false);r->addWidget(copy);
+    connect(rows,&QTableWidget::itemSelectionChanged,&dialog,[&]{copy->setEnabled(verified&&rows->currentRow()>=0);});
+    connect(copy,&QPushButton::clicked,&dialog,[&]{if(verified)if(auto *cell=rows->item(rows->currentRow(),0))QApplication::clipboard()->setText(cell->text());});
     auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
 }
 
