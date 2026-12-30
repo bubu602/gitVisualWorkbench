@@ -464,6 +464,7 @@ void MainWindow::buildUi() {
     connect(connectionSecurity_,&QPushButton::clicked,this,&MainWindow::openConnectionSecurity);
     transportSecurity_=button(tr("传输组件安全诊断"));transportSecurity_->setObjectName("transportSecurityButton");side->addWidget(transportSecurity_);
     connect(transportSecurity_,&QPushButton::clicked,this,&MainWindow::openTransportSecurity);
+    legacyHttpFetchNav_=button(tr("旧式 HTTP 获取 · 本地诊断"));legacyHttpFetchNav_->setObjectName("legacyHttpFetchNav");side->addWidget(legacyHttpFetchNav_);connect(legacyHttpFetchNav_,&QPushButton::clicked,this,[this]{openLegacyHttpFetchWorkbench(QString{});});
     legacyHttpPushNav_=button(tr("旧式 HTTP 推送 · 安全诊断"));legacyHttpPushNav_->setObjectName("legacyHttpPushNav");side->addWidget(legacyHttpPushNav_);connect(legacyHttpPushNav_,&QPushButton::clicked,this,[this]{openLegacyHttpPushWorkbench(QStringLiteral("origin"));});
     privateAuth_=button(tr("远程认证失败（本机诊断）"));privateAuth_->setObjectName("privateAuthButton");side->addWidget(privateAuth_);connect(privateAuth_,&QPushButton::clicked,this,&MainWindow::openPrivateAuth);
     environment_=button(tr("环境与版本诊断"));side->addWidget(environment_);connect(environment_,&QPushButton::clicked,this,&MainWindow::showEnvironment);
@@ -513,6 +514,7 @@ void MainWindow::buildUi() {
     auto *ownedUpstream=button(tr("自有本地跟踪核验"));ownedUpstream->setObjectName("ownedUpstreamEntry");side->addWidget(ownedUpstream);
     connect(ownedUpstream,&QPushButton::clicked,this,[this]{showOwnedUpstreamDialog(this,gitPath_,{},{});});
     repoOverview_=button(tr("仓库结构"));repoOverview_->setObjectName("repositoryStructure");side->addWidget(repoOverview_);connect(repoOverview_,&QPushButton::clicked,this,&MainWindow::showRepositoryOverview);
+    patchStableNav_=button(tr("稳定补丁标识"));patchStableNav_->setObjectName("patchStableWorkbenchNav");side->addWidget(patchStableNav_);connect(patchStableNav_,&QPushButton::clicked,this,&MainWindow::openPatchStableWorkbench);
     patchMailTools_=button(tr("本地补丁与邮件"));side->addWidget(patchMailTools_);connect(patchMailTools_,&QPushButton::clicked,this,&MainWindow::openPatchMailTools);
     auto *advanced=button(tr("高级参数编辑"));advanced->setObjectName("advancedLogButton");side->addWidget(advanced);connect(advanced,&QPushButton::clicked,this,[this]{prepareAdvancedLog();});
     auto *terminal=button(tr("仓库终端与输出（只读）"));terminal->setObjectName("terminalOutputButton");side->addWidget(terminal);connect(terminal,&QPushButton::clicked,this,[this]{showTerminalSessions();});
@@ -571,6 +573,7 @@ void MainWindow::buildUi() {
     storageUnpack_=button(tr("解包对象（仅预检）"));storageUnpack_->setObjectName("storageUnpackButton");side->addWidget(storageUnpack_);connect(storageUnpack_,&QPushButton::clicked,this,[this]{prepareStorageInput(true);});
     storageStream_=button(tr("导出历史流（本地）"));storageStream_->setObjectName("storageStreamButton");side->addWidget(storageStream_);connect(storageStream_,&QPushButton::clicked,this,&MainWindow::prepareStorageStream);
     storageStreamImport_=button(tr("导入历史流（仅预检）"));storageStreamImport_->setObjectName("storageStreamImportButton");side->addWidget(storageStreamImport_);connect(storageStreamImport_,&QPushButton::clicked,this,&MainWindow::prepareStorageStreamImport);
+    streamTargetNav_=button(tr("历史流 · 所选目标预检"));streamTargetNav_->setObjectName("streamTargetWorkbenchNav");side->addWidget(streamTargetNav_);connect(streamTargetNav_,&QPushButton::clicked,this,&MainWindow::openStreamTargetWorkbench);
     storageStatic_=button(tr("静态服务元数据（模拟）"));storageStatic_->setObjectName("storageStaticButton");side->addWidget(storageStatic_);
     connect(storageStatic_,&QPushButton::clicked,this,[this]{if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
         gitdock::v1::Request q;q.mutable_storage_static_info()->set_tree_id(repo_.tree_id());queue({Kind::StorageStaticInfo,std::move(q)});});
@@ -1570,8 +1573,11 @@ void MainWindow::buildUi() {
     buildCheckoutStateWorkbench();
     buildCommitSignatureWorkbench();
     buildCvsExportWorkbench();
+    buildStreamTargetWorkbench();
     buildBisectWorkbench();
+    buildPatchStableWorkbench();
     buildScriptLocaleWorkbench();
+    buildLegacyHttpFetchWorkbench();
     buildLegacyHttpPushWorkbench();
     buildMaintenanceWorkbench();
     buildIntegrityWorkbench();
@@ -1616,9 +1622,12 @@ void MainWindow::buildUi() {
         else if(page==archWorkbench_){active=archWorkbenchNav_;context=tr("GNU Arch 依赖预检");}
         else if(page==checkoutStatePage_){active=checkoutStateNav_;context=tr("当前检出状态核对");}
         else if(page==commitSignaturePage_){active=commitSignatureNav_;context=tr("提交签名元数据");}
+        else if(page==streamTargetPage_){active=streamTargetNav_;context=tr("历史流目标预检");}
         else if(page==cvsExportPage_){active=cvsExportNav_;context=tr("CVS 导出预检");}
+        else if(page==patchStablePage_){active=patchStableNav_;context=tr("稳定补丁标识");}
         else if(page==bisectWorkbenchPage_){active=bisectWorkbenchNav_;context=tr("二分定位判定草稿");}
         else if(page==scriptLocalePage_){active=scriptLocaleNav_;context=tr("脚本语言环境");}
+        else if(page==legacyHttpFetchPage_){active=legacyHttpFetchNav_;context=tr("旧式 HTTP 获取");}
         else if(page==legacyHttpPushPage_){active=legacyHttpPushNav_;context=tr("旧式 HTTP 推送");}
         else if(page==urlWorkbench_){active=urlWorkbenchNav_;context=tr("解析远程地址");}
         else if(page==revisionFormatWorkbench_){active=revisionFormatWorkbenchNav_;context=tr("格式化修订");}
@@ -1649,7 +1658,7 @@ void MainWindow::buildUi() {
         else if(page==previewPage_)context=tr("文件预览");
         else if(page==recoveryPage_)context=tr("恢复现场");
         else if(page)context=page->accessibleName();
-        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,scriptLocaleNav_,legacyHttpPushNav_,cvsExportNav_,bisectWorkbenchNav_}){
+        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,scriptLocaleNav_,legacyHttpPushNav_,legacyHttpFetchNav_,cvsExportNav_,bisectWorkbenchNav_,patchStableNav_,streamTargetNav_}){
             const bool selected=entry==active;
             if(entry->property("shellNavActive").isNull()||entry->property("shellNavActive").toBool()!=selected){
                 entry->setProperty("shellNavActive",selected);entry->style()->unpolish(entry);entry->style()->polish(entry);entry->update();
@@ -2530,12 +2539,18 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completePackIndexWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::CommitSignatureWorkbench){
         completeCommitSignatureWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::StreamTargetWorkbench){
+        completeStreamTargetWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::CvsExportWorkbench){
         completeCvsExportWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::PatchStableWorkbench){
+        completePatchStableWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::BisectWorkbench){
         completeBisectWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::ScriptLocaleWorkbench){
         completeScriptLocaleWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::LegacyHttpFetchWorkbench){
+        completeLegacyHttpFetchWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::LegacyHttpPushWorkbench){
         completeLegacyHttpPushWorkbench(finished,r,current&&!cancellationRequested);
     } else if(finished.maintenanceReportWorkbench){
@@ -7118,8 +7133,11 @@ void MainWindow::updateControls() {
     updateCheckoutStateWorkbench();
     updateCommitSignatureWorkbench();
     updateCvsExportWorkbench();
+    updateStreamTargetWorkbench();
     updateBisectWorkbench();
+    updatePatchStableWorkbench();
     updateScriptLocaleWorkbench();
+    updateLegacyHttpFetchWorkbench();
     updateLegacyHttpPushWorkbench();
     updateMaintenanceWorkbench();
     updateIntegrityWorkbench();
@@ -7851,7 +7869,9 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "CheckoutStateWorkbench.inc"
 #include "ScriptLocaleWorkbench.inc"
 #include "BisectWorkbench.inc"
+#include "PatchStableWorkbench.inc"
 #include "LegacyHttpPushWorkbench.inc"
+#include "LegacyHttpFetchWorkbench.inc"
 #include "MaintenanceWorkbench.inc"
 #include "IntegrityWorkbench.inc"
 #include "PackIndexWorkbench.inc"
@@ -7885,6 +7905,7 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 
 #include "MigrationPreflight.inc"
 #include "CvsExportWorkbench.inc"
+#include "StreamTargetWorkbench.inc"
 namespace {
 // Diagnostic page identities from V3, in source order. These strings label
 // controls/relationships; their values are never passed to a command runner.

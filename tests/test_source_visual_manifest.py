@@ -505,6 +505,34 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-170-masked-policy-full-workbench--legacyHttpPushWorkbenchActualSelectedPolicyAndPassiveAudit--sha256.png","workbench_wide","legacy_http_push_masked_policy_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_legacy_http_fetch_masked_policy_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-169-masked-policy-{variant}--legacyHttpFetchWorkbenchActualSelectedPolicyAndFetchRoute--sha1.png",kind,"legacy_http_fetch_masked_policy_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-169"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","script_locale_source_fallback_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-169-masked-policy-full-workbench--legacyHttpFetchWorkbenchActualSelectedPolicyAndFetchRoute--sha256.png","workbench_wide","legacy_http_fetch_masked_policy_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_patch_stable_equivalence_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-087-stable-equivalent-{variant}--patchStableWorkbenchActualEquivalentAndLateScope--sha1.png",kind,"stable_patch_equivalence_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-087"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","script_locale_source_fallback_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-087-stable-equivalent-full-workbench--patchStableWorkbenchActualEquivalentAndLateScope--sha256.png","workbench_wide","stable_patch_equivalence_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_commit_signature_unverified_workbench_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
@@ -517,6 +545,20 @@ class SourceVisualManifestTest(unittest.TestCase):
                     with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                     q.write_text(json.dumps(data))
             self.scope_fixture(d,"GD-080-unverified-metadata-full-workbench--commitSignatureWorkbenchActualMetadataAndLateScope--sha256.png","workbench_wide","commit_signature_unverified_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_stream_target_nonempty_refusal_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-141-nonempty-target-{variant}--streamTargetWorkbenchActualRefusalAndStaleChoice--sha1.png",kind,"stream_target_nonempty_refusal_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-141"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","cvs_export_local_preflight_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-141-nonempty-target-full-workbench--streamTargetWorkbenchActualRefusalAndStaleChoice--sha256.png","workbench_wide","stream_target_nonempty_refusal_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
     def test_cvs_export_local_preflight_workbench_scope(self):

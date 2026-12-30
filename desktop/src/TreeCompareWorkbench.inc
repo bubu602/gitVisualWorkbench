@@ -18,11 +18,27 @@ bool validTreeCompareRows(const gitdock::v1::TreeIndexDiffResult &v,const std::s
         if(row.has_stat()&&(row.stat().path_key()!=c.path_key()||row.stat().display_path()!=c.display_path()||(row.stat().binary()&&(row.stat().added()||row.stat().deleted()))))return false;
     }return true;
 }
+void fitTreeCompareRows(QTableWidget *table){
+    if(!table)return;
+    const int visibleCount=std::min(3,table->rowCount());int height=table->horizontalHeader()->sizeHint().height()+2*table->frameWidth()+table->horizontalScrollBar()->sizeHint().height()+2;
+    for(int i=0;i<visibleCount;++i)height+=table->rowHeight(i);
+    if(table->rowCount()<=3)table->setFixedHeight(height);
+    else{table->setMaximumHeight(QWIDGETSIZE_MAX);table->setMinimumHeight(height);}
+}
 }
 void MainWindow::buildTreeCompareWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("树对象比较"),QStringLiteral("git diff-tree"));treeCompareWorkbench_=f.page;f.page->setObjectName("treeCompareWorkbench");f.page->setAccessibleName(tr("树对象比较"));
-    f.outer->setContentsMargins(12,12,12,12);f.outer->setSpacing(6);
-    for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(8,8,8,8);pane->setSpacing(6);}
+    f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);
+    for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,6,6,6);pane->setSpacing(4);}
+    f.resultActions->setSpacing(4);f.actions->setSpacing(4);
+    f.page->setStyleSheet(QStringLiteral(
+        "QWidget#treeCompareWorkbench QLabel#section {font-size:15px;}"
+        "QWidget#treeCompareWorkbench QLabel#info, QWidget#treeCompareWorkbench QLabel#treeCompareWorkbenchStatus, QWidget#treeCompareWorkbench QLabel#treeCompareWorkbenchSummary {padding:3px 4px;}"
+        "QWidget#treeCompareWorkbench QLabel[commandPreview=\"true\"] {padding:3px 6px;}"
+        "QWidget#treeCompareWorkbench QPushButton {padding:4px 8px;}"
+        "QWidget#treeCompareWorkbench QLineEdit {padding:3px 6px;}"
+        "QWidget#treeCompareWorkbench QHeaderView::section {padding:3px 4px;}"
+        "QWidget#treeCompareWorkbench QTableView::item {padding:2px;}"));
     f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({440,500});
     auto oidFont=QFontDatabase::systemFont(QFontDatabase::FixedFont);oidFont.setPixelSize(13);
     f.conditions->addWidget(label(tr("查询条件 · 两端固定目录树"),"section"));
@@ -31,12 +47,12 @@ void MainWindow::buildTreeCompareWorkbench(){
     treeCompareWorkbenchIgnore_=new QCheckBox(tr("忽略空白"));treeCompareWorkbenchIgnore_->setObjectName("treeCompareWorkbenchIgnore");f.conditions->addWidget(treeCompareWorkbenchIgnore_);
     f.conditions->addWidget(label(tr("固定递归比较，不识别重命名，不读取实际索引或工作区；仅显示原生返回的统一差异，不生成双栏或原始输出。"),"info"));
     treeCompareWorkbenchStatus_=label(tr("请选择两端完整树对象 ID。"),"info");treeCompareWorkbenchStatus_->setObjectName("treeCompareWorkbenchStatus");treeCompareWorkbenchStatus_->setTextFormat(Qt::PlainText);f.conditions->addWidget(treeCompareWorkbenchStatus_);f.conditions->addStretch();
-    f.results->addWidget(label(tr("目录树差异 · 文件与统计"),"section"));treeCompareWorkbenchSummary_=label(tr("尚未比较"));treeCompareWorkbenchSummary_->setObjectName("treeCompareWorkbenchSummary");f.results->addWidget(treeCompareWorkbenchSummary_);
-    treeCompareWorkbenchRows_=new QTableWidget(0,4);treeCompareWorkbenchRows_->setObjectName("treeCompareWorkbenchRows");treeCompareWorkbenchRows_->setHorizontalHeaderLabels({tr("文件"),tr("类型"),tr("新增"),tr("删除")});treeCompareWorkbenchRows_->setSelectionBehavior(QAbstractItemView::SelectRows);treeCompareWorkbenchRows_->setSelectionMode(QAbstractItemView::SingleSelection);treeCompareWorkbenchRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);treeCompareWorkbenchRows_->verticalHeader()->hide();treeCompareWorkbenchRows_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);treeCompareWorkbenchRows_->setTextElideMode(Qt::ElideNone);treeCompareWorkbenchRows_->setWordWrap(false);treeCompareWorkbenchRows_->verticalHeader()->setDefaultSectionSize(std::max(28,treeCompareWorkbenchRows_->fontMetrics().height()+10));treeCompareWorkbenchRows_->setMinimumHeight(134);f.results->addWidget(treeCompareWorkbenchRows_,1);
-    f.results->addWidget(label(tr("所选文件 · 原生统一差异"),"section"));treeCompareWorkbenchPatch_=new QPlainTextEdit;treeCompareWorkbenchPatch_->setObjectName("treeCompareWorkbenchPatch");treeCompareWorkbenchPatch_->setReadOnly(true);treeCompareWorkbenchPatch_->setFont(oidFont);treeCompareWorkbenchPatch_->setLineWrapMode(QPlainTextEdit::NoWrap);treeCompareWorkbenchPatch_->setMinimumHeight(164);treeCompareWorkbenchPatch_->setPlaceholderText(tr("选择实际差异文件后显式读取。"));f.results->addWidget(treeCompareWorkbenchPatch_,1);
+    auto *heading=new QHBoxLayout;heading->setSpacing(4);heading->addWidget(label(tr("目录树差异 · 文件与统计"),"section"));treeCompareWorkbenchSummary_=label(tr("尚未比较"));treeCompareWorkbenchSummary_->setObjectName("treeCompareWorkbenchSummary");heading->addWidget(treeCompareWorkbenchSummary_,1);f.results->addLayout(heading);
+    treeCompareWorkbenchRows_=new QTableWidget(0,4,f.results->parentWidget());treeCompareWorkbenchRows_->setObjectName("treeCompareWorkbenchRows");treeCompareWorkbenchRows_->setHorizontalHeaderLabels({tr("文件"),tr("类型"),tr("新增"),tr("删除")});treeCompareWorkbenchRows_->setSelectionBehavior(QAbstractItemView::SelectRows);treeCompareWorkbenchRows_->setSelectionMode(QAbstractItemView::SingleSelection);treeCompareWorkbenchRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);treeCompareWorkbenchRows_->verticalHeader()->hide();treeCompareWorkbenchRows_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);treeCompareWorkbenchRows_->setTextElideMode(Qt::ElideNone);treeCompareWorkbenchRows_->setWordWrap(false);treeCompareWorkbenchRows_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);treeCompareWorkbenchRows_->ensurePolished();treeCompareWorkbenchRows_->horizontalHeader()->ensurePolished();const int rowHeight=std::max(27,treeCompareWorkbenchRows_->fontMetrics().height()+8);treeCompareWorkbenchRows_->verticalHeader()->setDefaultSectionSize(rowHeight);treeCompareWorkbenchRows_->verticalHeader()->setMinimumSectionSize(rowHeight);fitTreeCompareRows(treeCompareWorkbenchRows_);f.results->addWidget(treeCompareWorkbenchRows_,0);
+    f.results->addWidget(label(tr("所选文件 · 原生统一差异"),"section"));treeCompareWorkbenchPatch_=new QPlainTextEdit(f.results->parentWidget());treeCompareWorkbenchPatch_->setObjectName("treeCompareWorkbenchPatch");treeCompareWorkbenchPatch_->setReadOnly(true);treeCompareWorkbenchPatch_->setFont(oidFont);treeCompareWorkbenchPatch_->setLineWrapMode(QPlainTextEdit::NoWrap);treeCompareWorkbenchPatch_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);treeCompareWorkbenchPatch_->ensurePolished();treeCompareWorkbenchPatch_->setMinimumHeight(10*treeCompareWorkbenchPatch_->fontMetrics().lineSpacing()+int(2*treeCompareWorkbenchPatch_->document()->documentMargin())+2*treeCompareWorkbenchPatch_->frameWidth()+treeCompareWorkbenchPatch_->horizontalScrollBar()->sizeHint().height()+2);treeCompareWorkbenchPatch_->setPlaceholderText(tr("选择实际差异文件后显式读取。"));f.results->addWidget(treeCompareWorkbenchPatch_,2);
     treeCompareWorkbenchSwap_=button(tr("交换两端"));treeCompareWorkbenchSwap_->setObjectName("treeCompareWorkbenchSwap");f.resultActions->addWidget(treeCompareWorkbenchSwap_);f.resultActions->addStretch();
     treeCompareWorkbenchPatchRun_=button(tr("显示差异块"));treeCompareWorkbenchPatchRun_->setObjectName("treeCompareWorkbenchPatchRun");f.resultActions->addWidget(treeCompareWorkbenchPatchRun_);
-    f.actions->addWidget(commandPreviewPane(commandPreviewLabel(tr("git diff-tree · 固定递归 · 不识别重命名 · 只读"),"treeCompareWorkbenchCommand"),"treeCompareWorkbenchCommandScroll"),1);
+    auto *command=commandPreviewLabel(tr("git diff-tree · 固定递归 · 不识别重命名 · 只读"),"treeCompareWorkbenchCommand");command->setWordWrap(false);auto *commandScroll=commandPreviewPane(command,"treeCompareWorkbenchCommandScroll");f.actions->addWidget(commandScroll,1);commandScroll->ensurePolished();command->ensurePolished();commandScroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);commandScroll->setFixedHeight(std::max(command->minimumHeight(),command->sizeHint().height())+commandScroll->horizontalScrollBar()->sizeHint().height()+2);
     treeCompareWorkbenchClose_=button(tr("返回历史"));treeCompareWorkbenchClose_->setObjectName("treeCompareWorkbenchClose");f.actions->addWidget(treeCompareWorkbenchClose_);
     treeCompareWorkbenchRun_=button(tr("比较"),true);treeCompareWorkbenchRun_->setObjectName("treeCompareWorkbenchRun");f.actions->addWidget(treeCompareWorkbenchRun_);pages_->addWidget(f.page);
     if(auto *scroll=findChild<QScrollArea*>("sidebarScroll"))new ObjectQueryNavReveal(scroll,treeCompareWorkbenchNav_,pages_,f.page);
@@ -65,7 +81,7 @@ void MainWindow::invalidateTreeCompareWorkbench(){
     if(!treeCompareWorkbench_)return;const bool own=treeCompareWorkbenchPending_&&active_&&active_->treeCompareWorkbench&&active_->treeCompareWorkbenchEpoch==treeCompareWorkbenchEpoch_&&treeCompareWorkbenchSubmitted_&&active_->request.request_id()==treeCompareWorkbenchRequest_&&active_->request.generation()==treeCompareWorkbenchGeneration_&&generation_==treeCompareWorkbenchGeneration_&&active_->request.tree_index_diff().SerializeAsString()==treeCompareWorkbenchSubmitted_->SerializeAsString()&&!pending_;
     ++treeCompareWorkbenchEpoch_;treeCompareWorkbenchPending_=false;treeCompareWorkbenchGeneration_=0;treeCompareWorkbenchRequest_=0;treeCompareWorkbenchSubmitted_.reset();treeCompareWorkbenchResult_.reset();treeCompareWorkbenchPrior_.reset();
     if(own){++generation_;cancelActive();}
-    treeCompareWorkbenchPainting_=true;treeCompareWorkbenchRows_->setRowCount(0);treeCompareWorkbenchPatch_->clear();treeCompareWorkbenchPainting_=false;
+    treeCompareWorkbenchPainting_=true;treeCompareWorkbenchRows_->setRowCount(0);fitTreeCompareRows(treeCompareWorkbenchRows_);treeCompareWorkbenchPatch_->clear();treeCompareWorkbenchPainting_=false;
     treeCompareWorkbenchSummary_->setText(tr("尚未比较"));treeCompareWorkbenchStatus_->setText(tr("选择变化，需要显式重新比较。"));
     if(hasRepo_&&pages_->currentWidget()==treeCompareWorkbench_&&!pending_&&(!active_||own))setStatus(treeCompareWorkbenchStatus_->text());
 }
@@ -116,7 +132,7 @@ void MainWindow::completeTreeCompareWorkbench(const Job &job,const gitdock::v1::
     for(int i=0;i<v.rows_size();++i){const auto &row=v.rows(i);const auto &c=row.change();const QString type=c.kind()==STAGED_ADDED?tr("新增"):c.kind()==STAGED_DELETED?tr("删除"):c.kind()==STAGED_MODIFIED?tr("修改"):tr("类型变化");const QStringList fields{qs(c.display_path()),type,row.has_stat()?(row.stat().binary()?tr("二进制"):QString::number(qulonglong(row.stat().added()))):tr("未知"),row.has_stat()?(row.stat().binary()?tr("二进制"):QString::number(qulonglong(row.stat().deleted()))):tr("未知")};
         for(int col=0;col<fields.size();++col){auto *item=new QTableWidgetItem(fields[col]);item->setToolTip(QStringLiteral("<qt>")+fields[col].toHtmlEscaped()+QStringLiteral("</qt>"));if(col==0)item->setData(Qt::UserRole,QByteArray::fromStdString(c.path_key()));treeCompareWorkbenchRows_->setItem(i,col,item);}
     }
-    if(v.rows_size())treeCompareWorkbenchRows_->selectRow(selected<0?0:selected);if(patch)treeCompareWorkbenchPatch_->setPlainText(qs(v.patch()));treeCompareWorkbenchPainting_=false;
+    fitTreeCompareRows(treeCompareWorkbenchRows_);if(v.rows_size())treeCompareWorkbenchRows_->selectRow(selected<0?0:selected);if(patch)treeCompareWorkbenchPatch_->setPlainText(qs(v.patch()));treeCompareWorkbenchPainting_=false;
     treeCompareWorkbenchSummary_->setText(tr("固定树差异 · %1 项").arg(v.rows_size()));
     // Native safe_patch sentinels are literal unavailable/redacted content,
     // not a successful display of a text patch. Never attempt a raw fallback.

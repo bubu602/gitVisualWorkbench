@@ -22,13 +22,18 @@ void MainWindow::buildFetchReviewPage(){
 void MainWindow::clearFetchReviewPage(){
     if(!fetchReviewPage_)return;QScopedValueRollback<bool> guard(fetchReviewPageUpdating_,true);
     if(fetchReviewPagePending_&&active_&&active_->fetchReviewWorkbench&&active_->request.generation()==fetchReviewPageGeneration_&&generation_==fetchReviewPageGeneration_&&!pending_){++generation_;cancelActive();}
-    fetchReviewPagePending_=false;fetchReviewPageGeneration_=0;fetchReviewPageTree_.clear();fetchReviewPageOverview_.reset();fetchReviewPageResult_.reset();fetchReviewPageRemote_->clear();fetchReviewPageTips_->setRowCount(0);fetchReviewPageMapping_->setText(tr("尚未核对映射"));fetchReviewPageGraph_->setText(tr("差异计数未知"));fetchReviewPageStatus_->setText(tr("尚未读取"));
+    fetchReviewPagePending_=false;fetchReviewPageGeneration_=0;fetchReviewPageTree_.clear();fetchReviewPagePrefill_.clear();fetchReviewPageOverview_.reset();fetchReviewPageResult_.reset();fetchReviewPageRemote_->clear();fetchReviewPageTips_->setRowCount(0);fetchReviewPageMapping_->setText(tr("尚未核对映射"));fetchReviewPageGraph_->setText(tr("差异计数未知"));fetchReviewPageStatus_->setText(tr("尚未读取"));
 }
 void MainWindow::openFetchReviewPage(){
     if(!hasRepo_||active_||!core_.ready()||pages_->currentWidget()==fetchReviewPage_)return;leavePreview();pages_->setCurrentWidget(fetchReviewPage_);refreshFetchReviewPage();
 }
-void MainWindow::refreshFetchReviewPage(){
-    if(!hasRepo_||active_||pending_||pages_->currentWidget()!=fetchReviewPage_)return;clearFetchReviewPage();fetchReviewPageTree_=repo_.tree_id();fetchReviewPageGeneration_=generation_+1;fetchReviewPagePending_=true;fetchReviewPageStatus_->setText(tr("正在读取直接远端配置…"));
+void MainWindow::openFetchReviewPageForRemote(const QString &remote){
+    if(!hasRepo_||active_||pending_||!core_.ready()||pages_->currentWidget()==fetchReviewPage_||!QRegularExpression(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\\z")).match(remote).hasMatch()||remote.contains("..")||remote.endsWith('.')||remote.endsWith(".lock"))return;
+    leavePreview();pages_->setCurrentWidget(fetchReviewPage_);requestFetchReviewPageOverview(remote);
+}
+void MainWindow::refreshFetchReviewPage(){requestFetchReviewPageOverview(QString{});}
+void MainWindow::requestFetchReviewPageOverview(const QString &remote){
+    if(!hasRepo_||active_||pending_||pages_->currentWidget()!=fetchReviewPage_)return;clearFetchReviewPage();fetchReviewPagePrefill_=remote;fetchReviewPageTree_=repo_.tree_id();fetchReviewPageGeneration_=generation_+1;fetchReviewPagePending_=true;fetchReviewPageStatus_->setText(tr("正在读取直接远端配置…"));
     gitdock::v1::Request req;req.mutable_remote_config()->set_tree_id(fetchReviewPageTree_);Job job{Kind::RemoteConfig,std::move(req)};job.fetchReviewWorkbench=true;queue(std::move(job));
 }
 bool MainWindow::fetchReviewPageCurrent()const{
@@ -51,10 +56,10 @@ void MainWindow::completeFetchReviewPage(const Job &job,const gitdock::v1::Respo
     const bool scoped=current&&fetchReviewPagePending_&&hasRepo_&&core_.ready()&&pages_->currentWidget()==fetchReviewPage_&&fetchReviewPageTree_==repo_.tree_id()&&job.request.generation()==fetchReviewPageGeneration_&&generation_==fetchReviewPageGeneration_;
     if(!scoped){if(pages_->currentWidget()==fetchReviewPage_){clearFetchReviewPage();updateFetchReviewPage();}else if(!active_&&!pending_&&(status_->text()==tr("正在查询…")||status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…")))setStatus(tr("旧远端复核已结束。"));return;}
     QScopedValueRollback<bool> guard(fetchReviewPageUpdating_,true);fetchReviewPagePending_=false;
-    auto fail=[&]{fetchReviewPageResult_.reset();fetchReviewPageOverview_.reset();fetchReviewPageRemote_->clear();fetchReviewPageTips_->setRowCount(0);fetchReviewPageMapping_->setText(tr("映射未知"));fetchReviewPageGraph_->setText(tr("差异计数未知"));fetchReviewPageStatus_->setText(tr("远端或本地快照已变化、不可用或被取消；请刷新。没有抓取结果。"));};
+    auto fail=[&]{fetchReviewPagePrefill_.clear();fetchReviewPageResult_.reset();fetchReviewPageOverview_.reset();fetchReviewPageRemote_->clear();fetchReviewPageTips_->setRowCount(0);fetchReviewPageMapping_->setText(tr("映射未知"));fetchReviewPageGraph_->setText(tr("差异计数未知"));fetchReviewPageStatus_->setText(tr("远端或本地快照已变化、不可用或被取消；请刷新。没有抓取结果。"));};
     if(reply.has_failure())fail();
     else if(job.kind==Kind::RemoteConfig&&reply.has_remote_config()&&reply.remote_config().tree_id()==fetchReviewPageTree_&&job.request.remote_config().tree_id()==fetchReviewPageTree_){
-        const auto &v=reply.remote_config();if(v.remotes_size()>100||v.include_count()>1024)fail();else{fetchReviewPageOverview_=v;fetchReviewPageRemote_->clear();fetchReviewPageRemote_->addItem(tr("请选择远端"),QString());for(const auto &row:v.remotes()){const auto n=qs(row.display_name());int count=0;for(const auto &other:v.remotes())count+=other.display_name()==row.display_name();if(count==1&&QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").match(n).hasMatch()&&!n.contains("..")&&!n.endsWith('.')&&!n.endsWith(".lock"))fetchReviewPageRemote_->addItem(n,n);}fetchReviewPageStatus_->setText(tr("直接配置 %1 个远端；可明确选择 %2 个。").arg(v.remotes_size()).arg(fetchReviewPageRemote_->count()-1));}
+        const auto &v=reply.remote_config();if(v.remotes_size()>100||v.include_count()>1024)fail();else{fetchReviewPageOverview_=v;fetchReviewPageRemote_->clear();fetchReviewPageRemote_->addItem(tr("请选择远端"),QString());for(const auto &row:v.remotes()){const auto n=qs(row.display_name());int count=0;for(const auto &other:v.remotes())count+=other.display_name()==row.display_name();if(count==1&&QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").match(n).hasMatch()&&!n.contains("..")&&!n.endsWith('.')&&!n.endsWith(".lock"))fetchReviewPageRemote_->addItem(n,n);}fetchReviewPageStatus_->setText(tr("直接配置 %1 个远端；可明确选择 %2 个。").arg(v.remotes_size()).arg(fetchReviewPageRemote_->count()-1));const auto selected=fetchReviewPagePrefill_;fetchReviewPagePrefill_.clear();if(!selected.isEmpty()){const auto index=fetchReviewPageRemote_->findData(selected);if(index>0){fetchReviewPageRemote_->setCurrentIndex(index);fetchReviewPageStatus_->setText(tr("已从诊断保留所选远端；未连接，请明确核对本地快照。"));}else fetchReviewPageStatus_->setText(tr("原远端未获唯一直接配置确认；请重新选择。未连接。"));}}
     }else if(job.kind==Kind::RemoteReview&&reply.has_remote_review()&&fetchReviewPageOverview_){
         const auto &q=job.request.remote_review();const auto &v=reply.remote_review();const std::string prefix="refs/remotes/"+q.remote_name()+"/";
         auto oid=[&](const std::string &id){return queryPageOid(id,repo_.object_format());};

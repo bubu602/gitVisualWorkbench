@@ -150,9 +150,14 @@ for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("n
 # GD133 exact independently verified selected private pack-index observation.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-133-verified-index-{_variant}--packIndexWorkbenchActualPairsAndLateScope--sha1.png"]=(_scope,"verified_pack_index_page",_size)
+# GD141 selected actual nonempty target refusal; no import or write.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-141-nonempty-target-{_variant}--streamTargetWorkbenchActualRefusalAndStaleChoice--sha1.png"]=(_scope,"stream_target_nonempty_refusal_page",_size)
 # GD170 actual selected masked HTTP push policy, no connection or write.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-170-masked-policy-{_variant}--legacyHttpPushWorkbenchActualSelectedPolicyAndPassiveAudit--sha1.png"]=(_scope,"legacy_http_push_masked_policy_page",_size)
+    SCOPED_FIXTURES[f"GD-169-masked-policy-{_variant}--legacyHttpFetchWorkbenchActualSelectedPolicyAndFetchRoute--sha1.png"]=(_scope,"legacy_http_fetch_masked_policy_page",_size)
+    SCOPED_FIXTURES[f"GD-087-stable-equivalent-{_variant}--patchStableWorkbenchActualEquivalentAndLateScope--sha1.png"]=(_scope,"stable_patch_equivalence_page",_size)
 # GD080 actual immutable commit envelope metadata; no cryptographic verification.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-080-unverified-metadata-{_variant}--commitSignatureWorkbenchActualMetadataAndLateScope--sha1.png"]=(_scope,"commit_signature_unverified_page",_size)

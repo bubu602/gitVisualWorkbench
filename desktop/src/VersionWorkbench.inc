@@ -1,22 +1,50 @@
 // GD066: fixed immutable commit, actual native local describe/components.
 // No dirty/worktree lookup or raw output; previous quick dialogs unchanged.
+namespace {
+// Fit the real styled text, not just a fixed row height. Keep the output
+// above the scrollable table; long real tag descriptions can scroll without
+// squeezing the selected result or hiding the controls.
+void fitVersionWorkbenchRows(QTableWidget *rows){
+    if(!rows)return;
+    rows->resizeRowsToContents();
+    int needed=rows->horizontalHeader()->sizeHint().height()+2*rows->frameWidth()+rows->horizontalScrollBar()->sizeHint().height()+2;
+    for(int row=0;row<rows->rowCount();++row){
+        const int base=std::max(28,rows->rowHeight(row));if(rows->rowHeight(row)!=base)rows->setRowHeight(row,base);int extra=0;
+        for(int col=0;col<rows->columnCount();++col){
+            auto *cell=rows->item(row,col);if(!cell)continue;const auto rect=rows->visualItemRect(cell);if(!rect.isValid())continue;
+            QStyleOptionViewItem opt;opt.initFrom(rows);opt.rect=rect;opt.widget=rows;opt.font=rows->font();opt.fontMetrics=rows->fontMetrics();opt.index=rows->model()->index(row,col);
+            opt.text=cell->text();opt.features=QStyleOptionViewItem::HasDisplay|QStyleOptionViewItem::WrapText;opt.textElideMode=Qt::ElideNone;
+            const auto area=rows->style()->subElementRect(QStyle::SE_ItemViewItemText,&opt,rows);if(area.width()<=0)continue;
+            QTextLayout layout(opt.text,opt.font);QTextOption option;option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);layout.setTextOption(option);layout.beginLayout();qreal height=0;
+            while(true){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(area.width());height+=line.height();}
+            layout.endLayout();extra=std::max(extra,int(height)+2-area.height());
+        }
+        if(extra>0)rows->setRowHeight(row,base+extra);needed+=rows->rowHeight(row);
+    }
+    // Exceptional long tags keep normal table scrolling; the fixture still
+    // checks every actual cell at both viewports without any test scrolling.
+    needed=std::min(220,needed);if(rows->minimumHeight()!=needed)rows->setMinimumHeight(needed);
+}
+}
 void MainWindow::buildVersionWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("版本描述"),QStringLiteral("git describe"));versionWorkbench_=f.page;f.page->setObjectName("versionWorkbench");f.page->setAccessibleName(tr("版本描述"));
-    f.outer->setContentsMargins(12,12,12,12);f.outer->setSpacing(6);
-    for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(8,8,8,8);pane->setSpacing(6);}
-    f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({440,500});
-    auto oidFont=QFontDatabase::systemFont(QFontDatabase::FixedFont);oidFont.setPixelSize(13);
+    f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);
+    for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,6,6,6);pane->setSpacing(4);}
+    f.resultActions->setSpacing(4);f.actions->setSpacing(4);
+    f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({460,460});
+    auto oidFont=QFontDatabase::systemFont(QFontDatabase::FixedFont);oidFont.setPixelSize(12);
     f.conditions->addWidget(label(tr("查询条件 · 固定提交"),"section"));
     f.conditions->addWidget(label(tr("目标版本（完整提交 ID）")));versionWorkbenchTarget_=new QLineEdit;versionWorkbenchTarget_->setObjectName("versionWorkbenchTarget");versionWorkbenchTarget_->setPlaceholderText(tr("完整提交 ID"));versionWorkbenchTarget_->setFont(oidFont);versionWorkbenchTarget_->setMinimumWidth(0);versionWorkbenchTarget_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);f.conditions->addWidget(versionWorkbenchTarget_);
-    f.conditions->addWidget(label(tr("标签来源")));versionWorkbenchTags_=new QComboBox;versionWorkbenchTags_->setObjectName("versionWorkbenchTags");versionWorkbenchTags_->addItems({tr("包含轻量和附注标签"),tr("仅附注标签")});f.conditions->addWidget(versionWorkbenchTags_);
+    auto *tagLine=new QHBoxLayout;tagLine->setContentsMargins(0,0,0,0);tagLine->setSpacing(6);tagLine->addWidget(label(tr("标签来源")));versionWorkbenchTags_=new QComboBox;versionWorkbenchTags_->setObjectName("versionWorkbenchTags");versionWorkbenchTags_->addItems({tr("包含轻量和附注标签"),tr("仅附注标签")});versionWorkbenchTags_->setMinimumWidth(0);versionWorkbenchTags_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);tagLine->addWidget(versionWorkbenchTags_,1);f.conditions->addLayout(tagLine);
     versionWorkbenchLong_=new QCheckBox(tr("始终显示距离"));versionWorkbenchLong_->setObjectName("versionWorkbenchLong");f.conditions->addWidget(versionWorkbenchLong_);
-    versionWorkbenchDirty_=new QCheckBox(tr("附加工作区标记（未授权实时读取）"));versionWorkbenchDirty_->setObjectName("versionWorkbenchDirty");versionWorkbenchDirty_->setEnabled(false);f.conditions->addWidget(versionWorkbenchDirty_);
-    f.conditions->addWidget(label(tr("仅固定提交与可核验本地标签。无标签时不自动使用缩写；浅克隆历史不完整，不猜测版本。不读取未提交工作区或原始输出。"),"info"));
+    versionWorkbenchDirty_=new QCheckBox(tr("工作区标记（未授权）"));versionWorkbenchDirty_->setObjectName("versionWorkbenchDirty");versionWorkbenchDirty_->setEnabled(false);versionWorkbenchDirty_->setToolTip(tr("附加工作区标记未获实时读取授权。"));f.conditions->addWidget(versionWorkbenchDirty_);
+    f.conditions->addWidget(label(tr("仅固定提交及可核验本地标签。无标签须另选缩写；浅克隆不推断。未读取工作区或原始输出。"),"info"));
     versionWorkbenchStatus_=label(tr("请选择固定提交。"),"info");versionWorkbenchStatus_->setObjectName("versionWorkbenchStatus");versionWorkbenchStatus_->setTextFormat(Qt::PlainText);f.conditions->addWidget(versionWorkbenchStatus_);f.conditions->addStretch();
     f.results->addWidget(label(tr("版本组成 · 本地原生结果"),"section"));versionWorkbenchSummary_=label(tr("尚未查询"));versionWorkbenchSummary_->setObjectName("versionWorkbenchSummary");versionWorkbenchSummary_->setTextFormat(Qt::PlainText);f.results->addWidget(versionWorkbenchSummary_);
-    versionWorkbenchRows_=new QTableWidget(0,3);versionWorkbenchRows_->setObjectName("versionWorkbenchRows");versionWorkbenchRows_->setHorizontalHeaderLabels({tr("字段"),tr("值"),tr("含义")});versionWorkbenchRows_->setSelectionBehavior(QAbstractItemView::SelectRows);versionWorkbenchRows_->setSelectionMode(QAbstractItemView::SingleSelection);versionWorkbenchRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);versionWorkbenchRows_->verticalHeader()->hide();versionWorkbenchRows_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);versionWorkbenchRows_->setTextElideMode(Qt::ElideNone);versionWorkbenchRows_->setWordWrap(false);versionWorkbenchRows_->setMinimumHeight(150);f.results->addWidget(versionWorkbenchRows_,1);
     versionWorkbenchFallback_=new QCheckBox(tr("另选显示提交缩写（不是标签版本描述）"));versionWorkbenchFallback_->setObjectName("versionWorkbenchFallback");versionWorkbenchFallback_->hide();f.results->addWidget(versionWorkbenchFallback_);
     f.results->addWidget(label(tr("实际可复制文本"),"section"));versionWorkbenchOutput_=new QLineEdit;versionWorkbenchOutput_->setObjectName("versionWorkbenchOutput");versionWorkbenchOutput_->setReadOnly(true);versionWorkbenchOutput_->setFont(oidFont);versionWorkbenchOutput_->setMinimumWidth(0);versionWorkbenchOutput_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);f.results->addWidget(versionWorkbenchOutput_);
+    versionWorkbenchRows_=new QTableWidget(0,3);versionWorkbenchRows_->setObjectName("versionWorkbenchRows");versionWorkbenchRows_->setHorizontalHeaderLabels({tr("字段"),tr("值"),tr("含义")});versionWorkbenchRows_->setSelectionBehavior(QAbstractItemView::SelectRows);versionWorkbenchRows_->setSelectionMode(QAbstractItemView::SingleSelection);versionWorkbenchRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);versionWorkbenchRows_->verticalHeader()->hide();versionWorkbenchRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);versionWorkbenchRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);versionWorkbenchRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);versionWorkbenchRows_->setTextElideMode(Qt::ElideNone);versionWorkbenchRows_->setWordWrap(true);f.results->addWidget(versionWorkbenchRows_,1);
+    connect(versionWorkbenchRows_->horizontalHeader(),&QHeaderView::sectionResized,versionWorkbenchRows_,[rows=versionWorkbenchRows_]{QTimer::singleShot(0,rows,[rows]{fitVersionWorkbenchRows(rows);});});
     f.resultActions->addStretch();versionWorkbenchCopy_=button(tr("复制版本描述"));versionWorkbenchCopy_->setObjectName("versionWorkbenchCopy");f.resultActions->addWidget(versionWorkbenchCopy_);
     f.actions->addWidget(commandPreviewPane(commandPreviewLabel(tr("git describe · 固定提交 · 本地标签 · 只读"),"versionWorkbenchCommand"),"versionWorkbenchCommandScroll"),1);
     versionWorkbenchClose_=button(tr("返回历史"));versionWorkbenchClose_->setObjectName("versionWorkbenchClose");f.actions->addWidget(versionWorkbenchClose_);
@@ -49,7 +77,7 @@ void MainWindow::invalidateVersionWorkbench(){
     ++versionWorkbenchEpoch_;versionWorkbenchPending_=false;versionWorkbenchGeneration_=0;versionWorkbenchRequest_=0;versionWorkbenchSubmitted_.reset();versionWorkbenchResult_.reset();
     if(own){++generation_;cancelActive();}
     {QSignalBlocker block(versionWorkbenchFallback_);versionWorkbenchFallback_->setChecked(false);versionWorkbenchFallback_->hide();}
-    versionWorkbenchRows_->setRowCount(0);versionWorkbenchOutput_->clear();versionWorkbenchOutput_->setAccessibleDescription(QString{});versionWorkbenchOutput_->setToolTip(QString{});
+    versionWorkbenchRows_->setRowCount(0);fitVersionWorkbenchRows(versionWorkbenchRows_);versionWorkbenchOutput_->clear();versionWorkbenchOutput_->setAccessibleDescription(QString{});versionWorkbenchOutput_->setToolTip(QString{});
     versionWorkbenchCopy_->setText(tr("复制版本描述"));versionWorkbenchSummary_->setText(tr("尚未查询"));versionWorkbenchStatus_->setText(tr("选择变化，需要显式重新查询。"));
     if(hasRepo_&&pages_->currentWidget()==versionWorkbench_&&!pending_&&(!active_||own))setStatus(versionWorkbenchStatus_->text());
 }
@@ -78,7 +106,7 @@ void MainWindow::showVersionWorkbenchValue(){
     const auto value=versionWorkbenchCopyValue();versionWorkbenchOutput_->setText(value);versionWorkbenchOutput_->setAccessibleDescription(value);versionWorkbenchOutput_->setToolTip(value.isEmpty()?QString{}:QStringLiteral("<qt>")+value.toHtmlEscaped()+QStringLiteral("</qt>"));versionWorkbenchOutput_->setCursorPosition(0);
     versionWorkbenchCopy_->setText(tagged?tr("复制版本描述"):tr("复制提交缩写"));
     if(!tagged){auto *item=versionWorkbenchRows_->item(2,1);if(item){const auto text=value.isEmpty()?tr("另选显示"):value;item->setText(text);item->setToolTip(QStringLiteral("<qt>")+text.toHtmlEscaped()+QStringLiteral("</qt>"));}}
-    versionWorkbenchStatus_->setText(tagged?tr("已读取固定提交的本地版本描述，未附加工作区标记。"):value.isEmpty()?tr("没有可达本地标签；请选择是否另行显示提交缩写。"):tr("没有可达本地标签；当前仅明确选择提交缩写，不是标签版本描述。"));setStatus(versionWorkbenchStatus_->text());
+    fitVersionWorkbenchRows(versionWorkbenchRows_);versionWorkbenchStatus_->setText(tagged?tr("已读取固定提交的本地版本描述，未附加工作区标记。"):value.isEmpty()?tr("没有可达本地标签；请选择是否另行显示提交缩写。"):tr("没有可达本地标签；当前仅明确选择提交缩写，不是标签版本描述。"));setStatus(versionWorkbenchStatus_->text());
 }
 void MainWindow::completeVersionWorkbench(const Job &job,const gitdock::v1::Response &r,bool current){
     if(!versionWorkbenchPending_||!versionWorkbenchSubmitted_||job.versionWorkbenchEpoch!=versionWorkbenchEpoch_||job.request.generation()!=versionWorkbenchGeneration_||job.request.request_id()!=versionWorkbenchRequest_||!job.request.has_version_description()||job.request.version_description().SerializeAsString()!=versionWorkbenchSubmitted_->SerializeAsString())return;
@@ -98,5 +126,5 @@ void MainWindow::completeVersionWorkbench(const Job &job,const gitdock::v1::Resp
     for(int i=0;i<3;++i){const QStringList fields{facts[i],values[i],meanings[i]};for(int col=0;col<3;++col){auto *item=new QTableWidgetItem(fields[col]);item->setToolTip(QStringLiteral("<qt>")+fields[col].toHtmlEscaped()+QStringLiteral("</qt>"));versionWorkbenchRows_->setItem(i,col,item);}}
     {QSignalBlocker block(versionWorkbenchFallback_);versionWorkbenchFallback_->setChecked(false);versionWorkbenchFallback_->setVisible(!tagged);}
     versionWorkbenchSummary_->setText(tagged?tr("实际标签版本 · 3 项组成"):tr("无可达标签 · 不生成标签版本"));
-    showVersionWorkbenchValue();updateVersionWorkbench();
+    showVersionWorkbenchValue();updateVersionWorkbench();fitVersionWorkbenchRows(versionWorkbenchRows_);QTimer::singleShot(0,versionWorkbenchRows_,[rows=versionWorkbenchRows_]{fitVersionWorkbenchRows(rows);});
 }

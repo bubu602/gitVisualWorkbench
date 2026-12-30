@@ -22,6 +22,9 @@ void fitCommitSignatureRows(QTableWidget *rows){
         }
         if(extra>0)rows->setRowHeight(row,base+extra);
     }
+    int total=0;for(int row=0;row<rows->rowCount();++row)total+=rows->rowHeight(row);
+    const int needed=rows->rowCount()?std::max(rows->horizontalHeader()->height(),rows->horizontalHeader()->sizeHint().height())+total+2*rows->frameWidth()+rows->horizontalScrollBar()->sizeHint().height()+2:0;
+    if(rows->minimumHeight()!=needed)rows->setMinimumHeight(needed);
 }
 }
 bool MainWindow::commitSignatureOidValid(const QString &oid) const{
@@ -30,16 +33,20 @@ bool MainWindow::commitSignatureOidValid(const QString &oid) const{
 }
 void MainWindow::buildCommitSignatureWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("提交签名校验 · 元数据"),QStringLiteral("verify-commit · 不执行验证"));commitSignaturePage_=f.page;f.page->setObjectName("commitSignatureWorkbench");f.page->setAccessibleName(tr("提交签名元数据"));
-    f.outer->setContentsMargins(12,12,12,12);f.outer->setSpacing(6);for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(8,8,8,8);pane->setSpacing(6);}
+    f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,6,6,6);pane->setSpacing(4);}
+    f.resultActions->setSpacing(4);f.actions->setSpacing(4);
+    f.page->setStyleSheet(QStringLiteral("QWidget#commitSignatureWorkbench QLabel#section {font-size:15px;} QWidget#commitSignatureWorkbench QLabel#info, QWidget#commitSignatureWorkbench QLabel#commitSignatureStatus {padding:3px 4px;} QWidget#commitSignatureWorkbench QLabel[commandPreview=\"true\"] {padding:3px 6px;} QWidget#commitSignatureWorkbench QPushButton {padding:4px 8px;} QWidget#commitSignatureWorkbench QLineEdit {padding:3px 6px;} QWidget#commitSignatureWorkbench QHeaderView::section {padding:3px 4px;} QWidget#commitSignatureWorkbench QTableView::item {padding:2px 4px;}"));
     f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({420,500});
     auto oidFont=QFontDatabase::systemFont(QFontDatabase::FixedFont);oidFont.setPixelSize(13);
     f.conditions->addWidget(label(tr("待核对提交"),"section"));commitSignatureOid_=new QLineEdit;commitSignatureOid_->setObjectName("commitSignatureOid");commitSignatureOid_->setAccessibleName(tr("完整提交对象标识"));commitSignatureOid_->setPlaceholderText(tr("完整提交对象标识"));commitSignatureOid_->setFont(oidFont);commitSignatureOid_->setMinimumWidth(0);commitSignatureOid_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);commitSignatureOid_->setMaxLength(128);f.conditions->addWidget(commitSignatureOid_);
     f.conditions->addWidget(label(tr("读取选定提交自身的签名封装。不会启动验证程序、读取公钥或信任库，不会下载密钥。"),"info"));
     commitSignatureStatus_=label(tr("尚未读取选定提交。"),"info");commitSignatureStatus_->setTextFormat(Qt::PlainText);commitSignatureStatus_->setWordWrap(true);commitSignatureStatus_->setObjectName("commitSignatureStatus");f.conditions->addWidget(commitSignatureStatus_);f.conditions->addStretch();
     f.results->addWidget(label(tr("实际元数据与未验证条件"),"section"));
-    commitSignatureRows_=new QTableWidget(0,3);commitSignatureRows_->setObjectName("commitSignatureRows");commitSignatureRows_->setHorizontalHeaderLabels({tr("核对项"),tr("观察值"),tr("结论")});commitSignatureRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);commitSignatureRows_->setSelectionMode(QAbstractItemView::NoSelection);commitSignatureRows_->verticalHeader()->hide();commitSignatureRows_->setWordWrap(true);commitSignatureRows_->setTextElideMode(Qt::ElideNone);commitSignatureRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);commitSignatureRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);commitSignatureRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);f.results->addWidget(commitSignatureRows_,1);
+    commitSignatureRows_=new QTableWidget(0,3,f.results->parentWidget());commitSignatureRows_->setObjectName("commitSignatureRows");commitSignatureRows_->setHorizontalHeaderLabels({tr("核对项"),tr("观察值"),tr("结论")});commitSignatureRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);commitSignatureRows_->setSelectionMode(QAbstractItemView::NoSelection);commitSignatureRows_->verticalHeader()->hide();commitSignatureRows_->setWordWrap(true);commitSignatureRows_->setTextElideMode(Qt::ElideNone);commitSignatureRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);commitSignatureRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);commitSignatureRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);commitSignatureRows_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);commitSignatureRows_->ensurePolished();commitSignatureRows_->horizontalHeader()->ensurePolished();f.results->addWidget(commitSignatureRows_,1);
     commitSignatureCopy_=button(tr("复制完整提交标识"));commitSignatureCopy_->setObjectName("commitSignatureCopy");f.resultActions->addWidget(commitSignatureCopy_);f.resultActions->addStretch();
-    f.actions->addWidget(commandPreviewPane(commandPreviewLabel(tr("仅读取对象元数据 · 不运行 git verify-commit"),"commitSignatureCommand"),"commitSignatureCommandScroll"),1);
+    auto *command=commandPreviewLabel(tr("仅读取对象元数据 · 不运行 git verify-commit"),"commitSignatureCommand");command->setWordWrap(false);
+    auto *commandScroll=commandPreviewPane(command,"commitSignatureCommandScroll");f.actions->addWidget(commandScroll,1);commandScroll->ensurePolished();command->ensurePolished();commandScroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+    commandScroll->setFixedHeight(std::max(command->minimumHeight(),command->sizeHint().height())+commandScroll->horizontalScrollBar()->sizeHint().height()+2);
     commitSignatureClose_=button(tr("返回历史"));commitSignatureClose_->setObjectName("commitSignatureClose");f.actions->addWidget(commitSignatureClose_);
     commitSignatureRun_=button(tr("重新读取元数据"),true);commitSignatureRun_->setObjectName("commitSignatureRun");f.actions->addWidget(commitSignatureRun_);pages_->addWidget(f.page);
     if(auto *scroll=findChild<QScrollArea*>("sidebarScroll"))new ObjectQueryNavReveal(scroll,commitSignatureNav_,pages_,f.page);
@@ -60,7 +67,7 @@ void MainWindow::invalidateCommitSignatureWorkbench(){
     if(!commitSignaturePage_)return;
     const bool own=commitSignaturePending_&&active_&&!pending_&&active_->kind==Kind::CommitSignatureWorkbench&&active_->request.request_id()==commitSignatureRequest_&&active_->request.generation()==commitSignatureGeneration_&&generation_==commitSignatureGeneration_&&active_->request.signature_metadata().tree_id()==commitSignatureTree_&&active_->request.signature_metadata().oid()==commitSignatureSelected_;
     ++commitSignatureEpoch_;commitSignaturePending_=false;commitSignatureResult_.reset();commitSignatureSubmittedEpoch_=commitSignatureGeneration_=commitSignatureRequest_=0;commitSignatureSelected_.clear();
-    commitSignatureRows_->setRowCount(0);commitSignatureStatus_->setText(tr("尚无当前选定提交的观察；需要明确读取。"));
+    commitSignatureRows_->setRowCount(0);commitSignatureRows_->setMinimumHeight(0);commitSignatureStatus_->setText(tr("尚无当前选定提交的观察；需要明确读取。"));
     if(own){++generation_;cancelActive();}
 }
 bool MainWindow::commitSignatureCurrent() const{
