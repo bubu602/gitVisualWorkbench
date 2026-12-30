@@ -17,9 +17,10 @@ void MainWindow::openUnbornSelection(bool removing){
     gitdock::v1::RawWorktreePrepareQuery selection;selection.set_tree_id(repo_.tree_id());selection.set_staged_snapshot_id(stagedList_.snapshot_id());selection.set_path_key(info.fileName().toUtf8().toStdString());
     if(!unbornStageSelectionMatches(selection))return;
     QMessageBox consent(QMessageBox::Question,removing?tr("授权未出生索引行读取"):tr("授权未出生新文件原始行读取"),(removing?tr("仓库：%1\n精确文件：%2\n只读取所选已暂存 blob、工作文件及本地规则；核验空 HEAD 与索引行。不写索引、不提交。 "):tr("仓库：%1\n精确新文件：%2\n仅读取所选文件及适用的本地忽略规则，在固定 Git 的私有索引中核验真正空基底。不会读取其他工作文件，不写真实索引，不执行提交。")).arg(visiblePath(root),info.fileName()),QMessageBox::Yes|QMessageBox::Cancel,this);
+    auto *retainHook=new QCheckBox(tr("仅保留精确已审计 commit-msg 钩子（不执行；拒绝任意其他钩子）"));retainHook->setObjectName("unbornStageAuditedHookConsent");consent.setCheckBox(retainHook);
     consent.setObjectName("unbornStageReadConsent");consent.setTextFormat(Qt::PlainText);consent.setDefaultButton(QMessageBox::Cancel);
     if(consent.exec()!=QMessageBox::Yes||active_||gen!=generation_||!unbornStageSelectionMatches(selection))return;
-    unbornStageReview_.reset();unbornStageConfirmed_=false;unbornStageRemoving_=removing;gitdock::v1::Request r;if(removing){auto *q=r.mutable_unborn_unstage_preview();*q->mutable_selection()=selection;q->set_explicitly_read_staged_and_live(true);}else{auto *q=r.mutable_unborn_stage_preview();*q->mutable_selection()=selection;q->set_explicitly_read_new_file(true);}queue({removing?Kind::UnbornUnstagePreview:Kind::UnbornStagePreview,std::move(r)});
+    unbornStageReview_.reset();unbornStageConfirmed_=false;unbornStageRemoving_=removing;unbornStageAuditedHook_=retainHook->isChecked();gitdock::v1::Request r;if(removing){auto *q=r.mutable_unborn_unstage_preview();*q->mutable_selection()=selection;q->set_explicitly_read_staged_and_live(true);}else{auto *q=r.mutable_unborn_stage_preview();*q->mutable_selection()=selection;q->set_explicitly_read_new_file(true);}queue({removing?Kind::UnbornUnstagePreview:Kind::UnbornStagePreview,std::move(r)});
 #endif
 }
 void MainWindow::showUnbornStagePreview(const gitdock::v1::UnbornStagePreview &p,const gitdock::v1::UnbornStagePreviewQuery &q,quint64 id){
@@ -122,12 +123,13 @@ void MainWindow::openUnbornSharedRule(){
     auto *literal=new QLineEdit;literal->setObjectName("unbornSharedRuleLiteral");literal->setPlaceholderText(tr("例如 local.properties"));l->addWidget(literal);
     auto *rule=label({});rule->setObjectName("unbornSharedRuleExact");rule->setTextFormat(Qt::PlainText);l->addWidget(rule);
     auto *consent=new QCheckBox(tr("明确读取整份 .gitignore 并允许独立生成新对象候选（不发布）"));consent->setObjectName("unbornSharedRuleConsent");l->addWidget(consent);
+    auto *retainHook=new QCheckBox(tr("仅保留精确已审计 commit-msg 钩子（不执行；拒绝任意其他钩子）"));retainHook->setObjectName("unbornSharedRuleAuditedHookConsent");l->addWidget(retainHook);
     auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *go=b->addButton(tr("核验共享规则与整份候选"),QDialogButtonBox::AcceptRole);go->setObjectName("unbornSharedRuleRun");go->setEnabled(false);b->button(QDialogButtonBox::Cancel)->setDefault(true);l->addWidget(b);
     auto valid=[&]{const auto name=literal->text();return name.size()<=80&&QRegularExpression("^[A-Za-z0-9][A-Za-z0-9._-]*$").match(name).hasMatch()&&!name.endsWith('.')&&!name.endsWith(".lock",Qt::CaseInsensitive);};
     auto update=[&]{rule->setText(valid()?"/"+literal->text()+"\n":QString{});go->setEnabled(valid()&&consent->isChecked());};connect(literal,&QLineEdit::textChanged,&d,[&]{update();});connect(consent,&QCheckBox::toggled,&d,[&]{update();});
     connect(go,&QPushButton::clicked,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     if(d.exec()!=QDialog::Accepted||!valid()||!consent->isChecked()||active_||gen!=generation_||!unbornStageSelectionMatches(selection))return;
-    unbornStageReview_.reset();unbornStageConfirmed_=false;unbornStageRemoving_=false;
+    unbornStageReview_.reset();unbornStageConfirmed_=false;unbornStageRemoving_=false;unbornStageAuditedHook_=retainHook->isChecked();
     gitdock::v1::Request req;auto *q=req.mutable_unborn_shared_rule_review();q->set_tree_id(selection.tree_id());q->set_staged_snapshot_id(selection.staged_snapshot_id());q->set_literal_path(utf8(literal->text()));q->set_explicitly_read_shared_rule(true);q->set_explicitly_review_new_blob(true);queue({Kind::UnbornSharedRuleReview,std::move(req)});
 #endif
 }

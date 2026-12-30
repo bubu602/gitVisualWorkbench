@@ -106,3 +106,25 @@ No package uninstall is claimed, and VM disposal is the operator's duty.
   `formal_release_approved` and `release_eligible` are always false. No gate
   status, dev integration, release artifact publication or production capability
   changed by this workflow.
+
+## Exact portable NSIS provisioning
+
+The first dedicated push pilot run 52687846741 / job 163057180946 stopped
+because the preprovisioned system NSIS executable was absent. The corrected
+workflow uses the official **NSIS 3.13 ZIP**, immutable SHA-256
+`ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8`
+([official project download](https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/nsis-3.13.zip/download),
+[official release details](https://nsis.sourceforge.io/Docs/AppendixF.html)).
+HTTPS-only bounded download to a new runner-temp directory; exact hash before
+any extraction. The verifier checks all entries before new-only bounded
+extraction, rejects traversal/reparse/symlinks, hardlinks, case/namespace/DOS
+aliases, encrypted/special entries, and reads back the entire runtime.
+Unique exact `nsis-3.13/makensis.exe` and actual `/VERSION` output `v3.13`
+required; explicitly select absolute `CPACK_NSIS_EXECUTABLE` and exact PATH
+resolution, reverify the whole runtime before and after CPack. Separate
+toolchain artifact preserves candidate/run, actual archive/runtime/executable
+hashes, observed version and pre/post verification. No system package install,
+fallback, or approval of Git, GUI desktop, signing, package, or release.
+Independent installer artifact remains unchanged and requires its original
+review. Source fixture tests only; native official ZIP provisioning has not
+yet run in this checkpoint.

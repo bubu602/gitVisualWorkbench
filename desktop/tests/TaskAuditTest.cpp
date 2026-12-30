@@ -59,6 +59,18 @@ private slots:
         }
         QVERIFY(audit.setRetention(false));
     }
+    void selectedAuthObservationRequiresExactReceiptAndNoReplay(){
+        QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        using namespace gitdock::v1;TaskAudit audit;Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);
+        Response opened;opened.set_request_id(1);opened.set_generation(1);opened.mutable_repository()->set_repo_id("repo");opened.mutable_repository()->set_tree_id("tree");audit.responded(opened);
+        Request req;auto *q=req.mutable_selected_auth_run();q->set_tree_id("tree");q->set_remote_name("private-remote");q->set_direction(SELECTED_AUTH_DIRECTION_PUSH);q->set_receipt_id(std::string(32,'s'));q->set_explicitly_confirm_local(true);
+        Response reply;auto *r=reply.mutable_selected_auth_observation();r->set_tree_id("tree");r->set_remote_name(q->remote_name());r->set_direction(q->direction());r->set_receipt_id(q->receipt_id());r->set_local_head_oid(std::string(40,'a'));r->set_direct_transport("http");r->set_http_status(401);r->set_requests(1);r->set_exit_code(128);r->set_loopback_only(true);r->set_production_auth_unknown(true);r->set_source_identity_config_head_verified(true);r->set_receipt_consumed(true);
+        auto send=[&](quint64 id){req.set_request_id(id);req.set_generation(id);reply.set_request_id(id);reply.set_generation(id);audit.submitted(req);audit.responded(reply);for(const auto &v:audit.records())if(v.request==id)return v.state;return -1;};
+        QCOMPARE(send(2),int(TaskAudit::Completed));r->set_receipt_id(std::string(32,'x'));QCOMPARE(send(3),int(TaskAudit::Unknown));r->set_receipt_id(q->receipt_id());
+        r->set_automatic_retry(true);QCOMPARE(send(4),int(TaskAudit::Unknown));r->set_automatic_retry(false);r->set_credentials_sent(true);QCOMPARE(send(5),int(TaskAudit::Unknown));
+        QVERIFY(audit.setRetention(true));QSettings settings;for(const auto &key:settings.allKeys())for(const auto &value:settings.value(key).toMap())QVERIFY(!value.toString().contains("private-remote")&&!value.toString().contains(QString(32,'s'))&&!value.toString().contains(QString(40,'a')));
+        QVERIFY(audit.setRetention(false));
+    }
     void auditedHookResponseMustMatchSubmittedPlanAndVault(){
         QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
         using namespace gitdock::v1;TaskAudit audit;const std::string tree="fixture/hook/tree",plan(32,'p'),vault="known-vault";

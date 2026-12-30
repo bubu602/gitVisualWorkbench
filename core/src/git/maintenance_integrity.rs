@@ -173,6 +173,8 @@ fn classify(raw:&[u8],len:usize,stderr:bool,rows:&mut BTreeSet<(i32,String,Strin
 }
 impl Git{
     pub async fn maintenance_integrity(&self,ctx:&Context,q:&MaintenanceIntegrityQuery,cancel:Cancel)->Result<MaintenanceIntegrity>{
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库物理身份改变，请重新打开"));}
         let files=snapshot(ctx,&q.tree_id,&cancel,None)?;
         let roots=capture_roots(ctx,&q.tree_id,q.ignore_reflogs,&cancel)?;
         let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
@@ -198,7 +200,7 @@ impl Git{
             if !complete&&rows.is_empty(){rows.insert((K::Other as i32,String::new(),String::new()));}
         }
         if snapshot(ctx,&q.tree_id,&cancel,None)?!=files||capture_roots(ctx,&q.tree_id,q.ignore_reflogs,&cancel)?!=roots||
-            (!ctx.repo.bare&&crate::staged_index::capture(Path::new(&ctx.repo.git_dir),None,&cancel)?!=index){
+            (!ctx.repo.bare&&crate::staged_index::capture(Path::new(&ctx.repo.git_dir),None,&cancel)?!=index)||preview_context_identity(ctx)?!=identity{
             return Err(failure(ErrorCode::StaleContext,"对象、引用或暂存索引发生变化，请刷新"));
         }
         Ok(MaintenanceIntegrity{tree_id:q.tree_id.clone(),ignore_reflogs:q.ignore_reflogs,reachability:q.reachability,root_count:roots.ids.len() as u32,complete,

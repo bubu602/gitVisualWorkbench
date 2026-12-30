@@ -61,3 +61,7 @@ No original UI screenshot or full visual alignment tested. The test is
 Native protocol validation must use the exact source build before recording
 positive evidence; source inspection and the independent native primitive do
 not replace it.
+
+## Exact actual native result
+
+Wave19 final integrated source `307e04592a20bc8de1fbcbd4845b1bd972154352226dbde88d210178499cb128`, mandatory pinned native `flow03_auth_protection::` **1/1 passed, 24.83s**, both SHA formats. Product SHA256 `f4d3f124bbb1d2d1cc5a1494a9471f30529b0b9ebbfba089ba12f48cb6dcd4b7` and protocol SHA256 `e4a4896b4f9338fbc7937e7f22428d6091e7003a05fbfa8033d08a85aace6891`. The actual private 401/refreshed explicit receipt, generated controlled receiver native refusal, and the real local feature ref CAS with independently bounded fixture preparation passed. No actual external login success, arbitrary push or app ordinary configuration save, GUI or installed acceptance is inferred.

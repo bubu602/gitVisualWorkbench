@@ -49,7 +49,7 @@ fn verify_head(ctx:&Context,head:&[u8])->Result<()>{
 }
 fn context_location(ctx:&Context,tree:&str)->Result<()>{
     let stale=||failure(ErrorCode::StaleContext,"仓库路径已失效，请重新定位");
-    if tree!=ctx.repo.tree_id{return Err(stale());}
+    if tree!=ctx.repo.tree_id||ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(stale());}
     for dir in [&ctx.repo.root,&ctx.repo.git_dir,&ctx.repo.common_dir]{
         let p=Path::new(dir);
         if p.canonicalize().map_err(|_|stale())?!=p||!std::fs::symlink_metadata(p).map_err(|_|stale())?.file_type().is_dir(){return Err(stale());}

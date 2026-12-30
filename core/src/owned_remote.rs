@@ -70,6 +70,12 @@ pub(crate) async fn publication_confirm(_:std::path::PathBuf,_:String,_:pb::Live
 #[cfg(not(target_os="linux"))]
 pub(crate) async fn publication_recheck(_:std::path::PathBuf,_:String,_:pb::LiveFetchPublishRecheck,_:Cancel)->Result<pb::LiveFetchPublication>{Err(denied())}
 #[cfg(not(target_os="linux"))]
+pub(crate) async fn ordinary_local_publish_prepare(_:std::path::PathBuf,_:String,_:String,_:String,_:String,_:[u8;32],_:[u8;32],_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryLocalPublishPlan>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn ordinary_local_publish_confirm(_:std::path::PathBuf,_:String,_:pb::OrdinaryLocalPublishConfirm,_:Cancel)->Result<pb::OrdinaryLocalPublishObservation>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn ordinary_local_publish_recheck(_:std::path::PathBuf,_:String,_:pb::OrdinaryLocalPublishRecheck,_:Cancel)->Result<pb::OrdinaryLocalPublishObservation>{Err(denied())}
+#[cfg(not(target_os="linux"))]
 pub(crate) async fn ordinary_tracking_prepare(_:std::path::PathBuf,_:String,_:String,_:String,_:String,_:String,_:[u8;32],_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryTrackingPublication>{Err(denied())}
 #[cfg(not(target_os="linux"))]
 pub(crate) async fn ordinary_tracking_confirm(_:std::path::PathBuf,_:String,_:pb::OrdinaryTrackingConfirm,_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryTrackingPublication>{Err(denied())}
@@ -185,7 +191,7 @@ fn snapshot_mode(root:&Path,mode:u8,c:&Cancel)->Result<Key>{
             let p=e.path();let rel=p.strip_prefix(root).map_err(|_|stale())?;let name=rel.to_str().ok_or_else(stale)?;
             let basename=e.file_name();let basename=basename.to_str().ok_or_else(stale)?;
             if basename.ends_with(".lock")||basename.starts_with("tmp_pack_")||basename.starts_with("tmp_idx_"){return Err(busy());}
-            if mode==1&&(name=="objects"||name==REF)||mode==2&&(name==".git/config"||name==".git/refs/remotes")||mode==3&&name==".git/refs/remotes"{continue;}
+            if mode==1&&(name=="objects"||name==REF)||mode==2&&(name==".git/config"||name==".git/refs/remotes")||mode==3&&name==".git/refs/remotes"||mode==4&&name==REF{continue;}
             // Git may never operate on symlinked, hard-linked or foreign files.
             let m=fs::symlink_metadata(&p).map_err(|_|stale())?;
             if !owner_md(&m)||m.dev()!=device{return Err(stale());}
@@ -815,6 +821,7 @@ pub(crate) async fn publication_recheck(exe:PathBuf,source:String,q:pb::LiveFetc
 // authority to the ordinary repository; only anchored native lock + no-replace.
 include!("ordinary_tracking.inc.rs");
 include!("controlled_import.inc.rs");
+include!("ordinary_local_publish.inc.rs");
 struct ConfigurationLock{path:PathBuf,id:(u64,u64),published:bool}
 impl Drop for ConfigurationLock{
     fn drop(&mut self){
@@ -1414,4 +1421,4 @@ mod tests{
 #[cfg(target_os="linux")]
 pub use linux::{Session,policy_probe};
 #[cfg(target_os="linux")]
-pub(crate) use linux::{LiveTarget,publication_prepare,publication_confirm,publication_recheck,ordinary_tracking_prepare,ordinary_tracking_confirm,ordinary_tracking_recheck,controlled_import_prepare,controlled_import_confirm,controlled_import_recheck};
+pub(crate) use linux::{ordinary_local_publish_prepare,ordinary_local_publish_confirm,ordinary_local_publish_recheck,LiveTarget,publication_prepare,publication_confirm,publication_recheck,ordinary_tracking_prepare,ordinary_tracking_confirm,ordinary_tracking_recheck,controlled_import_prepare,controlled_import_confirm,controlled_import_recheck};

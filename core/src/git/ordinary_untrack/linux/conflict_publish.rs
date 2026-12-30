@@ -139,7 +139,7 @@ impl ConflictSession{
         let path_str=std::str::from_utf8(&q.path_key).map_err(|_|refuse())?.to_string();if path_str.len()>512||path_str.chars().any(char::is_control)||path_str.split('/').count()>16{return Err(refuse());}
         let oid_len=match repo.object_format.as_str(){"sha1"=>40,"sha256"=>64,_=>return Err(refuse())};
         if !is_oid(&repo.head_oid,oid_len)||manual.is_none()&&!is_oid(&q.expected_oid,oid_len)||!is_oid(&q.snapshot_id,64){return Err(invalid_conflict());}
-        let mut source=Source{repo:repo.clone(),identity,branch:String::new(),head:repo.head_oid.clone(),path:q.path_key.clone(),path_str,format:repo.object_format.clone(),oid_len};
+        let mut source=Source{repo:repo.clone(),identity,branch:String::new(),head:repo.head_oid.clone(),path:q.path_key.clone(),path_str,format:repo.object_format.clone(),oid_len,audited_hook:None};
         let(branch,original_branch,onto,stopped,_)=read_state(&source,&c)?;source.branch=branch;
         let structure=structure(&source,&original_branch,false,None,&c)?;let old_index_stamp=index_stamp(&source)?;let raw=source.raw_index()?;
         if index_stamp(&source)?!=old_index_stamp||hex(&h(&raw).0)!=q.snapshot_id{return Err(stale_conflict());}

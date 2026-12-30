@@ -41,6 +41,17 @@ pub(crate) fn preflight_audited_commit_msg(repo:pb::Repository,identity:[(u64,u6
     if repo.bare||repo.shallow||!repo.sequence.is_empty()||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||!repo.head_oid.is_empty()||repo.head_ref!="refs/heads/main"{return Ok(report(q,&repo,"unsupported_hook_profile",0,false));}
     linux::run(q,repo,identity,"refs/heads/main".into(),true,cancel)
 }
+// Presence-only capability: cannot execute a script, supply an interpreter,
+// authorize source ref publication, or weaken generic hook refusal.
+#[cfg(target_os="linux")]
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct AuditedHookPresence {dir:(u64,u64),leaf:[u64;9],digest:[u8;32]}
+#[cfg(target_os="linux")]
+impl AuditedHookPresence{
+    pub(crate) fn capture(repo:&pb::Repository,identity:[(u64,u64);3],cancel:&Cancel)->R<Self>{linux::capture_audited_presence(repo,identity,cancel).map_err(|_|stale())}
+    pub(crate) fn same(&self,repo:&pb::Repository,identity:[(u64,u64);3],cancel:&Cancel)->R<()>{if Self::capture(repo,identity,cancel)?!=*self{return Err(stale());}Ok(())}
+    pub(crate) fn binding(&self)->Vec<u8>{let mut b=b"gitdock/audited-hook-presence/v1\0".to_vec();b.extend(self.dir.0.to_be_bytes());b.extend(self.dir.1.to_be_bytes());for n in self.leaf{b.extend(n.to_be_bytes());}b.extend(self.digest);b}
+}
 #[cfg(target_os="linux")]
 mod linux{
     use super::*;
@@ -113,6 +124,19 @@ mod linux{
         seen.contains(&("core","repositoryformatversion"))&&seen.contains(&("core","bare"))&&(fmt!="sha256"||seen.contains(&("extensions","objectformat")))
     }
     fn present(d:&Dir,path:&str)->S<bool>{match d.symlink_metadata(path){Ok(_)=>Ok(true),Err(e)if e.kind()==ErrorKind::NotFound=>Ok(false),_=>Err("metadata_unverified")}}
+    pub(super) fn capture_audited_presence(repo:&pb::Repository,identity:[(u64,u64);3],cancel:&Cancel)->S<AuditedHookPresence>{
+        if *cancel.borrow()||repo.bare||repo.shallow||!repo.head_oid.is_empty()||repo.head_ref!="refs/heads/main"||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]{return Err("unsupported_hook_profile");}
+        let root=open_root(Path::new(&repo.root))?;let rm=root.dir_metadata().map_err(|_|"metadata_unverified")?;let dev=rm.dev();let mnt=dir_mount(&root)?;
+        if !check(&rm,dev)||id(&rm)!=identity[0]||Path::new(&repo.git_dir)!=Path::new(&repo.root).join(".git"){return Err("metadata_changed");}
+        let git=dir(&root,Path::new(".git"),dev,mnt)?;if id(&git.dir_metadata().map_err(|_|"metadata_unverified")?)!=identity[1]{return Err("metadata_changed");}
+        for (i,e) in git.entries().map_err(|_|"metadata_unverified")?.enumerate(){if i>=MAX||*cancel.borrow(){return Err("metadata_unverified");}let name=e.map_err(|_|"metadata_unverified")?.file_name();if name.as_encoded_bytes().eq_ignore_ascii_case(b"hooks")&&name!="hooks"{return Err("unsupported_hook_profile");}}
+        let h=dir(&git,Path::new("hooks"),dev,mnt)?;let hm=h.dir_metadata().map_err(|_|"metadata_unverified")?;let mut entries=h.entries().map_err(|_|"metadata_unverified")?;
+        if entries.next().ok_or("unsupported_hook_profile")?.map_err(|_|"metadata_unverified")?.file_name()!="commit-msg"||entries.next().is_some(){return Err("unsupported_hook_profile");}
+        let leaf=h.symlink_metadata("commit-msg").map_err(|_|"metadata_unverified")?;
+        if !check(&leaf,dev)||!leaf.is_file()||leaf.mode()&0o7777!=0o700||read(&h,Path::new("commit-msg"),dev,mnt,1024)?.as_deref()!=Some(AUDITED_COMMIT_MSG){return Err("unsupported_hook_profile");}
+        if stamp(&h.symlink_metadata("commit-msg").map_err(|_|"metadata_unverified")?)!=stamp(&leaf)||id(&git.symlink_metadata("hooks").map_err(|_|"metadata_unverified")?)!=id(&hm){return Err("metadata_changed");}
+        Ok(AuditedHookPresence{dir:id(&hm),leaf:stamp(&leaf),digest:Sha256::digest(AUDITED_COMMIT_MSG).into()})
+    }
     fn observe(repo:&pb::Repository,identity:[(u64,u64);3],head:&str,audited:bool,cancel:&Cancel)->S<(Fingerprint,u32,bool)>{
         let root=open_root(Path::new(&repo.root))?;
         let rm=root.dir_metadata().map_err(|_|"metadata_unverified")?;let dev=rm.dev();let mnt=dir_mount(&root)?;

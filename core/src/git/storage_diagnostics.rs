@@ -13,6 +13,52 @@ fn component(kind:K)->Result<&'static str>{
         K::ReceivePack=>"receive-pack",K::UploadArchive=>"upload-archive",K::Daemon=>"daemon",
         K::HttpBackend=>"http-backend",K::Shell=>"shell",K::Unspecified=>return Err(invalid())})
 }
+// Linux read-only procfs socket-table observation. Neither bind/connect nor
+// source query; only counts for the explicitly selected port are returned.
+fn socket_count(raw:&str,port:u16,addr_len:usize)->Option<u32>{
+    let mut lines=raw.lines();let head=lines.next()?.split_ascii_whitespace().collect::<Vec<_>>();
+    if head.len()<4||head[0]!="sl"||head[1]!="local_address"||!matches!(head[2],"rem_address"|"remote_address")||head[3]!="st"{return None;}
+    let mut count=0u32;
+    for line in lines{
+        let mut cols=line.split_ascii_whitespace();let slot=cols.next()?;
+        if !slot.ends_with(':'){return None;}
+        let local=cols.next()?;let _remote=cols.next()?;let state=cols.next()?;
+        let (addr,hex_port)=local.split_once(':')?;
+        if addr.len()!=addr_len||!addr.bytes().all(|x|x.is_ascii_hexdigit())||hex_port.len()!=4||!hex_port.bytes().all(|x|x.is_ascii_hexdigit())||state.len()!=2||!state.bytes().all(|x|x.is_ascii_hexdigit()){return None;}
+        if u16::from_str_radix(hex_port,16).ok()?==port&&state.eq_ignore_ascii_case("0A"){count=count.checked_add(1)?;}
+    }Some(count)
+}
+#[cfg(target_os="linux")]
+fn local_listeners(port:u16)->(Option<u32>,Option<u32>){
+    use std::io::Read;
+    fn read(path:&str,port:u16,len:usize)->Option<u32>{
+        const MAX:u64=1024*1024;
+        let mut bytes=Vec::new();std::fs::File::open(path).ok()?.take(MAX+1).read_to_end(&mut bytes).ok()?;
+        if bytes.len()as u64>MAX||!bytes.ends_with(b"\n"){return None;}
+        socket_count(std::str::from_utf8(&bytes).ok()?,port,len)
+    }
+    (read("/proc/net/tcp",port,8),read("/proc/net/tcp6",port,32))
+}
+#[cfg(not(target_os="linux"))]
+fn local_listeners(_port:u16)->(Option<u32>,Option<u32>){(None,None)}
+
+#[cfg(test)]
+mod listener_tests{
+    use super::socket_count;
+    #[test]
+    fn exact_port_and_listen_only_with_unknown_on_malformed_table(){
+        let header="  sl local_address rem_address st tx_queue
+";
+        let data=format!("{header} 0: 0100007F:24CA 00000000:0000 0A 0
+ 1: 00000000:24CA 00000000:0000 01 0
+ 2: 00000000:24CB 00000000:0000 0A 0
+");
+        assert_eq!(socket_count(&data,9418,8),Some(1));assert_eq!(socket_count(&data,9419,8),Some(1));assert_eq!(socket_count(&data,9420,8),Some(0));
+        assert_eq!(socket_count(&format!("{data}bad row
+"),9418,8),None);assert_eq!(socket_count("not a socket table
+",9418,8),None);
+    }
+}
 impl Git{
     pub async fn storage_static_info(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<StorageStaticInfo>{
         let files=snapshot(ctx,&q.tree_id,&cancel,None)?;
@@ -63,11 +109,15 @@ impl Git{
     pub async fn storage_capability(&self,ctx:&Context,q:&StorageCapabilityQuery,cancel:Cancel)->Result<StorageCapability>{
         super::config_overview::direct_context(ctx,&q.tree_id)?;
         let kind=K::try_from(q.kind).map_err(|_|invalid())?;let command=component(kind)?;
+        if q.listener_port>65535||(q.listener_port!=0&&kind!=K::Daemon){return Err(invalid());}
         let scratch=Self::private_git_cache(ctx,None)?;
         let raw=self.query(scratch.path(),&["--list-cmds=builtins,main"],&cancel).await?;
         let list=std::str::from_utf8(&raw).map_err(|_|failed())?;
         let command_present=list.split_ascii_whitespace().any(|name|name==command);
+        let (ipv4,ipv6)=if q.listener_port==0{(None,None)}else{local_listeners(q.listener_port as u16)};
+        if *cancel.borrow(){return Err(canceled());}
         super::config_overview::direct_context(ctx,&q.tree_id)?;
-        Ok(StorageCapability{tree_id:q.tree_id.clone(),kind:q.kind,command:command.into(),checked:true,command_present,history_collected:false,git_version:self.version.clone()})
+        Ok(StorageCapability{tree_id:q.tree_id.clone(),kind:q.kind,command:command.into(),checked:true,command_present,history_collected:false,git_version:self.version.clone(),
+            listener_port:q.listener_port,ipv4_observed:ipv4.is_some(),ipv6_observed:ipv6.is_some(),ipv4_listening:ipv4.unwrap_or(0),ipv6_listening:ipv6.unwrap_or(0)})
     }
 }

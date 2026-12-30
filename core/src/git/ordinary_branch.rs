@@ -72,14 +72,14 @@ pub(super) use linux::ignore_create::IgnoreCreatePlan;
 pub(super) struct IgnoreCreatePlan;
 impl Context{pub fn discard_ordinary_ignore_create(&mut self){self.ordinary_ignore_create=None;}}
 impl Git{
-    pub async fn ordinary_ignore_create_prepare(&self,ctx:&mut Context,q:crate::pb::OrdinaryIgnoreCreatePrepare,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryIgnoreCreatePlan>{
+    pub async fn ordinary_ignore_create_prepare(&self,ctx:&mut Context,q:crate::pb::OrdinaryIgnoreCreatePrepare,generation:u64,audited:bool,c:Cancel)->Result<crate::pb::OrdinaryIgnoreCreatePlan>{
         ctx.discard_ordinary_ignore_create();
-        #[cfg(target_os="linux")]{let p=Box::pin(linux::ignore_create::prepare(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_ignore_create=Some(Arc::new(p));Ok(report)}
-        #[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}
+        #[cfg(target_os="linux")]{let p=Box::pin(linux::ignore_create::prepare(self,ctx,q,generation,audited,c)).await?;let report=p.report.clone();ctx.ordinary_ignore_create=Some(Arc::new(p));Ok(report)}
+        #[cfg(not(target_os="linux"))]{let _=(q,generation,audited,c);Err(unsupported())}
     }
-    pub async fn ordinary_ignore_create_confirm(&self,ctx:&mut Context,q:crate::pb::OrdinaryIgnoreCreateConfirm,generation:u64,c:Cancel)->Result<crate::pb::OrdinaryIgnoreCreateResult>{
+    pub async fn ordinary_ignore_create_confirm(&self,ctx:&mut Context,q:crate::pb::OrdinaryIgnoreCreateConfirm,generation:u64,audited:bool,c:Cancel)->Result<crate::pb::OrdinaryIgnoreCreateResult>{
         let p=ctx.ordinary_ignore_create.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性忽略规则计划；不要重复执行"))?;
-        #[cfg(target_os="linux")]{Box::pin(linux::ignore_create::confirm(self,ctx,&p,q,generation,c)).await}
-        #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
+        #[cfg(target_os="linux")]{Box::pin(linux::ignore_create::confirm(self,ctx,&p,q,generation,audited,c)).await}
+        #[cfg(not(target_os="linux"))]{let _=(p,q,generation,audited,c);Err(unsupported())}
     }
 }

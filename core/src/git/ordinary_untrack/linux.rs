@@ -98,7 +98,7 @@ impl Native{
                 .env("GIT_ALLOW_PROTOCOL","").env("GIT_PROTOCOL_FROM_USER","0").env("GIT_NO_LAZY_FETCH","1")
                 .env("GIT_TERMINAL_PROMPT","0").env("GIT_OPTIONAL_LOCKS","0").env("LC_ALL","C")
                 .args(["--no-pager","--no-replace-objects","-c","core.autocrlf=false","-c","core.attributesFile=/dev/null","-c","core.excludesFile=/dev/null",
-                    "-c","core.fsmonitor=false","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.ignorecase=false"])
+                    "-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.ignorecase=false"])
                 .args(args).stdin(if input.is_some(){Stdio::piped()}else{Stdio::null()}).stdout(Stdio::piped()).stderr(Stdio::null());
             let (mut child,mut isolation)=process_isolation::spawn(cmd).await.map_err(|_|failed())?;
             let mut out=child.stdout.take().ok_or_else(failed)?;let mut stdin=child.stdin.take();
@@ -120,7 +120,7 @@ impl Native{
     }
 }
 #[derive(Clone)]
-struct Source{repo:Repository,identity:[Id;3],branch:String,head:String,path:Vec<u8>,path_str:String,format:String,oid_len:usize}
+struct Source{repo:Repository,identity:[Id;3],branch:String,head:String,path:Vec<u8>,path_str:String,format:String,oid_len:usize,audited_hook:Option<crate::enrollment_preflight::AuditedHookPresence>}
 impl Source{
     fn root(&self)->&Path{Path::new(&self.repo.root)}
     fn git(&self)->PathBuf{self.root().join(".git")}
@@ -171,7 +171,8 @@ impl Source{
             "MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer","rebase-merge","rebase-apply","modules","refs/replace","info/grafts","info/sparse-checkout","BISECT_LOG"]{
             match g.symlink_metadata(forbidden){Err(e) if e.kind()==ErrorKind::NotFound=>{},_=>return Err(denied())}
         }
-        if let Ok(_)=g.symlink_metadata("hooks"){
+        if let Some(hook)=&self.audited_hook{if !self.head.is_empty(){return Err(denied());}hook.same(&self.repo,self.identity,c)?;d.update(hook.binding());}
+        else if let Ok(_)=g.symlink_metadata("hooks"){
             let hooks=open_child(&g,Path::new("hooks"),dev,mnt)?;
             if hooks.entries().map_err(|_|stale())?.next().is_some(){return Err(denied());}
         }
@@ -359,7 +360,7 @@ impl Session{
         if path.len()>512||path.chars().any(char::is_control)||path.split('/').count()>16{return Err(denied());}
         let pre=crate::enrollment_preflight::preflight(EnrollmentPreflightQuery{tree_id:repo.tree_id.clone()},repo.clone(),identity,raw_head.into(),c)?;
         if !pre.structural_candidate||!pre.index_present{return Err(denied());}
-        Ok(Source{repo:repo.clone(),identity,branch:branch.into(),head:repo.head_oid.clone(),path:q.path_key.clone(),path_str:path.into(),format:repo.object_format.clone(),oid_len})
+        Ok(Source{repo:repo.clone(),identity,branch:branch.into(),head:repo.head_oid.clone(),path:q.path_key.clone(),path_str:path.into(),format:repo.object_format.clone(),oid_len,audited_hook:None})
     }
     fn candidate_repo(native:&Native,root:&Path,source:&Source,raw:&[u8],c:&Cancel)->Result<()>{
         native.init(root,&source.format,c)?;

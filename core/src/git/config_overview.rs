@@ -311,7 +311,7 @@ impl Git{
         if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(failure(ErrorCode::StaleContext,"源仓库身份已变化"));}
         crate::owned_remote::publication_recheck(self.exe.clone(),ctx.repo.root.clone(),q,cancel).await
     }
-    async fn ordinary_pack(&self,ctx:&Context,oid:&str,c:&Cancel)->Result<Vec<u8>>{
+    pub(super) async fn ordinary_pack(&self,ctx:&Context,oid:&str,c:&Cancel)->Result<Vec<u8>>{
         crate::owned_remote::LiveTarget::check_install(self.exe.clone()).await?;
         Box::pin(self.verify_staged_head(ctx,c)).await?;
         let view=self.private_object_view(ctx,c).await?;let args=["pack-objects".into(),"--stdout".into(),"--revs".into()];
@@ -320,7 +320,7 @@ impl Git{
         crate::owned_remote::LiveTarget::check_install(self.exe.clone()).await?;
         Box::pin(self.verify_staged_head(ctx,c)).await?;Ok(pack)
     }
-    async fn ordinary_source_profile(&self,ctx:&Context,tree:&str,remote:&str,workspace:&str,c:&Cancel)->Result<()>{
+    pub(super) async fn ordinary_source_profile(&self,ctx:&Context,tree:&str,remote:&str,workspace:&str,c:&Cancel)->Result<()>{
         crate::owned_remote::LiveTarget::check_install(self.exe.clone()).await?;
         direct_context(ctx,tree)?;
         if ctx.repo.bare||ctx.repo.shallow||ctx.head_ref_raw!="refs/heads/main"||ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(unsupported());}

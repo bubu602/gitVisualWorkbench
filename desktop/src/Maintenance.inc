@@ -324,14 +324,15 @@ QPushButton *maintenanceIdentityCopy(QTableWidget *table,int column,const QStrin
 }
 
 // GD-124: bounded scope and typed problem rows. Never label overall repo healthy.
-void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrity &data){
+void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrity &data,qint64 historicalTime){
     QDialog dialog(this);dialog.setWindowTitle(tr("仓库完整性（限定范围、只读）"));dialog.resize(960,550);
     auto *outer=column(&dialog,14);outer->setSpacing(8);outer->addWidget(label(tr("维护与诊断 / GD-124"),"section"));
+    if(historicalTime>0){auto *historical=label(tr("历史报告：%1（UTC）；仅原观察结果，不代表当前仓库。").arg(QDateTime::fromMSecsSinceEpoch(historicalTime,Qt::UTC).toString(Qt::ISODate)));historical->setObjectName("componentHistoricalIntegrity");outer->addWidget(historical);}
     auto *body=new QHBoxLayout;outer->addLayout(body,1);auto *left=new QWidget;left->setMinimumWidth(220);left->setMaximumWidth(280);body->addWidget(left,2);auto *l=column(left,8);l->setSpacing(8);
     l->addWidget(label(tr("检查范围")));l->addWidget(label(tr("当前直接对象库及已安全捕获的引用、暂存索引")));
     l->addWidget(label(tr("报告级别")));l->addWidget(label(tr("限定范围完整检查：不代表全部仓库健康")));
-    auto *reach=new QCheckBox(tr("验证可达性"));reach->setChecked(data.reachability());l->addWidget(reach);
-    auto *ignore=new QCheckBox(tr("忽略引用日志"));ignore->setChecked(data.ignore_reflogs());l->addWidget(ignore);
+    auto *reach=new QCheckBox(tr("验证可达性"));reach->setChecked(data.reachability());reach->setEnabled(historicalTime==0);l->addWidget(reach);
+    auto *ignore=new QCheckBox(tr("忽略引用日志"));ignore->setChecked(data.ignore_reflogs());ignore->setEnabled(historicalTime==0);l->addWidget(ignore);
     l->addWidget(label(tr("不检查间接、共享、浅克隆或部分克隆对象库。源对象、引用、日志及索引不写入；异常或超限不输出完整健康结论。")));l->addStretch();
     auto *right=new QWidget;body->addWidget(right,5);auto *r=column(right,8);r->setSpacing(8);
     auto *status=label(data.complete()?tr("本次限定范围检查已完成；非全仓库健康证明"):tr("检查未完成或发现异常；不可作为完整健康结论"));
@@ -363,9 +364,9 @@ void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrit
     auto *copy=maintenanceIdentityCopy(rows,2,tr("复制完整对象标识"),"maintenanceIntegrityCopyOid");tools->addWidget(copy);
     auto *raw=button(tr("已脱敏诊断输出"));r->addWidget(raw);auto *text=new QTextEdit;text->hide();text->setReadOnly(true);r->addWidget(text,1);
     connect(raw,&QPushButton::clicked,&dialog,[&]{QStringList lines;for(const auto &o:data.rows())lines<<type(o.kind())+" "+qs(o.object_type())+" "+qs(o.oid());text->setPlainText(lines.join("\n"));text->setVisible(!text->isVisible());});
-    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *refresh=button(tr("重新检查"));actions->addWidget(close);actions->addWidget(refresh);
+    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *refresh=button(tr("重新检查"));actions->addWidget(close);actions->addWidget(refresh);refresh->setEnabled(historicalTime==0);refresh->setVisible(historicalTime==0);
     connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(refresh,&QPushButton::clicked,&dialog,&QDialog::accept);
-    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==data.tree_id()&&pages_->currentWidget()==historyPage_){
+    if(dialog.exec()==QDialog::Accepted&&historicalTime==0&&hasRepo_&&!active_&&repo_.tree_id()==data.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request q;auto *v=q.mutable_maintenance_integrity();v->set_tree_id(data.tree_id());v->set_reachability(reach->isChecked());v->set_ignore_reflogs(ignore->isChecked());queue({Kind::MaintenanceIntegrity,std::move(q)});
     }
 }

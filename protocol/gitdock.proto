@@ -105,6 +105,9 @@ message Request {
     ControlledImportPrepare controlled_import_prepare = 365;
     ControlledImportConfirm controlled_import_confirm = 366;
     ControlledImportRecheck controlled_import_recheck = 367;
+    OrdinaryLocalPublishPrepare ordinary_local_publish_prepare = 640;
+    OrdinaryLocalPublishConfirm ordinary_local_publish_confirm = 641;
+    OrdinaryLocalPublishRecheck ordinary_local_publish_recheck = 642;
     OrdinaryTrackingPrepare ordinary_tracking_prepare = 335;
     OrdinaryTrackingConfirm ordinary_tracking_confirm = 336;
     OrdinaryTrackingRecheck ordinary_tracking_recheck = 337;
@@ -251,6 +254,7 @@ message Request {
     OrdinaryStagePublicationReviewQuery ordinary_stage_publication_review = 340;
     UnbornSharedRuleReviewQuery unborn_shared_rule_review = 565;
     UnbornStagePreviewQuery unborn_stage_preview = 525;
+    AuditedUnbornOperation audited_unborn_operation = 625;
     OrdinaryStagePublicationReviewQuery unborn_stage_review = 526;
     OrdinaryStagePublicationBackupQuery unborn_stage_backup = 527;
     OrdinaryStagePublicationConfirmQuery unborn_stage_confirm = 528;
@@ -545,6 +549,8 @@ message Response {
     OrdinaryRestoreStatus ordinary_restore_status = 348;
     ConnectionSecurity connection_security = 180;
     ControlledImportPublication controlled_import_publication = 368;
+    OrdinaryLocalPublishPlan ordinary_local_publish_plan = 643;
+    OrdinaryLocalPublishObservation ordinary_local_publish_observation = 644;
     OrdinaryTrackingPublication ordinary_tracking_publication = 338;
     LiveFetchPublication live_fetch_publication = 334;
     LiveFetchObservation live_fetch_observation = 322;
@@ -678,6 +684,7 @@ message Response {
     OrdinaryStagePublicationReview ordinary_stage_publication_review = 340;
     UnbornSharedRuleReview unborn_shared_rule_review = 565;
     UnbornStagePreview unborn_stage_preview = 525;
+    AuditedUnbornOperationResult audited_unborn_operation = 625;
     UnbornStageReview unborn_stage_review = 526;
     OrdinaryStagePublicationBackup unborn_stage_backup = 527;
     OrdinaryStagePublicationStatus unborn_stage_confirm = 528;
@@ -1674,10 +1681,14 @@ enum StorageComponentKind {
   STORAGE_COMPONENT_KIND_DAEMON = 6; STORAGE_COMPONENT_KIND_HTTP_BACKEND = 7;
   STORAGE_COMPONENT_KIND_SHELL = 8;
 }
-message StorageCapabilityQuery { string tree_id = 1; StorageComponentKind kind = 2; }
+message StorageCapabilityQuery { string tree_id = 1; StorageComponentKind kind = 2; uint32 listener_port = 3; }
 message StorageCapability {
   string tree_id = 1; StorageComponentKind kind = 2; string command = 3;
   bool checked = 4; bool command_present = 5; bool history_collected = 6; string git_version = 7;
+  // Explicitly selected local TCP port only. No process, addresses or
+  // service ownership are inferred from OS socket-table visibility.
+  uint32 listener_port = 8; bool ipv4_observed = 9; bool ipv6_observed = 10;
+  uint32 ipv4_listening = 11; uint32 ipv6_listening = 12;
 }
 
 // A bounded generated application-owned local transfer plan. No user path,
@@ -1838,7 +1849,25 @@ message MigrationCvsFile { string display_path = 1; uint64 added = 2; uint64 del
 message MigrationCvs { string tree_id = 1; string commit_oid = 2; bool command_present = 3; bool cvs_present = 4; bool stats_available = 5; repeated MigrationCvsFile files = 6; }
 enum MigrationToolKind { MIGRATION_TOOL_KIND_UNSPECIFIED = 0; MIGRATION_TOOL_KIND_CVS_SERVER = 1; MIGRATION_TOOL_KIND_FILTER_BRANCH = 2; MIGRATION_TOOL_KIND_GUI = 3; MIGRATION_TOOL_KIND_GITK = 4; MIGRATION_TOOL_KIND_CITOOL = 5; MIGRATION_TOOL_KIND_GITWEB = 6; }
 message MigrationToolQuery { string tree_id = 1; MigrationToolKind kind = 2; }
-message MigrationTool { string tree_id = 1; MigrationToolKind kind = 2; string command = 3; bool command_present = 4; bool path_executable_visible = 5; bool history_collected = 6; string git_version = 7; }
+message MigrationTool {
+  string tree_id = 1; MigrationToolKind kind = 2; string command = 3; bool command_present = 4;
+  bool path_executable_visible = 5; bool history_collected = 6; string git_version = 7;
+  // GD157 only: direct local config and bounded actual files-backend ref
+  // snapshot; not an active server, exposed module list or effective policy.
+  bool cvs_config_observed = 8;
+  MigrationCvsEnableState cvs_direct_enabled = 9;
+  MigrationCvsEnableState cvs_ext_enabled = 10;
+  MigrationCvsEnableState cvs_pserver_enabled = 11;
+  bool cvs_ref_mapping_observed = 12;
+  repeated Branch cvs_local_modules = 13;
+  uint32 cvs_include_count = 14;
+}
+enum MigrationCvsEnableState {
+  MIGRATION_CVS_ENABLE_STATE_UNKNOWN = 0;
+  MIGRATION_CVS_ENABLE_STATE_NOT_CONFIGURED = 1;
+  MIGRATION_CVS_ENABLE_STATE_ENABLED = 2;
+  MIGRATION_CVS_ENABLE_STATE_DISABLED = 3;
+}
 enum MigrationPortState { MIGRATION_PORT_STATE_UNKNOWN = 0; MIGRATION_PORT_STATE_AVAILABLE = 1; MIGRATION_PORT_STATE_OCCUPIED = 2; }
 message MigrationWebQuery { string tree_id = 1; uint32 port = 2; }
 message MigrationWeb { string tree_id = 1; uint32 port = 2; MigrationPortState port_state = 3; bool instaweb_present = 4; uint32 visible_server_candidates = 5; }
@@ -2296,6 +2325,14 @@ enum OrdinaryUntrackPhase { ORDINARY_UNTRACK_PHASE_REVIEWED = 0; ORDINARY_UNTRAC
 message OrdinaryUntrackStatus { string tree_id = 1; bytes plan_id = 2; OrdinaryUntrackPhase phase = 3; bool durable_backup_verified = 4; bool readback_verified = 5; bool working_file_retained = 6; bool index_only = 7; string message = 8; }
 
 // Narrow selected ordinary source; user separately approves enrolled local vault.
+// Strictly ref-only create on an already enrolled generated local receiver.
+// Candidate closure must already exist there; no ordinary object import/push.
+message OrdinaryLocalPublishPrepare { string tree_id = 1; string remote_name = 2; bool explicitly_review = 3; bool explicitly_approve_vault = 4; }
+message OrdinaryLocalPublishConfirm { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes plan_id = 4; bytes receipt_digest = 5; bytes challenge = 6; bool explicitly_confirmed = 7; }
+message OrdinaryLocalPublishRecheck { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes plan_id = 4; }
+message OrdinaryLocalPublishPlan { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes plan_id = 4; bytes receipt_digest = 5; bytes challenge = 6; string candidate_oid = 7; string target_ref = 8; bool receiver_absence_verified = 9; bool receiver_objects_already_verified = 10; bool source_index_verified = 11; bool durable_absence_backed_up = 12; }
+enum OrdinaryLocalPublishResult { ORDINARY_LOCAL_PUBLISH_RESULT_UNSPECIFIED = 0; ORDINARY_LOCAL_PUBLISH_RESULT_MATCH = 1; ORDINARY_LOCAL_PUBLISH_RESULT_CHANGED = 2; ORDINARY_LOCAL_PUBLISH_RESULT_ABSENT = 3; ORDINARY_LOCAL_PUBLISH_RESULT_UNKNOWN = 4; }
+message OrdinaryLocalPublishObservation { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes plan_id = 4; string candidate_oid = 5; string target_ref = 6; string actual_remote_oid = 7; int64 task_id = 8; int64 sequence = 9; OrdinaryLocalPublishResult state = 10; bool native_receiver_verified = 11; bool source_verified = 12; bool completed = 13; bool unknown = 14; bool source_write_performed = 15; bool network_used = 16; bool object_import_performed = 17; bool replay_performed = 18; }
 message OrdinaryTrackingPrepare { string tree_id = 1; string workspace_id = 2; string remote_name = 3; bytes challenge = 4; bool explicitly_review = 5; bool explicitly_approve_vault = 6; }
 message OrdinaryTrackingConfirm { string tree_id = 1; string workspace_id = 2; string remote_name = 3; bytes plan_id = 4; bytes receipt_digest = 5; bytes challenge = 6; bool explicitly_confirmed = 7; }
 message OrdinaryTrackingRecheck { string tree_id = 1; string workspace_id = 2; string remote_name = 3; bytes plan_id = 4; }
@@ -2323,6 +2360,44 @@ message OrdinaryFirstRecoverRequest { string tree_id=1; string vault_id=2; }
 // GD219 ordinary unborn new-file line selection. No source writes in
 // preview/review. Subsequent durable backup/confirm uses a separate session.
 message UnbornUnstagePreviewQuery { RawWorktreePrepareQuery selection=1; bool explicitly_read_staged_and_live=2; }
+// Explicit presence-only opt-in. Every phase carries this separate typed
+// route, never grants commit-msg execution or arbitrary hook authorization.
+message AuditedUnbornOperation {
+  bool explicitly_preserve_fixed_commit_msg = 1;
+  oneof action {
+    UnbornStagePreviewQuery stage_preview=2;
+    UnbornUnstagePreviewQuery unstage_preview=3;
+    OrdinaryStagePublicationReviewQuery stage_review=4;
+    OrdinaryStagePublicationReviewQuery unstage_review=5;
+    UnbornSharedRuleReviewQuery shared_rule_review=6;
+    OrdinaryStagePublicationBackupQuery stage_backup=7;
+    OrdinaryStagePublicationBackupQuery unstage_backup=8;
+    OrdinaryStagePublicationConfirmQuery stage_confirm=9;
+    OrdinaryStagePublicationConfirmQuery unstage_confirm=10;
+    OrdinaryStagePublicationStatusQuery stage_status=11;
+    OrdinaryStagePublicationStatusQuery unstage_status=12;
+    OrdinaryIgnoreCreatePrepare ignore_prepare=13;
+    OrdinaryIgnoreCreateConfirm ignore_confirm=14;
+  }
+}
+message AuditedUnbornOperationResult {
+  bool presence_only_profile=1;
+  oneof result {
+    UnbornStagePreview stage_preview=2;
+    UnbornStagePreview unstage_preview=3;
+    UnbornStageReview stage_review=4;
+    UnbornStageReview unstage_review=5;
+    UnbornSharedRuleReview shared_rule_review=6;
+    OrdinaryStagePublicationBackup stage_backup=7;
+    OrdinaryStagePublicationBackup unstage_backup=8;
+    OrdinaryStagePublicationStatus stage_confirm=9;
+    OrdinaryStagePublicationStatus unstage_confirm=10;
+    OrdinaryStagePublicationStatus stage_status=11;
+    OrdinaryStagePublicationStatus unstage_status=12;
+    OrdinaryIgnoreCreatePlan ignore_prepare=13;
+    OrdinaryIgnoreCreateResult ignore_confirm=14;
+  }
+}
 message UnbornStagePreviewQuery { RawWorktreePrepareQuery selection=1; bool explicitly_read_new_file=2; }
 message UnbornStagePreview { RawWorktreePrepareQuery selection=1; uint64 session_id=2; uint32 total_rows=3; repeated FilePreviewLine lines=4; bool index_present=5; bool empty_base=6; bool raw_only=7; bool execution_allowed=8; }
 message UnbornStageReview { OrdinaryStagePublicationReview review=1; repeated OrdinaryCandidateLine candidate_rows=2; uint32 result_lines=3; bool index_present=4; uint32 other_index_records_verified=5; bool empty_base=6; uint32 result_bytes=7; }

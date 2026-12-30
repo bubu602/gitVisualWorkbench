@@ -24,6 +24,8 @@ fn committed_links(raw:&[u8],oid_len:usize)->Result<(Vec<SubmoduleRecord>,u32)>{
 }
 impl Git{
     pub async fn submodule_list(&self,ctx:&Context,q:&SubmoduleListQuery,cancel:Cancel)->Result<SubmoduleList>{
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"父仓库物理身份改变，请重新打开"));}
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         // Sidebar query is pinned to the HEAD observed when opening the repo;
         // it does not silently follow a newly switched or moved reference.
@@ -35,6 +37,7 @@ impl Git{
         if code!=Some(0){return Err(failed());}
         let (entries,total)=committed_links(&raw,ctx.oid_len)?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"父仓库物理身份改变，请重新打开"));}
         Ok(SubmoduleList{tree_id:q.tree_id.clone(),oid:q.oid.clone(),entries,total,truncated:total>SUBMODULE_MAX as u32})
     }
     pub async fn file_history(&self,ctx:&Context,q:&FileHistoryQuery,cancel:Cancel)->Result<FileHistoryResults>{

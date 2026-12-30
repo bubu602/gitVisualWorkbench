@@ -20,7 +20,7 @@ fn literal_rule(name:&str)->Result<Vec<u8>>{
     if name.is_empty()||name.len()>80||!name.as_bytes()[0].is_ascii_alphanumeric()||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))||name.ends_with('.')||name.to_ascii_lowercase().ends_with(".lock"){return Err(denied());}
     Ok(format!("/{name}\n").into_bytes())
 }
-fn source(repo:&Repository,identity:[Id;3],head:&str,q:&crate::pb::RawWorktreePrepareQuery,shared:Option<&str>,c:&Cancel)->Result<Source>{
+fn source(repo:&Repository,identity:[Id;3],head:&str,q:&crate::pb::RawWorktreePrepareQuery,shared:Option<&str>,audited:bool,c:&Cancel)->Result<Source>{
     if q.tree_id!=repo.tree_id||repo.bare||repo.shallow||!repo.sequence.is_empty()||!repo.head_oid.is_empty()||!repo.branches.is_empty()||
         head!="refs/heads/main"||repo.head_ref!=head||!is_oid(&q.staged_snapshot_id,64){return Err(denied());}
     let path=std::str::from_utf8(&q.path_key).map_err(|_|denied())?;
@@ -29,9 +29,10 @@ fn source(repo:&Repository,identity:[Id;3],head:&str,q:&crate::pb::RawWorktreePr
         path.ends_with('.')||path.to_ascii_lowercase().ends_with(".lock"){return Err(denied());}
     if backup_manifest::validate_path(&q.path_key,Platform::Unix).is_err(){return Err(denied());}
     let oid_len=match repo.object_format.as_str(){"sha1"=>40,"sha256"=>64,_=>return Err(denied())};
-    let pre=crate::enrollment_preflight::preflight(EnrollmentPreflightQuery{tree_id:repo.tree_id.clone()},repo.clone(),identity,head.into(),c)?;
+    let audited_hook=if audited{Some(crate::enrollment_preflight::AuditedHookPresence::capture(repo,identity,c)?)}else{None};
+    let pre=if audited{crate::enrollment_preflight::preflight_audited_commit_msg(repo.clone(),identity,c)?}else{crate::enrollment_preflight::preflight(EnrollmentPreflightQuery{tree_id:repo.tree_id.clone()},repo.clone(),identity,head.into(),c)?};
     if !pre.structural_candidate{return Err(denied());}
-    let src=Source{repo:repo.clone(),identity,branch:"main".into(),head:String::new(),path:q.path_key.clone(),path_str:path.into(),format:repo.object_format.clone(),oid_len};
+    let src=Source{repo:repo.clone(),identity,branch:"main".into(),head:String::new(),path:q.path_key.clone(),path_str:path.into(),format:repo.object_format.clone(),oid_len,audited_hook};
     if src.unborn_index_identity()?.is_some()!=pre.index_present{return Err(stale());}
     Ok(src)
 }
@@ -116,8 +117,8 @@ impl UnbornRules{
 struct Observe{source:Source,_scratch:tempfile::TempDir,native:Native,structure:Key,raw:Vec<u8>,index_id:Option<Id>,records:Vec<Record>,
     attributes:AttributeAbsence,config:LocalConfigObservation,rules:UnbornRules,selected_oid:String,old:Vec<u8>,live:Vec<u8>,live_seal:ObservationSeal,live_mode:u32}
 impl Observe{
-    fn new(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,q:&crate::pb::RawWorktreePrepareQuery,removing:bool,shared:Option<&str>,c:&Cancel)->Result<Self>{
-        if PIN.len()!=64||removing&&shared.is_some(){return Err(denied());}let source=source(&repo,identity,&head,q,shared,c)?;
+    fn new(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,q:&crate::pb::RawWorktreePrepareQuery,removing:bool,shared:Option<&str>,audited:bool,c:&Cancel)->Result<Self>{
+        if PIN.len()!=64||removing&&shared.is_some(){return Err(denied());}let source=source(&repo,identity,&head,q,shared,audited,c)?;
         let temp=std::env::temp_dir().canonicalize().map_err(|_|denied())?;
         let mut builder=tempfile::Builder::new();builder.prefix("gitdock-unborn-selected-stage-").rand_bytes(16).permissions(fs::Permissions::from_mode(0o700));
         if temp.starts_with(source.root()){return Err(denied());}
@@ -172,34 +173,34 @@ impl Observe{
 }
 pub(in crate::git) struct UnbornPreviewPlan{
     selection:crate::pb::RawWorktreePrepareQuery,id:u64,started:Instant,identity:[Id;3],structure:Key,raw:Key,index_id:Option<Id>,
-    live:ObservationSeal,mode:u32,config:(u64,ObservationSeal),attributes:(u64,u64,Vec<ObservationSeal>),rules:Key,total:usize,removing:bool,selected_oid:String,selected_digest:Key,shared:Option<String>,
+    live:ObservationSeal,mode:u32,config:(u64,ObservationSeal),attributes:(u64,u64,Vec<ObservationSeal>),rules:Key,total:usize,removing:bool,selected_oid:String,selected_digest:Key,shared:Option<String>,audited:bool,
 }
 impl StageSession{
-    pub(in crate::git) fn unborn_preview(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,q:UnbornStagePreviewQuery,id:u64,removing:bool,c:Cancel)->Result<(UnbornStagePreview,UnbornPreviewPlan)>{
-        Self::unborn_preview_mode(repo,identity,head,exe,q,id,removing,None,c)
+    pub(in crate::git) fn unborn_preview(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,q:UnbornStagePreviewQuery,id:u64,removing:bool,audited:bool,c:Cancel)->Result<(UnbornStagePreview,UnbornPreviewPlan)>{
+        Self::unborn_preview_mode(repo,identity,head,exe,q,id,removing,None,audited,c)
     }
-    fn unborn_preview_mode(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,q:UnbornStagePreviewQuery,id:u64,removing:bool,shared:Option<String>,c:Cancel)->Result<(UnbornStagePreview,UnbornPreviewPlan)>{
+    fn unborn_preview_mode(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,q:UnbornStagePreviewQuery,id:u64,removing:bool,shared:Option<String>,audited:bool,c:Cancel)->Result<(UnbornStagePreview,UnbornPreviewPlan)>{
         if !q.explicitly_read_new_file||id==0{return Err(bad());}
         let selection=q.selection.as_ref().ok_or_else(bad)?;
-        let obs=Observe::new(repo,identity,head,exe,selection,removing,shared.as_deref(),&c)?;
+        let obs=Observe::new(repo,identity,head,exe,selection,removing,shared.as_deref(),audited,&c)?;
         let binding=stage_binding(selection,id);let(snap,_,_)=obs.snapshot(binding.clone(),&c)?;
         let page=snap.preview(&binding,0,ROWS).map_err(|_|denied())?;
         if page.total_edits==0||(removing&&page.total_edits<2)||page.total_edits>ROWS||page.next_offset!=page.total_edits||page.lines.iter().any(|r|r.id.side!=Side::Add){return Err(denied());}
         let lines=page.lines.into_iter().map(Git::display_row).collect();
         obs.recheck(&c)?;let total=page.total_edits;
         let plan=UnbornPreviewPlan{selection:selection.clone(),id,started:Instant::now(),identity,structure:obs.structure,raw:h(&obs.raw),index_id:obs.index_id,
-            live:obs.live_seal,mode:obs.live_mode,config:obs.config.seal(),attributes:obs.attributes.seal(),rules:obs.rules.key,total,removing,selected_oid:obs.selected_oid.clone(),selected_digest:h(&obs.old),shared};
+            live:obs.live_seal,mode:obs.live_mode,config:obs.config.seal(),attributes:obs.attributes.seal(),rules:obs.rules.key,total,removing,selected_oid:obs.selected_oid.clone(),selected_digest:h(&obs.old),shared,audited};
         Ok((UnbornStagePreview{selection:Some(selection.clone()),session_id:id,total_rows:total as u32,lines,index_present:plan.index_id.is_some(),empty_base:true,raw_only:true,execution_allowed:false},plan))
     }
-    pub(in crate::git) fn unborn_review(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,plan:Arc<UnbornPreviewPlan>,q:OrdinaryStagePublicationReviewQuery,removing:bool,c:Cancel)->Result<(UnbornStageReview,Self)>{
-        if plan.shared.is_some(){return Err(denied());}
+    pub(in crate::git) fn unborn_review(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,plan:Arc<UnbornPreviewPlan>,q:OrdinaryStagePublicationReviewQuery,removing:bool,audited:bool,c:Cancel)->Result<(UnbornStageReview,Self)>{
+        if plan.shared.is_some()||plan.audited!=audited{return Err(denied());}
         Self::unborn_review_mode(repo,identity,head,exe,plan,q,removing,c)
     }
     fn unborn_review_mode(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,plan:Arc<UnbornPreviewPlan>,q:OrdinaryStagePublicationReviewQuery,removing:bool,c:Cancel)->Result<(UnbornStageReview,Self)>{
         if plan.removing!=removing||removing&&plan.shared.is_some()||!q.explicitly_review_real_stage||plan.started.elapsed()>=WORKTREE_PREVIEW_TTL||identity!=plan.identity{return Err(stale());}
         let build=q.selection.as_ref().ok_or_else(bad)?;let selected=build.selection.as_ref().ok_or_else(bad)?;
         if selected!=&plan.selection||build.session_id!=plan.id||build.total_rows as usize!=plan.total||!build.confirm_private_candidate||build.selected.is_empty()||build.selected.len()>plan.total||(removing&&build.selected.len()==plan.total){return Err(bad());}
-        let obs=Observe::new(repo,identity,head,exe,selected,removing,plan.shared.as_deref(),&c)?;
+        let obs=Observe::new(repo,identity,head,exe,selected,removing,plan.shared.as_deref(),plan.audited,&c)?;
         if obs.structure!=plan.structure||h(&obs.raw)!=plan.raw||obs.index_id!=plan.index_id||obs.live_seal!=plan.live||obs.live_mode!=plan.mode||
             obs.config.seal()!=plan.config||obs.attributes.seal()!=plan.attributes||obs.rules.key!=plan.rules||obs.selected_oid!=plan.selected_oid||h(&obs.old)!=plan.selected_digest{return Err(stale());}
         if [&obs.live,&obs.old].iter().any(|v|v.windows(b"private key".len()).any(|w|w.eq_ignore_ascii_case(b"private key"))){return Err(denied());}
@@ -248,10 +249,10 @@ impl StageSession{
             attributes:obs.attributes,config:obs.config,started:Instant::now(),backup:None,attempt_record:None,new_loose,published_loose:None,object_may_exist:false,result_record:None,attempted:false,phase:Phase::Reviewed,readback:false,
             message:if removing{"未出生索引所选移除行候选已核验；未写入真实索引。".into()}else{"未出生新文件精确选行与空基底候选已核验；未写入真实索引。".into()},unborn_rules:Some(obs.rules),published_index_identity:None}))
     }
-    pub(in crate::git) fn unborn_shared_rule_review(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,q:UnbornSharedRuleReviewQuery,id:u64,c:Cancel)->Result<(UnbornSharedRuleReview,Self)>{
+    pub(in crate::git) fn unborn_shared_rule_review(repo:Repository,identity:[Id;3],head:String,exe:PathBuf,q:UnbornSharedRuleReviewQuery,id:u64,audited:bool,c:Cancel)->Result<(UnbornSharedRuleReview,Self)>{
         if !q.explicitly_read_shared_rule||!q.explicitly_review_new_blob||id==0{return Err(bad());}
         let exact=literal_rule(&q.literal_path)?;let selection=RawWorktreePrepareQuery{tree_id:q.tree_id.clone(),staged_snapshot_id:q.staged_snapshot_id.clone(),path_key:b".gitignore".to_vec()};
-        let (pre,plan)=Self::unborn_preview_mode(repo.clone(),identity,head.clone(),exe.clone(),UnbornStagePreviewQuery{selection:Some(selection.clone()),explicitly_read_new_file:true},id,false,Some(q.literal_path.clone()),c.clone())?;
+        let (pre,plan)=Self::unborn_preview_mode(repo.clone(),identity,head.clone(),exe.clone(),UnbornStagePreviewQuery{selection:Some(selection.clone()),explicitly_read_new_file:true},id,false,Some(q.literal_path.clone()),audited,c.clone())?;
         if pre.total_rows!=1||pre.lines.len()!=1||!pre.lines[0].added||pre.lines[0].truncated||pre.lines[0].kind()!=crate::pb::PreviewLineKind::PreviewText{return Err(denied());}
         let verified=OrdinaryStagePublicationReviewQuery{selection:Some(OrdinaryStageBuildQuery{selection:Some(selection),session_id:id,total_rows:1,selected:vec![StageEdit{hunk:pre.lines[0].hunk,added:true,ordinal:pre.lines[0].ordinal}],confirm_private_candidate:true,confirm_masked_rows:false}),explicitly_review_real_stage:true,explicitly_review_new_blob:true};
         let (candidate,session)=Self::unborn_review_mode(repo,identity,head,exe,Arc::new(plan),verified.clone(),false,c)?;

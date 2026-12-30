@@ -9,6 +9,7 @@ void MainWindow::openOrdinaryIgnoreCreate(){
     auto *pick=button(tr("选择实际根文件"));l->addWidget(pick);auto *rule=new QPlainTextEdit;rule->setObjectName("ordinaryIgnoreExactRule");rule->setReadOnly(true);rule->setMaximumHeight(75);l->addWidget(rule);
     auto *local=new QCheckBox(tr("本机排除规则（当前不支持）"));local->setEnabled(false);l->addWidget(local);
     auto *stage=new QCheckBox(tr("保存后暂存（须另行复核；此操作不暂存）"));stage->setObjectName("ordinaryIgnoreStageBlocked");stage->setEnabled(false);l->addWidget(stage);
+    auto *retainHook=new QCheckBox(tr("仅保留精确已审计 commit-msg 钩子（不执行；拒绝任意其他钩子）"));retainHook->setObjectName("ordinaryIgnoreAuditedHookConsent");l->addWidget(retainHook);
     auto *vault=new QLineEdit;vault->setObjectName("ordinaryIgnoreVault");vault->setReadOnly(true);l->addWidget(vault);
     auto *choose=button(tr("选择仓库外现有空 0700 私有备份目录"));l->addWidget(choose);
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *review=buttons->addButton(tr("备份并独立预演"),QDialogButtonBox::ActionRole);review->setObjectName("ordinaryIgnorePrepare");review->setEnabled(false);buttons->button(QDialogButtonBox::Cancel)->setDefault(true);l->addWidget(buttons);
@@ -17,7 +18,7 @@ void MainWindow::openOrdinaryIgnoreCreate(){
     connect(choose,&QPushButton::clicked,&d,[&]{const auto selected=QFileDialog::getExistingDirectory(&d,tr("选择仓库外现有空 0700 私有目录"));if(!selected.isEmpty()){vault->setText(selected);review->setEnabled(valid());}});
     connect(review,&QPushButton::clicked,&d,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     if(d.exec()!=QDialog::Accepted||!valid()||!hasRepo_||active_||gen!=generation_||tree!=repo_.tree_id())return;
-    gitdock::v1::Request r;auto *q=r.mutable_ordinary_ignore_create_prepare();q->set_tree_id(tree);q->set_literal_path(utf8(path->text()));q->set_vault_path(utf8(vault->text()));q->set_explicitly_approve_vault(true);q->set_missing_shared_only(true);queue({Kind::OrdinaryIgnoreCreatePrepare,std::move(r)});
+    ordinaryIgnoreAuditedHook_=retainHook->isChecked();gitdock::v1::Request r;auto *q=r.mutable_ordinary_ignore_create_prepare();q->set_tree_id(tree);q->set_literal_path(utf8(path->text()));q->set_vault_path(utf8(vault->text()));q->set_explicitly_approve_vault(true);q->set_missing_shared_only(true);queue({Kind::OrdinaryIgnoreCreatePrepare,std::move(r)});
 }
 void MainWindow::showOrdinaryIgnoreCreatePlan(const gitdock::v1::OrdinaryIgnoreCreatePrepare &q,const gitdock::v1::OrdinaryIgnoreCreatePlan &v){
     if(!v.has_query()||v.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||!repo_.head_oid().empty()||v.plan_id().size()!=32||v.receipt_digest().size()!=32||v.challenge().size()!=32||v.backup_digest().size()!=32||!v.independent_absence_restore()||!v.private_match_verified()||!v.index_unchanged()||v.exact_rule()!="/"+q.literal_path()+"\n"){offline(tr("共享规则预演不一致，不要重试"));return;}

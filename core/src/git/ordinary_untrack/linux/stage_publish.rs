@@ -49,6 +49,7 @@ fn native_hash(n:&Native,repo:&Path,bytes:&[u8],c:&Cancel)->Result<String>{
     line(&n.run(repo,&["hash-object","--no-filters","--stdin"],Some(bytes),c)?)
 }
 impl StageSession{
+    pub(in crate::git) fn is_audited_hook_stage(&self)->bool{self.source.audited_hook.is_some()}
     pub(in crate::git) fn is_unborn_removal(&self)->bool{self.source.head.is_empty()&&!self.original.selected_oid.is_empty()}
 
     pub(in crate::git) fn review(repo:Repository,identity:[Id;3],raw_head:String,exe:PathBuf,

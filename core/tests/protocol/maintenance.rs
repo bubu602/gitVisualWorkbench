@@ -363,10 +363,10 @@ fn storage_static_and_component_diagnostics_both_formats(){
         let text=String::from_utf8(actual.stdout).unwrap();
         for (kind,name) in [(K::FetchPack,"fetch-pack"),(K::SendPack,"send-pack"),(K::UploadPack,"upload-pack"),(K::ReceivePack,"receive-pack"),
             (K::UploadArchive,"upload-archive"),(K::Daemon,"daemon"),(K::HttpBackend,"http-backend"),(K::Shell,"shell")]{
-            let Reply::StorageCapability(v)=c.call(Action::StorageCapability(StorageCapabilityQuery{tree_id:repo.tree_id.clone(),kind:kind as i32}))else{panic!("capability")};
+            let Reply::StorageCapability(v)=c.call(Action::StorageCapability(StorageCapabilityQuery{tree_id:repo.tree_id.clone(),kind:kind as i32,listener_port:0}))else{panic!("capability")};
             assert!(v.checked&&!v.history_collected&&v.command==name&&v.command_present==text.split_ascii_whitespace().any(|s|s==name));
         }
-        assert!(matches!(c.call(Action::StorageCapability(StorageCapabilityQuery{tree_id:repo.tree_id.clone(),kind:99})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::StorageCapability(StorageCapabilityQuery{tree_id:repo.tree_id.clone(),kind:99,listener_port:0})),Reply::Failure(_)));
         assert_eq!(before,snapshot(dir));
     }
 }
@@ -751,5 +751,28 @@ fn flow15_shared_repository_maintenance_and_redacted_diagnostics_both_formats(){
         assert!(matches!(c.call(task()),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         assert!(matches!(c.call(Action::MaintenanceGcPlan(MaintenanceSpaceQuery{tree_id:other.tree_id})),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
         assert_eq!(all(),initial);
+    }
+}
+
+
+// A native fixture opens only its own inert local listening socket. The app
+// must not bind, connect, launch a daemon or expose endpoint/process details.
+#[test]
+fn storage_daemon_selected_local_listener_observation_never_connects(){
+    use gitdock_core::pb::{StorageCapabilityQuery,StorageComponentKind as K};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);
+        let listener=std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();listener.set_nonblocking(true).unwrap();
+        let port=listener.local_addr().unwrap().port()as u32;
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};let before=snapshot(dir);
+        let q=|kind:K,listener_port:u32|Action::StorageCapability(StorageCapabilityQuery{tree_id:repo.tree_id.clone(),kind:kind as i32,listener_port});
+        let Reply::StorageCapability(v)=c.call(q(K::Daemon,port))else{panic!("listener observation")};
+        assert_eq!(v.listener_port,port);assert!(!v.history_collected);assert_eq!(v.command,"daemon");
+        #[cfg(target_os="linux")]{assert!(v.ipv4_observed);assert!(v.ipv4_listening>=1);}
+        #[cfg(not(target_os="linux"))]{assert!(!v.ipv4_observed&&!v.ipv6_observed);assert_eq!((v.ipv4_listening,v.ipv6_listening),(0,0));}
+        assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        assert!(matches!(c.call(q(K::Daemon,65536)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert!(matches!(c.call(q(K::HttpBackend,port)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        assert_unchanged(&before,dir);c.close_cleanly();
     }
 }

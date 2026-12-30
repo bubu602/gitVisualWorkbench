@@ -44,7 +44,15 @@ fn internal_component_catalog_direct_config_and_literal_preview_both_formats(){
         assert!(matches!(c.call(Action::ComponentDiagnostic(make(200))),Reply::Failure(_)));
         git(root,&["symbolic-ref","HEAD","refs/heads/main"]);
         let q=make(201);let moved=root.join(".git-away");std::fs::rename(root.join(".git"),&moved).unwrap();
+        assert!(matches!(c.call(Action::ComponentDiagnostic(q.clone())),Reply::Failure(_)));
+        // Canonical path and matching HEAD bytes alone cannot prove this is
+        // the original opened repository. A replacement metadata directory
+        // at the identical path must not unlock retained component navigation.
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::copy(moved.join("HEAD"),root.join(".git/HEAD")).unwrap();
         assert!(matches!(c.call(Action::ComponentDiagnostic(q)),Reply::Failure(_)));
+        std::fs::remove_file(root.join(".git/HEAD")).unwrap();
+        std::fs::remove_dir(root.join(".git")).unwrap();
         std::fs::rename(&moved,root.join(".git")).unwrap();
     }
 }

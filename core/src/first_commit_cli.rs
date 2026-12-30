@@ -1194,7 +1194,7 @@ impl<'a> PreparedUnbornStage<'a>{
         lease.verify()?;let g=root.join(".git");absent(&g.join("HEAD.lock"))?;absent(&g.join("refs/heads/main.lock"))?;
         let mut cmd=Command::new(exe);cmd.env_clear().env("HOME",root).env("LC_ALL","C").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null")
             .env("GIT_TERMINAL_PROMPT","0").env("GIT_ALLOW_PROTOCOL","").current_dir(root)
-            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","update-ref","--stdin"])
+            .args(["--no-pager","-c","maintenance.auto=false","-c","gc.auto=0","-c","core.logAllRefUpdates=false","-c","core.hooksPath=/dev/null","update-ref","--stdin"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let(child,isolation)=process_isolation::spawn(cmd).await.map_err(|_|Error::Unverified)?;
         let mut tx=Self{root:root.into(),before,lease,child,isolation,locks:None};

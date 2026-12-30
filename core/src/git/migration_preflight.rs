@@ -4,7 +4,7 @@
 use super::*;
 use crate::pb::{MigrationBridgeQuery,MigrationBridge,MigrationBridgeKind as B,MigrationSourceKind as S,
     MigrationCvsQuery,MigrationCvs,MigrationCvsFile,MigrationToolQuery,MigrationTool,MigrationToolKind as T,
-    MigrationWebQuery,MigrationWeb,MigrationPortState as P};
+    MigrationWebQuery,MigrationWeb,MigrationPortState as P,MigrationCvsEnableState as E};
 use std::collections::BTreeMap;
 
 fn visible_executable(name:&str)->bool{
@@ -80,9 +80,62 @@ impl Git{
         let kind=T::try_from(q.kind).map_err(|_|invalid())?;
         let name=match kind{T::CvsServer=>"cvsserver",T::FilterBranch=>"filter-branch",T::Gui=>"gui",T::Gitk=>"gitk",T::Citool=>"citool",T::Gitweb=>"gitweb",T::Unspecified=>return Err(invalid())};
         let text=self.migration_commands(ctx,&q.tree_id,&cancel).await?;
-        Ok(MigrationTool{tree_id:q.tree_id.clone(),kind:q.kind,command:name.into(),command_present:text.split_ascii_whitespace().any(|v|v==name),
+        let mut result=MigrationTool{tree_id:q.tree_id.clone(),kind:q.kind,command:name.into(),command_present:text.split_ascii_whitespace().any(|v|v==name),
             path_executable_visible:visible_executable(if matches!(kind,T::Gitk|T::Gitweb){name}else{match name{"cvsserver"=>"git-cvsserver","filter-branch"=>"git-filter-branch","gui"=>"git-gui","citool"=>"git-citool",_=>return Err(invalid())}}),
-            history_collected:false,git_version:self.version.clone()})
+            history_collected:false,git_version:self.version.clone(),..Default::default()};
+        if kind==T::CvsServer{
+            // Direct local Git config only, never read a service config or
+            // expose arbitrary gitcvs values, database credentials or paths.
+            // git-cvsserver documents one branch per CVS module. Ref capture
+            // uses the existing bounded nofollow/same-volume files backend.
+            // Both observations must survive a second exact read; failures
+            // remain unknown, not disabled/not-configured.
+            let local=crate::pb::LocalConfigQuery{tree_id:q.tree_id.clone()};
+            if let Ok(raw)=Box::pin(self.direct_config_records(ctx,&local,&cancel)).await{
+                if let Ok(records)=super::config_overview::records(&raw){
+                    let enabled=|key:&[u8]|{
+                        let mut found=records.iter().filter(|(k,_)|*k==key);
+                        let Some((_,v))=found.next()else{return E::NotConfigured;};
+                        if found.next().is_some(){return E::Unknown;}
+                        if [b"true".as_slice(),b"yes",b"on",b"1"].iter().any(|x|v.eq_ignore_ascii_case(x)){E::Enabled}
+                        else if [b"false".as_slice(),b"no",b"off",b"0"].iter().any(|x|v.eq_ignore_ascii_case(x)){E::Disabled}else{E::Unknown}
+                    };
+                    let direct=enabled(b"gitcvs.enabled");let ext=enabled(b"gitcvs.ext.enabled");let pserver=enabled(b"gitcvs.pserver.enabled");
+                    let includes=records.iter().filter(|(k,_)|*k==b"include.path"||k.starts_with(b"includeif.")&&k.ends_with(b".path")).count() as u32;
+                    // An included/worktree configuration is not interpreted
+                    // against a source repo. Local rows only for a direct
+                    // supported layout and no external/ambiguous ref config.
+                    let supported=includes==0&&!records.iter().any(|(k,v)|
+                        matches!(*k,b"extensions.worktreeconfig"|b"core.worktree")||*k==b"extensions.refstorage"&&*v!=b"files");
+                    if supported {
+                        if let Ok((root,_))=super::commit_note::paths(ctx,&q.tree_id){
+                            if let Ok(snapshot)=super::ref_diagnostics::capture(&root,&cancel){
+                                if let Ok(refs)=super::ref_diagnostics::refs(&snapshot,ctx.oid_len){
+                                    let mut modules=Vec::new();let mut complete=true;
+                                    for (name,r) in refs{
+                                        let Some(module)=name.strip_prefix("refs/heads/")else{continue;};
+                                        if module.is_empty()||module.len()>240||module.chars().any(char::is_control)||
+                                            r.state!="direct"||!is_oid(&r.oid,ctx.oid_len)||super::commit_note::sensitive_note(module)||modules.len()>=100{
+                                            complete=false;break;
+                                        }
+                                        modules.push(crate::pb::Branch{name,oid:r.oid});
+                                    }
+                                    if complete&&super::commit_note::paths(ctx,&q.tree_id).and_then(|(again,_)|super::ref_diagnostics::capture(&again,&cancel)).is_ok_and(|again|again==snapshot){
+                                        result.cvs_local_modules=modules;result.cvs_ref_mapping_observed=true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if Box::pin(self.direct_config_records(ctx,&local,&cancel)).await.is_ok_and(|again|again==raw){
+                        result.cvs_config_observed=true;result.cvs_direct_enabled=direct as i32;
+                        result.cvs_ext_enabled=ext as i32;result.cvs_pserver_enabled=pserver as i32;result.cvs_include_count=includes;
+                    }else{result.cvs_local_modules.clear();result.cvs_ref_mapping_observed=false;}
+                }
+            }
+            if *cancel.borrow(){return Err(canceled());}
+        }
+        Ok(result)
     }
     pub async fn migration_web(&self,ctx:&Context,q:&MigrationWebQuery,cancel:Cancel)->Result<MigrationWeb>{
         let port:u16=q.port.try_into().map_err(|_|invalid())?;if port==0{return Err(invalid());}

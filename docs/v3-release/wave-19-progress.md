@@ -15,3 +15,7 @@ On exact wave19 source `c1e490cff62271de0575f380bfcb357067999c7f3eaaed86a139386d
 Ledger after those results: 381/705 partial, 16 fixture-only, 308 unimplemented, 11/15 partial flows. CI58 macOS cancelled without a runner/steps; Windows native desktop build continued and requires result. Separate unsigned Windows/macOS pilot push entrypoints preserve independent review and do not self-authorize any pins or signing.
 
 The same exact normal pinned product also passed actual FLOW05 2/2 (66.58s, real numeric batch 800 and four-step rebase with later-conflict refusal) and FLOW11 1/1 (10.15s, actual source merge candidate and published-merge revert boundary) in both formats, with explicitly external fixture actors for destructive merge/rebase/revert execution. All six exact native cases passed. This does not imply application-owned general merge/rebase/revert mutation. Ledger now 385 partial, 15 fixture-only, 305 unimplemented A/B/C; 13/15 partial flows, with FLOW02/03 composed source fixtures still awaiting native runtime.
+
+## Subsequent CI58 Windows compile result
+
+CI58 Windows job 163048227915 reached desktop compilation after the scoped /bigobj fix. The remaining actual error is `C1061: compiler limit: blocks nested too deeply` at `desktop/src/MainWindow.cpp(2372,13)`, not the former generated protocol C1128. This is a separate source dispatch depth issue; Windows desktop, package and installed acceptance still failed. macOS was canceled before any runner steps. CI59 continues independently while the dispatch source is corrected.

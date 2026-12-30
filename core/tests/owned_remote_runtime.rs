@@ -311,6 +311,88 @@ mod linux {
         }
     }
     #[test]
+    fn ordinary_local_create_only_existing_receiver_closure_dual_format_no_replay(){
+        let exe=exe();if !pin_matches(&exe){return;}
+        fn seal(root:&Path,excluded:&[PathBuf])->Vec<(PathBuf,Vec<u8>)>{
+            fn walk(root:&Path,p:&Path,excluded:&[PathBuf],out:&mut Vec<(PathBuf,Vec<u8>)>){for e in fs::read_dir(p).unwrap(){let p=e.unwrap().path();let rel=p.strip_prefix(root).unwrap().to_owned();if excluded.contains(&rel){continue;}let m=fs::symlink_metadata(&p).unwrap();assert!(!m.file_type().is_symlink());if m.is_dir(){walk(root,&p,excluded,out);}else if m.is_file(){out.push((rel,fs::read(&p).unwrap()));}else{panic!("fixture entry");}}}let mut out=vec![];walk(root,root,excluded,&mut out);out.sort_by(|a,b|a.0.cmp(&b.0));out
+        }
+        use pb::OrdinaryLocalPublishResult as R;
+        for format in ["sha1","sha256"]{
+            let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare(format))else{panic!("enrolled generated receiver")};let fixture=Fixture::new(&base);
+            assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
+            let receiver=fixture.receiver();let enrolled_source=seal(&fixture.source(),&[]);let source=tempfile::tempdir().unwrap();let dir=source.path();
+            git(&exe,dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);git(&exe,dir,&["config","core.logAllRefUpdates","false"]);
+            let mut pack=Command::new(&exe).current_dir(&receiver).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["pack-objects","--stdout","--revs"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();pack.stdin.take().unwrap().write_all(format!("{}\n",base.candidate_oid).as_bytes()).unwrap();let out=pack.wait_with_output().unwrap();assert!(out.status.success());
+            let mut index=Command::new(&exe).current_dir(dir).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["index-pack","--stdin","--strict"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();index.stdin.take().unwrap().write_all(&out.stdout).unwrap();assert!(index.wait().unwrap().success());
+            git(&exe,dir,&["update-ref","refs/heads/main",&base.candidate_oid]);git(&exe,dir,&["reset","--hard","HEAD"]);git(&exe,dir,&["remote","add","origin",&format!("file://{}",receiver.display())]);fs::write(dir.join("draft.txt"),b"local unsent worktree bytes\n").unwrap();
+            let local_before=seal(dir,&[]);let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("normal ordinary source")};
+            let review=pb::OrdinaryLocalPublishPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true};
+            let mut no=review.clone();no.explicitly_approve_vault=false;assert!(matches!(c.call(4,Action::OrdinaryLocalPublishPrepare(no)),Reply::Failure(_)));
+            let present=seal(&receiver,&[]);assert!(matches!(c.call(4,Action::OrdinaryLocalPublishPrepare(review.clone())),Reply::Failure(_)));assert_eq!(seal(&receiver,&[]),present);assert_eq!(seal(dir,&[]),local_before);
+            // External fixture actor removes the generated receiver main, but
+            // the immutable candidate closure remains there. This is not a
+            // general first-object upload or ordinary user remote deletion.
+            git(&exe,&receiver,&["update-ref","-d","refs/heads/main",&base.candidate_oid]);assert!(fixture.tip().is_none());
+            let allowed=[PathBuf::from("refs/heads/main")];let remote_other=seal(&receiver,&allowed);
+            let prepare=|c:&mut Client|{
+                let r=c.call(5,Action::OrdinaryLocalPublishPrepare(review.clone()));let Reply::OrdinaryLocalPublishPlan(p)=r else{panic!("actual narrow local create review: {r:?}")};
+                assert!(p.receiver_absence_verified&&p.receiver_objects_already_verified&&p.source_index_verified&&p.durable_absence_backed_up);
+                assert_eq!(p.target_ref,"refs/heads/main");assert_eq!(p.candidate_oid,base.candidate_oid);assert_eq!(p.challenge.len(),32);
+                p
+            };
+            let confirm=|p:&pb::OrdinaryLocalPublishPlan,v|pb::OrdinaryLocalPublishConfirm{tree_id:p.tree_id.clone(),remote_name:p.remote_name.clone(),workspace_id:p.workspace_id.clone(),plan_id:p.plan_id.clone(),receipt_digest:p.receipt_digest.clone(),challenge:p.challenge.clone(),explicitly_confirmed:v};
+            let p=prepare(&mut c);let before=seal(&receiver,&[]);assert!(matches!(c.call(6,Action::OrdinaryLocalPublishConfirm(confirm(&p,false))),Reply::Failure(_)));assert!(matches!(c.call(6,Action::OrdinaryLocalPublishConfirm(confirm(&p,true))),Reply::Failure(_)));assert_eq!(seal(&receiver,&[]),before);
+            let p=prepare(&mut c);let prior=c.1;assert!(matches!(c.call(6,Action::Cancel(pb::Cancel{target_request_id:prior})),Reply::Cancel(v) if v.accepted));assert!(matches!(c.call(6,Action::OrdinaryLocalPublishConfirm(confirm(&p,true))),Reply::Failure(_)));
+            let p=prepare(&mut c);let old_config=fs::read(dir.join(".git/config")).unwrap();git(&exe,dir,&["config","user.name","External fixture change"]);let changed=seal(dir,&[]);
+            assert!(matches!(c.call(6,Action::OrdinaryLocalPublishConfirm(confirm(&p,true))),Reply::Failure(_)));assert_eq!(seal(dir,&[]),changed);assert_eq!(seal(&receiver,&[]),before);fs::write(dir.join(".git/config"),&old_config).unwrap();
+            let p=prepare(&mut c);let old_index=fs::read(dir.join(".git/index")).unwrap();
+            // Change the actual external actor's index membership without
+            // writing any new object: reuse the already verified HEAD blob
+            // at a distinct index-only path. Do not stage live draft bytes.
+            let existing=String::from_utf8(git(&exe,dir,&["rev-parse","HEAD:draft.txt"])).unwrap().trim().to_owned();
+            assert_eq!(git(&exe,dir,&["cat-file","-t",&existing]),b"blob\n");
+            let except_index=[PathBuf::from(".git/index")];let old_other=seal(dir,&except_index);
+            git(&exe,dir,&["update-index","--add","--cacheinfo",&format!("100644,{existing},fixture-index-only.txt")]);
+            assert_ne!(fs::read(dir.join(".git/index")).unwrap(),old_index);
+            assert_eq!(git(&exe,dir,&["ls-files","--stage","--","fixture-index-only.txt"]),format!("100644 {existing} 0\tfixture-index-only.txt\n").as_bytes());
+            assert_eq!(seal(dir,&except_index),old_other);let changed=seal(dir,&[]);
+            assert!(matches!(c.call(6,Action::OrdinaryLocalPublishConfirm(confirm(&p,true))),Reply::Failure(_)));assert_eq!(seal(dir,&[]),changed);assert_eq!(seal(&receiver,&[]),before);
+            fs::write(dir.join(".git/index"),&old_index).unwrap();assert_eq!(fs::read(dir.join(".git/index")).unwrap(),old_index);assert_eq!(seal(dir,&[]),local_before);
+            let p=prepare(&mut c);git(&exe,&receiver,&["update-ref","refs/heads/main",&base.candidate_oid]);let present=seal(&receiver,&[]);
+            assert!(matches!(c.call(6,Action::OrdinaryLocalPublishConfirm(confirm(&p,true))),Reply::Failure(_)));assert_eq!(seal(&receiver,&[]),present);git(&exe,&receiver,&["update-ref","-d","refs/heads/main",&base.candidate_oid]);assert_eq!(seal(&receiver,&allowed),remote_other);
+            assert_eq!(seal(dir,&[]),local_before);
+            // An actual different ordinary source commit exists only locally.
+            // This lane cannot import it into the controlled receiver.
+            let tree=String::from_utf8(git(&exe,dir,&["rev-parse",&format!("{}^{{tree}}",base.candidate_oid)])).unwrap().trim().to_owned();
+            let local_only=String::from_utf8(git(&exe,dir,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit-tree",&tree,"-p",&base.candidate_oid,"-m","local-only candidate"])).unwrap().trim().to_owned();
+            git(&exe,dir,&["update-ref","refs/heads/main",&local_only,&base.candidate_oid]);let Reply::Repository(reopened)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("local-only HEAD")};assert_eq!(reopened.tree_id,repo.tree_id);
+            let before_missing=seal(dir,&[]);assert!(matches!(c.call(4,Action::OrdinaryLocalPublishPrepare(review.clone())),Reply::Failure(_)));assert_eq!(seal(dir,&[]),before_missing);assert_eq!(seal(&receiver,&allowed),remote_other);assert!(fixture.tip().is_none());
+            git(&exe,dir,&["update-ref","refs/heads/main",&base.candidate_oid,&local_only]);
+            let Reply::Repository(reopened)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("original HEAD reopen")};assert_eq!(reopened.tree_id,repo.tree_id);
+            let local_before=seal(dir,&[]);
+            let p=prepare(&mut c);let command=confirm(&p,true);let query=|repo:&pb::Repository|pb::OrdinaryLocalPublishRecheck{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),workspace_id:p.workspace_id.clone(),plan_id:p.plan_id.clone()};
+            if format=="sha1"{
+                // Lose the actual terminal response only after the new fixed
+                // reference appears. Reopening can verify outcome, never send.
+                c.send(6,Action::OrdinaryLocalPublishConfirm(command.clone()));let until=Instant::now()+Duration::from_secs(120);
+                while fixture.tip().as_deref()!=Some(base.candidate_oid.as_str()){assert!(Instant::now()<until,"receiver ref publication missing");std::thread::sleep(Duration::from_millis(5));}
+                c.lose();
+            }else{
+                let r=c.call(6,Action::OrdinaryLocalPublishConfirm(command.clone()));let Reply::OrdinaryLocalPublishObservation(v)=r else{panic!("actual create: {r:?}")};assert!(v.completed&&v.source_verified&&v.native_receiver_verified&&!v.object_import_performed);assert_eq!(v.state,R::Match as i32);c.finish();
+            }
+            assert_eq!(seal(dir,&[]),local_before);assert_eq!(seal(&receiver,&allowed),remote_other);assert_eq!(fixture.tip().as_deref(),Some(base.candidate_oid.as_str()));
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary reopen")};
+            assert!(matches!(c.call(4,Action::OrdinaryLocalPublishConfirm(command)),Reply::Failure(_)));
+            let Reply::OrdinaryLocalPublishObservation(v)=c.call(5,Action::OrdinaryLocalPublishRecheck(query(&repo)))else{panic!("native actual lost-response recheck")};
+            assert!(v.completed&&v.source_verified&&v.native_receiver_verified&&!v.unknown&&!v.source_write_performed&&!v.network_used&&!v.object_import_performed&&!v.replay_performed);assert_eq!(v.state,R::Match as i32);assert_eq!(v.actual_remote_oid,base.candidate_oid);
+            let r=fs::metadata(receiver.join("refs/heads/main")).unwrap();let exact=(r.dev(),r.ino(),r.mtime(),r.mtime_nsec());
+            let Reply::OrdinaryLocalPublishObservation(repeated)=c.call(6,Action::OrdinaryLocalPublishRecheck(query(&repo)))else{panic!("repeated read-only observation")};assert_eq!((repeated.task_id,repeated.sequence),(v.task_id,v.sequence));let r=fs::metadata(receiver.join("refs/heads/main")).unwrap();assert_eq!((r.dev(),r.ino(),r.mtime(),r.mtime_nsec()),exact);
+            git(&exe,&receiver,&["update-ref","-d","refs/heads/main",&base.candidate_oid]);let Reply::OrdinaryLocalPublishObservation(absent)=c.call(7,Action::OrdinaryLocalPublishRecheck(query(&repo)))else{panic!("actual target now absent")};assert_eq!(absent.state,R::Absent as i32);assert!(!absent.completed&&absent.unknown);assert!(fixture.tip().is_none());
+            assert_eq!(seal(dir,&[]),local_before);assert_eq!(seal(&receiver,&allowed),remote_other);assert_eq!(seal(&fixture.source(),&[]),enrolled_source);c.finish();
+            let db=rusqlite::Connection::open_with_flags(fixture.0.join("tasks.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();let claims:i64=db.query_row("SELECT count(*) FROM task_event WHERE task_id=?1 AND state='running'",[v.task_id],|r|r.get(0)).unwrap();assert_eq!(claims,1);
+        }
+    }
+    #[test]
     fn ordinary_present_candidate_different_head_ref_only_dual_format(){
         let exe=exe();if !pin_matches(&exe){return;}
         fn seal(root:&Path)->Vec<(PathBuf,Vec<u8>)>{

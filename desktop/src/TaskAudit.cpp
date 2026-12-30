@@ -171,7 +171,7 @@ void TaskAudit::persist(const Record &r){
 void TaskAudit::startSession(){endSession();}
 void TaskAudit::endSession(){
     for(auto &r:current_)if(r.state==Submitted||r.state==CancelRequested){r.state=Unknown;r.finished=0;persist(r);}
-    pending_.clear();fetchSelectionDigest_.clear();verifiedFetchBytes_.clear();sameTipQueryDigest_.clear();conflictQueryDigest_.clear();repository_.clear();tree_.clear();treeId_.clear();openRequest_=0;openGeneration_=0;relatedOpen_=false;
+    pending_.clear();fetchSelectionDigest_.clear();verifiedFetchBytes_.clear();authSelectionDigest_.clear();authObservations_.clear();sameTipQueryDigest_.clear();conflictQueryDigest_.clear();auditedUnbornPhase_.clear();repository_.clear();tree_.clear();treeId_.clear();openRequest_=0;openGeneration_=0;relatedOpen_=false;
 }
 TaskAudit::Record *TaskAudit::find(quint64 request){
     const auto key=pending_.value(request);
@@ -183,12 +183,35 @@ void TaskAudit::add(Record r){
     if(current_.size()>=Limit){
         auto old=std::find_if(current_.begin(),current_.end(),[](const Record &x){return x.state!=Submitted&&x.state!=CancelRequested;});
         if(old==current_.end())return;
-        verifiedFetchBytes_.remove(old->id);current_.erase(old);
+        verifiedFetchBytes_.remove(old->id);authObservations_.remove(old->id);current_.erase(old);
     }
     if(!r.finished)pending_.insert(r.request,r.id);
     current_.push_back(r);persist(r);
 }
 void TaskAudit::submitted(const gitdock::v1::Request &q){
+    if(q.has_audited_unborn_operation()){
+        const auto &a=q.audited_unborn_operation();if(!a.explicitly_preserve_fixed_commit_msg())return;
+        gitdock::v1::Request plain=q;const int phase=static_cast<int>(a.action_case());
+        switch(phase){
+        case 2:*plain.mutable_unborn_stage_preview()=a.stage_preview();break;
+        case 3:*plain.mutable_unborn_unstage_preview()=a.unstage_preview();break;
+        case 4:*plain.mutable_unborn_stage_review()=a.stage_review();break;
+        case 5:*plain.mutable_unborn_unstage_review()=a.unstage_review();break;
+        case 6:*plain.mutable_unborn_shared_rule_review()=a.shared_rule_review();break;
+        case 7:*plain.mutable_unborn_stage_backup()=a.stage_backup();break;
+        case 8:*plain.mutable_unborn_unstage_backup()=a.unstage_backup();break;
+        case 9:*plain.mutable_unborn_stage_confirm()=a.stage_confirm();break;
+        case 10:*plain.mutable_unborn_unstage_confirm()=a.unstage_confirm();break;
+        case 11:*plain.mutable_unborn_stage_status()=a.stage_status();break;
+        case 12:*plain.mutable_unborn_unstage_status()=a.unstage_status();break;
+        case 13:*plain.mutable_ordinary_ignore_create_prepare()=a.ignore_prepare();break;
+        case 14:*plain.mutable_ordinary_ignore_create_confirm()=a.ignore_confirm();break;
+        default:return;
+        }
+        // Reuse the exact known original scope checks; retain only the phase
+        // discriminator. A generic reply can never complete this request.
+        submitted(plain);if(find(q.request_id()))auditedUnbornPhase_.insert(q.request_id(),phase);return;
+    }
     using R=gitdock::v1::Request;
     if(q.action_case()==R::kOpen){
         // Only the server's successful trusted Open supplies a repository
@@ -233,6 +256,11 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
     r.action=q.action_case();r.started=now();add(r);
     if(find(q.request_id())){
         switch(q.action_case()){
+        case R::kSelectedAuthRun:{
+            const auto &v=q.selected_auth_run();
+            if(v.explicitly_confirm_local()&&v.receipt_id().size()==32&&!v.remote_name().empty()&&(v.direction()==gitdock::v1::SELECTED_AUTH_DIRECTION_FETCH||v.direction()==gitdock::v1::SELECTED_AUTH_DIRECTION_PUSH))
+                authSelectionDigest_.insert(q.request_id(),scope(v.SerializeAsString()));
+            break;}
         case R::kLiveFetchPreview:{
             auto v=q.live_fetch_preview();
             if(v.explicitly_consented()&&v.challenge().size()==32&&!v.workspace_id().empty()&&!v.remote_name().empty()&&validBornOid(v.reviewed_local_oid())&&validBornOid(v.reviewed_remote_oid())){
@@ -275,7 +303,38 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
         openRequest_=q.request_id();openGeneration_=q.generation();openStarted_=r.started;relatedOpen_=true;
     }
 }
-void TaskAudit::responded(const gitdock::v1::Response &q){
+void TaskAudit::responded(const gitdock::v1::Response &wire){
+    const auto phase=auditedUnbornPhase_.value(wire.request_id(),0);
+    gitdock::v1::Response plain;const gitdock::v1::Response *view=&wire;
+    if(phase&&find(wire.request_id())&&find(wire.request_id())->generation==wire.generation()&&!wire.has_cancel()){
+        auditedUnbornPhase_.remove(wire.request_id());
+        if(!wire.has_failure()){
+            plain=wire;plain.clear_result();
+            if(wire.has_audited_unborn_operation()){
+                const auto &a=wire.audited_unborn_operation();
+                if(a.presence_only_profile()&&static_cast<int>(a.result_case())==phase){
+                    switch(phase){
+                    case 2:*plain.mutable_unborn_stage_preview()=a.stage_preview();break;
+                    case 3:*plain.mutable_unborn_unstage_preview()=a.unstage_preview();break;
+                    case 4:*plain.mutable_unborn_stage_review()=a.stage_review();break;
+                    case 5:*plain.mutable_unborn_unstage_review()=a.unstage_review();break;
+                    case 6:*plain.mutable_unborn_shared_rule_review()=a.shared_rule_review();break;
+                    case 7:*plain.mutable_unborn_stage_backup()=a.stage_backup();break;
+                    case 8:*plain.mutable_unborn_unstage_backup()=a.unstage_backup();break;
+                    case 9:*plain.mutable_unborn_stage_confirm()=a.stage_confirm();break;
+                    case 10:*plain.mutable_unborn_unstage_confirm()=a.unstage_confirm();break;
+                    case 11:*plain.mutable_unborn_stage_status()=a.stage_status();break;
+                    case 12:*plain.mutable_unborn_unstage_status()=a.unstage_status();break;
+                    case 13:*plain.mutable_ordinary_ignore_create_prepare()=a.ignore_prepare();break;
+                    case 14:*plain.mutable_ordinary_ignore_create_confirm()=a.ignore_confirm();break;
+                    default:break;
+                    }
+                }
+            }
+            view=&plain; // mismatch remains an Unknown typed outcome
+        }
+    }
+    const auto &q=*view;
     if(q.request_id()==openRequest_&&q.generation()==openGeneration_&&q.request_id()){
         openRequest_=0;
         if(relatedOpen_){
@@ -304,6 +363,7 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
     if(q.has_cancel())return;
     auto *r=find(q.request_id());if(!r||r->generation!=q.generation())return;
     r->finished=now();
+    const auto authDigest=authSelectionDigest_.take(q.request_id());
     const auto fetchDigest=fetchSelectionDigest_.take(q.request_id());
     const auto sameTipDigest=sameTipQueryDigest_.take(q.request_id());
     const auto conflictDigest=conflictQueryDigest_.take(q.request_id());
@@ -318,6 +378,19 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
         const auto sameTree=[&](const std::string &tree){return !tree.empty()&&scope(tree)==r->tree;};
         r->state=Unknown;
         switch(r->action){
+        case R::kSelectedAuthRun:
+            if(q.has_selected_auth_observation()&&!authDigest.isEmpty()){
+                const auto &v=q.selected_auth_observation();gitdock::v1::SelectedAuthRun selected;
+                selected.set_tree_id(v.tree_id());selected.set_remote_name(v.remote_name());selected.set_direction(v.direction());selected.set_receipt_id(v.receipt_id());selected.set_explicitly_confirm_local(true);
+                if(sameTree(v.tree_id())&&scope(selected.SerializeAsString())==authDigest&&v.receipt_id().size()==32&&
+                   validBornOid(v.local_head_oid())&&v.local_head_oid().find_first_not_of('0')!=std::string::npos&&
+                   (v.direction()==gitdock::v1::SELECTED_AUTH_DIRECTION_FETCH||v.direction()==gitdock::v1::SELECTED_AUTH_DIRECTION_PUSH)&&
+                   (v.direct_transport()=="http"||v.direct_transport()=="https")&&v.http_status()==401&&v.requests()==1&&v.exit_code()!=0&&
+                   v.loopback_only()&&!v.credentials_sent()&&v.production_auth_unknown()&&v.source_identity_config_head_verified()&&
+                   !v.automatic_retry()&&!v.remote_write_performed()&&v.receipt_consumed()){
+                    r->state=Completed;authObservations_.insert(r->id,AuthObservation{int(v.direction()),v.exit_code(),v.http_status(),v.requests(),QString::fromStdString(v.direct_transport())});
+                }
+            }break;
         case R::kLiveFetchPreview:
             if(q.has_live_fetch_observation()&&!fetchDigest.isEmpty()){
                 const auto &v=q.live_fetch_observation();
@@ -859,6 +932,7 @@ QString TaskAudit::actionName(int n){
         case R::kOrdinaryFirstPlan:return tr("普通首次提交候选");case R::kOrdinaryFirstConfirm:return tr("普通首次提交确认");case R::kOrdinaryFirstRecover:return tr("普通首次提交结果复核");
         case R::kOrdinaryUntrackBackup:return tr("停止跟踪持久备份");case R::kOrdinaryUntrackConfirm:return tr("停止跟踪确认");case R::kOrdinaryUntrackStatus:return tr("停止跟踪结果复核");
         case R::kLiveFetchPreview:return tr("独立接收器抓取预核验");
+        case R::kSelectedAuthRun:return tr("所选远端单次本机认证诊断");
         case R::kLiveFetchPublishPrepare:case R::kOrdinaryTrackingPrepare:return tr("跟踪引用备份复核");
         case R::kControlledImportPrepare:return tr("受控缺失对象导入备份");case R::kControlledImportConfirm:return tr("受控缺失对象导入确认");case R::kControlledImportRecheck:return tr("受控对象导入只读核验");
         case R::kLiveFetchPublishConfirm:case R::kOrdinaryTrackingConfirm:return tr("跟踪引用发布确认");
@@ -1033,7 +1107,8 @@ void TaskAudit::showOwnedDialog(QWidget *parent,const std::function<void(const Q
     QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);refresh();if(d.exec()==QDialog::Accepted&&!selectedWorkspace.isEmpty()&&recheck)recheck(selectedWorkspace,selectedPlan);
 }
 
-void TaskAudit::showTransferDiagnostic(QWidget *parent,int kind,const std::function<void(const QString &,const QString &)> &ownedRecheck){
+void TaskAudit::showTransferDiagnostic(QWidget *parent,int kind,const std::function<void(const QString &,const QString &)> &ownedRecheck,const std::function<void()> &authSettings){
+    if(kind==7||kind==8){showAuthTransferDiagnostic(parent,kind,authSettings);return;}
     if(kind==2||kind==4){showOwnedDialog(parent,ownedRecheck,kind);return;}
     if(kind!=1&&kind!=3)return;
     QDialog d(parent);d.setWindowTitle(kind==1?tr("GD-142 · 接收远程对象（既有任务）"):tr("GD-144 · 抓取服务端（既有任务）"));d.resize(920,540);
@@ -1062,4 +1137,29 @@ void TaskAudit::showTransferDiagnostic(QWidget *parent,int kind,const std::funct
     QObject::connect(copy,&QPushButton::clicked,&d,[&]{if(const auto *r=selected())QApplication::clipboard()->setText(r->id);});
     QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);
     if(!rows.isEmpty())table->selectRow(0);refresh();d.exec();
+}
+
+void TaskAudit::showAuthTransferDiagnostic(QWidget *parent,int kind,const std::function<void()> &authSettings){
+    QDialog d(parent);d.setWindowTitle(kind==7?tr("GD-149 · HTTP 服务适配（已有客户端观察）"):tr("GD-150 · 受限登录环境（会话未知）"));d.resize(900,470);
+    auto *outer=new QVBoxLayout(&d);
+    auto *boundary=new QLabel(kind==7?tr("服务器日志及 HTTP 服务端不可观测。下面仅显示当前工作树已有的受控本机 HTTP 客户端诊断；实际外部服务器、阶段及认证均未知。不会重新连接。"):
+        tr("没有受限登录 / SSH / git-shell 会话记录；无法判断服务、登录或退出状态。以下如有记录仅是相关的本机 HTTP 认证诊断，不是登录会话。不会重连或读取凭据。"),&d);
+    boundary->setWordWrap(true);outer->addWidget(boundary);
+    QVector<Record> rows;for(const auto &r:records())if(!tree_.isEmpty()&&r.tree==tree_&&r.repository==repository_&&r.action==gitdock::v1::Request::kSelectedAuthRun)rows.push_back(r);
+    auto *table=new QTableWidget(rows.size(),3,&d);table->setObjectName("storageAuthSessionTable");table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setHorizontalHeaderLabels({tr("任务标识"),tr("上次诊断状态"),tr("时间")});table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);outer->addWidget(table,1);
+    for(int i=0;i<rows.size();++i){const auto &v=rows[i];table->setItem(i,0,new QTableWidgetItem(v.id));table->setItem(i,1,new QTableWidgetItem(stateName(v.state)));table->setItem(i,2,new QTableWidgetItem(QDateTime::fromMSecsSinceEpoch(v.started).toString(Qt::ISODate)));}
+    auto *detail=new QLabel(&d);detail->setObjectName("storageAuthSessionDetail");detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);detail->setTextInteractionFlags(Qt::TextSelectableByMouse);outer->addWidget(detail);
+    auto *row=new QHBoxLayout;auto *copy=new QPushButton(tr("复制脱敏任务标识"),&d);auto *settings=new QPushButton(tr("认证配置检查（另行选择）"),&d);settings->setObjectName("storageAuthSettings");settings->setEnabled(bool(authSettings));auto *close=new QPushButton(tr("关闭"),&d);row->addWidget(copy);row->addWidget(settings);row->addWidget(close);outer->addLayout(row);
+    auto selected=[&]()->const Record*{int i=table->currentRow();return i>=0&&i<rows.size()?&rows[i]:nullptr;};
+    auto update=[&]{const auto *r=selected();copy->setEnabled(r);if(!r){detail->setText(tr("没有当前工作树的真实客户端诊断记录。"));return;}
+        const auto v=authObservations_.value(r->id);
+        const auto evidence=r->state==Completed&&v.httpStatus==401?
+            tr("客户端阶段：所选方向 %1 · 直接地址语法 %2；独立本机 HTTP %3 · %4 次请求 · 本机 Git 退出码 %5。未发送凭据；源身份/配置/HEAD 已复核；一次性收据已消费；未重试、未执行远程写入。服务端来源未采集。")
+              .arg(v.direction==gitdock::v1::SELECTED_AUTH_DIRECTION_PUSH?tr("推送"):tr("抓取"),v.transport).arg(v.httpStatus).arg(v.requests).arg(v.exitCode):
+            tr("客户端具体阶段/退出观察未知或已不在当前会话；不能推断远端权限。");
+        detail->setText(redacted(*r)+"\n"+evidence);};
+    bool inspect=false;QObject::connect(table,&QTableWidget::itemSelectionChanged,&d,update);QObject::connect(copy,&QPushButton::clicked,&d,[&]{if(auto r=selected())QApplication::clipboard()->setText(r->id);});
+    QObject::connect(settings,&QPushButton::clicked,&d,[&]{inspect=true;d.accept();});QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    if(!rows.isEmpty())table->selectRow(0);update();d.exec();if(inspect&&authSettings)authSettings();
 }

@@ -93,18 +93,30 @@ void MainWindow::showMigrationBridge(const gitdock::v1::MigrationBridge &bridge)
     switch(bridge.kind()){
     case gitdock::v1::MIGRATION_BRIDGE_KIND_SVN:mapping=bridge.mode()==1?tr("计划映射：trunk → main；branches/tags 待核查"):tr("计划映射：仅 trunk；未核查远端布局");break;
     case gitdock::v1::MIGRATION_BRIDGE_KIND_P4:mapping=bridge.mode()==1?tr("计划读取当前快照；未访问 depot"):tr("计划读取全部修订；未访问 depot");break;
-    case gitdock::v1::MIGRATION_BRIDGE_KIND_ARCH:mapping=tr("档案标识已在本机输入校验；未读取归档或运行脚本");break;
+    case gitdock::v1::MIGRATION_BRIDGE_KIND_ARCH:mapping=tr("来源：用户选择的 GNU Arch 档案标识（原文不传入核心）。Git archimport 与 tla 仅能力观察；未验证档案存在、未读取归档或运行脚本。");break;
     default:{
         QStringList problems;for(auto i:bridge.duplicate_lines())problems<<QString::number(i);
         QStringList malformed;for(auto i:bridge.malformed_lines())malformed<<QString::number(i);
         mapping=tr("cvsps：%1；作者映射：%2 行；重复行：%3；格式异常行：%4。未读取真实模块版本。")
-        .arg(bridge.cvsps_present()?tr("检测到文件"):tr("未检测到文件")).arg(bridge.author_rows()).arg(problems.join(", "),malformed.join(", "));break;}
+        .arg(bridge.cvsps_present()?tr("检测到文件"):tr("未检测到文件")).arg(bridge.author_rows()).arg(problems.join(", "),malformed.join(", "));
+        mapping+=bridge.authors_supplied()?tr("\n已提供映射文件；真实模块未读取，无法判断缺失作者、历史与预期引用。"):tr("\n未提供作者映射；真实缺失作者与预期引用未知。");
+        if(bridge.duplicate_lines_size()||bridge.malformed_lines_size())mapping+=tr("\n映射冲突或格式异常；不得用于实际导入。");
+        break;}
     }
     auto *map=label(mapping);map->setObjectName("migrationBridgeMapping");l->addWidget(map);
     l->addWidget(label(tr("真实远程来源可访问性、有效依赖组合、实际写权限及版本映射均未验证；没有导入或可执行计划。")));
-    auto *again=button(tr("重新检查输入"));l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,&QDialog::accept);
+    int next=0;
+    auto *again=button(tr("更改输入并重新检查（旧观察失效）"));again->setObjectName("migrationBridgeRecheck");l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,[&]{next=1;dialog.accept();});
+    if(bridge.kind()==gitdock::v1::MIGRATION_BRIDGE_KIND_ARCH||bridge.kind()==gitdock::v1::MIGRATION_BRIDGE_KIND_CVS){
+        auto *env=button(tr("查看版本与环境（不运行迁移依赖）"));env->setObjectName("migrationBridgeEnvironment");l->addWidget(env);
+        connect(env,&QPushButton::clicked,&dialog,[&]{next=2;dialog.accept();});
+    }
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==bridge.tree_id())prepareMigrationBridge();
+    const auto gen=generation_;
+    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==bridge.tree_id()&&pages_->currentWidget()==historyPage_){
+        if(next==1)prepareMigrationBridge();
+        else if(next==2&&environment_&&environment_->isEnabled())environment_->click();
+    }
 }
 void MainWindow::showMigrationTargetReview(const gitdock::v1::MigrationTargetReview &review){
     using namespace gitdock::v1;
@@ -220,46 +232,164 @@ void MainWindow::showMigrationCvs(const gitdock::v1::MigrationCvs &cvs){
 }
 void MainWindow::queryMigrationTool(){
     if(!hasRepo_||active_)return;
+    const auto tree=repo_.tree_id();const auto gen=generation_;
+    auto *origin=pages_->currentWidget();const auto scope=scope_->currentData().toString(),detail=detailOid_,base=baseOid_;
+    const auto selectedPath=[&]()->QByteArray{
+        if(origin==historyPage_&&files_->currentRow()>=0&&files_->item(files_->currentRow(),0)&&!files_->selectedItems().isEmpty())
+            return files_->item(files_->currentRow(),0)->data(Qt::UserRole).toByteArray();
+        return {};
+    };
+    const auto path=selectedPath();
     QStringList names={tr("GD157 CVS 服务端"),tr("GD158 filter-branch"),tr("GD159 git-gui"),tr("GD160 gitk"),tr("GD161 citool"),tr("GD163 gitweb")};
     bool ok=false;auto name=QInputDialog::getItem(this,tr("外部工具能力检测"),tr("选择工具（不启动）"),names,0,false,&ok);
-    if(!ok||!hasRepo_||active_)return;
+    if(!ok||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=tree||pages_->currentWidget()!=origin||
+       scope_->currentData().toString()!=scope||detailOid_!=detail||baseOid_!=base||selectedPath()!=path)return;
     int index=names.indexOf(name);if(index<0)return;
-    leavePreview();pages_->setCurrentWidget(historyPage_);
-    gitdock::v1::Request q;auto *v=q.mutable_migration_tool();v->set_tree_id(repo_.tree_id());v->set_kind(static_cast<gitdock::v1::MigrationToolKind>(index+1));queue({Kind::MigrationTool,std::move(q)});
+    // Capability detection itself does not leave the current page, clear a
+    // selected history range, or close a file preview on cancellation.
+    migrationToolOrigin_=origin;migrationToolScope_=scope;migrationToolDetail_=detail;migrationToolBase_=base;migrationToolPath_=path;
+    gitdock::v1::Request q;auto *v=q.mutable_migration_tool();v->set_tree_id(tree);v->set_kind(static_cast<gitdock::v1::MigrationToolKind>(index+1));queue({Kind::MigrationTool,std::move(q)});
 }
 void MainWindow::showMigrationTool(const gitdock::v1::MigrationTool &tool){
-    QDialog dialog(this);dialog.setWindowTitle(tr("外部工具能力检测"));dialog.resize(680,400);auto *l=column(&dialog);
+    using namespace gitdock::v1;
+    if(tool.history_collected()||tool.kind()<MIGRATION_TOOL_KIND_CVS_SERVER||tool.kind()>MIGRATION_TOOL_KIND_GITWEB)return;
+    if(tool.cvs_local_modules_size()>100||(!tool.cvs_ref_mapping_observed()&&tool.cvs_local_modules_size())||
+       (tool.cvs_ref_mapping_observed()&&!tool.cvs_config_observed()))return;
+    QSet<QString> cvsNames;for(const auto &row:tool.cvs_local_modules()){
+        const auto name=qs(row.name());if(!name.startsWith("refs/heads/")||name.size()<=11||cvsNames.contains(name)||
+           !fullStorageOid(qs(row.oid()),repo_.object_format()=="sha256"?64:40))return;
+        cvsNames.insert(name);
+    }
+    const auto gen=generation_;const auto origin=migrationToolOrigin_;const auto scope=migrationToolScope_,detail=migrationToolDetail_,base=migrationToolBase_;
+    const auto path=migrationToolPath_;
+    auto same=[&]{
+        if(!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=tool.tree_id()||pages_->currentWidget()!=origin||
+           scope_->currentData().toString()!=scope||detailOid_!=detail||baseOid_!=base)return false;
+        if(origin==historyPage_){
+            const auto *item=files_->currentRow()>=0&&!files_->selectedItems().isEmpty()?files_->item(files_->currentRow(),0):nullptr;
+            if((item?item->data(Qt::UserRole).toByteArray():QByteArray())!=path)return false;
+        }
+        return true;
+    };
+    if(!same())return;
+    QDialog dialog(this);dialog.setWindowTitle(tr("外部工具能力检测"));dialog.resize(800,500);auto *l=column(&dialog,14);
     auto *status=label(tr("Git 版本：%1\n命令：%2\n命令列表：%3；PATH 文件：%4。")
         .arg(qs(tool.git_version()),qs(tool.command()),tool.command_present()?tr("存在"):tr("未检测"),tool.path_executable_visible()?tr("存在"):tr("未检测")));
     status->setObjectName("migrationToolStatus");l->addWidget(status);
-    l->addWidget(label(tr("仅检测本机命令和文件可见性，不验证依赖完整性、启动成功、历史、外部仓库或网络访问。内置工具仅提供相关工作区视图，不替代迁移或历史改写。")));
-    auto *fallback=button(tr("打开相关内置视图"));fallback->setObjectName("migrationToolFallback");l->addWidget(fallback);
-    connect(fallback,&QPushButton::clicked,&dialog,&QDialog::accept);
-    auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tool.tree_id())return;
+    auto *context=label(tr("项目：%1\n打开时 HEAD：%2\n历史范围：%3").arg(visiblePath(qs(repo_.root())),qs(repo_.head_oid()),scope_->currentText()));
+    context->setObjectName("migrationToolContext");l->addWidget(context);
+    l->addWidget(label(tr("仅检测本机命令和文件可见性，不验证依赖完整性、启动成功、历史、外部仓库或网络访问。未启动外部程序。")));
+    QPushButton *fallback=nullptr;QComboBox *from=nullptr,*onto=nullptr;QCheckBox *fileOnly=nullptr;int action=0;
     switch(tool.kind()){
-      case gitdock::v1::MIGRATION_TOOL_KIND_CVS_SERVER: prepareMigrationBridge();break;
-      case gitdock::v1::MIGRATION_TOOL_KIND_FILTER_BRANCH: compareBranches();break;
-      case gitdock::v1::MIGRATION_TOOL_KIND_GUI:
-      case gitdock::v1::MIGRATION_TOOL_KIND_CITOOL: workspaceNav_->click();break;
-      case gitdock::v1::MIGRATION_TOOL_KIND_GITK: historyNav_->click();break;
-      case gitdock::v1::MIGRATION_TOOL_KIND_GITWEB: prepareMigrationWeb();break;
+      case MIGRATION_TOOL_KIND_CVS_SERVER:{
+        auto state=[&](int v)->QString{
+            switch(v){
+            case MIGRATION_CVS_ENABLE_STATE_ENABLED:return tr("直接配置启用");
+            case MIGRATION_CVS_ENABLE_STATE_DISABLED:return tr("直接配置禁用");
+            case MIGRATION_CVS_ENABLE_STATE_NOT_CONFIGURED:return tr("直接配置未设置");
+            default:return tr("未知");
+            }
+        };
+        auto *config=label(tool.cvs_config_observed()?tr("CVS 仓库直接配置：%1；ext：%2；pserver：%3。未展开 include：%4。有效服务设置及许可未知。")
+          .arg(state(tool.cvs_direct_enabled()),state(tool.cvs_ext_enabled()),state(tool.cvs_pserver_enabled())).arg(tool.cvs_include_count()):tr("CVS 直接配置不可核验；模块与服务状态未知，不补写设置。"));
+        config->setObjectName("migrationCvsServerConfig");l->addWidget(config);
+        auto *mapping=button(tr("查看本仓库模块映射（只读）"));mapping->setObjectName("migrationToolFallback");l->addWidget(mapping);
+        connect(mapping,&QPushButton::clicked,&dialog,[&]{
+            if(!same())return;QDialog map(&dialog);map.setWindowTitle(tr("CVS 模块映射 · 本仓库"));map.resize(850,440);auto *pane=column(&map);
+            pane->addWidget(label(tr("仓库：%1。Git CVS 服务按分支映射模块；此处仅本地引用快照，不代表已有可连接服务或授权。").arg(visiblePath(qs(repo_.root())))));
+            pane->addWidget(label(tool.cvs_ref_mapping_observed()?tr("已读取实际本地直接分支；服务端启用与可访问性仍未知。"):tr("未能安全读取完整直接分支，映射未知；不猜测模块。")));
+            auto *rows=new QTableWidget(tool.cvs_ref_mapping_observed()?tool.cvs_local_modules_size():0,3);rows->setObjectName("migrationCvsServerModules");pane->addWidget(rows);
+            rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("模块（本地分支）"),tr("引用"),tr("完整对象标识")});rows->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+            for(int i=0;i<rows->rowCount();++i){const auto &r=tool.cvs_local_modules(i);for(int c=0;c<3;++c){
+                const QString value=c==0?qs(r.name()).mid(11):c==1?qs(r.name()):qs(r.oid());
+                auto *cell=new QTableWidgetItem(value);cell->setToolTip("<qt>"+value.toHtmlEscaped()+"</qt>");cell->setData(Qt::AccessibleTextRole,value);rows->setItem(i,c,cell);
+            }}
+            auto *close=button(tr("关闭映射"));pane->addWidget(close);connect(close,&QPushButton::clicked,&map,&QDialog::reject);map.exec();
+        });
+        break;
+      }
+      case MIGRATION_TOOL_KIND_FILTER_BRANCH:{
+        l->addWidget(label(tr("旧式过滤改写与交互式变基不等价。不会转移过滤器、命令或脚本；仅可手工选择已知源分支与目标范围，重新制定只读变基草稿。")));
+        from=new QComboBox;onto=new QComboBox;from->setObjectName("migrationRewriteSource");onto->setObjectName("migrationRewriteTarget");
+        from->addItem(tr("明确选择源分支"),QString());onto->addItem(tr("明确选择目标分支"),QString());
+        for(const auto &branch:repo_.branches())if(fullStorageOid(qs(branch.oid()),repo_.object_format()=="sha256"?64:40)){
+            from->addItem(qs(branch.name())+" · "+qs(branch.oid()).left(12),qs(branch.oid()));
+            onto->addItem(qs(branch.name())+" · "+qs(branch.oid()).left(12),qs(branch.oid()));
+        }
+        // Preselect source only when the chosen range identifies one branch
+        // uniquely; identical pointers/aggregate scope require manual choice.
+        const auto sourceOid=scope.isEmpty()?qs(repo_.head_oid()):scope;
+        int initial=-1,count=0;for(int i=1;i<from->count();++i)if(from->itemData(i).toString()==sourceOid){initial=i;++count;}
+        if(count==1)from->setCurrentIndex(initial);
+        l->addWidget(from);l->addWidget(onto);
+        fallback=button(tr("制定交互式变基草稿（只读）"));fallback->setObjectName("migrationToolFallback");l->addWidget(fallback);
+        auto *range=label({},"migrationRewriteRange");l->addWidget(range);
+        auto update=[&]{
+            const auto src=from->currentData().toString(),dst=onto->currentData().toString();
+            const bool usable=!repo_.shallow()&&!src.isEmpty()&&!dst.isEmpty()&&src!=dst&&from->count()>2;
+            fallback->setEnabled(usable);
+            range->setText(usable?tr("源：%1\n目标：%2\n实际共同祖先及线性范围将在新草稿独立核验。").arg(src,dst):tr("暂无可安全转换的范围；请手工选择不同的已知本地分支。浅克隆与相同尖端不支持。"));
+        };connect(from,&QComboBox::currentIndexChanged,&dialog,update);connect(onto,&QComboBox::currentIndexChanged,&dialog,update);update();
+        break;
+      }
+      case MIGRATION_TOOL_KIND_GITK:{
+        l->addWidget(label(tr("保留同一本机项目与当前历史范围；不运行外部历史浏览器，内置历史不会切换检出。")));
+        if(origin==historyPage_&&!path.isEmpty()&&fullStorageOid(detail,repo_.object_format()=="sha256"?64:40)){
+            fileOnly=new QCheckBox(tr("改为明确选中的固定提交文件历史（仅此路径）"));
+            fileOnly->setObjectName("migrationHistorySelectedFile");l->addWidget(fileOnly);
+            l->addWidget(label(tr("可选固定版本：%1；实际所选路径：%2").arg(detail,visiblePath(QString::fromUtf8(path)))));
+        }
+        fallback=button(tr("打开同一范围的内置历史"));break;
+      }
+      case MIGRATION_TOOL_KIND_GITWEB:
+        l->addWidget(label(tr("当前项目没有已验证的网页浏览地址：未配置可用入口；未查询服务器配置，不猜测公网地址。")));
+        fallback=button(tr("设置本地预览（进入 GD-162）"));break;
+      case MIGRATION_TOOL_KIND_GUI:
+      case MIGRATION_TOOL_KIND_CITOOL:
+        fallback=button(tr("打开本机工作区（不启动外部窗口）"));break;
+      default:break;
+    }
+    if(fallback){
+        fallback->setObjectName("migrationToolFallback");if(tool.kind()!=MIGRATION_TOOL_KIND_FILTER_BRANCH)l->addWidget(fallback);
+        connect(fallback,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
+    }
+    auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    if(dialog.exec()!=QDialog::Accepted||action!=1||!same())return;
+    switch(tool.kind()){
+      case MIGRATION_TOOL_KIND_FILTER_BRANCH:{
+        if(!from||!onto||!fallback->isEnabled())return;
+        const auto source=from->currentData().toString(),target=onto->currentData().toString();
+        if(source.isEmpty()||target.isEmpty()||source==target)return;
+        leavePreview();pages_->setCurrentWidget(historyPage_);
+        Request r;auto *q=r.mutable_rebase_plan();q->set_tree_id(tool.tree_id());q->set_source_oid(utf8(source));q->set_target_oid(utf8(target));queue({Kind::RebasePlan,std::move(r)});break;
+      }
+      case MIGRATION_TOOL_KIND_GUI:
+      case MIGRATION_TOOL_KIND_CITOOL: workspaceNav_->click();break;
+      case MIGRATION_TOOL_KIND_GITK:
+        historyNav_->click();
+        if(fileOnly&&fileOnly->isChecked()&&!path.isEmpty()&&detailOid_==detail){
+            Request q;auto *v=q.mutable_file_history();v->set_tree_id(tool.tree_id());v->set_oid(utf8(detail));v->set_path_key(path.constData(),size_t(path.size()));queue({Kind::FileHistory,std::move(q)});
+        }
+        break;
+      case MIGRATION_TOOL_KIND_GITWEB: prepareMigrationWeb();break;
       default: break;
     }
 }
 void MainWindow::prepareMigrationWeb(){
-    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();
+    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();const auto gen=generation_;auto *origin=pages_->currentWidget();
     QDialog dialog(this);dialog.setWindowTitle(tr("本地网页预览预检"));auto *l=column(&dialog);
+    auto *project=label(tr("项目：%1\n打开时 HEAD：%2").arg(visiblePath(qs(repo_.root())),qs(repo_.head_oid())));project->setObjectName("migrationWebProject");l->addWidget(project);
     l->addWidget(label(tr("仅 IPv4 回环地址 127.0.0.1；不启动服务，不监听 LAN，不打开浏览器。")));
     auto *port=new QSpinBox;port->setRange(1,65535);port->setValue(1234);port->setObjectName("migrationWebPort");l->addWidget(port);
     auto *run=button(tr("瞬时端口预检"));run->setObjectName("migrationWebRun");l->addWidget(run);
     connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *cancel=button(tr("取消"));l->addWidget(cancel);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree)return;
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=tree||pages_->currentWidget()!=origin)return;
     leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_migration_web();v->set_tree_id(tree);v->set_port(port->value());queue({Kind::MigrationWeb,std::move(q)});
 }
 void MainWindow::showMigrationWeb(const gitdock::v1::MigrationWeb &web){
     QDialog dialog(this);dialog.setWindowTitle(tr("本地网页预览预检结果"));auto *l=column(&dialog);
+    auto *project=label(tr("项目：%1\n打开时 HEAD：%2").arg(visiblePath(qs(repo_.root())),qs(repo_.head_oid())));project->setObjectName("migrationWebProject");l->addWidget(project);
     const auto state=web.port_state()==gitdock::v1::MIGRATION_PORT_STATE_AVAILABLE?tr("瞬时可用"):
         web.port_state()==gitdock::v1::MIGRATION_PORT_STATE_OCCUPIED?tr("占用"):tr("未知（权限或其他错误）");
     auto *status=label(tr("127.0.0.1:%1：%2\ninstaweb 命令：%3；可见 HTTP 服务程序候选：%4")

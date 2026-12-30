@@ -47,7 +47,8 @@ public:
     // GD142–145: retained exact task records only. These views never submit IPC;
     // a separately chosen owned recovery route remains read-only.
     void showTransferDiagnostic(QWidget *parent,int kind,
-                    const std::function<void(const QString &,const QString &)> &ownedRecheck={});
+                    const std::function<void(const QString &,const QString &)> &ownedRecheck={},
+                    const std::function<void()> &authSettings={});
     static QString actionName(int);
     static QString stateName(int);
     static QString redacted(const Record &);
@@ -61,8 +62,13 @@ private:
     // session only. Never retain the request, challenge, remote name or OIDs.
     QHash<QString,quint64> verifiedFetchBytes_;
     QHash<quint64,QString> fetchSelectionDigest_;
+    struct AuthObservation { int direction=0,exitCode=0; quint32 httpStatus=0,requests=0; QString transport; };
+    QHash<quint64,QString> authSelectionDigest_;
+    QHash<QString,AuthObservation> authObservations_;
+    void showAuthTransferDiagnostic(QWidget *,int,const std::function<void()> &);
     // Exact echoed selection binding; memory only, never included in a Record.
     QHash<quint64,QString> sameTipQueryDigest_,conflictQueryDigest_;
+    QHash<quint64,int> auditedUnbornPhase_; // exact phase only, never request contents
     quint64 openRequest_=0,openGeneration_=0;
     qint64 openStarted_=0;
     bool relatedOpen_=false;
