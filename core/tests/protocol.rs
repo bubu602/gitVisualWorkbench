@@ -2159,3 +2159,48 @@ fn remote_endpoint_drafts_validate_direction_and_never_echo_or_change_addresses(
         assert!(matches!(c.call(q("origin",4,"")),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
 }
+
+#[test]
+fn local_patch_series_bytes_mail_parse_split_and_private_application_both_formats(){
+    use gitdock_core::pb::{PatchExportQuery,PatchInputQuery,PatchInputMode};
+    for fmt in ["sha1","sha256"]{
+        let r=workspace_fixture(fmt);let p=r.path();std::fs::write(p.join("file"),"base\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","base"]);let base=oid(p);
+        std::fs::write(p.join("file"),"first\n").unwrap();git(p,&["commit","-qam","first patch"]);let first=oid(p);
+        std::fs::write(p.join("new"),"second\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","second patch"]);let tip=oid(p);
+        git(p,&["update-ref","refs/remotes/origin/topic",&first]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
+        let before=snapshot(p);let q=PatchExportQuery{tree_id:repo.tree_id.clone(),base_oid:base.clone(),tip_oid:tip.clone(),cover_letter:true,..Default::default()};
+        let Reply::PatchExport(export)=c.call(Action::PatchExport(q.clone()))else{panic!("format patch")};
+        assert_eq!(export.files.len(),3);assert!(export.files[0].cover);assert_eq!(export.files[1].name,"0001.patch");
+        assert!(String::from_utf8_lossy(&export.files[1].data).contains("diff --git a/file b/file"));
+        let bytes=export.files.iter().flat_map(|f|f.data.iter().copied()).collect::<Vec<_>>();
+        let input=|mode:PatchInputMode,oid:&str,data:Vec<u8>|Action::PatchInput(PatchInputQuery{tree_id:repo.tree_id.clone(),mode:mode as i32,oid:oid.into(),input:data,strip_comments:true});
+        let Reply::PatchInput(split)=c.call(input(PatchInputMode::PatchMailSplit,"",bytes.clone()))else{panic!("split")};assert_eq!(split.files.len(),3);
+        let Reply::PatchInput(parsed)=c.call(input(PatchInputMode::PatchMailParse,"",export.files[1].data.clone()))else{panic!("parse")};assert_eq!(parsed.files.len(),2);
+        assert!(String::from_utf8_lossy(&parsed.files[1].data).contains("diff --git a/file b/file"));
+        let Reply::PatchInput(check)=c.call(input(PatchInputMode::PatchApplyCheck,&base,parsed.files[1].data.clone()))else{panic!("check")};assert!(check.applicable);assert_eq!(check.rows.len(),1);
+        let unsafe_patch=b"diff --git a/unsafe b/unsafe\nnew file mode 120000\n--- /dev/null\n+++ b/unsafe\n@@ -0,0 +1 @@\n+../outside\n".to_vec();
+        assert!(matches!(c.call(input(PatchInputMode::PatchApplyCheck,&base,unsafe_patch)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        let traversal=b"diff --git a/../outside b/../outside\n--- a/../outside\n+++ b/../outside\n@@ -1 +1 @@\n-base\n+changed\n".to_vec();
+        assert!(match c.call(input(PatchInputMode::PatchApplyCheck,&base,traversal)){Reply::Failure(_)=>true,Reply::PatchInput(r)=>!r.applicable,_=>false});
+        let Reply::PatchInput(check)=c.call(input(PatchInputMode::PatchApplyCheck,&first,parsed.files[1].data.clone()))else{panic!("bad apply")};assert!(!check.applicable);
+        let Reply::PatchInput(paused)=c.call(input(PatchInputMode::PatchMailImportCheck,&first,bytes.clone()))else{panic!("paused import")};assert_eq!(paused.status,"paused_private_preview");assert_eq!(paused.files[1].status,"rejected");assert_eq!(paused.files[2].status,"pending");
+        let Reply::PatchInput(import)=c.call(input(PatchInputMode::PatchMailImportCheck,&base,bytes))else{panic!("private import")};
+        assert_eq!(import.status,"private_preview_complete");assert_eq!(import.files.iter().map(|v|v.status.as_str()).collect::<Vec<_>>(),vec!["no_patch","applied_private_index","applied_private_index"]);
+        let tree=String::from_utf8(git(p,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();assert_eq!(import.ephemeral_tree_oid,tree);
+        assert!(matches!(c.call(input(PatchInputMode::PatchMailParse,"",b"not an e-mail".to_vec())),Reply::Failure(_)));
+        let Reply::PatchInput(empty)=c.call(input(PatchInputMode::PatchIdInput,"",b"not a diff\n".to_vec()))else{panic!("empty patch id")};assert_eq!(empty.status,"empty");
+        let Reply::PatchInput(trailers)=c.call(input(PatchInputMode::PatchTrailers,"",b"body: not a trailer\n\nSigned-off-by: Fixture <fixture@example.invalid>\n".to_vec()))else{panic!("trailers")};assert!(trailers.preview_text.contains("Signed-off-by:"));assert!(!trailers.preview_text.contains("body:"));
+        let Reply::PatchInput(strip)=c.call(input(PatchInputMode::PatchStripspace,"",b"# comment\n\n   \nmessage  \n\n".to_vec()))else{panic!("strip")};assert_eq!(strip.preview_text,"message\n");
+        let Reply::PatchExport(summary)=c.call(Action::PatchExport(PatchExportQuery{request_summary:true,cover_letter:false,remote_ref:"refs/remotes/origin/topic".into(),..q}))else{panic!("summary")};assert!(summary.summary.contains("first patch")&&summary.summary.contains("second patch"));assert!(!summary.local_tracking_matches);assert_eq!(summary.observed_remote_oid,first);
+        assert_unchanged(&before,p);
+    }
+}
+
+#[test]
+fn normal_runtime_denies_unenrolled_owned_remote_transfer(){
+    use gitdock_core::pb::OwnedRemotePrepare;
+    let mut c=Client::new();c.hello();
+    assert!(matches!(c.call(Action::OwnedRemotePrepare(OwnedRemotePrepare{object_format:"sha1".into()})),Reply::Failure(_)));
+    c.close_cleanly();
+}

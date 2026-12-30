@@ -61,12 +61,12 @@ std::filesystem::path maintenanceNativePath(const QString &path){
 #endif
 }
 struct MaintenancePublishResult{QString path,message;bool complete=false;};
-MaintenancePublishResult publishMaintenanceFile(const QString &directory,const QString &id,const QString &prefix,const QString &suffix,const QByteArray &data,const QStringList &sourceDirs){
+MaintenancePublishResult publishMaintenanceFile(const QString &directory,const QString &id,const QString &prefix,const QString &suffix,const QByteArray &data,const QStringList &sourceDirs,qsizetype maxBytes=128*1024){
     // Scope is deliberately an existing directory plus safe report identifier;
     // no raw absolute path can be supplied by the core payload or identifier.
     static const QRegularExpression safe("^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$");
     if(!safe.match(id).hasMatch())return {{},QObject::tr("报告标识须为 1–48 个字母、数字、下划线或连字符。"),false};
-    if(data.isEmpty()||data.size()>128*1024)return {{},QObject::tr("报告内容为空或超过安全预算；未生成文件。"),false};
+    if(data.isEmpty()||data.size()>maxBytes)return {{},QObject::tr("报告内容为空或超过安全预算；未生成文件。"),false};
     const auto dir=canonicalMaintenanceDirectory(directory);
     if(!allowedMaintenanceDirectory(dir,sourceDirs))return {{},QObject::tr("输出目录不可用，或位于仓库/元数据目录中；未生成文件。"),false};
     const QString target=QDir(dir).filePath(prefix+id+suffix);

@@ -1,6 +1,10 @@
 #include <QSpinBox>
+#include <QCryptographicHash>
+#include <QRegularExpression>
+#include <QFile>
 #include <QTextEdit>
 #include "MainWindow.h"
+#include "OwnedFirstDialog.h"
 #include "WorktreePreviewPane.h"
 #include <QApplication>
 #include <QShortcut>
@@ -194,11 +198,37 @@ void MainWindow::buildUi() {
     });});
     auto *backupInspect=button(tr("本地备份核验（只读）"));backupInspect->setObjectName("backupInspectButton");side->addWidget(backupInspect);
     connect(backupInspect,&QPushButton::clicked,this,&MainWindow::requestBackupInspection);
+    auto *enrollment=button(tr("现有仓库写入登记预检（只读）"));side->addWidget(enrollment);
+    connect(enrollment,&QPushButton::clicked,this,[this]{
+        if(!hasRepo_||active_){setStatus(tr("请先打开可信仓库并等待查询结束。"));return;}
+        gitdock::v1::Request r;r.mutable_enrollment_preflight()->set_tree_id(repo_.tree_id());queue({Kind::EnrollmentPreflight,std::move(r)});
+    });
+    auto *ownedFirst=button(tr("应用自有提交练习（受限）"));side->addWidget(ownedFirst);
+    connect(ownedFirst,&QPushButton::clicked,this,[this]{showOwnedFirstDialog(this,gitPath_);});
     repoOverview_=button(tr("仓库结构"));repoOverview_->setObjectName("repositoryStructure");side->addWidget(repoOverview_);connect(repoOverview_,&QPushButton::clicked,this,&MainWindow::showRepositoryOverview);
+    patchMailTools_=button(tr("本地补丁与邮件"));side->addWidget(patchMailTools_);connect(patchMailTools_,&QPushButton::clicked,this,&MainWindow::openPatchMailTools);
     trackingGraph_=button(tr("本地跟踪分歧"));side->addWidget(trackingGraph_);
     ancestorGraph_=button(tr("比较共同祖先"));side->addWidget(ancestorGraph_);
     connect(trackingGraph_,&QPushButton::clicked,this,[this]{queryFixedGraph(true);});
     connect(ancestorGraph_,&QPushButton::clicked,this,[this]{queryFixedGraph(false);});
+    side->addWidget(label(tr("存储与传输"),"section"));
+    storagePack_=button(tr("创建对象包（本地）"));storagePack_->setObjectName("storagePackButton");side->addWidget(storagePack_);connect(storagePack_,&QPushButton::clicked,this,&MainWindow::prepareStoragePack);
+    storageIndex_=button(tr("创建包索引（本地）"));storageIndex_->setObjectName("storageIndexButton");side->addWidget(storageIndex_);connect(storageIndex_,&QPushButton::clicked,this,[this]{prepareStorageInput(false);});
+    storageUnpack_=button(tr("解包对象（仅预检）"));storageUnpack_->setObjectName("storageUnpackButton");side->addWidget(storageUnpack_);connect(storageUnpack_,&QPushButton::clicked,this,[this]{prepareStorageInput(true);});
+    storageStream_=button(tr("导出历史流（本地）"));storageStream_->setObjectName("storageStreamButton");side->addWidget(storageStream_);connect(storageStream_,&QPushButton::clicked,this,&MainWindow::prepareStorageStream);
+    storageStreamImport_=button(tr("导入历史流（仅预检）"));storageStreamImport_->setObjectName("storageStreamImportButton");side->addWidget(storageStreamImport_);connect(storageStreamImport_,&QPushButton::clicked,this,&MainWindow::prepareStorageStreamImport);
+    storageStatic_=button(tr("静态服务元数据（模拟）"));storageStatic_->setObjectName("storageStaticButton");side->addWidget(storageStatic_);
+    connect(storageStatic_,&QPushButton::clicked,this,[this]{if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
+        gitdock::v1::Request q;q.mutable_storage_static_info()->set_tree_id(repo_.tree_id());queue({Kind::StorageStaticInfo,std::move(q)});});
+    storageCapability_=button(tr("传输组件兼容诊断"));storageCapability_->setObjectName("storageCapabilityButton");side->addWidget(storageCapability_);connect(storageCapability_,&QPushButton::clicked,this,&MainWindow::queryStorageCapability);
+    side->addWidget(label(tr("维护与诊断"),"section"));
+    maintenanceTask_=button(tr("仓库维护（副本模拟）"));maintenanceTask_->setObjectName("maintenanceTaskButton");side->addWidget(maintenanceTask_);
+    connect(maintenanceTask_,&QPushButton::clicked,this,[this]{
+        if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();bool ok=false;
+        const QStringList names={tr("提交图更新（独立副本模拟）"),tr("现有多包索引校验")};
+        const auto selected=QInputDialog::getItem(this,tr("选择维护模拟任务"),tr("仅独立副本模拟或只读校验；不运行源维护或注册计划。"),names,0,false,&ok);
+        if(ok&&hasRepo_&&!active_&&repo_.tree_id()==tree)queryMaintenanceTask(selected==names[0]?gitdock::v1::MAINTENANCE_TASK_KIND_GRAPH_SIMULATION:gitdock::v1::MAINTENANCE_TASK_KIND_MIDX_VERIFY);
+    });
     maintenanceDiagnostic_=button(tr("导出统计诊断包"));maintenanceDiagnostic_->setObjectName("maintenanceDiagnosticButton");side->addWidget(maintenanceDiagnostic_);
     connect(maintenanceDiagnostic_,&QPushButton::clicked,this,[this]{
         if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
@@ -1131,6 +1161,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
                     previewStatus_->setText(qs(r.failure().message())+tr("。请返回工作区重新刷新。"));
                 } else previewStatus_->setText(qs(r.failure().message()));
             }
+        } else if(kind==Kind::EnrollmentPreflight&&r.has_enrollment_preflight()&&hasRepo_&&r.enrollment_preflight().tree_id()==repo_.tree_id()){
+            showEnrollmentPreflight(r.enrollment_preflight());
         } else if(kind==Kind::StageCandidate&&r.has_stage_candidate()&&pages_->currentWidget()==worktreePage_&&hasRepo_){
             showStageCandidate(r.stage_candidate(),finished.request.stage_candidate());
         } else if(kind==Kind::BackupInspect&&r.has_backup_inspect()&&hasRepo_&&
@@ -1158,6 +1190,25 @@ void MainWindow::result(const gitdock::v1::Response &r) {
             showFixedGraph(finished.request,r);
         } else if(kind==Kind::MaintenanceSpace&&r.has_maintenance_space()&&r.maintenance_space().tree_id()==repo_.tree_id()&&r.maintenance_space().tree_id()==finished.request.maintenance_space().tree_id()){
             if(pages_->currentWidget()==historyPage_)showMaintenanceSpace(r.maintenance_space());
+        } else if(kind==Kind::StorageStream&&r.has_storage_stream()&&r.storage_stream().tree_id()==repo_.tree_id()&&r.storage_stream().tree_id()==finished.request.storage_stream().tree_id()&&r.storage_stream().commit_oid()==finished.request.storage_stream().commit_oid()&&r.storage_stream().anonymize()==finished.request.storage_stream().anonymize()){
+            if(pages_->currentWidget()==historyPage_)showStorageStream(r.storage_stream());
+        } else if(kind==Kind::StorageStreamImport&&r.has_storage_stream_import()&&r.storage_stream_import().tree_id()==repo_.tree_id()&&r.storage_stream_import().tree_id()==finished.request.storage_stream_import().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showStorageStreamImport(r.storage_stream_import(),finished.request.storage_stream_import());
+        } else if(kind==Kind::StorageStaticInfo&&r.has_storage_static_info()&&r.storage_static_info().tree_id()==repo_.tree_id()&&r.storage_static_info().tree_id()==finished.request.storage_static_info().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showStorageStaticInfo(r.storage_static_info());
+        } else if(kind==Kind::StorageCapability&&r.has_storage_capability()&&r.storage_capability().tree_id()==repo_.tree_id()&&r.storage_capability().tree_id()==finished.request.storage_capability().tree_id()&&r.storage_capability().kind()==finished.request.storage_capability().kind()){
+            if(pages_->currentWidget()==historyPage_)showStorageCapability(r.storage_capability());
+        } else if(kind==Kind::StoragePack&&r.has_storage_pack()&&r.storage_pack().tree_id()==repo_.tree_id()&&r.storage_pack().tree_id()==finished.request.storage_pack().tree_id()){
+            const auto &v=r.storage_pack();const auto &q=finished.request.storage_pack();bool same=v.commit_oids_size()==q.commit_oids_size();
+            for(int i=0;same&&i<v.commit_oids_size();++i)same=v.commit_oids(i)==q.commit_oids(i);
+            if(!same){offline(tr("对象包输入与响应不一致"));return;}
+            if(pages_->currentWidget()==historyPage_)showStoragePack(v);
+        } else if(kind==Kind::StorageIndex&&r.has_storage_index()&&r.storage_index().tree_id()==repo_.tree_id()&&r.storage_index().tree_id()==finished.request.storage_index().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showStorageIndex(r.storage_index(),finished.request.storage_index());
+        } else if(kind==Kind::StorageUnpack&&r.has_storage_unpack()&&r.storage_unpack().tree_id()==repo_.tree_id()&&r.storage_unpack().tree_id()==finished.request.storage_unpack().tree_id()){
+            if(pages_->currentWidget()==historyPage_)showStorageUnpack(r.storage_unpack(),finished.request.storage_unpack());
+        } else if(kind==Kind::MaintenanceTask&&r.has_maintenance_task()&&r.maintenance_task().tree_id()==repo_.tree_id()&&r.maintenance_task().tree_id()==finished.request.maintenance_task().tree_id()&&r.maintenance_task().kind()==finished.request.maintenance_task().kind()){
+            if(pages_->currentWidget()==historyPage_)showMaintenanceTask(r.maintenance_task());
         } else if(kind==Kind::MaintenanceDiagnosticArchive&&r.has_maintenance_diagnostic_archive()&&r.maintenance_diagnostic_archive().tree_id()==repo_.tree_id()&&r.maintenance_diagnostic_archive().tree_id()==finished.request.maintenance_diagnostic_archive().tree_id()){
             if(pages_->currentWidget()==historyPage_)showMaintenanceDiagnosticArchive(r.maintenance_diagnostic_archive());
         } else if(kind==Kind::MaintenanceIssueDraft&&r.has_maintenance_issue_draft()&&r.maintenance_issue_draft().tree_id()==repo_.tree_id()&&r.maintenance_issue_draft().tree_id()==finished.request.maintenance_issue_draft().tree_id()){
@@ -1563,6 +1614,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         } else if(kind==Kind::FileHistory && r.has_file_history()&&r.file_history().tree_id()==repo_.tree_id()&&
                   r.file_history().oid()==finished.request.file_history().oid()&&r.file_history().path_key()==finished.request.file_history().path_key()){
             if(pages_->currentWidget()==historyPage_)showFileHistory(r.file_history());
+        } else if(kind==Kind::PatchExport&&r.has_patch_export()){showPatchExport(finished.request.patch_export(),r.patch_export());
+        } else if(kind==Kind::PatchInput&&r.has_patch_input()){showPatchInput(finished.request.patch_input(),r.patch_input());
         } else if(kind==Kind::ThreeWayFile&&r.has_three_way_file()){showThreeWayFile(finished.request.three_way_file(),r.three_way_file());
         } else if(kind==Kind::MergeMessage&&r.has_merge_message()){showMergeMessage(finished.request.merge_message(),r.merge_message());
         } else if(kind==Kind::MergeConflict && r.has_merge_conflict()&&r.merge_conflict().tree_id()==repo_.tree_id()&&
@@ -3399,7 +3452,12 @@ void MainWindow::updateControls() {
     indexButton_->setEnabled(hasRepo_ && !active_ && !indexId_ && !repo_.shallow() &&
         repo_.git_dir()==repo_.common_dir() && !repo_.head_oid().empty());
     indexButton_->setText(indexId_ ? tr("私有索引已启用") : tr("加速历史（预览）"));
+    patchMailTools_->setEnabled(hasRepo_&&!active_);
     trackingGraph_->setEnabled(hasRepo_&&!active_);ancestorGraph_->setEnabled(hasRepo_&&!active_);
+    storageStream_->setEnabled(hasRepo_&&!active_);storageStreamImport_->setEnabled(hasRepo_&&!active_);
+    storageStatic_->setEnabled(hasRepo_&&!active_);storageCapability_->setEnabled(hasRepo_&&!active_);
+    storagePack_->setEnabled(hasRepo_&&!active_);storageIndex_->setEnabled(hasRepo_&&!active_);storageUnpack_->setEnabled(hasRepo_&&!active_);
+    maintenanceTask_->setEnabled(hasRepo_&&!active_);
     maintenanceDiagnostic_->setEnabled(hasRepo_&&!active_);maintenanceIssue_->setEnabled(hasRepo_&&!active_);
     maintenanceExpiry_->setEnabled(hasRepo_&&!active_);
     maintenanceGc_->setEnabled(hasRepo_&&!active_);maintenanceRedundant_->setEnabled(hasRepo_&&!active_);
@@ -3769,3 +3827,27 @@ void MainWindow::presentPatchRange(const gitdock::v1::PatchRangeComparison &resu
 
 #include "MergePolicy.inc"
 #include "MaintenanceExport.inc"
+
+void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight &v){
+    QString report=v.structural_candidate()?tr("结构预观察一致（不是登记成功）"):tr("当前仓库未满足初始结构要求");
+    report+=tr("\n写入授权：未授予\n对象格式：%1\nHEAD 状态：%2\n已观察元数据项：%3")
+        .arg(qs(v.object_format()),qs(v.head_kind())).arg(v.metadata_entries());
+    const QHash<QString,QString> reasons{{"unsupported_repository_topology",tr("不支持裸仓库、浅克隆、链接工作树或进行中的操作")},
+        {"detached_head",tr("分离 HEAD")},{"unsupported_platform",tr("未完成当前平台物理身份核验")},
+        {"mount_identity_unverified",tr("无法核验挂载设备身份")},{"metadata_unverified",tr("元数据无法安全读取")},
+        {"metadata_changed",tr("元数据已变化，请重新打开")},{"linked_or_foreign_metadata",tr("链接、多重硬链接、异主或可被其他用户修改的元数据")},
+        {"observation_budget_exceeded",tr("超过预检读取预算")},{"external_lock_present",tr("检测到外部锁；不会删除")},
+        {"unsupported_index_or_object_store",tr("索引或对象存储特性不支持")},{"unsupported_metadata_feature",tr("存在尚未支持的仓库特性")},
+        {"hooks_present",tr("存在钩子；不会执行或移除")},{"unsupported_head_name",tr("分支名称超出初始支持范围")},
+        {"unsupported_local_configuration",tr("本地配置超出初始最小支持范围")}};
+    for(const auto &b:v.blockers())report+="\n• "+reasons.value(qs(b),tr("存在尚未核验的结构条件"));
+    report+=tr("\n\n后续仍需：安装 attestation、持久登记、完整索引/对象/工作区备份、独立恢复、外部并发及原子 CAS、耐久回执和读回、平台安全评审。\n本次没有执行 Git 写命令、登记、创建锁或修改仓库，不可作为未来操作许可。");
+    QMessageBox::information(this,tr("现有仓库写入登记预检（只读）"),report);
+}
+
+#include "PatchMail.inc"
+#include "StoragePack.inc"
+
+#include "StorageDiagnostics.inc"
+
+#include "StorageStream.inc"

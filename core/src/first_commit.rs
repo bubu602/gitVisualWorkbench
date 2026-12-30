@@ -124,6 +124,17 @@ impl Receipt{
         Confirmation{plan:self.plan,dedup:key(b"receipt",&[&self.encode()]),fingerprint:self.before,repository:self.repository,
             intent:ledger::Intent::Commit,resources:vec![objects,index,reference_resource(self.repository)]}
     }
+    /// Observation-only lookup for a durable owned-workspace record,
+    /// including terminal tasks. Never submits or mints a ticket.
+    pub(crate) fn load_record(ledger:&Ledger,stored:&[u8])->Result<(Self,Task)>{
+        let receipt=Self::decode(stored)?;
+        let task=ledger.lookup_plan(receipt.repository,receipt.plan)?.ok_or(Error::Stale)?;
+        if ledger.verify_identity(task.id,&receipt.confirmation())?!=task{return Err(Error::Stale);}
+        Ok((receipt,task))
+    }
+    pub(crate) fn matches_completed_image(&self,image:&Image)->Result<bool>{
+        Ok(image.repository==self.repository&&image.tree==self.tree&&image.fingerprint()?==self.expected)
+    }
     pub fn load_unresolved(ledger:&Ledger,entry:&ledger::Unresolved,stored:&[u8])->Result<Self>{
         let receipt=Self::decode(stored)?;
         if entry.intent!=ledger::Intent::Commit||receipt.plan!=entry.plan||ledger.verify_identity(entry.task.id,&receipt.confirmation())?!=entry.task{

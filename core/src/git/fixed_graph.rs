@@ -22,7 +22,7 @@ pub(super) fn graph_layout(ctx:&Context)->Result<()>{
         }
     }Ok(())
 }
-fn remote_ok(s:&str)->bool{
+pub(super) fn remote_ok(s:&str)->bool{
     let Some(tail)=s.strip_prefix("refs/remotes/")else{return false};
     s.len()<=255 && tail.contains('/') && !tail.ends_with("/HEAD") && !s.contains("..") &&
     tail.split('/').all(|p|!p.is_empty()&&!p.starts_with('.')&&!p.ends_with('.')&&!p.ends_with(".lock")&&
@@ -65,7 +65,7 @@ impl Git{
         self.graph_shallow_guard(ctx,&c).await?;self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;graph_layout(ctx)?;
         Ok(CommitAncestors{tree_id:q.tree_id.clone(),left_oid:q.left_oid.clone(),right_oid:q.right_oid.clone(),merge_bases})
     }
-    async fn observed_tracking(&self,ctx:&Context,q:&TrackingDraftQuery,c:&Cancel)->Result<String>{
+    pub(super) async fn observed_tracking(&self,ctx:&Context,q:&TrackingDraftQuery,c:&Cancel)->Result<String>{
         let (exit,out)=self.fixed_graph_call(&ctx.cwd,&["for-each-ref","--count=2","--format=%(refname)%00%(objectname)%00%(symref)",&q.remote_ref],c).await?;
         if exit!=Some(0){return Err(failed());}
         let mut fields=out.strip_suffix(b"\n").ok_or_else(unsupported)?.split(|b|*b==0);

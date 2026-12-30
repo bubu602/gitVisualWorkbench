@@ -19,6 +19,7 @@ target_link_libraries(gitdock_protocol PUBLIC protobuf::libprotobuf)
 target_include_directories(gitdock_protocol PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
 add_library(gitdock_ui STATIC
     desktop/src/CoreClient.cpp desktop/src/CoreClient.h
+    desktop/src/OwnedFirstDialog.cpp desktop/src/OwnedFirstDialog.h
     desktop/src/TaskAudit.cpp desktop/src/TaskAudit.h
     desktop/src/HistoryModel.cpp desktop/src/HistoryModel.h
     desktop/src/FilePreviewModel.cpp desktop/src/FilePreviewModel.h

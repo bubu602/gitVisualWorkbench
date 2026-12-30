@@ -1,0 +1,132 @@
+//! Read-only existing-repository structural preflight. No enrollment record,
+//! executable call, backup, lock, authorization token, or source mutation.
+use crate::{git::{Cancel,failure},pb};
+type R<T>=Result<T,pb::Failure>;
+fn stale()->pb::Failure{failure(pb::ErrorCode::StaleContext,"仓库身份或观察状态已变化；请重新打开")}
+fn canceled()->pb::Failure{failure(pb::ErrorCode::Canceled,"查询已取消")}
+fn report(q:pb::EnrollmentPreflightQuery,repo:&pb::Repository,issue:&str,count:u32,index:bool)->pb::EnrollmentPreflight{
+    pb::EnrollmentPreflight{tree_id:q.tree_id,object_format:repo.object_format.clone(),head_kind:if repo.head_oid.is_empty(){"unborn".into()}else{"born".into()},
+        metadata_entries:count,index_present:index,structural_candidate:issue.is_empty(),write_authorized:false,
+        blockers:if issue.is_empty(){Vec::new()}else{vec![issue.into()]},
+        pending:vec!["installation_attestation".into(),"durable_enrollment".into(),"worktree_index_object_backup".into(),"independent_restore".into(),
+            "external_writer_and_atomic_cas".into(),"durable_receipt_and_readback".into(),"platform_security_review".into()]}
+}
+pub fn preflight(q:pb::EnrollmentPreflightQuery,repo:pb::Repository,identity:[(u64,u64);3],raw_head:String,cancel:&Cancel)->R<pb::EnrollmentPreflight>{
+    if *cancel.borrow(){return Err(canceled());}if q.tree_id!=repo.tree_id{return Err(stale());}
+    if repo.bare||repo.shallow||!repo.sequence.is_empty()||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]{
+        return Ok(report(q,&repo,"unsupported_repository_topology",0,false));}
+    if raw_head.is_empty(){return Ok(report(q,&repo,"detached_head",0,false));}
+    #[cfg(target_os="linux")]
+    {return linux::run(q,repo,identity,raw_head,cancel);}
+    #[cfg(not(target_os="linux"))]
+    {Ok(report(q,&repo,"unsupported_platform",0,false))}
+}
+#[cfg(target_os="linux")]
+mod linux{
+    use super::*;
+    use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt};
+    use cap_std::{ambient_authority,fs::{Dir,Metadata,MetadataExt,OpenOptions,OpenOptionsExt}};
+    use sha2::{Digest,Sha256};
+    use std::{fs,io::{Read,ErrorKind},os::fd::AsRawFd,path::Path};
+    type S<T>=Result<T,&'static str>;
+    const MAX:usize=8192;
+    type Fingerprint=[u8;32];
+    fn id(m:&Metadata)->(u64,u64){(m.dev(),m.ino())}
+    fn check(m:&Metadata,device:u64)->bool{m.dev()==device&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o022==0&&
+        (m.is_dir()||(m.is_file()&&m.nlink()==1))}
+    fn stamp(m:&Metadata)->[u64;9]{[m.dev(),m.ino(),m.mode() as u64,m.uid() as u64,m.nlink(),m.len(),m.mtime() as u64,m.mtime_nsec() as u64,m.ctime_nsec() as u64]}
+    fn add(d:&mut Sha256,b:&[u8]){d.update((b.len() as u64).to_be_bytes());d.update(b);}
+    fn md(d:&mut Sha256,m:&Metadata){for v in stamp(m){d.update(v.to_be_bytes());}d.update(m.ctime().to_be_bytes());}
+    fn mount(f:&fs::File)->S<u64>{let mut s=std::mem::MaybeUninit::<libc::statx>::zeroed();let rc=unsafe{libc::statx(f.as_raw_fd(),b"\0".as_ptr().cast(),libc::AT_EMPTY_PATH|libc::AT_STATX_SYNC_AS_STAT,libc::STATX_MNT_ID,s.as_mut_ptr())};
+        if rc!=0{return Err("mount_identity_unverified");}let s=unsafe{s.assume_init()};if s.stx_mask&libc::STATX_MNT_ID==0{return Err("mount_identity_unverified");}Ok(s.stx_mnt_id)}
+    fn dir_mount(d:&Dir)->S<u64>{mount(&d.try_clone().map_err(|_|"metadata_unverified")?.into_std_file())}
+    fn open_root(path:&Path)->S<Dir>{if path.canonicalize().map_err(|_|"metadata_unverified")?!=path{return Err("metadata_unverified");}
+        let p=Dir::open_ambient_dir(path.parent().ok_or("metadata_unverified")?,ambient_authority()).map_err(|_|"metadata_unverified")?;
+        p.open_dir_nofollow(path.file_name().ok_or("metadata_unverified")?).map_err(|_|"metadata_unverified")}
+    fn file(d:&Dir,name:&Path,m:&Metadata,dev:u64,mnt:u64)->S<cap_std::fs::File>{
+        if !m.is_file()||!check(m,dev){return Err("linked_or_foreign_metadata");}
+        let mut o=OpenOptions::new();o.read(true).follow(FollowSymlinks::No).custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);
+        let f=d.open_with(name,&o).map_err(|_|"metadata_unverified")?;let actual=f.metadata().map_err(|_|"metadata_unverified")?;
+        if !check(&actual,dev)||stamp(&actual)!=stamp(m)||mount(&f.try_clone().map_err(|_|"metadata_unverified")?.into_std())?!=mnt{return Err("linked_or_foreign_metadata");}Ok(f)
+    }
+    fn read(d:&Dir,name:&Path,dev:u64,mnt:u64,limit:u64)->S<Option<Vec<u8>>>{
+        let m=match d.symlink_metadata(name){Ok(v)=>v,Err(e)if e.kind()==ErrorKind::NotFound=>return Ok(None),_=>return Err("metadata_unverified")};
+        if m.len()>limit{return Err("observation_budget_exceeded");}
+        let mut f=file(d,name,&m,dev,mnt)?;let mut b=Vec::new();(&mut f).take(limit+1).read_to_end(&mut b).map_err(|_|"metadata_unverified")?;
+        if b.len() as u64!=m.len()||stamp(&f.metadata().map_err(|_|"metadata_unverified")?)!=stamp(&m)||
+            stamp(&d.symlink_metadata(name).map_err(|_|"metadata_unverified")?)!=stamp(&m){return Err("metadata_changed");}Ok(Some(b))
+    }
+    fn dir(d:&Dir,name:&Path,dev:u64,mnt:u64)->S<Dir>{
+        let m=d.symlink_metadata(name).map_err(|_|"metadata_unverified")?;
+        if !m.is_dir()||!check(&m,dev){return Err("linked_or_foreign_metadata");}
+        let child=d.open_dir_nofollow(name).map_err(|_|"linked_or_foreign_metadata")?;
+        if stamp(&child.dir_metadata().map_err(|_|"metadata_unverified")?)!=stamp(&m)||dir_mount(&child)?!=mnt{return Err("linked_or_foreign_metadata");}Ok(child)
+    }
+    fn walk(root:&Dir,depth:usize,count:&mut usize,d:&mut Sha256,dev:u64,mnt:u64,cancel:&Cancel)->S<()>{
+        if depth>16{return Err("observation_budget_exceeded");}
+        let before=root.dir_metadata().map_err(|_|"metadata_unverified")?;md(d,&before);
+        let mut names=Vec::new();for e in root.entries().map_err(|_|"metadata_unverified")?{
+            if *cancel.borrow(){return Err("canceled");}*count+=1;if *count>MAX{return Err("observation_budget_exceeded");}
+            names.push(e.map_err(|_|"metadata_unverified")?.file_name());}
+        names.sort();for name in names{
+            let raw=name.as_encoded_bytes();if raw.ends_with(b".lock"){return Err("external_lock_present");}
+            if raw.starts_with(b"sharedindex.")||raw.ends_with(b".promisor"){return Err("unsupported_index_or_object_store");}
+            let name=Path::new(&name);let m=root.symlink_metadata(name).map_err(|_|"metadata_unverified")?;
+            if !check(&m,dev){return Err("linked_or_foreign_metadata");}add(d,raw);md(d,&m);
+            if m.is_dir(){walk(&dir(root,name,dev,mnt)?,depth+1,count,d,dev,mnt,cancel)?;}
+            else{let _=file(root,name,&m,dev,mnt)?;}
+        }
+        if stamp(&root.dir_metadata().map_err(|_|"metadata_unverified")?)!=stamp(&before){return Err("metadata_changed");}Ok(())
+    }
+    // Strict minimal grammar, not a Git config evaluator. No includes, aliases,
+    // credentials, hook paths, filters, remotes, arbitrary extension, or config
+    // values leave the core. Ordinary repositories may intentionally fail.
+    fn minimal_config(bytes:&[u8],fmt:&str)->bool{
+        let Ok(s)=std::str::from_utf8(bytes)else{return false;};let mut section="";let mut seen=std::collections::BTreeSet::new();
+        for line in s.lines(){let l=line.trim();if l.is_empty(){continue;}if l=="[core]"{section="core";continue;}if l=="[extensions]"{section="extensions";continue;}
+            let Some((k,v))=l.split_once('=')else{return false;};let k=k.trim();let v=v.trim();
+            if !seen.insert((section,k)){return false;}
+            if !match (section,k,v){("core","repositoryformatversion","0")=>fmt=="sha1",("core","repositoryformatversion","1")=>fmt=="sha256",
+                ("core","filemode","true"|"false")|("core","bare","false")|("core","logallrefupdates","true")|("core","autocrlf","false")|
+                ("core","ignorecase","false")=>true,("extensions","objectformat","sha256")=>fmt=="sha256",_=>false}{return false;}
+        }
+        seen.contains(&("core","repositoryformatversion"))&&seen.contains(&("core","bare"))&&(fmt!="sha256"||seen.contains(&("extensions","objectformat")))
+    }
+    fn present(d:&Dir,path:&str)->S<bool>{match d.symlink_metadata(path){Ok(_)=>Ok(true),Err(e)if e.kind()==ErrorKind::NotFound=>Ok(false),_=>Err("metadata_unverified")}}
+    fn observe(repo:&pb::Repository,identity:[(u64,u64);3],head:&str,cancel:&Cancel)->S<(Fingerprint,u32,bool)>{
+        let root=open_root(Path::new(&repo.root))?;
+        let rm=root.dir_metadata().map_err(|_|"metadata_unverified")?;let dev=rm.dev();let mnt=dir_mount(&root)?;
+        if !check(&rm,dev)||id(&rm)!=identity[0]||Path::new(&repo.git_dir)!=Path::new(&repo.root).join(".git"){return Err("metadata_changed");}
+        let git=dir(&root,Path::new(".git"),dev,mnt)?;if id(&git.dir_metadata().map_err(|_|"metadata_unverified")?)!=identity[1]{return Err("metadata_changed");}
+        let mut d=Sha256::new();md(&mut d,&rm);let mut count=0;
+        walk(&git,0,&mut count,&mut d,dev,mnt,cancel)?;
+        for p in ["commondir","worktrees","reftable","objects/info/alternates","info/attributes","config.worktree","packed-refs","shallow",
+          "MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer","rebase-merge","rebase-apply","modules","refs/replace","info/grafts","info/sparse-checkout"]{
+            if present(&git,p)?{return Err("unsupported_metadata_feature");}}
+        if present(&git,"hooks")?{let h=dir(&git,Path::new("hooks"),dev,mnt)?;
+            if h.entries().map_err(|_|"metadata_unverified")?.next().is_some(){return Err("hooks_present");}}
+        if !head.starts_with("refs/heads/")||head.split('/').any(|p|p.is_empty()||p=="."||p==".."||!p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))){return Err("unsupported_head_name");}
+        let actual=read(&git,Path::new("HEAD"),dev,mnt,1024)?.ok_or("metadata_unverified")?;
+        if actual!=format!("ref: {head}\n").as_bytes(){return Err("metadata_changed");}add(&mut d,&actual);
+        let cfg=read(&git,Path::new("config"),dev,mnt,64*1024)?.ok_or("metadata_unverified")?;
+        if !minimal_config(&cfg,&repo.object_format){return Err("unsupported_local_configuration");}add(&mut d,&cfg);
+        let index=read(&git,Path::new("index"),dev,mnt,32*1024*1024)?;
+        if let Some(i)=&index{if i.len()<12||!i.starts_with(b"DIRC"){return Err("unsupported_index_or_object_store");}add(&mut d,i);}
+        else{add(&mut d,b"absent index");}
+        let mut reference=git.try_clone().map_err(|_|"metadata_unverified")?;let parts=head.split('/').collect::<Vec<_>>();
+        for p in &parts[..parts.len()-1]{if !present(&reference,p)?{return Err("unsupported_metadata_feature");} reference=dir(&reference,Path::new(p),dev,mnt)?;}
+        let oid=read(&reference,Path::new(parts.last().unwrap()),dev,mnt,128)?;
+        if repo.head_oid.is_empty(){if oid.is_some(){return Err("metadata_changed");}}
+        else if oid.as_deref()!=Some(format!("{}\n",repo.head_oid).as_bytes()){return Err("metadata_changed");}
+        add(&mut d,&oid.unwrap_or_default());Ok((d.finalize().into(),count as u32,index.is_some()))
+    }
+    pub(super) fn run(q:pb::EnrollmentPreflightQuery,repo:pb::Repository,identity:[(u64,u64);3],head:String,cancel:&Cancel)->R<pb::EnrollmentPreflight>{
+        let a=observe(&repo,identity,&head,cancel);if *cancel.borrow(){return Err(canceled());}
+        let b=observe(&repo,identity,&head,cancel);if *cancel.borrow(){return Err(canceled());}
+        match (a,b){
+            (Ok(a),Ok(b))if a==b=>Ok(report(q,&repo,"",a.1,a.2)),
+            (Err(a),Err(b))if a==b=>Ok(report(q,&repo,a,0,false)),
+            _=>Err(stale())
+        }
+    }
+}

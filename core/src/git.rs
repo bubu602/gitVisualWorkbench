@@ -24,6 +24,10 @@ mod maintenance_gc;
 mod maintenance_expiry;
 mod presentation_review;
 mod maintenance_export;
+mod maintenance_task;
+mod storage_pack;
+mod storage_diagnostics;
+mod storage_stream;
 mod replacements;
 mod bisect;
 mod fixed_graph;
@@ -36,6 +40,7 @@ mod commit_inventory;
 mod merge_conflict;
 mod three_way_file;
 mod merge_message;
+mod patch_mail;
 mod reuse_observation;
 mod rebase_draft;
 mod patch_identity;
@@ -444,6 +449,9 @@ async fn collect<R: AsyncRead + Unpin>(mut r: R, cap: usize) -> Result<Vec<u8>> 
 }
 
 impl Git {
+    pub async fn owned_first_plan(&self,q:crate::pb::OwnedFirstPlanRequest,generation:u64,cancel:Cancel)->Result<(crate::pb::OwnedFirstPlan,crate::owned_first::Session)>{
+        crate::owned_first::Session::prepare(self.exe.clone(),q,generation,cancel).await
+    }
     pub async fn probe(executable: &str, cancel: Cancel) -> Result<Self> {
         let path = Path::new(executable);
         if !path.is_absolute() || !path.is_file() {
@@ -989,6 +997,15 @@ impl Git {
         let report=tokio::task::spawn_blocking(move||crate::backup_inspector::precheck(&q,&roots,&c)).await.map_err(|_|failed())??;
         self.check_context(ctx,&tree,&cancel).await?;
         if ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+        Ok(report)
+    }
+    pub async fn enrollment_preflight(&self,ctx:&Context,q:crate::pb::EnrollmentPreflightQuery,cancel:Cancel)->Result<crate::pb::EnrollmentPreflight>{
+        if q.tree_id!=ctx.repo.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换，请刷新"));}
+        let identity=repository_identity(&ctx.repo)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+        let repo=ctx.repo.clone();let head=ctx.head_ref_raw.clone();let c=cancel.clone();
+        let report=tokio::task::spawn_blocking(move||crate::enrollment_preflight::preflight(q,repo,identity,head,&c)).await.map_err(|_|failed())??;
+        if repository_identity(&ctx.repo)?!=identity||*cancel.borrow(){return Err(failure(ErrorCode::StaleContext,"工作树已变化，请重新检查"));}
         Ok(report)
     }
     pub async fn write_occupancy(&self,ctx:&Context,q:&crate::pb::WriteOccupancyQuery,cancel:Cancel)->Result<crate::pb::WriteOccupancy>{

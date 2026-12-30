@@ -390,16 +390,51 @@ void MainWindow::showMaintenanceExpiry(const gitdock::v1::MaintenanceExpiryPrevi
         for(int j=0;j<cols.size();++j)rows->setItem(i,j,new QTableWidgetItem(cols[j]));}
     bool current=true;auto *detail=button(tr("查看候选提交 / 恢复分支草稿"));detail->setObjectName("maintenanceExpiryDetail");detail->setEnabled(false);r->addWidget(detail);
     auto *copy=button(tr("复制完整对象标识"));copy->setEnabled(false);r->addWidget(copy);
-    auto selection=[&]{int i=rows->currentRow();bool ok=current&&i>=0&&i<preview.candidates_size();copy->setEnabled(ok);detail->setEnabled(ok&&preview.candidates(i).object_type()=="commit");};
+    rows->setSelectionMode(QAbstractItemView::SingleSelection);
+    auto selectedRow=[&](){const auto selected=rows->selectionModel()->selectedRows();return selected.size()==1?selected.first().row():-1;};
+    auto selection=[&]{const int i=selectedRow();bool ok=current&&i>=0&&i<preview.candidates_size();copy->setEnabled(ok);detail->setEnabled(ok&&preview.candidates(i).object_type()=="commit");};
     connect(rows,&QTableWidget::itemSelectionChanged,&dialog,selection);
+    connect(rows,&QTableWidget::currentCellChanged,&dialog,[&](int,int,int,int){selection();});
     connect(expiry,&QComboBox::currentIndexChanged,&dialog,[&](int){current=false;rows->setEnabled(false);selection();status->setText(tr("过期条件已更改，旧候选无效。请重新预演。"));});
-    connect(copy,&QPushButton::clicked,&dialog,[&]{if(current&&rows->currentRow()>=0)QApplication::clipboard()->setText(rows->item(rows->currentRow(),0)->text());});
+    connect(copy,&QPushButton::clicked,&dialog,[&]{const int i=selectedRow();if(current&&i>=0)QApplication::clipboard()->setText(rows->item(i,0)->text());});
     enum Next{None,Refresh,Detail};Next next=None;QString oid;
-    connect(detail,&QPushButton::clicked,&dialog,[&]{int i=rows->currentRow();if(!current||i<0||i>=preview.candidates_size()||preview.candidates(i).object_type()!="commit")return;
+    connect(detail,&QPushButton::clicked,&dialog,[&]{const int i=selectedRow();if(!current||i<0||i>=preview.candidates_size()||preview.candidates(i).object_type()!="commit")return;
         oid=qs(preview.candidates(i).oid());current=false;next=Detail;dialog.accept();});
     auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *cancel=button(tr("取消"));auto *refresh=button(tr("重新预演候选"));actions->addWidget(cancel);actions->addWidget(refresh);
     connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);connect(refresh,&QPushButton::clicked,&dialog,[&]{next=Refresh;dialog.accept();});
     dialog.exec();if(!hasRepo_||active_||repo_.tree_id()!=preview.tree_id()||pages_->currentWidget()!=historyPage_)return;
     if(next==Refresh)queryMaintenanceExpiry(expiry->currentData().toUInt());
     if(next==Detail&&!oid.isEmpty()){setStatus(tr("已退出旧候选清单。查看提交后可进入恢复分支草稿；未创建保护引用。"));openListedDetail(oid);}
+}
+
+// GD-122: real private task simulation and typed stage readback only.
+void MainWindow::queryMaintenanceTask(gitdock::v1::MaintenanceTaskKind kind){
+    if(!hasRepo_||active_||kind==gitdock::v1::MAINTENANCE_TASK_KIND_UNSPECIFIED)return;
+    leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_maintenance_task();v->set_tree_id(repo_.tree_id());v->set_kind(kind);queue({Kind::MaintenanceTask,std::move(q)});
+}
+void MainWindow::showMaintenanceTask(const gitdock::v1::MaintenanceTaskSimulation &task){
+    QDialog dialog(this);dialog.setWindowTitle(tr("仓库维护（独立副本模拟）"));dialog.resize(920,490);
+    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-122"),"section"));
+    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    l->addWidget(label(tr("执行模式：手动选择模拟任务")));auto *kind=new QComboBox;
+    kind->addItem(tr("提交图更新（独立副本模拟）"),int(gitdock::v1::MAINTENANCE_TASK_KIND_GRAPH_SIMULATION));
+    kind->addItem(tr("现有多包索引校验"),int(gitdock::v1::MAINTENANCE_TASK_KIND_MIDX_VERIFY));
+    kind->setCurrentIndex(kind->findData(int(task.kind())));l->addWidget(kind);
+    auto *schedule=new QCheckBox(tr("自动安排后续任务（不可用）"));schedule->setEnabled(false);l->addWidget(schedule);
+    l->addWidget(label(tr("仅独立副本中的实际 Git 模拟或只读校验。本次结果不登记源仓库任务，不建立调度或执行授权。")));l->addStretch();
+    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    r->addWidget(label(tr("维护任务阶段（本次观测）"),"section"));
+    auto *rows=new QTableWidget(3,3);rows->setObjectName("maintenanceTaskRows");r->addWidget(rows);
+    rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("步骤"),tr("范围"),tr("状态")});rows->horizontalHeader()->setStretchLastSection(true);
+    const QStringList steps={tr("捕获"),tr("模拟任务"),tr("验证读回")};
+    const QStringList scopes={tr("直接对象及引用"),task.kind()==gitdock::v1::MAINTENANCE_TASK_KIND_GRAPH_SIMULATION?tr("私有提交图"):tr("现有多包索引"),tr("独立副本")};
+    const QStringList states={task.busy()?tr("活动锁：暂停"):task.captured()?tr("完成"):tr("未完成"),task.task_completed()?tr("完成"):tr("未完成/未建立"),task.readback_verified()?tr("通过"):tr("未通过/未运行")};
+    for(int i=0;i<3;++i){rows->setItem(i,0,new QTableWidgetItem(steps[i]));rows->setItem(i,1,new QTableWidgetItem(scopes[i]));rows->setItem(i,2,new QTableWidgetItem(states[i]));}
+    auto *status=label(qs(task.result()));status->setObjectName("maintenanceTaskStatus");r->addWidget(status);
+    if(task.generated_layers())r->addWidget(label(tr("私有生成并检查的提交图层数：%1").arg(task.generated_layers())));
+    r->addWidget(label(tr("未采集源维护历史；不自动执行后续任务。")));
+    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *run=button(tr("运行所选模拟任务"));actions->addWidget(close);actions->addWidget(run);
+    connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
+    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==task.tree_id()&&pages_->currentWidget()==historyPage_)
+        queryMaintenanceTask(static_cast<gitdock::v1::MaintenanceTaskKind>(kind->currentData().toInt()));
 }

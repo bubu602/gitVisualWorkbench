@@ -5,8 +5,10 @@ use gitdock_core::{framing, git::{self, Context, Git, WorkspaceRead}, pb::{
 use prost::Message;
 use tokio::{io, sync::{mpsc, watch}, task::JoinHandle};
 
+use gitdock_core::owned_first::Session as OwnedSession;
+
 const MAJOR: u32 = 1;
-enum Update { None, Git(Git), Repository(Context), Workspace(Option<WorkspaceRead>) }
+enum Update { None, Git(Git), Repository(Context), Workspace(Option<WorkspaceRead>), Owned(Option<OwnedSession>) }
 struct Completion { response: Response, update: Update }
 struct Active { id: u64, cancel: watch::Sender<bool>, worker: JoinHandle<Completion> }
 
@@ -18,7 +20,7 @@ fn error(r: &Request, code: ErrorCode, message: &str) -> Response {
 }
 
 async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
-    workspace: Option<WorkspaceRead>, cancel: git::Cancel) -> Completion {
+    workspace: Option<WorkspaceRead>, owned:Option<OwnedSession>,cancel: git::Cancel) -> Completion {
     // Each composed query future lives on the heap, rather than making
     // the dispatcher state inherit the largest Git worker future on its
     // thread stack. This matters most in debug and Windows builds.
@@ -46,6 +48,22 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         }),
         Some(Action::MaintenanceSpace(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().maintenance_space(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceSpace),
+        Some(Action::StorageStream(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().storage_stream(&ctx.unwrap(), &q, cancel)).await.map(Reply::StorageStream),
+        Some(Action::StorageStreamImport(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().storage_stream_import(&ctx.unwrap(), &q, cancel)).await.map(Reply::StorageStreamImport),
+        Some(Action::StorageStaticInfo(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().storage_static_info(&ctx.unwrap(), &q, cancel)).await.map(Reply::StorageStaticInfo),
+        Some(Action::StorageCapability(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().storage_capability(&ctx.unwrap(), &q, cancel)).await.map(Reply::StorageCapability),
+        Some(Action::StoragePack(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().storage_pack(&ctx.unwrap(), &q, cancel)).await.map(Reply::StoragePack),
+        Some(Action::StorageIndex(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().storage_index(&ctx.unwrap(), &q, cancel)).await.map(Reply::StorageIndex),
+        Some(Action::StorageUnpack(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().storage_unpack(&ctx.unwrap(), &q, cancel)).await.map(Reply::StorageUnpack),
+        Some(Action::MaintenanceTask(q)) if git.is_some() && ctx.is_some() =>
+            Box::pin(git.unwrap().maintenance_task(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceTask),
         Some(Action::MaintenanceDiagnosticArchive(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().maintenance_diagnostic_archive(&ctx.unwrap(), &q, cancel)).await.map(Reply::MaintenanceDiagnosticArchive),
         Some(Action::MaintenanceIssueDraft(q)) if git.is_some() && ctx.is_some() =>
@@ -245,6 +263,8 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::PatchEquivalence(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().patch_equivalence(&ctx.unwrap(), &q, cancel)).await.map(Reply::PatchEquivalence)
         }
+        Some(Action::PatchExport(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().patch_export(&ctx.unwrap(),&q,cancel)).await.map(Reply::PatchExport),
+        Some(Action::PatchInput(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().patch_input(&ctx.unwrap(),&q,cancel)).await.map(Reply::PatchInput),
         Some(Action::MergeMessage(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().merge_message(&ctx.unwrap(),&q,cancel)).await.map(Reply::MergeMessage),
         Some(Action::ThreeWayFile(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().three_way_file(&ctx.unwrap(),&q,cancel)).await.map(Reply::ThreeWayFile),
         Some(Action::MergeConflict(q)) if git.is_some() && ctx.is_some() => {
@@ -278,7 +298,18 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
                 Reply::WorktreePreview(page)
             })
         },
+        Some(Action::EnrollmentPreflight(q)) if git.is_some() && ctx.is_some()=>Box::pin(git.unwrap().enrollment_preflight(&ctx.unwrap(),q,cancel)).await.map(Reply::EnrollmentPreflight),
         Some(Action::StageCandidate(q)) if git.is_some() && ctx.is_some() => Box::pin(git.unwrap().stage_candidate(&ctx.unwrap(),workspace,q,cancel)).await.map(Reply::StageCandidate),
+        Some(Action::OwnedFirstPlan(q)) if git.is_some()&&ctx.is_none()=>
+            Box::pin(git.unwrap().owned_first_plan(q,r.generation,cancel)).await.map(|(plan,session)|{update=Update::Owned(Some(session));Reply::OwnedFirstPlan(plan)}),
+        Some(Action::OwnedFirstConfirm(q)) if git.is_some()&&ctx.is_none()&&owned.is_some()=>{
+            let (status,session)=Box::pin(owned.unwrap().confirm(q,r.generation,cancel)).await;
+            update=Update::Owned(Some(session));status.map(Reply::OwnedFirstConfirm)
+        },
+        Some(Action::OwnedFirstRecover(q)) if git.is_some()&&ctx.is_none()=>
+            Box::pin(OwnedSession::recover(q,cancel)).await.map(Reply::OwnedFirstRecover),
+        Some(Action::OwnedFirstPlan(_)|Action::OwnedFirstConfirm(_)|Action::OwnedFirstRecover(_))=>
+            Err(git::failure(ErrorCode::Unsupported,"普通打开的仓库没有应用自有写入能力")),
         Some(Action::StageConfirm(_))=>Err(git::failure(ErrorCode::Unsupported,"暂存写事务尚未开放")),
         Some(Action::WorktreeStatus(q)) if git.is_some() && ctx.is_some() => {
             Box::pin(git.unwrap().worktree_status(&ctx.unwrap(), workspace, q, cancel)).await.map(|(result, state)| {
@@ -356,6 +387,7 @@ async fn main() -> std::io::Result<()> {
     let mut git: Option<Git> = None;
     let mut ctx: Option<Context> = None;
     let mut workspace: Option<WorkspaceRead> = None;
+    let mut owned:Option<OwnedSession>=None;
     let mut active: Option<Active> = None;
     let mut last_id = 0;
     let mut idle_pending = false;
@@ -403,9 +435,9 @@ async fn main() -> std::io::Result<()> {
                     continue;
                 }
                 // A new open attempt invalidates the previous context, even if opening fails.
-                if matches!(&r.action, Some(Action::Open(_))) { ctx = None; }
+                if matches!(&r.action, Some(Action::Open(_))) { ctx = None;owned=None; }
                 if matches!(&r.action,Some(Action::FilePreview(q)) if q.snapshot_id.is_empty()) ||
-                    matches!(&r.action,Some(Action::RevisionFormat(_)|Action::IdentityVariable(_)|Action::TextPresentation(_)|Action::ArchiveOrigin(_)|Action::ThreeWayFile(_)|Action::MergeMessage(_)|Action::RefUpdateReview(_)|Action::SymbolicQuery(_)|Action::RevisionRange(_)|Action::RevisionResolve(_)|Action::RefStorage(_)|Action::RefLookup(_)|Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::MaintenanceRepackPreview(_)|Action::MaintenancePackRefsPreview(_)|Action::MaintenanceExpiry(_)|Action::MaintenanceDiagnosticArchive(_)|Action::MaintenanceIssueDraft(_)|Action::MaintenanceGcPlan(_)|Action::MaintenanceRedundant(_)|Action::MaintenanceGraph(_)|Action::MaintenanceMidx(_)|Action::MaintenanceIntegrity(_)|Action::RepositoryStructure(_)|Action::BackupInspect(_)|Action::BackupRestorePrecheck(_)|Action::WriteOccupancy(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::RemoteEndpointDraft(_)|Action::RemoteReview(_)|Action::ConfigDraft(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
+                    matches!(&r.action,Some(Action::PatchExport(_)|Action::PatchInput(_)|Action::RevisionFormat(_)|Action::IdentityVariable(_)|Action::TextPresentation(_)|Action::ArchiveOrigin(_)|Action::ThreeWayFile(_)|Action::MergeMessage(_)|Action::RefUpdateReview(_)|Action::SymbolicQuery(_)|Action::RevisionRange(_)|Action::RevisionResolve(_)|Action::RefStorage(_)|Action::RefLookup(_)|Action::CherryReview(_)|Action::ObjectInspect(_)|Action::IndexInspect(_)|Action::MaintenanceSpace(_)|Action::MaintenancePack(_)|Action::MaintenanceIndex(_)|Action::MaintenancePrunePacked(_)|Action::MaintenanceRepackPreview(_)|Action::MaintenancePackRefsPreview(_)|Action::MaintenanceExpiry(_)|Action::MaintenanceTask(_)|Action::EnrollmentPreflight(_)|Action::MaintenanceDiagnosticArchive(_)|Action::MaintenanceIssueDraft(_)|Action::MaintenanceGcPlan(_)|Action::MaintenanceRedundant(_)|Action::MaintenanceGraph(_)|Action::MaintenanceMidx(_)|Action::MaintenanceIntegrity(_)|Action::RepositoryStructure(_)|Action::BackupInspect(_)|Action::BackupRestorePrecheck(_)|Action::WriteOccupancy(_)|Action::FileHash(_)|Action::RefNameCheck(_)|Action::Replacements(_)|Action::CommitNote(_)|Action::LocalConfig(_)|Action::RemoteEndpointDraft(_)|Action::RemoteReview(_)|Action::ConfigDraft(_)|Action::MaintenanceConfig(_)|Action::AliasConfig(_)|Action::RemoteConfig(_)|Action::LargeFiles(_)|Action::ExactRefs(_)|Action::SignatureMetadata(_)|Action::CommitAttributes(_)|Action::ObjectMetadata(_)|Action::Contributors(_)|Action::VersionDescription(_)|Action::BisectDraft(_)|Action::Detail(_)|Action::HistorySearch(_)|Action::RefList(_)|Action::BranchComparison(_)|Action::BranchDraft(_)|Action::ResetRisk(_)|Action::TagDraft(_)|Action::SwitchRisk(_)|Action::RebasePlan(_)|Action::RebaseReview(_)|Action::CommitContentSearch(_)|Action::CommitFileContext(_)|Action::HistoricalChanges(_)|Action::LastModified(_)|Action::CommitTree(_)|Action::CommitBlame(_)|Action::TrackingDraft(_)|Action::CommitAncestors(_)|Action::MergePreview(_)|Action::CherryPickPreview(_)|Action::RevertPreview(_)|Action::WorktreeList(_)|Action::SubmoduleList(_)|Action::FileHistory(_)|Action::MergeConflict(_)|Action::PatchIdentity(_)|Action::PatchEquivalence(_)|Action::PatchRange(_)|Action::CommitReview(_)|Action::AmendDraft(_)|Action::Staged(_)|Action::StagedPreview(_)|
                         Action::UnstagePreview(_)|Action::UnstageDraft(_)|Action::UnstageRecheck(_)|Action::PrepareHistoryIndex(_)|
                         Action::Tracked(_)|Action::WorktreePreview(_)|Action::WorktreeStatus(_))) {
                     if let Some(c)=ctx.as_mut(){c.discard_preview();}
@@ -438,7 +470,8 @@ async fn main() -> std::io::Result<()> {
                 let worker_workspace = workspace.take().filter(|_| selection_id.is_some());
                 workspace = worker_workspace.as_ref().zip(selection_id)
                     .map(|(state, generation)| state.retire_page(generation));
-                let worker = tokio::spawn(execute(r, git.clone(), worker_ctx, worker_workspace, receiver));
+                let worker_owned=if matches!(&r.action,Some(Action::OwnedFirstConfirm(_)|Action::OwnedFirstPlan(_))){owned.take()}else{None};
+                let worker = tokio::spawn(execute(r, git.clone(), worker_ctx, worker_workspace,worker_owned, receiver));
                 active = Some(Active { id, cancel, worker });
             },
             Event::Complete(result) => {
@@ -463,6 +496,7 @@ async fn main() -> std::io::Result<()> {
                     Update::Git(value) => git = Some(value),
                     Update::Repository(value) => ctx = Some(value),
                     Update::Workspace(state) => workspace = state,
+                    Update::Owned(state)=>owned=state,
                 }
                 send(&mut out, completion.response).await?;
             }
@@ -477,7 +511,7 @@ mod dispatch_tests {
     #[test]
     fn request_dispatch_future_stays_small_enough_for_worker_stack() {
         let (_sender, receiver) = watch::channel(false);
-        let future = execute(Request::default(), None, None, None, receiver);
+        let future = execute(Request::default(), None, None, None, None, receiver);
         let size = std::mem::size_of_val(&future);
         assert!(size <= 64 * 1024, "dispatcher future occupies {size} bytes; box composed query futures");
     }

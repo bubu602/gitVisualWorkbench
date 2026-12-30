@@ -12,6 +12,10 @@ message Request {
     MaintenancePackQuery maintenance_pack = 102;
     RepositoryStructureQuery repository_structure = 111;
     InitPreflightQuery init_preflight = 77;
+    EnrollmentPreflightQuery enrollment_preflight = 170;
+    OwnedFirstPlanRequest owned_first_plan = 133;
+    OwnedFirstConfirmRequest owned_first_confirm = 134;
+    OwnedFirstRecoverRequest owned_first_recover = 139;
     StageCandidateQuery stage_candidate = 131;
     StageConfirmRequest stage_confirm = 132;
     BackupInspectQuery backup_inspect = 117;
@@ -33,6 +37,17 @@ message Request {
     MaintenanceExpiryQuery maintenance_expiry = 140;
     MaintenanceSpaceQuery maintenance_diagnostic_archive = 141;
     MaintenanceSpaceQuery maintenance_issue_draft = 142;
+    MaintenanceTaskQuery maintenance_task = 151;
+    StoragePackQuery storage_pack = 152;
+    StoragePackInput storage_index = 153;
+    StoragePackInput storage_unpack = 154;
+    MaintenanceSpaceQuery storage_static_info = 155;
+    StorageCapabilityQuery storage_capability = 156;
+    OwnedRemotePrepare owned_remote_prepare = 165;
+    OwnedRemoteConfirm owned_remote_confirm = 166;
+    OwnedRemoteRecheck owned_remote_recheck = 167;
+    StorageStreamQuery storage_stream = 157;
+    StorageStreamInput storage_stream_import = 158;
     LocalConfigQuery local_config = 61;
     RemoteEndpointDraftQuery remote_endpoint_draft = 125;
     RemoteReviewQuery remote_review = 123;
@@ -98,6 +113,8 @@ message Request {
     CommitNoteQuery commit_note = 75;
     ObjectMetadataQuery object_metadata = 50;
     BisectDraftQuery bisect_draft = 41;
+    PatchExportQuery patch_export = 147;
+    PatchInputQuery patch_input = 149;
     MergeMessageQuery merge_message = 137;
     MergeConflictQuery three_way_file = 135;
     MergeConflictQuery merge_conflict = 38;
@@ -226,6 +243,10 @@ message Response {
     MaintenancePack maintenance_pack = 102;
     RepositoryStructure repository_structure = 112;
     InitPreflight init_preflight = 78;
+    EnrollmentPreflight enrollment_preflight = 170;
+    OwnedFirstPlan owned_first_plan = 133;
+    OwnedFirstStatus owned_first_confirm = 134;
+    OwnedFirstStatus owned_first_recover = 139;
     StageCandidate stage_candidate = 131;
     StageConfirmation stage_confirm = 132;
     BackupInspection backup_inspect = 117;
@@ -247,6 +268,16 @@ message Response {
     MaintenanceExpiryPreview maintenance_expiry = 140;
     MaintenanceDiagnosticArchive maintenance_diagnostic_archive = 141;
     MaintenanceIssueDraft maintenance_issue_draft = 142;
+    MaintenanceTaskSimulation maintenance_task = 151;
+    StoragePackResult storage_pack = 152;
+    StorageIndexResult storage_index = 153;
+    StorageUnpackResult storage_unpack = 154;
+    StorageStaticInfo storage_static_info = 155;
+    StorageCapability storage_capability = 156;
+    OwnedRemotePlan owned_remote_plan = 168;
+    OwnedRemoteStatus owned_remote_status = 169;
+    StorageStreamResult storage_stream = 157;
+    StorageStreamImportResult storage_stream_import = 158;
     LocalConfigOverview local_config = 62;
     RemoteEndpointDraft remote_endpoint_draft = 126;
     RemoteReview remote_review = 124;
@@ -312,6 +343,8 @@ message Response {
     CommitNote commit_note = 76;
     ObjectMetadata object_metadata = 51;
     BisectDraft bisect_draft = 42;
+    PatchExportResult patch_export = 148;
+    PatchInputResult patch_input = 150;
     MergeMessageDraft merge_message = 138;
     ThreeWayFileResult three_way_file = 136;
     MergeConflictContext merge_conflict = 39;
@@ -1121,3 +1154,120 @@ message MaintenanceDiagnosticArchive {
   repeated MaintenanceDiagnosticEntry entries = 4; bool stats_available = 5;
 }
 message MaintenanceIssueDraft { string tree_id = 1; string text = 2; string sha256 = 3; bool stats_available = 4; }
+
+// Explicit application-owned temporary workspace only. No path, shell,
+// executable override, arbitrary filename or general repository mutation.
+// A compiled installation pin and server-generated enrollment are required.
+message OwnedFirstPlanRequest {
+  string draft_text = 1;
+  string message = 2;
+  string object_format = 3;
+  bool explicitly_create_owned = 4;
+}
+message OwnedFirstPlan {
+  string workspace_id = 1;
+  bytes plan_id = 2;
+  bytes receipt_digest = 3;
+  bytes challenge = 4;
+  string candidate_oid = 5;
+  string tree_oid = 6;
+  uint32 staged_lines = 7;
+  string author = 8;
+  bool independently_restored = 9;
+}
+message OwnedFirstConfirmRequest {
+  string workspace_id = 1;
+  bytes plan_id = 2;
+  bytes receipt_digest = 3;
+  bytes challenge = 4;
+  bool explicitly_confirmed = 5;
+}
+message OwnedFirstRecoverRequest { string workspace_id = 1; }
+message OwnedFirstStatus {
+  string workspace_id = 1;
+  bytes plan_id = 2;
+  int64 task_id = 3;
+  int64 sequence = 4;
+  FirstCommitTaskState state = 5;
+  string verified_commit_oid = 6;
+}
+
+// Structural read-only diagnostic; never a write or reusable enrollment capability.
+message EnrollmentPreflightQuery { string tree_id = 1; }
+message EnrollmentPreflight {
+  string tree_id = 1; string object_format = 2; string head_kind = 3;
+  uint32 metadata_entries = 4; bool index_present = 5; bool structural_candidate = 6;
+  bool write_authorized = 7; repeated string blockers = 8; repeated string pending = 9;
+}
+enum MaintenanceTaskKind { MAINTENANCE_TASK_KIND_UNSPECIFIED = 0; MAINTENANCE_TASK_KIND_GRAPH_SIMULATION = 1; MAINTENANCE_TASK_KIND_MIDX_VERIFY = 2; }
+message MaintenanceTaskQuery { string tree_id = 1; MaintenanceTaskKind kind = 2; }
+message MaintenanceTaskSimulation {
+  string tree_id = 1; MaintenanceTaskKind kind = 2; bool captured = 3;
+  bool busy = 4; bool task_completed = 5; bool readback_verified = 6;
+  uint32 generated_layers = 7; string result = 8;
+}
+
+message PatchExportQuery { string tree_id = 1; string base_oid = 2; string tip_oid = 3; bool cover_letter = 4; bool request_summary = 5; string remote_ref = 6; }
+message PatchMailFile { string name = 1; string subject = 2; string author = 3; bytes data = 4; bool cover = 5; bool embedded_addresses = 6; string status = 7; repeated string recipient_hints = 8; }
+message PatchExportResult { PatchExportQuery query = 1; repeated PatchMailFile files = 2; string summary = 3; string observed_remote_oid = 4; bool local_tracking_matches = 5; }
+enum PatchInputMode { PATCH_INPUT_UNSPECIFIED = 0; PATCH_APPLY_CHECK = 1; PATCH_MAIL_PARSE = 2; PATCH_MAIL_SPLIT = 3; PATCH_TRAILERS = 4; PATCH_STRIPSPACE = 5; PATCH_ID_INPUT = 6; PATCH_MAIL_IMPORT_CHECK = 7; }
+message PatchInputQuery { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; bytes input = 4; bool strip_comments = 5; }
+message PatchApplyRow { bytes path_key = 1; string display_path = 2; uint64 added = 3; uint64 deleted = 4; bool binary = 5; bool checked = 6; }
+message PatchInputResult { string tree_id = 1; PatchInputMode mode = 2; string oid = 3; string input_digest = 4; string status = 5; bool applicable = 6; repeated PatchMailFile files = 7; repeated PatchApplyRow rows = 8; string preview_text = 9; string ephemeral_tree_oid = 10; }
+message StoragePackQuery { string tree_id = 1; repeated string commit_oids = 2; }
+message StoragePackInput { string tree_id = 1; bytes pack = 2; }
+message StoragePackResult {
+  string tree_id = 1; repeated string commit_oids = 2; string pack_id = 3;
+  bytes pack = 4; bytes index = 5; string pack_sha256 = 6; string index_sha256 = 7; uint32 objects = 8;
+}
+message StorageIndexResult {
+  string tree_id = 1; string pack_id = 2; bytes index = 3; string pack_sha256 = 4; string index_sha256 = 5; uint32 objects = 6;
+}
+message StorageUnpackResult {
+  string tree_id = 1; string pack_id = 2; string pack_sha256 = 3; uint32 objects = 4; bool verified = 5; uint32 existing_objects = 6; uint32 missing_objects = 7;
+}
+
+message StorageStaticInfo {
+  string tree_id = 1; bool verified = 2; uint32 direct_refs = 3; uint32 packs = 4;
+  string info_refs_sha256 = 5; string info_packs_sha256 = 6;
+}
+enum StorageComponentKind {
+  STORAGE_COMPONENT_KIND_UNSPECIFIED = 0; STORAGE_COMPONENT_KIND_FETCH_PACK = 1;
+  STORAGE_COMPONENT_KIND_SEND_PACK = 2; STORAGE_COMPONENT_KIND_UPLOAD_PACK = 3;
+  STORAGE_COMPONENT_KIND_RECEIVE_PACK = 4; STORAGE_COMPONENT_KIND_UPLOAD_ARCHIVE = 5;
+  STORAGE_COMPONENT_KIND_DAEMON = 6; STORAGE_COMPONENT_KIND_HTTP_BACKEND = 7;
+  STORAGE_COMPONENT_KIND_SHELL = 8;
+}
+message StorageCapabilityQuery { string tree_id = 1; StorageComponentKind kind = 2; }
+message StorageCapability {
+  string tree_id = 1; StorageComponentKind kind = 2; string command = 3;
+  bool checked = 4; bool command_present = 5; bool history_collected = 6; string git_version = 7;
+}
+
+// A bounded generated application-owned local transfer plan. No user path,
+// external remote, shell, arbitrary ref or command appears in these messages.
+message OwnedRemotePrepare { string object_format = 1; }
+message OwnedRemoteConfirm {
+ bytes plan_id = 1; bytes receipt_digest = 2; bytes challenge = 3; bool explicitly_confirmed = 4;
+}
+message OwnedRemoteRecheck { bytes plan_id = 1; }
+message OwnedRemotePlan {
+ bytes plan_id = 1; bytes receipt_digest = 2; bytes challenge = 3; string candidate_oid = 4;
+ uint64 pack_bytes = 5; bool independent_receiver_verified = 6; string object_format = 7;
+}
+message OwnedRemoteStatus {
+ bytes plan_id = 1; int64 task_id = 2; string candidate_oid = 3; string observed_remote_oid = 4;
+ bool verified_source_unchanged = 5; bool completed = 6; bool unknown = 7;
+ bool upstream_configured = 8; bool remote_read_verified = 9;
+}
+
+message StorageStreamQuery { string tree_id = 1; string commit_oid = 2; bool anonymize = 3; }
+message StorageStreamInput { string tree_id = 1; bytes stream = 2; }
+message StorageStreamResult {
+  string tree_id = 1; string commit_oid = 2; bool anonymize = 3; bytes stream = 4; string sha256 = 5;
+  string synthetic_ref = 6; string private_tip = 7; uint32 commits = 8; uint32 blobs = 9;
+}
+message StorageStreamImportResult {
+  string tree_id = 1; string sha256 = 2; string synthetic_ref = 3; string private_tip = 4;
+  uint32 commits = 5; uint32 blobs = 6; bool verified = 7;
+}

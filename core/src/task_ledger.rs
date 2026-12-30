@@ -338,6 +338,12 @@ impl Ledger {
         }
         Ok(result)
     }
+    pub(crate) fn lookup_plan(&self,repository:Key,plan:Key)->Result<Option<Task>>{
+        self.guard.check()?;
+        let mut q=self.db.prepare("SELECT id,state,sequence FROM task WHERE repository_key=?1 AND plan_key=?2")?;
+        let mut rows=q.query(params![repository.hex(),plan.hex()])?;
+        if let Some(row)=rows.next()?{Ok(Some(Task{id:row.get(0)?,state:State::parse(&row.get::<_,String>(1)?)?,sequence:row.get(2)?}))}else{Ok(None)}
+    }
     pub(crate) fn current_claim(&self, running: &Running) -> Result<Task> {
         if running.instance != self.instance { return Err(Error::NoPermit); }
         self.get(running.task_id)

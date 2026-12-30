@@ -26,7 +26,7 @@ pub mod unborn_restore;
 pub mod first_commit;
 pub mod branch_create;
 
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 mod first_commit_cli;
 #[cfg(all(test, unix))]
 mod first_commit_ipc;
@@ -35,3 +35,9 @@ mod backup_inspector;
 
 pub mod restore_receipt;
 pub mod unborn_index;
+
+pub mod owned_first;
+
+mod enrollment_preflight;
+#[cfg(all(test,unix))]
+mod owned_remote;

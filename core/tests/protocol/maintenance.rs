@@ -299,3 +299,107 @@ fn maintenance_diagnostic_archive_and_issue_draft_both_formats(){
         assert!(!d.stats_available&&!d.text.contains("loose_objects")&&!d.text.contains("fixture-private-external-path"));assert_eq!(before,snapshot(dir));
     }
 }
+#[test]
+fn maintenance_private_task_simulation_both_formats(){
+    use gitdock_core::pb::{MaintenanceTaskQuery,MaintenanceTaskKind as K};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","maintenance task fixture"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=|kind:K|Action::MaintenanceTask(MaintenanceTaskQuery{tree_id:repo.tree_id.clone(),kind:kind as i32});
+        let before=snapshot(dir);
+        let Reply::MaintenanceTask(v)=c.call(q(K::GraphSimulation))else{panic!("task simulation")};
+        assert!(v.captured&&!v.busy&&v.task_completed&&v.readback_verified&&v.generated_layers>0);assert_eq!(before,snapshot(dir));
+        assert!(!dir.join(".git/objects/info/commit-graphs").exists()&&!dir.join(".git/objects/info/commit-graph").exists());
+        let Reply::MaintenanceTask(v)=c.call(q(K::MidxVerify))else{panic!("missing midx")};
+        assert!(v.captured&&!v.task_completed&&!v.readback_verified);assert_eq!(before,snapshot(dir));
+        git(dir,&["repack","-a"]);git(dir,&["multi-pack-index","write"]);
+        let before=snapshot(dir);
+        let Reply::MaintenanceTask(v)=c.call(q(K::MidxVerify))else{panic!("midx check")};
+        assert!(v.captured&&v.task_completed&&v.readback_verified);assert_eq!(before,snapshot(dir));
+        std::fs::write(dir.join(".git/index.lock"),b"fixture owner").unwrap();let before=snapshot(dir);
+        let Reply::MaintenanceTask(v)=c.call(q(K::GraphSimulation))else{panic!("busy")};
+        assert!(v.busy&&!v.captured&&!v.task_completed&&!v.readback_verified);assert_eq!(before,snapshot(dir));
+    }
+}
+#[test]
+fn storage_pack_index_unpack_real_protocol_both_formats(){
+    use gitdock_core::pb::{StoragePackQuery,StoragePackInput};
+    use sha2::{Digest,Sha256};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        std::fs::write(dir.join("fixture.txt"),b"bounded fixture object content\n").unwrap();git(dir,&["add","fixture.txt"]);git(dir,&["commit","-qm","pack fixture"]);
+        let head=oid(dir);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let before=snapshot(dir);
+        let Reply::StoragePack(p)=c.call(Action::StoragePack(StoragePackQuery{tree_id:repo.tree_id.clone(),commit_oids:vec![head.clone()]}))else{panic!("pack")};
+        assert!(p.pack.starts_with(b"PACK")&&!p.index.is_empty()&&p.objects>=3&&p.commit_oids==vec![head.clone()]);
+        assert_eq!(p.pack_sha256,format!("{:x}",Sha256::digest(&p.pack)));assert_eq!(p.index_sha256,format!("{:x}",Sha256::digest(&p.index)));
+        let input=|pack:Vec<u8>|StoragePackInput{tree_id:repo.tree_id.clone(),pack};
+        let Reply::StorageIndex(idx)=c.call(Action::StorageIndex(input(p.pack.clone())))else{panic!("index")};
+        assert_eq!((idx.pack_id,idx.pack_sha256,idx.index,idx.objects),(p.pack_id.clone(),p.pack_sha256.clone(),p.index.clone(),p.objects));
+        let Reply::StorageUnpack(u)=c.call(Action::StorageUnpack(input(p.pack.clone())))else{panic!("unpack")};
+        assert!(u.verified&&u.pack_id==p.pack_id&&u.objects==p.objects&&u.existing_objects==p.objects&&u.missing_objects==0);assert_eq!(before,snapshot(dir));
+        let mut broken=p.pack.clone();*broken.last_mut().unwrap()^=1;
+        assert!(matches!(c.call(Action::StorageIndex(input(broken.clone()))),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::StorageUnpack(input(broken))),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::StoragePack(StoragePackQuery{tree_id:repo.tree_id.clone(),commit_oids:vec!["f".repeat(head.len())]})),Reply::Failure(_)));
+        assert_eq!(before,snapshot(dir));
+        let empty=workspace_fixture(fmt);let untouched=snapshot(empty.path());
+        let Reply::Repository(other)=c.open(empty.path(),true)else{panic!("empty target")};
+        let Reply::StorageUnpack(u)=c.call(Action::StorageUnpack(StoragePackInput{tree_id:other.tree_id,pack:p.pack.clone()}))else{panic!("empty target preview")};
+        assert!(u.verified&&u.existing_objects==0&&u.missing_objects==p.objects);assert_eq!(untouched,snapshot(empty.path()));
+    }
+}
+#[test]
+fn storage_static_and_component_diagnostics_both_formats(){
+    use gitdock_core::pb::{StorageCapabilityQuery,StorageComponentKind as K};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","static fixture"]);git(dir,&["branch","side"]);
+        git(dir,&["tag","-a","fixture-tag","-m","fixture"]);git(dir,&["repack","-a"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let before=snapshot(dir);
+        let Reply::StorageStaticInfo(v)=c.call(Action::StorageStaticInfo(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()}))else{panic!("static info")};
+        assert!(v.verified&&v.direct_refs==3&&v.packs==1&&v.info_refs_sha256.len()==64&&v.info_packs_sha256.len()==64);assert_eq!(before,snapshot(dir));
+        let actual=Command::new(executable()).arg("--list-cmds=builtins,main").output().unwrap();assert!(actual.status.success());
+        let text=String::from_utf8(actual.stdout).unwrap();
+        for (kind,name) in [(K::FetchPack,"fetch-pack"),(K::SendPack,"send-pack"),(K::UploadPack,"upload-pack"),(K::ReceivePack,"receive-pack"),
+            (K::UploadArchive,"upload-archive"),(K::Daemon,"daemon"),(K::HttpBackend,"http-backend"),(K::Shell,"shell")]{
+            let Reply::StorageCapability(v)=c.call(Action::StorageCapability(StorageCapabilityQuery{tree_id:repo.tree_id.clone(),kind:kind as i32}))else{panic!("capability")};
+            assert!(v.checked&&!v.history_collected&&v.command==name&&v.command_present==text.split_ascii_whitespace().any(|s|s==name));
+        }
+        assert!(matches!(c.call(Action::StorageCapability(StorageCapabilityQuery{tree_id:repo.tree_id.clone(),kind:99})),Reply::Failure(_)));
+        assert_eq!(before,snapshot(dir));
+    }
+}
+#[test]
+fn storage_stream_export_import_real_protocol_both_formats(){
+    use gitdock_core::pb::{StorageStreamQuery,StorageStreamInput};
+    use sha2::{Digest,Sha256};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        // Command-like text inside a blob must be treated only as data.
+        std::fs::write(dir.join("fixture.txt"),b"fixture-sensitive-content\nfeature export-marks=/not-a-command\n").unwrap();
+        git(dir,&["add","fixture.txt"]);git(dir,&["commit","-qm","first fixture"]);
+        std::fs::write(dir.join("fixture.txt"),b"second fixture content\n").unwrap();git(dir,&["commit","-qam","second fixture"]);
+        let head=oid(dir);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=|anonymize|Action::StorageStream(StorageStreamQuery{tree_id:repo.tree_id.clone(),commit_oid:head.clone(),anonymize});
+        let before=snapshot(dir);
+        let Reply::StorageStream(v)=c.call(q(false))else{panic!("stream export")};
+        assert!(v.stream.starts_with(b"feature done\n")&&v.commits==2&&v.synthetic_ref=="refs/heads/gitdock-export"&&v.private_tip==head);
+        assert!(String::from_utf8_lossy(&v.stream).contains("fixture-sensitive-content"));assert_eq!(v.sha256,format!("{:x}",Sha256::digest(&v.stream)));
+        let imported=|stream|Action::StorageStreamImport(StorageStreamInput{tree_id:repo.tree_id.clone(),stream});
+        let Reply::StorageStreamImport(i)=c.call(imported(v.stream.clone()))else{panic!("private import")};
+        assert!(i.verified&&i.commits==v.commits&&i.private_tip==v.private_tip&&i.sha256==v.sha256);
+        let Reply::StorageStream(a)=c.call(q(true))else{panic!("anonymous export")};
+        assert!(a.anonymize&&a.commits==2&&!String::from_utf8_lossy(&a.stream).contains("fixture-sensitive-content"));
+        // Refuse executable fast-import feature directives before any
+        // private import command is started; do not follow user paths.
+        let outside=dir.join("forbidden-marks");
+        let mut malicious=b"feature done\n".to_vec();
+        malicious.extend_from_slice(format!("feature export-marks={}\n",outside.display()).as_bytes());
+        malicious.extend_from_slice(&v.stream[13..]);
+        assert!(matches!(c.call(imported(malicious)),Reply::Failure(_)));assert!(!outside.exists());
+        let mut truncated=v.stream.clone();truncated.truncate(truncated.len()-5);
+        assert!(matches!(c.call(imported(truncated)),Reply::Failure(_)));
+        assert_eq!(before,snapshot(dir));
+    }
+}
