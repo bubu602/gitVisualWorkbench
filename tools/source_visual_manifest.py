@@ -50,6 +50,36 @@ for _gd,_surface in (("067","history_branch_comparison_page"),("068","history_ch
 for _gd,_surface in (("143","push_send_page"),("145","push_receive_page")):
     for _variant,_scope,_size in (("actual-workbench-wide","workbench_wide",(1600,900)),("actual-workbench-narrow","workbench_narrow",(1100,650))):
         SCOPED_FIXTURES[f"GD-{_gd}-{_variant}--pinnedFlow03ActualGeneratedPolicyPreview--sha1.png"]=(_scope,_surface,_size)
+for _gd,_surface in (("061","line_attribution_page"),("062","line_annotation_page")):
+    for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-{_gd}-{_variant}--fixedLineAttributionWorkbenchActualScopes--sha1.png"]=(_scope,_surface,_size)
+# Only the genuine positive private candidate workbench, not legacy output
+# forms or source maintenance. SHA-256 executes identical assertions without captures.
+for _gd,_surface in (("137","storage_pack_private_candidate_page"),("138","storage_index_private_candidate_page")):
+    for _variant,_scope,_size in (("private-preview-workbench-wide","workbench_wide",(1600,900)),("private-preview-workbench-narrow","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-{_gd}-{_variant}--storagePackWorkbenchActualPrivateFormAndReceipt--sha1.png"]=(_scope,_surface,_size)
+# Both hash formats, explicit real native-result workbench captures only.
+for _format in ("sha1","sha256"):
+    for _gd,_surface in (("132","maintenance_pack_verify_page"),("147","storage_static_info_page")):
+        for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+            SCOPED_FIXTURES[f"GD-{_gd}-{_variant}-{_format}--maintenanceWorkbenchActualNativeReadOnly--{_format}.png"]=(_scope,_surface,_size)
+for _format in ("sha1","sha256"):
+    for _variant,_scope,_surface,_size in (
+        ("full-workbench","workbench_wide","attributes_query_page",(1600,900)),
+        ("narrow-workbench","workbench_narrow","attributes_query_page",(1100,650)),
+        ("rule-narrow-workbench","workbench_narrow","attributes_rule_page",(1100,650)),
+    ):
+        SCOPED_FIXTURES[f"GD-034-{_variant}--attributesPageActualShellAndSelection--{_format}.png"]=(_scope,_surface,_size)
+# Only the exact active-shell selected client evidence, not a claimed
+# external HTTP service or restricted-login session and not legacy dialogs.
+for _gd,_surface in (("149","auth_http_client_page"),("150","auth_restricted_login_client_page")):
+    for _variant,_scope,_size in (("client-workbench-wide","workbench_wide",(1600,900)),("client-workbench-narrow","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-{_gd}-{_variant}--selectedRemoteAuthActualLoopbackRedactedOneShot--sha1.png"]=(_scope,_surface,_size)
+# GD163 source-only direct-config observations for both actual hash formats.
+for _format in ("sha1","sha256"):
+    for _state in ("missing","configured"):
+        for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+            SCOPED_FIXTURES[f"GD-163-{_state}-{_variant}-{_format}--webWorkbenchActualDirectConfigAndScopedRoute--{_format}.png"]=(_scope,"repository_web_view_page",_size)
 SCOPE_KINDS=("workbench_wide","workbench_narrow","modal_dialog","other","unknown")
 SCOPE_KEYS={"schema","file","candidate","runner","run_id","scope","surface",
             "logical_width","logical_height","pixel_width","pixel_height","sha256"}

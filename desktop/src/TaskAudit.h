@@ -61,6 +61,9 @@ public:
     // record against the current audit scope on each selected action.
     bool fetchScopeMatches(const std::string &treeId) const{return !treeId.empty()&&treeId==treeId_&&!tree_.isEmpty();}
     QVector<Record> fetchTaskRecords() const;
+    bool authScopeMatches(const std::string &treeId)const{return fetchScopeMatches(treeId);}
+    QVector<Record> authTaskRecords() const;
+    bool authTaskDetails(const Record &,bool restricted,QString &detail,QVector<QStringList> &stages)const;
     bool fetchTaskDetails(const Record &,bool local,QString &detail,QStringList &facts) const;
     static QString actionName(int);
     static QString stateName(int);

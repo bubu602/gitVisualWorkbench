@@ -1430,6 +1430,30 @@ void TaskAudit::showTransferDiagnostic(QWidget *parent,int kind,const std::funct
     QTimer timer;QObject::connect(&timer,&QTimer::timeout,&d,refresh);timer.start(500);if(!rows.isEmpty())table->selectRow(0);refresh();d.exec();timer.stop();
 }
 
+QVector<TaskAudit::Record> TaskAudit::authTaskRecords() const{
+    QVector<Record> rows;for(const auto &r:records())if(!tree_.isEmpty()&&r.tree==tree_&&r.repository==repository_&&r.action==gitdock::v1::Request::kSelectedAuthRun)rows.push_back(r);
+    return rows;
+}
+bool TaskAudit::authTaskDetails(const Record &selected,bool restricted,QString &detail,QVector<QStringList> &stages)const{
+    detail.clear();stages.clear();const auto rows=authTaskRecords();const auto match=std::find_if(rows.begin(),rows.end(),[&](const auto &r){return sameAuditTask(r,selected);});
+    if(match==rows.end())return false;
+    const auto &r=*match;const auto v=authObservations_.value(r.id);
+    const bool observed=r.state==Completed&&v.request==r.request&&v.generation==r.generation&&v.repository==r.repository&&v.tree==r.tree&&v.httpStatus==401&&v.requests==1&&v.exitCode!=0;
+    auto stage=[&](const QString &name,const QString &value,const QString &source){stages.push_back(QStringList{name,value,source});};
+    if(observed){
+        const auto direction=v.direction==gitdock::v1::SELECTED_AUTH_DIRECTION_PUSH?tr("推送"):tr("抓取");
+        detail=redacted(r)+"\n"+tr("客户端阶段：所选方向 %1 · 直接地址语法 %2；独立本机 HTTP %3 · %4 次请求 · 本机 Git 退出码 %5。未发送凭据；源身份/配置/HEAD 已复核；一次性收据已消费；未重试、未执行远程写入。服务端来源未采集。").arg(direction,v.transport).arg(v.httpStatus).arg(v.requests).arg(v.exitCode);
+        stage(tr("所选直接配置"),tr("%1 · %2（语法，不是远端会话）").arg(direction,v.transport),tr("同一任务本机复核"));
+        stage(tr("受控本机客户请求"),tr("HTTP %1 · %2 次请求").arg(v.httpStatus).arg(v.requests),tr("独立本机回环观察"));
+        stage(tr("本机 Git 进程结果"),tr("退出码 %1").arg(v.exitCode),tr("原任务本机进程"));
+        stage(tr("收据 / 副作用"),tr("一次性已消费；未发送凭据、未重试、未远端写入；源已复核"),tr("原任务类型化观察"));
+    }else{
+        detail=redacted(r)+"\n"+tr("客户端具体阶段/退出观察未知或已不在当前会话；不能推断远端权限。");
+        stage(tr("本机客户阶段 / 退出"),tr("未知 / 未核验"),tr("没有该任务的当前会话观察"));
+    }
+    stage(restricted?tr("SSH / git-shell 服务 / 登录 / 退出 / 授权"):tr("真实 HTTP 服务端 / 授权"),tr("未知 / 未采集"),tr("没有服务端或登录会话记录"));
+    return true;
+}
 void TaskAudit::showAuthTransferDiagnostic(QWidget *parent,int kind,const std::function<void()> &authSettings,const std::function<bool()> &currentScope){
     if(kind!=7&&kind!=8)return;
     const auto boundRepository=repository_,boundTree=tree_;

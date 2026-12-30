@@ -537,6 +537,7 @@ void MainWindow::buildUi() {
     ordinaryRestore_=button(tr("恢复缺失文件 · 受限普通事务"));ordinaryRestore_->setObjectName("ordinaryRestoreButton");side->addWidget(ordinaryRestore_);connect(ordinaryRestore_,&QPushButton::clicked,this,[this]{queryOrdinaryRestore();});
     fileOperation_=button(tr("文件与贮藏 · 私有练习"));fileOperation_->setObjectName("fileOperationButton");side->addWidget(fileOperation_);connect(fileOperation_,&QPushButton::clicked,this,[this]{queryFileOperation();});
     commitIgnore_=button(tr("忽略规则检查"));commitIgnore_->setObjectName("commitIgnoreButton");side->addWidget(commitIgnore_);connect(commitIgnore_,&QPushButton::clicked,this,&MainWindow::queryCommitIgnore);
+    attributesPageNav_=button(tr("文件属性工作台"));attributesPageNav_->setObjectName("attributesPageNav");side->addWidget(attributesPageNav_);connect(attributesPageNav_,&QPushButton::clicked,this,&MainWindow::openAttributesPage);
     auto *liveAttr=button(tr("当前文件属性 · 索引与工作树"));liveAttr->setObjectName("liveAttributesButton");side->addWidget(liveAttr);connect(liveAttr,&QPushButton::clicked,this,[this]{queryLiveAttributes();});
     auto *abortReview=button(tr("变基中止风险与回读 · 真实只读"));abortReview->setObjectName("rebaseAbortButton");abortReview->setEnabled(false);side->addWidget(abortReview);connect(abortReview,&QPushButton::clicked,this,&MainWindow::queryRebaseAbort);
     auto *completion=button(tr("变基完成核对 · 真实回执"));completion->setObjectName("rebaseCompletionButton");completion->setEnabled(false);side->addWidget(completion);connect(completion,&QPushButton::clicked,this,&MainWindow::queryRebaseCompletion);
@@ -549,7 +550,9 @@ void MainWindow::buildUi() {
     migrationCvs_=button(tr("CVS 导出目标复核"));migrationCvs_->setObjectName("migrationCvsButton");side->addWidget(migrationCvs_);connect(migrationCvs_,&QPushButton::clicked,this,&MainWindow::prepareMigrationCvs);
     migrationTool_=button(tr("外部工具与兼容诊断"));migrationTool_->setObjectName("migrationToolButton");side->addWidget(migrationTool_);connect(migrationTool_,&QPushButton::clicked,this,&MainWindow::queryMigrationTool);
     migrationWeb_=button(tr("本地网页预览预检"));migrationWeb_->setObjectName("migrationWebButton");side->addWidget(migrationWeb_);connect(migrationWeb_,&QPushButton::clicked,this,&MainWindow::prepareMigrationWeb);
+    webWorkbenchNav_=button(tr("仓库网页视图"));webWorkbenchNav_->setObjectName("webWorkbenchNav");side->addWidget(webWorkbenchNav_);connect(webWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openWebWorkbench);
     auto *storageHeading=label(tr("存储与传输"),"section");side->addWidget(storageHeading);
+    storagePackPageNav_=button(tr("对象包 / 索引工作台"));storagePackPageNav_->setObjectName("storagePackPageNav");side->addWidget(storagePackPageNav_);connect(storagePackPageNav_,&QPushButton::clicked,this,&MainWindow::openStoragePackPage);
     storagePack_=button(tr("创建对象包（本地）"));storagePack_->setObjectName("storagePackButton");side->addWidget(storagePack_);connect(storagePack_,&QPushButton::clicked,this,&MainWindow::prepareStoragePack);
     storageIndex_=button(tr("创建包索引（本地）"));storageIndex_->setObjectName("storageIndexButton");side->addWidget(storageIndex_);connect(storageIndex_,&QPushButton::clicked,this,[this]{prepareStorageInput(false);});
     storageUnpack_=button(tr("解包对象（仅预检）"));storageUnpack_->setObjectName("storageUnpackButton");side->addWidget(storageUnpack_);connect(storageUnpack_,&QPushButton::clicked,this,[this]{prepareStorageInput(true);});
@@ -561,6 +564,7 @@ void MainWindow::buildUi() {
     fetchDiagnosticNav_=button(tr("接收 / 服务端记录"));fetchDiagnosticNav_->setObjectName("fetchDiagnosticPageNav");side->addWidget(fetchDiagnosticNav_);connect(fetchDiagnosticNav_,&QPushButton::clicked,this,&MainWindow::openFetchDiagnosticPage);
     pushDiagnosticNav_=button(tr("推送诊断 · 既有本地任务"));pushDiagnosticNav_->setObjectName("pushDiagnosticPageNav");side->addWidget(pushDiagnosticNav_);
     connect(pushDiagnosticNav_,&QPushButton::clicked,this,&MainWindow::openPushDiagnosticPage);
+    authDiagnosticNav_=button(tr("HTTP / 受限登录诊断"));authDiagnosticNav_->setObjectName("authDiagnosticPageNav");side->addWidget(authDiagnosticNav_);connect(authDiagnosticNav_,&QPushButton::clicked,this,&MainWindow::openAuthDiagnosticPage);
     storageCapability_=button(tr("传输组件兼容诊断"));storageCapability_->setObjectName("storageCapabilityButton");side->addWidget(storageCapability_);connect(storageCapability_,&QPushButton::clicked,this,&MainWindow::queryStorageCapability);
     auto *maintenanceHeading=label(tr("维护与诊断"),"section");side->addWidget(maintenanceHeading);
     maintenanceTask_=button(tr("仓库维护（副本模拟）"));maintenanceTask_->setObjectName("maintenanceTaskButton");side->addWidget(maintenanceTask_);
@@ -602,6 +606,8 @@ void MainWindow::buildUi() {
         if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
         gitdock::v1::Request r;r.mutable_maintenance_space()->set_tree_id(repo_.tree_id());queue({Kind::MaintenanceSpace,std::move(r)});
     });
+    maintenanceWorkbenchNav_=button(tr("包校验 / 静态元数据"));maintenanceWorkbenchNav_->setObjectName("maintenanceWorkbenchNav");side->addWidget(maintenanceWorkbenchNav_);
+    connect(maintenanceWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openMaintenanceWorkbench);
     localConfig_=button(tr("仓库配置与身份（只读）"));side->addWidget(localConfig_);
     connect(localConfig_,&QPushButton::clicked,this,[this]{
         if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
@@ -618,6 +624,7 @@ void MainWindow::buildUi() {
     connect(recentNav,&QPushButton::clicked,this,[this]{ leavePreview();pages_->setCurrentWidget(recentPage_); });
     connect(historyNav_,&QPushButton::clicked,this,[this]{ leavePreview();if(hasRepo_){setCommitFilesFocus(false);pages_->setCurrentWidget(historyPage_);} });
     historyComparisonNav_=button(tr("分支 / 补丁对照"));historyComparisonNav_->setObjectName("historyComparisonPageNav");side->addWidget(historyComparisonNav_);connect(historyComparisonNav_,&QPushButton::clicked,this,&MainWindow::openHistoryComparisonPage);
+    lineAttributionNav_=button(tr("逐行追溯 / 行注释"));lineAttributionNav_->setObjectName("lineAttributionPageNav");side->addWidget(lineAttributionNav_);connect(lineAttributionNav_,&QPushButton::clicked,this,&MainWindow::openLineAttributionPage);
     workspaceNav_=button(tr("▤  工作区"));workspaceNav_->setObjectName("workspaceNav");side->addWidget(workspaceNav_);
     auto *objectHeading=label(tr("对象、索引与引用"),"section");side->addWidget(objectHeading);
     objectQueryNav_=button(tr("对象检查器"));objectQueryNav_->setObjectName("objectQueryPageNav");side->addWidget(objectQueryNav_);connect(objectQueryNav_,&QPushButton::clicked,this,&MainWindow::openObjectQueryPage);
@@ -1476,20 +1483,32 @@ void MainWindow::buildUi() {
     auto *pageContext=label({}, "shellPageContext");pageContext->setWordWrap(false);sl->addWidget(pageContext);
     sl->addWidget(label(tr("本机范围 · 授权按操作核验")));outer->addWidget(statusBar);
     buildObjectQueryPage();
+    buildMaintenanceWorkbench();
+    buildAttributesPage();
+    buildWebWorkbench();
     buildBranchManagementPage();
     buildHistoryComparisonPage();
+    buildLineAttributionPage();
     buildBatchCheckPage();
     buildFetchDiagnosticPage();
     buildPushDiagnosticPage();
+    buildStoragePackPage();
+    buildAuthDiagnosticPage();
     buildUnbornGuidePage();
     const auto syncNavigation=[this,recentNav,pageContext]{
         const auto *page=pages_->currentWidget();QPushButton *active=nullptr;QString context;
         if(page==recentPage_){active=recentNav;context=tr("最近仓库");}
         else if(page==fetchDiagnosticPage_){active=fetchDiagnosticNav_;context=tr("接收 / 服务端记录");}
+        else if(page==maintenanceWorkbench_){active=maintenanceWorkbenchNav_;context=tr("包校验 / 静态元数据");}
+        else if(page==attributesPage_){active=attributesPageNav_;context=tr("文件属性");}
+        else if(page==webWorkbench_){active=webWorkbenchNav_;context=tr("仓库网页视图");}
         else if(page==objectQueryPage_){active=objectQueryNav_;context=tr("对象检查器");}
         else if(page==branchManagementPage_){active=branchManagementNav_;context=tr("本地分支管理");}
+        else if(page==lineAttributionPage_){active=lineAttributionNav_;context=page->accessibleName();}
         else if(page==historyComparisonPage_){active=historyComparisonNav_;context=page->accessibleName();}
         else if(page==batchPage_){active=batchPageNav_;context=tr("批量检查仓库");}
+        else if(page==storagePackPage_){active=storagePackPageNav_;context=tr("对象包 / 索引");}
+        else if(page==authDiagnosticPage_){active=authDiagnosticNav_;context=tr("HTTP / 受限登录");}
         else if(page==pushDiagnosticPage_){active=pushDiagnosticNav_;context=tr("推送诊断");}
         else if(page==historyPage_){active=historyNav_;context=tr("提交历史");}
         else if(page==unbornGuidePage_){active=historyNav_;context=tr("空仓库起步");}
@@ -1498,7 +1517,7 @@ void MainWindow::buildUi() {
         else if(page==previewPage_)context=tr("文件预览");
         else if(page==recoveryPage_)context=tr("恢复现场");
         else if(page)context=page->accessibleName();
-        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_}){
+        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_}){
             const bool selected=entry==active;
             if(entry->property("shellNavActive").isNull()||entry->property("shellNavActive").toBool()!=selected){
                 entry->setProperty("shellNavActive",selected);entry->style()->unpolish(entry);entry->style()->polish(entry);entry->update();
@@ -1905,6 +1924,9 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
     // prior plan; display a detached, non-actionable receipt instead.
     QString staleMutationNotice;
     if(!current){
+        if(finished.storageWorkbench&&requestBound&&!pending_&&
+           ((r.has_storage_pack()&&r.storage_pack().export_plan_id().size()==32)||(r.has_storage_index()&&r.storage_index().export_plan_id().size()==32)))
+            retireScopedReadReceipt(r.request_id());
         const auto &q=finished.request;
         const bool boundGeneration=requestBound;
         const auto uncertain=tr("原操作已结束，但实际写入状态未完整核验。请检查原目标和持久收据，不要自动重试。");
@@ -2345,7 +2367,12 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         }
     }
 
-    if(current) {
+    if(finished.maintenanceWorkbench){
+        completeMaintenanceWorkbench(finished,r,current&&!cancellationRequested);
+        if(requestBound&&r.has_storage_static_info()&&completedRequest.has_storage_static_info()&&r.storage_static_info().tree_id()==completedRequest.storage_static_info().tree_id()&&r.storage_static_info().export_plan_id().size()==32)retireScopedReadReceipt(r.request_id());
+    } else if(finished.webWorkbench){
+        completeWebWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(current) {
         // A matched handler owns this response even if a modal changes state.
         // Keep independent guarded blocks: MSVC C1061 rejects the unbounded else-if chain.
         bool responseMatched=false;
@@ -2355,8 +2382,11 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                 setStatus(tr("重命名已拒绝，不启动源任务；保留原备份，取消凭据未能核验。不要重试旧计划。"));
             }
             if(kind==Kind::MergeMessage&&hasRepo_&&pages_->currentWidget()==historyPage_&&finished.request.merge_message().tree_id()==repo_.tree_id())showMergeMessageFailure(qs(r.failure().message()),finished.mergeMessageCandidate);
+            if(finished.storageWorkbench)showStoragePackPage(finished.request,r,cancellationRequested);
+            if(kind==Kind::LiveAttributesPage&&pages_->currentWidget()==attributesPage_){attributesPending_.reset();clearAttributesPageResult();attributesStatus_->setText(qs(r.failure().message()));}
             if(kind==Kind::ObjectInspect&&pages_->currentWidget()==objectQueryPage_)failObjectQueryPage(finished.request.object_inspect(),r.failure());
             if((kind==Kind::BranchComparison||kind==Kind::CherryReview||kind==Kind::PatchRange)&&pages_->currentWidget()==historyComparisonPage_)failHistoryComparisonPage(finished.request,r.failure());
+            if((kind==Kind::CommitLineScope||kind==Kind::CommitBlame)&&pages_->currentWidget()==lineAttributionPage_)failLineAttribution(finished.request,r.failure());
             if(kind==Kind::IdentityVariable&&identityVariableSink_)identityVariableSink_(finished.request.identity_variable(),nullptr,qs(r.failure().message()));
 
             if(kind==Kind::TextPresentation&&finished.request.text_presentation().mode()=="column"&&columnReviewSink_)columnReviewSink_(finished.request.text_presentation(),nullptr,qs(r.failure().message()));
@@ -2931,10 +2961,12 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             const auto &v=r.storage_pack();const auto &q=finished.request.storage_pack();bool same=v.commit_oids_size()==q.commit_oids_size();
             for(int i=0;same&&i<v.commit_oids_size();++i)same=v.commit_oids(i)==q.commit_oids(i);
             if(!same){offline(tr("对象包输入与响应不一致"));return;}
-            if(pages_->currentWidget()==historyPage_)showStoragePack(v,r.request_id());else if(v.export_plan_id().size()==32)retireScopedReadReceipt(r.request_id());
+            if(finished.storageWorkbench)showStoragePackPage(finished.request,r,cancellationRequested);
+            else if(pages_->currentWidget()==historyPage_)showStoragePack(v,r.request_id());else if(v.export_plan_id().size()==32)retireScopedReadReceipt(r.request_id());
         }
         if(!responseMatched&&(kind==Kind::StorageIndex&&r.has_storage_index()&&r.storage_index().tree_id()==repo_.tree_id()&&r.storage_index().tree_id()==finished.request.storage_index().tree_id())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_)showStorageIndex(r.storage_index(),finished.request.storage_index(),r.request_id());else if(r.storage_index().export_plan_id().size()==32)retireScopedReadReceipt(r.request_id());
+            if(finished.storageWorkbench)showStoragePackPage(finished.request,r,cancellationRequested);
+            else if(pages_->currentWidget()==historyPage_)showStorageIndex(r.storage_index(),finished.request.storage_index(),r.request_id());else if(r.storage_index().export_plan_id().size()==32)retireScopedReadReceipt(r.request_id());
         }
         if(!responseMatched&&(kind==Kind::StoragePackPublish&&r.has_storage_pack_publish()&&r.storage_pack_publish().tree_id()==finished.request.storage_pack_publish().tree_id()&&r.storage_pack_publish().export_plan_id()==finished.request.storage_pack_publish().export_plan_id()&&r.storage_pack_publish().pack_id()==finished.request.storage_pack_publish().pack_id())){responseMatched=true;
             showStoragePackPublish(r.storage_pack_publish(),finished.request.storage_pack_publish());
@@ -3973,22 +4005,24 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         if(!responseMatched&&(kind==Kind::LastModified&&r.has_last_modified())){responseMatched=true;showLastModified(finished.request.last_modified(),r.last_modified());
         }
         if(!responseMatched&&((kind==Kind::CommitLineScope||kind==Kind::CommitTreeFileOpenScope)&&r.has_commit_line_scope())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_&&!cancellationRequested)showCommitLineScope(finished.request.commit_line_scope(),r.commit_line_scope(),kind==Kind::CommitTreeFileOpenScope);
+            if(kind==Kind::CommitLineScope&&pages_->currentWidget()==lineAttributionPage_)showLineAttribution(finished.request,r,cancellationRequested);
+            else if(pages_->currentWidget()==historyPage_&&!cancellationRequested)showCommitLineScope(finished.request.commit_line_scope(),r.commit_line_scope(),kind==Kind::CommitTreeFileOpenScope);
         }
         if(!responseMatched&&(kind==Kind::CommitBlame && r.has_commit_blame()&&
                   r.commit_blame().tree_id()==repo_.tree_id()&&r.commit_blame().oid()==finished.request.commit_blame().oid()&&
                   r.commit_blame().path_key()==finished.request.commit_blame().path_key()&&
                   r.commit_blame().start_line()==finished.request.commit_blame().start_line()&&r.commit_blame().end_line()==finished.request.commit_blame().end_line()&&r.commit_blame().ignore_whitespace()==finished.request.commit_blame().ignore_whitespace())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_)showCommitBlame(r.commit_blame());
+            if(pages_->currentWidget()==lineAttributionPage_)showLineAttribution(finished.request,r,cancellationRequested);
+            else if(pages_->currentWidget()==historyPage_)showCommitBlame(r.commit_blame());
         }
         if(!responseMatched&&(kind==Kind::LargeFiles&&r.has_large_files()&&r.large_files().tree_id()==repo_.tree_id()&&r.large_files().oid()==finished.request.large_files().oid())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showLargeFiles(r.large_files());
         }
-        if(!responseMatched&&kind==Kind::LiveAttributes&&r.has_live_attributes()){
+        if(!responseMatched&&(kind==Kind::LiveAttributes||kind==Kind::LiveAttributesPage)&&r.has_live_attributes()){
             const auto &v=r.live_attributes();const auto &q=finished.request.live_attributes();
             if(v.has_selection()&&v.selection().SerializeAsString()==q.SerializeAsString()&&q.tree_id()==repo_.tree_id()&&v.head_oid()==repo_.head_oid()&&v.unborn()==repo_.head_oid().empty()&&v.source_unchanged()&&v.external_rules_excluded()&&v.worktree_checked()!=q.staged_only()&&
                v.staged_size()<=265&&v.working_size()<=265&&v.rule_sources_size()<=33&&v.staged_specified()<=uint(v.staged_size())&&v.working_specified()<=uint(v.working_size())&&(!q.staged_only()||v.working_size()==0)&&
-               (v.index_present()?v.raw_index_sha256().size()==64:v.raw_index_sha256().empty())){responseMatched=true;if(pages_->currentWidget()==historyPage_)showLiveAttributes(v);}
+               (v.index_present()?v.raw_index_sha256().size()==64:v.raw_index_sha256().empty())){responseMatched=true;if(!cancellationRequested&&kind==Kind::LiveAttributesPage&&pages_->currentWidget()==attributesPage_)showAttributesPage(v);else if(kind==Kind::LiveAttributes&&pages_->currentWidget()==historyPage_)showLiveAttributes(v);}
         }
         if(!responseMatched&&(kind==Kind::CommitAttributes&&r.has_commit_attributes()&&r.commit_attributes().tree_id()==repo_.tree_id()&&r.commit_attributes().oid()==finished.request.commit_attributes().oid()&&r.commit_attributes().path_key()==finished.request.commit_attributes().path_key())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showCommitAttributes(r.commit_attributes());
@@ -6706,10 +6740,16 @@ void MainWindow::updateControls() {
 #endif
 
     updateObjectQueryPage();
+    updateMaintenanceWorkbench();
+    updateAttributesPage();
+    updateWebWorkbench();
     updateBranchManagementPage();
     updateHistoryComparisonPage();
+    updateLineAttributionPage();
     updateFetchDiagnosticPage();
     updatePushDiagnosticPage();
+    updateStoragePackPage();
+    updateAuthDiagnosticPage();
     if(auto *attributes=findChild<QPushButton*>("liveAttributesButton")){
         const bool replace=active_&&active_->kind==Kind::LiveAttributes&&!pending_&&!cancelSent_&&
             active_->request.generation()==generation_&&active_->request.live_attributes().tree_id()==repo_.tree_id();
@@ -7393,9 +7433,14 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "IndexModeReview.inc"
 #include "IndexBlockerReview.inc"
 #include "ObjectQueryPage.inc"
+#include "MaintenanceWorkbench.inc"
+#include "AttributesPage.inc"
+#include "WebWorkbench.inc"
 #include "HistoryComparisonPage.inc"
+#include "LineAttributionPage.inc"
 #include "FetchDiagnosticPage.inc"
 #include "PushDiagnosticPage.inc"
+#include "AuthDiagnosticPage.inc"
 #include "RevisionQueryInput.inc"
 #include "BranchManagementPage.inc"
 #include "ReferenceLookupReview.inc"
@@ -7403,6 +7448,7 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "IdentityVariableReview.inc"
 #include "PatchMail.inc"
 #include "StoragePack.inc"
+#include "StoragePackPage.inc"
 
 #include "StorageDiagnostics.inc"
 
