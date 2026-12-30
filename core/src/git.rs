@@ -16,6 +16,8 @@ mod file_hash;
 mod maintenance;
 mod index_inspect;
 mod object_inspect;
+mod ref_diagnostics;
+mod maintenance_integrity;
 mod replacements;
 mod bisect;
 mod fixed_graph;
@@ -23,6 +25,7 @@ mod last_modified;
 mod cherry_review;
 mod merge_preview;
 mod local_inventory;
+mod repository_structure;
 mod commit_inventory;
 mod merge_conflict;
 mod rebase_draft;
@@ -70,6 +73,7 @@ pub struct Git {
 }
 #[derive(Clone)]
 pub struct Context {
+    opened_identity:Option<[(u64,u64);3]>,
     pub repo: Repository, cwd: PathBuf, oid_len: usize, head_ref_raw: String,
     index: Option<Arc<PrivateIndex>>, preview: Option<Arc<PreviewCache>>,
     unstage: Option<unstage::Cursor>,
@@ -509,8 +513,13 @@ impl Git {
             timeout, true, cache_dir, OUTPUT_LIMIT).await?;
         if code == Some(0) { Ok(out) } else { Err(failed()) }
     }
-    async fn run_child(&self, mut command: Command, input: Option<Vec<u8>>, mut cancel: Cancel,
+    async fn run_child(&self, command: Command, input: Option<Vec<u8>>, cancel: Cancel,
         timeout: Duration, monitor: bool, cache_dir: Option<&Path>, stdout_cap: usize) -> Result<(Option<i32>, Vec<u8>)> {
+        self.run_child_diagnostic(command,input,cancel,timeout,monitor,cache_dir,stdout_cap,false).await.map(|(code,out,_)|(code,out))
+    }
+    // Private integrity diagnostics classify bounded stderr without publishing raw messages.
+    async fn run_child_diagnostic(&self, mut command: Command, input: Option<Vec<u8>>, mut cancel: Cancel,
+        timeout: Duration, monitor: bool, cache_dir: Option<&Path>, stdout_cap: usize, allow_success_stderr:bool) -> Result<(Option<i32>, Vec<u8>,Vec<u8>)> {
         if *cancel.borrow() { return Err(canceled()); }
         if stdout_cap > PREVIEW_BLOB_LIMIT { return Err(limited()); }
         if input.is_some() { command.stdin(Stdio::piped()); }
@@ -538,10 +547,10 @@ impl Git {
                     }
                 )?;
                 // A private graph must not silently degrade after a Git warning.
-                if monitor && !err.is_empty() && status.success() { return Err(failed()); }
-                Ok((status.code(), out))
+                if monitor && !allow_success_stderr && !err.is_empty() && status.success() { return Err(failed()); }
+                Ok((status.code(), out,err))
             }) => result.unwrap_or_else(|_| Err(failure(ErrorCode::Timeout, "查询超时；未自动重试"))),
-            result = history_index::watch_resources(pid, cache_dir, monitor) => result
+            result = history_index::watch_resources(pid, cache_dir, monitor) => result.map(|(code,out)|(code,out,Vec::new()))
         };
         if outcome.is_err() {
             // Signal the job/group before reaping the leader. On Unix the
@@ -627,7 +636,8 @@ impl Git {
             root: path_string(&root)?, git_dir: path_string(&git_dir)?, common_dir: path_string(&common_dir)?,
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
-        Ok(Context { repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None })
+        let opened_identity=repository_identity(&repo).ok();
+        Ok(Context { opened_identity,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, rebase_plan:None })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {
@@ -956,6 +966,46 @@ impl Git {
             return Err(unsupported());
         }
         Ok(())
+    }
+
+    pub async fn backup_inspect(&self,ctx:&Context,q:crate::pb::BackupInspectQuery,cancel:Cancel)->Result<crate::pb::BackupInspection>{
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+        let tree=q.tree_id.clone();let c=cancel.clone();
+        let report=tokio::task::spawn_blocking(move||crate::backup_inspector::verify(&q,&c)).await.map_err(|_|failed())??;
+        self.check_context(ctx,&tree,&cancel).await?;
+        if ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+        Ok(report)
+    }
+    pub async fn backup_restore_precheck(&self,ctx:&Context,q:crate::pb::BackupRestorePrecheckQuery,cancel:Cancel)->Result<crate::pb::BackupRestorePrecheck>{
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+        let tree=q.tree_id.clone();let c=cancel.clone();
+        let roots=[PathBuf::from(&ctx.repo.root),PathBuf::from(&ctx.repo.git_dir),PathBuf::from(&ctx.repo.common_dir)];
+        let report=tokio::task::spawn_blocking(move||crate::backup_inspector::precheck(&q,&roots,&c)).await.map_err(|_|failed())??;
+        self.check_context(ctx,&tree,&cancel).await?;
+        if ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+        Ok(report)
+    }
+    pub async fn write_occupancy(&self,ctx:&Context,q:&crate::pb::WriteOccupancyQuery,cancel:Cancel)->Result<crate::pb::WriteOccupancy>{
+        use crate::pb::WriteOccupancyState as S;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if ctx.repo.bare{return Err(unsupported());}
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开"));}
+        let read=|| {
+            match std::fs::symlink_metadata(Path::new(&ctx.repo.git_dir).join("index.lock")){
+                Ok(m)=>(S::Present,m.file_type().is_file()),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(S::Absent,false),
+                Err(_)=>(S::Unverified,false),
+            }
+        };
+        let first=read();
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if preview_context_identity(ctx)?!=identity||*cancel.borrow(){return Err(failure(ErrorCode::StaleContext,"工作树已变化，请重新检查"));}
+        let second=read();
+        let (state,regular)=if first==second {second}else{(S::Unverified,false)};
+        Ok(crate::pb::WriteOccupancy{tree_id:q.tree_id.clone(),state:state as i32,regular_lock_file:regular})
     }
 
     /// Refuse a preexisting index lock; never create or remove one.
@@ -1842,7 +1892,11 @@ impl Git {
         if base_oid.is_empty() { args.push("--root"); } else { args.push(&base_oid); }
         args.push(&revision.oid);
         args.push("--");
-        let files = parse_stats(&self.query(private, &args, &cancel).await?)?;
+        let mut files = parse_stats(&self.query(private, &args, &cancel).await?)?;
+        let mut status=summary.into_iter().map(|v|(v.path_key,v.status)).collect::<std::collections::HashMap<_,_>>();
+        if files.len()!=status.len(){return Err(failed());}
+        for f in &mut files{f.status=status.remove(&f.path_key).ok_or_else(failed)?;}
+        if !status.is_empty(){return Err(failed());}
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(CommitDetail { revision: Some(revision), base_oid, files, tree_id: q.tree_id.clone(), stats_available: true, notice: String::new() })
     }
@@ -2093,12 +2147,13 @@ impl Git {
 
 // A canonical path is not an inode/file identity: an external process may
 // replace an entire repository at the same path between cached pages.
-fn preview_context_identity(ctx:&Context)->Result<[(u64,u64);3]>{
+fn preview_context_identity(ctx:&Context)->Result<[(u64,u64);3]>{repository_identity(&ctx.repo)}
+fn repository_identity(repo:&Repository)->Result<[(u64,u64);3]>{
     use cap_fs_ext::MetadataExt as CapMetadataExt;
     use cap_std::{ambient_authority,fs::Dir};
     let stale=||failure(ErrorCode::StaleContext,"工作树身份已变化，请重新打开");
     let mut identity=[(0,0);3];
-    for (i,path) in [&ctx.repo.root,&ctx.repo.git_dir,&ctx.repo.common_dir].into_iter().enumerate(){
+    for (i,path) in [&repo.root,&repo.git_dir,&repo.common_dir].into_iter().enumerate(){
         let path=Path::new(path);
         if path.canonicalize().map_err(|_|stale())?!=path{return Err(stale());}
         let dir=Dir::open_ambient_dir(path,ambient_authority()).map_err(|_|stale())?;
@@ -2175,14 +2230,14 @@ fn parse_raw(data: &[u8], oid_len: usize) -> Result<(Vec<FileStat>, Vec<String>)
         if path.is_empty() || path.len() > 4096 || files.len() >= 1000 { return Err(limited()); }
         let text = std::str::from_utf8(header).map_err(|_| failed())?;
         let fields: Vec<_> = text.strip_prefix(':').ok_or_else(failed)?.split_whitespace().collect();
-        if fields.len() != 5 || !is_oid(fields[2], oid_len) || !is_oid(fields[3], oid_len) {
+        if fields.len() != 5 || !is_oid(fields[2], oid_len) || !is_oid(fields[3], oid_len) || !matches!(fields[4],"A"|"D"|"M"|"T") {
             return Err(failed());
         }
         for id in [fields[2], fields[3]] {
             if id.bytes().any(|b| b != b'0') { ids.insert(id.to_owned()); }
         }
         files.push(FileStat { path_key: path.to_vec(), display_path: path_display(path),
-            added: 0, deleted: 0, binary: false });
+            added: 0, deleted: 0, binary: false,status:fields[4].into() });
     }
     let mut objects: Vec<_> = ids.into_iter().collect();
     objects.sort_unstable();
@@ -2253,7 +2308,7 @@ fn parse_stats(data: &[u8]) -> Result<Vec<FileStat>> {
         };
 
         files.push(FileStat { path_key: path.to_vec(), display_path: path_display(path),
-            added: if binary { 0 } else { number(added)? }, deleted: if binary { 0 } else { number(deleted)? }, binary });
+            added: if binary { 0 } else { number(added)? }, deleted: if binary { 0 } else { number(deleted)? }, binary,status:String::new() });
     }
     Ok(files)
 }

@@ -91,3 +91,76 @@ fn maintenance_prune_packed_preview_both_formats(){
         assert_eq!(corrupted,snapshot(dir));
     }
 }
+#[test]
+fn maintenance_derived_indexes_real_protocol_both_formats(){
+    use gitdock_core::pb::{MaintenanceGraphQuery,MaintenanceIndexCheck};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","first"]);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let g=|top_only|Action::MaintenanceGraph(MaintenanceGraphQuery{tree_id:repo.tree_id.clone(),top_only});
+        let m=||Action::MaintenanceMidx(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()});
+        let before=snapshot(dir);
+        let Reply::MaintenanceGraph(empty)=c.call(g(false))else{panic!("missing graph")};
+        assert!(!empty.exists&&!empty.verified);
+        let Reply::MaintenanceMidx(empty)=c.call(m())else{panic!("missing midx")};
+        assert!(!empty.exists&&!empty.verified);assert_eq!(before,snapshot(dir));
+        git(dir,&["commit-graph","write","--reachable","--split=no-merge"]);
+        git(dir,&["commit","--allow-empty","-qm","second"]);
+        git(dir,&["commit-graph","write","--reachable","--split=no-merge"]);
+        git(dir,&["repack","-a"]);git(dir,&["multi-pack-index","write"]);
+        let before=snapshot(dir);
+        let Reply::MaintenanceGraph(v)=c.call(g(false))else{panic!("verify graph")};
+        assert!(v.exists&&v.verified&&v.layers.len()==2&&v.layers.iter().all(|r|r.check==MaintenanceIndexCheck::Verified as i32));
+        let Reply::MaintenanceGraph(top)=c.call(g(true))else{panic!("top graph")};
+        assert!(top.exists&&top.verified&&top.top_only&&top.layers.len()==2);
+        assert_eq!(top.layers[0].check,MaintenanceIndexCheck::NotChecked as i32);
+        let Reply::MaintenanceMidx(v)=c.call(m())else{panic!("verify midx")};
+        assert!(v.exists&&v.verified&&v.pack_count==1&&v.layers.len()==1);
+        assert_eq!(before,snapshot(dir));
+        // Verify that a forged path-bearing PNAM record is refused before
+        // Git receives the bytes, and no partial success is shown.
+        let midx=dir.join(".git/objects/pack/multi-pack-index");
+        let mut raw=std::fs::read(&midx).unwrap();
+        let at=raw.windows(5).position(|w|w==b"pack-").unwrap();raw[at..at+5].copy_from_slice(b"../xx");
+        let mut perms=std::fs::metadata(&midx).unwrap().permissions();
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;perms.set_mode(0o600);}
+        #[cfg(windows)] perms.set_readonly(false);
+        std::fs::set_permissions(&midx,perms).unwrap();std::fs::write(&midx,&raw).unwrap();
+        let before=snapshot(dir);
+        assert!(matches!(c.call(m()),Reply::Failure(_)));assert_eq!(before,snapshot(dir));
+    }
+}
+#[test]
+fn maintenance_integrity_real_protocol_both_formats(){
+    use gitdock_core::pb::{MaintenanceIntegrityQuery,MaintenanceIntegrityKind as K};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","base"]);let base=oid(dir);
+        git(dir,&["commit","--allow-empty","-qm","temporary tip"]);let dangling=oid(dir);
+        git(dir,&["update-ref","refs/heads/main",&base]);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=|ignore_reflogs|Action::MaintenanceIntegrity(MaintenanceIntegrityQuery{tree_id:repo.tree_id.clone(),ignore_reflogs,reachability:true});
+        let before=snapshot(dir);
+        let Reply::MaintenanceIntegrity(include)=c.call(q(false))else{panic!("include reflog")};
+        assert!(include.complete&&!include.rows.iter().any(|r|r.oid==dangling));assert!(include.root_count>=2);
+        let Reply::MaintenanceIntegrity(ignore)=c.call(q(true))else{panic!("ignore reflog")};
+        assert!(ignore.complete&&ignore.rows.iter().any(|r|r.oid==dangling&&r.kind==K::Dangling as i32));
+        assert!(ignore.rows.iter().any(|r|r.oid==dangling&&r.kind==K::Unreachable as i32));assert_eq!(before,snapshot(dir));
+        let outside=dir.join(".git/refs/heads/unsafe");
+        std::fs::write(&outside,"ref: ../../external\n").unwrap();
+        let before=snapshot(dir);assert!(matches!(c.call(q(false)),Reply::Failure(_)));assert_eq!(before,snapshot(dir));
+        std::fs::remove_file(outside).unwrap();
+        let missing=dir.join(".git/objects").join(&base[..2]).join(&base[2..]);
+        let mut perms=std::fs::metadata(&missing).unwrap().permissions();
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;perms.set_mode(0o600);}
+        #[cfg(windows)] perms.set_readonly(false);
+        std::fs::set_permissions(&missing,perms).unwrap();std::fs::remove_file(missing).unwrap();
+        let before=snapshot(dir);
+        let Reply::MaintenanceIntegrity(v)=c.call(q(false))else{panic!("missing object")};
+        assert!(!v.complete&&v.rows.iter().any(|r|r.kind==K::Damaged as i32||r.kind==K::Missing as i32));
+        assert_eq!(before,snapshot(dir));
+    }
+}

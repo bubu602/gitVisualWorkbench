@@ -60,6 +60,14 @@ fn mount_id(file:&fs::File)->Result<u64>{
 #[cfg(not(target_os="linux"))]
 fn mount_id(_file:&fs::File)->Result<u64>{Ok(0)}
 fn dir_mount(dir:&Dir)->Result<u64>{mount_id(&dir.try_clone().map_err(|_|failed())?.into_std_file())}
+/// Verify a no-follow-opened metadata file stays within one volume/mount.
+pub(crate) fn same_volume_regular_file(parent:&Dir,file:&cap_std::fs::File)->Result<()>{
+    let p=parent.dir_metadata().map_err(|_|failed())?;
+    let f=file.metadata().map_err(|_|failed())?;
+    let std=file.try_clone().map_err(|_|failed())?.into_std();
+    if !regular(&f,id(&p))||dir_mount(parent)?!=mount_id(&std)?||!plain(&std.metadata().map_err(|_|failed())?){return Err(unsupported());}
+    Ok(())
+}
 /// Check already no-follow-opened ref namespace children before enumeration.
 pub(crate) fn same_volume_directory(parent:&Dir,child:&Dir)->Result<()>{
     let a=parent.dir_metadata().map_err(|_|failed())?;

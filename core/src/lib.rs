@@ -30,3 +30,7 @@ pub mod branch_create;
 mod first_commit_cli;
 #[cfg(all(test, unix))]
 mod first_commit_ipc;
+
+mod backup_inspector;
+
+pub mod restore_receipt;

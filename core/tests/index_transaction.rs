@@ -2,6 +2,8 @@
 //! own repositories, backup store, restore directory and ledger under TempDir.
 //! No user-selected directory, executable, patch, hook or network endpoint.
 mod support;
+#[path = "transactions/backup_inspect.rs"]
+mod backup_inspect;
 #[path = "transactions/born.rs"]
 mod born;
 use support::TempDir;

@@ -10,14 +10,22 @@ message Request {
     EnvironmentQuery environment = 79;
     MaintenanceSpaceQuery maintenance_space = 101;
     MaintenancePackQuery maintenance_pack = 102;
+    RepositoryStructureQuery repository_structure = 111;
     InitPreflightQuery init_preflight = 77;
+    BackupInspectQuery backup_inspect = 117;
+    BackupRestorePrecheckQuery backup_restore_precheck = 118;
+    WriteOccupancyQuery write_occupancy = 105;
     FirstCommitReviewRequest first_commit_review = 87;
     FirstCommitConfirmRequest first_commit_confirm = 88;
     FirstCommitTaskRequest first_commit_status = 89;
     FirstCommitTaskRequest first_commit_reconcile = 90;
     MaintenancePackQuery maintenance_index = 103;
     MaintenanceSpaceQuery maintenance_prune_packed = 104;
+    MaintenanceGraphQuery maintenance_graph = 107;
+    MaintenanceSpaceQuery maintenance_midx = 108;
+    MaintenanceIntegrityQuery maintenance_integrity = 109;
     LocalConfigQuery local_config = 61;
+    ConfigDraftQuery config_draft = 113;
     LocalConfigQuery maintenance_config = 91;
     LocalConfigQuery alias_config = 71;
     LocalConfigQuery remote_config = 62;
@@ -61,6 +69,8 @@ message Request {
     FileHistoryQuery file_history = 37;
     LargeFilesQuery large_files = 59;
     CommitAttributesQuery commit_attributes = 49;
+    RefStorageQuery ref_storage = 97;
+    RefLookupQuery ref_lookup = 98;
     ObjectInspectQuery object_inspect = 96;
     IndexInspectQuery index_inspect = 95;
     FileHashQuery file_hash = 94;
@@ -84,11 +94,11 @@ message Request {
   }
 }
 // Fixed opened history scope and capped sample; no identity emails or mailmap.
-message ContributorQuery { string tree_id = 1; string scope = 2; uint32 sample_limit = 3; }
+message ContributorQuery { string tree_id = 1; string scope = 2; uint32 sample_limit = 3; string base_oid = 4; string tip_oid = 5; bool committer = 6; }
 message ContributorGroup { string display_author = 1; repeated string commit_oids = 2; }
 message ContributorStats {
   string tree_id = 1; string scope = 2; uint32 sampled = 3; bool truncated = 4;
-  repeated ContributorGroup groups = 5;
+  repeated ContributorGroup groups = 5; string base_oid = 6; string tip_oid = 7; bool committer = 8;
 }
 // Direct fixed common config only. Never return raw values, URLs or effective settings.
 message LocalConfigQuery { string tree_id = 1; }
@@ -106,6 +116,15 @@ message RemoteConfigRow {
 }
 message AliasConfigRow {
   string display_name = 1; uint32 definitions = 2; uint32 empty_count = 3; uint32 shell_like_count = 4;
+}
+enum ConfigDraftTarget { CONFIG_DRAFT_TARGET_UNSPECIFIED = 0; CONFIG_DRAFT_PULL_REBASE = 1; CONFIG_DRAFT_USER_NAME = 2; CONFIG_DRAFT_USER_EMAIL = 3; CONFIG_DRAFT_SIGNING = 4; CONFIG_DRAFT_ALIAS = 5; }
+message ConfigDraftQuery {
+ string tree_id = 1; ConfigDraftTarget target = 2; bool remove = 3; string alias_name = 4; string candidate = 5;
+}
+message ConfigDraftPreview {
+ string tree_id = 1; ConfigDraftTarget target = 2; bool remove = 3; uint32 current_count = 4;
+ uint32 current_empty_count = 5; uint32 planned_count = 6; uint32 include_count = 7;
+ bool alias_shell_like = 8; bool alias_cycle_possible = 9; bool alias_expansion_unknown = 10;
 }
 message MaintenanceConfigOverview {
  string tree_id = 1; uint32 registration_count = 2; uint32 empty_registration_count = 3;
@@ -125,8 +144,8 @@ message SignatureMetadata {
   string tree_id = 1; string oid = 2; string object_type = 3; string target_oid = 4;
   string format_hint = 5; bool present = 6;
 }
-message VersionQuery { string tree_id = 1; string oid = 2; }
-message VersionDescription { string tree_id = 1; string oid = 2; string description = 3; string abbreviation = 4; }
+message VersionQuery { string tree_id = 1; string oid = 2; bool annotated_only = 3; bool force_long = 4; }
+message VersionDescription { string tree_id = 1; string oid = 2; string description = 3; string abbreviation = 4; string tag = 5; uint32 distance = 6; bool annotated_only = 7; bool force_long = 8; }
 
 message Hello { uint32 major = 1; string git_executable = 2; }
 message Open { string directory = 1; bool trusted = 2; }
@@ -158,14 +177,22 @@ message Response {
     EnvironmentResult environment = 80;
     MaintenanceSpace maintenance_space = 101;
     MaintenancePack maintenance_pack = 102;
+    RepositoryStructure repository_structure = 112;
     InitPreflight init_preflight = 78;
+    BackupInspection backup_inspect = 117;
+    BackupRestorePrecheck backup_restore_precheck = 118;
+    WriteOccupancy write_occupancy = 105;
     FirstCommitPlan first_commit_review = 87;
     FirstCommitTask first_commit_confirm = 88;
     FirstCommitTask first_commit_status = 89;
     FirstCommitTask first_commit_reconcile = 90;
     MaintenanceIndex maintenance_index = 103;
     MaintenancePrunePacked maintenance_prune_packed = 104;
+    MaintenanceIndexDiagnostic maintenance_graph = 107;
+    MaintenanceIndexDiagnostic maintenance_midx = 108;
+    MaintenanceIntegrity maintenance_integrity = 109;
     LocalConfigOverview local_config = 62;
+    ConfigDraftPreview config_draft = 114;
     MaintenanceConfigOverview maintenance_config = 92;
     AliasConfigOverview alias_config = 72;
     RemoteConfigOverview remote_config = 63;
@@ -209,6 +236,8 @@ message Response {
     FileHistoryResults file_history = 38;
     LargeFiles large_files = 60;
     CommitAttributes commit_attributes = 50;
+    RefStorageResult ref_storage = 97;
+    RefLookupResult ref_lookup = 98;
     ObjectInspectResult object_inspect = 96;
     IndexInspectResult index_inspect = 95;
     FileHashResult file_hash = 94;
@@ -277,14 +306,14 @@ message CommitTreePage {
   uint32 offset = 5; uint32 total = 6; repeated CommitTreeEntry entries = 7;
 }
 // Bounded attribution for a fixed regular UTF-8 file and exact line range.
-message CommitBlameQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; uint32 start_line = 4; uint32 end_line = 5; }
+message CommitBlameQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; uint32 start_line = 4; uint32 end_line = 5; bool ignore_whitespace = 6; }
 message CommitBlameBlock {
   uint32 first_line = 1; uint32 line_count = 2; uint32 original_line = 3; string origin_oid = 4;
-  string author = 5; int64 authored_at = 6; string summary = 7;
+  string author = 5; int64 authored_at = 6; string summary = 7; bytes origin_path_key = 8; PreviousBlameSource previous = 9;
 }
 message CommitBlame {
   string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4;
-  uint32 start_line = 5; uint32 end_line = 6; repeated CommitBlameBlock blocks = 7; repeated CommitSourceLine source_lines = 8;
+  uint32 start_line = 5; uint32 end_line = 6; repeated CommitBlameBlock blocks = 7; repeated CommitSourceLine source_lines = 8; bool ignore_whitespace = 9;
 }
 // Isolated simulation only; result tree ID is ephemeral, never a write permit.
 message MergePreviewQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; }
@@ -326,6 +355,12 @@ message LargeFiles { string tree_id = 1; string oid = 2; uint32 regular_count = 
 message CommitAttributesQuery { string tree_id = 1; string oid = 2; bytes path_key = 3; }
 message CommitAttribute { string name = 1; string value = 2; bool masked = 3; }
 message CommitAttributes { string tree_id = 1; string oid = 2; bytes path_key = 3; string display_path = 4; string blob_oid = 5; repeated CommitAttribute attributes = 6; }
+message RefStorageQuery { string tree_id=1; bool strict=2; }
+message RefStorageResult { string tree_id=1; bool strict=2; string backend=3; bool available=4; string status=5; uint32 observed_files=6; repeated RefStorageIssue issues=7; }
+message RefStorageIssue { string display_name=1; string severity=2; string diagnostic_code=3; }
+message RefLookupQuery { string tree_id=1; string name=2; bool exact=3; bool include_peeled=4; bool enumerate=5; bool merged_only=6; bool newest_first=7; }
+message RefLookupResult { RefLookupQuery selection=1; string merged_target=2; repeated RefLookupRow rows=3; }
+message RefLookupRow { string name=1; string oid=2; string state=3; string peeled_oid=4; string date=5; }
 message ObjectInspectQuery { string tree_id=1; string oid=2; bool size_only=3; repeated string trail=4; }
 message ObjectInspectResult { ObjectInspectQuery selection=1; string kind=2; uint64 size=3; repeated ObjectInspectField fields=4; }
 message ObjectInspectField { string name=1; string value=2; string kind=3; string target_oid=4; }
@@ -344,8 +379,8 @@ message CommitNote { string tree_id = 1; string oid = 2; string notes_tip = 3; s
 message ObjectMetadataQuery { string tree_id = 1; string oid = 2; }
 message ObjectMetadata { string tree_id = 1; string oid = 2; string object_type = 3; uint64 size = 4; }
 
-message BisectDraftQuery { string tree_id = 1; string good_oid = 2; string bad_oid = 3; }
-message BisectDraft { string tree_id = 1; string good_oid = 2; string bad_oid = 3; string candidate_oid = 4; uint32 count = 5; bool linear = 6; }
+message BisectDraftQuery { string tree_id = 1; string good_oid = 2; string bad_oid = 3; repeated string skipped_oids = 4; }
+message BisectDraft { string tree_id = 1; string good_oid = 2; string bad_oid = 3; string candidate_oid = 4; uint32 count = 5; bool linear = 6; repeated string range_oids = 7; repeated string skipped_oids = 8; repeated string possible_oids = 9; bool ambiguous = 10; }
 
 message MergeConflictQuery {
   string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
@@ -403,7 +438,7 @@ message HistoryIndex {
 message FileStat {
   bytes path_key = 1;
   string display_path = 2;
-  uint64 added = 3; uint64 deleted = 4; bool binary = 5;
+  uint64 added = 3; uint64 deleted = 4; bool binary = 5; string status = 6;
 }
 message CommitDetail {
   Revision revision = 1;
@@ -837,3 +872,95 @@ message MaintenancePrunePacked {
   string tree_id = 1; repeated MaintenancePrunePackedRow rows = 2;
   uint32 candidate_count = 3; bool verified = 4;
 }
+
+// GD-233: read only the current trusted worktree index-lock metadata. This
+// point-in-time observation never identifies a process, issues a write token,
+// reads lock contents, removes a lock, or implies permission to publish.
+message WriteOccupancyQuery { string tree_id = 1; }
+enum WriteOccupancyState {
+  WRITE_OCCUPANCY_STATE_UNSPECIFIED = 0;
+  WRITE_OCCUPANCY_STATE_ABSENT = 1;
+  WRITE_OCCUPANCY_STATE_PRESENT = 2;
+  WRITE_OCCUPANCY_STATE_UNVERIFIED = 3;
+}
+message WriteOccupancy {
+  string tree_id = 1;
+  WriteOccupancyState state = 2;
+  bool regular_lock_file = 3;
+}
+
+
+// GD-210/213 intermediate read-only gate. The desktop explicitly selects an
+// existing archive; its contents never cross IPC. Content checksum is not a
+// source match, independently reconstructed backup, or execution permit.
+message BackupInspectQuery {
+  string tree_id = 1;
+  string archive_path = 2;
+  bool explicitly_selected = 3;
+}
+message BackupInspection {
+  string tree_id = 1;
+  bytes manifest_digest = 2;
+  uint32 manifest_version = 3;
+  string object_format = 4;
+  uint32 ref_count = 5;
+  uint32 index_count = 6;
+  uint32 worktree_count = 7;
+  uint32 worktree_file_count = 8;
+  uint32 unique_content_count = 9;
+  uint64 verified_content_bytes = 10;
+  bool history_bundle_present = 11;
+  bool independent_restore_proven = 12;
+  bool source_match_proven = 13;
+}
+message BackupRestorePrecheckQuery {
+  BackupInspectQuery backup = 1;
+  bytes expected_manifest_digest = 2;
+  string target_parent = 3;
+  string target_leaf = 4;
+  string branch_name = 5;
+  bool explicitly_selected = 6;
+  string tree_id = 7;
+}
+enum BackupTargetState {
+  BACKUP_TARGET_STATE_UNSPECIFIED = 0;
+  BACKUP_TARGET_STATE_AVAILABLE_OBSERVATION = 1;
+  BACKUP_TARGET_STATE_OCCUPIED = 2;
+  BACKUP_TARGET_STATE_OVERLAP = 3;
+  BACKUP_TARGET_STATE_UNVERIFIED = 4;
+}
+message BackupRestorePrecheck {
+  BackupInspection backup = 1;
+  BackupTargetState target_state = 2;
+  bool branch_name_eligible = 3;
+  bool branch_collision_in_archive = 4;
+  bool execution_allowed = 5;
+}
+message MaintenanceGraphQuery { string tree_id = 1; bool top_only = 2; }
+enum MaintenanceIndexCheck { MAINTENANCE_INDEX_CHECK_NOT_CHECKED = 0; MAINTENANCE_INDEX_CHECK_VERIFIED = 1; MAINTENANCE_INDEX_CHECK_FAILED = 2; }
+message MaintenanceIndexLayer { string display_id = 1; MaintenanceIndexCheck check = 2; }
+message MaintenanceIndexDiagnostic {
+  string tree_id = 1; bool exists = 2; bool verified = 3; bool top_only = 4;
+  repeated MaintenanceIndexLayer layers = 5; uint32 pack_count = 6;
+}
+// GD-013: fixed metadata only; linked registration requires explicit trust.
+message RepositoryStructureQuery { string tree_id = 1; bool include_worktrees = 2; bytes selected_path_key = 3; bool trust_selected = 4; }
+message RepositoryStructure { string tree_id = 1; string observed_tree_id = 2; string root = 3; string git_dir = 4; string common_dir = 5; string index_path = 6; string object_dir = 7; string object_format = 8; string ref_storage = 9; bool bare = 10; bool linked = 11; bytes selected_path_key = 12; WorktreeList associated = 13; }
+
+message MaintenanceIntegrityQuery { string tree_id = 1; bool ignore_reflogs = 2; bool reachability = 3; }
+enum MaintenanceIntegrityKind {
+  MAINTENANCE_INTEGRITY_KIND_UNSPECIFIED = 0;
+  MAINTENANCE_INTEGRITY_KIND_DANGLING = 1;
+  MAINTENANCE_INTEGRITY_KIND_UNREACHABLE = 2;
+  MAINTENANCE_INTEGRITY_KIND_MISSING = 3;
+  MAINTENANCE_INTEGRITY_KIND_DAMAGED = 4;
+  MAINTENANCE_INTEGRITY_KIND_WARNING = 5;
+  MAINTENANCE_INTEGRITY_KIND_OTHER = 6;
+}
+message MaintenanceIntegrityRow { string oid = 1; string object_type = 2; MaintenanceIntegrityKind kind = 3; }
+message MaintenanceIntegrity {
+  string tree_id = 1; bool ignore_reflogs = 2; bool reachability = 3;
+  uint32 root_count = 4; bool complete = 5; repeated MaintenanceIntegrityRow rows = 6;
+}
+
+message PreviousBlameSource { string oid = 1; bytes path_key = 2; string display_path = 3; uint32 anchor_line = 4; repeated CommitSourceLine lines = 5; }

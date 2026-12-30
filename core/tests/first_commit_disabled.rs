@@ -54,3 +54,38 @@ fn normal_core_refuses_all_first_commit_transaction_protocol_actions(){
         assert!(!root.join(".git/index.lock").exists());
     }
 }
+
+#[test]
+fn occupancy_probe_scopes_actual_worktree_and_never_removes_lock(){
+    let exe=executable();
+    for format in ["sha1","sha256"]{
+        let dir=support::TempDir::new().unwrap();let root=dir.path();
+        git(&exe,root,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);
+        git(&exe,root,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","commit","--allow-empty","-qm","fixture"]);
+        let worktrees=support::TempDir::new().unwrap();let other=worktrees.path().join("linked");
+        git(&exe,root,&["worktree","add","-qb","linked",other.to_str().unwrap()]);
+        let mut c=Client(Command::new(env!("CARGO_BIN_EXE_gitdock-core")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap(),0);
+        assert!(matches!(c.call(Action::Hello(pb::Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(h) if h.read_only));
+        let Reply::Repository(repo)=c.call(Action::Open(pb::Open{directory:other.to_str().unwrap().into(),trusted:true})) else{panic!("linked worktree")};
+        let lock=PathBuf::from(&repo.git_dir).join("index.lock");
+        assert_ne!(lock,root.join(".git/index.lock"));let q=pb::WriteOccupancyQuery{tree_id:repo.tree_id.clone()};
+        assert!(matches!(c.call(Action::WriteOccupancy(q.clone())),Reply::WriteOccupancy(v) if v.state==pb::WriteOccupancyState::Absent as i32 && v.tree_id==repo.tree_id));
+        std::fs::write(root.join(".git/index.lock"),b"main foreign").unwrap();
+        assert!(matches!(c.call(Action::WriteOccupancy(q.clone())),Reply::WriteOccupancy(v) if v.state==pb::WriteOccupancyState::Absent as i32));
+        std::fs::write(&lock,b"foreign").unwrap();
+        assert!(matches!(c.call(Action::WriteOccupancy(q.clone())),Reply::WriteOccupancy(v) if v.state==pb::WriteOccupancyState::Present as i32&&v.regular_lock_file));
+        assert_eq!(std::fs::read(&lock).unwrap(),b"foreign");
+        assert!(matches!(c.call(Action::WriteOccupancy(pb::WriteOccupancyQuery{tree_id:repo.repo_id.clone()})),Reply::Failure(f) if f.code==pb::ErrorCode::StaleContext as i32));
+        std::fs::remove_file(&lock).unwrap();
+        #[cfg(unix)]{
+            use std::os::unix::fs::symlink;
+            let target=worktrees.path().join("foreign");std::fs::write(&target,b"private fixture").unwrap();symlink(&target,&lock).unwrap();
+            assert!(matches!(c.call(Action::WriteOccupancy(q.clone())),Reply::WriteOccupancy(v) if v.state==pb::WriteOccupancyState::Present as i32&&!v.regular_lock_file));
+            assert_eq!(std::fs::read(&target).unwrap(),b"private fixture");assert!(std::fs::symlink_metadata(&lock).unwrap().file_type().is_symlink());
+            std::fs::remove_file(&lock).unwrap();
+        }
+        assert!(matches!(c.call(Action::WriteOccupancy(q)),Reply::WriteOccupancy(v) if v.state==pb::WriteOccupancyState::Absent as i32));
+        assert_eq!(std::fs::read(root.join(".git/index.lock")).unwrap(),b"main foreign");
+        std::fs::remove_file(root.join(".git/index.lock")).unwrap();
+    }
+}

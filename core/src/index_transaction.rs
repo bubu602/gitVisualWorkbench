@@ -82,7 +82,7 @@ impl Image {
         key(b"tree", &[&repository.0, tree_id.as_bytes()])
     }
 
-    fn catalog(&self) -> Manifest {
+    pub(crate) fn catalog(&self) -> Manifest {
         Manifest {
             version: 1, object_format: self.format as i32, platform: self.platform as i32,
             head_oid: self.head_oid.clone(), head_ref: self.head_ref.clone(), target_oid: self.head_oid.clone(),

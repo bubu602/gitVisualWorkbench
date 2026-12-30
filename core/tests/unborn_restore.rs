@@ -580,3 +580,63 @@ fn branch_create_recovery_never_accepts_unverified_target_or_diverged_source_as_
         assert_eq!(scene.attempts.get(),1);assert_eq!(ledger.unresolved(scene.image().repository,0,10).unwrap().len(),1);
     }
 }
+
+// Durable GD-214 evidence for the independent unborn profile, retaining the
+// disposable destination after read-back for a separate fresh observation.
+#[cfg(unix)]
+#[test]
+fn unborn_restoration_receipt_rechecks_real_destination_after_restart(){
+    use gitdock_core::{restore_receipt::{Receipt,Observation},task_store::{Store,Kind,RecordSpec}};
+    struct Persistent<'a>{repo:&'a Path,format:ObjectFormat,identity:(Key,Key)}
+    impl UnbornRestoreTarget for Persistent<'_>{
+        fn identity(&self)->Result<(Key,Key)>{
+            if identity(self.repo)!=self.identity{return Err(Error::Stale);}Ok(self.identity)
+        }
+        fn add_index(&mut self,e:&IndexEntry,data:&[u8])->Result<()>{
+            if e.path_key!=b"tracked"||e.mode!=0o100644{return Err(Error::Unsupported);}
+            let result=run(self.repo,&["hash-object","-w","--stdin"],Some(data));assert!(result.status.success());
+            let oid=text_line(result.stdout);assert_eq!(oid.as_bytes(),e.oid);
+            git(self.repo,&["update-index","--add","--cacheinfo",&format!("100644,{oid},tracked")]);Ok(())
+        }
+        fn create_worktree(&mut self,e:&WorktreeEntry,data:Option<&[u8]>)->Result<()>{
+            if e.kind()!=EntryKind::Regular||!matches!(e.path_key.as_slice(),b"tracked"|b"loose"){return Err(Error::Unsupported);}
+            let path=self.repo.join(std::str::from_utf8(&e.path_key).unwrap());
+            let mut file=fs::OpenOptions::new().create_new(true).write(true).open(&path).unwrap();file.write_all(data.unwrap()).unwrap();
+            use std::os::unix::fs::PermissionsExt;fs::set_permissions(path,fs::Permissions::from_mode(e.mode)).unwrap();Ok(())
+        }
+        fn read_back(self)->Result<UnbornImage>{
+            let (repository,tree)=self.identity()?;
+            git(self.repo,&["fsck","--full","--strict"]);
+            Ok(UnbornImage{repository,tree,catalog:capture_catalog(self.repo,self.format).0})
+        }
+    }
+    for format in [ObjectFormat::Sha1,ObjectFormat::Sha256]{
+        let root=tempfile::tempdir().unwrap();let source=root.path().join("source");let target=root.path().join("restore");let vault=root.path().join("vault");
+        for dir in [&source,&target,&vault]{fs::create_dir(dir).unwrap();}
+        use std::os::unix::fs::PermissionsExt;fs::set_permissions(&vault,fs::Permissions::from_mode(0o700)).unwrap();
+        init(&source,format,b"refs/heads/main");fs::write(source.join("tracked"),b"staged").unwrap();git(&source,&["add","--","tracked"]);
+        fs::write(source.join("tracked"),b"live").unwrap();fs::write(source.join("loose"),b"untracked").unwrap();
+        let original=snapshot(&source);let (bytes,digest,manifest)=archive_for(&source,format);
+        let store=Store::create(&vault,&[&source,&target]).unwrap();
+        let backup=RecordSpec{kind:Kind::Backup,id:Key(manifest.plan_key.as_slice().try_into().unwrap()),len:bytes.len() as u64,digest:Key(Sha256::digest(&bytes).into())};
+        store.publish(backup,Cursor::new(bytes),||false).unwrap();
+        let mut archive=Archive::open(store.read(backup,||false).unwrap(),||false).unwrap();
+        let restored=restore_unborn(&mut archive,digest,|f,_,head|{
+            init(&target,f,head);Ok(Persistent{repo:&target,format:f,identity:identity(&target)})
+        },||false).unwrap();
+        let observe=||{
+            let (repository,tree)=identity(&target);
+            let mut h=Sha256::new();h.update(repository.0);h.update(tree.0);h.update(key(&target.join(".git/objects"),b"object seal").0);
+            Observation{repository,tree,directory_seal:Key(h.finalize().into()),catalog:capture_catalog(&target,format).0}
+        };
+        let receipt=Receipt::from_unborn(&mut archive,&restored,&observe(),||false).unwrap();let spec=receipt.persist(&store,||false).unwrap();
+        let registration=store.registration();drop(store);drop(archive);drop(receipt);drop(restored);
+        let store=Store::open(&vault,&[&source,&target],registration).unwrap();
+        let receipt=Receipt::reopen(&store,spec,||false).unwrap();let mut archive=Archive::open(store.read(backup,||false).unwrap(),||false).unwrap();
+        assert!(receipt.compare(&mut archive,&observe(),||false).unwrap().exact());
+        fs::write(target.join("loose"),b"edited later").unwrap();
+        let divergence=receipt.compare(&mut archive,&observe(),||false).unwrap();
+        assert!(divergence.head_matches&&divergence.refs_match&&divergence.index_matches&&!divergence.worktree_matches&&!divergence.exact());
+        assert_eq!(snapshot(&source),original);
+    }
+}

@@ -1,7 +1,7 @@
 //! Maintenance diagnostics run on an independent bounded object-store copy.
 //! Only exact object filenames from the opened ordinary repository are read.
 use super::*;
-use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenanceIndex,MaintenanceIndexRow,MaintenancePrunePacked,MaintenancePrunePackedRow};
+use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenanceIndex,MaintenanceIndexRow,MaintenancePrunePacked,MaintenancePrunePackedRow,MaintenanceGraphQuery,MaintenanceIndexDiagnostic,MaintenanceIndexLayer,MaintenanceIndexCheck};
 use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt};
 use cap_std::fs::{Dir,OpenOptions};
 use std::{collections::BTreeMap,io::{Read,Write}};
@@ -11,8 +11,8 @@ const ROW_CAP:usize=5000;
 fn inaccessible()->Failure{failure(ErrorCode::GitFailed,"对象目录或文件不可读，请检查权限与路径；未生成统计结果")}
 
 
-fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))}
-fn read_file(dir:&Dir,name:&str,budget:&mut u64)->Result<Vec<u8>>{
+pub(super) fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))}
+pub(super) fn read_file(dir:&Dir,name:&str,budget:&mut u64)->Result<Vec<u8>>{
     let mut opt=OpenOptions::new();opt.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]{use cap_std::fs::OpenOptionsExt;opt.custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);}
     let md=dir.symlink_metadata(name).map_err(|_|inaccessible())?;
@@ -24,7 +24,7 @@ fn read_file(dir:&Dir,name:&str,budget:&mut u64)->Result<Vec<u8>>{
     if data.len() as u64!=md.len()||data.len() as u64>*budget{return Err(limited());}
     *budget-=data.len() as u64;Ok(data)
 }
-fn names(dir:&Dir)->Result<Vec<String>>{
+pub(super) fn names(dir:&Dir)->Result<Vec<String>>{
     let mut names=Vec::new();
     for entry in dir.entries().map_err(|_|inaccessible())?{
         if names.len()>=FILE_CAP{return Err(limited());}
@@ -32,7 +32,7 @@ fn names(dir:&Dir)->Result<Vec<String>>{
     }
     names.sort();Ok(names)
 }
-fn snapshot(ctx:&Context,id:&str,cancel:&Cancel,only:Option<&str>)->Result<BTreeMap<String,Vec<u8>>>{
+pub(super) fn snapshot(ctx:&Context,id:&str,cancel:&Cancel,only:Option<&str>)->Result<BTreeMap<String,Vec<u8>>>{
     super::config_overview::direct_context(ctx,id)?;
     std::fs::symlink_metadata(Path::new(&ctx.repo.common_dir).join("objects")).map_err(|_|inaccessible())?;
     let (common,_)=super::commit_note::paths(ctx,id)?;
@@ -46,6 +46,11 @@ fn snapshot(ctx:&Context,id:&str,cancel:&Cancel,only:Option<&str>)->Result<BTree
             for leaf in names(&dir)?{
                 if *cancel.borrow(){return Err(canceled());}
                 let accepted=if name=="pack"{
+                    // Derived indexes have separate explicit diagnostics.
+                    if leaf=="multi-pack-index"{continue;}
+                    if let Some(oid)=leaf.strip_prefix("multi-pack-index-").and_then(|s|s.strip_suffix(".bitmap")){
+                        if hex(oid,ctx.oid_len){continue;}else{return Err(unsupported());}
+                    }
                     let Some((prefix,ext))=leaf.rsplit_once('.') else{return Err(unsupported())};
                     let Some(oid)=prefix.strip_prefix("pack-") else{return Err(unsupported())};
                     // Auxiliary indices may alter Git interpretation; fail closed.
@@ -63,8 +68,87 @@ fn snapshot(ctx:&Context,id:&str,cancel:&Cancel,only:Option<&str>)->Result<BTree
     }
     Ok(result)
 }
+
+fn derived_snapshot(ctx:&Context,id:&str,cancel:&Cancel,graph:bool)->Result<(BTreeMap<String,Vec<u8>>,Vec<String>)>{
+    let mut files=snapshot(ctx,id,cancel,None)?;
+    let (common,_)=super::commit_note::paths(ctx,id)?;
+    let object_dir=common.open_dir_nofollow("objects").map_err(|_|inaccessible())?;
+    let mut budget=BYTE_CAP-files.values().map(|raw|raw.len() as u64).sum::<u64>();
+    let mut layers=Vec::new();
+    if graph{
+        let Some(info)=super::commit_note::optional(object_dir.open_dir_nofollow("info"))?else{return Ok((files,layers))};
+        let single=super::commit_note::optional(info.symlink_metadata("commit-graph"))?.is_some();
+        let chain=super::commit_note::optional(info.open_dir_nofollow("commit-graphs"))?;
+        if single{
+            super::commit_note::exact_if_present(&info,"commit-graph")?;
+            if chain.is_some(){return Err(unsupported());}
+            files.insert("info/commit-graph".into(),read_file(&info,"commit-graph",&mut budget)?);
+            layers.push("commit-graph".into());
+        }else if let Some(chain)=chain{
+            let Some(_)=super::commit_note::optional(chain.symlink_metadata("commit-graph-chain"))?else{return Ok((files,layers))};
+            super::commit_note::exact_if_present(&info,"commit-graphs")?;
+            super::commit_note::exact_if_present(&chain,"commit-graph-chain")?;
+            let raw=read_file(&chain,"commit-graph-chain",&mut budget)?;
+            let text=std::str::from_utf8(&raw).map_err(|_|unsupported())?;
+            for oid in text.lines(){
+                if *cancel.borrow(){return Err(canceled());}
+                if !hex(oid,ctx.oid_len)||layers.iter().any(|v|v==oid)||layers.len()>=16{return Err(unsupported());}
+                let name=format!("graph-{oid}.graph");
+                super::commit_note::exact_if_present(&chain,&name)?;
+                files.insert(format!("info/commit-graphs/{name}"),read_file(&chain,&name,&mut budget)?);
+                layers.push(oid.into());
+            }
+            if layers.is_empty(){return Err(unsupported());}
+            files.insert("info/commit-graphs/commit-graph-chain".into(),raw);
+        }
+    }else if let Some(pack)=super::commit_note::optional(object_dir.open_dir_nofollow("pack"))?{
+        if super::commit_note::optional(pack.symlink_metadata("multi-pack-index"))?.is_some(){
+            super::commit_note::exact_if_present(&pack,"multi-pack-index")?;
+            let raw=read_file(&pack,"multi-pack-index",&mut budget)?;
+            layers=midx_names(&raw,ctx.oid_len,&files)?;
+            files.insert("pack/multi-pack-index".into(),raw);
+        }
+    }
+    if files.len()>FILE_CAP{return Err(limited());}
+    Ok((files,layers))
+}
+// PNAM is the only MIDX path-bearing chunk. Validate its entire table
+// before handing data to Git, so an index cannot route out of private storage.
+fn midx_names(raw:&[u8],len:usize,files:&BTreeMap<String,Vec<u8>>)->Result<Vec<String>>{
+    if raw.len()<12+len/2||!raw.starts_with(b"MIDX")||raw[4]!=1||raw[5]!=(if len==40{1}else{2})||raw[7]!=0{return Err(unsupported());}
+    // Hash version here corresponds to oid length in hex; checksum bytes are half.
+    let chunks=raw[6] as usize;
+    let count=u32::from_be_bytes(raw[8..12].try_into().map_err(|_|failed())?) as usize;
+    if count==0||count>FILE_CAP||chunks==0||chunks>64{return Err(unsupported());}
+    let table_end=12+(chunks+1)*12;
+    if raw.len()<table_end+len/2{return Err(unsupported());}
+    let mut seen=std::collections::BTreeSet::new();let mut offsets=Vec::new();let mut pnam=None;
+    for i in 0..=chunks{
+        let at=12+i*12;let key=&raw[at..at+4];
+        let off=u64::from_be_bytes(raw[at+4..at+12].try_into().map_err(|_|failed())?);
+        let offset:usize=off.try_into().map_err(|_|unsupported())?;
+        if offset<table_end||offset>raw.len()-len/2||offsets.last().is_some_and(|last|*last>offset){return Err(unsupported());}
+        if i==chunks{if key!=[0,0,0,0]||offset!=raw.len()-len/2{return Err(unsupported());}}
+        else if key==[0,0,0,0]||!seen.insert(key){return Err(unsupported());}
+        if key==b"PNAM"{pnam=Some(i);}
+        offsets.push(offset);
+    }
+    let at=pnam.ok_or_else(unsupported)?;
+    let names=&raw[offsets[at]..offsets[at+1]];
+    let mut records=names.split(|b|*b==0);let mut ids:Vec<String>=Vec::new();
+    for _ in 0..count{
+        let name=std::str::from_utf8(records.next().ok_or_else(unsupported)?).map_err(|_|unsupported())?;
+        let oid=name.strip_prefix("pack-").and_then(|s|s.strip_suffix(".idx")).ok_or_else(unsupported)?;
+        if !hex(oid,len)||ids.last().is_some_and(|last|last.as_str()>=oid)||!files.contains_key(&format!("pack/{name}"))||!files.contains_key(&format!("pack/pack-{oid}.pack")){return Err(unsupported());}
+        ids.push(oid.to_owned());
+    }
+    // The PNAM chunk must have a terminating NUL and only alignment padding.
+    let padding=records.collect::<Vec<_>>();
+    if padding.is_empty()||padding.iter().any(|part|!part.is_empty()){return Err(unsupported());}
+    Ok(ids)
+}
 impl Git{
-    async fn maintenance_copy(&self,ctx:&Context,id:&str,files:&BTreeMap<String,Vec<u8>>,cancel:&Cancel)->Result<cache_lease::Cache>{
+    pub(super) async fn maintenance_copy(&self,ctx:&Context,id:&str,files:&BTreeMap<String,Vec<u8>>,cancel:&Cancel)->Result<cache_lease::Cache>{
         super::config_overview::direct_context(ctx,id)?;
         let scratch=Self::private_git_cache(ctx,None)?;
         let fmt=format!("--object-format={}",ctx.repo.object_format);
@@ -210,5 +294,34 @@ impl Git{
         let rows=loose.into_keys().map(|oid|{let pack=packed.get(&oid).cloned().unwrap_or_default();
             MaintenancePrunePackedRow{candidate:actual.contains(&oid),oid,verified_pack_id:pack}}).collect();
         Ok(MaintenancePrunePacked{tree_id:q.tree_id.clone(),rows,candidate_count:actual.len() as u32,verified:true})
+    }
+
+    pub async fn maintenance_graph(&self,ctx:&Context,q:&MaintenanceGraphQuery,cancel:Cancel)->Result<MaintenanceIndexDiagnostic>{
+        let (files,ids)=derived_snapshot(ctx,&q.tree_id,&cancel,true)?;
+        let mut out=MaintenanceIndexDiagnostic{tree_id:q.tree_id.clone(),top_only:q.top_only,exists:!ids.is_empty(),..Default::default()};
+        if ids.is_empty(){return Ok(out);}
+        let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
+        let mut args=vec!["commit-graph".into(),"verify".into(),"--no-progress".into(),"--object-dir=objects".into()];
+        if q.top_only{args.push("--shallow".into());}
+        let (code,_)=self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        out.verified=code==Some(0);let n=ids.len();
+        out.layers=ids.into_iter().enumerate().map(|(i,display_id)|MaintenanceIndexLayer{
+            display_id,check:if q.top_only&&i+1<n{MaintenanceIndexCheck::NotChecked as i32}
+            else if out.verified{MaintenanceIndexCheck::Verified as i32}
+            else{MaintenanceIndexCheck::Failed as i32}}).collect();
+        if derived_snapshot(ctx,&q.tree_id,&cancel,true)?.0!=files{return Err(failure(ErrorCode::StaleContext,"提交图已变化，请刷新"));}
+        Ok(out)
+    }
+    pub async fn maintenance_midx(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<MaintenanceIndexDiagnostic>{
+        let (files,ids)=derived_snapshot(ctx,&q.tree_id,&cancel,false)?;
+        let mut out=MaintenanceIndexDiagnostic{tree_id:q.tree_id.clone(),exists:!ids.is_empty(),pack_count:ids.len() as u32,..Default::default()};
+        if ids.is_empty(){return Ok(out);}
+        let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
+        let args=vec!["multi-pack-index".into(),"verify".into(),"--object-dir=objects".into(),"--no-progress".into()];
+        let (code,_)=self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        out.verified=code==Some(0);
+        out.layers=ids.into_iter().map(|display_id|MaintenanceIndexLayer{display_id,check:if out.verified{MaintenanceIndexCheck::Verified as i32}else{MaintenanceIndexCheck::Failed as i32}}).collect();
+        if derived_snapshot(ctx,&q.tree_id,&cancel,false)?.0!=files{return Err(failure(ErrorCode::StaleContext,"多包索引已变化，请刷新"));}
+        Ok(out)
     }
 }

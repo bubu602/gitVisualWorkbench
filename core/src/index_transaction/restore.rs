@@ -33,6 +33,7 @@ pub struct IndependentImage {
 
 impl IndependentImage {
     pub fn image(&self) -> &Image { &self.image }
+    pub fn digest(&self) -> [u8;32] {self.digest}
 }
 
 /// The expected digest must come from the original backup record. A failed

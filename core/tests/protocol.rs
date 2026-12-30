@@ -20,6 +20,8 @@ mod ref_check;
 mod file_hash;
 #[path = "protocol/object_diagnostics.rs"]
 mod object_diagnostics;
+#[path = "protocol/ref_diagnostics.rs"]
+mod ref_diagnostics;
 #[path = "protocol/replacements.rs"]
 mod replacements;
 #[path = "protocol/attr_object.rs"]
@@ -498,10 +500,11 @@ fn immutable_blame_attributes_pinned_lines_across_rename_and_never_returns_email
         git(dir,&["commit","-qm","token=fixture-private-summary"]);let target=oid(dir);
         std::fs::write(dir.join(name),b"current live file, not committed\n").unwrap();git(dir,&["add","--",name]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
-        let query=|path:&[u8],start:u32,end:u32|Action::CommitBlame(CommitBlameQuery{tree_id:repo.tree_id.clone(),oid:target.clone(),path_key:path.to_vec(),start_line:start,end_line:end});
+        let query=|path:&[u8],start:u32,end:u32|Action::CommitBlame(CommitBlameQuery{tree_id:repo.tree_id.clone(),oid:target.clone(),path_key:path.to_vec(),start_line:start,end_line:end,..Default::default()});
         let Reply::CommitBlame(blame)=c.call(query(name.as_bytes(),1,4)) else{panic!("blame")};
         assert_eq!(blame.blocks.iter().map(|x|(x.first_line,x.line_count,x.original_line,x.origin_oid.clone())).collect::<Vec<_>>(),
             vec![(1,1,1,first.clone()),(2,1,2,target.clone()),(3,2,3,first.clone())]);
+        assert_eq!(blame.blocks[1].origin_path_key,name.as_bytes());assert_eq!(blame.blocks[1].previous.as_ref().unwrap().path_key,old.as_bytes());assert_eq!(blame.blocks[1].previous.as_ref().unwrap().oid,first);assert!(blame.blocks[1].previous.as_ref().unwrap().lines.iter().any(|v|v.text.contains("original line two")));
         assert_eq!(blame.blocks[0].author,"Fixture");assert_eq!(blame.blocks[1].author,"Second Author");assert!(blame.blocks[1].summary.contains("隐藏"));
         assert_eq!(blame.source_lines.iter().map(|x|(x.line,x.text.as_str())).collect::<Vec<_>>(),vec![(1,"long original line one"),(2,"replacement line two"),(3,"long original line three"),(4,"long original line four")]);
         let bytes=blame.encode_to_vec();for private in [b"private-fixture@example.invalid".as_slice(),b"fixture-private-summary",b"current live file"]{
@@ -517,7 +520,7 @@ fn immutable_blame_attributes_pinned_lines_across_rename_and_never_returns_email
         std::fs::write(dir.join(".git/shallow"),format!("{target}\n")).unwrap();
         let Reply::Repository(shallow)=c.open(dir,true) else{panic!("open shallow")};assert!(shallow.shallow);
         let before=snapshot(dir);
-        assert!(matches!(c.call(Action::CommitBlame(CommitBlameQuery{tree_id:shallow.tree_id,oid:target,path_key:name.as_bytes().to_vec(),start_line:1,end_line:1})),
+        assert!(matches!(c.call(Action::CommitBlame(CommitBlameQuery{tree_id:shallow.tree_id,oid:target,path_key:name.as_bytes().to_vec(),start_line:1,end_line:1,..Default::default()})),
             Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
         assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
@@ -1445,8 +1448,8 @@ fn history_insights_pinned_sample_raw_authors_and_local_describe() {
         let d=workspace_fixture(format);let dir=d.path();
         let mut c=Client::new();c.hello();
         let Reply::Repository(empty)=c.open(dir,true) else{panic!("open empty")};
-        let stats=|tree:&str,scope:&str,limit|Action::Contributors(ContributorQuery{tree_id:tree.into(),scope:scope.into(),sample_limit:limit});
-        let describe=|tree:&str,id:&str|Action::VersionDescription(VersionQuery{tree_id:tree.into(),oid:id.into()});
+        let stats=|tree:&str,scope:&str,limit|Action::Contributors(ContributorQuery{tree_id:tree.into(),scope:scope.into(),sample_limit:limit,..Default::default()});
+        let describe=|tree:&str,id:&str|Action::VersionDescription(VersionQuery{tree_id:tree.into(),oid:id.into(),..Default::default()});
         let Reply::Contributors(zero)=c.call(stats(&empty.tree_id,"",3))else{panic!("empty")};
         assert!(zero.groups.is_empty()&&!zero.truncated);assert_eq!(zero.sampled,0);
         git(dir,&["commit","--allow-empty","-qm","first"]);let first=oid(dir);
@@ -1469,6 +1472,11 @@ fn history_insights_pinned_sample_raw_authors_and_local_describe() {
         for secret in [b"fixture@example.invalid".as_slice(),b"different@example.invalid",b"Mapped"]{
             assert!(!encoded.windows(secret.len()).any(|w|w==secret));
         }
+        let fixed=ContributorQuery{tree_id:tree.clone(),scope:String::new(),sample_limit:100,base_oid:first.clone(),tip_oid:third.clone(),committer:true};
+        let Reply::Contributors(range)=c.call(Action::Contributors(fixed.clone()))else{panic!("fixed range")};assert_eq!(range.sampled,2);assert_eq!(range.groups[0].commit_oids,[third.clone(),second.clone()]);
+        let Reply::Contributors(empty)=c.call(Action::Contributors(ContributorQuery{base_oid:third.clone(),..fixed}))else{panic!("empty fixed range")};assert_eq!(empty.sampled,0);assert!(empty.groups.is_empty());
+        let Reply::VersionDescription(long)=c.call(Action::VersionDescription(VersionQuery{tree_id:tree.clone(),oid:second.clone(),force_long:true,..Default::default()}))else{panic!("long")};assert_eq!(long.description,format!("v1.0-0-g{}",long.abbreviation));assert_eq!(long.tag,"v1.0");
+        let Reply::VersionDescription(annotated)=c.call(Action::VersionDescription(VersionQuery{tree_id:tree.clone(),oid:second.clone(),annotated_only:true,force_long:true}))else{panic!("annotated")};assert_eq!(annotated.tag,first[..12]);assert_eq!(annotated.distance,1);
         let Reply::Contributors(part)=c.call(stats(tree,"",1))else{panic!("sample")};
         assert!(part.truncated);assert_eq!(part.sampled,1);assert_eq!(part.groups[0].commit_oids,[third.clone()]);
         let Reply::VersionDescription(hex)=c.call(describe(tree,&first))else{panic!("hex tag")};
@@ -1942,5 +1950,52 @@ fn range_diff_returns_changed_pair_and_bounded_interdiff(){
         assert_eq!(r.pairs.len(),1);let row=&r.pairs[0];assert_eq!(row.relation,"!");assert_eq!(row.left_oid,left);assert_eq!(row.right_oid,right);
         assert!(row.difference.iter().any(|s|s.contains("updated line 12")));
         assert_unchanged(&before,p);
+    }
+}
+
+#[test]
+fn config_draft_validates_local_scope_metadata_without_writes_or_alias_execution(){
+    use gitdock_core::pb::ConfigDraftQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","base"]);
+        git(dir,&["config","--add","pull.rebase","false"]);git(dir,&["config","--add","pull.rebase","true"]);
+        git(dir,&["config","alias.loop","future"]);git(dir,&["config","alias.external","!echo forbidden > forbidden-config-ran"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=|target,alias:&str,candidate:&str,remove|Action::ConfigDraft(ConfigDraftQuery{tree_id:repo.tree_id.clone(),target,alias_name:alias.into(),candidate:candidate.into(),remove});
+        let before=snapshot(dir);
+        let Reply::ConfigDraft(m)=c.call(q(1,"","false",false))else{panic!("config draft")};
+        assert_eq!((m.current_count,m.current_empty_count,m.planned_count),(2,0,1));
+        let Reply::ConfigDraft(m)=c.call(q(1,"","",true))else{panic!("remove draft")};assert_eq!(m.planned_count,0);
+        for action in [q(1,"","not-bool",false),q(2,"","bad\nname",false),q(3,"","no-email",false),q(5,"bad.key","status",false),q(1,"","false",true)]{
+            assert!(matches!(c.call(action),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        }
+        let Reply::ConfigDraft(m)=c.call(q(3,"","private@example.invalid",false))else{panic!("email draft")};
+        assert!(!m.encode_to_vec().windows(7).any(|b|b==b"private"));
+        let Reply::ConfigDraft(m)=c.call(q(5,"future","loop --oneline",false))else{panic!("cycle")};assert!(m.alias_cycle_possible);
+        let Reply::ConfigDraft(m)=c.call(q(5,"newalias","external",false))else{panic!("shell")};assert!(m.alias_shell_like);
+        let Reply::ConfigDraft(m)=c.call(q(5,"newalias","!echo private-command",false))else{panic!("shell")};assert!(m.alias_shell_like);
+        assert!(!m.encode_to_vec().windows(7).any(|b|b==b"private"));assert!(!dir.join("forbidden-config-ran").exists());
+        assert_eq!(snapshot(dir),before);
+        git(dir,&["config","--unset-all","pull.rebase"]);
+        let changed=snapshot(dir);let Reply::ConfigDraft(m)=c.call(q(1,"","true",false))else{panic!("changed count")};assert_eq!(m.current_count,0);assert_eq!(snapshot(dir),changed);
+        std::fs::write(dir.join(".git/config.lock"),b"fixture").unwrap();let before=snapshot(dir);
+        assert!(matches!(c.call(q(1,"","true",false)),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn detail_merge_parent_switch_keeps_selected_commit_and_exact_status(){
+    for fmt in ["sha1","sha256"]{
+        let r=workspace_fixture(fmt);let p=r.path();std::fs::write(p.join("base"),"base\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","base"]);let root=oid(p);
+        git(p,&["branch","side"]);std::fs::write(p.join("left"),"left\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","left"]);let left=oid(p);
+        git(p,&["switch","-q","side"]);std::fs::write(p.join("right"),"right\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","right"]);let right=oid(p);
+        git(p,&["switch","-q","main"]);git(p,&["merge","--no-ff","-qm","merge","side"]);let tip=oid(p);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
+        for (base,path) in [(&left,b"right".as_slice()),(&right,b"left".as_slice())]{
+            let Reply::Detail(v)=c.call(Action::Detail(Detail{tree_id:repo.tree_id.clone(),oid:tip.clone(),base_oid:base.clone()}))else{panic!("detail")};
+            assert_eq!(v.revision.unwrap().oid,tip);assert_eq!(v.base_oid,*base);assert_eq!(v.files.len(),1);assert_eq!(v.files[0].path_key,path);assert_eq!(v.files[0].status,"A");assert_eq!(v.files[0].added,1);
+        }
+        let Reply::Detail(v)=c.call(Action::Detail(Detail{tree_id:repo.tree_id,oid:root,base_oid:String::new()}))else{panic!("root detail")};
+        assert!(v.base_oid.is_empty());assert_eq!(v.files[0].status,"A");assert_unchanged(&before,p);
     }
 }

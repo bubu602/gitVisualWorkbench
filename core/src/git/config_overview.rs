@@ -58,6 +58,63 @@ impl Git{
         if *cancel.borrow(){return Err(canceled());}
         Ok(records)
     }
+    pub async fn config_draft(&self,ctx:&Context,q:&crate::pb::ConfigDraftQuery,cancel:Cancel)->Result<crate::pb::ConfigDraftPreview>{
+        use crate::pb::ConfigDraftPreview;
+        let key=match q.target{
+            1=>"pull.rebase".into(),2=>"user.name".into(),3=>"user.email".into(),4=>"commit.gpgsign".into(),
+            5=>{
+                let b=q.alias_name.as_bytes();
+                if b.is_empty()||b.len()>64||!b[0].is_ascii_alphabetic()||!b.iter().all(|c|c.is_ascii_alphanumeric()||*c==b'-'){return Err(invalid());}
+                format!("alias.{}",q.alias_name.to_ascii_lowercase())
+            },
+            _=>return Err(invalid())
+        };
+        if q.target!=5&&!q.alias_name.is_empty(){return Err(invalid());}
+        let candidate=&q.candidate;
+        if candidate.len()>1024||candidate.chars().any(char::is_control)||q.remove&&!candidate.is_empty(){return Err(invalid());}
+        if !q.remove {
+            if candidate.trim().is_empty(){return Err(invalid());}
+            if matches!(q.target,1|4)&&!matches!(candidate.as_str(),"true"|"false"){return Err(invalid());}
+            if q.target==3 {
+                let Some((local,domain))=candidate.split_once('@')else{return Err(invalid());};
+                if local.is_empty()||domain.is_empty()||domain.contains('@')||candidate.chars().any(char::is_whitespace){return Err(invalid());}
+            }
+        }
+        let raw=self.direct_config_records(ctx,&LocalConfigQuery{tree_id:q.tree_id.clone()},&cancel).await?;
+        let entries=records(&raw)?;
+        let mut out=ConfigDraftPreview{tree_id:q.tree_id.clone(),target:q.target,remove:q.remove,planned_count:u32::from(!q.remove),..Default::default()};
+        let mut aliases=BTreeMap::<Vec<u8>,Vec<&[u8]>>::new();
+        for (k,v) in entries {
+            if k==key.as_bytes(){out.current_count+=1;if v.is_empty(){out.current_empty_count+=1;}}
+            if is_include(k){out.include_count+=1;}
+            if q.target==5 {
+                if let Some(n)=k.strip_prefix(b"alias."){aliases.entry(n.to_vec()).or_default().push(v);}
+            }
+        }
+        if q.target==5&&!q.remove{
+            // Only recognize simple unquoted command heads. This is a risk hint,
+            // never an expansion parser, command invocation or execution grant.
+            let mut value=candidate.as_bytes();let mut seen=std::collections::BTreeSet::new();
+            seen.insert(q.alias_name.to_ascii_lowercase().into_bytes());
+            out.alias_expansion_unknown=out.include_count!=0;
+            for depth in 0..1024{
+                if depth==1023{out.alias_expansion_unknown=true;}
+                let value_trim=value.iter().position(|b|!b.is_ascii_whitespace()).map(|i|&value[i..]).unwrap_or_default();
+                if value_trim.starts_with(b"!"){out.alias_shell_like=true;break;}
+                let head=value_trim.split(|b|b.is_ascii_whitespace()).next().unwrap_or_default().to_ascii_lowercase();
+                if head.is_empty()||!head.iter().all(|b|b.is_ascii_alphanumeric()||*b==b'-'){out.alias_expansion_unknown=true;break;}
+                if !seen.insert(head.clone()){out.alias_cycle_possible=true;break;}
+                if let Some(values)=aliases.get(&head){
+                    if values.len()!=1{out.alias_expansion_unknown=true;break;}
+                    value=values[0];
+                }else{
+                    if !matches!(head.as_slice(),b"log"|b"status"|b"show"|b"diff"|b"branch"){out.alias_expansion_unknown=true;}
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
     pub async fn maintenance_config_overview(&self,ctx:&Context,q:&LocalConfigQuery,cancel:Cancel)->Result<crate::pb::MaintenanceConfigOverview>{
         let raw=self.direct_config_records(ctx,q,&cancel).await?;
         let mut result=crate::pb::MaintenanceConfigOverview{tree_id:q.tree_id.clone(),..Default::default()};

@@ -7,18 +7,25 @@ impl Git {
     pub async fn contributors(&self, ctx: &Context, q: &ContributorQuery, cancel: Cancel) -> Result<ContributorStats> {
         if !(1..=100).contains(&q.sample_limit) { return Err(invalid()); }
         self.check_context(ctx, &q.tree_id, &cancel).await?;
-        let roots = history_roots(ctx, &q.scope)?;
-        let mut result = ContributorStats { tree_id: q.tree_id.clone(), scope: q.scope.clone(), ..Default::default() };
+        let range=!q.base_oid.is_empty()||!q.tip_oid.is_empty();
+        if range&&(!is_oid(&q.base_oid,ctx.oid_len)||!is_oid(&q.tip_oid,ctx.oid_len)||!q.scope.is_empty()){return Err(invalid());}
+        let roots = if range{vec![format!("{}..{}",q.base_oid,q.tip_oid)]}else{history_roots(ctx, &q.scope)?};
+        let mut result = ContributorStats { tree_id: q.tree_id.clone(), scope: q.scope.clone(), base_oid:q.base_oid.clone(),tip_oid:q.tip_oid.clone(),committer:q.committer,..Default::default() };
         if roots.is_empty() { return Ok(result); }
         // The private alternate object view cannot preserve shallow boundaries.
         if ctx.repo.shallow || boolean(&self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)? { return Err(unsupported()); }
+        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
         let scratch = self.private_object_view(ctx, &cancel).await?;
-        let mut args:Vec<String> = ["log","--no-use-mailmap","--no-notes","--no-show-signature","--no-decorate","--date-order","-z","--format=%H%x00%an"]
+        if range{
+            for oid in [&q.base_oid,&q.tip_oid]{if line(&self.query(scratch.path(),&["cat-file","-t",oid],&cancel).await?)?!="commit"{return Err(invalid());}}
+            let (code,_)=self.run_status(Some(scratch.path()),&["merge-base".into(),"--is-ancestor".into(),q.base_oid.clone(),q.tip_oid.clone()],cancel.clone()).await?;
+            if code==Some(1){return Err(failure(ErrorCode::Unsupported,"范围起点不是终点的祖先；请选择有效顺序和共同历史"));}if code!=Some(0){return Err(failed());}
+        }
+        let mut args:Vec<String> = ["log","--no-use-mailmap","--no-notes","--no-show-signature","--no-decorate","--date-order","-z",if q.committer{"--format=%H%x00%cn"}else{"--format=%H%x00%an"}]
             .iter().map(|v|v.to_string()).collect();
         args.push(format!("--max-count={}", q.sample_limit+1)); args.extend(roots); args.push("--".into());
         let raw=self.run_index_command(scratch.path(), &args, None, cancel.clone(), None, Duration::from_secs(15)).await?;
-        let body=raw.strip_suffix(&[0]).ok_or_else(failed)?;
-        let fields:Vec<_>=body.split(|b|*b==0).collect();
+        let fields:Vec<_>=if raw.is_empty(){vec![]}else{raw.strip_suffix(&[0]).ok_or_else(failed)?.split(|b|*b==0).collect()};
         if fields.len()%2!=0 || fields.len()/2>q.sample_limit as usize+1 { return Err(failed()); }
         result.truncated=fields.len()/2>q.sample_limit as usize;
         let mut groups=BTreeMap::<Vec<u8>,Vec<String>>::new();
@@ -38,30 +45,35 @@ impl Git {
         if boolean(&self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)? {
             return Err(failure(ErrorCode::StaleContext,"浅克隆边界已变化，请重新打开仓库"));
         }
+        cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
         Ok(result)
     }
 
     pub async fn version_description(&self, ctx:&Context, q:&VersionQuery, cancel:Cancel)->Result<VersionDescription>{
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         if !is_oid(&q.oid,ctx.oid_len){return Err(invalid());}
+        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;self.graph_shallow_guard(ctx,&cancel).await?;
+        let tag_args=["for-each-ref","--count=201","--sort=refname","--format=%(refname)%00%(objectname)%00%(symref)","refs/tags"];let before=self.query(&ctx.cwd,&tag_args,&cancel).await?;if before.split(|b|*b==b'\n').filter(|v|!v.is_empty()).count()>200{return Err(limited());}
         if line(&self.query(&ctx.cwd,&["cat-file","-t",&q.oid],&cancel).await?)?!="commit"{return Err(invalid());}
         // One bounded Git invocation: --long distinguishes a hexadecimal tag from
         // the untagged abbreviation; omit the distance/hash suffix for exact tags.
-        let args=["describe","--tags","--long","--always","--abbrev=12",&q.oid].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let mut args=vec!["describe","--long","--always","--abbrev=12"];if !q.annotated_only{args.push("--tags");}args.push(&q.oid);let args=args.iter().map(|s|s.to_string()).collect::<Vec<_>>();
         let raw=self.run_index_command(&ctx.cwd,&args,None,cancel.clone(),None,Duration::from_secs(15)).await?;
         let out=line(&raw)?;
-        let mut result=VersionDescription{tree_id:q.tree_id.clone(),oid:q.oid.clone(),..Default::default()};
+        let mut result=VersionDescription{tree_id:q.tree_id.clone(),oid:q.oid.clone(),annotated_only:q.annotated_only,force_long:q.force_long,..Default::default()};
         let valid_abbrev=|s:&str|s.len()>=12 && q.oid.starts_with(s);
         if valid_abbrev(&out){result.abbreviation=out;}
         else{
             let (prefix,abbrev)=out.rsplit_once("-g").ok_or_else(failed)?;
             let (tag,distance)=prefix.rsplit_once('-').ok_or_else(failed)?;
             if !valid_abbrev(abbrev)||tag.is_empty()||distance.is_empty()||!distance.bytes().all(|b|b.is_ascii_digit()){return Err(failed());}
-            let text=if distance=="0"{tag}else{out.as_str()};
+            let text=if distance=="0"&&!q.force_long{tag}else{out.as_str()};
+            result.tag=tag.into();result.distance=distance.parse().map_err(|_|limited())?;
             if display(text,512)!=text{return Err(unsupported());}
             result.description=text.into();result.abbreviation=abbrev.into();
         }
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if self.query(&ctx.cwd,&tag_args,&cancel).await?!=before{return Err(failure(ErrorCode::StaleContext,"标签已变化，请刷新"));}
+        self.graph_shallow_guard(ctx,&cancel).await?;self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
         Ok(result)
     }
 }

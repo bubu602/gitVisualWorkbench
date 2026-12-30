@@ -19,6 +19,7 @@ target_link_libraries(gitdock_protocol PUBLIC protobuf::libprotobuf)
 target_include_directories(gitdock_protocol PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
 add_library(gitdock_ui STATIC
     desktop/src/CoreClient.cpp desktop/src/CoreClient.h
+    desktop/src/TaskAudit.cpp desktop/src/TaskAudit.h
     desktop/src/HistoryModel.cpp desktop/src/HistoryModel.h
     desktop/src/FilePreviewModel.cpp desktop/src/FilePreviewModel.h
     desktop/src/WorktreePreviewModel.cpp desktop/src/WorktreePreviewModel.h
@@ -188,6 +189,9 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
     find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_executable(task_audit_test desktop/tests/TaskAuditTest.cpp)
+    target_link_libraries(task_audit_test PRIVATE gitdock_ui Qt6::Test)
+    add_test(NAME task_audit COMMAND task_audit_test)
     add_executable(history_model_test desktop/tests/HistoryModelTest.cpp)
     target_link_libraries(history_model_test PRIVATE gitdock_ui Qt6::Test)
     add_test(NAME history_model COMMAND history_model_test)

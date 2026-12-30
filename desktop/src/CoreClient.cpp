@@ -10,6 +10,7 @@ CoreClient::CoreClient(QObject *parent) : QObject(parent) {
     // Never render or retain raw core stderr (may contain sensitive data).
     connect(&process_, &QProcess::readyReadStandardError, this, [this] { process_.readAllStandardError(); });
     connect(&process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        audit_.endSession();
         if (!stopping_ && !reported_) {
             reported_ = true;
             emit offline(tr("核心进程不可用，请检查安装后重启核心。"));
@@ -18,6 +19,7 @@ CoreClient::CoreClient(QObject *parent) : QObject(parent) {
     connect(&process_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
         [this](int, QProcess::ExitStatus) {
             input_.clear();
+            audit_.endSession();
             if (!stopping_ && !reported_) {
                 reported_ = true;
                 emit offline(tr("核心已退出；当前查询结果失效，必须重新打开仓库。"));
@@ -26,6 +28,7 @@ CoreClient::CoreClient(QObject *parent) : QObject(parent) {
 }
 CoreClient::~CoreClient() {
     stopping_ = true;
+    audit_.endSession();
     process_.closeWriteChannel();
     // Allow EOF cancellation, child reaping and private cache cleanup.
     // No original repository writes exist in P0.
@@ -40,6 +43,7 @@ void CoreClient::start() {
     reported_ = false;
     closing_ = false;
     ++session_;
+    audit_.startSession();
     const auto exe = QDir(QCoreApplication::applicationDirPath()).filePath(
 #ifdef Q_OS_WIN
         QStringLiteral("gitdock-core.exe")
@@ -60,6 +64,7 @@ void CoreClient::start() {
 }
 void CoreClient::closeSession() {
     reported_ = true;
+    audit_.endSession();
     input_.clear();
     if (!closing_ && process_.state() != QProcess::NotRunning) {
         closing_ = true;
@@ -80,6 +85,7 @@ bool CoreClient::send(const gitdock::v1::Request &request) {
     qToBigEndian<quint32>(static_cast<quint32>(payload.size()), frame.data());
     frame.append(payload.data(), static_cast<qsizetype>(payload.size()));
     if (process_.write(frame) != frame.size()) { protocolError(); return false; }
+    audit_.submitted(request);
     return true;
 }
 void CoreClient::protocolError() {
@@ -106,6 +112,7 @@ void CoreClient::readOutput() {
             protocolError(); return;
         }
         input_.remove(0, 4 + size);
+        audit_.responded(response);
         emit this->response(response);
         if (reported_) return;
     }

@@ -5,6 +5,8 @@ use crate::pb::{BisectDraft, BisectDraftQuery};
 
 impl Git {
     pub async fn bisect_draft(&self, ctx: &Context, q: &BisectDraftQuery, cancel: Cancel) -> Result<BisectDraft> {
+        if ctx.repo.tree_id!=q.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
+        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
         self.check_context(ctx, &q.tree_id, &cancel).await?;
         if ctx.repo.shallow { return Err(failure(ErrorCode::Unsupported, "浅克隆不能生成二分草稿")); }
         if !is_oid(&q.good_oid, ctx.oid_len) || !is_oid(&q.bad_oid, ctx.oid_len) || q.good_oid == q.bad_oid {
@@ -40,10 +42,25 @@ impl Git {
         if !linear && !is_oid(&line(&merges)?,ctx.oid_len) { return Err(failed()); }
         let (status, raw) = run(vec!["rev-list".into(),"--bisect".into(),q.bad_oid.clone(),excluded,"--".into()]).await?;
         if status != Some(0) { return Err(failed()); }
-        let candidate_oid = line(&raw)?;
+        let mut candidate_oid = line(&raw)?;
         if !is_oid(&candidate_oid,ctx.oid_len) || candidate_oid == q.good_oid || (count == 1) != (candidate_oid == q.bad_oid) { return Err(failed()); }
+        let mut range_oids=vec![];let mut possible_oids=vec![];let mut ambiguous=false;
+        if !q.skipped_oids.is_empty()&&(!linear||count>500||q.skipped_oids.len()>100){return Err(unsupported());}
+        if linear&&count<=500{
+            let args=["rev-list","--reverse",&q.bad_oid,&format!("^{}",q.good_oid),"--"].map(str::to_owned);
+            let (code,raw)=Box::pin(self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(8),true,None,40*1024)).await?;
+            if code!=Some(0){return Err(failed());}
+            range_oids=std::str::from_utf8(&raw).map_err(|_|failed())?.lines().map(str::to_owned).collect();
+            if range_oids.len()!=count as usize||range_oids.last()!=Some(&q.bad_oid)||range_oids.iter().any(|v|!is_oid(v,ctx.oid_len)){return Err(failed());}
+            let skipped=q.skipped_oids.iter().collect::<HashSet<_>>();
+            if skipped.len()!=q.skipped_oids.len()||skipped.contains(&q.bad_oid)||skipped.iter().any(|v|!range_oids.contains(v)){return Err(invalid());}
+            if !skipped.is_empty(){
+                let remaining=range_oids.iter().enumerate().filter(|(_,v)|*v!=&q.bad_oid&&!skipped.contains(v)).min_by_key(|(i,_)|i.abs_diff((range_oids.len()-1)/2));
+                if let Some((_,v))=remaining{candidate_oid=v.clone();}else{ambiguous=count>1;candidate_oid=q.bad_oid.clone();possible_oids=range_oids.clone();}
+            }
+        }
         check(self.query(&ctx.cwd, &["rev-parse","--is-shallow-repository"], &cancel).await?)?;
-        self.check_context(ctx, &q.tree_id, &cancel).await?;
-        Ok(BisectDraft { tree_id:q.tree_id.clone(), good_oid:q.good_oid.clone(), bad_oid:q.bad_oid.clone(), candidate_oid, count, linear })
+        self.check_context(ctx, &q.tree_id, &cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+        Ok(BisectDraft { tree_id:q.tree_id.clone(), good_oid:q.good_oid.clone(), bad_oid:q.bad_oid.clone(), candidate_oid, count, linear,range_oids,skipped_oids:q.skipped_oids.clone(),possible_oids,ambiguous })
     }
 }

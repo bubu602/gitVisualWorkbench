@@ -6,7 +6,7 @@ fn bisect_draft_private_linear_dual_format() {
     for format in ["sha1","sha256"] {
         let d=workspace_fixture(format);let dir=d.path();let mut ids=vec![];
         for i in 0..8 {git(dir,&["commit","-qm",&format!("v{i}"),"--allow-empty"]);ids.push(oid(dir));}
-        let query=|tree:&str,g:&str,b:&str|Action::BisectDraft(BisectDraftQuery{tree_id:tree.into(),good_oid:g.into(),bad_oid:b.into()});
+        let query=|tree:&str,g:&str,b:&str|Action::BisectDraft(BisectDraftQuery{tree_id:tree.into(),good_oid:g.into(),bad_oid:b.into(),..Default::default()});
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let tree=&repo.tree_id;
         let before=snapshot(dir);
         let Reply::BisectDraft(draft)=c.call(query(tree,&ids[0],&ids[7])) else{panic!("no draft")};
@@ -15,6 +15,8 @@ fn bisect_draft_private_linear_dual_format() {
             let Reply::BisectDraft(next)=c.call(query(tree,good,bad)) else{panic!("narrow")};
             assert!(next.linear && next.count<draft.count);assert_eq!(&next.good_oid,good);assert_eq!(&next.bad_oid,bad);
         }
+        let skip=BisectDraftQuery{tree_id:tree.clone(),good_oid:ids[0].clone(),bad_oid:ids[7].clone(),skipped_oids:ids[1..7].to_vec()};
+        let Reply::BisectDraft(ambiguous)=c.call(Action::BisectDraft(skip))else{panic!("ambiguous")};assert!(ambiguous.ambiguous);assert_eq!(ambiguous.possible_oids,ids[1..].to_vec());
         assert_eq!(draft.count,7);assert!(ids[1..7].contains(&draft.candidate_oid));assert_eq!(draft.good_oid,ids[0]);assert_eq!(draft.bad_oid,ids[7]);
         let Reply::BisectDraft(last)=c.call(query(tree,&ids[6],&ids[7])) else{panic!("last")};
         assert_eq!(last.count,1);assert_eq!(last.candidate_oid,ids[7]);

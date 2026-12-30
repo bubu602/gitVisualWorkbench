@@ -23,6 +23,9 @@ void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space
     auto *verify=button(tr("校验所选包"));verify->setEnabled(packList->count()>0);r->addWidget(verify);
     auto *index=button(tr("读取所选包索引"));index->setEnabled(packList->count()>0);r->addWidget(index);
     auto *prune=button(tr("清理已打包副本（仅预览）"));r->addWidget(prune);
+    auto *graph=button(tr("验证提交图索引"));r->addWidget(graph);
+    auto *midx=button(tr("验证多包索引"));r->addWidget(midx);
+    auto *integrity=button(tr("仓库完整性（限定范围）"));r->addWidget(integrity);
     auto *raw=button(tr("原始输出（脱敏统计）"));r->addWidget(raw);
     auto *output=label("");output->setTextFormat(Qt::PlainText);output->hide();r->addWidget(output);
     connect(raw,&QPushButton::clicked,&dialog,[&]{
@@ -38,15 +41,21 @@ void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space
     };
     connect(units,&QComboBox::currentIndexChanged,&dialog,[&](int){render();});
     connect(packs,&QCheckBox::toggled,&dialog,[&](bool){render();});connect(loose,&QCheckBox::toggled,&dialog,[&](bool){render();});render();
-    enum Next{None,Refresh,Verify,Index,Prune};Next next=None;QString selected;
+    enum Next{None,Refresh,Verify,Index,Prune,Graph,Midx,Integrity};Next next=None;QString selected;
     connect(refresh,&QPushButton::clicked,&dialog,[&]{next=Refresh;dialog.accept();});
     connect(verify,&QPushButton::clicked,&dialog,[&]{next=Verify;selected=packList->currentData().toString();dialog.accept();});
+    connect(integrity,&QPushButton::clicked,&dialog,[&]{next=Integrity;dialog.accept();});
+    connect(graph,&QPushButton::clicked,&dialog,[&]{next=Graph;dialog.accept();});
+    connect(midx,&QPushButton::clicked,&dialog,[&]{next=Midx;dialog.accept();});
     connect(prune,&QPushButton::clicked,&dialog,[&]{next=Prune;dialog.accept();});
     connect(index,&QPushButton::clicked,&dialog,[&]{next=Index;selected=packList->currentData().toString();dialog.accept();});
     auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     dialog.exec();
     if(!hasRepo_||active_||pages_->currentWidget()!=historyPage_||repo_.tree_id()!=space.tree_id())return;
     if(next==Refresh){gitdock::v1::Request q;q.mutable_maintenance_space()->set_tree_id(space.tree_id());queue({Kind::MaintenanceSpace,std::move(q)});}
+    if(next==Integrity){gitdock::v1::Request q;auto *v=q.mutable_maintenance_integrity();v->set_tree_id(space.tree_id());v->set_reachability(true);queue({Kind::MaintenanceIntegrity,std::move(q)});}
+    if(next==Graph){gitdock::v1::Request q;q.mutable_maintenance_graph()->set_tree_id(space.tree_id());queue({Kind::MaintenanceGraph,std::move(q)});}
+    if(next==Midx){gitdock::v1::Request q;q.mutable_maintenance_midx()->set_tree_id(space.tree_id());queue({Kind::MaintenanceMidx,std::move(q)});}
     if(next==Prune){gitdock::v1::Request q;q.mutable_maintenance_prune_packed()->set_tree_id(space.tree_id());queue({Kind::MaintenancePrunePacked,std::move(q)});}
     if(next==Index&&!selected.isEmpty()){gitdock::v1::Request q;auto *p=q.mutable_maintenance_index();p->set_tree_id(space.tree_id());p->set_pack_id(utf8(selected));queue({Kind::MaintenanceIndex,std::move(q)});}
     if(next==Verify&&!selected.isEmpty()){gitdock::v1::Request q;auto *p=q.mutable_maintenance_pack();p->set_tree_id(space.tree_id());p->set_pack_id(utf8(selected));queue({Kind::MaintenancePack,std::move(q)});}
@@ -160,5 +169,85 @@ void MainWindow::showMaintenancePrunePacked(const gitdock::v1::MaintenancePruneP
     connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);connect(refresh,&QPushButton::clicked,&dialog,&QDialog::accept);
     if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==preview.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request q;q.mutable_maintenance_prune_packed()->set_tree_id(preview.tree_id());queue({Kind::MaintenancePrunePacked,std::move(q)});
+    }
+}
+
+// GD-129 / GD-130: real derived-index verification, never generation or repair.
+void MainWindow::showMaintenanceDerived(const gitdock::v1::MaintenanceIndexDiagnostic &data,bool graph){
+    QDialog dialog(this);dialog.setWindowTitle(graph?tr("提交图索引（只读）"):tr("多包索引（只读）"));dialog.resize(900,490);
+    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(graph?tr("维护与诊断 / GD-129"):tr("维护与诊断 / GD-130"),"section"));
+    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    l->addWidget(label(graph?tr("索引来源"):tr("对象目录")));l->addWidget(label(tr("当前对象库：%1/objects").arg(visiblePath(qs(repo_.common_dir())))));
+    l->addWidget(label(tr("操作")));l->addWidget(label(graph?tr("校验已有提交图"):tr("验证多包索引")));
+    auto *top=new QCheckBox(tr("仅校验顶层"));top->setObjectName("maintenanceGraphTop");top->setChecked(data.top_only());top->setVisible(graph);l->addWidget(top);
+    l->addWidget(label(tr("仅验证现有索引。未建立时不自动生成；异常时不自动修复。只读独立副本，保留源对象。")));l->addStretch();
+    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    auto *status=label(!data.exists()?tr("尚未建立索引，未执行验证"):data.verified()?(data.top_only()?tr("顶层校验通过，其他层未校验"):tr("校验通过")):tr("索引校验未通过，具体异常项未定位"));
+    status->setObjectName("maintenanceDerivedStatus");r->addWidget(status);
+    auto *rows=new QTableWidget(data.layers_size(),3);rows->setObjectName("maintenanceDerivedRows");r->addWidget(rows);
+    rows->setHorizontalHeaderLabels({tr("内容"),tr("标识"),tr("结果")});rows->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    rows->horizontalHeader()->setStretchLastSection(true);
+    for(int i=0;i<data.layers_size();++i){
+        const auto &row=data.layers(i);rows->setItem(i,0,new QTableWidgetItem(graph?tr("提交图层 %1").arg(i+1):tr("索引所含包 %1").arg(i+1)));
+        rows->setItem(i,1,new QTableWidgetItem(qs(row.display_id())));
+        rows->setItem(i,2,new QTableWidgetItem(row.check()==gitdock::v1::MAINTENANCE_INDEX_CHECK_VERIFIED?tr("通过"):row.check()==gitdock::v1::MAINTENANCE_INDEX_CHECK_NOT_CHECKED?tr("未校验"):tr("整体验证未通过")));
+    }
+    if(!graph&&data.exists())r->addWidget(label(tr("涉及包数：%1").arg(data.pack_count())));
+    auto *actions=new QHBoxLayout;outer->addLayout(actions);
+    auto *close=button(tr("关闭"));auto *refresh=button(graph?tr("验证提交图"):tr("校验多包索引"));
+    actions->addWidget(close);actions->addWidget(refresh);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    connect(refresh,&QPushButton::clicked,&dialog,&QDialog::accept);
+    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==data.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request q;
+        if(graph){auto *v=q.mutable_maintenance_graph();v->set_tree_id(data.tree_id());v->set_top_only(top->isChecked());queue({Kind::MaintenanceGraph,std::move(q)});}
+        else{q.mutable_maintenance_midx()->set_tree_id(data.tree_id());queue({Kind::MaintenanceMidx,std::move(q)});}
+    }
+}
+
+// GD-124: bounded scope and typed problem rows. Never label overall repo healthy.
+void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrity &data){
+    QDialog dialog(this);dialog.setWindowTitle(tr("仓库完整性（限定范围、只读）"));dialog.resize(960,550);
+    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-124"),"section"));
+    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    l->addWidget(label(tr("检查范围")));l->addWidget(label(tr("当前直接对象库及已安全捕获的引用、暂存索引")));
+    l->addWidget(label(tr("报告级别")));l->addWidget(label(tr("限定范围完整检查：不代表全部仓库健康")));
+    auto *reach=new QCheckBox(tr("验证可达性"));reach->setChecked(data.reachability());l->addWidget(reach);
+    auto *ignore=new QCheckBox(tr("忽略引用日志"));ignore->setChecked(data.ignore_reflogs());l->addWidget(ignore);
+    l->addWidget(label(tr("不检查间接、共享、浅克隆或部分克隆对象库。源对象、引用、日志及索引不写入；异常或超限不输出完整健康结论。")));l->addStretch();
+    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    auto *status=label(data.complete()?tr("本次限定范围检查已完成；非全仓库健康证明"):tr("检查未完成或发现异常；不可作为完整健康结论"));
+    status->setObjectName("maintenanceIntegrityStatus");r->addWidget(status);
+    r->addWidget(label(tr("捕获的唯一引用/日志根数：%1；诊断项：%2").arg(data.root_count()).arg(data.rows_size())));
+    r->addWidget(label(tr("检查汇总 / 问题类型筛选"),"section"));
+    auto *filter=new QComboBox;filter->setObjectName("maintenanceIntegrityFilter");r->addWidget(filter);
+    filter->addItem(tr("全部问题"),0);filter->addItem(tr("悬空"),gitdock::v1::MAINTENANCE_INTEGRITY_KIND_DANGLING);
+    filter->addItem(tr("不可达"),gitdock::v1::MAINTENANCE_INTEGRITY_KIND_UNREACHABLE);
+    filter->addItem(tr("缺失"),gitdock::v1::MAINTENANCE_INTEGRITY_KIND_MISSING);
+    filter->addItem(tr("损坏或错误"),gitdock::v1::MAINTENANCE_INTEGRITY_KIND_DAMAGED);
+    filter->addItem(tr("警告/其他"),gitdock::v1::MAINTENANCE_INTEGRITY_KIND_WARNING);
+    auto *rows=new QTableWidget(data.rows_size(),3);rows->setObjectName("maintenanceIntegrityRows");r->addWidget(rows);
+    rows->setHorizontalHeaderLabels({tr("问题"),tr("对象类型"),tr("对象标识")});rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setSelectionBehavior(QAbstractItemView::SelectRows);
+    rows->horizontalHeader()->setStretchLastSection(true);
+    auto type=[&](int kind){if(kind==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_DANGLING)return tr("悬空");
+        if(kind==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_UNREACHABLE)return tr("不可达");
+        if(kind==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_MISSING)return tr("缺失");
+        if(kind==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_DAMAGED)return tr("损坏或错误");
+        if(kind==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_WARNING)return tr("警告");return tr("其他异常");};
+    for(int i=0;i<data.rows_size();++i){const auto &o=data.rows(i);
+        rows->setItem(i,0,new QTableWidgetItem(type(o.kind())));
+        rows->setItem(i,1,new QTableWidgetItem(qs(o.object_type())));rows->setItem(i,2,new QTableWidgetItem(qs(o.oid())));}
+    auto refilter=[&](bool commitsOnly){int k=filter->currentData().toInt();for(int i=0;i<data.rows_size();++i){const auto &o=data.rows(i);bool keep=k==0||o.kind()==k||(k==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_WARNING&&o.kind()==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_OTHER);
+        rows->setRowHidden(i,!keep||(commitsOnly&&o.object_type()!="commit"));}};
+    connect(filter,&QComboBox::currentIndexChanged,&dialog,[&](int){refilter(false);});
+    auto *dangling=button(tr("查看悬空提交"));r->addWidget(dangling);connect(dangling,&QPushButton::clicked,&dialog,[&]{filter->setCurrentIndex(1);refilter(true);});
+    auto *copy=button(tr("复制完整对象标识"));r->addWidget(copy);copy->setEnabled(false);
+    connect(rows,&QTableWidget::itemSelectionChanged,&dialog,[&]{auto *cell=rows->item(rows->currentRow(),2);copy->setEnabled(cell&&!cell->text().isEmpty());});
+    connect(copy,&QPushButton::clicked,&dialog,[&]{if(auto *cell=rows->item(rows->currentRow(),2))QApplication::clipboard()->setText(cell->text());});
+    auto *raw=button(tr("已脱敏诊断输出"));r->addWidget(raw);auto *text=new QTextEdit;text->hide();text->setReadOnly(true);r->addWidget(text);
+    connect(raw,&QPushButton::clicked,&dialog,[&]{QStringList lines;for(const auto &o:data.rows())lines<<type(o.kind())+" "+qs(o.object_type())+" "+qs(o.oid());text->setPlainText(lines.join("\n"));text->setVisible(!text->isVisible());});
+    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *refresh=button(tr("重新检查"));actions->addWidget(close);actions->addWidget(refresh);
+    connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(refresh,&QPushButton::clicked,&dialog,&QDialog::accept);
+    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==data.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request q;auto *v=q.mutable_maintenance_integrity();v->set_tree_id(data.tree_id());v->set_reachability(reach->isChecked());v->set_ignore_reflogs(ignore->isChecked());queue({Kind::MaintenanceIntegrity,std::move(q)});
     }
 }

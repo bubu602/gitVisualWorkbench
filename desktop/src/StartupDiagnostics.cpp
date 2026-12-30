@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 #include <QCheckBox>
+#include <QComboBox>
+#include <QLineEdit>
 #include <QDialog>
 #include <QDir>
 #include <QElapsedTimer>
@@ -9,6 +11,7 @@
 #include <QListWidget>
 #include <QPushButton>
 #include <QTableWidget>
+#include <QStackedWidget>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -93,4 +96,48 @@ void MainWindow::showBatchCheck(){
     });
     connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
     updateRun();dialog.resize(1060,530);dialog.exec();running=false;++epoch;deadline.stop();if(client)client->closeSession();client.reset();
+}
+
+void MainWindow::openConfigDraft(){
+    if(!hasRepo_||active_)return;
+    const auto tree=repo_.tree_id();const auto gen=generation_;
+    QDialog dialog(this);dialog.setWindowTitle(tr("本地配置编辑草稿"));auto *v=new QVBoxLayout(&dialog);
+    v->addWidget(plain(tr("作用域：当前仓库直接本地配置。不会修改全局配置或展开 include。此处仅预览拟议变更，不保存或执行。")));
+    auto *key=new QComboBox;key->setObjectName("draftConfigTarget");
+    key->addItem("pull.rebase",gitdock::v1::CONFIG_DRAFT_PULL_REBASE);key->addItem("user.name",gitdock::v1::CONFIG_DRAFT_USER_NAME);
+    key->addItem("user.email",gitdock::v1::CONFIG_DRAFT_USER_EMAIL);key->addItem("commit.gpgsign",gitdock::v1::CONFIG_DRAFT_SIGNING);
+    key->addItem(tr("alias.<name>"),gitdock::v1::CONFIG_DRAFT_ALIAS);
+    auto *alias=new QLineEdit;alias->setObjectName("draftAliasName");alias->setMaxLength(64);alias->setPlaceholderText(tr("别名名（字母开头，只含字母、数字、连字符）"));
+    auto *candidate=new QLineEdit;candidate->setObjectName("draftConfigValue");candidate->setMaxLength(1024);candidate->setPlaceholderText(tr("拟议设定值（不回显在结果中）"));
+    auto *remove=new QCheckBox(tr("拟议移除该键的所有本地记录"));remove->setObjectName("draftConfigRemove");
+    auto *hint=plain(QString());v->addWidget(key);v->addWidget(alias);v->addWidget(candidate);v->addWidget(remove);v->addWidget(hint);
+    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *review=new QPushButton(tr("核对只读草稿"));auto *cancel=new QPushButton(tr("取消"));review->setAutoDefault(false);cancel->setAutoDefault(false);actions->addWidget(review);actions->addWidget(cancel);
+    auto refresh=[&]{const auto kind=key->currentData().toInt();const bool isAlias=kind==gitdock::v1::CONFIG_DRAFT_ALIAS;alias->setVisible(isAlias);candidate->setEnabled(!remove->isChecked());
+        hint->setText(remove->isChecked()?tr("拟议删除本地覆盖；继承值及全局来源仍未知。"):isAlias?tr("只检查别名首词关联与可能外部程序风险；任何命令都不运行。"):kind==gitdock::v1::CONFIG_DRAFT_PULL_REBASE||kind==gitdock::v1::CONFIG_DRAFT_SIGNING?tr("支持布尔值 true / false。"):tr("身份不能空白或包含控制字符；邮箱需有效基本地址形态。"));
+        review->setEnabled((!isAlias||!alias->text().isEmpty())&&(remove->isChecked()||!candidate->text().trimmed().isEmpty()));
+    };
+    connect(key,qOverload<int>(&QComboBox::currentIndexChanged),&dialog,refresh);connect(alias,&QLineEdit::textChanged,&dialog,refresh);connect(candidate,&QLineEdit::textChanged,&dialog,refresh);connect(remove,&QCheckBox::toggled,&dialog,refresh);
+    connect(review,&QPushButton::clicked,&dialog,&QDialog::accept);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);refresh();dialog.resize(700,380);
+    if(dialog.exec()!=QDialog::Accepted||active_||!hasRepo_||repo_.tree_id()!=tree||generation_!=gen)return;
+    gitdock::v1::Request r;auto *q=r.mutable_config_draft();q->set_tree_id(tree);q->set_target(static_cast<gitdock::v1::ConfigDraftTarget>(key->currentData().toInt()));q->set_remove(remove->isChecked());
+    if(q->target()==gitdock::v1::CONFIG_DRAFT_ALIAS)q->set_alias_name(alias->text().toStdString());
+    if(!q->remove())q->set_candidate(candidate->text().toStdString());
+    leavePreview();pages_->setCurrentWidget(historyPage_);queue({Kind::ConfigDraft,std::move(r)});
+}
+
+void MainWindow::showConfigDraft(const gitdock::v1::ConfigDraftPreview &p){
+    if(p.current_empty_count()>p.current_count()||p.planned_count()!=quint32(!p.remove()))return;
+    QDialog dialog(this);dialog.setWindowTitle(tr("本地配置草稿复核"));auto *v=new QVBoxLayout(&dialog);
+    const QStringList labels={"?", "pull.rebase", "user.name", "user.email", "commit.gpgsign", "alias"};
+    const auto kind=int(p.target());if(kind<=0||kind>=labels.size())return;
+    v->addWidget(plain(tr("目标：%1 · 直接本地配置\n核对时记录 %2 条（空值 %3 条），拟议记录 %4 条。值未披露。未展开 include %5 条。")
+        .arg(labels[kind]).arg(p.current_count()).arg(p.current_empty_count()).arg(p.planned_count()).arg(p.include_count())));
+    if(p.current_count()>1)v->addWidget(plain(tr("存在多值记录。拟议替换为单值或全部移除；尚未获得逐项写入授权。")));
+    if(p.target()==gitdock::v1::CONFIG_DRAFT_ALIAS&&!p.remove()){
+        v->addWidget(plain(p.alias_shell_like()?tr("高风险：拟议首词链可能调用外部解释器。"):tr("未在已识别首词链发现 !；这不表示可安全执行。")));
+        if(p.alias_cycle_possible())v->addWidget(plain(tr("检测到可能的别名循环；不得自动展开或试跑。")));
+        if(p.alias_expansion_unknown())v->addWidget(plain(tr("存在未知、含引号、多值或未展开配置，不能确定完整别名展开。")));
+    }
+    v->addWidget(plain(tr("当前是只读草稿，不是保存结果、写入权限或当前生效值。即使统计相同也不代表配置值未改变；重新核对可读取新快照。")));
+    auto *close=new QPushButton(tr("关闭（不保存）"));v->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.resize(720,360);dialog.exec();
 }

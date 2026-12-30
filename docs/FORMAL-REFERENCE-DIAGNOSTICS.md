@@ -1,0 +1,16 @@
+# Formal V3 GD110–112: local reference diagnostics
+
+Source: supplied GitDock-V3 PDF physical pages 151–153, rendered and visually reviewed; corresponding GitDock-SPEC clauses. Three separate typed Qt entry points exist; this is a functional dialog adaptation, not full original integrated two-column page or pixel parity.
+
+All actions are read-only. Direct ordinary files-backend observations of bounded HEAD, packed-refs and loose refs use no-follow handles, same-volume/mount checks, fixed repository metadata roots, entry/file/byte budgets and before/after comparisons. No source Git process interprets these files or external configuration. Unsupported reference layouts/config includes, symbolic escape paths, locks, special files and changed snapshots fail closed. Copying metadata writes only the private Git scratch directory. No migration, ref updates or remote activity.
+
+## GD110: reference storage inspection
+Native `git refs verify -h` is probed inside the temporary bare view; unsupported native verifier returns explicit unavailable rather than a passing empty report. Once supported, exact fixed strict/verbose options are applied to the copied captured references. Error/warning messages are classified privately and return only observed safe reference names, severity and allowlisted diagnostic identifiers; malformed content and native stderr are not exposed. An unsafe symbolic target is a failed precheck, not sent to Git. Status distinguishes pass, warning, failure and unavailable. Backend files, snapshot metadata file count and classified problems are visible. A reftable/linked-worktree implementation and richer per-namespace counters are not yet supported.
+
+## GD111: enumerate local references
+Typed literal prefix `refs/...`, explicit name or commit-time descending order, optional merged-only predicate against the immutable opened HEAD OID. Fixed `for-each-ref` executes only in the private snapshot. Empty prefix match remains empty; no broaden-to-all fallback. Return full OIDs and committer Unix timestamp, actual merged target and status. Missing/damaged refs in native enumeration fail closed rather than being silently omitted. Interactive pagination and relative timestamp formatting are still pending.
+
+## GD112: local reference lookup
+Exact mode requires complete branch/tag path; suffix mode is separate and can distinguish same-named branch and tag. Snapshot parses direct loose/packed refs, honors loose overrides, rejects malformed packed metadata rather than claiming absence, and distinguishes not-found, broken ref, symbolic unresolved and missing object. Optional annotated-tag dereference uses only complete known OIDs in private view. Returns safe rows, never executes free-form revisions and never creates references.
+
+Coverage: actual dual-format IPC tests validate native verification status/diagnostic masking, packed/loose handling, exact and suffix collision, absence, broken/symbolic/missing-object, tagged peel, literal prefix and pinned merged filtering with source snapshots. Qt real dialogs and delayed-response navigation fixtures are included. Report local execution results separately; all cross-platform native and full design-parity verification remain outstanding.

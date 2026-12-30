@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QTimer>
 #include "gitdock.pb.h"
+#include "TaskAudit.h"
 
 
 // Core is an application sibling, communicating only over inherited pipes.
@@ -17,6 +18,7 @@ public:
     void closeSession();
     bool send(const gitdock::v1::Request &request);
     bool ready() const;
+    TaskAudit &taskAudit(){return audit_;}
 signals:
     void online();
     void offline(const QString &reason);
@@ -25,6 +27,7 @@ private:
     void readOutput();
     void protocolError();
     QProcess process_;
+    TaskAudit audit_;
     QByteArray input_;
     bool stopping_ = false;
     bool reported_ = false;

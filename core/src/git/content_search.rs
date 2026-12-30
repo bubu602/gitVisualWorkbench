@@ -106,7 +106,13 @@ pub(super) fn path_blob(data:&[u8],path:&[u8],oid_len:usize)->Result<(u32,String
 // order; validate exact nonoverlapping coverage before exposing any row.
 const BLAME_LINE_MAX:u32=101;
 #[derive(Clone,PartialEq,Eq)]
-struct AttributionMeta{author:String,time:i64,summary:String}
+struct AttributionMeta{author:String,time:i64,summary:String,previous:Option<(String,Vec<u8>)>}
+fn blame_path(raw:&[u8])->Result<Vec<u8>>{
+    if !raw.starts_with(b"\""){if !valid_path(raw){return Err(failed());}return Ok(raw.to_vec());}
+    let body=raw.strip_prefix(b"\"").and_then(|s|s.strip_suffix(b"\"")).ok_or_else(failed)?;let mut out=vec![];let mut i=0;
+    while i<body.len(){let b=body[i];i+=1;if b!=b'\\'{out.push(b);continue;}let c=*body.get(i).ok_or_else(failed)?;i+=1;let v=match c{b'a'=>7,b'b'=>8,b'f'=>12,b'n'=>10,b'r'=>13,b't'=>9,b'v'=>11,b'\\'=>92,b'\"'=>34,b'0'..=b'3'=>{let e=body.get(i..i+2).ok_or_else(failed)?;if !e.iter().all(|b|matches!(b,b'0'..=b'7')){return Err(failed());}i+=2;(c-b'0')*64+(e[0]-b'0')*8+(e[1]-b'0')},_=>return Err(failed())};out.push(v);}
+    if !valid_path(&out){return Err(failed());}Ok(out)
+}
 fn parse_blame(data:&[u8],oid_len:usize,start:u32,end:u32)->Result<Vec<CommitBlameBlock>>{
     let body=data.strip_suffix(b"\n").ok_or_else(failed)?;
     let mut input=body.split(|b|*b==b'\n');
@@ -122,10 +128,10 @@ fn parse_blame(data:&[u8],oid_len:usize,start:u32,end:u32)->Result<Vec<CommitBla
         let origin=positive(parts[1])?;let first=positive(parts[2])?;let count=positive(parts[3])?;
         let last=first.checked_add(count-1).ok_or_else(failed)?;
         if first<start||last>end||origin.checked_add(count-1).is_none()||count>BLAME_LINE_MAX||blocks.len()>=BLAME_LINE_MAX as usize{return Err(failed());}
-        let mut author=None;let mut time=None;let mut summary=None;
-        loop{
+        let mut author=None;let mut time=None;let mut summary=None;let mut previous=None;
+        let origin_path=loop{
             let line=input.next().ok_or_else(failed)?;
-            if line.starts_with(b"filename "){if line.len()<=9{return Err(failed());}break;}
+            if let Some(path)=line.strip_prefix(b"filename "){break blame_path(path)?;}
             if let Some(value)=line.strip_prefix(b"author "){
                 if author.is_some(){return Err(failed());}
                 author=Some(display(&String::from_utf8_lossy(value),128));
@@ -138,7 +144,9 @@ fn parse_blame(data:&[u8],oid_len:usize,start:u32,end:u32)->Result<Vec<CommitBla
             }else if let Some(value)=line.strip_prefix(b"summary "){
                 if summary.is_some(){return Err(failed());}
                 summary=Some(display(&String::from_utf8_lossy(value),256));
-            }else if [b"author-mail ".as_slice(),b"author-tz ",b"committer ",b"committer-mail ",b"committer-time ",b"committer-tz ",b"previous "]
+            }else if let Some(value)=line.strip_prefix(b"previous "){
+                let (id,path)=take_until(value,b' ')?;let id=std::str::from_utf8(id).map_err(|_|failed())?;if !is_oid(id,oid_len)||previous.is_some(){return Err(failed());}previous=Some((id.into(),blame_path(path)?));
+            }else if [b"author-mail ".as_slice(),b"author-tz ",b"committer ",b"committer-mail ",b"committer-time ",b"committer-tz "]
                 .iter().any(|prefix|line.starts_with(prefix)){
                 // Discard addresses, original filename, and committer details.
             }else{
@@ -146,18 +154,18 @@ fn parse_blame(data:&[u8],oid_len:usize,start:u32,end:u32)->Result<Vec<CommitBla
                 // cannot be asserted as complete history attribution.
                 return Err(unsupported());
             }
-        }
+        };
         let known=match (author,time,summary){
             (Some(author),Some(time),Some(summary))=>{
-                let value=AttributionMeta{author,time,summary};
+                let value=AttributionMeta{author,time,summary,previous};
                 if let Some(prior)=meta.get(parts[0]){if prior!=&value{return Err(failed());}}
                 meta.insert(parts[0].into(),value.clone());value
             },
-            (None,None,None)=>meta.get(parts[0]).cloned().ok_or_else(failed)?,
+            (None,None,None)=>{let v=meta.get(parts[0]).cloned().ok_or_else(failed)?;if previous.is_some()&&previous!=v.previous{return Err(failed());}v},
             _=>return Err(failed()),
         };
         blocks.push(CommitBlameBlock{first_line:first,line_count:count,original_line:origin,origin_oid:parts[0].into(),
-            author:known.author,authored_at:known.time,summary:known.summary});
+            author:known.author,authored_at:known.time,summary:known.summary,origin_path_key:origin_path,previous:known.previous.map(|(oid,path_key)|crate::pb::PreviousBlameSource{oid,path_key,..Default::default()})});
     }
     blocks.sort_by_key(|b|b.first_line);
     let mut next=start;
@@ -246,18 +254,35 @@ impl Git{
         if total>MAX_SOURCE_LINES{return Err(limited());}
         if q.end_line as usize>total{return Err(failure(ErrorCode::StaleContext,"固定文件中没有指定行号"));}
         let range=format!("{},{}",q.start_line,q.end_line);
-        let args=["--literal-pathspecs","blame","--incremental","--no-progress","--root","--no-textconv","-L",&range,&q.oid,"--"]
-            .iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let mut args=vec!["--literal-pathspecs","blame","--incremental","--no-progress","--root","--no-textconv"];if q.ignore_whitespace{args.push("-w");}args.extend(["-L",&range,&q.oid,"--"]);let args=args.iter().map(|s|s.to_string()).collect::<Vec<_>>();
         let mut command=self.command(Some(scratch.path()),&args);command.arg(literal_os_path(&q.path_key)?);
         let (code,raw)=self.run_child(command,None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
         if code!=Some(0){return Err(failed());}
-        let blocks=parse_blame(&raw,ctx.oid_len,q.start_line,q.end_line)?;
+        let mut blocks=parse_blame(&raw,ctx.oid_len,q.start_line,q.end_line)?;
+        let mut budget=16;let deadline=Instant::now()+Duration::from_secs(15);
+        for block in &mut blocks{
+            let Some(mut prior)=block.previous.take()else{continue;};
+            if budget==0||Instant::now()>=deadline{continue;}budget-=1;
+            let parents=line(&self.query(scratch.path(),&["rev-list","--parents","-1",&block.origin_oid,"--"],&cancel).await?)?;
+            if !parents.split_ascii_whitespace().skip(1).any(|id|id==prior.oid){return Err(failed());}
+            let text=match Box::pin(self.committed_text(scratch.path(),&prior.oid,&prior.path_key,ctx.oid_len,&cancel)).await{
+                Ok(v)=>v,Err(f) if f.code==ErrorCode::Unsupported as i32||f.code==ErrorCode::ResourceLimit as i32=>continue,Err(e)=>return Err(e)};
+            if text.is_empty(){continue;}
+            let all=text.strip_suffix(b"\n").unwrap_or(&text).split(|b|*b==b'\n').collect::<Vec<_>>();
+            if all.len()>MAX_SOURCE_LINES{continue;}
+            let anchor=(block.original_line as usize).min(all.len());prior.anchor_line=anchor as u32;prior.display_path=path_display(&prior.path_key);
+            let masked=commit_review::content_hint(&text)==ContentHint::Suspect;
+            for line in anchor.saturating_sub(3).max(1)..=(anchor+3).min(all.len()){
+                let (text,masked)=if masked{("[敏感内容已隐藏]".into(),true)}else{snippet(all[line-1])};prior.lines.push(CommitSourceLine{line:line as u32,text,masked});
+            }
+            block.previous=Some(prior);
+        }
         let suspect=commit_review::content_hint(&bytes)==ContentHint::Suspect;
         let source_lines=body.split(|b|*b==b'\n').enumerate().filter(|(i,_)|*i+1>=q.start_line as usize&&*i+1<=q.end_line as usize)
           .map(|(i,b)|{let (text,masked)=if suspect{("[敏感内容已隐藏]".into(),true)}else{snippet(b)};CommitSourceLine{line:(i+1) as u32,text,masked}}).collect();
         self.graph_shallow_guard(ctx,&cancel).await?;self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
         Ok(CommitBlame{tree_id:q.tree_id.clone(),oid:q.oid.clone(),path_key:q.path_key.clone(),display_path:path_display(&q.path_key),
-            start_line:q.start_line,end_line:q.end_line,blocks,source_lines})
+            start_line:q.start_line,end_line:q.end_line,blocks,source_lines,ignore_whitespace:q.ignore_whitespace})
     }
     pub async fn commit_file_context(&self,ctx:&Context,q:&CommitFileContextQuery,cancel:Cancel)->Result<CommitFileContext>{
         if q.center_line==0||q.radius==0||q.radius>50||!valid_path(&q.path_key){return Err(invalid());}
