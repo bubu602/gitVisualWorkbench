@@ -1,0 +1,12 @@
+# GD009 selected directory availability
+
+The selected directory action now carries the full tree OID from the actual parent listing. In a supported direct repository, the core verifies the opened identity and local configuration, the selected immutable commit, and the exact literal directory entry/mode/OID inside a private object view. The native batch-check reply must equal the expected OID plus `missing` before a typed unavailable receipt is emitted; an arbitrary Git failure does not mean missing. A present empty tree is not the same receipt. Legacy unscoped requests do not infer missing. A missing ancestor, unsupported source profile, corrupt object, or a limit may still produce an explicit failure.
+
+The receipt is bound to tree context, commit, directory and requested OID. The desktop shows the exact selected scope and unknown child count, not an empty table. Its explicit action opens only the existing redacted local configured-remote safety review; no endpoint is selected automatically, no remote request or authentication is started, and there is no guarantee the object exists remotely. Page changes and later selection invalidate the pending receipt and modal continuation. No source worktree, index, refs or object writes are added.
+
+Validation source:
+- `commit_tree_gd009_selected_missing_directory_is_not_empty_both_formats` (real parent tree, present selected tree, external disposable fixture removal of that single loose object, wrong OID/path and invalid root/paging, typed absence, fresh different directory, complete source snapshot after absence).
+- `fixedTreeMissingDirectoryShowsUnknownCountAndOfflineReview` (SHA-1/SHA-256 native tree identity, actual visible selection, absence receipt and unknown count, actual redacted offline route, source unchanged).
+- `fixedTreeActualLateSelectedBlobScopeCannotReplaceNewCommit` (now both object formats, file and directory variants; actual arriving typed reply intercepted before normal production consumer, real selection change, no old modal).
+
+Standalone native Git oracle established that the referenced directory remains in its parent listing and the exact missing batch-check result occurs for SHA-1/SHA-256. Descriptor and source checks only here; product native/Qt execution and formal visual/installed acceptance remain pending. This adds selected directory coverage, not a general missing-object recovery executor.

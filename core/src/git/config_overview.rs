@@ -788,6 +788,13 @@ impl Git{
                 b"gpg.program"|b"gpg.openpgp.program"|b"gpg.x509.program"|b"gpg.ssh.program"|b"gpg.ssh.allowedsignersfile"|b"gpg.ssh.revocationfile"=>result.signer_program_count+=1,
                 b"core.hookspath"=>result.hooks_path_count+=1,
                 b"extensions.worktreeconfig"=>result.worktree_config_count+=1,
+                b"diff.tool"=>{
+                    result.direct_diff_tool_count+=1;
+                    if result.direct_diff_tool_count==1&&matches!(value,b"meld"|b"kdiff3"|b"bcompare"){
+                        result.direct_known_diff_tool=String::from_utf8_lossy(value).into_owned();
+                    }else{result.direct_known_diff_tool.clear();}
+                }
+                key if key.starts_with(b"difftool.")&&(key.ends_with(b".cmd")||key.ends_with(b".path"))=>result.direct_diff_tool_override_present=true,
                 key if is_include(key)=>result.include_count+=1,
                 _=>{}
             }

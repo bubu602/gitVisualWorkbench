@@ -1322,7 +1322,7 @@ void MainWindow::buildUi() {
     previewBack_=button(tr("返回提交历史"));pvHeader->addWidget(previewBack_);
     connect(previewBack_,&QPushButton::clicked,this,&MainWindow::backFromPreview);
     pvHeader->addWidget(label(tr("版本差异"),"title"));pvHeader->addStretch();
-    externalDiffPolicy_=button(tr("外部差异工具"));pvHeader->addWidget(externalDiffPolicy_);connect(externalDiffPolicy_,&QPushButton::clicked,this,[this]{if(!hasRepo_||active_||previewStaged_||previewPath_.isEmpty())return;showExternalToolPolicy(false,tr("基准：%1\n目标：%2\n所选路径：%3").arg(baseOid_.isEmpty()?tr("空树"):baseOid_,detailOid_,visiblePath(QString::fromUtf8(previewPath_))));});
+    externalDiffPolicy_=button(tr("外部差异工具"));externalDiffPolicy_->setObjectName("externalDiffPolicy");pvHeader->addWidget(externalDiffPolicy_);connect(externalDiffPolicy_,&QPushButton::clicked,this,&MainWindow::queryExternalDiffConfig);
     draftMode_=new QCheckBox(tr("按行预演取消暂存"));
     draftMode_->setToolTip(tr("重新读取索引 → HEAD 的差异。切换方向会清空选区，不写入仓库。"));
     pvHeader->addWidget(draftMode_);
@@ -3004,6 +3004,11 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         if(!responseMatched&&(kind==Kind::MaintenancePack&&r.has_maintenance_pack()&&r.maintenance_pack().tree_id()==repo_.tree_id()&&r.maintenance_pack().tree_id()==finished.request.maintenance_pack().tree_id()&&r.maintenance_pack().pack_id()==finished.request.maintenance_pack().pack_id())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showMaintenancePack(r.maintenance_pack());
         }
+        if(!responseMatched&&kind==Kind::ExternalDiffConfig&&r.has_local_config()&&finished.externalDiffScope&&
+           r.local_config().tree_id()==repo_.tree_id()&&r.local_config().tree_id()==finished.request.local_config().tree_id()){
+            responseMatched=true;
+            if(!cancellationRequested)showExternalDiffConfig(r.local_config(),*finished.externalDiffScope);
+        }
         if(!responseMatched&&(kind==Kind::LocalConfig && r.has_local_config()&&
                   r.local_config().tree_id()==repo_.tree_id()&&r.local_config().tree_id()==finished.request.local_config().tree_id())) {responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showLocalConfig(r.local_config());
@@ -3556,10 +3561,10 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                     if(!missing){editable=true;all&=text;}count=std::max(count,uint(s.lines_size()));
                     const QStringList row={QString::number(i+1),missing?tr("—"):QString::number(s.mode(),8),missing?tr("—"):qs(s.oid()),missing?tr("缺失 · 不是空文件"):text?(s.byte_length()==0?tr("文本 · 存在空 blob"):tr("文本")):tr("仅元数据 / 非普通文本"),missing?tr("—"):QString::number(qulonglong(s.byte_length()))};for(int j=0;j<5;++j){auto *item=new QTableWidgetItem(row[j]);if(missing)item->setToolTip(missingIndexMeaning(unsigned(i+1)));t->setItem(i,j,item);}
                 }
-                if(v.can_edit()!=(editable&&all)){offline(tr("草稿资格响应不一致"));return;}
+                if(v.can_edit()!=(editable&&all&&v.sides(1).status()=="text"&&v.sides(2).status()=="text")){offline(tr("草稿资格响应不一致"));return;}
                 auto *source=new QTableWidget(count,4,&dlg);source->setObjectName("indexConflictText");source->setHorizontalHeaderLabels({tr("原始行"),tr("阶段1"),tr("阶段2"),tr("阶段3")});source->setEditTriggers(QAbstractItemView::NoEditTriggers);for(int j=1;j<=3;++j)source->horizontalHeader()->setSectionResizeMode(j,QHeaderView::Stretch);
                 for(uint i=0;i<count;++i){source->setItem(i,0,new QTableWidgetItem(QString::number(i+1)));for(int j=0;j<3;++j)if(int(i)<v.sides(j).lines_size())source->setItem(i,j+1,new QTableWidgetItem(qs(v.sides(j).lines(i).text())));}l->addWidget(source,1);
-                auto *edit=new QTextEdit(&dlg);edit->setObjectName("indexConflictDraft");edit->setPlaceholderText(tr("手动输入候选内容；只验证快照并计算候选对象标识，不应用、不标记解决"));edit->setPlainText(qs(q.draft()));edit->setEnabled(v.can_edit());l->addWidget(edit,1);
+                auto *edit=new QTextEdit(&dlg);edit->setObjectName("indexConflictDraft");edit->setPlaceholderText(v.can_edit()?tr("手动输入候选内容；只验证快照并计算候选对象标识，不应用、不标记解决"):tr("存在缺失侧或非普通文本；请选择整份保留或移除，不生成文本冲突标记。"));edit->setPlainText(qs(q.draft()));edit->setEnabled(v.can_edit());l->addWidget(edit,1);
                 if(q.check_draft())l->addWidget(label(tr("候选对象标识：%1。当前冲突仍未解决；未写对象、索引或文件。").arg(qs(v.candidate_oid()))));
                 auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&dlg);auto *check=b->addButton(tr("复核候选并计算对象标识"),QDialogButtonBox::ActionRole);check->setObjectName("indexConflictCheckRun");check->setEnabled(v.can_edit());
                 bool checkRequested=false,wholeRequested=false,textRequested=false;connect(check,&QPushButton::clicked,&dlg,[&]{if(check->isEnabled()){checkRequested=true;dlg.accept();}});
@@ -3943,7 +3948,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         }
         if(!responseMatched&&(kind==Kind::CommitTree && r.has_commit_tree()&&
                   r.commit_tree().tree_id()==repo_.tree_id()&&r.commit_tree().oid()==finished.request.commit_tree().oid()&&
-                  r.commit_tree().directory()==finished.request.commit_tree().directory()&&r.commit_tree().offset()==finished.request.commit_tree().offset())){responseMatched=true;
+                  r.commit_tree().directory()==finished.request.commit_tree().directory()&&r.commit_tree().offset()==finished.request.commit_tree().offset()&&
+                  (finished.request.commit_tree().expected_directory_oid().empty()?!r.commit_tree().missing_directory():r.commit_tree().directory_oid()==finished.request.commit_tree().expected_directory_oid()))){responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showCommitTree(r.commit_tree());
         }
         if(!responseMatched&&(kind==Kind::CherryReview&&r.has_cherry_review())){responseMatched=true;showCherryReview(finished.request.cherry_review(),r.cherry_review());
@@ -4363,7 +4369,7 @@ void MainWindow::leavePreview() {
     if(!previewPage_||pages_->currentWidget()!=previewPage_)return;
     const bool staged=previewStaged_;
     auto isPreview=[](Kind kind){return kind==Kind::Preview||kind==Kind::StagedPreview||
-        kind==Kind::UnstageDraft||kind==Kind::UnstageRecheck||kind==Kind::PreviewOldObjectMetadata||kind==Kind::PreviewNewObjectMetadata;};
+        kind==Kind::UnstageDraft||kind==Kind::UnstageRecheck||kind==Kind::ExternalDiffConfig||kind==Kind::PreviewOldObjectMetadata||kind==Kind::PreviewNewObjectMetadata;};
     if((active_&&isPreview(active_->kind))||(pending_&&isPreview(pending_->kind))) {
         pending_.reset();++generation_;cancelActive();
     }
@@ -6148,13 +6154,34 @@ void MainWindow::showBranchDraft(const gitdock::v1::BranchDraft &draft){
     if(choice==QDialog::Accepted)prepareOrdinaryBranch(draft);
     if(choice==44&&generation_==gen&&hasRepo_&&!active_&&draft.tree_id()==repo_.tree_id()&&pages_->currentWidget()==historyPage_)prepareOrdinaryHistoricalBranch(draft,recoveryRow,recoveryDigest);
 }
-void MainWindow::requestCommitTree(const std::string &directory,uint32_t offset){
+void MainWindow::requestCommitTree(const std::string &directory,uint32_t offset,const std::string &expectedDirectoryOid){
     if(!hasRepo_||active_||detailOid_.isEmpty()||pages_->currentWidget()!=historyPage_)return;
     gitdock::v1::Request r;auto *q=r.mutable_commit_tree();q->set_tree_id(repo_.tree_id());q->set_oid(utf8(detailOid_));
-    q->set_directory(directory);q->set_offset(offset);queue({Kind::CommitTree,std::move(r)});
+    q->set_directory(directory);q->set_offset(offset);q->set_expected_directory_oid(expectedDirectoryOid);queue({Kind::CommitTree,std::move(r)});
 }
 void MainWindow::showCommitTree(const gitdock::v1::CommitTreePage &page){
     if(qs(page.oid())!=detailOid_)return;
+    const auto width=repo_.object_format()=="sha256"?64u:40u;
+    auto fullOid=[width](const std::string &id){return id.size()==width&&id.find_first_not_of("0123456789abcdef")==std::string::npos&&id.find_first_not_of('0')!=std::string::npos;};
+    if(!fullOid(page.oid())||(page.directory().empty()?!page.directory_oid().empty():!fullOid(page.directory_oid()))){offline(tr("固定目录对象标识不一致"));return;}
+    if(page.missing_directory()){
+        if(page.directory().empty()||page.offset()!=0||page.total()!=0||!page.entries().empty()){offline(tr("缺失目录结果范围不一致"));return;}
+        const auto gen=generation_;
+        QDialog dialog(this);dialog.setObjectName("commitTreeMissingDirectory");dialog.setWindowTitle(tr("固定提交目录 · 对象不可读取"));dialog.resize(820,400);
+        auto *l=column(&dialog);auto *scope=label(tr("固定提交：%1\n目录：%2\n对象：%3").arg(qs(page.oid()),qs(page.display_directory()),qs(page.directory_oid())));
+        scope->setObjectName("commitTreeMissingDirectoryScope");l->addWidget(scope);
+        auto *state=label(tr("父树记录的目录对象尚不可读取；项目数未知，不会显示成空目录。没有自动下载或以工作区内容替代。"),"info");
+        state->setObjectName("commitTreeMissingDirectoryState");l->addWidget(state);
+        l->addWidget(label(tr("可另行选择已配置远端并查看抓取前安全复核；不保证该远端包含此对象，不会自动联网。")));
+        auto *review=button(tr("选择远端 · 抓取前安全复核（只读）"));review->setObjectName("commitMissingDirectoryFetchReview");l->addWidget(review);
+        auto *back=button(tr("返回上级目录"));back->setObjectName("commitMissingDirectoryBack");l->addWidget(back);
+        auto *close=button(tr("关闭"));l->addWidget(close);int action=0;
+        connect(review,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});connect(back,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);close->setFocus();
+        if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=page.tree_id()||detailOid_!=qs(page.oid())||pages_->currentWidget()!=historyPage_)return;
+        if(action==1){remoteReviewTab_=1;gitdock::v1::Request r;r.mutable_remote_config()->set_tree_id(page.tree_id());queue({Kind::RemoteConfig,std::move(r)});}
+        else if(action==2){const auto split=page.directory().rfind('/');requestCommitTree(split==std::string::npos?std::string{}:page.directory().substr(0,split));}
+        return;
+    }
     const auto offset=page.offset(),total=page.total();
     if(offset%100||total>10000||offset>total||(offset&&offset==total)||page.entries_size()!=static_cast<int>(std::min(100u,total-offset))){
         offline(tr("文件树结果范围不一致，请重新打开仓库。"));return;}
@@ -6225,12 +6252,12 @@ void MainWindow::showCommitTree(const gitdock::v1::CommitTreePage &page){
     connect(next,&QPushButton::clicked,&dialog,[&]{action=3;dialog.accept();});connect(open,&QPushButton::clicked,&dialog,[&]{if(selectable()){action=4;dialog.accept();}});
     connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||page.tree_id()!=repo_.tree_id()||gen!=generation_||qs(page.oid())!=detailOid_||pages_->currentWidget()!=historyPage_)return;
-    if(action==8)requestCommitTree(page.directory(),offset);
+    if(action==8)requestCommitTree(page.directory(),offset,page.directory_oid());
     else if(action==1){const auto split=page.directory().rfind('/');requestCommitTree(split==std::string::npos?std::string{}:page.directory().substr(0,split));}
-    else if(action==2)requestCommitTree(page.directory(),offset-100);
-    else if(action==3)requestCommitTree(page.directory(),offset+100);
+    else if(action==2)requestCommitTree(page.directory(),offset-100,page.directory_oid());
+    else if(action==3)requestCommitTree(page.directory(),offset+100,page.directory_oid());
     else if(action==4&&selectable()){const auto &entry=page.entries(table->currentRow());
-        if(entry.mode()==0040000)requestCommitTree(entry.path_key());else{
+        if(entry.mode()==0040000)requestCommitTree(entry.path_key(),0,entry.oid());else{
             // The tree can contain a real entry whose referenced blob is
             // absent. Bind the actual entry OID and classify it before
             // opening content; an absent object is never an empty file.
@@ -6757,7 +6784,7 @@ void MainWindow::updateControls() {
     updateUnbornGuide();
     const bool previewReady=hasRepo_&&!active_&&pages_->currentWidget()==previewPage_&&
         (!previewStaged_||(previewStagedSnapshot_.size()==64&&stagedList_.snapshot_id()==previewStagedSnapshot_));
-    if(externalDiffPolicy_)externalDiffPolicy_->setEnabled(previewReady&&!previewStaged_&&!previewPath_.isEmpty());
+    if(externalDiffPolicy_)externalDiffPolicy_->setEnabled(previewReady&&externalDiffScope().has_value());
     if(previewOldMetadataLoad_)previewOldMetadataLoad_->setEnabled(previewReady&&previewObjectMetadataAvailable(false));
     if(previewNewMetadataLoad_)previewNewMetadataLoad_->setEnabled(previewReady&&previewObjectMetadataAvailable(true));
     if(previewNext_)previewNext_->setEnabled(previewReady&&!previewModel_.draftSuspended()&&!draftReview_->isChecked()&&
@@ -6944,7 +6971,22 @@ void MainWindow::showLocalIdentityDraft(const gitdock::v1::IdentityLocalDraftRea
         return state==DIRECT_IDENTITY_MISSING?count<=1:state==DIRECT_IDENTITY_AMBIGUOUS?count>1:count==1;
     };
     const bool pair=v.name_state()==DIRECT_IDENTITY_VALID&&v.email_state()==DIRECT_IDENTITY_VALID;
-    if(!v.direct_scope_observed()||v.effective_available()||!validField(v.name_state(),v.name_count(),v.local_name())||!validField(v.email_state(),v.email_count(),v.local_email())||
+    // Each private native role has its own process observation. Do not
+    // present two successes from a missing or contradictory role receipt.
+    const auto clean=[](const IdentityNativeObservation &o){return o.exit_observed()&&o.exit_status()==0&&o.stderr_bytes()==0;};
+    const auto nativeShape=[&]{
+        if(!pair)return v.native_observations_size()==0&&!v.native_check_attempted();
+        const auto count=v.native_observations_size();if(count!=1&&count!=3)return false;
+        const auto &init=v.native_observations(0);if(init.stage()!="init"||init.stdout_bytes()>2048||init.stderr_bytes()>2048)return false;
+        const bool initialized=clean(init)&&init.stdout_bytes()==0;if(initialized!=v.native_check_attempted()||count!=(initialized?3:1))return false;
+        if(!initialized)return true;
+        const auto role=[&](const IdentityNativeObservation &o,const char *stage,bool verified){
+            const auto expected=std::string(v.local_name())+" <"+v.local_email()+"> 1700000000 +0000";const auto bytes=expected.size();
+            return o.stage()==stage&&o.stdout_bytes()<=2048&&o.stderr_bytes()<=2048&&(!verified||(clean(o)&&(o.stdout_bytes()==bytes+1||o.stdout_bytes()==bytes+2)));
+        };
+        return role(v.native_observations(1),"author",v.native_author_verified())&&role(v.native_observations(2),"committer",v.native_committer_verified());
+    };
+    if(!v.direct_scope_observed()||v.effective_available()||!validField(v.name_state(),v.name_count(),v.local_name())||!validField(v.email_state(),v.email_count(),v.local_email())||!nativeShape()||
         v.signing_state()<DIRECT_IDENTITY_SIGNING_MISSING||v.signing_state()>DIRECT_IDENTITY_SIGNING_OTHER_HIDDEN||
         (v.native_check_attempted()&&!pair)||(!v.native_check_attempted()&&(v.native_author_verified()||v.native_committer_verified()))){
         offline(tr("直接身份观察响应不一致，请重新打开仓库。"));return;
@@ -6968,8 +7010,26 @@ void MainWindow::showLocalIdentityDraft(const gitdock::v1::IdentityLocalDraftRea
     const QStringList values={pairText,pairText,signing,tr("未知（未读取）")};
     const QStringList checks={checked(v.native_author_verified()),checked(v.native_committer_verified()),tr("直接 commit.gpgsign，不推断有效签名"),tr("不读取全局、系统、包含或环境")};
     for(int i=0;i<4;++i){const QStringList row={names[i],values[i],checks[i]};for(int j=0;j<3;++j){auto *item=new QTableWidgetItem(row[j]);item->setToolTip(row[j].toHtmlEscaped());table->setItem(i,j,item);}}
-    right->addWidget(table,1);right->addWidget(label(tr("直接姓名 %1 条，邮箱 %2 条，外部配置引用 %3 条未展开。原生校验只使用明确的同一直接本地身份对和独立私有仓库。").arg(v.name_count()).arg(v.email_count()).arg(v.include_count()),"info"));
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->verticalHeader()->hide();
+    table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Interactive);table->setColumnWidth(2,155);
+    right->addWidget(table,1);
+    // An independent source-layer field is useful even if its paired field
+    // is missing/ambiguous. These are immutable observed values, not the
+    // editable draft, and not the effective author or committer.
+    auto *originals=new QFormLayout;
+    auto observedField=[&](const char *object,int state,const std::string &value,const QString &title){
+        auto *field=new QLineEdit;field->setObjectName(object);field->setReadOnly(true);field->setAccessibleName(title);field->setText(state==DIRECT_IDENTITY_VALID?qs(value):QString());field->setPlaceholderText(fieldState(state));field->setToolTip(fieldState(state));originals->addRow(title,field);return field;
+    };
+    auto *observedName=observedField("identityObservedName",v.name_state(),v.local_name(),tr("原始直接姓名"));
+    auto *observedEmail=observedField("identityObservedEmail",v.email_state(),v.local_email(),tr("原始直接邮箱"));
+    right->addLayout(originals);
+    auto *copied=new QHBoxLayout;auto *copyName=button(tr("复制原始姓名"));copyName->setObjectName("identityCopyObservedName");copyName->setEnabled(v.name_state()==DIRECT_IDENTITY_VALID);
+    auto *copyEmail=button(tr("复制原始邮箱"));copyEmail->setObjectName("identityCopyObservedEmail");copyEmail->setEnabled(v.email_state()==DIRECT_IDENTITY_VALID);copied->addWidget(copyName);copied->addWidget(copyEmail);right->addLayout(copied);
+    connect(copyName,&QPushButton::clicked,&d,[&,observedName]{if(v.name_state()==DIRECT_IDENTITY_VALID&&observedName->text()==qs(v.local_name()))QApplication::clipboard()->setText(qs(v.local_name()));});
+    connect(copyEmail,&QPushButton::clicked,&d,[&,observedEmail]{if(v.email_state()==DIRECT_IDENTITY_VALID&&observedEmail->text()==qs(v.local_email()))QApplication::clipboard()->setText(qs(v.local_email()));});
+    auto *scopeEvidence=label(tr("直接姓名 %1 条，邮箱 %2 条，外部配置引用 %3 条未展开。原生校验只使用明确的同一直接本地身份对和独立私有仓库。").arg(v.name_count()).arg(v.email_count()).arg(v.include_count()),"info");scopeEvidence->setObjectName("identityObservedScopeEvidence");right->addWidget(scopeEvidence);
     split->addWidget(preview);split->setSizes({390,650});split->setStretchFactor(0,2);split->setStretchFactor(1,3);l->addWidget(split,1);
+    auto *persist=label(tr("保存未开放：未执行任何字段写入，无成功或部分保存结果。"),"info");persist->setObjectName("identityDraftPersistence");l->addWidget(persist);
     auto *actions=new QHBoxLayout;l->addLayout(actions);actions->addStretch();auto *cancel=button(tr("取消草稿并返回"));cancel->setObjectName("identityDraftCancel");actions->addWidget(cancel);auto *save=blocked(tr("保存身份（未开放）"));save->setObjectName("identityDraftSaveBlocked");actions->addWidget(save);
     const auto update=[&]{
         const auto currentName=name->text(),currentEmail=email->text();

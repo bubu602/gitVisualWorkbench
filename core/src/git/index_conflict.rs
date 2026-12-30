@@ -59,10 +59,11 @@ impl Git{
             }
             sides.push(result);
         }
-        can_edit&=present;
+        // Delete/modify is a whole-path choice, not a textual draft.
+        can_edit&=present&&sides[1].status=="text"&&sides[2].status=="text";
         let mut candidate_oid=String::new();
         if q.check_draft{
-            if !can_edit||q.draft.contains(&0)||std::str::from_utf8(&q.draft).is_err()||q.draft.split(|b|*b==b'\n').any(marker){return Err(failure(ErrorCode::Unsupported,"候选需为无冲突标记的普通文本；不支持二进制或类型冲突草稿"));}
+            if !can_edit||q.draft.contains(&0)||std::str::from_utf8(&q.draft).is_err()||q.draft.split(|b|*b==b'\n').any(marker){return Err(failure(ErrorCode::Unsupported,"候选需为无冲突标记的普通文本；不支持删除/修改、二进制或类型冲突草稿"));}
             let (code,raw)=self.run_input(Some(dir),&["hash-object".into(),"--stdin".into()],Some(q.draft.clone()),c.clone()).await?;
             if code!=Some(0){return Err(failed());}candidate_oid=line(&raw)?.into();if !is_oid(&candidate_oid,ctx.oid_len){return Err(failed());}
         }
@@ -103,11 +104,11 @@ fn binary_metadata(ctx:&Context,reader:&crate::worktree_capture::Reader,c:&Cance
     }
     Ok(result)
 }
-fn binding(ctx:&Context,identity:[(u64,u64);3],snapshot:&str,path:&[u8],seq:&str,meta:&[crate::worktree_capture::Observation],sides:&[crate::pb::BinaryConflictSide])->Vec<u8>{
-    let mut h=Sha256::new();h.update(b"gitdock/binary-conflict-preview/v1");
+fn binding(ctx:&Context,identity:[(u64,u64);3],snapshot:&str,index_identity:&str,path:&[u8],seq:&str,meta:&[crate::worktree_capture::Observation],sides:&[crate::pb::BinaryConflictSide])->Vec<u8>{
+    let mut h=Sha256::new();h.update(b"gitdock/binary-conflict-preview/v2");
     fn add(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_be_bytes());h.update(b);}
     for(a,b)in identity{h.update(a.to_be_bytes());h.update(b.to_be_bytes());}
-    for b in [ctx.repo.tree_id.as_bytes(),ctx.repo.head_oid.as_bytes(),snapshot.as_bytes(),path,seq.as_bytes()]{add(&mut h,b);}
+    for b in [ctx.repo.tree_id.as_bytes(),ctx.repo.head_oid.as_bytes(),snapshot.as_bytes(),index_identity.as_bytes(),path,seq.as_bytes()]{add(&mut h,b);}
     for v in meta{match metadata_bytes(v){Some(b)=>{h.update([1]);add(&mut h,b)},None=>h.update([0])}}
     for v in sides{h.update(v.stage.to_be_bytes());h.update(v.mode.to_be_bytes());h.update(v.byte_length.to_be_bytes());add(&mut h,v.oid.as_bytes());add(&mut h,&v.sha256);add(&mut h,v.status.as_bytes());}
     h.finalize().to_vec()
@@ -141,8 +142,9 @@ impl Git{
         let view=Box::pin(self.maintenance_copy(ctx,&q.tree_id,&objects,&c)).await?;
         Self::staged_lock_free(ctx)?;
         let src=PathBuf::from(&ctx.repo.git_dir);let dst=view.path().join("index");let worker=c.clone();
-        let digest=tokio::task::spawn_blocking(move||staged_index::capture(&src,Some(&dst),&worker)).await.map_err(|_|failed())??;
-        if digest.is_none()||digest_label(digest)!=q.snapshot_id{return Err(binary_stale());}
+        let physical=tokio::task::spawn_blocking(move||staged_index::capture_physical(&src,Some(&dst),&worker)).await.map_err(|_|failed())??.ok_or_else(binary_stale)?;
+        let digest=Some(physical.digest);
+        if digest_label(digest)!=q.snapshot_id{return Err(binary_stale());}
         let dir=view.path();
         let before=Box::pin(self.index_rows(dir,ctx.oid_len,&c)).await?;
         if let Some(keys)=attribute_keys{
@@ -191,7 +193,7 @@ impl Git{
                 output.push(item);
             }
         }
-        let expected=binding(ctx,identity,&q.snapshot_id,&q.path_key,&seq,&meta,&sides);
+        let expected=binding(ctx,identity,&q.snapshot_id,&physical.identity_token(),&q.path_key,&seq,&meta,&sides);
         if choice!=C::BinaryConflictObserve&&q.expected_binding!=expected{return Err(binary_stale());}
         let mut result=BinaryConflictPreview{query:Some(q.clone()),binding:expected,sequence:seq.clone(),head_oid:ctx.repo.head_oid.clone(),sides,
             before_conflicts:before_count,after_conflicts:before_count,display_path:row.display_path.clone(),..Default::default()};
@@ -248,6 +250,7 @@ impl Git{
             super::maintenance::snapshot(ctx,&q.tree_id,&c,None)?!=objects{return Err(binary_stale());}
         Box::pin(self.private_index_recheck(ctx,&q.tree_id,&config,true,digest,&c)).await?;
         if binary_metadata(ctx,&reader,&c)?!=meta||sequence(ctx)?!=seq||repository_identity(&ctx.repo)?!=identity{return Err(binary_stale());}
+        if Box::pin(self.physical_index_preview(ctx,&c)).await?.as_ref()!=Some(&physical){return Err(binary_stale());}
         if *c.borrow(){return Err(canceled());}
         result.source_index_head_rechecked=true;result.execution_allowed=false;Ok(result)
     }

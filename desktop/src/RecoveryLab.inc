@@ -76,7 +76,7 @@ void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPrev
         v.before_conflicts()==0||v.before_conflicts()>512||v.after_conflicts()>v.before_conflicts()||
         (choice!=BINARY_CONFLICT_OBSERVE&&choice!=BINARY_CONFLICT_STAGE2&&choice!=BINARY_CONFLICT_STAGE3&&choice!=BINARY_CONFLICT_DELETE)){bad();return;}
     QDialog dlg(this);dlg.resize(1030,560);dlg.setWindowTitle(tr("整份二进制 / 冲突版本 · 私有复核"));
-    auto *l=column(&dlg);auto *title=label(tr("文件：%1\n检测现场：%2；固定 HEAD：%3\n阶段 2 / 3 为原始 Git 来源，变基中目标 / 重放。").arg(qs(v.display_path()),v.sequence().empty()?tr("未检测到序列"):qs(v.sequence()),qs(v.head_oid())));title->setTextFormat(Qt::PlainText);l->addWidget(title);
+    auto *l=column(&dlg);auto *title=label(tr("文件：%1\n检测现场：%2；固定 HEAD：%3\n阶段 2 / 3 为原始 Git 来源；合并中我方 / 对方，变基中目标 / 重放。").arg(qs(v.display_path()),v.sequence().empty()?tr("未检测到序列"):qs(v.sequence()),qs(v.head_oid())));title->setTextFormat(Qt::PlainText);l->addWidget(title);
     auto *table=new QTableWidget(3,6);table->setObjectName("binaryConflictStages");table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setHorizontalHeaderLabels({tr("阶段"),tr("模式"),tr("对象"),tr("字节"),tr("原始摘要 SHA-256"),tr("状态")});table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);table->horizontalHeader()->setSectionResizeMode(4,QHeaderView::Stretch);l->addWidget(table);
     auto verified=[](const BinaryConflictSide &s){return s.status()=="verified_binary"||s.status()=="verified_whole";};
@@ -91,16 +91,16 @@ void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPrev
         if(s.stage()!=uint(i+1)||(missing&&(!s.oid().empty()||s.mode()!=0||s.byte_length()!=0))||(!missing&&!validOid(s.oid()))||
             (good&&(s.sha256().size()!=32||s.byte_length()>4u*1024u*1024u||(s.mode()!=0100644&&s.mode()!=0100755)))||(!good&&!s.sha256().empty())||(!missing&&!good&&s.status()!="unsupported_type"&&s.status()!="over_limit")){bad();return;}
         const auto digest=QByteArray(s.sha256().data(),qsizetype(s.sha256().size())).toHex();
-        const QString state=missing?tr("缺失（非空文件）"):s.status()=="verified_binary"?tr("整份二进制已核验"):s.status()=="verified_whole"?tr("整份对象已核验"):s.status()=="over_limit"?tr("超限，不读取内容"):tr("类型不支持");
+        const QString state=missing?tr("缺失（不是空文件）"):s.status()=="verified_binary"?tr("整份二进制已核验"):s.status()=="verified_whole"?tr("整份对象已核验"):s.status()=="over_limit"?tr("超限，不读取内容"):tr("类型不支持");
         const QStringList cols{QString::number(s.stage()),QString::number(s.mode(),8),qs(s.oid()),QString::number(qulonglong(s.byte_length())),QString::fromLatin1(digest),state};
         for(int j=0;j<cols.size();++j){auto *cell=new QTableWidgetItem(cols[j]);cell->setToolTip(cell->text());
             if((j==2&&!missing&&validOid(s.oid()))||(j==4&&good&&digest.size()==64))cell->setData(Qt::UserRole,cell->text());
             table->setItem(i,j,cell);
         }
-        if(good&&i==1)pick->addItem(tr("整份 Stage 2（目标 / 我方）"),BINARY_CONFLICT_STAGE2);
-        if(good&&i==2)pick->addItem(tr("整份 Stage 3（重放 / 对方）"),BINARY_CONFLICT_STAGE3);
+        if(good&&i==1)pick->addItem(v.sides(2).status()=="missing"?tr("保留存在的整份 Stage 2"):v.sequence()=="merge"?tr("整份 Stage 2（我方）"):tr("整份 Stage 2（目标 / 原始阶段）"),BINARY_CONFLICT_STAGE2);
+        if(good&&i==2)pick->addItem(v.sides(1).status()=="missing"?tr("保留存在的整份 Stage 3"):v.sequence()=="merge"?tr("整份 Stage 3（对方）"):tr("整份 Stage 3（重放 / 原始阶段）"),BINARY_CONFLICT_STAGE3);
     }
-    pick->addItem(tr("删除该路径（仅私有候选）"),BINARY_CONFLICT_DELETE);
+    pick->addItem(tr("移除该路径（仅私有候选）"),BINARY_CONFLICT_DELETE);
     const bool proof=choice!=BINARY_CONFLICT_OBSERVE;
     if(proof){
         if(!v.candidate_verified()||!v.other_paths_unchanged()||v.before_conflicts()!=v.after_conflicts()+1||
@@ -121,8 +121,15 @@ void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPrev
         selected->setObjectName("binaryConflictSelected");l->addWidget(selected);
     }
     l->addWidget(label(tr("不从预览重建二进制，不调用外部转换或合并工具。当前私有复核不授予实际写入、任意目录导出或外部文件导入权限。")));
+    auto *selectionDetail=label(tr("请选择保留整份版本或明确移除；缺失阶段不可作为空文件选择。"));selectionDetail->setObjectName("binaryConflictChoiceDetail");selectionDetail->setTextFormat(Qt::PlainText);l->addWidget(selectionDetail);
+    if(proof)selectionDetail->setText(tr("当前为独立私有索引回执；工作文件和源索引均未写入。"));
     auto *run=button(tr("验证所选整份版本（仅私有）"),true);run->setObjectName("binaryConflictRun");run->setEnabled(false);pick->setEnabled(!proof);l->addWidget(run);bool requested=false;
-    connect(pick,qOverload<int>(&QComboBox::currentIndexChanged),&dlg,[&]{run->setEnabled(!proof&&pick->currentData().toInt()!=0);});
+    connect(pick,qOverload<int>(&QComboBox::currentIndexChanged),&dlg,[&]{
+        const auto selected=pick->currentData().toInt();run->setEnabled(!proof&&selected!=0);if(proof)return;
+        if(selected==BINARY_CONFLICT_DELETE)selectionDetail->setText(tr("移除：私有索引中不保留该路径的任何阶段；不删除实际工作文件。"));
+        else if(selected==BINARY_CONFLICT_STAGE2||selected==BINARY_CONFLICT_STAGE3){const auto &side=v.sides(selected-1);selectionDetail->setText(tr("保留 Stage %1 原样：%2 字节；对象 %3。不改写文本、不生成冲突标记。").arg(selected).arg(qulonglong(side.byte_length())).arg(qs(side.oid())));}
+        else selectionDetail->setText(tr("请选择保留整份版本或明确移除；缺失阶段不可作为空文件选择。"));
+    });
     connect(run,&QPushButton::clicked,&dlg,[&]{if(run->isEnabled()){requested=true;dlg.accept();}});
     bool returnProgress=false,reviewActual=false,reviewManual=false;
     if(proof&&!v.deletion()&&v.sequence()=="rebase"){

@@ -394,6 +394,12 @@ message LocalConfigOverview {
   bool name_nonempty = 4; bool email_nonempty = 5;
   uint32 signing_count = 6; uint32 signing_key_count = 7; uint32 signer_program_count = 8;
   uint32 hooks_path_count = 9; uint32 include_count = 10; uint32 worktree_config_count = 11;
+  // Direct diff.tool metadata only. A unique literal from the fixed display
+  // allowlist (meld, kdiff3, bcompare), never a command, path or effective tool.
+  uint32 direct_diff_tool_count = 12;
+  string direct_known_diff_tool = 13;
+  // Any direct difftool.*.cmd/path override; value and subsection withheld.
+  bool direct_diff_tool_override_present = 14;
 }
 message RemoteConfigRow {
   string display_name = 1;
@@ -921,11 +927,12 @@ message CommitFileContext {
   uint32 center_line = 5; uint32 total_lines = 6; repeated CommitSourceLine lines = 7;
 }
 // Immutable committed tree entries, never worktree paths. Directory is empty for root.
-message CommitTreeQuery { string tree_id = 1; string oid = 2; bytes directory = 3; uint32 offset = 4; }
+message CommitTreeQuery { string tree_id = 1; string oid = 2; bytes directory = 3; uint32 offset = 4; string expected_directory_oid = 5; }
 message CommitTreeEntry { bytes path_key = 1; string display_path = 2; string oid = 3; uint32 mode = 4; }
 message CommitTreePage {
   string tree_id = 1; string oid = 2; bytes directory = 3; string display_directory = 4;
   uint32 offset = 5; uint32 total = 6; repeated CommitTreeEntry entries = 7;
+  string directory_oid = 8; bool missing_directory = 9;
 }
 // GD061/062 fixed metadata-only preflight before choosing a line range.
 // expected_blob_oid is optional only for a selected commit-detail path whose

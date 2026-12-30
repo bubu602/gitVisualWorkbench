@@ -176,28 +176,63 @@ fn parse_blame(data:&[u8],oid_len:usize,start:u32,end:u32)->Result<Vec<CommitBla
 
 impl Git{
     pub async fn commit_tree(&self,ctx:&Context,q:&CommitTreeQuery,cancel:Cancel)->Result<CommitTreePage>{
-        if (!q.directory.is_empty()&&!valid_path(&q.directory))||q.offset as usize>=TREE_ENTRIES_MAX||q.offset as usize%TREE_PAGE!=0{return Err(invalid());}
+        if (!q.directory.is_empty()&&!valid_path(&q.directory))||q.offset as usize>=TREE_ENTRIES_MAX||q.offset as usize%TREE_PAGE!=0||
+            (!q.expected_directory_oid.is_empty()&&(q.directory.is_empty()||!is_oid(&q.expected_directory_oid,ctx.oid_len)||q.expected_directory_oid.bytes().all(|b|b==b'0')||!is_oid(&q.oid,ctx.oid_len)||q.oid.bytes().all(|b|b==b'0'))){return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"选定目录对象或仓库已变化，请重新选择");
+        if ctx.repo.tree_id!=q.tree_id{return Err(stale());}
+        let selected=!q.expected_directory_oid.is_empty();
+        let identity=if selected{
+            let identity=preview_context_identity(ctx)?;
+            if ctx.opened_identity!=Some(identity){return Err(stale());}
+            super::fixed_graph::graph_layout(ctx)?;Some(identity)
+        }else{None};
+        let cfg=if selected{Some(Box::pin(self.draft_config(ctx,&cancel)).await?)}else{None};
         self.check_context(ctx,&q.tree_id,&cancel).await?;
-        self.revision(ctx,&q.oid,&cancel).await?;
+        if !selected{self.revision(ctx,&q.oid,&cancel).await?;}
         let scratch=self.private_object_view(ctx,&cancel).await?;
+        if selected&&line(&self.query(scratch.path(),&["cat-file","-t",&q.oid],&cancel).await?)?!="commit"{return Err(unsupported());}
         let tree=if q.directory.is_empty(){q.oid.clone()}else{
             let args=["--literal-pathspecs","ls-tree","-z","--full-tree",&q.oid,"--"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
             let mut command=self.command(Some(scratch.path()),&args);command.arg(literal_os_path(&q.directory)?);
             let (code,raw)=self.run_child(command,None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
             if code!=Some(0){return Err(failed());}
+            if raw.is_empty()&&selected{return Err(stale());}
             let row=raw.strip_suffix(&[0]).ok_or_else(unsupported)?;
             if row.contains(&0){return Err(failed());}
             let (mode,oid,key)=tree_entry(row,ctx.oid_len)?;
             if key!=q.directory||mode!=0o040000{return Err(unsupported());}
+            if selected&&oid!=q.expected_directory_oid{return Err(stale());}
             oid
         };
-        let args=["ls-tree","-z","--full-tree",&tree,"--"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
-        let (code,raw)=self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
-        if code!=Some(0){return Err(failed());}
-        let (entries,total)=tree_page(&raw,&q.directory,ctx.oid_len,q.offset as usize)?;
+        // A selected tree may be referenced by its parent while the actual
+        // object is absent. Classify only Git's exact batch-check receipt,
+        // never infer absence from ls-tree failure or an empty row list.
+        let missing=if selected{
+            let (code,meta)=self.run_input(Some(scratch.path()),&["cat-file".into(),"--batch-check=%(objecttype) %(objectsize)".into()],Some(format!("{tree}\n").into_bytes()),cancel.clone()).await?;
+            if code!=Some(0){return Err(failed());}
+            let meta=line(&meta)?;
+            if meta==format!("{tree} missing"){true}else{
+                meta.strip_prefix("tree ").and_then(|v|v.parse::<u64>().ok()).ok_or_else(unsupported)?;
+                false
+            }
+        }else{false};
+        let (entries,total)=if missing{
+            if q.offset!=0{return Err(invalid());}
+            (vec![],0)
+        }else{
+            let args=["ls-tree","-z","--full-tree",&tree,"--"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+            let (code,raw)=self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+            if code!=Some(0){return Err(failed());}
+            tree_page(&raw,&q.directory,ctx.oid_len,q.offset as usize)?
+        };
         self.check_context(ctx,&q.tree_id,&cancel).await?;
+        if let Some(cfg)=cfg{cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+            if Some(preview_context_identity(ctx)?)!=identity{return Err(stale());}
+        }
+        if *cancel.borrow(){return Err(canceled());}
         Ok(CommitTreePage{tree_id:q.tree_id.clone(),oid:q.oid.clone(),directory:q.directory.clone(),
-            display_directory:if q.directory.is_empty(){"/".into()}else{path_display(&q.directory)},offset:q.offset,total,entries})
+            display_directory:if q.directory.is_empty(){"/".into()}else{path_display(&q.directory)},offset:q.offset,total,entries,
+            directory_oid:if q.directory.is_empty(){String::new()}else{tree},missing_directory:missing})
     }
     pub async fn commit_content_search(&self,ctx:&Context,q:&CommitContentSearchQuery,cancel:Cancel)->Result<CommitContentSearch>{
         if !q.path.is_empty()&&!valid_path(&q.path){return Err(invalid());}

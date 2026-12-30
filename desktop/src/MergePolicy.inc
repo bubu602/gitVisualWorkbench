@@ -39,10 +39,68 @@ void MainWindow::showMergeMessage(const gitdock::v1::MergeMessageQuery &q,const 
     mergeMessageTree_=qs(q.tree_id());mergeMessageLeft_=qs(q.left_oid());mergeMessageRight_=qs(q.right_oid());mergeMessageDraft_=edit->toPlainText();setStatus(tr("已更新专用合并说明草稿；未修改当前提交草稿，未执行合并或提交。"));
 }
 
-void MainWindow::showExternalToolPolicy(bool merge,const QString &context){
-    QDialog d(this);d.setWindowTitle(merge?tr("外部合并工具"):tr("外部差异工具"));auto *l=column(&d);l->addWidget(label(context));
-    auto *t=new QTableWidget(3,2,&d);t->setHorizontalHeaderLabels({tr("工具"),tr("PATH 可执行文件观察")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);const QStringList candidates={"meld","kdiff3","bcompare"};
-    for(int i=0;i<candidates.size();++i){t->setItem(i,0,new QTableWidgetItem(candidates[i]));t->setItem(i,1,new QTableWidgetItem(QStandardPaths::findExecutable(candidates[i]).isEmpty()?tr("未发现"):tr("可发现；未启动")));}l->addWidget(t);
+std::optional<gitdock::v1::PreviewObjectScope> MainWindow::externalDiffScope() const {
+    if(!hasRepo_||previewStaged_||pages_->currentWidget()!=previewPage_||previewPath_.isEmpty()||detailOid_.isEmpty())return {};
+    gitdock::v1::PreviewObjectScope scope;
+    if(previewSnapshot_.size()==64)scope.set_snapshot_id(previewSnapshot_);
+    else if(previewMetadataScope_&&previewMetadataScope_->snapshot_id().size()==64&&
+            previewMetadataScope_->path_key()==previewPath_.toStdString()&&
+            previewMetadataScope_->base_oid()==utf8(baseOid_)&&previewMetadataScope_->target_oid()==utf8(detailOid_))
+        scope.set_snapshot_id(previewMetadataScope_->snapshot_id());
+    else return {};
+    scope.set_base_oid(utf8(baseOid_));scope.set_target_oid(utf8(detailOid_));scope.set_path_key(previewPath_.toStdString());
+    return scope;
+}
+void MainWindow::queryExternalDiffConfig(){
+    if(active_)return;auto scope=externalDiffScope();if(!scope)return;
+    gitdock::v1::Request request;request.mutable_local_config()->set_tree_id(repo_.tree_id());
+    Job job{Kind::ExternalDiffConfig,std::move(request)};job.externalDiffScope=std::move(scope);queue(std::move(job));
+}
+void MainWindow::showExternalDiffConfig(const gitdock::v1::LocalConfigOverview &config,const gitdock::v1::PreviewObjectScope &scope){
+    const auto current=externalDiffScope();
+    if(active_||!current||current->SerializeAsString()!=scope.SerializeAsString()||config.tree_id()!=repo_.tree_id())return;
+    const auto &tool=config.direct_known_diff_tool();
+    if(!tool.empty()&&(config.direct_diff_tool_count()!=1||(tool!="meld"&&tool!="kdiff3"&&tool!="bcompare"))){
+        offline(tr("外部差异工具的直接配置观察不一致。"));return;
+    }
+    showExternalToolPolicy(false,tr("基准：%1\n目标：%2\n所选路径：%3").arg(baseOid_.isEmpty()?tr("空树"):baseOid_,detailOid_,visiblePath(QString::fromUtf8(previewPath_))),&config);
+}
+void MainWindow::showExternalToolPolicy(bool merge,const QString &context,const gitdock::v1::LocalConfigOverview *config){
+    QDialog d(this);d.resize(900,500);d.setObjectName(merge?"externalMergePolicyDialog":"externalDiffPolicyDialog");d.setWindowTitle(merge?tr("外部合并工具"):tr("外部差异工具"));auto *l=column(&d);
+    auto *scope=label(context);scope->setTextFormat(Qt::PlainText);scope->setObjectName("externalToolExactScope");l->addWidget(scope);
+    const auto generation=generation_;const auto tree=repo_.tree_id();const auto preview=merge?std::optional<gitdock::v1::PreviewObjectScope>{}:externalDiffScope();
+    auto *t=new QTableWidget(3,2,&d);t->setObjectName("externalToolRows");t->setHorizontalHeaderLabels({tr("工具"),tr("PATH 可执行文件观察")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setStretchLastSection(true);const QStringList candidates={"meld","kdiff3","bcompare"};
+    const auto configured=config?qs(config->direct_known_diff_tool()):QString();
+    bool configuredFound=false;
+    for(int i=0;i<candidates.size();++i){
+        const bool found=!QStandardPaths::findExecutable(candidates[i]).isEmpty();
+        if(candidates[i]==configured)configuredFound=found;
+        t->setItem(i,0,new QTableWidgetItem(candidates[i]));t->setItem(i,1,new QTableWidgetItem(found?tr("可发现；未启动"):tr("未发现")));
+        if(candidates[i]==configured)t->selectRow(i);
+    }
+    l->addWidget(t,1);
+    QString direct;
+    if(config){
+        if(config->direct_diff_tool_count()==0)direct=tr("本仓库未直接配置 diff.tool；有效工具未知。");
+        else if(configured.isEmpty())direct=tr("直接 diff.tool 不是唯一已知工具；不显示任意配置值，有效工具未知。");
+        else if(config->include_count()||config->worktree_config_count()||config->direct_diff_tool_override_present()){
+            direct=tr("直接 diff.tool：%1；存在包含、工作树配置或自定义命令／路径，实际工具未知，不解析或启动。").arg(configured);
+        }else{
+            direct=tr("直接 diff.tool：%1；%2。用户和系统配置未读取，不推断有效工具。").arg(configured,configuredFound?tr("应用 PATH 可发现，未启动"):tr("应用 PATH 未发现，请使用内置差异"));
+        }
+    }else direct=tr("未查询外部工具有效配置；仅观察固定 PATH 名称。");
+    auto *observed=label(direct,"info");observed->setTextFormat(Qt::PlainText);observed->setObjectName("externalToolConfiguredObservation");l->addWidget(observed);
     l->addWidget(label(tr("尚未独立授权外部程序，也没有经过验证的沙箱输入/输出闭环。不会启动程序、修改文件或仅凭进程退出标记冲突已解决。返回可继续使用内置只读预览。")));
-    auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *open=b->addButton(tr("启动外部工具（未授权）"),QDialogButtonBox::ActionRole);open->setEnabled(false);b->addButton(tr("返回内置预览"),QDialogButtonBox::AcceptRole);connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);d.exec();
+    auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *open=b->addButton(tr("启动外部工具（未授权）"),QDialogButtonBox::ActionRole);open->setObjectName("externalToolExecuteBlocked");open->setEnabled(false);
+    auto *fallback=b->addButton(tr("返回内置预览"),QDialogButtonBox::AcceptRole);fallback->setObjectName("externalToolBuiltinFallback");
+    b->button(QDialogButtonBox::Cancel)->setObjectName("externalToolCancel");b->button(QDialogButtonBox::Cancel)->setDefault(true);
+    connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);
+    const auto result=d.exec();
+    // The authorized built-in preview was never replaced or rebuilt. Return
+    // to its exact selected model; no stale scope is revived on page change.
+    if(!merge&&preview&&hasRepo_&&!active_&&repo_.tree_id()==tree&&generation_==generation){
+        const auto current=externalDiffScope();
+        if(current&&current->SerializeAsString()==preview->SerializeAsString())
+            setStatus(result==QDialog::Accepted?tr("已返回相同版本与路径的内置差异，未启动外部工具。"):tr("已取消外部工具确认，原差异选区保留，未启动外部工具。"));
+    }
 }

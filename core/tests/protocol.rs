@@ -537,7 +537,7 @@ fn pinned_commit_tree_paginates_navigates_and_never_follows_links_or_live_files(
         std::fs::write(dir.join("- folder [literal]/nested/中文.txt"),"live changes").unwrap();
         std::fs::write(dir.join("worktree-only.txt"),"not committed").unwrap();
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
-        let query=|key:&[u8],offset|Action::CommitTree(CommitTreeQuery{tree_id:repo.tree_id.clone(),oid:target.clone(),directory:key.to_vec(),offset});
+        let query=|key:&[u8],offset|Action::CommitTree(CommitTreeQuery{tree_id:repo.tree_id.clone(),oid:target.clone(),directory:key.to_vec(),offset,..Default::default()});
         let Reply::CommitTree(root)=c.call(query(b"",0)) else{panic!("root tree")};
         assert_eq!(root.entries.len(),100);assert!(root.total>105);assert_eq!(root.offset,0);
         assert!(root.entries.iter().any(|x|x.path_key==b"- folder [literal]"&&x.mode==0o040000));
@@ -564,6 +564,42 @@ fn pinned_commit_tree_paginates_navigates_and_never_follows_links_or_live_files(
         for path in [b"../outside".as_slice(),b"/root",b"bad\0path"]{assert!(matches!(c.call(query(path,0)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));}
         for offset in [1,10000,200]{assert!(matches!(c.call(query(b"",offset)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));}
         assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn commit_tree_gd009_selected_missing_directory_is_not_empty_both_formats(){
+    use gitdock_core::pb::CommitTreeQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("folder/exact.txt"),b"unique selected tree\n").unwrap();
+        std::fs::write(dir.join("other/different.txt"),b"other tree\n").unwrap();
+        git(dir,&["add","--","."]);git(dir,&["commit","-qm","selected tree fixture"]);
+        let tip=oid(dir);let native=|path:&str|String::from_utf8(git(dir,&["rev-parse",&format!("HEAD:{path}")])).unwrap().trim().to_owned();
+        let selected=native("folder");let other=native("other");assert_ne!(selected,other);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let query=|path:&[u8],expected:&str,offset|Action::CommitTree(CommitTreeQuery{tree_id:repo.tree_id.clone(),oid:tip.clone(),directory:path.to_vec(),offset,expected_directory_oid:expected.into()});
+        let Reply::CommitTree(parent)=c.call(query(b"","",0))else{panic!("root")};
+        assert!(parent.entries.iter().any(|e|e.path_key==b"folder"&&e.oid==selected&&e.mode==0o040000));
+        let Reply::CommitTree(present)=c.call(query(b"folder",&selected,0))else{panic!("selected present")};
+        assert_eq!(present.directory_oid,selected);assert!(!present.missing_directory);assert_eq!(present.total,1);
+        assert_eq!(present.entries[0].path_key,b"folder/exact.txt");
+        let loose=dir.join(".git/objects").join(&selected[..2]).join(&selected[2..]);
+        let retained=TempDir::new().unwrap();let retained_path=retained.path().join("tree");
+        let original=std::fs::read(&loose).unwrap();std::fs::rename(&loose,&retained_path).unwrap();
+        let before=snapshot(dir);
+        assert!(matches!(c.call(query(b"folder",&other,0)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(query(b"absent",&selected,0)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(query(b"",&selected,0)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        let Reply::CommitTree(missing)=c.call(query(b"folder",&selected,0))else{panic!("typed missing directory")};
+        assert_eq!(missing.tree_id,repo.tree_id);assert_eq!(missing.oid,tip);assert_eq!(missing.directory,b"folder");
+        assert_eq!(missing.directory_oid,selected);assert!(missing.missing_directory);assert!(missing.entries.is_empty());assert_eq!(missing.total,0);
+        assert!(matches!(c.call(query(b"folder",&selected,100)),Reply::Failure(_)));
+        let Reply::CommitTree(fresh)=c.call(query(b"other",&other,0))else{panic!("fresh directory selection")};
+        assert!(!fresh.missing_directory);assert_eq!(fresh.directory_oid,other);assert_eq!(fresh.entries[0].path_key,b"other/different.txt");
+        assert_unchanged(&before,dir);assert_eq!(std::fs::read(retained_path).unwrap(),original);c.close_cleanly();
     }
 }
 
@@ -1724,6 +1760,33 @@ fn direct_local_config_metadata_never_returns_values_or_expands_includes(){
         let before=snapshot(dir);
         assert!(matches!(c.call(Action::RemoteConfig(q())),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
         assert_eq!(snapshot(dir),before);c.close_cleanly();
+    }
+}
+
+#[test]
+fn direct_external_diff_tool_metadata_is_bounded_and_never_executes(){
+    use gitdock_core::pb::LocalConfigQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","base"]);
+        git(dir,&["config","diff.tool","meld"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let query=||Action::LocalConfig(LocalConfigQuery{tree_id:repo.tree_id.clone()});
+        let before=snapshot(dir);let Reply::LocalConfig(first)=c.call(query())else{panic!("direct tool")};
+        assert_eq!((first.direct_diff_tool_count,first.direct_known_diff_tool.as_str(),first.direct_diff_tool_override_present),(1,"meld",false));
+        assert_eq!(snapshot(dir),before);
+        // External fixture changes only direct records. The query must not
+        // execute, resolve, echo or treat an arbitrary command as a tool.
+        git(dir,&["config","difftool.meld.cmd","private-diff-command-canary"]);
+        git(dir,&["config","--add","diff.tool","private-diff-name-canary"]);
+        let before=snapshot(dir);let Reply::LocalConfig(ambiguous)=c.call(query())else{panic!("ambiguous tool")};
+        assert_eq!(ambiguous.direct_diff_tool_count,2);assert!(ambiguous.direct_known_diff_tool.is_empty()&&ambiguous.direct_diff_tool_override_present);
+        let encoded=ambiguous.encode_to_vec();assert!(!encoded.windows(b"private-diff".len()).any(|w|w==b"private-diff"));
+        assert_eq!(snapshot(dir),before);
+        git(dir,&["config","--unset-all","diff.tool"]);git(dir,&["config","diff.tool","private-diff-name-canary"]);
+        let before=snapshot(dir);let Reply::LocalConfig(unknown)=c.call(query())else{panic!("unknown tool")};
+        assert_eq!(unknown.direct_diff_tool_count,1);assert!(unknown.direct_known_diff_tool.is_empty()&&unknown.direct_diff_tool_override_present);
+        assert!(!unknown.encode_to_vec().windows(b"private-diff".len()).any(|w|w==b"private-diff"));assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
 }
 
@@ -2997,9 +3060,24 @@ fn explicit_selected_direct_identity_pair_and_separate_native_author_committer_b
         assert_eq!(v.native_observations[0].stdout_bytes,0);assert!(v.native_observations[1..].iter().all(|o|o.stdout_bytes>0));
         assert_unchanged(&before,dir);
         let Reply::IdentityLocalDraftRead(again)=c.call(q())else{panic!("fresh actual direct pair")};assert_eq!(again,v);assert_unchanged(&before,dir);
+        // This actual fixture include points to another identity. The
+        // selected direct source must not expand it, or report effective
+        // author/committer identity from the isolated native check.
+        let hidden=dir.join(".git").join("identity-external-fixture");
+        std::fs::write(&hidden,b"[user]\n name = Hidden Include Fixture\n email = hidden-include@example.invalid\n").unwrap();
+        git(dir,&["config","--local","--add","include.path","identity-external-fixture"]);
+        let include_before=snapshot(dir);
+        let Reply::IdentityLocalDraftRead(include)=c.call(q())else{panic!("actual direct selected identity with unexpanded include")};
+        assert_eq!(include.include_count,1);assert_eq!(include.local_name,v.local_name);assert_eq!(include.local_email,v.local_email);assert!(include.native_author_verified&&include.native_committer_verified&&!include.effective_available);
+        assert!(!include.encode_to_vec().windows(b"Hidden Include Fixture".len()).any(|bytes|bytes==b"Hidden Include Fixture"));
+        assert!(!include.encode_to_vec().windows(b"hidden-include@example.invalid".len()).any(|bytes|bytes==b"hidden-include@example.invalid"));
+        assert_unchanged(&include_before,dir);
+        git(dir,&["config","--local","--unset-all","include.path"]);
         git(dir,&["config","--local","--add","user.email","private-duplicate@example.invalid"]);
         let duplicate=snapshot(dir);let Reply::IdentityLocalDraftRead(ambiguous)=c.call(q())else{panic!("ambiguous actual direct email")};
         assert_eq!(ambiguous.email_state,DirectIdentityField::DirectIdentityAmbiguous as i32);assert_eq!(ambiguous.email_count,2);assert!(ambiguous.local_email.is_empty()&&!ambiguous.native_check_attempted&&!ambiguous.native_author_verified&&!ambiguous.native_committer_verified&&ambiguous.native_observations.is_empty());
+        assert_eq!(ambiguous.name_state,DirectIdentityField::DirectIdentityValid as i32);assert_eq!(ambiguous.local_name,"Fixture Original");assert!(!ambiguous.effective_available);
+        assert!(!ambiguous.encode_to_vec().windows(b"fixture-original@example.invalid".len()).any(|bytes|bytes==b"fixture-original@example.invalid"));
         assert!(!ambiguous.encode_to_vec().windows(b"private-duplicate@example.invalid".len()).any(|v|v==b"private-duplicate@example.invalid"));assert_unchanged(&duplicate,dir);
         git(dir,&["config","--local","--unset-all","user.email"]);
         let missing_before=snapshot(dir);let Reply::IdentityLocalDraftRead(missing)=c.call(q())else{panic!("actual missing email")};
