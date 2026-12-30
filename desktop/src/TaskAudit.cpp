@@ -406,6 +406,12 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                     r->state=Completed;verifiedFetchBytes_.insert(r->id,v.pack_bytes());
                 }
             }break;
+        case R::kStorageStaticInfo:
+            if(q.has_storage_static_info()){
+                const auto &v=q.storage_static_info();
+                if(sameTree(v.tree_id())&&v.verified()&&v.independent_ref_catalog_verified()&&v.source_snapshot_rechecked()&&v.peeled_refs()<=v.direct_refs()&&
+                   digest(QString::fromStdString(v.info_refs_sha256()))&&digest(QString::fromStdString(v.info_packs_sha256())))r->state=Completed;
+            }break;
         case R::kMaintenanceTask:
             if(q.has_maintenance_task()){
                 const auto &v=q.maintenance_task();

@@ -71,8 +71,12 @@ add_library(gitdock_ui STATIC
 # native build runners. Use a deterministic moderate Release optimization
 # for this one source; don't change model/core optimization or skip tests.
 if(MSVC)
-    set_property(SOURCE desktop/src/MainWindow.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:/O1>")
-    set_property(SOURCE desktop/tests/WorkspaceFlowTest.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:/Od>")
+    # CI60 Windows C1128: MainWindow.cpp exceeded the default COFF section
+    # limit. Keep extended object sections for both large typed UI TUs,
+    # including the flow fixture, in every configuration. This changes
+    # only the object format, not optimization, behavior or assertions.
+    set_property(SOURCE desktop/src/MainWindow.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj "$<$<CONFIG:Release>:/O1>")
+    set_property(SOURCE desktop/tests/WorkspaceFlowTest.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj "$<$<CONFIG:Release>:/Od>")
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_property(SOURCE desktop/src/MainWindow.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-O1>")
     set_property(SOURCE desktop/tests/WorkspaceFlowTest.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-O0>")

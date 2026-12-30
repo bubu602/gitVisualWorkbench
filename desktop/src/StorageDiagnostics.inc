@@ -9,12 +9,18 @@ void MainWindow::showStorageStaticInfo(const gitdock::v1::StorageStaticInfo &inf
     l->addWidget(label(tr("命令：git update-server-info（仅私有副本）")));
     l->addWidget(label(tr("不假设当前仓库已配置静态服务，不部署服务或修改源文件。")));l->addStretch();
     auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
-    auto *status=label(info.verified()?tr("私有元数据已生成并按映射验证；源仓库未更新。"):tr("模拟未通过，禁止依赖结果。"));
+    const bool verified=info.verified()&&info.independent_ref_catalog_verified()&&info.source_snapshot_rechecked();
+    auto *status=label(verified?tr("私有元数据已生成并按映射验证；独立原生引用目录与对象包清单一致；源仓库未更新。"):tr("模拟未通过，禁止依赖结果。"));
     status->setObjectName("storageStaticStatus");r->addWidget(status);
     auto *table=new QTableWidget(2,3);table->setObjectName("storageStaticRows");r->addWidget(table);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("文件"),tr("模拟条目"),tr("已读回 SHA-256")});table->horizontalHeader()->setStretchLastSection(true);
     table->setItem(0,0,new QTableWidgetItem("info/refs"));table->setItem(0,1,new QTableWidgetItem(QString::number(info.direct_refs())));table->setItem(0,2,new QTableWidgetItem(qs(info.info_refs_sha256())));
     table->setItem(1,0,new QTableWidgetItem("objects/info/packs"));table->setItem(1,1,new QTableWidgetItem(QString::number(info.packs())));table->setItem(1,2,new QTableWidgetItem(qs(info.info_packs_sha256())));
+    auto *exact=label(verified?tr("实际私有文件读回：直接引用 %1，剥离标签引用 %2；info/refs %3 字节，objects/info/packs %4 字节。私有副本已释放，不是源或已发布服务器元数据。")
+        .arg(info.direct_refs()).arg(info.peeled_refs()).arg(info.info_refs_bytes()).arg(info.info_packs_bytes()):tr("缺少完整验证证据，不能依赖摘要。"));
+    exact->setObjectName("storageStaticExactReadback");r->addWidget(exact);
+    for(int row=0;row<2;++row)if(auto *item=table->item(row,2))item->setToolTip(verified?item->text():tr("未核实"));
+    if(!verified)table->setEnabled(false);
     auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
 }
 namespace {

@@ -6,12 +6,12 @@ void MainWindow::openOrdinaryIgnoreCreate(){
     QDialog d(this);d.setWindowTitle(tr("创建共享 .gitignore · 真实未出生仓库"));d.resize(760,470);auto *l=column(&d,16);
     l->addWidget(label(tr("仅首次创建共享规则；选中真实根文件生成一条字面路径规则。已跟踪文件仍受跟踪，不自动暂存任何文件或删除跟踪。"),"info"));
     auto *path=new QLineEdit;path->setObjectName("ordinaryIgnoreLiteralPath");path->setReadOnly(true);l->addWidget(path);
-    auto *pick=button(tr("选择实际根文件"));l->addWidget(pick);auto *rule=new QPlainTextEdit;rule->setObjectName("ordinaryIgnoreExactRule");rule->setReadOnly(true);rule->setMaximumHeight(75);l->addWidget(rule);
+    auto *pick=button(tr("选择实际根文件"));pick->setObjectName("ordinaryIgnorePickFile");l->addWidget(pick);auto *rule=new QPlainTextEdit;rule->setObjectName("ordinaryIgnoreExactRule");rule->setReadOnly(true);rule->setMaximumHeight(75);l->addWidget(rule);
     auto *local=new QCheckBox(tr("本机排除规则（当前不支持）"));local->setEnabled(false);l->addWidget(local);
     auto *stage=new QCheckBox(tr("保存后暂存（须另行复核；此操作不暂存）"));stage->setObjectName("ordinaryIgnoreStageBlocked");stage->setEnabled(false);l->addWidget(stage);
     auto *retainHook=new QCheckBox(tr("仅保留精确已审计 commit-msg 钩子（不执行；拒绝任意其他钩子）"));retainHook->setObjectName("ordinaryIgnoreAuditedHookConsent");l->addWidget(retainHook);
     auto *vault=new QLineEdit;vault->setObjectName("ordinaryIgnoreVault");vault->setReadOnly(true);l->addWidget(vault);
-    auto *choose=button(tr("选择仓库外现有空 0700 私有备份目录"));l->addWidget(choose);
+    auto *choose=button(tr("选择仓库外现有空 0700 私有备份目录"));choose->setObjectName("ordinaryIgnorePickVault");l->addWidget(choose);
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *review=buttons->addButton(tr("备份并独立预演"),QDialogButtonBox::ActionRole);review->setObjectName("ordinaryIgnorePrepare");review->setEnabled(false);buttons->button(QDialogButtonBox::Cancel)->setDefault(true);l->addWidget(buttons);
     const auto valid=[&]{const auto name=path->text();return !name.isEmpty()&&!vault->text().isEmpty();};
     connect(pick,&QPushButton::clicked,&d,[&]{const auto selected=QFileDialog::getOpenFileName(&d,tr("选择仓库根目录内真实文件"),root);if(selected.isEmpty())return;const QFileInfo f(selected);const auto name=f.fileName();if(f.absolutePath()!=root||name.size()>80||name.startsWith('.')||name.startsWith('-')||!QRegularExpression("^[A-Za-z0-9._-]+$").match(name).hasMatch()||name.endsWith(".lock",Qt::CaseInsensitive))return;path->setText(name);rule->setPlainText("/"+name+"\n");review->setEnabled(valid());});
@@ -29,5 +29,5 @@ void MainWindow::showOrdinaryIgnoreCreatePlan(const gitdock::v1::OrdinaryIgnoreC
 }
 void MainWindow::showOrdinaryIgnoreCreateResult(const gitdock::v1::OrdinaryIgnoreCreateConfirm &q,const gitdock::v1::OrdinaryIgnoreCreateResult &v){
     const bool done=v.status()=="completed";if(!v.has_query()||v.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||(!done&&v.status()!="unknown")||v.confirmed_created()!=done||v.only_shared_rule_added()!=done||v.real_match_verified()!=done||(done&&!v.backup_retained())||(done?v.result_digest().size()!=32:!v.result_digest().empty())){offline(tr("规则创建结果不明；检查实际文件和备份，不要重复执行"));return;}
-    QMessageBox b(done?QMessageBox::Information:QMessageBox::Warning,tr("共享规则实际回读"),done?tr("已首次创建 .gitignore，实际 Git 命中核验通过。%1\n索引未变化，备份保留。").arg(v.selected_tracked()?tr("选中文件仍受跟踪。"):tr("选中文件已被规则忽略。")):tr("写入结果未知。检查实际文件及备份，不要自动重试。"),QMessageBox::Close,this);b.setTextFormat(Qt::PlainText);b.exec();if(done&&hasRepo_&&!active_&&q.tree_id()==repo_.tree_id())openTrusted(authorizedPath_);
+    QMessageBox b(done?QMessageBox::Information:QMessageBox::Warning,tr("共享规则实际回读"),done?tr("已首次创建 .gitignore，实际 Git 命中核验通过。%1\n索引未变化，备份保留。").arg(v.selected_tracked()?tr("选中文件仍受跟踪。"):tr("选中文件已被规则忽略。")):tr("写入结果未知。检查实际文件及备份，不要自动重试。"),QMessageBox::Close,this);b.setObjectName("ordinaryIgnoreActualResult");b.setTextFormat(Qt::PlainText);b.exec();if(done&&hasRepo_&&!active_&&q.tree_id()==repo_.tree_id())openTrusted(authorizedPath_);
 }

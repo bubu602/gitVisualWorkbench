@@ -12,7 +12,7 @@ fn commit_replay_explicit_base_and_direction_are_read_only() {
         git(root,&["add","unrelated"]);git(root,&["commit","-qm","different head"]);let head=oid(root);
         let mut c=Client::in_temp(cache.path());c.hello();
         let Reply::Repository(repo)=c.open(root,true) else{panic!("open")};
-        let q=CommitReplayQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),commit_oid:source.clone()};
+        let q=CommitReplayQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),commit_oid:source.clone(),..Default::default()};
         let before=snapshot(root);
         let Reply::CherryPickPreview(p)=c.call(Action::CherryPickPreview(q.clone())) else{panic!("pick")};
         assert_eq!(p.status,MergePreviewStatus::MergePreviewClean as i32);
@@ -26,7 +26,7 @@ fn commit_replay_explicit_base_and_direction_are_read_only() {
         git(root,&["switch","-q","source"]);
         assert!(matches!(c.call(Action::RevertPreview(q)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
         let Reply::Repository(repo)=c.open(root,true) else{panic!("reopen")};
-        let q=CommitReplayQuery{tree_id:repo.tree_id,head_oid:source.clone(),commit_oid:source.clone()};
+        let q=CommitReplayQuery{tree_id:repo.tree_id,head_oid:source.clone(),commit_oid:source.clone(),..Default::default()};
         let before=snapshot(root);
         let Reply::RevertPreview(p)=c.call(Action::RevertPreview(q.clone())) else{panic!("revert")};
         assert_eq!(p.status,MergePreviewStatus::MergePreviewClean as i32);assert_eq!(p.total,1);
@@ -35,7 +35,7 @@ fn commit_replay_explicit_base_and_direction_are_read_only() {
         git(root,&["switch","-q","main"]);std::fs::write(root.join("file"),"conflict\n").unwrap();
         git(root,&["commit","-qam","conflict"]);let head=oid(root);
         let Reply::Repository(repo)=c.open(root,true) else{panic!("reopen")};
-        let q=CommitReplayQuery{tree_id:repo.tree_id,head_oid:head,commit_oid:source};
+        let q=CommitReplayQuery{tree_id:repo.tree_id,head_oid:head,commit_oid:source,..Default::default()};
         let before=snapshot(root);
         for action in [Action::CherryPickPreview(q.clone()),Action::RevertPreview(q)]{
             let p=match c.call(action){Reply::CherryPickPreview(p)|Reply::RevertPreview(p)=>p,_=>panic!("conflict")};
@@ -54,13 +54,13 @@ fn commit_replay_rejects_merge_large_shallow_and_invalid_head(){
     git(root,&["merge","--no-ff","-qm","merge","side"]);let merge=oid(root);
     let mut c=Client::in_temp(cache.path());c.hello();
     let Reply::Repository(repo)=c.open(root,true) else{panic!("open")};
-    let q=CommitReplayQuery{tree_id:repo.tree_id,head_oid:merge.clone(),commit_oid:merge.clone()};
+    let q=CommitReplayQuery{tree_id:repo.tree_id,head_oid:merge.clone(),commit_oid:merge.clone(),..Default::default()};
     assert!(matches!(c.call(Action::RevertPreview(q.clone())),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
     let mut invalid=q;invalid.head_oid=base.clone();
     assert!(matches!(c.call(Action::RevertPreview(invalid)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
     std::fs::write(root.join("large"),vec![0u8;2*1024*1024+1]).unwrap();git(root,&["add","large"]);git(root,&["commit","-qm","large"]);let large=oid(root);
     let Reply::Repository(repo)=c.open(root,true) else{panic!("open")};
-    let q=CommitReplayQuery{tree_id:repo.tree_id,head_oid:large.clone(),commit_oid:large};
+    let q=CommitReplayQuery{tree_id:repo.tree_id,head_oid:large.clone(),commit_oid:large,..Default::default()};
     assert!(matches!(c.call(Action::CherryPickPreview(q.clone())),Reply::Failure(f) if f.code==ErrorCode::ResourceLimit as i32));
     std::fs::write(root.join(".git/shallow"),format!("{base}\n")).unwrap();
     let Reply::Repository(repo)=c.open(root,true) else{panic!("open shallow")};

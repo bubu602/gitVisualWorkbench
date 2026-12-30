@@ -105,6 +105,9 @@ message Request {
     ControlledImportPrepare controlled_import_prepare = 365;
     ControlledImportConfirm controlled_import_confirm = 366;
     ControlledImportRecheck controlled_import_recheck = 367;
+    OrdinaryReceiverImportPrepare ordinary_receiver_import_prepare = 665;
+    OrdinaryReceiverImportConfirm ordinary_receiver_import_confirm = 666;
+    OrdinaryReceiverImportRecheck ordinary_receiver_import_recheck = 667;
     OrdinaryLocalPublishPrepare ordinary_local_publish_prepare = 640;
     OrdinaryLocalPublishConfirm ordinary_local_publish_confirm = 641;
     OrdinaryLocalPublishRecheck ordinary_local_publish_recheck = 642;
@@ -549,6 +552,8 @@ message Response {
     OrdinaryRestoreStatus ordinary_restore_status = 348;
     ConnectionSecurity connection_security = 180;
     ControlledImportPublication controlled_import_publication = 368;
+    OrdinaryReceiverImportPlan ordinary_receiver_import_plan = 668;
+    OrdinaryReceiverImportObservation ordinary_receiver_import_observation = 669;
     OrdinaryLocalPublishPlan ordinary_local_publish_plan = 643;
     OrdinaryLocalPublishObservation ordinary_local_publish_observation = 644;
     OrdinaryTrackingPublication ordinary_tracking_publication = 338;
@@ -1294,11 +1299,18 @@ message PatchIdentity { string tree_id = 1; string oid = 2; string parent_oid = 
 message PatchEquivalence { PatchIdentity left = 1; PatchIdentity right = 2; bool equivalent = 3; }
 
 // Direction-specific one-commit simulation only, never a replay operation.
-message CommitReplayQuery { string tree_id = 1; string head_oid = 2; string commit_oid = 3; }
+message CommitReplayQuery { string tree_id = 1; string head_oid = 2; string commit_oid = 3;
+  // All three fields are required together for explicit merge revert only.
+  uint32 mainline_index = 4; string mainline_parent_oid = 5; bool explicitly_selected_mainline = 6;
+}
+message MergeRevertConflictStage { bytes path_key = 1; uint32 stage = 2; uint32 mode = 3; string oid = 4; }
 message CommitReplayPreview {
   string tree_id = 1; string head_oid = 2; string commit_oid = 3; string parent_oid = 4;
   MergePreviewStatus status = 5; uint32 total = 6;
   repeated MergePreviewEntry entries = 7; bool truncated = 8;
+  // Ephemeral private candidate only, no execution receipt or publication.
+  uint32 mainline_index = 9; string candidate_tree_oid = 10; string private_commit_oid = 11;
+  repeated MergeRevertConflictStage conflict_stages = 12; bool native_private_verified = 13;
 }
 
 // Draft only: no signing, ref creation, write ticket or remote operation.
@@ -1673,6 +1685,8 @@ message StorageUnpackResult {
 message StorageStaticInfo {
   string tree_id = 1; bool verified = 2; uint32 direct_refs = 3; uint32 packs = 4;
   string info_refs_sha256 = 5; string info_packs_sha256 = 6;
+  uint32 peeled_refs = 7; uint64 info_refs_bytes = 8; uint64 info_packs_bytes = 9;
+  bool independent_ref_catalog_verified = 10; bool source_snapshot_rechecked = 11;
 }
 enum StorageComponentKind {
   STORAGE_COMPONENT_KIND_UNSPECIFIED = 0; STORAGE_COMPONENT_KIND_FETCH_PACK = 1;
@@ -2327,6 +2341,12 @@ message OrdinaryUntrackStatus { string tree_id = 1; bytes plan_id = 2; OrdinaryU
 // Narrow selected ordinary source; user separately approves enrolled local vault.
 // Strictly ref-only create on an already enrolled generated local receiver.
 // Candidate closure must already exist there; no ordinary object import/push.
+// Receiver object material only. No reference publication is represented here.
+message OrdinaryReceiverImportPrepare { string tree_id = 1; string remote_name = 2; bool explicitly_review = 3; bool explicitly_approve_vault = 4; }
+message OrdinaryReceiverImportConfirm { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes plan_id = 4; bytes receipt_digest = 5; bytes challenge = 6; bool explicitly_confirmed = 7; }
+message OrdinaryReceiverImportRecheck { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes plan_id = 4; }
+message OrdinaryReceiverImportPlan { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes plan_id = 4; bytes receipt_digest = 5; bytes challenge = 6; string candidate_oid = 7; string pack_filename = 8; string index_filename = 9; uint64 pack_bytes = 10; uint64 index_bytes = 11; bool actual_candidate_missing = 12; bool durable_material_and_absence_verified = 13; bool receiver_main_absent = 14; bool source_index_verified = 15; }
+message OrdinaryReceiverImportObservation { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes plan_id = 4; string candidate_oid = 5; string pack_filename = 6; string index_filename = 7; int64 task_id = 8; int64 sequence = 9; bool pack_present_verified = 10; bool index_present_verified = 11; bool foreign_material_observed = 12; bool receiver_remaining_catalog_verified = 13; bool receiver_closure_verified = 14; bool receiver_main_absent = 15; bool source_verified = 16; bool completed = 17; bool unknown = 18; bool source_write_performed = 19; bool network_used = 20; bool reference_written = 21; bool replay_performed = 22; }
 message OrdinaryLocalPublishPrepare { string tree_id = 1; string remote_name = 2; bool explicitly_review = 3; bool explicitly_approve_vault = 4; }
 message OrdinaryLocalPublishConfirm { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes plan_id = 4; bytes receipt_digest = 5; bytes challenge = 6; bool explicitly_confirmed = 7; }
 message OrdinaryLocalPublishRecheck { string tree_id = 1; string remote_name = 2; string workspace_id = 3; bytes plan_id = 4; }

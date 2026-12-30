@@ -1,8 +1,9 @@
 // FLOW-11 partial: all source writes below are explicit test-fixture Git
 // commands. GitDock only observes or constructs an isolated candidate. In
-// particular, a merge revert requires mainline selection, which the current
-// ordinary replay endpoint cannot accept and therefore must refuse.
+// particular, ambiguous merge revert remains refused. Explicit selection
+// only permits an independent private candidate on the pinned Linux path.
 use super::*;
+use sha2::Digest;
 use gitdock_core::pb::{
     CommitReplayQuery, CommitReviewQuery, CommitReviewIssueKind, IndexConflictQuery,
     IndexInspectQuery, MergePreviewQuery, MergePreviewStatus, MergeStrategyQuery,
@@ -121,8 +122,27 @@ fn flow11_real_merge_candidate_review_and_published_merge_revert_boundary_both_f
         }))else{panic!("review exact merge parent")};
         assert_eq!(detail.revision.unwrap().parents,vec![target.clone(),source.clone()]);
         assert_eq!(detail.base_oid,target);
-        let replay=CommitReplayQuery{tree_id:r.tree_id.clone(),head_oid:merge.clone(),commit_oid:merge.clone()};
-        assert!(matches!(c.call(Action::RevertPreview(replay)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        let replay=CommitReplayQuery{tree_id:r.tree_id.clone(),head_oid:merge.clone(),commit_oid:merge.clone(),..Default::default()};
+        assert!(matches!(c.call(Action::RevertPreview(replay.clone())),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        let explicit=|index:u32,parent:&str|CommitReplayQuery{mainline_index:index,mainline_parent_oid:parent.into(),explicitly_selected_mainline:true,..replay.clone()};
+        assert!(matches!(c.call(Action::CherryPickPreview(explicit(1,&target))),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::RevertPreview(CommitReplayQuery{explicitly_selected_mainline:false,..explicit(1,&target)})),Reply::Failure(_)));
+        let pinned=cfg!(target_os="linux")&&option_env!("GITDOCK_OWNED_GIT_SHA256")==Some(format!("{:x}",sha2::Sha256::digest(std::fs::read(executable()).unwrap())).as_str());
+        if cfg!(target_os="linux")&&!pinned{assert!(std::env::var_os("GITDOCK_REQUIRE_PINNED_OWNED_TEST").is_none());}
+        if pinned{
+            assert!(matches!(c.call(Action::RevertPreview(explicit(1,&source))),Reply::Failure(_)));
+            for (index,parent) in [(1,&target),(2,&source)]{
+                let result=c.call(Action::RevertPreview(explicit(index,parent)));
+                let Reply::RevertPreview(v)=result else{panic!("explicit native private mainline {index}: {result:?}")};
+                assert!(v.native_private_verified);assert_eq!(v.status,MergePreviewStatus::MergePreviewClean as i32);
+                assert_eq!(v.mainline_index,index);assert_eq!(&v.parent_oid,parent);
+                assert_eq!(v.candidate_tree_oid,resolve(dir,&format!("{parent}^{{tree}}")));
+                assert!(!v.private_commit_oid.is_empty());assert!(v.conflict_stages.is_empty());
+                assert!(!dir.join(".git/objects").join(&v.private_commit_oid[..2]).join(&v.private_commit_oid[2..]).exists());
+                assert_unchanged(&before,dir);assert_unchanged(&remote_before,published);
+            }
+        }else{assert!(matches!(c.call(Action::RevertPreview(explicit(1,&target))),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));}
+
         assert!(matches!(c.call(Action::UndoPreflight(UndoPreflightQuery{
             tree_id:r.tree_id,kind:UndoSourceKind::Commit as i32,head_oid:merge.clone(),commit_oid:merge.clone(),expected_digest:String::new()
         })),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
@@ -144,6 +164,22 @@ fn flow11_real_merge_candidate_review_and_published_merge_revert_boundary_both_f
         git(dir,&["switch","-qc","revert-conflict",&merge]);
         std::fs::write(dir.join("focus.txt"),b"later divergent edit\n").unwrap();
         git(dir,&["commit","-qam","later"]);let later=oid(dir);
+
+        if pinned{
+            let Reply::Repository(r)=c.open(dir,true)else{panic!("open later source")};
+            let before=snapshot(dir);
+            let query=CommitReplayQuery{tree_id:r.tree_id,head_oid:later.clone(),commit_oid:merge.clone(),mainline_index:1,mainline_parent_oid:target.clone(),explicitly_selected_mainline:true};
+            let result=c.call(Action::RevertPreview(query.clone()));
+            let Reply::RevertPreview(v)=result else{panic!("private mainline conflict: {result:?}")};
+            assert!(v.native_private_verified);assert_eq!(v.status,MergePreviewStatus::MergePreviewConflict as i32);
+            assert!(v.candidate_tree_oid.is_empty()&&v.private_commit_oid.is_empty());assert_eq!(v.conflict_stages.len(),3);
+            for (i,commit) in [&merge,&later,&target].iter().enumerate(){
+                assert_eq!(v.conflict_stages[i].stage,(i+1)as u32);assert_eq!(v.conflict_stages[i].path_key,b"focus.txt");
+                assert_eq!(v.conflict_stages[i].oid,resolve(dir,&format!("{commit}:focus.txt")));
+            }
+            assert_unchanged(&before,dir);assert_unchanged(&remote_before,published);
+            assert!(matches!(c.call(Action::RevertPreview(CommitReplayQuery{head_oid:merge.clone(),..query})),Reply::Failure(_)));
+        }
         native_failure(dir,&["revert","--no-edit","-m","1",&merge]);
         assert_eq!(resolve(dir,"REVERT_HEAD"),merge);assert_eq!(oid(dir),later);
         assert!(!dir.join(".git/MERGE_HEAD").exists());

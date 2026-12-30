@@ -358,7 +358,7 @@ fn storage_static_and_component_diagnostics_both_formats(){
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
         let before=snapshot(dir);
         let Reply::StorageStaticInfo(v)=c.call(Action::StorageStaticInfo(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()}))else{panic!("static info")};
-        assert!(v.verified&&v.direct_refs==3&&v.packs==1&&v.info_refs_sha256.len()==64&&v.info_packs_sha256.len()==64);assert_eq!(before,snapshot(dir));
+        assert!(v.verified&&v.independent_ref_catalog_verified&&v.source_snapshot_rechecked&&v.direct_refs==3&&v.peeled_refs==1&&v.packs==1&&v.info_refs_bytes>0&&v.info_packs_bytes>0&&v.info_refs_sha256.len()==64&&v.info_packs_sha256.len()==64);assert_eq!(before,snapshot(dir));
         let actual=Command::new(executable()).arg("--list-cmds=builtins,main").output().unwrap();assert!(actual.status.success());
         let text=String::from_utf8(actual.stdout).unwrap();
         for (kind,name) in [(K::FetchPack,"fetch-pack"),(K::SendPack,"send-pack"),(K::UploadPack,"upload-pack"),(K::ReceivePack,"receive-pack"),
@@ -368,6 +368,90 @@ fn storage_static_and_component_diagnostics_both_formats(){
         }
         assert!(matches!(c.call(Action::StorageCapability(StorageCapabilityQuery{tree_id:repo.tree_id.clone(),kind:99,listener_port:0})),Reply::Failure(_)));
         assert_eq!(before,snapshot(dir));
+    }
+}
+// The independent fixture creates its own bare repository from the exact
+// fixture object files. Real native update-server-info output bytes (not
+// core digests or synthetic row counts) are the oracle for both formats.
+#[test]
+fn gd147_private_metadata_matches_independent_native_catalog_both_formats(){
+    use sha2::{Digest,Sha256};
+    fn copy_catalog(src:&Path,dst:&Path){
+        std::fs::create_dir_all(dst).unwrap();
+        for item in std::fs::read_dir(src).unwrap(){
+            let item=item.unwrap();let typ=item.file_type().unwrap();
+            if typ.is_dir(){copy_catalog(&item.path(),&dst.join(item.file_name()));}
+            else{assert!(typ.is_file());std::fs::copy(item.path(),dst.join(item.file_name())).unwrap();}
+        }
+    }
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        std::fs::write(dir.join("f.txt"),b"first\n").unwrap();git(dir,&["add","f.txt"]);git(dir,&["commit","-qm","first"]);let first=oid(dir);
+        git(dir,&["branch","side",&first]);git(dir,&["tag","-a","fixture-tag","-m","annotated",&first]);
+        git(dir,&["tag","-a","nested-tag","-m","nested","fixture-tag"]);
+        std::fs::write(dir.join("f.txt"),b"second\n").unwrap();git(dir,&["commit","-qam","second"]);let head=oid(dir);
+        assert_ne!(first,head);git(dir,&["tag","lightweight",&head]);git(dir,&["symbolic-ref","refs/heads/symbolic","refs/heads/main"]);
+        git(dir,&["repack","-ad"]);git(dir,&["pack-refs","--all"]);
+        // Existing source server metadata and working state are not the
+        // generated product's output, and must survive byte-for-byte.
+        std::fs::write(dir.join(".git/info/refs"),b"source refs sentinel\n").unwrap();
+        std::fs::write(dir.join(".git/objects/info/packs"),b"source packs sentinel\n").unwrap();
+        std::fs::write(dir.join("f.txt"),b"staged\n").unwrap();git(dir,&["add","f.txt"]);std::fs::write(dir.join("f.txt"),b"working\n").unwrap();
+        let before=snapshot(dir);
+        let oracle=TempDir::new().unwrap();let target=oracle.path();
+        git(target,&["init","--bare","-q","--template=","--initial-branch=main",&format!("--object-format={fmt}")]);
+        for entry in std::fs::read_dir(dir.join(".git/objects")).unwrap(){
+            let entry=entry.unwrap();if entry.file_name()=="info"{continue;}assert!(entry.file_type().unwrap().is_dir());copy_catalog(&entry.path(),&target.join("objects").join(entry.file_name()));
+        }
+        // Independent native source enumeration: fixed surrogate ordering is
+        // based on sorted actual direct refs only. Never copy source names.
+        let raw=String::from_utf8(git(dir,&["for-each-ref","--sort=refname","--format=%(refname)%09%(objectname)%09%(symref)"])).unwrap();
+        let mut i=0usize;
+        for row in raw.lines(){
+            let cols=row.split('\t').collect::<Vec<_>>();assert_eq!(cols.len(),3);
+            if !cols[2].is_empty(){continue;}
+            git(target,&["update-ref",&format!("refs/gitdock-static/{i}"),cols[1]]);i+=1;
+        }
+        assert_eq!(i,5);
+        let native_catalog=String::from_utf8(git(target,&["show-ref","--dereference"])).unwrap();
+        let peeled=native_catalog.lines().filter(|l|l.ends_with("^{}")).collect::<Vec<_>>();
+        assert_eq!(peeled.len(),2);assert!(peeled.iter().all(|row|row.starts_with(&first)));
+        git(target,&["update-server-info"]);
+        let refs_bytes=std::fs::read(target.join("info/refs")).unwrap();
+        let pack_bytes=std::fs::read(target.join("objects/info/packs")).unwrap();
+        let pack_names=std::fs::read_dir(target.join("objects/pack")).unwrap().filter_map(|e|{
+            let name=e.unwrap().file_name().into_string().unwrap();name.ends_with(".pack").then_some(name)
+        }).collect::<Vec<_>>();
+        assert_eq!(pack_names.len(),1);
+        assert_eq!(String::from_utf8(pack_bytes.clone()).unwrap().lines().filter(|l|!l.is_empty()).collect::<Vec<_>>(),vec![format!("P {}",pack_names[0]).as_str()]);
+        assert_eq!(String::from_utf8(refs_bytes.clone()).unwrap().replace('\t'," "),native_catalog);
+        assert_unchanged(&before,dir);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open actual source")};
+        let query=||Action::StorageStaticInfo(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()});
+        let Reply::StorageStaticInfo(v)=c.call(query())else{panic!("actual GD147")};
+        assert!(v.verified&&v.independent_ref_catalog_verified&&v.source_snapshot_rechecked);
+        assert_eq!((v.direct_refs,v.peeled_refs,v.packs),(i as u32,2,1));
+        assert_eq!(v.info_refs_bytes,refs_bytes.len()as u64);assert_eq!(v.info_packs_bytes,pack_bytes.len()as u64);
+        assert_eq!(v.info_refs_sha256,format!("{:x}",Sha256::digest(&refs_bytes)));
+        assert_eq!(v.info_packs_sha256,format!("{:x}",Sha256::digest(&pack_bytes)));
+        assert_unchanged(&before,dir);
+        // Owned test-only foreign lock refuses metadata generation. Existing
+        // source lock and the two sentinel files stay exactly unchanged.
+        std::fs::write(dir.join(".git/index.lock"),b"foreign fixture lock").unwrap();
+        let locked=snapshot(dir);assert!(matches!(c.call(query()),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
+        assert_unchanged(&locked,dir);std::fs::remove_file(dir.join(".git/index.lock")).unwrap();assert_unchanged(&before,dir);
+        // An incomplete catalog is a hard failure, even when a previous
+        // successful metadata receipt remains in the user's history.
+        let pack=dir.join(".git/objects/pack");let idx=pack.join(pack_names[0].replace(".pack",".idx"));let parked=d.path().join("fixture-parked.idx");
+        std::fs::rename(&idx,&parked).unwrap();let incomplete=snapshot(dir);
+        assert!(matches!(c.call(query()),Reply::Failure(_)));assert_unchanged(&incomplete,dir);
+        std::fs::rename(&parked,&idx).unwrap();assert_unchanged(&before,dir);
+        let empty=workspace_fixture(fmt);let empty_before=snapshot(empty.path());
+        let Reply::Repository(other)=c.open(empty.path(),true)else{panic!("open unborn fixture")};
+        let Reply::StorageStaticInfo(z)=c.call(Action::StorageStaticInfo(MaintenanceSpaceQuery{tree_id:other.tree_id}))else{panic!("actual empty catalog")};
+        assert!(z.verified&&z.independent_ref_catalog_verified&&z.source_snapshot_rechecked);assert_eq!((z.direct_refs,z.peeled_refs,z.packs),(0,0,0));
+        assert_eq!(z.info_refs_bytes,0);assert_eq!(z.info_refs_sha256,format!("{:x}",Sha256::digest(b"")));assert_unchanged(&empty_before,empty.path());
+        c.close_cleanly();
     }
 }
 #[test]

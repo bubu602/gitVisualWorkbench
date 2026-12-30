@@ -146,6 +146,10 @@ impl Git {
     pub async fn commit_replay_preview(&self,ctx:&Context,q:&crate::pb::CommitReplayQuery,revert:bool,cancel:Cancel)
         ->Result<crate::pb::CommitReplayPreview>{
         if !is_oid(&q.head_oid,ctx.oid_len)||q.head_oid!=ctx.repo.head_oid||!is_oid(&q.commit_oid,ctx.oid_len){return Err(invalid());}
+        if q.mainline_index!=0||!q.mainline_parent_oid.is_empty()||q.explicitly_selected_mainline{
+            if !revert||!q.explicitly_selected_mainline||q.mainline_index==0||!is_oid(&q.mainline_parent_oid,ctx.oid_len){return Err(invalid());}
+            return Box::pin(self.explicit_mainline_revert(ctx,q,cancel)).await;
+        }
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         self.verify_staged_head(ctx,&cancel).await?;
         if ctx.repo.shallow{return Err(failure(ErrorCode::Unsupported,"浅克隆不支持单提交模拟"));}
@@ -184,7 +188,7 @@ impl Git {
         self.verify_staged_head(ctx,&cancel).await?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         Ok(crate::pb::CommitReplayPreview{tree_id:q.tree_id.clone(),head_oid:q.head_oid.clone(),commit_oid:q.commit_oid.clone(),parent_oid:parent.clone(),
-            status:status as i32,total:count,entries,truncated:count>DISPLAY_MAX as u32})
+            status:status as i32,total:count,entries,truncated:count>DISPLAY_MAX as u32,..Default::default()})
     }
 }
 

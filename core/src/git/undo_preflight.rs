@@ -46,7 +46,7 @@ impl Git{
                 self.verify_staged_head(ctx,&cancel).await?;
                 let observed=Box::pin(self.local_remote_contains(ctx,&q.commit_oid,&cancel)).await?;
                 result.local_remote_containing_count=observed.1;d.update(&observed.0);
-                let preview=Box::pin(self.commit_replay_preview(ctx,&CommitReplayQuery{tree_id:q.tree_id.clone(),head_oid:q.head_oid.clone(),commit_oid:q.commit_oid.clone()},true,cancel.clone())).await?;
+                let preview=Box::pin(self.commit_replay_preview(ctx,&CommitReplayQuery{tree_id:q.tree_id.clone(),head_oid:q.head_oid.clone(),commit_oid:q.commit_oid.clone(),..Default::default()},true,cancel.clone())).await?;
                 d.update(preview.encode_to_vec());
                 if observed!=Box::pin(self.local_remote_contains(ctx,&q.commit_oid,&cancel)).await?{
                     return Err(failure(ErrorCode::StaleContext,"本地远程跟踪引用已变化，旧撤销预检失效"));

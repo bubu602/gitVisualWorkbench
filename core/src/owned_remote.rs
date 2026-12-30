@@ -70,6 +70,12 @@ pub(crate) async fn publication_confirm(_:std::path::PathBuf,_:String,_:pb::Live
 #[cfg(not(target_os="linux"))]
 pub(crate) async fn publication_recheck(_:std::path::PathBuf,_:String,_:pb::LiveFetchPublishRecheck,_:Cancel)->Result<pb::LiveFetchPublication>{Err(denied())}
 #[cfg(not(target_os="linux"))]
+pub(crate) async fn ordinary_receiver_import_prepare(_:std::path::PathBuf,_:String,_:String,_:String,_:String,_:[u8;32],_:[u8;32],_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryReceiverImportPlan>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn ordinary_receiver_import_confirm(_:std::path::PathBuf,_:String,_:pb::OrdinaryReceiverImportConfirm,_:Cancel)->Result<pb::OrdinaryReceiverImportObservation>{Err(denied())}
+#[cfg(not(target_os="linux"))]
+pub(crate) async fn ordinary_receiver_import_recheck(_:std::path::PathBuf,_:String,_:pb::OrdinaryReceiverImportRecheck,_:Cancel)->Result<pb::OrdinaryReceiverImportObservation>{Err(denied())}
+#[cfg(not(target_os="linux"))]
 pub(crate) async fn ordinary_local_publish_prepare(_:std::path::PathBuf,_:String,_:String,_:String,_:String,_:[u8;32],_:[u8;32],_:Vec<u8>,_:Cancel)->Result<pb::OrdinaryLocalPublishPlan>{Err(denied())}
 #[cfg(not(target_os="linux"))]
 pub(crate) async fn ordinary_local_publish_confirm(_:std::path::PathBuf,_:String,_:pb::OrdinaryLocalPublishConfirm,_:Cancel)->Result<pb::OrdinaryLocalPublishObservation>{Err(denied())}
@@ -822,6 +828,7 @@ pub(crate) async fn publication_recheck(exe:PathBuf,source:String,q:pb::LiveFetc
 include!("ordinary_tracking.inc.rs");
 include!("controlled_import.inc.rs");
 include!("ordinary_local_publish.inc.rs");
+include!("ordinary_receiver_import.inc.rs");
 struct ConfigurationLock{path:PathBuf,id:(u64,u64),published:bool}
 impl Drop for ConfigurationLock{
     fn drop(&mut self){
@@ -1421,4 +1428,4 @@ mod tests{
 #[cfg(target_os="linux")]
 pub use linux::{Session,policy_probe};
 #[cfg(target_os="linux")]
-pub(crate) use linux::{ordinary_local_publish_prepare,ordinary_local_publish_confirm,ordinary_local_publish_recheck,LiveTarget,publication_prepare,publication_confirm,publication_recheck,ordinary_tracking_prepare,ordinary_tracking_confirm,ordinary_tracking_recheck,controlled_import_prepare,controlled_import_confirm,controlled_import_recheck};
+pub(crate) use linux::{ordinary_receiver_import_prepare,ordinary_receiver_import_confirm,ordinary_receiver_import_recheck,ordinary_local_publish_prepare,ordinary_local_publish_confirm,ordinary_local_publish_recheck,LiveTarget,publication_prepare,publication_confirm,publication_recheck,ordinary_tracking_prepare,ordinary_tracking_confirm,ordinary_tracking_recheck,controlled_import_prepare,controlled_import_confirm,controlled_import_recheck};

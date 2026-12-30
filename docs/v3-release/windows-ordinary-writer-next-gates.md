@@ -115,3 +115,27 @@ GITDOCK_WINDOWS_RUNTIME_LEASE_REPORT may name a new absolute report file.
 Linux validates explicit refusal/report nonoverwrite only. This diagnostic
 does not replace future loader-compatible runtime/alias/ACL proof and does
 not close any production blocker. No native execution yet.
+
+## Actual CI59 hardlink sharing blocker
+
+Windows native job 163057037975 (CI59) observed sharing violation 32 for
+original WRITE and DELETE opens and for alias WRITE, but the synthetic
+hardlink alias DELETE-capable open **succeeded** while the original
+FILE_SHARE_READ-only handle was held. This is a genuine namespace/trust
+closure blocker, not an acceptable alternative denial code. No deletion or
+unlink was issued: only handle open/close was attempted. Do not infer that
+either hardlink pathname is immutable from the observed shared file identity
+and denied WRITE. Actual alias rename/unlink semantics were not exercised,
+and the successful open is sufficient to refuse a production immutability
+claim without any destructive follow-up.
+
+Schema 2 records `alias_delete_open_accepted=true` separately from a numeric
+denial (null when accepted), and continues independent identity/byte/namespace
+readback of inert synthetic objects where possible. All five exact sharing
+violations are still mandatory: any successful open or other error keeps
+`primitive_observations_passed=false`, nonzero diagnostic/test result, and
+all production/loader/durability flags false. Reopening unchanged content
+does not convert incomplete exclusion into a pass. Use independently
+verified single-link protected full runtime, actual loader policy and
+durability evidence; never treat the four-link runner executable as trusted
+by a file lease alone. No native rerun yet for the more precise report.

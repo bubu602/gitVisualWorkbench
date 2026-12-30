@@ -2640,3 +2640,6 @@ mod flow05;
 #[cfg(target_os="linux")]
 #[path="protocol/flow03_auth_protection.rs"]
 mod flow03_auth_protection;
+
+#[path = "protocol/history_c_scope.rs"]
+mod history_c_scope;

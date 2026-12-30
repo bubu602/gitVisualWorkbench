@@ -59,6 +59,23 @@ mod listener_tests{
 ",9418,8),None);
     }
 }
+// Parse both native show-ref --dereference (space) and generated info/refs
+// (tab). Only exact surrogate names are legal; verify the complete peeled
+// name-to-object map, not merely the presence of a suffix on a known ref.
+fn static_ref_rows(raw:&[u8],separator:char,len:usize,refs:&BTreeMap<String,String>)
+    ->Result<(BTreeMap<String,String>,BTreeMap<String,String>)>{
+    let mut direct=BTreeMap::new();let mut peeled=BTreeMap::new();
+    if !raw.is_empty()&&!raw.ends_with(b"\n"){return Err(failed());}
+    for line in std::str::from_utf8(raw).map_err(|_|failed())?.lines(){
+        let (oid,name)=line.split_once(separator).ok_or_else(failed)?;
+        if !hex(oid,len)||oid.bytes().all(|b|b==b'0'){return Err(failed());}
+        if let Some(base)=name.strip_suffix("^{}"){
+            if !refs.contains_key(base)||peeled.insert(base.to_owned(),oid.to_owned()).is_some(){return Err(failed());}
+        }else if !refs.contains_key(name)||direct.insert(name.to_owned(),oid.to_owned()).is_some(){return Err(failed());}
+    }
+    if direct!=*refs{return Err(failure(ErrorCode::GitFailed,"私有引用目录与固定映射不一致"));}
+    Ok((direct,peeled))
+}
 impl Git{
     pub async fn storage_static_info(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<StorageStaticInfo>{
         let files=snapshot(ctx,&q.tree_id,&cancel,None)?;
@@ -81,6 +98,15 @@ impl Git{
             std::fs::write(path.join(&name),format!("{oid}\n")).map_err(|_|failed())?;
             refs.insert(name,oid.clone());
         }
+        // Obtain the actual native ref catalog, including recursive tag
+        // peeling, before generating the static metadata. An absent or
+        // inconsistent object is a failure; output is never read from source.
+        let show_args=vec!["show-ref".into(),"--dereference".into()];
+        let (catalog_code,catalog_raw)=Box::pin(self.run_status(Some(path),&show_args,cancel.clone())).await?;
+        if catalog_code!=Some(0)&&!(refs.is_empty()&&catalog_code==Some(1)&&catalog_raw.is_empty()){
+            return Err(failure(ErrorCode::GitFailed,"独立副本引用目录核验未通过"));
+        }
+        let catalog=static_ref_rows(&catalog_raw,' ',ctx.oid_len,&refs)?;
         let args=vec!["update-server-info".into()];
         let (code,_)=self.run_child(self.command(Some(path),&args),None,cancel.clone(),Duration::from_secs(15),true,Some(path),OUTPUT_LIMIT).await?;
         if code!=Some(0){return Err(failure(ErrorCode::GitFailed,"独立副本静态元数据模拟未完成"));}
@@ -88,23 +114,22 @@ impl Git{
         let objects=Dir::open_ambient_dir(path.join("objects/info"),ambient_authority()).map_err(|_|failed())?;
         let mut cap=OUTPUT_LIMIT as u64;
         let raw_refs=read_file(&info,"refs",&mut cap)?;let raw_packs=read_file(&objects,"packs",&mut cap)?;
-        let mut observed=BTreeMap::new();let mut peeled=BTreeSet::new();
-        for line in std::str::from_utf8(&raw_refs).map_err(|_|failed())?.lines(){
-            let (oid,name)=line.split_once('\t').ok_or_else(failed)?;
-            if !hex(oid,ctx.oid_len){return Err(failed());}
-            if let Some(base)=name.strip_suffix("^{}"){
-                if !refs.contains_key(base)||!peeled.insert(base){return Err(failed());}
-            }else if observed.insert(name.to_owned(),oid.to_owned()).is_some(){return Err(failed());}
+        let observed=static_ref_rows(&raw_refs,'\t',ctx.oid_len,&refs)?;
+        // Reread the native catalog independently after writing metadata.
+        // Both exact direct refs and recursive tag target identities must match.
+        let (after_code,after_raw)=Box::pin(self.run_status(Some(path),&show_args,cancel.clone())).await?;
+        if after_code!=catalog_code||static_ref_rows(&after_raw,' ',ctx.oid_len,&refs)?!=catalog||observed!=catalog{
+            return Err(failure(ErrorCode::GitFailed,"静态引用及剥离对象读回不完整"));
         }
         let mut observed_packs=BTreeSet::new();
         for line in std::str::from_utf8(&raw_packs).map_err(|_|failed())?.lines().filter(|v|!v.is_empty()){
             let name=line.strip_prefix("P ").ok_or_else(failed)?;
             if !pack_names.contains(name)||!observed_packs.insert(name.to_owned()){return Err(failed());}
         }
-        if observed!=refs||observed_packs!=pack_names{return Err(failure(ErrorCode::GitFailed,"静态元数据模拟读回不完整"));}
+        if observed_packs!=pack_names{return Err(failure(ErrorCode::GitFailed,"静态元数据模拟读回不完整"));}
         if snapshot(ctx,&q.tree_id,&cancel,None)?!=files||capture_roots(ctx,&q.tree_id,true,&cancel)?!=roots{return Err(failure(ErrorCode::StaleContext,"源对象或引用变化，模拟结果失效"));}
         Ok(StorageStaticInfo{tree_id:q.tree_id.clone(),verified:true,direct_refs:refs.len() as u32,packs:pack_names.len() as u32,
-            info_refs_sha256:sha256(&raw_refs),info_packs_sha256:sha256(&raw_packs)})
+            info_refs_sha256:sha256(&raw_refs),info_packs_sha256:sha256(&raw_packs),peeled_refs:observed.1.len() as u32,info_refs_bytes:raw_refs.len() as u64,info_packs_bytes:raw_packs.len() as u64,independent_ref_catalog_verified:true,source_snapshot_rechecked:true})
     }
     pub async fn storage_capability(&self,ctx:&Context,q:&StorageCapabilityQuery,cancel:Cancel)->Result<StorageCapability>{
         super::config_overview::direct_context(ctx,&q.tree_id)?;

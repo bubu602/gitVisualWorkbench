@@ -310,6 +310,105 @@ mod linux {
             }
         }
     }
+    fn receiver_import_fixture_source(exe:&Path,dir:&Path,format:&str,fixture:&Fixture,base:&pb::OwnedRemotePlan)->String{
+        let receiver=fixture.receiver();git(exe,dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);git(exe,dir,&["config","core.logAllRefUpdates","false"]);
+        let mut pack=Command::new(exe).current_dir(&receiver).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["pack-objects","--stdout","--revs"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();pack.stdin.take().unwrap().write_all(format!("{}\n",base.candidate_oid).as_bytes()).unwrap();let out=pack.wait_with_output().unwrap();assert!(out.status.success());
+        let mut index=Command::new(exe).current_dir(dir).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["index-pack","--stdin","--strict"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();index.stdin.take().unwrap().write_all(&out.stdout).unwrap();assert!(index.wait().unwrap().success());
+        git(exe,dir,&["update-ref","refs/heads/main",&base.candidate_oid]);git(exe,dir,&["reset","--hard","HEAD"]);
+        fs::write(dir.join("new.txt"),b"actual new committed source object\n").unwrap();git(exe,dir,&["add","new.txt"]);git(exe,dir,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","new candidate"]);
+        fs::write(dir.join("draft.txt"),b"ordinary local uncommitted bytes remain\n").unwrap();git(exe,dir,&["remote","add","origin",&format!("file://{}",receiver.display())]);
+        String::from_utf8(git(exe,dir,&["rev-parse","HEAD"])).unwrap().trim().to_owned()
+    }
+    fn ri_seal(root:&Path,excluded:&[PathBuf])->Vec<(PathBuf,Vec<u8>)>{
+        fn walk(root:&Path,p:&Path,excluded:&[PathBuf],out:&mut Vec<(PathBuf,Vec<u8>)>){for e in fs::read_dir(p).unwrap(){let p=e.unwrap().path();let rel=p.strip_prefix(root).unwrap().to_owned();if excluded.contains(&rel){continue;}let m=fs::symlink_metadata(&p).unwrap();assert!(!m.file_type().is_symlink());if m.is_dir(){walk(root,&p,excluded,out);}else if m.is_file(){out.push((rel,fs::read(&p).unwrap()));}else{panic!("fixture entry");}}}
+        let mut out=vec![];walk(root,root,excluded,&mut out);out.sort_by(|a,b|a.0.cmp(&b.0));out
+    }
+    fn ri_prepare(c:&mut Client,repo:&pb::Repository)->pb::OrdinaryReceiverImportPlan{
+        let r=c.call(4,Action::OrdinaryReceiverImportPrepare(pb::OrdinaryReceiverImportPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true}));
+        let Reply::OrdinaryReceiverImportPlan(p)=r else{panic!("actual receiver material review: {r:?}")};
+        assert!(p.actual_candidate_missing&&p.durable_material_and_absence_verified&&p.receiver_main_absent&&p.source_index_verified&&p.challenge.len()==32&&p.pack_bytes>0&&p.index_bytes>0);p
+    }
+    fn ri_confirm(p:&pb::OrdinaryReceiverImportPlan,explicit:bool)->pb::OrdinaryReceiverImportConfirm{
+        pb::OrdinaryReceiverImportConfirm{tree_id:p.tree_id.clone(),remote_name:p.remote_name.clone(),workspace_id:p.workspace_id.clone(),plan_id:p.plan_id.clone(),receipt_digest:p.receipt_digest.clone(),challenge:p.challenge.clone(),explicitly_confirmed:explicit}
+    }
+    fn ri_recheck(repo:&pb::Repository,p:&pb::OrdinaryReceiverImportPlan)->pb::OrdinaryReceiverImportRecheck{
+        pb::OrdinaryReceiverImportRecheck{tree_id:repo.tree_id.clone(),remote_name:p.remote_name.clone(),workspace_id:p.workspace_id.clone(),plan_id:p.plan_id.clone()}
+    }
+    #[test]
+    fn ordinary_receiver_missing_closure_material_only_then_fresh_ref_consent_dual_format(){
+        let exe=exe();if !pin_matches(&exe){return;}
+        for format in ["sha1","sha256"]{
+            let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare(format))else{panic!("generated receiver plan")};let fixture=Fixture::new(&base);
+            assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
+            let source=tempfile::tempdir().unwrap();let dir=source.path();let receiver=fixture.receiver();let candidate=receiver_import_fixture_source(&exe,dir,format,&fixture,&base);assert_ne!(candidate,base.candidate_oid);
+            let source_before=ri_seal(dir,&[]);let enrolled_source=ri_seal(&fixture.source(),&[]);let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary source")};
+            let request=pb::OrdinaryReceiverImportPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true};
+            let present=ri_seal(&receiver,&[]);assert!(matches!(c.call(4,Action::OrdinaryReceiverImportPrepare(request.clone())),Reply::Failure(_)));assert_eq!(ri_seal(&receiver,&[]),present);
+            // Fixture-only external deletion after prior actual controlled
+            // publication creates the intended absent-ref receiver scene.
+            git(&exe,&receiver,&["update-ref","-d","refs/heads/main",&base.candidate_oid]);let receiver_before=ri_seal(&receiver,&[]);assert!(fixture.tip().is_none());
+            assert!(matches!(c.call(4,Action::OrdinaryLocalPublishPrepare(pb::OrdinaryLocalPublishPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true})),Reply::Failure(_)));
+            let mut no=request.clone();no.explicitly_approve_vault=false;assert!(matches!(c.call(4,Action::OrdinaryReceiverImportPrepare(no)),Reply::Failure(_)));
+            let p=ri_prepare(&mut c,&repo);assert!(matches!(c.call(5,Action::OrdinaryReceiverImportConfirm(ri_confirm(&p,false))),Reply::Failure(_)));assert!(matches!(c.call(5,Action::OrdinaryReceiverImportConfirm(ri_confirm(&p,true))),Reply::Failure(_)));
+            let p=ri_prepare(&mut c,&repo);let id=c.1;assert!(matches!(c.call(5,Action::Cancel(pb::Cancel{target_request_id:id})),Reply::Cancel(v) if v.accepted));assert!(matches!(c.call(5,Action::OrdinaryReceiverImportConfirm(ri_confirm(&p,true))),Reply::Failure(_)));
+            assert_eq!(ri_seal(dir,&[]),source_before);assert_eq!(ri_seal(&receiver,&[]),receiver_before);
+            let p=ri_prepare(&mut c,&repo);let cfg=fs::read(dir.join(".git/config")).unwrap();git(&exe,dir,&["config","user.name","External fixture"]);let changed=ri_seal(dir,&[]);
+            assert!(matches!(c.call(5,Action::OrdinaryReceiverImportConfirm(ri_confirm(&p,true))),Reply::Failure(_)));assert_eq!(ri_seal(dir,&[]),changed);assert_eq!(ri_seal(&receiver,&[]),receiver_before);fs::write(dir.join(".git/config"),cfg).unwrap();assert_eq!(ri_seal(dir,&[]),source_before);
+            let p=ri_prepare(&mut c,&repo);assert_eq!(p.candidate_oid,candidate);
+            let pack=PathBuf::from("objects/pack").join(&p.pack_filename);let index=PathBuf::from("objects/pack").join(&p.index_filename);
+            assert!(!receiver.join(&pack).exists()&&!receiver.join(&index).exists());let r=c.call(5,Action::OrdinaryReceiverImportConfirm(ri_confirm(&p,true)));
+            let Reply::OrdinaryReceiverImportObservation(done)=r else{panic!("actual material-only publication: {r:?}")};
+            assert!(done.completed&&!done.unknown&&done.pack_present_verified&&done.index_present_verified&&done.receiver_closure_verified&&done.receiver_remaining_catalog_verified&&done.receiver_main_absent&&done.source_verified);
+            assert!(!done.source_write_performed&&!done.reference_written&&!done.network_used&&!done.replay_performed);assert!(fixture.tip().is_none());
+            assert_eq!(fs::metadata(receiver.join(&pack)).unwrap().len(),p.pack_bytes);assert_eq!(fs::metadata(receiver.join(&index)).unwrap().len(),p.index_bytes);
+            assert_eq!(ri_seal(&receiver,&[pack.clone(),index.clone()]),receiver_before);assert_eq!(ri_seal(dir,&[]),source_before);
+            assert!(matches!(c.call(6,Action::OrdinaryReceiverImportConfirm(ri_confirm(&p,true))),Reply::Failure(_)));c.finish();
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary reopen")};
+            let Reply::OrdinaryReceiverImportObservation(v)=c.call(4,Action::OrdinaryReceiverImportRecheck(ri_recheck(&repo,&p)))else{panic!("actual material readback")};assert!(v.completed&&v.task_id==done.task_id&&v.receiver_main_absent&&v.receiver_closure_verified);
+            let before_ref=ri_seal(&receiver,&[]);assert!(fixture.tip().is_none());
+            // The successful material receipt is not a ref authorization.
+            // A fresh, independent explicit review + confirm is required.
+            let Reply::OrdinaryLocalPublishPlan(t)=c.call(5,Action::OrdinaryLocalPublishPrepare(pb::OrdinaryLocalPublishPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true}))else{panic!("fresh ref-only review after imported closure")};
+            assert_eq!(t.candidate_oid,candidate);assert!(t.receiver_absence_verified&&t.receiver_objects_already_verified);assert_eq!(ri_seal(&receiver,&[]),before_ref);assert!(fixture.tip().is_none());
+            let query=pb::OrdinaryLocalPublishConfirm{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),workspace_id:t.workspace_id.clone(),plan_id:t.plan_id.clone(),receipt_digest:t.receipt_digest.clone(),challenge:t.challenge.clone(),explicitly_confirmed:true};
+            let Reply::OrdinaryLocalPublishObservation(v)=c.call(6,Action::OrdinaryLocalPublishConfirm(query))else{panic!("fresh separately authorized ref publication")};
+            assert!(v.completed&&v.native_receiver_verified&&!v.object_import_performed);assert_eq!(v.actual_remote_oid,candidate);assert_ne!(v.task_id,done.task_id);assert_eq!(fixture.tip().as_deref(),Some(candidate.as_str()));
+            let except=[pack,index,PathBuf::from("refs/heads/main")];assert_eq!(ri_seal(&receiver,&except),receiver_before);assert_eq!(ri_seal(dir,&[]),source_before);assert_eq!(ri_seal(&fixture.source(),&[]),enrolled_source);c.finish();
+        }
+    }
+    #[test]
+    fn ordinary_receiver_import_partial_after_first_link_is_durable_unknown_no_replay(){
+        let exe=exe();if !pin_matches(&exe){return;}
+        let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare("sha1"))else{panic!("receiver plan")};let fixture=Fixture::new(&base);assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
+        let source=tempfile::tempdir().unwrap();let dir=source.path();let receiver=fixture.receiver();let _candidate=receiver_import_fixture_source(&exe,dir,"sha1",&fixture,&base);git(&exe,&receiver,&["update-ref","-d","refs/heads/main",&base.candidate_oid]);
+        let source_before=ri_seal(dir,&[]);let receiver_before=ri_seal(&receiver,&[]);
+        let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary")};let p=ri_prepare(&mut c,&repo);
+        let pack=PathBuf::from("objects/pack").join(&p.pack_filename);let index=PathBuf::from("objects/pack").join(&p.index_filename);let q=ri_confirm(&p,true);
+        c.send(5,Action::OrdinaryReceiverImportConfirm(q.clone()));let until=Instant::now()+Duration::from_secs(120);
+        while !receiver.join(&pack).exists(){assert!(Instant::now()<until,"actual first immutable pack link missing");std::thread::sleep(Duration::from_millis(2));}
+        c.lose();assert!(receiver.join(&pack).exists()&&!receiver.join(&index).exists(),"must observe first-link interruption");assert!(fixture.tip().is_none());
+        let exact=fs::read(receiver.join(&pack)).unwrap();let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("reopen partial")};assert!(matches!(c.call(4,Action::OrdinaryReceiverImportConfirm(q)),Reply::Failure(_)));
+        let Reply::OrdinaryReceiverImportObservation(v)=c.call(5,Action::OrdinaryReceiverImportRecheck(ri_recheck(&repo,&p)))else{panic!("actual partial receiver observation")};
+        assert!(v.unknown&&!v.completed&&v.pack_present_verified&&!v.index_present_verified&&!v.receiver_closure_verified&&v.receiver_main_absent&&v.receiver_remaining_catalog_verified&&v.source_verified);assert!(!v.reference_written&&!v.replay_performed);
+        assert!(matches!(c.call(6,Action::OrdinaryLocalPublishPrepare(pb::OrdinaryLocalPublishPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true})),Reply::Failure(_)));
+        assert_eq!(fs::read(receiver.join(&pack)).unwrap(),exact);assert!(!receiver.join(&index).exists());assert!(fixture.tip().is_none());assert_eq!(ri_seal(dir,&[]),source_before);assert_eq!(ri_seal(&receiver,&[pack]),receiver_before);c.finish();
+        let db=rusqlite::Connection::open_with_flags(fixture.0.join("tasks.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();let state:String=db.query_row("SELECT state FROM task WHERE id=?1",[v.task_id],|r|r.get(0)).unwrap();assert_eq!(state,"unknown");let claims:i64=db.query_row("SELECT count(*) FROM task_event WHERE task_id=?1 AND state='running'",[v.task_id],|r|r.get(0)).unwrap();assert_eq!(claims,1);drop(db);
+        // Independent ordinary source with the ORIGINAL receiver candidate:
+        // its complete closure pre-existed the orphaned new pack. A ref-only
+        // create must still refuse the unrelated incomplete material catalog,
+        // not accidentally pass simply because this different OID is present.
+        assert_eq!(git(&exe,&receiver,&["cat-file","-t",&base.candidate_oid]),b"commit\n");
+        let other=tempfile::tempdir().unwrap();let other_dir=other.path();
+        git(&exe,other_dir,&["init","-q","--template=","-b","main","--object-format=sha1"]);git(&exe,other_dir,&["config","core.logAllRefUpdates","false"]);
+        let mut original=Command::new(&exe).current_dir(&fixture.source()).env_clear().env("HOME",other_dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["pack-objects","--stdout","--revs"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();original.stdin.take().unwrap().write_all(format!("{}\n",base.candidate_oid).as_bytes()).unwrap();let original=original.wait_with_output().unwrap();assert!(original.status.success());
+        let mut idx=Command::new(&exe).current_dir(other_dir).env_clear().env("HOME",other_dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["index-pack","--stdin","--strict"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();idx.stdin.take().unwrap().write_all(&original.stdout).unwrap();assert!(idx.wait().unwrap().success());
+        git(&exe,other_dir,&["update-ref","refs/heads/main",&base.candidate_oid]);git(&exe,other_dir,&["reset","--hard","HEAD"]);git(&exe,other_dir,&["remote","add","origin",&format!("file://{}",receiver.display())]);
+        let other_before=ri_seal(other_dir,&[]);let partial_before=ri_seal(&receiver,&[]);let mut c=Client::new(&exe);
+        let Reply::Repository(other_repo)=c.call(3,Action::Open(pb::Open{directory:other_dir.to_str().unwrap().into(),trusted:true}))else{panic!("other ordinary candidate")};
+        let response=c.call(4,Action::OrdinaryLocalPublishPrepare(pb::OrdinaryLocalPublishPrepare{tree_id:other_repo.tree_id,remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true}));
+        assert!(matches!(&response,Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32&&f.message.contains("不完整 pack/idx")),"explicit incomplete catalog refusal: {response:?}");
+        assert_eq!(ri_seal(other_dir,&[]),other_before);assert_eq!(ri_seal(&receiver,&[]),partial_before);assert!(fixture.tip().is_none());c.finish();
+    }
     #[test]
     fn ordinary_local_create_only_existing_receiver_closure_dual_format_no_replay(){
         let exe=exe();if !pin_matches(&exe){return;}

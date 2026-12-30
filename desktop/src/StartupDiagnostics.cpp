@@ -99,7 +99,7 @@ void MainWindow::showMaintenanceRegistration(const gitdock::v1::MaintenanceRegis
     }
     v->addWidget(plain(tr("已复核当前直接本地记录。其他目录可能是别名或同一仓库，未解析、未扫描；Scalar 安装、全局登记与后台计划未知。草案不是授权，未启动 Scalar 或写入任何配置。")));
     auto *actions=new QHBoxLayout;v->addLayout(actions);auto *raw=new QPushButton(tr("原始输出（已脱敏记录）"));raw->setObjectName("maintenanceRegistrationRaw");actions->addWidget(raw);
-    connect(raw,&QPushButton::clicked,&dialog,[&]{QMessageBox box(QMessageBox::Information,tr("原任务脱敏记录"),receipt,QMessageBox::Close,&dialog);box.setTextFormat(Qt::PlainText);box.exec();});
+    connect(raw,&QPushButton::clicked,&dialog,[&]{QMessageBox box(QMessageBox::Information,tr("原任务脱敏记录"),receipt,QMessageBox::Close,&dialog);box.setObjectName("maintenanceRegistrationRawReceipt");box.setTextFormat(Qt::PlainText);box.exec();});
     auto *close=new QPushButton(tr("取消 / 关闭（不保存）"));close->setObjectName("maintenanceRegistrationClose");actions->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     dialog.resize(780,590);dialog.exec();
 }

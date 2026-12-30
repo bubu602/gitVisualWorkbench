@@ -17,7 +17,7 @@ void MainWindow::showResetRehearsal(const gitdock::v1::ResetRehearsalQuery &q,co
         const auto file=QFileDialog::getSaveFileName(this,tr("选择新的 GitDock 备份（不覆盖）"),QStringLiteral("gitdock-backup.gda"),tr("GitDock 备份 (*.gda)"),nullptr,QFileDialog::DontConfirmOverwrite);
         if(file.isEmpty()||!validContext())return;
         const QFileInfo info(file);if(info.exists()||info.isSymLink()){QMessageBox::warning(this,tr("备份目标已存在"),tr("不会覆盖任何文件。请选择新名称。"));return;}
-        QMessageBox confirm(QMessageBox::Question,tr("确认持久化本地备份"),tr("备份包含所选仓库源码、历史、暂存对象、工作区内容与原始索引元数据。仅发布到此显式选定的源仓库之外的新文件，不自动上传或重置：\n%1").arg(visiblePath(file)),QMessageBox::Yes|QMessageBox::No,this);confirm.setTextFormat(Qt::PlainText);confirm.setDefaultButton(QMessageBox::No);
+        QMessageBox confirm(QMessageBox::Question,tr("确认持久化本地备份"),tr("备份包含所选仓库源码、历史、暂存对象、工作区内容与原始索引元数据。仅发布到此显式选定的源仓库之外的新文件，不自动上传或重置：\n%1").arg(visiblePath(file)),QMessageBox::Yes|QMessageBox::No,this);confirm.setObjectName("durableBackupExportConsent");confirm.setTextFormat(Qt::PlainText);confirm.setDefaultButton(QMessageBox::No);
         if(confirm.exec()!=QMessageBox::Yes||!validContext())return;
         gitdock::v1::Request req;auto *e=req.mutable_durable_backup_export();e->set_tree_id(q.tree_id());e->set_head_oid(q.head_oid());e->set_target_oid(q.target_oid());e->set_expected_lease(r.lease());e->set_destination_path(utf8(info.absoluteFilePath()));e->set_explicitly_selected(true);queue({Kind::DurableBackupExport,std::move(req)});return;
     }
@@ -28,7 +28,7 @@ void MainWindow::showDurableBackupExport(const gitdock::v1::DurableBackupExportQ
     const bool verified=r.status()=="published_verified";auto valid=[](const std::string &v){return v.size()==64&&v.find_first_not_of("0123456789abcdef")==std::string::npos;};
     if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||(!verified&&r.status()!="published_unverified")||!valid(r.manifest_digest())||!valid(r.archive_sha256())||!valid(r.raw_index_digest())||r.raw_index_verified()!=verified||r.logical_restore_verified()!=verified||(!verified&&r.source_match_at_readback())||r.archive_bytes()==0){offline(tr("持久备份响应与固定输入不一致；检查已选目录，不要自动重试"));return;}
     const auto text=verified?(r.source_match_at_readback()?tr("新备份已原子发布、同步并回读；独立逻辑恢复及原始索引核验通过。"):tr("新备份已发布并回读，但源状态在最终复核时无法确认。保留旧快照，不能作为当前状态凭据。")):tr("文件发布步骤可能已完成，但最终持久性或回读未确认。请核查目标文件，不要覆盖或自动重试。");
-    QMessageBox box(verified?QMessageBox::Information:QMessageBox::Warning,tr("持久备份结果"),text+tr("\n路径：%1\n清单：%2\n归档 SHA-256：%3\n原始索引 SHA-256：%4\n真实源仓库未执行重置。").arg(visiblePath(qs(q.destination_path())),qs(r.manifest_digest()),qs(r.archive_sha256()),qs(r.raw_index_digest())),QMessageBox::Close,this);box.setTextFormat(Qt::PlainText);
+    QMessageBox box(verified?QMessageBox::Information:QMessageBox::Warning,tr("持久备份结果"),text+tr("\n路径：%1\n清单：%2\n归档 SHA-256：%3\n原始索引 SHA-256：%4\n真实源仓库未执行重置。").arg(visiblePath(qs(q.destination_path())),qs(r.manifest_digest()),qs(r.archive_sha256()),qs(r.raw_index_digest())),QMessageBox::Close,this);box.setObjectName("durableBackupExportReceipt");box.setTextFormat(Qt::PlainText);
 #if defined(Q_OS_LINUX)
     QPushButton *prepare=nullptr;
     if(verified&&r.source_match_at_readback()&&q.head_oid()!=q.target_oid())prepare=box.addButton(tr("登记既有外部重置结果复核"),QMessageBox::ActionRole);
@@ -46,7 +46,7 @@ void MainWindow::showDurableBackupExport(const gitdock::v1::DurableBackupExportQ
 void MainWindow::showDurableBackupRestore(const gitdock::v1::DurableBackupRestoreQuery &q,const gitdock::v1::DurableBackupRestoreResult &r){
     const auto expected=QByteArray::fromStdString(q.expected_manifest_digest()).toHex();
     if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||!q.has_backup()||q.backup().tree_id()!=repo_.tree_id()||QByteArray::fromStdString(r.manifest_digest())!=expected||!r.raw_index_verified()||!r.logical_restore_verified()||r.raw_index_digest().size()!=64){offline(tr("独立恢复核验响应不一致"));return;}
-    QMessageBox box(QMessageBox::Information,tr("持久备份独立恢复核验"),tr("历史、HEAD/当前分支、逻辑索引和工作区已在全新私有仓库独立恢复并核验；归档原始索引字节与逻辑阶段一致。\nHEAD：%1\n索引 %2 项 · 工作区 %3 项\n原始索引 SHA-256：%4\n持久备份保持不变，私有临时恢复已结束，不创建用户工作树、不执行源重置。").arg(qs(r.head_oid())).arg(r.index_entries()).arg(r.worktree_entries()).arg(qs(r.raw_index_digest())),QMessageBox::Close,this);box.setTextFormat(Qt::PlainText);box.exec();
+    QMessageBox box(QMessageBox::Information,tr("持久备份独立恢复核验"),tr("历史、HEAD/当前分支、逻辑索引和工作区已在全新私有仓库独立恢复并核验；归档原始索引字节与逻辑阶段一致。\nHEAD：%1\n索引 %2 项 · 工作区 %3 项\n原始索引 SHA-256：%4\n持久备份保持不变，私有临时恢复已结束，不创建用户工作树、不执行源重置。").arg(qs(r.head_oid())).arg(r.index_entries()).arg(r.worktree_entries()).arg(qs(r.raw_index_digest())),QMessageBox::Close,this);box.setObjectName("durableBackupIndependentReceipt");box.setTextFormat(Qt::PlainText);box.exec();
 }
 
 void MainWindow::showDurableRestoreTarget(const gitdock::v1::DurableRestoreTargetQuery &q,const gitdock::v1::DurableRestoreTargetResult &r){

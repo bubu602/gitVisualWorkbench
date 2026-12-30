@@ -146,7 +146,7 @@ void MainWindow::savePatchFiles(const google::protobuf::RepeatedPtrField<gitdock
     for(const auto &root:{repo_.root(),repo_.git_dir(),repo_.common_dir()}){
         auto value=QDir::cleanPath(qs(root));auto path=QDir::cleanPath(canonical);if(path.compare(value,cs)==0||path.startsWith(value+"/",cs)){setStatus(tr("另存目录必须位于当前源仓库和 Git 元数据之外。"));return;}
     }
-    QDir dir(canonical);for(const auto &f:files){QFileInfo info(dir.filePath(qs(f.name())));if(info.exists()||info.isSymLink()){QMessageBox::warning(this,tr("同名文件"),tr("目标目录已存在 %1，未覆盖任何文件。").arg(qs(f.name())));return;}}
+    QDir dir(canonical);for(const auto &f:files){QFileInfo info(dir.filePath(qs(f.name())));if(info.exists()||info.isSymLink()){QMessageBox warning(QMessageBox::Warning,tr("同名文件"),tr("目标目录已存在 %1，未覆盖任何文件。").arg(qs(f.name())),QMessageBox::Ok,this);warning.setObjectName("patchSaveDuplicateWarning");warning.setTextFormat(Qt::PlainText);warning.setDefaultButton(QMessageBox::Ok);warning.exec();return;}}
     int written=0;for(const auto &f:files){if(QFileInfo(selected).canonicalFilePath().compare(canonical,cs)!=0||QFileInfo(selected).isSymLink()){QMessageBox::warning(this,tr("另存停止"),tr("目录已变化。已完成 %1 项，未继续。").arg(written));return;}QFile out(dir.filePath(qs(f.name())));if(!out.open(QIODevice::WriteOnly|QIODevice::NewOnly)||out.write(f.data().data(),static_cast<qint64>(f.data().size()))!=static_cast<qint64>(f.data().size())||!out.flush()){QMessageBox::warning(this,tr("另存停止"),tr("已完成 %1 个新文件；剩余文件未写入或当前文件写入不完整，不覆盖已有文件。").arg(written));return;}++written;}
     setStatus(tr("已另存 %1 个本地新文件；未发送或应用。").arg(written));
 }

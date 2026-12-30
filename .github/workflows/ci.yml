@@ -358,7 +358,8 @@ jobs:
                       selected_live_hash:: manual_conflict_publish:: \
                       migration_target_readiness:: rebase_abort:: flow07_reset_restore:: flow03_auth_protection:: flow05:: \
                       flow11_merge_revert:: advanced_log::flow12_ flow13:: flow14_local_preflight:: flow15_shared_repository_ \
-                      storage_daemon_selected_local_listener_observation migration_quilt_cvs_web_actual_preflight internal_components::; do
+                      storage_daemon_selected_local_listener_observation migration_quilt_cvs_web_actual_preflight internal_components:: \
+                      history_c_ gd147_private_metadata_matches_independent_native_catalog_both_formats; do
             run_native "$case" --test protocol "$case"
           done
           if (( failures != 0 )); then
@@ -371,6 +372,21 @@ jobs:
         # pinned fixture; job still fails, and preview packaging is skipped.
         if: ${{ !cancelled() && (steps.configure_unix.outcome == 'success' || steps.configure_windows.outcome == 'success') }}
         run: cmake --build build --config Release --parallel 2
+      - name: Isolated build-pinned native Qt FLOW01 source fixture
+        id: pinned_qt_flow01
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+        run: bash tools/pinned_qt_flow01.sh
+      - name: Upload pinned Qt FLOW01 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_flow01.outcome != 'skipped' && steps.pinned_qt_flow01.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-flow01-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/pinned-qt-flow01/
+          if-no-files-found: error
+          retention-days: 30
       - name: Prepare optional source-build visual evidence directory
         if: ${{ !cancelled() && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
         shell: bash

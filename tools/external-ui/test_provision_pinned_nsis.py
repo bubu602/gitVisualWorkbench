@@ -2,6 +2,7 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -23,7 +24,7 @@ class PinnedNsis(unittest.TestCase):
             (root/n.EXE).write_bytes(b"tampered")
             with self.assertRaises(ValueError):n.process(a,root,False,pin)
     def test_unsafe_names_and_types(self):
-        for name in ("../escape","/absolute","nsis-3.13/../escape","nsis-3.13/a\\b","nsis-3.13/a:b","nsis-3.13/CON.txt","nsis-3.13/name.","nsis-3.13/INCLUDE/other","nsis-3.13/include","nsis-3.13/sub/makensis.exe","nsis-3.13/short~1"):
+        for name in ("../escape","/absolute","nsis-3.13/../escape","nsis-3.13/a:b","nsis-3.13/CON.txt","nsis-3.13/name.","nsis-3.13/INCLUDE/other","nsis-3.13/include","nsis-3.13/sub/makensis.exe","nsis-3.13/short~1"):
             with self.subTest(name=name),tempfile.TemporaryDirectory() as p:
                 b=Path(p).absolute();a,pin=self.fixture(b,[(name,b"foreign")])
                 with self.assertRaises(ValueError):n.process(a,b/"out",True,pin)
@@ -33,6 +34,35 @@ class PinnedNsis(unittest.TestCase):
                 b=Path(p).absolute();info=zipfile.ZipInfo(n.ROOT+"/bad");info.create_system=3;info.external_attr=mode<<16
                 a,pin=self.fixture(b,[(info,b"foreign")])
                 with self.assertRaises(ValueError):n.process(a,b/"out",True,pin)
+    def test_raw_backslash_and_local_central_mismatch(self):
+        # ZipInfo construction/writestr sanitizes Windows separators. Patch
+        # exactly the ZIP filename bytes in the real central/local headers
+        # AFTER creation, same length; never rely on OS-specific normalization.
+        good=n.ROOT+"/a/b";good_raw=good.encode("ascii");bad_raw=good_raw.replace(b"a/b",b"a\\b")
+        self.assertNotEqual(good_raw,bad_raw);self.assertEqual(len(good_raw),len(bad_raw))
+        for central_bad,local_bad in ((True,True),(True,False),(False,True)):
+            with self.subTest(central=central_bad,local=local_bad),tempfile.TemporaryDirectory() as p:
+                b=Path(p).absolute();archive,_=self.fixture(b,[(good,b"foreign")])
+                data=bytearray(archive.read_bytes())
+                with zipfile.ZipFile(archive) as z:
+                    info=z.getinfo(good);local=info.header_offset+30;cursor=z.start_dir;central=None
+                    for item in z.infolist():
+                        self.assertEqual(data[cursor:cursor+4],b"PK\x01\x02")
+                        ln,extra,comment=struct.unpack_from("<HHH",data,cursor+28)
+                        if item.filename==good:central=cursor+46;self.assertEqual(ln,len(good_raw))
+                        cursor+=46+ln+extra+comment
+                self.assertIsNotNone(central)
+                self.assertEqual(data[local:local+len(good_raw)],good_raw)
+                self.assertEqual(data[central:central+len(good_raw)],good_raw)
+                if local_bad:data[local:local+len(good_raw)]=bad_raw
+                if central_bad:data[central:central+len(good_raw)]=bad_raw
+                archive.write_bytes(data)
+                self.assertEqual(archive.read_bytes()[central:central+len(good_raw)],bad_raw if central_bad else good_raw)
+                self.assertEqual(archive.read_bytes()[local:local+len(good_raw)],bad_raw if local_bad else good_raw)
+                pin=hashlib.sha256(data).hexdigest();root=b/"out"
+                with self.assertRaisesRegex(ValueError,"raw central filename|local and central filenames differ|normalized central filename"):
+                    n.process(archive,root,True,pin)
+                self.assertFalse(root.exists())
     def test_extra_namespace_rejected(self):
         with tempfile.TemporaryDirectory() as p:
             b=Path(p).absolute();a,pin=self.fixture(b);root=b/"out";n.process(a,root,True,pin)

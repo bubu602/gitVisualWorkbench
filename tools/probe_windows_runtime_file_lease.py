@@ -17,7 +17,7 @@ import tempfile
 from probe_windows_private_vault import (
     Native, FileId, FileStandard, FileTag, ATTR_REPARSE, ATTR_DIRECTORY,
     READ_ATTR, READ_CONTROL, GENERIC_READ, GENERIC_WRITE, DELETE,
-    SHARE_READ, SHARE_WRITE, SHARE_DELETE, require, denial, failure_observation,
+    SHARE_READ, SHARE_WRITE, SHARE_DELETE, require, failure_observation,
 )
 
 
@@ -38,6 +38,23 @@ def read(n, h, payload):
     n.check(n.k.ReadFile(h, buf, len(buf), C.byref(count), None))
     require(count.value == len(payload) and buf.raw[:count.value] == payload,
             "synthetic runtime bytes differ")
+
+
+def observe_open(report,label,action):
+    """Only attempt handle open/close; never use accepted DELETE/WRITE access.
+
+    An unexpected success is a real failed sharing exclusion. Retain exact
+    acceptance separately from denial codes; do not relax the pass criterion.
+    """
+    try:
+        action()
+    except OSError as exc:
+        report[label+"_open_accepted"]=False
+        report[label+"_denial"]=getattr(exc,"winerror",None)
+        return report[label+"_denial"]==32
+    report[label+"_open_accepted"]=True
+    report[label+"_denial"]=None
+    return False
 
 
 def run(report):
@@ -70,9 +87,10 @@ def run(report):
         # sharing lease, not just that the digest happens to match.
         def open_and_close(path,access,share):
             with n.open(path,access,share): pass
+        exclusions=[]
         with n.open(alias,GENERIC_WRITE,SHARE_READ|SHARE_WRITE|SHARE_DELETE):
-            report["preexisting_writer_denial"]=denial(
-                lambda:open_and_close(original,GENERIC_READ|READ_CONTROL,SHARE_READ),{32})
+            exclusions.append(observe_open(report,"preexisting_writer",
+                lambda:open_and_close(original,GENERIC_READ|READ_CONTROL,SHARE_READ)))
         with n.open(original,GENERIC_READ|READ_CONTROL,SHARE_READ) as held:
             first=identity(n,held,volume);require(first[3]==2,"expected actual two hardlinks")
             read(n,held,payload)
@@ -83,8 +101,8 @@ def run(report):
                 read(n,other,payload)
             for label,path in (("original",original),("alias",alias)):
                 for operation,access in (("write",GENERIC_WRITE),("delete",DELETE)):
-                    report[label+"_"+operation+"_denial"]=denial(
-                        lambda:open_and_close(path,access,SHARE_READ|SHARE_WRITE|SHARE_DELETE),{32})
+                    exclusions.append(observe_open(report,label+"_"+operation,
+                        lambda:open_and_close(path,access,SHARE_READ|SHARE_WRITE|SHARE_DELETE)))
             with n.open(copied,GENERIC_READ|READ_CONTROL,SHARE_READ) as fresh:
                 distinct=identity(n,fresh,volume)
                 require(distinct[1]!=first[1] and distinct[3]==1,"copy not independent")
@@ -103,6 +121,11 @@ def run(report):
         report["fixture_hardlink_count"]=first[3]
         report["independent_copy_single_link"]=True
         report["post_release_writer_openable"]=True
+        report["namespace_and_identity_readback_verified"]=True
+        report["all_sharing_exclusions_verified"]=len(exclusions)==5 and all(exclusions)
+        # CI59 actually allowed alias DELETE open. Keep this an explicit failed
+        # primitive even when all bytes and the namespace remain unchanged.
+        require(report["all_sharing_exclusions_verified"],"runtime sharing exclusion incomplete; no mutation requested")
         # Tiny protected synthetic fixture left in runner temp. Never delete
         # after uncertainty, never touch an actual installed executable.
 
@@ -112,7 +135,9 @@ def main():
     parser.add_argument("--report",type=Path,required=True)
     args=parser.parse_args()
     require(args.report.is_absolute(),"report path must be absolute and new")
-    result={"schema":1,"platform":sys.platform,"fixture_only":True,
+    result={"schema":2,"platform":sys.platform,"fixture_only":True,
+            "alias_file_mutation_or_unlink_requested":False,"all_sharing_exclusions_verified":False,
+            "namespace_and_identity_readback_verified":False,
             "primitive_observations_passed":False,"dependency_trust_closure_verified":False,
             "loader_containment_verified":False,"namespace_crash_durability_verified":False,
             "production_writes_authorized":False,"installed_package_verified":False}

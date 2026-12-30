@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 import zipfile
 
@@ -31,14 +32,44 @@ def plain(path,directory):
         require(stat.S_ISDIR(st.st_mode) if node!=path or directory else stat.S_ISREG(st.st_mode) and st.st_nlink==1,"unexpected path kind or hardlink")
 
 
+def raw_header_names(z,infos):
+    """Check encoded central and local names before any extraction root exists.
+
+    ZipInfo.filename is normalized on Windows. orig_filename is its decoded
+    central name, but independently verify the actual raw names from both
+    headers: never accept a sanitized backslash, NUL, or local/central alias.
+    The selected archive is fixed-size/hash checked before this read.
+    """
+    f=z.fp;require(f is not None,"closed archive")
+    f.seek(0,os.SEEK_END);end=f.tell();central=z.start_dir
+    require(0<=central<end<=MAX_ARCHIVE,"central directory bounds")
+    cursor=central
+    for x in infos:
+        f.seek(cursor);head=f.read(46)
+        require(len(head)==46 and head[:4]==b"PK\x01\x02","central directory header")
+        n,extra,comment=struct.unpack_from("<HHH",head,28)
+        require(0<n<=240 and cursor+46+n+extra+comment<=end,"central filename bounds")
+        raw=f.read(n)
+        require(len(raw)==n and 92 not in raw and b"\0" not in raw and all(32<=c<=126 for c in raw),"unsafe raw central filename")
+        # ASCII-only profile; no alternate decoded spelling or platform normalization.
+        require(raw.decode("ascii")==x.orig_filename==x.filename,"normalized central filename")
+        cursor+=46+n+extra+comment
+        off=x.header_offset;require(0<=off and off+30<=central,"local header bounds")
+        f.seek(off);local=f.read(30)
+        require(len(local)==30 and local[:4]==b"PK\x03\x04","local file header")
+        ln,le=struct.unpack_from("<HH",local,26)
+        require(ln==n and off+30+ln+le<=central,"local filename bounds")
+        local_raw=f.read(ln)
+        require(local_raw==raw,"local and central filenames differ")
 def entries(z):
     files={};dirs=set();aliases={};explicit=set();total=0
     infos=z.infolist();require(0<len(infos)<=8192,"archive member bound")
+    raw_header_names(z,infos)
     def alias(name):
         require(aliases.setdefault(name.casefold(),name)==name,"case alias")
     for x in infos:
-        raw=x.filename;directory=x.is_dir()
-        require(raw==x.orig_filename and 0<len(raw)<=240 and "\\" not in raw,"invalid path")
+        raw=x.orig_filename;directory=x.is_dir()
+        require(raw==x.filename and 0<len(raw)<=240 and "\\" not in raw,"invalid path")
         name=raw[:-1] if directory else raw;parts=name.split("/")
         require(parts[0]==ROOT and all(0<len(p)<=120 and p not in (".","..") and not p.endswith((" ",".")) and not p.startswith(" ") and
             all(32<=ord(c)<=126 and c not in '<>:"|?*~' for c in p) and p.split(".",1)[0].casefold() not in DEVICES for p in parts),"unsafe path")

@@ -66,11 +66,16 @@ fn local_publish_source(s:&Session,a:&OrdinaryAnchor,r:&LocalPublishReceipt,c:&C
 fn local_publish_receiver(s:&Session,c:&Cancel)->Result<(Key,Option<String>)>{
     let receiver=s.native.path(Repo::Receiver);s.native.safe_layout(Repo::Receiver,c)?;
     if dir_id(&receiver)?!=s.receipt.receiver_id||dir_id(&receiver.join("objects"))?!=s.receipt.receiver_objects||dir_id(&receiver.join("refs/heads"))?!=s.receipt.receiver_heads||snapshot(&receiver,true,c)?!=s.receipt.receiver_meta{return Err(stale());}
+    // Native fsck alone may ignore an unrelated orphan pack. The existing
+    // ref-only writer must refuse every incomplete material pair, even
+    // where its chosen candidate happens to be present in another pack.
+    receiver_complete_pack_pairs(s,c)?;
     let without=snapshot_mode(&receiver,4,c)?;
     let tip=s.native.read_ref(Repo::Receiver,&s.receipt.format,c)?;
     let ad=s.native.run(Repo::Receiver,&["upload-pack","--stateless-rpc","--advertise-refs","."],None,c)?;
     if parse_live_advertisement(&ad,&s.receipt.format)?!=tip{return Err(stale());}
     s.native.run(Repo::Receiver,&["fsck","--full","--strict"],None,c)?;
+    receiver_complete_pack_pairs(s,c)?;
     if s.native.read_ref(Repo::Receiver,&s.receipt.format,c)?!=tip||snapshot_mode(&receiver,4,c)?!=without{return Err(stale());}
     Ok((without,tip))
 }
