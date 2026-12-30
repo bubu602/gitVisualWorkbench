@@ -1014,10 +1014,10 @@ jobs:
       github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' ||
       (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')
     runs-on: ubuntu-24.04
-    # Add bounded W70/W71 test-only work on this independent runner, never
+    # Add bounded W70–W73 test-only work on this independent runner, never
     # the existing 360-minute formal matrix.
-    name: pinned source (W68–W71 Linux)
-    timeout-minutes: 165
+    name: pinned source (W68–W73 Linux)
+    timeout-minutes: 195
     env:
       EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       PINNED_QT_FIXTURE_PLATFORM: ubuntu-24.04
@@ -1039,13 +1039,36 @@ jobs:
         env:
           GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
         with:
-          ref: ${{ env.EXPECTED_COMMIT }}
+          # checkout v4 treats a 64-hex SHA as a ref name. Fetch the event
+          # ref history, then verify and detach the exact immutable object.
+          ref: ${{ github.ref }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify exact immutable event checkout
         shell: bash
         run: |
-          test "$(git rev-parse --show-object-format)" = "${{ steps.object_format.outputs.format }}"
-          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          set -euo pipefail
+          test "$(git --no-replace-objects rev-parse --show-object-format)" = "${{ steps.object_format.outputs.format }}"
+          test "$(git --no-replace-objects rev-parse --is-shallow-repository)" = false
+          test -z "$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)"
+          test -z "$(git ls-files --others --ignored --exclude-standard)"
+          tip="$(git --no-replace-objects rev-parse --verify HEAD)"
+          [[ "$tip" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]]
+          test "$(git --no-replace-objects cat-file -t "$EXPECTED_COMMIT")" = commit
+          test "$(git --no-replace-objects rev-parse --verify "$EXPECTED_COMMIT")" = "$EXPECTED_COMMIT"
+          if [[ "$tip" != "$EXPECTED_COMMIT" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/* ]]
+            test "$(git symbolic-ref -q HEAD)" = "$GITHUB_REF"
+            remote_ref="refs/remotes/origin/${GITHUB_REF#refs/heads/}"
+            test "$(git --no-replace-objects rev-parse --verify "$remote_ref")" = "$tip"
+            git --no-replace-objects merge-base --is-ancestor "$EXPECTED_COMMIT" "$tip"
+          fi
+          hooks="$(mktemp -d "$RUNNER_TEMP/gitdock-exact-event-empty-hooks.XXXXXX")"
+          git --no-replace-objects -c "core.hooksPath=$hooks" -c core.fsmonitor=false -c submodule.recurse=false -c maintenance.auto=false -c gc.auto=0 switch --detach "$EXPECTED_COMMIT"
+          if git symbolic-ref -q HEAD >/dev/null; then echo "Expected detached event object"; exit 1; fi
+          test "$(git --no-replace-objects rev-parse --verify HEAD)" = "$EXPECTED_COMMIT"
+          test -z "$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)"
+          test -z "$(git ls-files --others --ignored --exclude-standard)"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: "1.101.0"
@@ -1193,6 +1216,58 @@ jobs:
             acceptance/pinned-qt-workbench-w71/manifest.json
             acceptance/pinned-qt-workbench-w71/qt-workbench-w71.log
             ${{ steps.pinned_qt_workbench_w71.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w71/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Validate W72 evidence parser (synthetic tests only)
+        id: w72_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: PYTHONPATH=tests python -m unittest test_pinned_qt_w72_gate
+      - name: Isolated build-pinned native Qt W72 source fixtures
+        id: pinned_qt_workbench_w72
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.w72_parser.outcome == 'success' }}
+        timeout-minutes: 12
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_workbench_w72.sh
+      - name: Upload pinned Qt W72 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_workbench_w72.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-workbench-w72-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-workbench-w72/manifest.json
+            acceptance/pinned-qt-workbench-w72/qt-workbench-w72.log
+            ${{ steps.pinned_qt_workbench_w72.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w72/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Validate W73 evidence parser (synthetic tests only)
+        id: w73_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: PYTHONPATH=tests python -m unittest test_pinned_qt_w73_gate
+      - name: Isolated build-pinned native Qt W73 source fixtures
+        id: pinned_qt_workbench_w73
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.w73_parser.outcome == 'success' }}
+        timeout-minutes: 12
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_workbench_w73.sh
+      - name: Upload pinned Qt W73 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_workbench_w73.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-workbench-w73-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-workbench-w73/manifest.json
+            acceptance/pinned-qt-workbench-w73/qt-workbench-w73.log
+            ${{ steps.pinned_qt_workbench_w73.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w73/visual/' || '' }}
           if-no-files-found: error
           retention-days: 30
   installed-preview:

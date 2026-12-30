@@ -519,6 +519,34 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-080-unverified-metadata-full-workbench--commitSignatureWorkbenchActualMetadataAndLateScope--sha256.png","workbench_wide","commit_signature_unverified_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_cvs_export_local_preflight_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-156-local-preflight-{variant}--cvsExportWorkbenchActualDiffAndLateTarget--sha1.png",kind,"cvs_export_local_preflight_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-156"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","checkout_current_state_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-156-local-preflight-full-workbench--cvsExportWorkbenchActualDiffAndLateTarget--sha256.png","workbench_wide","cvs_export_local_preflight_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_bisect_private_ambiguous_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-064-private-ambiguous-{variant}--bisectWorkbenchActualPrivateJudgmentsAndResume--sha1.png",kind,"bisect_private_ambiguous_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-064"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","checkout_current_state_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-064-private-ambiguous-full-workbench--bisectWorkbenchActualPrivateJudgmentsAndResume--sha256.png","workbench_wide","bisect_private_ambiguous_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_script_locale_source_fallback_workbench_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]

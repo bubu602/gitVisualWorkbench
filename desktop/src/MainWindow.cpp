@@ -66,6 +66,7 @@
 #include <QTableWidget>
 #include <QStyledItemDelegate>
 #include <QTextLayout>
+#include <QTextDocument>
 #include <QPainter>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -554,6 +555,7 @@ void MainWindow::buildUi() {
     archWorkbenchNav_=button(tr("GNU Arch · 依赖预检"));archWorkbenchNav_->setObjectName("archWorkbenchNav");side->addWidget(archWorkbenchNav_);connect(archWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openArchWorkbench);
     migrationBridge_=button(tr("迁移桥接预检"));migrationBridge_->setObjectName("migrationBridgeButton");side->addWidget(migrationBridge_);connect(migrationBridge_,&QPushButton::clicked,this,&MainWindow::prepareMigrationBridge);
     migrationQuilt_=button(tr("Quilt 补丁队列预检"));migrationQuilt_->setObjectName("migrationQuiltButton");side->addWidget(migrationQuilt_);connect(migrationQuilt_,&QPushButton::clicked,this,&MainWindow::prepareMigrationQuilt);
+    cvsExportNav_=button(tr("CVS 导出预检"));cvsExportNav_->setObjectName("cvsExportWorkbenchNav");side->addWidget(cvsExportNav_);connect(cvsExportNav_,&QPushButton::clicked,this,&MainWindow::openCvsExportWorkbench);
     migrationCvs_=button(tr("CVS 导出目标复核"));migrationCvs_->setObjectName("migrationCvsButton");side->addWidget(migrationCvs_);connect(migrationCvs_,&QPushButton::clicked,this,&MainWindow::prepareMigrationCvs);
     gitkWorkbenchNav_=button(tr("外部历史浏览器工作台"));gitkWorkbenchNav_->setObjectName("gitkWorkbenchNav");side->addWidget(gitkWorkbenchNav_);connect(gitkWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openGitkWorkbench);
     migrationTool_=button(tr("外部工具与兼容诊断"));migrationTool_->setObjectName("migrationToolButton");side->addWidget(migrationTool_);connect(migrationTool_,&QPushButton::clicked,this,&MainWindow::queryMigrationTool);
@@ -858,6 +860,7 @@ void MainWindow::buildUi() {
     auto *ordinarySwitch=button(tr("切换所选同尖端分支"));ordinarySwitch->setObjectName("ordinarySameTipSwitchSelected");ordinarySwitch->setEnabled(false);side->addWidget(ordinarySwitch);connect(ordinarySwitch,&QPushButton::clicked,this,&MainWindow::openOrdinarySameTipSwitch);
     auto *ordinaryDetached=button(tr("保留分离提交 · 创建并附接"));ordinaryDetached->setObjectName("ordinaryDetachedPreserve");ordinaryDetached->setVisible(false);side->addWidget(ordinaryDetached);connect(ordinaryDetached,&QPushButton::clicked,this,&MainWindow::openOrdinaryDetachedPreserve);
 #endif
+    bisectWorkbenchNav_=button(tr("二分定位判定草稿"));bisectWorkbenchNav_->setObjectName("bisectWorkbenchNav");side->addWidget(bisectWorkbenchNav_);connect(bisectWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openBisectWorkbench);
     bisectDraft_=button(tr("二分定位（只读）"));side->addWidget(bisectDraft_);
     connect(bisectDraft_,&QPushButton::clicked,this,&MainWindow::startBisectDraft);
     auto *strategy=button(tr("合并策略预演（只读）"));strategy->setObjectName("mergeStrategyButton");side->addWidget(strategy);connect(strategy,&QPushButton::clicked,this,[this]{openMergeStrategy();});
@@ -1566,6 +1569,8 @@ void MainWindow::buildUi() {
     buildArchWorkbench();
     buildCheckoutStateWorkbench();
     buildCommitSignatureWorkbench();
+    buildCvsExportWorkbench();
+    buildBisectWorkbench();
     buildScriptLocaleWorkbench();
     buildLegacyHttpPushWorkbench();
     buildMaintenanceWorkbench();
@@ -1611,6 +1616,8 @@ void MainWindow::buildUi() {
         else if(page==archWorkbench_){active=archWorkbenchNav_;context=tr("GNU Arch 依赖预检");}
         else if(page==checkoutStatePage_){active=checkoutStateNav_;context=tr("当前检出状态核对");}
         else if(page==commitSignaturePage_){active=commitSignatureNav_;context=tr("提交签名元数据");}
+        else if(page==cvsExportPage_){active=cvsExportNav_;context=tr("CVS 导出预检");}
+        else if(page==bisectWorkbenchPage_){active=bisectWorkbenchNav_;context=tr("二分定位判定草稿");}
         else if(page==scriptLocalePage_){active=scriptLocaleNav_;context=tr("脚本语言环境");}
         else if(page==legacyHttpPushPage_){active=legacyHttpPushNav_;context=tr("旧式 HTTP 推送");}
         else if(page==urlWorkbench_){active=urlWorkbenchNav_;context=tr("解析远程地址");}
@@ -1642,7 +1649,7 @@ void MainWindow::buildUi() {
         else if(page==previewPage_)context=tr("文件预览");
         else if(page==recoveryPage_)context=tr("恢复现场");
         else if(page)context=page->accessibleName();
-        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,scriptLocaleNav_,legacyHttpPushNav_}){
+        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,scriptLocaleNav_,legacyHttpPushNav_,cvsExportNav_,bisectWorkbenchNav_}){
             const bool selected=entry==active;
             if(entry->property("shellNavActive").isNull()||entry->property("shellNavActive").toBool()!=selected){
                 entry->setProperty("shellNavActive",selected);entry->style()->unpolish(entry);entry->style()->polish(entry);entry->update();
@@ -2523,6 +2530,10 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completePackIndexWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::CommitSignatureWorkbench){
         completeCommitSignatureWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::CvsExportWorkbench){
+        completeCvsExportWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::BisectWorkbench){
+        completeBisectWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::ScriptLocaleWorkbench){
         completeScriptLocaleWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::LegacyHttpPushWorkbench){
@@ -7106,6 +7117,8 @@ void MainWindow::updateControls() {
     updateArchWorkbench();
     updateCheckoutStateWorkbench();
     updateCommitSignatureWorkbench();
+    updateCvsExportWorkbench();
+    updateBisectWorkbench();
     updateScriptLocaleWorkbench();
     updateLegacyHttpPushWorkbench();
     updateMaintenanceWorkbench();
@@ -7837,6 +7850,7 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "ArchWorkbench.inc"
 #include "CheckoutStateWorkbench.inc"
 #include "ScriptLocaleWorkbench.inc"
+#include "BisectWorkbench.inc"
 #include "LegacyHttpPushWorkbench.inc"
 #include "MaintenanceWorkbench.inc"
 #include "IntegrityWorkbench.inc"
@@ -7870,6 +7884,7 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "StorageStream.inc"
 
 #include "MigrationPreflight.inc"
+#include "CvsExportWorkbench.inc"
 namespace {
 // Diagnostic page identities from V3, in source order. These strings label
 // controls/relationships; their values are never passed to a command runner.

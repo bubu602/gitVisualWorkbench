@@ -1,4 +1,29 @@
 // GD080: immutable commit metadata, not a cryptographic verifier.
+namespace {
+// Native delegate size hints can round wrapped lines short on macOS.
+// Reserve the actual styled text rectangle height after measuring every cell.
+void fitCommitSignatureRows(QTableWidget *rows){
+    rows->resizeRowsToContents();
+    for(int row=0;row<rows->rowCount();++row){
+        const int base=rows->rowHeight(row);int extra=0;
+        for(int col=0;col<rows->columnCount();++col){
+            auto *cell=rows->item(row,col);if(!cell)continue;
+            const auto rect=rows->visualItemRect(cell);if(!rect.isValid())continue;
+            QStyleOptionViewItem opt;opt.initFrom(rows);opt.rect=rect;opt.widget=rows;
+            opt.font=rows->font();opt.fontMetrics=rows->fontMetrics();opt.index=rows->model()->index(row,col);
+            opt.text=cell->text();opt.features=QStyleOptionViewItem::HasDisplay|QStyleOptionViewItem::WrapText;opt.textElideMode=Qt::ElideNone;
+            const auto area=rows->style()->subElementRect(QStyle::SE_ItemViewItemText,&opt,rows);
+            if(area.width()<=0)continue;
+            QTextLayout layout(opt.text,opt.font);QTextOption option;option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);layout.setTextOption(option);
+            layout.beginLayout();qreal height=0;
+            while(true){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(area.width());height+=line.height();}
+            layout.endLayout();
+            extra=std::max(extra,int(height)+2-area.height());
+        }
+        if(extra>0)rows->setRowHeight(row,base+extra);
+    }
+}
+}
 bool MainWindow::commitSignatureOidValid(const QString &oid) const{
     const int size=repo_.object_format()=="sha256"?64:repo_.object_format()=="sha1"?40:0;
     return size>0&&oid.size()==size&&std::all_of(oid.cbegin(),oid.cend(),[](QChar c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');})&&oid!=QString(size,QChar('0'));
@@ -19,7 +44,7 @@ void MainWindow::buildCommitSignatureWorkbench(){
     commitSignatureRun_=button(tr("重新读取元数据"),true);commitSignatureRun_->setObjectName("commitSignatureRun");f.actions->addWidget(commitSignatureRun_);pages_->addWidget(f.page);
     if(auto *scroll=findChild<QScrollArea*>("sidebarScroll"))new ObjectQueryNavReveal(scroll,commitSignatureNav_,pages_,f.page);
     connect(commitSignatureOid_,&QLineEdit::textChanged,this,[this]{const auto text=commitSignatureOid_->text();const bool exact=commitSignatureOidValid(text);commitSignatureOid_->setAccessibleDescription(exact?text:QString{});commitSignatureOid_->setToolTip(exact?QStringLiteral("<qt>")+text.toHtmlEscaped()+QStringLiteral("</qt>"):QString{});invalidateCommitSignatureWorkbench();updateCommitSignatureWorkbench();});
-    connect(commitSignatureRows_->horizontalHeader(),&QHeaderView::sectionResized,this,[this]{commitSignatureRows_->resizeRowsToContents();});
+    connect(commitSignatureRows_->horizontalHeader(),&QHeaderView::sectionResized,commitSignatureRows_,[rows=commitSignatureRows_]{QTimer::singleShot(0,rows,[rows]{fitCommitSignatureRows(rows);});});
     connect(commitSignatureRun_,&QPushButton::clicked,this,&MainWindow::submitCommitSignatureWorkbench);
     connect(commitSignatureClose_,&QPushButton::clicked,this,[this]{pages_->setCurrentWidget(historyPage_);});
     connect(commitSignatureCopy_,&QPushButton::clicked,this,[this]{if(commitSignatureCurrent())QApplication::clipboard()->setText(qs(commitSignatureResult_->oid()));});
@@ -68,6 +93,6 @@ void MainWindow::completeCommitSignatureWorkbench(const Job &job,const gitdock::
     const QStringList names={tr("对象内容"),tr("签名封装"),tr("签名人 / 公钥"),tr("验证程序"),tr("有效性 / 信任")};
     const QStringList values={tr("完整对象哈希吻合"),*state,absent?tr("无签名，不适用"):tr("未读取，未知"),tr("未执行"),absent?tr("无签名，不适用"):tr("未验证，未知")};
     const QStringList conclusions={tr("已核对"),absent?tr("无签名"):tr("仅元数据"),tr("未判定"),tr("无程序结果"),tr("未判定")};
-    commitSignatureRows_->setRowCount(names.size());for(int i=0;i<names.size();++i){for(int c=0;c<3;++c){auto *cell=new QTableWidgetItem(c==0?names.at(i):c==1?values.at(i):conclusions.at(i));cell->setToolTip(cell->text().toHtmlEscaped());commitSignatureRows_->setItem(i,c,cell);}}commitSignatureRows_->resizeRowsToContents();
+    commitSignatureRows_->setRowCount(names.size());for(int i=0;i<names.size();++i){for(int c=0;c<3;++c){auto *cell=new QTableWidgetItem(c==0?names.at(i):c==1?values.at(i):conclusions.at(i));cell->setToolTip(cell->text().toHtmlEscaped());commitSignatureRows_->setItem(i,c,cell);}}fitCommitSignatureRows(commitSignatureRows_);QTimer::singleShot(0,commitSignatureRows_,[rows=commitSignatureRows_]{fitCommitSignatureRows(rows);});
     commitSignatureStatus_->setText(tr("已核对所选提交对象；签名密码学验证未执行，身份信任未判定。"));updateCommitSignatureWorkbench();
 }

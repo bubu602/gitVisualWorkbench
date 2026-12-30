@@ -7,6 +7,18 @@ QString boundedLocaleName(const QString &name){
     static const QRegularExpression safe(QStringLiteral("^[A-Za-z0-9_-]{1,64}\\z"));
     return safe.match(name).hasMatch()?name:QStringLiteral("[未观察]");
 }
+void fitScriptLocaleRows(QTableWidget *table){
+    if(!table)return;
+    table->resizeRowsToContents();
+    int rowsHeight=0;
+    for(int i=0;i<table->rowCount();++i){
+        const int height=std::max(34,table->rowHeight(i));
+        if(table->rowHeight(i)!=height)table->setRowHeight(i,height);
+        rowsHeight+=height;
+    }
+    const int needed=table->horizontalHeader()->sizeHint().height()+rowsHeight+2*table->frameWidth()+table->horizontalScrollBar()->sizeHint().height()+2;
+    if(table->minimumHeight()!=needed)table->setMinimumHeight(needed);
+}
 }
 QStringList MainWindow::scriptLocaleObservation() const{
     const auto locale=QLocale();
@@ -22,16 +34,29 @@ QStringList MainWindow::scriptLocaleObservation() const{
 }
 void MainWindow::buildScriptLocaleWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("脚本语言环境"),QStringLiteral("sh-i18n · fixed catalog / Qt locale"));scriptLocalePage_=f.page;f.page->setObjectName("scriptLocaleWorkbench");
+    f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);
+    for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,6,6,6);pane->setSpacing(4);}
+    f.resultActions->setSpacing(4);f.actions->setSpacing(4);
+    f.page->setStyleSheet(QStringLiteral(
+        "QWidget#scriptLocaleWorkbench QLabel#section {font-size:15px;}"
+        "QWidget#scriptLocaleWorkbench QLabel#info, QWidget#scriptLocaleWorkbench QLabel#scriptLocaleDetails, QWidget#scriptLocaleWorkbench QLabel#scriptLocaleStatus {padding:3px 4px;}"
+        "QWidget#scriptLocaleWorkbench QLabel[commandPreview=\"true\"] {padding:3px 6px;}"
+        "QWidget#scriptLocaleWorkbench QPushButton {padding:4px 8px;}"
+        "QWidget#scriptLocaleWorkbench QHeaderView::section {padding:3px 4px;}"
+        "QWidget#scriptLocaleWorkbench QTableView::item {padding:2px;}"));
     f.conditions->addWidget(label(tr("调用信息 / 组件详情"),"section"));
     scriptLocaleDetails_=label(tr("尚未明确读取当前环境。"),"info");scriptLocaleDetails_->setTextFormat(Qt::PlainText);scriptLocaleDetails_->setWordWrap(true);scriptLocaleDetails_->setObjectName("scriptLocaleDetails");f.conditions->addWidget(scriptLocaleDetails_);
     f.conditions->addWidget(label(tr("组件关系：shell script → sh-i18n（关系说明，不执行）。Git 脚本有效语言和父任务未采集；不载入仓库翻译资源、不读取任意环境变量。"),"info"));
     scriptLocaleStatus_=label(tr("需要明确读取；脚本状态未知。"),"info");scriptLocaleStatus_->setTextFormat(Qt::PlainText);scriptLocaleStatus_->setWordWrap(true);scriptLocaleStatus_->setObjectName("scriptLocaleStatus");f.conditions->addWidget(scriptLocaleStatus_);f.conditions->addStretch();
     f.results->addWidget(label(tr("消息选择 · 当前实际观察与回退"),"section"));
-    scriptLocaleRows_=new QTableWidget(0,3);scriptLocaleRows_->setObjectName("scriptLocaleRows");scriptLocaleRows_->setHorizontalHeaderLabels({tr("步骤"),tr("来源 / 观察"),tr("结果")});scriptLocaleRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);scriptLocaleRows_->setSelectionMode(QAbstractItemView::NoSelection);scriptLocaleRows_->verticalHeader()->hide();scriptLocaleRows_->setWordWrap(true);scriptLocaleRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);scriptLocaleRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);scriptLocaleRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);f.results->addWidget(scriptLocaleRows_,1);
-    f.results->addWidget(label(tr("固定翻译缺失探针 · 非 Git 原始错误"),"section"));scriptLocaleFallback_=new QPlainTextEdit;scriptLocaleFallback_->setObjectName("scriptLocaleFallback");scriptLocaleFallback_->setReadOnly(true);scriptLocaleFallback_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);scriptLocaleFallback_->setFixedHeight(66);f.results->addWidget(scriptLocaleFallback_);
+    scriptLocaleRows_=new QTableWidget(0,3,f.results->parentWidget());scriptLocaleRows_->setObjectName("scriptLocaleRows");scriptLocaleRows_->setHorizontalHeaderLabels({tr("步骤"),tr("来源 / 观察"),tr("结果")});scriptLocaleRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);scriptLocaleRows_->setSelectionMode(QAbstractItemView::NoSelection);scriptLocaleRows_->verticalHeader()->hide();scriptLocaleRows_->setWordWrap(true);scriptLocaleRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);scriptLocaleRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);scriptLocaleRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);scriptLocaleRows_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);scriptLocaleRows_->ensurePolished();scriptLocaleRows_->horizontalHeader()->ensurePolished();scriptLocaleRows_->setTextElideMode(Qt::ElideNone);f.results->addWidget(scriptLocaleRows_,1);
+    connect(scriptLocaleRows_->horizontalHeader(),&QHeaderView::sectionResized,scriptLocaleRows_,[table=scriptLocaleRows_]{QTimer::singleShot(0,table,[table]{fitScriptLocaleRows(table);});});
+    f.results->addWidget(label(tr("固定翻译缺失探针 · 非 Git 原始错误"),"section"));scriptLocaleFallback_=new QPlainTextEdit(f.results->parentWidget());scriptLocaleFallback_->setObjectName("scriptLocaleFallback");scriptLocaleFallback_->setReadOnly(true);scriptLocaleFallback_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);scriptLocaleFallback_->ensurePolished();scriptLocaleFallback_->setFixedHeight(3*scriptLocaleFallback_->fontMetrics().lineSpacing()+int(2*scriptLocaleFallback_->document()->documentMargin())+2*scriptLocaleFallback_->frameWidth()+8);f.results->addWidget(scriptLocaleFallback_);
     scriptLocaleLog_=button(tr("操作日志（本次查询）"));scriptLocaleLog_->setObjectName("scriptLocaleLog");f.resultActions->addWidget(scriptLocaleLog_);f.resultActions->addStretch();
     scriptLocaleEnvironment_=button(tr("查看环境信息"));scriptLocaleEnvironment_->setObjectName("scriptLocaleEnvironment");f.resultActions->addWidget(scriptLocaleEnvironment_);
-    f.actions->addWidget(commandPreviewPane(commandPreviewLabel(tr("固定命令目录观察 · Qt 语言与源消息 · 不运行内部助手"),"scriptLocaleCommand"),"scriptLocaleCommandScroll"),1);
+    auto *command=commandPreviewLabel(tr("固定命令目录观察 · Qt 语言与源消息 · 不运行内部助手"),"scriptLocaleCommand");command->setWordWrap(false);
+    auto *commandScroll=commandPreviewPane(command,"scriptLocaleCommandScroll");f.actions->addWidget(commandScroll,1);commandScroll->ensurePolished();command->ensurePolished();commandScroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+    commandScroll->setFixedHeight(std::max(command->minimumHeight(),command->sizeHint().height())+commandScroll->horizontalScrollBar()->sizeHint().height()+2);
     scriptLocaleClose_=button(tr("返回历史"));scriptLocaleClose_->setObjectName("scriptLocaleClose");f.actions->addWidget(scriptLocaleClose_);
     scriptLocaleRun_=button(tr("读取语言环境"),true);scriptLocaleRun_->setObjectName("scriptLocaleRun");f.actions->addWidget(scriptLocaleRun_);pages_->addWidget(f.page);
     if(auto *scroll=findChild<QScrollArea*>("sidebarScroll"))new ObjectQueryNavReveal(scroll,scriptLocaleNav_,pages_,f.page);
@@ -52,7 +77,7 @@ void MainWindow::invalidateScriptLocaleWorkbench(){
     if(!scriptLocalePage_)return;
     const bool own=scriptLocalePending_&&active_&&!pending_&&active_->kind==Kind::ScriptLocaleWorkbench&&active_->request.request_id()==scriptLocaleRequest_&&active_->request.generation()==scriptLocaleGeneration_&&generation_==scriptLocaleGeneration_&&active_->request.component_diagnostic().screen()==199&&active_->request.component_diagnostic().tree_id()==scriptLocaleTree_;
     ++scriptLocaleEpoch_;scriptLocalePending_=false;scriptLocaleResult_.reset();scriptLocaleAudit_.reset();scriptLocaleSnapshot_.clear();scriptLocaleSubmittedEpoch_=scriptLocaleGeneration_=scriptLocaleRequest_=0;
-    scriptLocaleRows_->setRowCount(0);scriptLocaleFallback_->clear();scriptLocaleFallback_->setAccessibleDescription({});scriptLocaleDetails_->setText(tr("尚无已核对的语言观察；Git 脚本有效语言未知。"));scriptLocaleStatus_->setText(tr("旧观察已失效；需要明确重新读取。"));
+    scriptLocaleRows_->setRowCount(0);fitScriptLocaleRows(scriptLocaleRows_);scriptLocaleFallback_->clear();scriptLocaleFallback_->setAccessibleDescription({});scriptLocaleDetails_->setText(tr("尚无已核对的语言观察；Git 脚本有效语言未知。"));scriptLocaleStatus_->setText(tr("旧观察已失效；需要明确重新读取。"));
     if(own){++generation_;cancelActive();}
 }
 bool MainWindow::scriptLocaleWorkbenchCurrent() const{
@@ -98,7 +123,7 @@ void MainWindow::completeScriptLocaleWorkbench(const Job &job,const gitdock::v1:
     const QStringList sources={scriptLocaleSnapshot_.at(2),tr("未读取仓库翻译资源"),tr("固定 Qt 翻译探针")};
     const QString fallback=scriptLocaleSnapshot_.at(4);
     const QStringList outcomes={tr("Qt 候选顺序"),tr("脚本资源未知"),fallback=="source"?tr("回退源文"):fallback=="translated"?tr("Qt 返回译文"):tr("译文不可用")};
-    scriptLocaleRows_->setRowCount(3);for(int i=0;i<3;++i){for(int c=0;c<3;++c){auto *cell=new QTableWidgetItem(c==0?steps.at(i):c==1?sources.at(i):outcomes.at(i));cell->setToolTip(cell->text().toHtmlEscaped());scriptLocaleRows_->setItem(i,c,cell);}scriptLocaleRows_->setRowHeight(i,42);}
+    scriptLocaleRows_->setRowCount(3);for(int i=0;i<3;++i){for(int c=0;c<3;++c){auto *cell=new QTableWidgetItem(c==0?steps.at(i):c==1?sources.at(i):outcomes.at(i));cell->setToolTip(cell->text().toHtmlEscaped());scriptLocaleRows_->setItem(i,c,cell);}}fitScriptLocaleRows(scriptLocaleRows_);
     scriptLocaleFallback_->setPlainText(scriptLocaleSnapshot_.at(3));scriptLocaleFallback_->setAccessibleDescription(scriptLocaleSnapshot_.at(3));
     auto &audit=core_.taskAudit();int matches=0;
     if(audit.fetchScopeMatches(scriptLocaleTree_))for(const auto &record:audit.records())if(record.request==scriptLocaleRequest_&&record.generation==scriptLocaleGeneration_&&record.action==gitdock::v1::Request::kComponentDiagnostic&&record.repository==audit.currentRepository()&&record.tree==audit.currentTree()){

@@ -16,9 +16,32 @@ bool legacyHttpPushEndpoint(const gitdock::v1::TransportEndpoint &e){
 bool legacyHttpPushValue(const std::string &value,uint32_t count,const QStringList &allowed){
     return count<=65536&&(count==0?value=="unobserved":allowed.contains(qs(value)));
 }
+void fitLegacyHttpPushRows(QTableWidget *table){
+    if(!table)return;
+    table->resizeRowsToContents();int rowsHeight=0;
+    for(int i=0;i<table->rowCount();++i){
+        const int height=std::max(30,table->rowHeight(i));
+        if(table->rowHeight(i)!=height)table->setRowHeight(i,height);
+        if(i<2)rowsHeight+=height; // larger real catalogs retain table scrolling
+    }
+    const int needed=table->horizontalHeader()->sizeHint().height()+rowsHeight+2*table->frameWidth()+table->horizontalScrollBar()->sizeHint().height()+2;
+    if(table->minimumHeight()!=needed)table->setMinimumHeight(needed);
+}
 }
 void MainWindow::buildLegacyHttpPushWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("旧式 HTTP 推送"),QStringLiteral("http-push · direct configuration / read only"));legacyHttpPushPage_=f.page;f.page->setObjectName("legacyHttpPushWorkbench");
+    f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);
+    for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,6,6,6);pane->setSpacing(4);}
+    f.resultActions->setSpacing(4);f.actions->setSpacing(4);
+    f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({440,460});
+    f.page->setStyleSheet(QStringLiteral(
+        "QWidget#legacyHttpPushWorkbench QLabel#section {font-size:15px;}"
+        "QWidget#legacyHttpPushWorkbench QLabel#info, QWidget#legacyHttpPushWorkbench QLabel#legacyHttpPushPolicy, QWidget#legacyHttpPushWorkbench QLabel#legacyHttpPushCatalog, QWidget#legacyHttpPushWorkbench QLabel#legacyHttpPushCapability, QWidget#legacyHttpPushWorkbench QLabel#legacyHttpPushStatus {padding:3px 4px;}"
+        "QWidget#legacyHttpPushWorkbench QLabel[commandPreview=\"true\"] {padding:3px 6px;}"
+        "QWidget#legacyHttpPushWorkbench QPushButton {padding:4px 8px;}"
+        "QWidget#legacyHttpPushWorkbench QLineEdit {padding:3px 6px;}"
+        "QWidget#legacyHttpPushWorkbench QHeaderView::section {padding:3px 4px;}"
+        "QWidget#legacyHttpPushWorkbench QTableView::item {padding:2px;}"));
     f.conditions->addWidget(label(tr("调用信息 · 本仓库直接配置"),"section"));
     f.conditions->addWidget(label(tr("明确选择远端名称（不是 URL）")));
     legacyHttpPushRemote_=new QLineEdit;legacyHttpPushRemote_->setMaxLength(64);legacyHttpPushRemote_->setObjectName("legacyHttpPushRemote");f.conditions->addWidget(legacyHttpPushRemote_);
@@ -26,12 +49,15 @@ void MainWindow::buildLegacyHttpPushWorkbench(){
     legacyHttpPushCatalog_=label(tr("组件清单未观察。"),"info");legacyHttpPushCatalog_->setTextFormat(Qt::PlainText);legacyHttpPushCatalog_->setWordWrap(true);legacyHttpPushCatalog_->setObjectName("legacyHttpPushCatalog");f.conditions->addWidget(legacyHttpPushCatalog_);
     f.conditions->addWidget(label(tr("组件关系：push → WebDAV → http-push（关系说明；不建立连接）。"),"info"));f.conditions->addStretch();
     f.results->addWidget(label(tr("兼容性观察 · 实际脱敏远端地址"),"section"));
-    legacyHttpPushRows_=new QTableWidget(0,3);legacyHttpPushRows_->setObjectName("legacyHttpPushRows");legacyHttpPushRows_->setHorizontalHeaderLabels({tr("方向"),tr("协议"),tr("脱敏主机")});legacyHttpPushRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);legacyHttpPushRows_->setSelectionMode(QAbstractItemView::NoSelection);legacyHttpPushRows_->verticalHeader()->hide();legacyHttpPushRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);legacyHttpPushRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);legacyHttpPushRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);f.results->addWidget(legacyHttpPushRows_,1);
+    legacyHttpPushRows_=new QTableWidget(0,3,f.results->parentWidget());legacyHttpPushRows_->setObjectName("legacyHttpPushRows");legacyHttpPushRows_->setHorizontalHeaderLabels({tr("方向"),tr("协议"),tr("脱敏主机")});legacyHttpPushRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);legacyHttpPushRows_->setSelectionMode(QAbstractItemView::NoSelection);legacyHttpPushRows_->verticalHeader()->hide();legacyHttpPushRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);legacyHttpPushRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);legacyHttpPushRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);legacyHttpPushRows_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);legacyHttpPushRows_->setWordWrap(true);legacyHttpPushRows_->setTextElideMode(Qt::ElideNone);legacyHttpPushRows_->ensurePolished();legacyHttpPushRows_->horizontalHeader()->ensurePolished();f.results->addWidget(legacyHttpPushRows_,1);
+    connect(legacyHttpPushRows_->horizontalHeader(),&QHeaderView::sectionResized,legacyHttpPushRows_,[table=legacyHttpPushRows_]{QTimer::singleShot(0,table,[table]{fitLegacyHttpPushRows(table);});});
     legacyHttpPushCapability_=label(tr("WebDAV 写入／服务端认证与能力：未知（未连接）；更新引用：未执行。无写入授权。"),"info");legacyHttpPushCapability_->setTextFormat(Qt::PlainText);legacyHttpPushCapability_->setWordWrap(true);legacyHttpPushCapability_->setObjectName("legacyHttpPushCapability");f.results->addWidget(legacyHttpPushCapability_);
     legacyHttpPushStatus_=label(tr("请明确选择并读取远端。"),"info");legacyHttpPushStatus_->setTextFormat(Qt::PlainText);legacyHttpPushStatus_->setWordWrap(true);legacyHttpPushStatus_->setObjectName("legacyHttpPushStatus");f.results->addWidget(legacyHttpPushStatus_);
     legacyHttpPushLog_=button(tr("操作日志（本次查询）"));legacyHttpPushLog_->setObjectName("legacyHttpPushLog");f.resultActions->addWidget(legacyHttpPushLog_);f.resultActions->addStretch();
     legacyHttpPushWrite_=button(tr("推送／试写（未授权）"));legacyHttpPushWrite_->setObjectName("legacyHttpPushWriteBlocked");legacyHttpPushWrite_->setEnabled(false);f.resultActions->addWidget(legacyHttpPushWrite_);
-    f.actions->addWidget(commandPreviewPane(commandPreviewLabel(tr("直接配置／组件目录 · 只读 · 不发起传输或试写"),"legacyHttpPushCommand"),"legacyHttpPushCommandScroll"),1);
+    auto *command=commandPreviewLabel(tr("直接配置／组件目录 · 只读 · 不发起传输或试写"),"legacyHttpPushCommand");command->setWordWrap(false);
+    auto *commandScroll=commandPreviewPane(command,"legacyHttpPushCommandScroll");f.actions->addWidget(commandScroll,1);commandScroll->ensurePolished();command->ensurePolished();commandScroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+    commandScroll->setFixedHeight(std::max(command->minimumHeight(),command->sizeHint().height())+commandScroll->horizontalScrollBar()->sizeHint().height()+2);
     legacyHttpPushClose_=button(tr("返回历史"));legacyHttpPushClose_->setObjectName("legacyHttpPushClose");f.actions->addWidget(legacyHttpPushClose_);
     legacyHttpPushRun_=button(tr("检查远程地址"),true);legacyHttpPushRun_->setObjectName("legacyHttpPushRun");f.actions->addWidget(legacyHttpPushRun_);pages_->addWidget(f.page);
     if(auto *scroll=findChild<QScrollArea*>("sidebarScroll"))new ObjectQueryNavReveal(scroll,legacyHttpPushNav_,pages_,f.page);
@@ -55,7 +81,7 @@ void MainWindow::invalidateLegacyHttpPushWorkbench(){
     if(!legacyHttpPushPage_)return;
     const bool own=legacyHttpPushPending_&&legacyHttpPushSubmitted_&&active_&&!pending_&&active_->kind==Kind::LegacyHttpPushWorkbench&&active_->request.request_id()==legacyHttpPushRequest_&&active_->request.generation()==legacyHttpPushGeneration_&&generation_==legacyHttpPushGeneration_&&active_->request.transport_security().SerializeAsString()==legacyHttpPushSubmitted_->SerializeAsString();
     ++legacyHttpPushEpoch_;legacyHttpPushPending_=false;legacyHttpPushSubmitted_.reset();legacyHttpPushResult_.reset();legacyHttpPushAudit_.reset();legacyHttpPushRequest_=legacyHttpPushGeneration_=legacyHttpPushSubmittedEpoch_=0;
-    legacyHttpPushRows_->setRowCount(0);legacyHttpPushPolicy_->setText(tr("直接策略未观察；有效配置未知。"));legacyHttpPushCatalog_->setText(tr("组件清单未观察。"));legacyHttpPushStatus_->setText(tr("旧观察已失效；需要明确重新核对。"));if(own){++generation_;cancelActive();}
+    legacyHttpPushRows_->setRowCount(0);fitLegacyHttpPushRows(legacyHttpPushRows_);legacyHttpPushPolicy_->setText(tr("直接策略未观察；有效配置未知。"));legacyHttpPushCatalog_->setText(tr("组件清单未观察。"));legacyHttpPushStatus_->setText(tr("旧观察已失效；需要明确重新核对。"));if(own){++generation_;cancelActive();}
 }
 bool MainWindow::legacyHttpPushCurrent() const{
     const auto q=legacyHttpPushQuery();return q&&!active_&&!pending_&&!legacyHttpPushPending_&&legacyHttpPushResult_&&legacyHttpPushSubmitted_&&legacyHttpPushGeneration_==generation_&&legacyHttpPushSubmittedEpoch_==legacyHttpPushEpoch_&&q->SerializeAsString()==legacyHttpPushSubmitted_->SerializeAsString()&&legacyHttpPushResult_->kind()==2&&legacyHttpPushResult_->tree_id()==q->tree_id()&&legacyHttpPushResult_->remote_name()==q->remote_name()&&!legacyHttpPushResult_->write_allowed()&&!legacyHttpPushResult_->session_verified();
@@ -86,7 +112,7 @@ void MainWindow::completeLegacyHttpPushWorkbench(const Job &job,const gitdock::v
     for(const auto &e:v.endpoints())ok=ok&&legacyHttpPushEndpoint(e);
     if(!ok){invalidateLegacyHttpPushWorkbench();legacyHttpPushStatus_->setText(tr("脱敏配置回应不一致；未开放写入。"));updateLegacyHttpPushWorkbench();return;}
     legacyHttpPushPending_=false;legacyHttpPushResult_=v;
-    legacyHttpPushRows_->setRowCount(v.endpoints_size());for(int i=0;i<v.endpoints_size();++i){const auto &e=v.endpoints(i);const QStringList cells{e.push()?tr("独立推送"):tr("抓取"),qs(e.protocol()),qs(e.host())};for(int j=0;j<3;++j){auto *cell=new QTableWidgetItem(cells.at(j));cell->setData(Qt::AccessibleTextRole,cells.at(j));cell->setToolTip(cells.at(j).toHtmlEscaped());legacyHttpPushRows_->setItem(i,j,cell);}}
+    legacyHttpPushRows_->setRowCount(v.endpoints_size());for(int i=0;i<v.endpoints_size();++i){const auto &e=v.endpoints(i);const QStringList cells{e.push()?tr("独立推送"):tr("抓取"),qs(e.protocol()),qs(e.host())};for(int j=0;j<3;++j){auto *cell=new QTableWidgetItem(cells.at(j));cell->setData(Qt::AccessibleTextRole,cells.at(j));cell->setToolTip(cells.at(j).toHtmlEscaped());legacyHttpPushRows_->setItem(i,j,cell);}}fitLegacyHttpPushRows(legacyHttpPushRows_);
     legacyHttpPushPolicy_->setText(tr("直接策略（不是有效配置）\nprotocol.allow：%1（%2 项）\nprotocol.http.allow：%3（%4 项）\nTLS 校验：%5（%6 项）\n限定 TLS：%7；include：%8；重写：%9。").arg(qs(v.global_policy())).arg(v.global_policy_count()).arg(qs(v.protocol_policy())).arg(v.protocol_policy_count()).arg(qs(v.tls_verify())).arg(v.tls_verify_count()).arg(v.scoped_tls_count()).arg(v.includes()).arg(v.rewrites()?tr("存在"):tr("未观察到")));
     legacyHttpPushCatalog_->setText(v.catalog_observed()?(v.component_listed()?tr("本地命令目录列出 http-push；运行能力未知。"):tr("本地目录未列出 http-push；不代表服务端不可用。")):tr("本地组件目录未知。"));
     auto &audit=core_.taskAudit();int matches=0;
