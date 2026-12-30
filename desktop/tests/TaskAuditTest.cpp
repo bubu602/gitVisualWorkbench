@@ -124,6 +124,19 @@ private slots:
         QVERIFY(audit.setRetention(true));for(const auto &record:audit.records())QVERIFY(!TaskAudit::redacted(record).contains("SECRET_ARCHIVE"));
         QSettings settings;for(const auto &key:settings.allKeys())for(const auto &value:settings.value(key).toMap())QVERIFY(!value.toString().contains("SECRET_ARCHIVE"));
     }
+    void unbornActualStageAuditNeverConvertsUnknownToCompleted(){
+        using namespace gitdock::v1;
+        QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        TaskAudit audit;Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);
+        Response opened;opened.set_request_id(1);opened.set_generation(1);opened.mutable_repository()->set_repo_id("repo");opened.mutable_repository()->set_tree_id("tree");audit.responded(opened);
+        quint64 id=2;auto send=[&](Request req,Response reply){const auto n=id++;req.set_request_id(n);req.set_generation(n);reply.set_request_id(n);reply.set_generation(n);audit.submitted(req);audit.responded(reply);for(const auto &r:audit.records())if(r.request==n)return r.state;return -1;};
+        Request req;auto *q=req.mutable_unborn_stage_confirm();q->set_tree_id("tree");q->set_plan_id(std::string(32,'p'));q->set_explicitly_confirmed(true);q->set_explicitly_recheck_selected(true);q->set_explicitly_publish_new_blob(true);
+        Response response;auto *v=response.mutable_unborn_stage_confirm();v->set_tree_id(q->tree_id());v->set_plan_id(q->plan_id());v->set_phase(ORDINARY_STAGE_PUBLICATION_PHASE_UNKNOWN);v->set_new_blob_may_exist(true);
+        QCOMPARE(send(req,response),int(TaskAudit::Unknown));
+        v->set_phase(ORDINARY_STAGE_PUBLICATION_PHASE_COMPLETED);v->set_durable_backup_verified(true);v->set_readback_verified(true);v->set_working_file_retained(true);v->set_verified_candidate_oid(std::string(40,'a'));QCOMPARE(send(req,response),int(TaskAudit::Unknown));
+        v->set_new_blob_verified(true);QCOMPARE(send(req,response),int(TaskAudit::Completed));
+        v->set_phase(ORDINARY_STAGE_PUBLICATION_PHASE_UNKNOWN);QCOMPARE(send(req,response),int(TaskAudit::Unknown));
+    }
     void sameTipSwitchAuditRequiresExactEchoAndIndependentProof(){
         using namespace gitdock::v1;
         QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -301,6 +314,36 @@ private slots:
         bool valid=false,invalid=false;for(const auto &r:audit.records()){if(r.request==2){valid=true;QCOMPARE(r.state,int(TaskAudit::Completed));}if(r.request==3){invalid=true;QCOMPARE(r.state,int(TaskAudit::Unknown));}}
         QVERIFY(valid&&invalid);
     }
+    void firstStashTypedPlanAndStatusRequirePreservedIndexAndMatchingAction(){
+        using namespace gitdock::v1;
+        QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        TaskAudit audit;const std::string tree="SECRET_STASH_TREE",vault="A0123456789BCDEF";
+        Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);
+        Response opened;opened.set_request_id(1);opened.set_generation(1);opened.mutable_repository()->set_repo_id("SECRET_STASH_REPO");opened.mutable_repository()->set_tree_id(tree);audit.responded(opened);
+        auto send=[&](Request req,Response reply,quint64 id){
+            req.set_request_id(id);req.set_generation(id);reply.set_request_id(id);reply.set_generation(id);audit.submitted(req);audit.responded(reply);
+            for(const auto &r:audit.records())if(r.request==id)return r.state;return int(-1);
+        };
+        Request plan;plan.mutable_ordinary_stash_keep_plan()->set_tree_id(tree);
+        Response reply;auto *p=reply.mutable_ordinary_stash_keep_plan();p->set_tree_id(tree);p->set_vault_id(vault);
+        p->set_plan_id(std::string(32,'p'));p->set_receipt_digest(std::string(32,'r'));p->set_challenge(std::string(32,'c'));p->set_raw_index_digest(std::string(32,'i'));
+        p->set_candidate_oid(std::string(40,'a'));p->set_expected_old_oid(std::string(40,'b'));p->set_tree_oid(std::string(40,'c'));p->set_stash_index_oid(std::string(40,'d'));p->set_stash_keeps_index(true);
+        p->set_independently_restored(true);p->set_source_unchanged(true);
+        auto *m=p->add_members();m->set_path_key("SECRET_MEMBER");m->set_staged_oid(std::string(40,'e'));m->set_staged_bytes(17);m->set_live_bytes(17);p->add_changed_path_keys("SECRET_MEMBER");
+        QCOMPARE(send(plan,reply,2),int(TaskAudit::Completed));
+        m->set_live_differs(true);QCOMPARE(send(plan,reply,3),int(TaskAudit::Unknown));m->set_live_differs(false);
+        p->clear_changed_path_keys();QCOMPARE(send(plan,reply,4),int(TaskAudit::Unknown));p->add_changed_path_keys("SECRET_MEMBER");
+        p->set_stash_keeps_index(false);QCOMPARE(send(plan,reply,5),int(TaskAudit::Unknown));p->set_stash_keeps_index(true);
+        Request born;born.mutable_ordinary_born_plan()->set_tree_id(tree);Response br;*br.mutable_ordinary_born_plan()=*p;
+        QCOMPARE(send(plan,br,6),int(TaskAudit::Unknown));QCOMPARE(send(born,br,7),int(TaskAudit::Unknown));
+        Request confirm;confirm.mutable_ordinary_stash_keep_confirm()->set_tree_id(tree);Response cr;auto *c=cr.mutable_ordinary_stash_keep_confirm();
+        c->set_workspace_id(vault);c->set_plan_id(std::string(32,'p'));c->set_task_id(7);c->set_sequence(3);c->set_verified_commit_oid(std::string(40,'a'));
+        c->set_state(FIRST_COMMIT_TASK_STATE_PARTIAL);QCOMPARE(send(confirm,cr,8),int(TaskAudit::Unknown));
+        c->set_state(FIRST_COMMIT_TASK_STATE_COMPLETED);QCOMPARE(send(confirm,cr,9),int(TaskAudit::Completed));
+        Request recover;recover.mutable_ordinary_stash_keep_recover()->set_tree_id(tree);QCOMPARE(send(recover,cr,10),int(TaskAudit::Unknown));
+        Response rr;*rr.mutable_ordinary_stash_keep_recover()=*c;QCOMPARE(send(recover,rr,11),int(TaskAudit::Completed));
+        QVERIFY(audit.setRetention(true));for(const auto &r:audit.records())QVERIFY(!TaskAudit::redacted(r).contains("SECRET"));
+    }
     void relatedWorktreeSwitchKeepsOldTaskAndBindsNewScope(){
         using namespace gitdock::v1;QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
         TaskAudit audit;Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);
@@ -344,6 +387,10 @@ private slots:
         Request text;auto *t=text.mutable_text_conflict();t->set_tree_id("tree");t->set_snapshot_id(b->snapshot_id());t->set_path_key(b->path_key());t->set_explicitly_read_selected(true);t->set_choice(TEXT_CONFLICT_STAGE3);t->set_expected_binding(std::string(32,'z'));
         Response tr;auto *tv=tr.mutable_text_conflict();*tv->mutable_query()=*t;*tv->mutable_proof()=*v;tv->set_binding(t->expected_binding());tv->set_live_sha256(std::string(32,'x'));tv->set_live_mode(0644);tv->set_source_working_rechecked(true);tv->set_live_total_lines(3);for(int i=1;i<=3;++i)tv->add_live_lines()->set_line(i);auto *block=tv->add_blocks();block->set_start_line(1);block->set_separator_line(2);block->set_end_line(3);for(int i=1;i<=3;++i){auto *s=tv->add_text_sides();s->set_stage(i);s->set_text_available(true);}
         QCOMPARE(send(text,tr,6),int(TaskAudit::Completed));tv->set_source_working_rechecked(false);QCOMPARE(send(text,tr,7),int(TaskAudit::Unknown));
+        Request writer;auto *w=writer.mutable_ordinary_conflict_index_confirm();w->set_tree_id("tree");w->set_plan_id(std::string(32,'w'));w->set_explicitly_confirmed(true);w->set_explicitly_recheck_selected(true);
+        Response published;auto *receipt=published.mutable_ordinary_conflict_index_confirm();receipt->set_tree_id("tree");receipt->set_plan_id(w->plan_id());receipt->set_phase(ORDINARY_CONFLICT_INDEX_COMPLETED);receipt->set_durable_backup_verified(true);receipt->set_readback_verified(true);receipt->set_working_file_retained(true);receipt->set_index_only(true);receipt->set_verified_candidate_oid(std::string(40,'a'));
+        QCOMPARE(send(writer,published,8),int(TaskAudit::Completed));receipt->set_plan_id(std::string(32,'x'));QCOMPARE(send(writer,published,9),int(TaskAudit::Unknown));
+        receipt->set_plan_id(w->plan_id());receipt->set_phase(ORDINARY_CONFLICT_INDEX_UNKNOWN);QCOMPARE(send(writer,published,10),int(TaskAudit::Unknown));
         for(const auto &r:audit.records())QVERIFY(!TaskAudit::redacted(r).contains("PRIVATE_PATH"));
     }
     void ownedRemoteStatusUnknownUntilReadbackAndOptInSeparate(){

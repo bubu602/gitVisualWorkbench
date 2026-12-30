@@ -19,6 +19,7 @@ inline void applyGitDockTheme(QApplication &app) {
         QScrollBar#commandPreviewHorizontal::add-page:horizontal, QScrollBar#commandPreviewHorizontal::sub-page:horizontal { background: transparent; }
         QPushButton { border: 1px solid #B6C3D8; border-radius: 7px; padding: 8px 12px; min-height: 23px; background: #FFF; }
         QPushButton:hover { background: #E5EEFF; border-color: #164FEB; }
+        QWidget#sidebar QPushButton { padding: 8px 8px; }
         QPushButton[primary="true"] { background: #164FEB; border-color: #164FEB; color: white; font-weight: 700; }
         QPushButton[primary="true"]:hover { background: #1642CB; }
         QPushButton:disabled { background: #F6F8FC; color: #697996; border-color: #D9E1EE; }

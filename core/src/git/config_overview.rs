@@ -49,7 +49,7 @@ pub(super) fn review_remote_name(name:&str)->bool{
         b.iter().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'.'|b'_'|b'-'))&&
         !name.contains("..")&&!name.ends_with('.')&&!name.ends_with(".lock")
 }
-fn review_branch_tail(tail:&str)->bool{
+pub(super) fn review_branch_tail(tail:&str)->bool{
     !tail.is_empty()&&tail.len()<=180&&!tail.contains("..")&&tail.split('/').all(|p|!p.is_empty()&&!p.starts_with('.')&&!p.ends_with('.')&&!p.ends_with(".lock")&&p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-')))
 }
 fn name_label(raw:&[u8])->String{
@@ -97,7 +97,7 @@ pub(super) fn live_challenge()->Result<[u8;32]>{
     #[cfg(not(target_os="linux"))]
     {Err(unsupported())}
 }
-fn live_endpoint(raw:&[u8],name:&str)->Result<String>{
+pub(super) fn live_endpoint(raw:&[u8],name:&str)->Result<String>{
     let refused=||failure(ErrorCode::Unsupported,"实时读取仅支持唯一直接登记的应用自有本地接收器；不支持 include、重写、凭据或外部传输");
     let prefix=format!("remote.{name}.");
     let overlapping=format!("remote.{name}/");

@@ -1,10 +1,51 @@
 // Actual ordinary born commit: an explicit bounded current-main transaction,
 // never an app-owned rehearsal and never a general ordinary repository writer.
 use super::*;
-use crate::{born_commit as bc,index_transaction::{self as it,RestoreTarget},first_commit_cli::BornUpdate,selection::Blob};
+use crate::{born_commit as bc,index_transaction::{self as it,RestoreTarget},first_commit_cli::{BornUpdate,PreparedStash},selection::Blob};
 const BORN_PREFIX:&str="gitdock-ordinary-born-";
 const AMEND_PREFIX:&str="gitdock-ordinary-amend-";
-fn profile(amend:bool)->(&'static str,&'static [u8]){if amend{(AMEND_PREFIX,b"GDOA\x01")}else{(BORN_PREFIX,b"GDOB\x01")}}
+const STASH_PREFIX:&str="gitdock-ordinary-stash-";
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Profile{Born,Amend,Stash}
+fn stash_denied()->pb::Failure{failure(pb::ErrorCode::Unsupported,"仅支持受信任直接 Linux 当前 main 的首次贮藏，已暂存跟踪修改与全部工作文件原始字节一致；不清理未暂存或未跟踪文件")}
+fn profile(p:Profile)->(&'static str,&'static [u8]){match p{Profile::Born=>(BORN_PREFIX,b"GDOB\x01"),Profile::Amend=>(AMEND_PREFIX,b"GDOA\x01"),Profile::Stash=>(STASH_PREFIX,b"GDOS\x01")}}
+fn stash_message(raw:&[u8])->Result<&str>{
+    let split=raw.windows(2).position(|x|x==b"\n\n").ok_or_else(bad)?;
+    let message=std::str::from_utf8(&raw[split+2..]).map_err(|_|od())?;
+    if !message.starts_with("On main: ")||message.len()>300||message.bytes().any(|b|b<32||b==127)||message.as_bytes().windows(2).any(|b|b==b"  "){return Err(od());}Ok(message)
+}
+fn stash_candidate(n:&Native,path:&Path,old:&CommitStamp,oid:&str,c:&Cancel)->Result<(CommitStamp,Vec<u8>,CommitStamp,Vec<u8>)>{
+    let raw=n.run(path,&["cat-file","commit",oid],None,c)?;
+    let candidate=stamp(n,path,oid,c)?;let message=stash_message(&raw)?;
+    if line(n.run(path,&["hash-object","-t","commit","--stdin"],Some(&raw),c)?)?!=oid{return Err(bad());}
+    let mut header=raw.split(|b|*b==b'\n');header.next();header.next();
+    let index_oid=std::str::from_utf8(header.next().and_then(|v|v.strip_prefix(b"parent ")).ok_or_else(bad)?).map_err(|_|bad())?;
+    if index_oid.len()!=old.oid.len()||!index_oid.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(od());}
+    let index_raw=n.run(path,&["cat-file","commit",index_oid],None,c)?;let index=stamp(n,path,index_oid,c)?;
+    if line(n.run(path,&["hash-object","-t","commit","--stdin"],Some(&index_raw),c)?)?!=index_oid{return Err(bad());}
+    bc::verify_stash(&raw,&candidate,&index_raw,&index,old,message.as_bytes()).map_err(map)?;
+    Ok((candidate,raw,index,index_raw))
+}
+pub(super) fn observed_stash(n:&Native,s:&OrdinarySource,old:&CommitStamp,oid:&str,catalog:&Manifest,c:&Cancel)->Result<(CommitStamp,CommitStamp)>{
+    let (candidate,raw,index,_)=stash_candidate(n,&s.root,old,oid,c)?;
+    let tree=std::str::from_utf8(&candidate.tree_oid).map_err(|_|bad())?;
+    if catalog.index.len()!=catalog.worktree.len()||n.run(&s.root,&["ls-tree","-r","-z",tree],None,c)?!=native_tree_lines(&catalog.index)?||
+        !catalog.index.iter().zip(&catalog.worktree).all(|(i,w)|i.path_key==w.path_key&&i.blob==w.content&&i.mode==(0o100000|w.mode)){return Err(od());}
+    let log=regular(&s.root.join(".git/logs/refs/stash"),1024)?;
+    let row=log.strip_suffix(b"\n").ok_or_else(bad)?;
+    if row.contains(&b'\n'){return Err(bad());}
+    let prefix=format!("{} {oid} ","0".repeat(oid.len()));
+    let body=row.strip_prefix(prefix.as_bytes()).ok_or_else(bad)?;
+    let tab=body.iter().position(|b|*b==b'\t').ok_or_else(bad)?;
+    if &body[tab+1..]!=stash_message(&raw)?.as_bytes(){return Err(bad());}
+    // Native identity matches the stash commit's explicit committer;
+    // timestamp may legitimately differ between review and confirmation.
+    let identity=body[..tab].iter().rposition(|b|*b==b'>').ok_or_else(bad)?;
+    let commit_identity=raw.split(|b|*b==b'\n').find_map(|l|l.strip_prefix(b"committer ")).ok_or_else(bad)?;
+    let end=commit_identity.iter().rposition(|b|*b==b'>').ok_or_else(bad)?;
+    if body[..=identity]!=commit_identity[..=end]||n.run(&s.root,&["reflog","show","--format=%H","refs/stash"],None,c)?!=format!("{oid}\n").as_bytes(){return Err(bad());}
+    Ok((candidate,index))
+}
 struct HeadEntry{file:String,mode:u32,oid:String}
 fn head_entries(n:&Native,source:&OrdinarySource,old:&CommitStamp,c:&Cancel)->Result<Vec<HeadEntry>>{
     let tree=std::str::from_utf8(&old.tree_oid).map_err(|_|bad())?;
@@ -68,24 +109,31 @@ impl RestoreTarget for OrdinaryBornDestination<'_>{
     }
 }
 pub struct OrdinaryBornSession{
-    id:String,n:Native,source:OrdinarySource,old:CommitStamp,candidate:CommitStamp,raw:Vec<u8>,old_raw:Option<Vec<u8>>,pack:Vec<u8>,author_name:String,author_email:String,
+    id:String,n:Native,source:OrdinarySource,old:CommitStamp,candidate:CommitStamp,raw:Vec<u8>,old_raw:Option<Vec<u8>>,stash:bool,pack:Vec<u8>,author_name:String,author_email:String,
     prepared:Option<bc::Prepared>,receipt:bc::Receipt,store:Store,ledger:Option<Ledger>,records:Records,raw_record:RecordSpec,challenge:[u8;32],generation:u64,task:Option<i64>
 }
 impl OrdinaryBornSession{
     pub async fn prepare(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{
-        tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,q,generation,false,c)).await.map_err(|_|bad())?
+        tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,q,generation,Profile::Born,c)).await.map_err(|_|bad())?
     }
     pub async fn prepare_amend(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryAmendPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{
         if !q.explicitly_rewrite_message||!q.explicitly_preserve_index{return Err(od());}
         let q=pb::OrdinaryBornPlanRequest{tree_id:q.tree_id,expected_old_oid:q.expected_old_oid,changed_path_keys:Vec::new(),author_name:q.author_name,author_email:q.author_email,message:q.message,explicitly_all_staged_changes:false,explicitly_private_backup:q.explicitly_private_backup,explicitly_preserve_live:q.explicitly_preserve_live};
-        tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,q,generation,true,c)).await.map_err(|_|bad())?
+        tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,q,generation,Profile::Amend,c)).await.map_err(|_|bad())?
     }
-    fn prepare_sync(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornPlanRequest,generation:u64,amend:bool,c:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{
-        Native::check_pin()?;if generation==0||q.tree_id!=repo.tree_id||q.expected_old_oid!=repo.head_oid||q.explicitly_all_staged_changes==amend||
+    pub async fn prepare_stash(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryStashKeepPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{
+        if !q.explicitly_keep_index||!q.explicitly_first_stash||!q.explicitly_staged_only||q.include_untracked{return Err(stash_denied());}
+        let q=pb::OrdinaryBornPlanRequest{tree_id:q.tree_id,expected_old_oid:q.expected_old_oid,changed_path_keys:Vec::new(),author_name:q.author_name,author_email:q.author_email,message:q.message,explicitly_all_staged_changes:false,explicitly_private_backup:q.explicitly_private_backup,explicitly_preserve_live:true};
+        tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,q,generation,Profile::Stash,c)).await.map_err(|_|bad())?
+    }
+    fn prepare_sync(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornPlanRequest,generation:u64,mode:Profile,c:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{
+        let amend=mode==Profile::Amend;let stash=mode==Profile::Stash;
+        Native::check_pin()?;if generation==0||q.tree_id!=repo.tree_id||q.expected_old_oid!=repo.head_oid||q.explicitly_all_staged_changes!=(mode==Profile::Born)||
             !q.explicitly_private_backup||!q.explicitly_preserve_live{return Err(od());}
         crate::commit_review::validate_message(&q.message)?;let author=author(&q.author_name,&q.author_email)?;
-        let selected=if amend{Vec::new()}else{selected_names(q.changed_path_keys,true)?};
-        let (prefix,magic)=profile(amend);
+        let selected=if amend||stash{Vec::new()}else{selected_names(q.changed_path_keys,true)?};
+        if stash&&(q.message.len()>256||q.message.trim()!=q.message||q.message.starts_with('-')||q.message.bytes().any(|b|b<32||b==127)||q.message.as_bytes().windows(2).any(|b|b==b"  ")){return Err(failure(pb::ErrorCode::InvalidRequest,"贮藏说明须为精确单行且不含连续空格；原生引用日志会折叠这些空格"));}
+        let (prefix,magic)=profile(mode);
         let source=select_born_source(&repo,identity,&c)?;
         let temp=tempfile::Builder::new().prefix(prefix).rand_bytes(16).permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root_dir()?).map_err(|_|bad())?;
         let root=temp.path().canonicalize().map_err(|_|bad())?;private_dir(&root)?;
@@ -93,12 +141,17 @@ impl OrdinaryBornSession{
         let id=root.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix(prefix)).ok_or_else(bad)?.to_owned();
         if !name_valid(&id){return Err(bad());}
         let n=Native::install(&exe,&root)?;
-        let (initial,mut contents,raw_index)=ordinary_observe(&n,&source,false,&c)?;
+        let (initial,mut contents,raw_index,_)=ordinary_observe_profile(&n,&source,false,stash,&c)?;
+        if stash{absent(&source.root.join(".git/refs/stash"))?;absent(&source.root.join(".git/logs/refs/stash"))?;}
         let old=initial.commit.clone().ok_or_else(bad)?;let old_oid=String::from_utf8(old.oid.clone()).map_err(|_|bad())?;
         if old_oid!=q.expected_old_oid{return Err(bad());}
         let heads=head_entries(&n,&source,&old,&c)?;
         let changed=heads.iter().zip(&initial.catalog.index).filter_map(|(h,i)|if h.oid.as_bytes()!=i.oid{Some(h.file.clone())}else{None}).collect::<Vec<_>>();
-        if !amend&&(changed.is_empty()||changed!=selected){return Err(od());}
+        if !amend&&!stash&&(changed.is_empty()||changed!=selected){return Err(od());}
+        if stash{
+            if !initial.catalog.index.iter().zip(&initial.catalog.worktree).all(|(i,w)|i.path_key==w.path_key&&i.blob==w.content&&i.mode==(0o100000|w.mode)){return Err(stash_denied());}
+            if changed.is_empty(){return Err(failure(pb::ErrorCode::Unsupported,"没有可保存的已暂存修改；未创建贮藏"));}
+        }
         let candidate_path=root.join("candidate");let restored=root.join("independent-restore");let vault=root.join("vault");make_dir(&vault)?;
         let bundle_path=vault.join("source.bundle");let bp=bundle_path.to_str().ok_or_else(bad)?;
         n.run(&source.root,&["bundle","create",bp,"refs/heads/main"],None,&c)?;
@@ -117,6 +170,25 @@ impl OrdinaryBornSession{
         if n.run(&candidate_path,&["ls-files","--stage","-z"],None,&c)?!=native_index_lines(&initial.catalog.index)?{return Err(bad());}
         let staged_tree=line(n.run(&candidate_path,&["write-tree"],None,&c)?)?;
         if (!amend&&staged_tree.as_bytes()==old.tree_oid)||n.run(&candidate_path,&["ls-tree","-r","-z",&staged_tree],None,&c)?!=native_tree_lines(&initial.catalog.index)?{return Err(od());}
+        let (tree,next,raw,old_raw,candidate,stash_index)=if stash{
+            for (i,w) in initial.catalog.index.iter().zip(&initial.catalog.worktree){
+                let name=std::str::from_utf8(&i.path_key).map_err(|_|bad())?;let data=contents.get(&w.content.as_ref().ok_or_else(bad)?.digest).ok_or_else(bad)?;
+                let path=candidate_path.join(name);let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(w.mode).open(&path).map_err(|_|bad())?;
+                f.write_all(data).and_then(|_|f.sync_all()).map_err(|_|bad())?;fs::set_permissions(&path,fs::Permissions::from_mode(w.mode)).map_err(|_|bad())?;
+            }
+            let name=format!("user.name={}",q.author_name);let email=format!("user.email={}",q.author_email);
+            let next=line(n.run(&candidate_path,&["-c",&name,"-c",&email,"stash","create",&q.message],None,&c)?)?;
+            let (candidate,raw,index,index_raw)=stash_candidate(&n,&candidate_path,&old,&next,&c)?;
+            let expected=format!("On main: {}",q.message);
+            if candidate.tree_oid!=staged_tree.as_bytes()||stash_message(&raw)?!=expected{return Err(bad());}
+            for object in [&raw,&index_raw]{
+                for header in ["author","committer"]{
+                    let prefix=format!("{header} {author} ");
+                    if !object.split(|b|*b==b'\n').take_while(|l|!l.is_empty()).any(|l|l.starts_with(prefix.as_bytes())){return Err(bad());}
+                }
+            }
+            (staged_tree.clone(),next,raw,None,candidate,Some((index,index_raw)))
+        }else{
         let (tree,parent,old_raw)=if amend{
             let raw=n.run(&candidate_path,&["cat-file","commit",&old_oid],None,&c)?;
             let parents=bc::amend_parents(&raw,&old).map_err(map)?;
@@ -127,10 +199,13 @@ impl OrdinaryBornSession{
         let next=line(n.run(&candidate_path,&["hash-object","-w","-t","commit","--stdin"],Some(&raw),&c)?)?;
         if n.run(&candidate_path,&["cat-file","commit",&next],None,&c)?!=raw{return Err(bad());}
         let candidate=stamp(&n,&candidate_path,&next,&c)?;
+            (tree,next,raw,old_raw,candidate,None)
+        };
         // Existing complete old DAG is independently restored above. Export
         // only new reachable objects; no thin pack or arbitrary input.
         let pack=n.run(&candidate_path,&["pack-objects","--stdout","--revs"],Some(format!("{next}\n^{old_oid}\n").as_bytes()),&c)?;
-        let review=if let Some(old_raw)=&old_raw{bc::Review::prepare_amend(&initial,&q.message,staged_tree.as_bytes(),candidate.clone(),&raw,old_raw)}
+        let review=if let Some((index,index_raw))=&stash_index{bc::Review::prepare_stash(&initial,staged_tree.as_bytes(),candidate.clone(),&raw,index,index_raw,stash_message(&raw)?.as_bytes())}
+            else if let Some(old_raw)=&old_raw{bc::Review::prepare_amend(&initial,&q.message,staged_tree.as_bytes(),candidate.clone(),&raw,old_raw)}
             else{bc::Review::prepare(&initial,&q.message,staged_tree.as_bytes(),candidate.clone(),&raw)}.map_err(map)?;
         let manifest=review.manifest(&initial,content(&bundle)).map_err(map)?;let plan=review.plan_key();
         let mut a=Cursor::new(Vec::new());let report=write_archive(&mut a,&manifest,|r|contents.get(&r.digest).cloned().map(Cursor::new).ok_or_else(||std::io::Error::other("missing exact history/index/live content")),||*c.borrow()).map_err(|e|map(e.into()))?;
@@ -156,7 +231,7 @@ impl OrdinaryBornSession{
         enrolled.extend(source.mnt.to_be_bytes());enrolled.extend(source.index_identity.0.to_be_bytes());enrolled.extend(source.index_identity.1.to_be_bytes());enrolled.extend(source.index_mode.to_be_bytes());
         write_new_sync(&root.join("enrollment"),&enrolled)?;
         let mut challenge=[0;32];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut challenge)).map_err(|_|bad())?;
-        if ordinary_observe(&n,&source,false,&c)?.0.fingerprint().map_err(map)?!=initial.fingerprint().map_err(map)?{return Err(bad());}
+        if ordinary_observe_profile(&n,&source,false,stash,&c)?.0.fingerprint().map_err(map)?!=initial.fingerprint().map_err(map)?{return Err(bad());}
         fs::File::open(&root).and_then(|f|f.sync_all()).map_err(|_|bad())?;fs::File::open(root.parent().ok_or_else(bad)?).and_then(|f|f.sync_all()).map_err(|_|bad())?;
         if temp.into_path()!=root{return Err(bad());}
         let members=initial.catalog.index.iter().zip(&initial.catalog.worktree).map(|(i,w)|{
@@ -169,8 +244,8 @@ impl OrdinaryBornSession{
         }else{Vec::new()};
         let p=pb::OrdinaryBornPlan{tree_id:q.tree_id,vault_id:id.clone(),plan_id:plan.0.to_vec(),receipt_digest:stored.digest.0.to_vec(),challenge:challenge.to_vec(),
             candidate_oid:next,tree_oid:tree,expected_old_oid:old_oid,author,message:q.message,raw_index_digest:source.raw.0.to_vec(),
-            independently_restored:true,source_unchanged:true,publication_authorized:true,members,amend_original_tree_oid:if amend{String::from_utf8(old.tree_oid.clone()).map_err(|_|bad())?}else{String::new()},amend_preserved_parent_oids:amend_parent_oids,amend_preserves_index:amend,changed_path_keys:if amend{Vec::new()}else{changed.into_iter().map(String::into_bytes).collect()}};
-        Ok((p,Self{id,n,source,old,candidate,raw,old_raw,pack,author_name:q.author_name,author_email:q.author_email,prepared:Some(prepared),receipt,store,ledger:Some(ledger),
+            independently_restored:true,source_unchanged:true,publication_authorized:true,members,amend_original_tree_oid:if amend{String::from_utf8(old.tree_oid.clone()).map_err(|_|bad())?}else{String::new()},amend_preserved_parent_oids:amend_parent_oids,amend_preserves_index:amend,stash_index_oid:if let Some((index,_))=&stash_index{String::from_utf8(index.oid.clone()).map_err(|_|bad())?}else{String::new()},stash_keeps_index:stash,changed_path_keys:if amend{Vec::new()}else{changed.into_iter().map(String::into_bytes).collect()}};
+        Ok((p,Self{id,n,source,old,candidate,raw,old_raw,stash,pack,author_name:q.author_name,author_email:q.author_email,prepared:Some(prepared),receipt,store,ledger:Some(ledger),
             records:Records{backup,receipt:stored},raw_record,challenge,generation,task:None}))
     }
 }
@@ -180,7 +255,7 @@ fn born_raw(store:&Store,raw:RecordSpec,source:&OrdinarySource,c:&Cancel)->TxRes
 }
 struct BornPublisher<'a>{s:&'a OrdinaryBornSession,lease:IndexLease,c:Cancel,before:Key}
 impl bc::LockedBornCommit for BornPublisher<'_>{
-    fn observe(&self)->TxResult<Image>{Ok(tx(ordinary_observe(&self.s.n,&self.s.source,true,&self.c))?.0)}
+    fn observe(&self)->TxResult<Image>{Ok(tx(ordinary_observe_profile(&self.s.n,&self.s.source,true,self.s.stash,&self.c))?.0)}
     fn verify_backup(&self,r:&bc::Receipt)->TxResult<bc::CheckedBackup>{r.recheck_backup(self.s.store.read(self.s.records.backup,||*self.c.borrow()).map_err(|_|Error::Unverified)?,||*self.c.borrow())}
     fn verify_raw_index(&self,r:&bc::Receipt)->TxResult<()>{r.verify_raw_index(&born_raw(&self.s.store,self.s.raw_record,&self.s.source,&self.c)?)}
     fn prepare(&mut self,old:&CommitStamp,candidate:&CommitStamp)->TxResult<()>{
@@ -200,9 +275,20 @@ impl bc::LockedBornCommit for BornPublisher<'_>{
                 s.n.run(&s.source.root,&["ls-tree","-r","-z",std::str::from_utf8(&s.old.tree_oid).unwrap_or("")],None,c).ok().as_ref()==Some(&expected)
         }else{native_tree_lines(&initial.catalog.index).ok()==Some(expected)};
         if !tree_correct||native_index_lines(&initial.catalog.index).ok()!=Some(staged){return Publication::Unknown;}
+        if s.stash&&stash_candidate(&s.n,&s.source.root,&s.old,oid,c).ok().as_ref().map(|v|&v.0)!=Some(&s.candidate){return Publication::Unknown;}
         if self.observe().and_then(|i|i.fingerprint())!=Ok(self.before)||*c.borrow()||s.n.attest().is_err(){return Publication::Unknown;}
         let rt=match tokio::runtime::Builder::new_current_thread().enable_all().build(){Ok(v)=>v,Err(_)=>return Publication::Unknown};
         let result=rt.block_on(async{
+            if s.stash{
+                let Ok(old)=std::str::from_utf8(&s.old.oid)else{return Publication::Unknown;};
+                let Ok(msg)=stash_message(&s.raw)else{return Publication::Unknown;};
+                let Ok(p)=PreparedStash::pin(&s.source.root,&s.n.exe,old,oid,&s.author_name,&s.author_email,msg,&self.lease).await else{return Publication::Unknown;};
+                let n=s.n.clone();let source=s.source.clone();let cancel=c.clone();let before=self.before;
+                let fresh=tokio::task::spawn_blocking(move||ordinary_observe_profile(&n,&source,true,true,&cancel).ok().and_then(|(i,_,_,_)|i.fingerprint().ok())).await.ok().flatten();
+                if fresh!=Some(before)||*c.borrow()||s.n.attest().is_err()||p.verify().is_err()||self.verify_backup(&s.receipt).is_err()||self.verify_raw_index(&s.receipt).is_err(){p.abort().await;return Publication::Unknown;}
+                return p.commit().await;
+            }
+
             let pin=if let Some(old_raw)=&s.old_raw{BornUpdate::pin_amend(&s.source.root,&s.n.exe,"main",&s.old,&s.candidate,&s.raw,old_raw,&self.lease)}
                 else{BornUpdate::pin(&s.source.root,&s.n.exe,"main",&s.old,&s.candidate,&s.raw,&self.lease)};
             let Ok(pin)=pin.and_then(|p|p.explicit_reflog_identity(&s.author_name,&s.author_email))else{return Publication::Unknown;};
@@ -215,25 +301,26 @@ impl bc::LockedBornCommit for BornPublisher<'_>{
         if s.n.attest().is_err(){Publication::Unknown}else{result}
     }
 }
-struct BornRecovered<'a>{n:&'a Native,s:&'a OrdinarySource,store:&'a Store,records:Records,raw:RecordSpec,c:Cancel}
+struct BornRecovered<'a>{n:&'a Native,s:&'a OrdinarySource,store:&'a Store,records:Records,raw:RecordSpec,stash:bool,c:Cancel}
 impl bc::RecoveryGuard for BornRecovered<'_>{
     fn verify_backup(&self,r:&bc::Receipt)->TxResult<bc::CheckedBackup>{r.recheck_backup(self.store.read(self.records.backup,||*self.c.borrow()).map_err(|_|Error::Unverified)?,||*self.c.borrow())}
     fn verify_raw_index(&self,r:&bc::Receipt)->TxResult<()>{r.verify_raw_index(&born_raw(self.store,self.raw,self.s,&self.c)?)}
-    fn observe_after_stop(&self,_:Task)->TxResult<Image>{Ok(tx(ordinary_observe(self.n,self.s,false,&self.c))?.0)}
+    fn observe_after_stop(&self,_:Task)->TxResult<Image>{Ok(tx(ordinary_observe_profile(self.n,self.s,false,self.stash,&self.c))?.0)}
 }
-fn born_status(id:String,r:&bc::Receipt,t:Task,store:&Store,records:Records,raw:RecordSpec,n:&Native,s:&OrdinarySource,c:&Cancel)->Result<pb::OwnedFirstStatus>{
-    let guard=BornRecovered{n,s,store,records,raw,c:c.clone()};
+fn born_status(id:String,r:&bc::Receipt,t:Task,store:&Store,records:Records,raw:RecordSpec,n:&Native,s:&OrdinarySource,stash:bool,c:&Cancel)->Result<pb::OwnedFirstStatus>{
+    let guard=BornRecovered{n,s,store,records,raw,stash,c:c.clone()};
     bc::RecoveryGuard::verify_raw_index(&guard,r).map_err(map)?;
     let oid=if t.state==State::Completed{
         bc::RecoveryGuard::verify_backup(&guard,r).map_err(map)?;
-        let (i,_,_)=ordinary_observe(n,s,false,c)?;
+        let (i,_,_,stash_oid)=ordinary_observe_profile(n,s,false,stash,c)?;
         if !r.matches_completed(&i).map_err(map)?{return Err(bad());}
-        String::from_utf8(i.catalog.head_oid).map_err(|_|bad())?
+        if stash{stash_oid.ok_or_else(bad)?}else{String::from_utf8(i.catalog.head_oid).map_err(|_|bad())?}
     }else{String::new()};
     Ok(status(id,r.plan_key(),t,oid))
 }
 impl OrdinaryBornSession{
     pub fn is_amend(&self)->bool{self.old_raw.is_some()}
+    pub fn is_stash(&self)->bool{self.stash}
     pub async fn confirm(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornConfirmRequest,generation:u64,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){
         tokio::task::spawn_blocking(move||{let mut s=self;let r=s.confirm_sync(repo,identity,q,generation,c);(r,s)}).await.expect("ordinary born worker stopped; no replay")
     }
@@ -243,9 +330,9 @@ impl OrdinaryBornSession{
             q.plan_id!=self.receipt.plan_key().0||q.receipt_digest!=self.records.receipt.digest.0||q.challenge!=self.challenge||!q.explicitly_confirmed{return Err(od());}
         let mut ledger=self.ledger.take().ok_or_else(bad)?;
         let result=(||{
-            if let Some(id)=self.task{return born_status(self.id.clone(),&self.receipt,ledger.get(id).map_err(|_|bad())?,&self.store,self.records,self.raw_record,&self.n,&self.source,&c);}
+            if let Some(id)=self.task{return born_status(self.id.clone(),&self.receipt,ledger.get(id).map_err(|_|bad())?,&self.store,self.records,self.raw_record,&self.n,&self.source,self.stash,&c);}
             let prepared=self.prepared.take().ok_or_else(bad)?;
-            let (initial,_,_)=ordinary_observe(&self.n,&self.source,false,&c)?;
+            let (initial,_,_,_)=ordinary_observe_profile(&self.n,&self.source,false,self.stash,&c)?;
             if initial.commit.as_ref()!=Some(&self.old){return Err(bad());}
             let raw=born_raw(&self.store,self.raw_record,&self.source,&c).map_err(map)?;
             let mut bytes=Vec::new();self.store.read(self.records.receipt,||*c.borrow()).map_err(|_|bad())?.read_to_end(&mut bytes).map_err(|_|bad())?;
@@ -253,19 +340,22 @@ impl OrdinaryBornSession{
             let before=initial.fingerprint().map_err(map)?;
             let t=if let Some(p)=pending{p.claim(&mut ledger).map_err(map)?.execute(&mut ledger,
                 ||Ok(BornPublisher{s:self,lease:IndexLease::acquire(&self.source.root)?,before,c:c.clone()}),
-                ||Ok(tx(ordinary_observe(&self.n,&self.source,false,&c))?.0)).map_err(map)?}else{t};
-            born_status(self.id.clone(),&self.receipt,t,&self.store,self.records,self.raw_record,&self.n,&self.source,&c)
+                ||Ok(tx(ordinary_observe_profile(&self.n,&self.source,false,self.stash,&c))?.0)).map_err(map)?}else{t};
+            born_status(self.id.clone(),&self.receipt,t,&self.store,self.records,self.raw_record,&self.n,&self.source,self.stash,&c)
         })();self.ledger=Some(ledger);result
     }
     pub async fn recover(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornRecoverRequest,c:Cancel)->Result<pb::OwnedFirstStatus>{
-        tokio::task::spawn_blocking(move||recover_born(repo,identity,q,false,c)).await.map_err(|_|bad())?
+        tokio::task::spawn_blocking(move||recover_born(repo,identity,q,Profile::Born,c)).await.map_err(|_|bad())?
     }
     pub async fn recover_amend(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornRecoverRequest,c:Cancel)->Result<pb::OwnedFirstStatus>{
-        tokio::task::spawn_blocking(move||recover_born(repo,identity,q,true,c)).await.map_err(|_|bad())?
+        tokio::task::spawn_blocking(move||recover_born(repo,identity,q,Profile::Amend,c)).await.map_err(|_|bad())?
+    }
+    pub async fn recover_stash(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornRecoverRequest,c:Cancel)->Result<pb::OwnedFirstStatus>{
+        tokio::task::spawn_blocking(move||recover_born(repo,identity,q,Profile::Stash,c)).await.map_err(|_|bad())?
     }
 }
-fn recover_born(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornRecoverRequest,amend:bool,c:Cancel)->Result<pb::OwnedFirstStatus>{
-    let (prefix,magic)=profile(amend);
+fn recover_born(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornRecoverRequest,mode:Profile,c:Cancel)->Result<pb::OwnedFirstStatus>{
+    let stash=mode==Profile::Stash;let (prefix,magic)=profile(mode);
     Native::check_pin()?;if !name_valid(&q.vault_id)||q.tree_id!=repo.tree_id||repo.bare||repo.shallow||!repo.sequence.is_empty()||
         repo.head_oid.is_empty()||repo.head_ref!="refs/heads/main"||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||Path::new(&repo.git_dir)!=Path::new(&repo.root).join(".git"){return Err(od());}
     let root=root_dir()?.join(format!("{prefix}{}",q.vault_id));private_dir(&root)?;
@@ -300,7 +390,7 @@ fn recover_born(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornRec
     let (r,mut t)=bc::Receipt::load_record(&ledger,&bytes).map_err(map)?;if r.plan_key()!=plan{return Err(bad());}
     let records=Records{backup,receipt};
     if matches!(t.state,State::Running|State::CancelRequested|State::Unknown|State::Partial){
-        t=r.reconcile(&mut ledger,t.id,&BornRecovered{n:&n,s:&s,store:&store,records,raw:raw_record,c:c.clone()}).map_err(map)?;
+        t=r.reconcile(&mut ledger,t.id,&BornRecovered{n:&n,s:&s,store:&store,records,raw:raw_record,stash,c:c.clone()}).map_err(map)?;
     }
-    born_status(q.vault_id,&r,t,&store,records,raw_record,&n,&s,&c)
+    born_status(q.vault_id,&r,t,&store,records,raw_record,&n,&s,stash,&c)
 }

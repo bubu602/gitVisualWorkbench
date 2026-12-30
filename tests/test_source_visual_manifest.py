@@ -50,6 +50,24 @@ class SourceVisualManifestTest(unittest.TestCase):
             with self.assertRaises(g.GateError):
                 v.manifest(d, g.BASE, "fixture", "fixture-run", "failure")
 
+    def test_coverage_counts_canonical_ids_not_variants_and_flags_identical_pixels(self):
+        with tempfile.TemporaryDirectory() as name:
+            d = Path(name)
+            for image in ("GD-044-native--one--sha1.png", "GD-044-native--one--sha256.png",
+                          "GD-045-native--two.png", "FLOW-09-preview--three.png"):
+                (d / image).write_bytes(png())
+            result = v.manifest(d, g.BASE, "fixture", "fixture-run", "failure")
+            coverage = result["source_capture_coverage"]
+            self.assertEqual(coverage["page"]["expected"], 235)
+            self.assertEqual(coverage["page"]["distinct_captured"], 2)
+            self.assertEqual(coverage["page"]["captured_ids"], ["GD-044", "GD-045"])
+            self.assertEqual(len(coverage["page"]["missing_ids"]), 233)
+            self.assertEqual(coverage["flow"]["expected"], 15)
+            self.assertEqual(coverage["flow"]["distinct_captured"], 1)
+            self.assertEqual(coverage["identical_pixels_across_ids"][0]["ids"],
+                             ["FLOW-09", "GD-044", "GD-045"])
+            self.assertFalse(result["release_eligible"])
+
     def test_refuse_unknown_page_wrong_file_and_missing_success_capture(self):
         with tempfile.TemporaryDirectory() as name:
             d = Path(name)

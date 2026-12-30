@@ -45,6 +45,24 @@ pub(crate) fn verify_amend(old_raw:&[u8],old:&CommitStamp,candidate_raw:&[u8],ca
         amend_parents(old_raw,old)?!=amend_parents(candidate_raw,candidate)?{return Err(Error::Unverified);}
     Ok(())
 }
+/// Validate the native two-parent tracked-only stash and its native index
+/// parent, not an arbitrary commit/ref. Both trees are the complete stage.
+pub(crate) fn verify_stash(raw:&[u8],candidate:&CommitStamp,index_raw:&[u8],index:&CommitStamp,old:&CommitStamp,message:&[u8])->Result<()>{
+    if candidate.parents!=2||index.parents!=1||candidate.tree_oid!=index.tree_oid||candidate.tree_oid==old.tree_oid||
+        candidate.oid==index.oid||candidate.oid==old.oid||index.oid==old.oid||
+        candidate.payload_digest!=Key(Sha256::digest(raw).into())||candidate.message_digest!=Key(Sha256::digest(message).into()){
+        return Err(Error::Unverified);
+    }
+    parent(index_raw,old,index)?;
+    let split=raw.windows(2).position(|x|x==b"\n\n").ok_or(Error::Unverified)?;
+    let mut lines=raw[..split].split(|b|*b==b'\n');
+    let tree=[b"tree ".as_slice(),&candidate.tree_oid].concat();let first=[b"parent ".as_slice(),&old.oid].concat();let second=[b"parent ".as_slice(),&index.oid].concat();
+    if lines.next()!=Some(tree.as_slice())||lines.next()!=Some(first.as_slice())||lines.next()!=Some(second.as_slice())||
+        !lines.next().is_some_and(|l|l.starts_with(b"author "))||!lines.next().is_some_and(|l|l.starts_with(b"committer "))||lines.next().is_some()||
+        &raw[split+2..]!=message||!message.starts_with(b"On main: ")||message.iter().any(|b|*b<32||*b==127){return Err(Error::Unverified);}
+    Ok(())
+}
+pub(crate) fn stash_safeguard(base:Key,stash:&CommitStamp,index:&CommitStamp)->Key{key(b"stash-safeguard",&[&base.0,&stash.binding().0,&index.binding().0])}
 pub struct Review{initial:Manifest,old:CommitStamp,candidate:CommitStamp,repository:Key,tree:Key,before:Key,expected:Key,plan:Key,raw_index:Key,staged_tree:Vec<u8>}
 impl Review{
     pub fn prepare(source:&Image,message:&str,staged_tree:&[u8],candidate:CommitStamp,raw_candidate:&[u8])->Result<Self>{
@@ -68,6 +86,24 @@ impl Review{
         let expected=Image{repository:source.repository,tree:source.tree,safeguards:source.safeguards,index_image:source.index_image,
             catalog:expected_catalog,commit:Some(candidate.clone())}.fingerprint()?;
         let plan=key(if raw_old.is_some(){b"amend-plan"}else{b"plan"},&[&before.0,&expected.0,&old.binding().0,&candidate.binding().0]);
+        Ok(Self{initial:source.catalog.clone(),old,candidate,repository:source.repository,tree:source.tree,before,expected,plan,raw_index:source.index_image,staged_tree:staged_tree.to_vec()})
+    }
+    pub(crate) fn prepare_stash(source:&Image,staged_tree:&[u8],candidate:CommitStamp,raw:&[u8],index:&CommitStamp,index_raw:&[u8],message:&[u8])->Result<Self>{
+        let old=source.commit.clone().ok_or(Error::Unverified)?;
+        old.validate(source.catalog.object_format())?;candidate.validate(source.catalog.object_format())?;index.validate(source.catalog.object_format())?;
+        if source.catalog.version!=1||source.catalog.refs.len()!=1||source.catalog.refs[0].name!=b"refs/heads/main"||source.catalog.head_ref!=b"refs/heads/main"||
+            source.catalog.index.is_empty()||source.catalog.index.len()!=source.catalog.worktree.len()||candidate.tree_oid!=staged_tree||
+            !source.catalog.index.iter().zip(&source.catalog.worktree).all(|(i,w)|i.path_key==w.path_key&&i.blob==w.content&&i.mode==(0o100000|w.mode)){
+            return Err(Error::Unverified);
+        }
+        verify_stash(raw,&candidate,index_raw,index,&old,message)?;
+        let before=source.fingerprint()?;
+        // The v1 archive intentionally represents branch refs only. Bind
+        // the verified stash stamp in a disjoint post-state safeguard, not
+        // by widening the manifest/ref-restore format.
+        let expected=Image{repository:source.repository,tree:source.tree,safeguards:stash_safeguard(source.safeguards,&candidate,index),index_image:source.index_image,
+            catalog:source.catalog.clone(),commit:Some(old.clone())}.fingerprint()?;
+        let plan=key(b"stash-plan",&[&before.0,&expected.0,&old.binding().0,&candidate.binding().0,&index.binding().0]);
         Ok(Self{initial:source.catalog.clone(),old,candidate,repository:source.repository,tree:source.tree,before,expected,plan,raw_index:source.index_image,staged_tree:staged_tree.to_vec()})
     }
     pub fn plan_key(&self)->Key{self.plan}

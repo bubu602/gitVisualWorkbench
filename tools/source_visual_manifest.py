@@ -34,9 +34,24 @@ def manifest(directory, candidate, platform, run_id, test_status):
                          "test_fixture": file.stem, "path": file.name, "width": width, "height": height,
                          "sha256": gate.file_sha(file), "visual_review": "pending"})
     gate.require(captures or test_status != "success", "successful native source suite produced no expected capture")
+    # Count canonical original identities, not screenshots, fixtures, variants or
+    # suffixes. Source snapshots do not certify visual matching. Identical pixels
+    # labelled as distinct references are explicitly flagged for independent review.
+    coverage = {}
+    for kind in ("page", "flow"):
+        expected = {identifier for identifier, ref in refs.items() if ref["kind"] == kind}
+        captured = {item["id"] for item in captures if item["reference_kind"] == kind}
+        coverage[kind] = {"expected": len(expected), "distinct_captured": len(captured),
+                          "captured_ids": sorted(captured), "missing_ids": sorted(expected - captured)}
+    hashes = {}
+    for item in captures:
+        hashes.setdefault(item["sha256"], set()).add(item["id"])
+    coverage["identical_pixels_across_ids"] = [
+        {"sha256": digest, "ids": sorted(ids)} for digest, ids in sorted(hashes.items()) if len(ids) > 1]
     return {"schema": "gitdock-source-visual-capture-v1", "candidate": candidate,
             "runner": platform, "run_id": run_id, "source_test_status": test_status,
-            "native_installed": False, "release_eligible": False, "captures": captures}
+            "native_installed": False, "release_eligible": False, "captures": captures,
+            "source_capture_coverage": coverage}
 
 
 def main():

@@ -15,7 +15,9 @@ pub(super) struct Session;
 #[cfg(target_os="linux")]
 pub(super) mod linux;
 #[cfg(target_os="linux")]
-pub(super) use linux::{Session,StageSession};
+pub(super) use linux::{Session,StageSession,UnbornPreviewPlan};
+#[cfg(not(target_os="linux"))]
+pub(super) struct UnbornPreviewPlan;
 
 impl Git{
     pub async fn ordinary_untrack_review(&self,ctx:&mut Context,q:&OrdinaryUntrackReviewQuery,cancel:Cancel)->Result<OrdinaryUntrackReview>{

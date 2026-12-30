@@ -84,8 +84,13 @@ void MainWindow::showOrdinaryFilePlan(const gitdock::v1::OrdinaryFilePlan &plan)
     QString action;
     auto *again=button(tr("重新核对实际现场"));again->setObjectName("ordinaryFileRecheck");l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,[&]{action="recheck";dialog.accept();});
     auto *fresh=button(tr("修改选择并重新预检"));l->addWidget(fresh);connect(fresh,&QPushButton::clicked,&dialog,[&]{action="new";dialog.accept();});
+    if(plan.kind()==ORDINARY_FILE_KIND_STASH_CREATE&&ordinaryFileInput_.keep_index()&&!ordinaryFileInput_.include_untracked()&&repo_.head_ref()=="refs/heads/main"&&!repo_.head_oid().empty()){
+        auto *stashKeep=button(tr("进一步复核首次贮藏（仅已暂存修改，保留暂存区）"));stashKeep->setObjectName("ordinaryStashKeepReview");l->addWidget(stashKeep);
+        connect(stashKeep,&QPushButton::clicked,&dialog,[&]{action="stashkeep";dialog.accept();});
+    }
     auto *close=button(tr("关闭（不执行）"));close->setObjectName("ordinaryFileClose");l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=plan.tree_id())return;
+    if(action=="stashkeep"){const auto root=qs(repo_.root());if(showOrdinaryBornDialog(this,gitPath_,root,{},qs(repo_.head_oid()),QString{},false,true))openTrusted(root);return;}
     if(action=="new"){queryOrdinaryFileKeys();return;}
     if(action=="recheck"&&ordinaryFileInput_.tree_id()==plan.tree_id()&&ordinaryFileInput_.kind()==plan.kind()){
         if(ordinaryFileInput_.explicit_raw_consent()){

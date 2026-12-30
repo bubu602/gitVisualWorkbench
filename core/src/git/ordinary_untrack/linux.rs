@@ -133,10 +133,25 @@ impl Source{
         Ok((root,git,dev,mnt))
     }
     fn raw_index(&self)->Result<Vec<u8>>{
-        let (_,g,dev,mnt)=self.ensure_open()?;let (m,b)=read_file(&g,Path::new("index"),dev,mnt,INDEX_CAP)?;
+        let (_,g,dev,mnt)=self.ensure_open()?;
+        if self.head.is_empty()&&matches!(g.symlink_metadata("index"),Err(e)if e.kind()==ErrorKind::NotFound){return Ok(vec![]);}
+        let (m,b)=read_file(&g,Path::new("index"),dev,mnt,INDEX_CAP)?;
         // Existing native IndexLease uses 0666 masked by process umask.
         // Never silently widen an existing private index's permission bits.
         if m.mode()&0o777!=0o644{return Err(denied());}Ok(b)
+    }
+    fn unborn_index_identity(&self)->Result<Option<Id>>{
+        if !self.head.is_empty(){return Err(denied());}
+        let (_,g,dev,mnt)=self.ensure_open()?;
+        for entry in g.entries().map_err(|_|stale())?{
+            let name=entry.map_err(|_|stale())?.file_name();let raw=name.to_str().ok_or_else(denied)?;
+            if raw.eq_ignore_ascii_case("index")&&raw!="index"{return Err(denied());}
+        }
+        match g.symlink_metadata("index"){
+            Err(e)if e.kind()==ErrorKind::NotFound=>Ok(None),
+            Ok(m)=>{if m.mode()&0o777!=0o644{return Err(denied());}let f=open_file(&g,Path::new("index"),&m,dev,mnt)?;Ok(Some(id(&f.metadata().map_err(|_|stale())?)))},
+            _=>Err(stale()),
+        }
     }
     fn structural(&self,allow_owned_locks:bool,c:&Cancel)->Result<Key>{
         self.structural_loose(allow_owned_locks,None,c)
@@ -165,8 +180,26 @@ impl Source{
         let (_,head)=read_file(&g,Path::new("HEAD"),dev,mnt,1024)?;
         if head!=format!("ref: refs/heads/{}\n",self.branch).as_bytes(){return Err(stale());}
         let refs=open_child(&g,Path::new("refs"),dev,mnt)?;let heads=open_child(&refs,Path::new("heads"),dev,mnt)?;
-        let (_,oid)=read_file(&heads,Path::new(&self.branch),dev,mnt,128)?;
-        if oid!=format!("{}\n",self.head).as_bytes(){return Err(stale());}
+        let oid=if self.head.is_empty(){
+            // Only the distinct unborn stage constructor produces this state.
+            // No ref exists, including tags/remotes or historical reflogs.
+            if self.branch!="main"||self.repo.head_ref!="refs/heads/main"||!self.repo.branches.is_empty(){return Err(denied());}
+            for entry in g.entries().map_err(|_|stale())?{
+                let name=entry.map_err(|_|stale())?.file_name();let name=name.to_str().ok_or_else(denied)?;
+                for expected in ["HEAD","config","objects","refs","index","logs","ORIG_HEAD","FETCH_HEAD","packed-refs","HEAD.lock","index.lock"]{
+                    if name.eq_ignore_ascii_case(expected)&&name!=expected{return Err(denied());}
+                }
+            }
+            for r in ["logs","ORIG_HEAD","FETCH_HEAD"]{if !matches!(g.symlink_metadata(r),Err(e)if e.kind()==ErrorKind::NotFound){return Err(denied());}}
+            let tags=open_child(&refs,Path::new("tags"),dev,mnt)?;
+            if tags.entries().map_err(|_|stale())?.next().is_some(){return Err(denied());}
+            for entry in refs.entries().map_err(|_|stale())?{let name=entry.map_err(|_|stale())?.file_name();if name!="heads"&&name!="tags"{return Err(denied());}}
+            for entry in heads.entries().map_err(|_|stale())?{let name=entry.map_err(|_|stale())?.file_name();if !allow_owned_locks||name!="main.lock"{return Err(stale());}}
+            vec![]
+        }else{
+            let (_,oid)=read_file(&heads,Path::new(&self.branch),dev,mnt,128)?;
+            if oid!=format!("{}\n",self.head).as_bytes(){return Err(stale());}oid
+        };
         for b in [config,head,oid]{d.update((b.len() as u64).to_be_bytes());d.update(b);}
         // Selected ancestor permissions must also be owner-controlled. No
         // broad worktree inventory or opening unselected files.
@@ -192,6 +225,7 @@ impl Source{
         names.sort();
         for name in names{
             let s=name.to_str().ok_or_else(denied)?;let path=if prefix.is_empty(){s.to_owned()}else{format!("{prefix}/{s}")};
+            if self.head.is_empty()&&s.to_ascii_lowercase().ends_with(".lock")&&!s.ends_with(".lock"){return Err(denied());}
             if s.ends_with(".lock"){
                 if allow&&(path=="index.lock"||path=="HEAD.lock"||path==branch_lock){
                     let m=dir.symlink_metadata(&name).map_err(|_|stale())?;let _=open_file(dir,Path::new(&name),&m,dev,mnt)?;continue;
@@ -202,6 +236,11 @@ impl Source{
                 if delta.skip(dir,&path,&name,dev,mnt)?{
                     if *found_delta{return Err(stale());}*found_delta=true;continue;
                 }
+            }
+            if self.head.is_empty()&&path=="index"{
+                let m=dir.symlink_metadata(&name).map_err(|_|stale())?;
+                if m.mode()&0o777!=0o644{return Err(denied());}let _=open_file(dir,Path::new(&name),&m,dev,mnt)?;
+                continue;
             }
             d.update((path.len() as u64).to_be_bytes());d.update(path.as_bytes());
             let m=dir.symlink_metadata(&name).map_err(|_|stale())?;
@@ -542,9 +581,11 @@ mod unstage_publish;
 pub(in crate::git) use unstage_publish::UnstageSession;
 // Independent selected-line stage specialization; existing untrack gate unchanged.
 mod stage_publish;
-pub(in crate::git) use stage_publish::StageSession;
+pub(in crate::git) use stage_publish::{StageSession,UnbornPreviewPlan};
 pub(in crate::git) mod clean_review;
 
 pub(in crate::git) use unstage_publish::LineSession;
 
 pub(in crate::git) mod file_delete_review;
+
+pub(in crate::git) mod conflict_publish;

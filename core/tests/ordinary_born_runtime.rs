@@ -165,4 +165,91 @@ fn ordinary_amend_exact_original_tree_and_parents_keep_staged_and_live_both_form
     }}
 }
 
+#[test]
+fn ordinary_first_stash_keep_index_native_two_parent_both_formats_and_refusal(){
+    let exe=exe();if !pinned(&exe){return;}
+    for fmt in ["sha1","sha256"]{
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let old=fixture(&exe,&root,fmt);
+        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("stash open")};
+        let q=pb::OrdinaryStashKeepPlanRequest{tree_id:r.tree_id,expected_old_oid:old.clone(),author_name:"Stash Author".into(),author_email:"stash@example.invalid".into(),
+            message:"keep staged content".into(),explicitly_keep_index:true,explicitly_private_backup:true,explicitly_first_stash:true,explicitly_staged_only:true,include_untracked:false};
+        // A real unstaged difference must never trigger cleanup.
+        let before=snapshot(&root);assert!(matches!(c.call(3,Action::OrdinaryStashKeepPlan(q.clone())),Reply::Failure(_)));assert_snapshot(&root,&before);
+        fs::write(root.join("config.ini"),b"old=0\n").unwrap();git(&exe,&root,&["add","--","config.ini"]);
+        let clean=snapshot(&root);let result=c.call(3,Action::OrdinaryStashKeepPlan(q.clone()));
+        assert!(matches!(result,Reply::Failure(f) if f.message.contains("没有可保存的已暂存修改")));assert_snapshot(&root,&clean);
+        fs::write(root.join("config.ini"),STAGED).unwrap();git(&exe,&root,&["add","--","config.ini"]);
+        let raw=fs::read(root.join(".git/index")).unwrap();
+        let mut wrong=q.clone();wrong.include_untracked=true;
+        let before=snapshot(&root);assert!(matches!(c.call(3,Action::OrdinaryStashKeepPlan(wrong)),Reply::Failure(_)));assert_snapshot(&root,&before);
+        let mut wrong=q.clone();wrong.message="two  spaces".into();assert!(matches!(c.call(3,Action::OrdinaryStashKeepPlan(wrong)),Reply::Failure(f) if f.message.contains("连续空格")));assert_snapshot(&root,&before);
+        fs::write(root.join("extra.tmp"),b"ignored file").unwrap();let with_extra=snapshot(&root);
+        assert!(matches!(c.call(3,Action::OrdinaryStashKeepPlan(q.clone())),Reply::Failure(_)));assert_snapshot(&root,&with_extra);fs::remove_file(root.join("extra.tmp")).unwrap();
+        assert_snapshot(&root,&before);
+        let reply=c.call(3,Action::OrdinaryStashKeepPlan(q.clone()));let Reply::OrdinaryStashKeepPlan(p)=reply else{panic!("stash plan {reply:?}")};
+        assert!(p.stash_keeps_index&&p.independently_restored&&p.source_unchanged&&p.publication_authorized);
+        assert_eq!(p.changed_path_keys,vec![b"config.ini".to_vec()]);assert!(p.members.iter().all(|m|!m.live_differs));
+        let vault=Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-ordinary-stash-{}",p.vault_id));
+        assert_eq!(git(&exe,&vault.join("candidate"),&["rev-parse",&format!("{}^1",p.candidate_oid)]),format!("{old}\n").as_bytes());
+        assert_eq!(git(&exe,&vault.join("candidate"),&["rev-parse",&format!("{}^2",p.candidate_oid)]),format!("{}\n",p.stash_index_oid).as_bytes());
+        assert_eq!(git(&exe,&vault.join("candidate"),&["show",&format!("{}:config.ini",p.candidate_oid)]),STAGED);
+        assert_eq!(git(&exe,&vault.join("independent-restore"),&["rev-parse","HEAD"]),format!("{old}\n").as_bytes());
+        assert_eq!(git(&exe,&vault.join("independent-restore"),&["show",":config.ini"]),STAGED);
+        assert_eq!(fs::read(vault.join("independent-restore/config.ini")).unwrap(),STAGED);
+        assert_snapshot(&root,&before);
+        let confirm=pb::OrdinaryBornConfirmRequest{tree_id:q.tree_id.clone(),vault_id:p.vault_id.clone(),plan_id:p.plan_id.clone(),receipt_digest:p.receipt_digest.clone(),challenge:p.challenge.clone(),expected_old_oid:old.clone(),explicitly_confirmed:true};
+        let mut wrong=confirm.clone();wrong.explicitly_confirmed=false;assert!(matches!(c.call(3,Action::OrdinaryStashKeepConfirm(wrong)),Reply::Failure(_)));assert_snapshot(&root,&before);
+        let reply=c.call(3,Action::OrdinaryStashKeepConfirm(confirm.clone()));let Reply::OrdinaryStashKeepConfirm(done)=reply else{panic!("stash confirm {reply:?}")};
+        assert_eq!(done.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(done.verified_commit_oid,p.candidate_oid);
+        assert_eq!(git(&exe,&root,&["rev-parse","HEAD"]),format!("{old}\n").as_bytes());
+        assert_eq!(git(&exe,&root,&["rev-parse","refs/stash"]),format!("{}\n",p.candidate_oid).as_bytes());
+        assert_eq!(git(&exe,&root,&["stash","list","--format=%H"]),format!("{}\n",p.candidate_oid).as_bytes());
+        assert_eq!(git(&exe,&root,&["rev-parse","refs/stash^1"]),format!("{old}\n").as_bytes());
+        assert_eq!(git(&exe,&root,&["rev-parse","refs/stash^2"]),format!("{}\n",p.stash_index_oid).as_bytes());
+        assert_eq!(git(&exe,&root,&["show","refs/stash:config.ini"]),STAGED);assert_eq!(git(&exe,&root,&["show","refs/stash^2:config.ini"]),STAGED);
+        assert_eq!(git(&exe,&root,&["show","HEAD:config.ini"]),b"old=0\n");assert_eq!(git(&exe,&root,&["show",":config.ini"]),STAGED);
+        assert_eq!(fs::read(root.join("config.ini")).unwrap(),STAGED);assert_eq!(fs::read(root.join(".git/index")).unwrap(),raw);
+        let log=fs::read_to_string(root.join(".git/logs/refs/stash")).unwrap();assert_eq!(log.lines().count(),1);assert!(log.ends_with("\tOn main: keep staged content\n"));
+        let after=snapshot(&root);
+        for key in [".git/HEAD",".git/refs/heads/main",".git/logs/HEAD",".git/logs/refs/heads/main","README.md",".gitignore","config.ini",".git/index"]{assert_eq!(after.get(Path::new(key)),before.get(Path::new(key)));}
+        assert!(matches!(c.call(3,Action::OrdinaryStashKeepConfirm(confirm)),Reply::OrdinaryStashKeepConfirm(t)if t.task_id==done.task_id));assert_snapshot(&root,&after);
+        drop(c);let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("stash reopen")};
+        let recover=pb::OrdinaryBornRecoverRequest{tree_id:r.tree_id,vault_id:p.vault_id};
+        assert!(matches!(c.call(4,Action::OrdinaryBornRecover(recover.clone())),Reply::Failure(_)));
+        assert!(matches!(c.call(5,Action::OrdinaryStashKeepRecover(recover.clone())),Reply::OrdinaryStashKeepRecover(t)if t.task_id==done.task_id&&t.verified_commit_oid==p.candidate_oid));assert_snapshot(&root,&after);
+        assert!(matches!(c.call(6,Action::OrdinaryStashKeepPlan(q)),Reply::Failure(_)));assert_snapshot(&root,&after);
+        // Recovery cannot promote a verified stash when either unrelated
+        // branch/HEAD reflog has subsequently diverged.
+        let head_log=root.join(".git/logs/HEAD");let original_head_log=fs::read(&head_log).unwrap();
+        let mut changed_head_log=original_head_log.clone();changed_head_log.extend_from_slice(b"external change\n");fs::write(&head_log,changed_head_log).unwrap();let changed=snapshot(&root);
+        assert!(matches!(c.call(7,Action::OrdinaryStashKeepRecover(recover.clone())),Reply::Failure(_)));assert_snapshot(&root,&changed);
+        fs::write(&head_log,original_head_log).unwrap();assert_snapshot(&root,&after);
+        // A later reflog divergence must not produce a completed receipt.
+        fs::write(root.join(".git/logs/refs/stash"),log.replace("keep staged content","different message")).unwrap();let damaged=snapshot(&root);
+        assert!(matches!(c.call(8,Action::OrdinaryStashKeepRecover(recover)),Reply::Failure(_)));assert_snapshot(&root,&damaged);
+        fs::remove_dir_all(vault).unwrap();
+    }
+}
+
+#[test]
+fn ordinary_first_stash_external_winner_and_existing_reflog_refused(){
+    let exe=exe();if !pinned(&exe){return;}
+    let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let old=fixture(&exe,&root,"sha1");
+    fs::write(root.join("config.ini"),STAGED).unwrap();
+    let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("stash open")};
+    let q=pb::OrdinaryStashKeepPlanRequest{tree_id:r.tree_id,expected_old_oid:old.clone(),author_name:"Stash Author".into(),author_email:"stash@example.invalid".into(),message:"keep staged content".into(),
+        explicitly_keep_index:true,explicitly_private_backup:true,explicitly_first_stash:true,explicitly_staged_only:true,include_untracked:false};
+    let log=root.join(".git/logs/refs/stash");fs::write(&log,b"orphan prior reflog\n").unwrap();let blocked=snapshot(&root);
+    assert!(matches!(c.call(3,Action::OrdinaryStashKeepPlan(q.clone())),Reply::Failure(_)));assert_snapshot(&root,&blocked);fs::remove_file(&log).unwrap();
+    let reply=c.call(3,Action::OrdinaryStashKeepPlan(q.clone()));let Reply::OrdinaryStashKeepPlan(p)=reply else{panic!("stash plan {reply:?}")};
+    // External native writer publishes a different stash in the disposable
+    // fixture after review. The original absent-ref authorization is stale.
+    let winner=String::from_utf8(git(&exe,&root,&["-c","user.name=External","-c","user.email=external@example.invalid","stash","create","external winner"])).unwrap().trim().to_owned();
+    git(&exe,&root,&["-c","user.name=External","-c","user.email=external@example.invalid","update-ref","--create-reflog","-m","On main: external winner","refs/stash",&winner,""]);
+    let after=snapshot(&root);let confirm=pb::OrdinaryBornConfirmRequest{tree_id:q.tree_id,vault_id:p.vault_id.clone(),plan_id:p.plan_id,receipt_digest:p.receipt_digest,challenge:p.challenge,expected_old_oid:old,explicitly_confirmed:true};
+    match c.call(3,Action::OrdinaryStashKeepConfirm(confirm)){Reply::Failure(_)=>(),Reply::OrdinaryStashKeepConfirm(t)=>assert_ne!(t.state,pb::FirstCommitTaskState::Completed as i32),other=>panic!("unexpected {other:?}")}
+    assert_snapshot(&root,&after);assert_eq!(git(&exe,&root,&["rev-parse","refs/stash"]),format!("{winner}\n").as_bytes());
+    let vault=Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-ordinary-stash-{}",p.vault_id));fs::remove_dir_all(vault).unwrap();
+}
+
 }

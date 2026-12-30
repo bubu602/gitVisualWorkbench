@@ -41,6 +41,15 @@ fn check_cancel(cancel: &Cancel) -> Result<()> {
 /// observation, not a transaction lock or permission.
 pub(crate) fn capture(git_dir: &Path, destination: Option<&Path>, cancel: &Cancel)
     -> Result<Option<[u8;32]>> {
+    Ok(capture_physical(git_dir,destination,cancel)?.map(|s|s.digest))
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct PhysicalSnapshot {
+    pub digest:[u8;32], dev:u64, ino:u64, len:u64,
+}
+pub(crate) fn capture_physical(git_dir:&Path,destination:Option<&Path>,cancel:&Cancel)
+    -> Result<Option<PhysicalSnapshot>> {
     check_cancel(cancel)?;
     let root=Dir::open_ambient_dir(git_dir,ambient_authority()).map_err(|_| failed())?;
     let before=match root.symlink_metadata("index") {
@@ -96,7 +105,7 @@ pub(crate) fn capture(git_dir: &Path, destination: Option<&Path>, cancel: &Cance
     }
     check_cancel(cancel)?;
     if let Some(out)=output.as_mut() { out.flush().map_err(|_| failed())?; }
-    Ok(Some(hasher.finalize().into()))
+    Ok(Some(PhysicalSnapshot{digest:hasher.finalize().into(),dev:CapMetadataExt::dev(&opened),ino:CapMetadataExt::ino(&opened),len:opened.len()}))
 }
 
 #[cfg(test)]

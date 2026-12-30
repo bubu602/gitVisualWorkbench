@@ -1,0 +1,55 @@
+# Explicit diagnostic only. This workflow grants no production write ability
+# and does not participate in preview, package or formal-release acceptance.
+name: Native ref transaction primitive probe (diagnostic)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-ref-primitive-probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Detect exact repository object format
+        id: object_format
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || exit 1
+          case ${#EXPECTED_COMMIT} in 40) format=sha1 ;; 64) format=sha256 ;; *) exit 1 ;; esac
+          echo "format=$format" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify exact checked out commit
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          test "$(git rev-parse --show-object-format)" = "${{ steps.object_format.outputs.format }}"
+      - name: Probe exact native Git on Unix disposable fixtures
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 tools/run_native_ref_probe_runner.py --report "$RUNNER_TEMP/native-ref-primitives.json"
+      - name: Probe actual Git for Windows native executable (not launcher)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python tools/run_native_ref_probe_runner.py --report (Join-Path $env:RUNNER_TEMP 'native-ref-primitives.json')
+          exit $LASTEXITCODE
+      - name: Preserve actual native primitive observation
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-native-ref-primitives-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-ref-primitives.json
+          if-no-files-found: error

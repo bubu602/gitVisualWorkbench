@@ -143,6 +143,50 @@ jobs:
           test "$(git rev-parse --show-object-format)" = "${{ steps.object_format.outputs.format }}" || { echo "Checkout object format mismatch"; exit 1; }
           actual="$(git rev-parse HEAD)"
           test "$actual" = "$EXPECTED_COMMIT" || { echo "Checkout differs from event commit; refusing to test the wrong revision"; exit 1; }
+      - name: Native reference transaction primitives (independent diagnostic only)
+        id: native_ref_probe
+        if: github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')
+        # No product writer permission is granted by this disposable fixture probe.
+        # Preserve actual refusal evidence without substituting for any product gate below.
+        continue-on-error: true
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          python -c 'import json,os,pathlib,subprocess,sys; d=pathlib.Path(os.environ["RUNNER_TEMP"])/"gitdock-native-ref-diagnostic"; d.mkdir(); p=d/"context.json"; p.write_text(json.dumps({"candidate":os.environ["VERIFIED_COMMIT"],"run_id":os.environ["GITHUB_RUN_ID"],"runner_os":os.environ["RUNNER_OS"],"runner_arch":os.environ["RUNNER_ARCH"],"release_eligible":False},indent=2),encoding="utf-8"); sys.exit(subprocess.run([sys.executable,"tools/run_native_ref_probe_runner.py","--report",str((d/"primitives.json").resolve())],check=False).returncode)'
+      - name: Upload independent native reference primitive diagnostic (not product acceptance)
+        if: always() && steps.native_ref_probe.outcome != 'skipped' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-native-ref-primitives-${{ matrix.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gitdock-native-ref-diagnostic/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Windows private vault primitives (independent diagnostic only)
+        id: windows_vault_probe
+        if: runner.os == 'Windows' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        continue-on-error: true
+        shell: pwsh
+        env:
+          VERIFIED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'gitdock-windows-vault-diagnostic'
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          @{candidate=$env:VERIFIED_COMMIT; run_id=$env:GITHUB_RUN_ID; runner_os=$env:RUNNER_OS; runner_arch=$env:RUNNER_ARCH; release_eligible=$false} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'context.json') -Encoding utf8
+          $env:GITDOCK_WINDOWS_VAULT_REPORT = Join-Path $dir 'windows-vault-primitives.json'
+          python -B tools/tests/test_windows_private_vault_probe.py -v
+          exit $LASTEXITCODE
+      - name: Upload independent Windows vault diagnostic (not product acceptance)
+        if: always() && runner.os == 'Windows' && steps.windows_vault_probe.outcome != 'skipped' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-windows-vault-primitives-${{ runner.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gitdock-windows-vault-diagnostic/
+          if-no-files-found: warn
+          retention-days: 30
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: "1.101.0"

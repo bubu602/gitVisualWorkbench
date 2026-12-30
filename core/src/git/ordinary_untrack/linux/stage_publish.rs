@@ -3,6 +3,10 @@
 //! not its raw-equality business rule. No new source object is created.
 use super::*;
 pub(super) mod loose;
+mod unborn;
+pub(in crate::git) use unborn::UnbornPreviewPlan;
+use unborn::UnbornRules;
+use crate::first_commit_cli::PreparedUnbornStage;
 use loose::{NewLoose,PublishedLoose};
 use crate::{pb::{OrdinaryStagePublicationReview,OrdinaryStagePublicationBackupQuery,OrdinaryStagePublicationBackup,
     OrdinaryStagePublicationConfirmQuery,OrdinaryStagePublicationStatusQuery,OrdinaryStagePublicationStatus,
@@ -16,18 +20,30 @@ fn bad()->Failure{failure(ErrorCode::InvalidRequest,"实际分块暂存请求未
 const BACKUP_MAX:usize=INDEX_CAP+3*FILE_CAP+8192;
 const REVIEW_TTL:Duration=Duration::from_secs(600);
 
-struct StageOriginal{structure:Key,raw:Vec<u8>,records:Vec<Record>,selected_oid:String,old:Vec<u8>,live:Vec<u8>,live_seal:ObservationSeal,live_mode:u32}
+struct StageOriginal{structure:Key,raw:Vec<u8>,records:Vec<Record>,selected_oid:String,old:Vec<u8>,live:Vec<u8>,live_seal:ObservationSeal,live_mode:u32,unborn_index:Option<Option<Id>>}
 pub(in crate::git) struct StageSession {
     _scratch:tempfile::TempDir,native:Native,source:Source,original:StageOriginal,candidate_index:Vec<u8>,
     candidate_oid:String,candidate_bytes:Vec<u8>,candidate_mode:u32,plan:Key,attributes:AttributeAbsence,
     config:LocalConfigObservation,started:Instant,backup:Option<Backup>,attempt_record:Option<RecordSpec>,
     new_loose:Option<NewLoose>,published_loose:Option<PublishedLoose>,object_may_exist:bool,
     result_record:Option<RecordSpec>,attempted:bool,phase:Phase,readback:bool,message:String,
+    unborn_rules:Option<UnbornRules>,published_index_identity:Option<Id>,
 }
 fn matching_records(before:&[Record],after:&[Record],key:&[u8],oid:&str,mode:u32)->bool{
     before.len()==after.len()&&before.iter().zip(after).all(|(a,b)|
         a.path==b.path&&if a.path==key{b.oid==oid&&a.mode==mode&&b.mode==mode}else{a.bytes==b.bytes})
         &&before.iter().filter(|a|a.path==key).count()==1
+}
+fn stage_records(before:&[Record],after:&[Record],key:&[u8],oid:&str,mode:u32,unborn:bool)->bool{
+    if !unborn{return matching_records(before,after,key,oid,mode);}
+    if before.iter().any(|r|r.path==key)||after.len()!=before.len()+1||after.iter().filter(|r|r.path==key&&r.oid==oid&&r.mode==mode).count()!=1{return false;}
+    before.iter().zip(after.iter().filter(|r|r.path!=key)).all(|(a,b)|a.path==b.path&&a.bytes==b.bytes)
+}
+enum StageRefPin<'a>{Born(PreparedStage<'a>),Unborn(PreparedUnbornStage<'a>)}
+impl<'a> StageRefPin<'a>{
+    fn verify(&self)->crate::index_transaction::Result<()>{match self{Self::Born(p)=>p.verify(),Self::Unborn(p)=>p.verify()}}
+    async fn abort(self){match self{Self::Born(p)=>p.abort().await,Self::Unborn(p)=>p.abort().await}}
+    async fn publish(self,bytes:&[u8],expected:[u8;32])->Publication{match self{Self::Born(p)=>p.publish(bytes,expected).await,Self::Unborn(p)=>p.publish(bytes,expected).await}}
 }
 fn native_hash(n:&Native,repo:&Path,bytes:&[u8],c:&Cancel)->Result<String>{
     line(&n.run(repo,&["hash-object","--no-filters","--stdin"],Some(bytes),c)?)
@@ -124,13 +140,19 @@ impl StageSession{
         let review=OrdinaryStagePublicationReview{selection:Some(selection.clone()),session_id:build.session_id,plan_id:plan.0.to_vec(),
             head_oid:source.head.clone(),old_index_oid:selected_oid.clone(),candidate_oid:candidate_oid.clone(),
             selected_edits:edits.len() as u32,unselected_edits:unselected,source_candidate_exists:new_loose.is_none(),private_index_verified:true,raw_only:true,new_blob_required:new_loose.is_some()};
-        Ok((review,Self{_scratch:scratch,native,source,original:StageOriginal{structure,raw,records,selected_oid,old,live,live_seal,live_mode},
+        Ok((review,Self{_scratch:scratch,native,source,original:StageOriginal{structure,raw,records,selected_oid,old,live,live_seal,live_mode,unborn_index:None},
             candidate_index,candidate_oid:candidate_oid,candidate_bytes:bytes,candidate_mode:mode,plan,attributes,config,
             started:Instant::now(),backup:None,attempt_record:None,result_record:None,attempted:false,
             new_loose,published_loose:None,object_may_exist:false,phase:Phase::Reviewed,readback:false,
-            message:"严格实际暂存预检完成；仍未授权或写入索引。".into()}))
+            message:"严格实际暂存预检完成；仍未授权或写入索引。".into(),unborn_rules:None,published_index_identity:None}))
     }
     fn source_fingerprint(&self)->Key{
+        if let Some(id)=self.original.unborn_index{
+            let mut extra=vec![id.is_some() as u8];if let Some((dev,ino))=id{extra.extend(dev.to_be_bytes());extra.extend(ino.to_be_bytes());}
+            if let Some(rules)=&self.unborn_rules{extra.extend(rules.key.0);}
+            return key(b"unborn-stage-publish-original",&[&self.original.structure.0,&h(&self.original.raw).0,&h(&self.original.live).0,
+                &self.source.path,&self.original.live_mode.to_be_bytes(),&extra]);
+        }
         key(b"stage-publish-original",&[&self.original.structure.0,&h(&self.original.raw).0,&h(&self.original.old).0,&h(&self.original.live).0,
             &self.source.path,self.source.head.as_bytes(),self.original.selected_oid.as_bytes(),&self.original.live_mode.to_be_bytes()])
     }
@@ -139,8 +161,8 @@ impl StageSession{
         if self.native.run(&repo,&["cat-file","blob",&self.candidate_oid],None,c)?!=self.candidate_bytes||
             native_hash(&self.native,&repo,&self.candidate_bytes,c)?!=self.candidate_oid||
             private_read(&repo.join(".git/index"),INDEX_CAP)?!=self.candidate_index{return Err(stale());}
-        let parsed=parse_index(&self.candidate_index,self.source.oid_len)?;
-        if !matching_records(&self.original.records,&parsed,&self.source.path,&self.candidate_oid,self.candidate_mode){return Err(stale());}
+        let parsed=if self.source.head.is_empty(){unborn::records(&self.candidate_index,self.source.oid_len)?}else{parse_index(&self.candidate_index,self.source.oid_len)?};
+        if !stage_records(&self.original.records,&parsed,&self.source.path,&self.candidate_oid,self.candidate_mode,self.source.head.is_empty()){return Err(stale());}
         Session::verify_catalog(&self.native,&repo,&parsed,c)
     }
     fn verify_object_phase(&self,c:&Cancel)->Result<()>{
@@ -155,11 +177,15 @@ impl StageSession{
     fn verify_original(&self,allow_locks:bool,c:&Cancel)->Result<()>{
         self.native.attest()?;canceled_check(c)?;if self.started.elapsed()>=REVIEW_TTL{return Err(stale());}
         self.verify_structure(allow_locks,c)?;if self.source.raw_index()?!=self.original.raw{return Err(stale());}
+        if let Some(id)=self.original.unborn_index{if self.source.unborn_index_identity()?!=id{return Err(stale());}}
+        if let Some(rules)=&self.unborn_rules{rules.recheck(c)?;}
         self.config.recheck(c)?;
         let (bytes,seal,mode)=self.source.live(&self.attributes,c)?;
         if bytes!=self.original.live||seal!=self.original.live_seal||mode!=self.original.live_mode{return Err(stale());}
         self.verify_candidate_object(c)?;self.verify_object_phase(c)?;
         self.verify_structure(allow_locks,c)?;if self.source.raw_index()?!=self.original.raw{return Err(stale());}
+        if let Some(id)=self.original.unborn_index{if self.source.unborn_index_identity()?!=id{return Err(stale());}}
+        if let Some(rules)=&self.unborn_rules{rules.recheck(c)?;}
         self.config.recheck(c)
     }
     fn backup_bytes(&self)->Vec<u8>{
@@ -178,15 +204,18 @@ impl StageSession{
         let candidate=get(&mut data,FILE_CAP)?;let loose=get(&mut data,512)?;
         if !data.is_empty()||raw!=self.original.raw||old!=self.original.old||live!=self.original.live||candidate!=self.candidate_bytes||
             loose!=self.new_loose.as_ref().map(NewLoose::identity_bytes).unwrap_or_default(){return Err(stale());}
-        let parsed=parse_index(raw,self.source.oid_len)?;
+        let parsed=if self.source.head.is_empty(){unborn::records(raw,self.source.oid_len)?}else{parse_index(raw,self.source.oid_len)?};
         if parsed.len()!=self.original.records.len()||parsed.iter().zip(&self.original.records).any(|(a,b)|a.bytes!=b.bytes){return Err(stale());}
         if independent{
             let verify=self._scratch.path().join("verify-backup");self.native.init(&verify,&self.source.format,c)?;
-            write_new(&verify.join(".git/index"),raw,0o600)?;let old_path=verify.join("verified-index-blob");let live_path=verify.join("verified-live-file");
+            if !raw.is_empty(){write_new(&verify.join(".git/index"),raw,0o600)?;}
+            let old_path=verify.join("verified-index-blob");let live_path=verify.join("verified-live-file");
             write_new(&old_path,old,0o600)?;write_new(&live_path,live,self.original.live_mode)?;
-            if private_read(&verify.join(".git/index"),INDEX_CAP)?!=raw||private_read(&old_path,FILE_CAP)?!=old||private_read(&live_path,FILE_CAP)?!=live{return Err(stale());}
+            if (if raw.is_empty(){verify.join(".git/index").exists()}else{private_read(&verify.join(".git/index"),INDEX_CAP)?!=raw})||
+                private_read(&old_path,FILE_CAP)?!=old||private_read(&live_path,FILE_CAP)?!=live{return Err(stale());}
             Session::verify_catalog(&self.native,&verify,&parsed,c)?;
-            if native_hash(&self.native,&verify,old,c)?!=self.original.selected_oid||native_hash(&self.native,&verify,candidate,c)?!=self.candidate_oid{return Err(stale());}
+            if (if self.source.head.is_empty(){!old.is_empty()||!self.original.selected_oid.is_empty()}else{native_hash(&self.native,&verify,old,c)?!=self.original.selected_oid})||
+                native_hash(&self.native,&verify,candidate,c)?!=self.candidate_oid{return Err(stale());}
         }
         Ok(())
     }
@@ -232,7 +261,12 @@ impl StageSession{
         let lock=fs::symlink_metadata(self.source.git().join("index.lock")).map_err(|_|stale())?;
         if !lock.is_file()||lock.uid()!=unsafe{libc::geteuid()}||lock.mode()&0o777!=0o644||lock.nlink()!=1{return Err(denied());}
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|failed())?;
-        let pinned=rt.block_on(PreparedStage::pin(self.source.root(),&self.native.exe,&self.source.branch,&self.source.head,&lease)).map_err(|_|stale())?;
+        let pinned=if let Some(original)=self.original.unborn_index{
+            let expected=original.map(|id|(id,h(&self.original.raw).0));
+            StageRefPin::Unborn(rt.block_on(PreparedUnbornStage::pin(self.source.root(),&self.native.exe,self.source.oid_len,expected,&lease)).map_err(|_|stale())?)
+        }else{
+            StageRefPin::Born(rt.block_on(PreparedStage::pin(self.source.root(),&self.native.exe,&self.source.branch,&self.source.head,&lease)).map_err(|_|stale())?)
+        };
         let check=(||{self.verify_original(true,c)?;self.verify_durable(c)?;self.native.attest()?;tx(pinned.verify())?;canceled_check(c)})();
         if let Err(e)=check{rt.block_on(pinned.abort());return Err(e);}
         // After the immutable attempt marker and native ref/index leases,
@@ -248,13 +282,18 @@ impl StageSession{
         // Existing native gate checks the pinned expected-old index, HEAD
         // and branch lock again immediately before writing/renaming index.lock.
         let outcome=rt.block_on(pinned.publish(&self.candidate_index,h(&self.candidate_index).0));
+        if matches!(&outcome,Publication::Published)&&self.source.head.is_empty(){self.published_index_identity=Some((lock.dev(),lock.ino()));}
         drop(lease);Ok(if self.object_may_exist&&!matches!(&outcome,Publication::Published){Publication::Unknown}else{outcome})
     }
     fn verify_published(&self,c:&Cancel)->Result<()>{
         self.verify_structure(false,c)?;if self.source.raw_index()?!=self.candidate_index{return Err(stale());}
+        if self.source.head.is_empty()&&(self.published_index_identity.is_none()||self.source.unborn_index_identity()?!=self.published_index_identity){return Err(stale());}
+        if let Some(rules)=&self.unborn_rules{rules.recheck(c)?;}
         let (live,seal,mode)=self.source.live(&self.attributes,c)?;
         if live!=self.original.live||seal!=self.original.live_seal||mode!=self.original.live_mode{return Err(stale());}
         self.verify_structure(false,c)?;if self.source.raw_index()?!=self.candidate_index{return Err(stale());}
+        if self.source.head.is_empty()&&self.source.unborn_index_identity()?!=self.published_index_identity{return Err(stale());}
+        if let Some(rules)=&self.unborn_rules{rules.recheck(c)?;}
         self.config.recheck(c)?;self.verify_candidate_object(c)?;self.verify_object_phase(c)?;self.verify_durable(c)?;Ok(())
     }
     pub(in crate::git) fn confirm(&mut self,q:OrdinaryStagePublicationConfirmQuery,c:Cancel)->Result<OrdinaryStagePublicationStatus>{

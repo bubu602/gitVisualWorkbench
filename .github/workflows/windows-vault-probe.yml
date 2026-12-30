@@ -1,0 +1,48 @@
+# Diagnostic, not package/release acceptance or authorization.
+name: Windows private vault primitive probe (diagnostic)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-private-vault:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Detect repository object format
+        id: object_format
+        shell: pwsh
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          if ($env:EXPECTED_COMMIT -cnotmatch '^[0-9a-f]{40}$|^[0-9a-f]{64}$') { throw 'Invalid expected commit' }
+          $format = if ($env:EXPECTED_COMMIT.Length -eq 40) { 'sha1' } else { 'sha256' }
+          "format=$format" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify exact checked out commit
+        shell: pwsh
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual.Trim() -cne $env:EXPECTED_COMMIT) { throw 'Unexpected checkout' }
+          $actualFormat = git rev-parse --show-object-format
+          if ($LASTEXITCODE -ne 0 -or $actualFormat.Trim() -cne '${{ steps.object_format.outputs.format }}') { throw 'Unexpected object format' }
+      - name: Actual Windows-native isolated fixture tests
+        shell: pwsh
+        run: |
+          $env:GITDOCK_WINDOWS_VAULT_REPORT = Join-Path $env:RUNNER_TEMP 'windows-vault-primitives.json'
+          python -B tools/tests/test_windows_private_vault_probe.py -v
+          exit $LASTEXITCODE
+      - name: Preserve diagnostic observation even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-windows-vault-primitives-${{ runner.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-vault-primitives.json
+          if-no-files-found: error

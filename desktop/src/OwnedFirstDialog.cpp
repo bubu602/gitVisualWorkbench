@@ -594,76 +594,81 @@ protected:
     void closeEvent(QCloseEvent *e) override{if(confirmationRunning)e->ignore();else QDialog::closeEvent(e);}
 };
 }
-bool showOrdinaryBornDialog(QWidget *parent,const QString &gitPath,const QString &repoPath,const std::vector<std::string> &pathKeys,const QString &expectedOld,const QString &message,bool amend){
+bool showOrdinaryBornDialog(QWidget *parent,const QString &gitPath,const QString &repoPath,const std::vector<std::string> &pathKeys,const QString &expectedOld,const QString &message,bool amend,bool stash){
+    if(amend&&stash)return false;
     auto keys=pathKeys;std::sort(keys.begin(),keys.end());
-    ConfirmWaitDialog d(parent);d.setWindowTitle(amend?tr("普通仓库 · 严格仅修订说明"):tr("普通仓库 · 严格后续提交"));d.resize(800,670);CoreClient core(&d);auto *l=new QVBoxLayout(&d);
-    auto *notice=new QLabel(amend?tr("仅修订当前 main 提交说明和明确授权的身份；保持原提交树、0 或 1 个原始父提交以及所有暂存和工作文件。会改写历史，不适合已共享提交。严格 Linux 直接仓库，独立备份；拒绝钩子、签名和复杂仓库。"):tr("只支持受信任直接 Linux 当前 main 仓库，最多四个根层普通文件，明确选择全部已暂存变更；暂存和工作文件独立备份恢复。新提交仅包含暂存内容，保留未暂存工作内容，不改写旧提交，不推送，拒绝不受支持的钩子和配置。"),&d);
+    ConfirmWaitDialog d(parent);d.setWindowTitle(stash?tr("普通仓库 · 首次贮藏并保留暂存区"):amend?tr("普通仓库 · 严格仅修订说明"):tr("普通仓库 · 严格后续提交"));d.resize(800,670);CoreClient core(&d);auto *l=new QVBoxLayout(&d);
+    auto *notice=new QLabel(stash?tr("仅限首次贮藏，所有当前已跟踪暂存修改、工作文件与暂存内容完全一致，无其他未跟踪或忽略文件。只新增贮藏引用与日志，保留全部暂存及工作文件，独立备份。不清理未暂存内容，不切换分支。"):amend?tr("仅修订当前 main 提交说明和明确授权的身份；保持原提交树、0 或 1 个原始父提交以及所有暂存和工作文件。会改写历史，不适合已共享提交。严格 Linux 直接仓库，独立备份；拒绝钩子、签名和复杂仓库。"):tr("只支持受信任直接 Linux 当前 main 仓库，最多四个根层普通文件，明确选择全部已暂存变更；暂存和工作文件独立备份恢复。新提交仅包含暂存内容，保留未暂存工作内容，不改写旧提交，不推送，拒绝不受支持的钩子和配置。"),&d);
     notice->setTextFormat(Qt::PlainText);notice->setWordWrap(true);l->addWidget(notice);
-    QStringList paths;for(const auto &key:keys)paths.append(QString::fromUtf8(key.data(),int(key.size())));auto *scope=new QLabel(amend?tr("仓库：%1\n仅原 HEAD 树；全部暂存内容保留\n旧提交：%2").arg(repoPath,expectedOld):tr("仓库：%1\n已选全部暂存变更：%2\n预期旧提交：%3").arg(repoPath,paths.join(", "),expectedOld),&d);scope->setTextFormat(Qt::PlainText);scope->setWordWrap(true);l->addWidget(scope);
+    QStringList paths;for(const auto &key:keys)paths.append(QString::fromUtf8(key.data(),int(key.size())));auto *scope=new QLabel(stash?tr("仓库：%1\n当前 HEAD：%2\n范围：所有已暂存跟踪修改，工作文件原样保留").arg(repoPath,expectedOld):amend?tr("仓库：%1\n仅原 HEAD 树；全部暂存内容保留\n旧提交：%2").arg(repoPath,expectedOld):tr("仓库：%1\n已选全部暂存变更：%2\n预期旧提交：%3").arg(repoPath,paths.join(", "),expectedOld),&d);scope->setTextFormat(Qt::PlainText);scope->setWordWrap(true);l->addWidget(scope);
     auto *name=new QLineEdit(&d);name->setPlaceholderText(tr("明确提交者姓名"));l->addWidget(name);auto *email=new QLineEdit(&d);email->setPlaceholderText(tr("明确提交者邮箱"));l->addWidget(email);
-    auto *msg=new QPlainTextEdit(message,&d);msg->setMaximumHeight(110);l->addWidget(msg);
-    auto *consent=new QCheckBox(amend?tr("明确授权改写当前 HEAD 说明和身份；独立备份完整原历史，保留原树、暂存区和工作区"):tr("明确选择全部暂存变更，授权独立历史/索引备份并保留工作文件，使用以上身份和说明"),&d);l->addWidget(consent);
-    auto *planButton=new QPushButton(amend?tr("生成并复核仅修订说明候选（不修改来源）"):tr("生成并复核后续提交候选（不修改来源）"),&d);l->addWidget(planButton);
+    auto *msg=new QPlainTextEdit(message,&d);msg->setMaximumHeight(110);if(stash)msg->setPlaceholderText(tr("单行贮藏说明（不超过 256 UTF-8 字节，不含连续空格）"));l->addWidget(msg);
+    auto *consent=new QCheckBox(stash?tr("确认首次贮藏、全部已暂存跟踪修改、保留暂存区和工作文件，授权独立旧历史备份；不包含未跟踪文件"):amend?tr("明确授权改写当前 HEAD 说明和身份；独立备份完整原历史，保留原树、暂存区和工作区"):tr("明确选择全部暂存变更，授权独立历史/索引备份并保留工作文件，使用以上身份和说明"),&d);l->addWidget(consent);
+    auto *planButton=new QPushButton(stash?tr("生成并复核首次贮藏候选（不修改来源）"):amend?tr("生成并复核仅修订说明候选（不修改来源）"):tr("生成并复核后续提交候选（不修改来源）"),&d);l->addWidget(planButton);
     auto *review=new QLabel(tr("尚未核验。"),&d);review->setTextFormat(Qt::PlainText);review->setWordWrap(true);review->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(review);
-    auto *confirm=new QPushButton(amend?tr("最终确认仅修订说明"):tr("最终确认后续提交"),&d);l->addWidget(confirm);
+    auto *confirm=new QPushButton(stash?tr("最终确认保存贮藏"):amend?tr("最终确认仅修订说明"):tr("最终确认后续提交"),&d);l->addWidget(confirm);
     auto *vault=new QLineEdit(&d);vault->setPlaceholderText(tr("已知私有备份标识，可重新打开后只读核验"));l->addWidget(vault);
     auto *recover=new QPushButton(tr("只读核验已知回执"),&d);l->addWidget(recover);
     auto *close=new QPushButton(tr("关闭"),&d);l->addWidget(close);
     enum Phase{Idle,Hello,Open,Plan,Confirm,Recover};Phase phase=Idle,next=Idle;quint64 serial=0,gen=0,pending=0,pendingGen=0,planGen=0;
     bool handshaken=false,submitted=false,changed=false;std::optional<OrdinaryBornPlan> plan;std::string tree;OrdinaryBornPlanRequest draft;
     auto refresh=[&]{const bool busy=phase!=Idle;d.confirmationRunning=phase==Confirm;close->setEnabled(!d.confirmationRunning);vault->setEnabled(!busy&&(!plan||submitted));name->setEnabled(!busy&&!plan);email->setEnabled(!busy&&!plan);msg->setReadOnly(busy||plan);consent->setEnabled(!busy&&!plan);
-        planButton->setEnabled(!busy&&!plan&&(amend||(!keys.empty()&&keys.size()<=4u))&&consent->isChecked()&&!name->text().isEmpty()&&!email->text().isEmpty()&&!msg->toPlainText().trimmed().isEmpty());
+        const auto draftText=msg->toPlainText();const bool stashMessageOk=!stash||(draftText.trimmed()==draftText&&!draftText.startsWith('-')&&!draftText.contains(QStringLiteral("  "))&&draftText.toUtf8().size()<=256&&!draftText.contains(QChar('\n'))&&!draftText.contains(QChar('\r'))&&!draftText.contains(QChar('\t')));
+        planButton->setEnabled(!busy&&!plan&&(stash||amend||(!keys.empty()&&keys.size()<=4u))&&consent->isChecked()&&!name->text().isEmpty()&&!email->text().isEmpty()&&!draftText.trimmed().isEmpty()&&stashMessageOk);
         confirm->setEnabled(!busy&&plan&&plan->publication_authorized()&&!submitted);recover->setEnabled(!busy&&idValid(vault->text().toStdString())&&(!plan||submitted));};
     auto send=[&](Request r,Phase p,quint64 g){r.set_request_id(++serial);r.set_generation(g);phase=p;pending=serial;pendingGen=g;if(!core.send(r)){phase=Idle;review->setText(tr("核心不可用；不会自动重放。"));}refresh();};
     std::function<void(Phase)> start;
     start=[&](Phase p){if(!handshaken){next=p;phase=Hello;refresh();if(!core.ready())core.start();else{Request r;auto *h=r.mutable_hello();h->set_major(1);h->set_git_executable(gitPath.toStdString());send(std::move(r),Hello,++gen);}return;}
         if(tree.empty()){next=p;Request r;auto *o=r.mutable_open();o->set_directory(repoPath.toStdString());o->set_trusted(true);send(std::move(r),Open,++gen);return;}
-        Request r;if(p==Plan){draft.set_tree_id(tree);if(amend){auto *q=r.mutable_ordinary_amend_plan();q->set_tree_id(tree);q->set_expected_old_oid(draft.expected_old_oid());q->set_author_name(draft.author_name());q->set_author_email(draft.author_email());q->set_message(draft.message());q->set_explicitly_rewrite_message(true);q->set_explicitly_private_backup(true);q->set_explicitly_preserve_live(true);q->set_explicitly_preserve_index(true);}else *r.mutable_ordinary_born_plan()=draft;planGen=++gen;send(std::move(r),Plan,planGen);}
-        else if(p==Recover){auto *q=amend?r.mutable_ordinary_amend_recover():r.mutable_ordinary_born_recover();q->set_tree_id(tree);q->set_vault_id(vault->text().toStdString());send(std::move(r),Recover,++gen);}
+        Request r;if(p==Plan){draft.set_tree_id(tree);if(stash){auto *q=r.mutable_ordinary_stash_keep_plan();q->set_tree_id(tree);q->set_expected_old_oid(draft.expected_old_oid());q->set_author_name(draft.author_name());q->set_author_email(draft.author_email());q->set_message(draft.message());q->set_explicitly_keep_index(true);q->set_explicitly_first_stash(true);q->set_explicitly_private_backup(true);q->set_explicitly_staged_only(true);q->set_include_untracked(false);}else if(amend){auto *q=r.mutable_ordinary_amend_plan();q->set_tree_id(tree);q->set_expected_old_oid(draft.expected_old_oid());q->set_author_name(draft.author_name());q->set_author_email(draft.author_email());q->set_message(draft.message());q->set_explicitly_rewrite_message(true);q->set_explicitly_private_backup(true);q->set_explicitly_preserve_live(true);q->set_explicitly_preserve_index(true);}else *r.mutable_ordinary_born_plan()=draft;planGen=++gen;send(std::move(r),Plan,planGen);}
+        else if(p==Recover){auto *q=stash?r.mutable_ordinary_stash_keep_recover():amend?r.mutable_ordinary_amend_recover():r.mutable_ordinary_born_recover();q->set_tree_id(tree);q->set_vault_id(vault->text().toStdString());send(std::move(r),Recover,++gen);}
     };
     QObject::connect(&core,&CoreClient::online,&d,[&]{if(phase!=Hello)return;Request r;auto *h=r.mutable_hello();h->set_major(1);h->set_git_executable(gitPath.toStdString());send(std::move(r),Hello,++gen);});
     QObject::connect(&core,&CoreClient::offline,&d,[&](const QString&t){phase=Idle;handshaken=false;tree.clear();review->setText(t+tr("。保留备份标识，只读核验；不重放。"));refresh();});
     QObject::connect(&core,&CoreClient::response,&d,[&](const Response&r){
         if(phase==Idle||r.request_id()!=pending||r.generation()!=pendingGen)return;auto p=phase;phase=Idle;
-        if(r.has_failure()){review->setText(QString::fromStdString(r.failure().message())+tr("。未证明提交成功，不自动重放。"));refresh();return;}
+        if(r.has_failure()){review->setText(QString::fromStdString(r.failure().message())+tr("。未证明操作成功，不自动重放。"));refresh();return;}
         if(p==Hello){if(!r.has_hello()||r.hello().major()!=1||!r.hello().read_only()){review->setText(tr("握手无效。"));refresh();return;}handshaken=true;start(next);return;}
         if(p==Open){if(!r.has_repository()||r.repository().root()!=repoPath.toStdString()||r.repository().bare()||r.repository().head_ref()!="refs/heads/main"||(next==Plan&&r.repository().head_oid()!=expectedOld.toStdString())){review->setText(tr("仓库身份或范围不符。"));refresh();return;}tree=r.repository().tree_id();start(next);return;}
-        if(p==Plan&&(amend?r.has_ordinary_amend_plan():r.has_ordinary_born_plan())){
-            const auto &v=amend?r.ordinary_amend_plan():r.ordinary_born_plan();const int len=int(v.candidate_oid().size());
+        if(p==Plan&&(stash?r.has_ordinary_stash_keep_plan():amend?r.has_ordinary_amend_plan():r.has_ordinary_born_plan())){
+            const auto &v=stash?r.ordinary_stash_keep_plan():amend?r.ordinary_amend_plan():r.ordinary_born_plan();const int len=int(v.candidate_oid().size());
             const auto expectedAuthor=draft.author_name()+" <"+draft.author_email()+">";
             if(v.tree_id()!=tree||v.expected_old_oid()!=expectedOld.toStdString()||!hexOid(v.expected_old_oid(),len)||v.author()!=expectedAuthor||v.message()!=draft.message()||
                 !idValid(v.vault_id())||(len!=40&&len!=64)||!hexOid(v.candidate_oid(),len)||!hexOid(v.tree_oid(),len)||v.raw_index_digest().size()!=32||
                 v.plan_id().size()!=32||v.receipt_digest().size()!=32||v.challenge().size()!=32||!v.independently_restored()||!v.source_unchanged()||
-                v.members_size()==0||v.members_size()<int(keys.size())||v.members_size()>4||v.changed_path_keys_size()!=int(keys.size())){
+                v.members_size()==0||v.members_size()<int(keys.size())||v.members_size()>4||(stash?(v.changed_path_keys_size()<1||v.changed_path_keys_size()>v.members_size()):v.changed_path_keys_size()!=int(keys.size()))){
                 review->setText(tr("候选响应不一致。"));refresh();return;}
             if(amend&&(!v.amend_preserves_index()||v.amend_original_tree_oid()!=v.tree_oid()||v.amend_preserved_parent_oids_size()>1||
                 (v.amend_preserved_parent_oids_size()==1&&!hexOid(v.amend_preserved_parent_oids(0),len)))){review->setText(tr("原始树、原始父提交或索引保留证明不一致。"));refresh();return;}
-            for(int i=0;i<v.changed_path_keys_size();++i)if(v.changed_path_keys(i)!=keys[size_t(i)]){review->setText(tr("暂存变更选择不一致。"));refresh();return;}
+            if(stash&&(!v.stash_keeps_index()||!hexOid(v.stash_index_oid(),len)||v.stash_index_oid()==v.candidate_oid()||v.stash_index_oid()==v.expected_old_oid()||v.amend_preserves_index())){review->setText(tr("贮藏索引父提交证明不一致。"));refresh();return;}
+            for(int i=0;i<v.changed_path_keys_size()&&!stash;++i)if(v.changed_path_keys(i)!=keys[size_t(i)]){review->setText(tr("暂存变更选择不一致。"));refresh();return;}
             QStringList members;std::vector<std::string> all;
             for(int i=0;i<v.members_size();++i){const auto &m=v.members(i);
-                if(m.path_key().empty()||(!all.empty()&&all.back()>=m.path_key())||!hexOid(m.staged_oid(),len)||m.staged_bytes()>65536||m.live_bytes()>65536){review->setText(tr("完整索引成员不一致。"));refresh();return;}
+                if(m.path_key().empty()||(!all.empty()&&all.back()>=m.path_key())||!hexOid(m.staged_oid(),len)||m.staged_bytes()>65536||m.live_bytes()>65536||(stash&&(m.live_differs()||m.staged_bytes()!=m.live_bytes()))){review->setText(tr("完整索引成员不一致。"));refresh();return;}
                 all.push_back(m.path_key());
                 members.append(tr("%1：暂存 %2 字节，工作文件 %3 字节%4").arg(QString::fromStdString(m.path_key())).arg(m.staged_bytes()).arg(m.live_bytes()).arg(m.live_differs()?tr("，保留未暂存差异"):tr("，内容一致")));
             }
+            if(stash){std::vector<std::string> changed(v.changed_path_keys().begin(),v.changed_path_keys().end());if(!std::is_sorted(changed.begin(),changed.end())||std::adjacent_find(changed.begin(),changed.end())!=changed.end()||!std::includes(all.begin(),all.end(),changed.begin(),changed.end())){review->setText(tr("贮藏范围不一致。"));refresh();return;}}
             if(!std::includes(all.begin(),all.end(),keys.begin(),keys.end())){review->setText(tr("成员与已选变更不一致。"));refresh();return;}
+            QStringList changedPaths;for(const auto &key:v.changed_path_keys())changedPaths.append(QString::fromStdString(key));
             plan=v;submitted=false;vault->setText(QString::fromStdString(v.vault_id()));review->setText(tr("独立完整历史恢复已核验；来源未改变。\n旧提交：%1\n新候选：%2\n结果树：%3\n提交者：%4\n说明：%5\n备份标识：%6")
                 .arg(QString::fromStdString(v.expected_old_oid()),QString::fromStdString(v.candidate_oid()),QString::fromStdString(v.tree_oid()),QString::fromStdString(v.author()),QString::fromStdString(v.message()),QString::fromStdString(v.vault_id()))+
-                QString("\n")+members.join("\n")+(amend?tr("\n原树不变；保留父提交数量 %1，索引不变。").arg(v.amend_preserved_parent_oids_size()):QString{})+(v.publication_authorized()?tr("\n可单独最终确认。"):tr("\n只允许候选复核。")));
-        }else if((p==Confirm&&(amend?r.has_ordinary_amend_confirm():r.has_ordinary_born_confirm()))||(p==Recover&&(amend?r.has_ordinary_amend_recover():r.has_ordinary_born_recover()))){
-            const auto &v=amend?(p==Confirm?r.ordinary_amend_confirm():r.ordinary_amend_recover()):(p==Confirm?r.ordinary_born_confirm():r.ordinary_born_recover());
+                QString("\n")+members.join("\n")+(stash?tr("\n贮藏修改范围：%1\n贮藏索引父提交：%2；工作文件与索引原样保留。").arg(changedPaths.join(", "),QString::fromStdString(v.stash_index_oid())):amend?tr("\n原树不变；保留父提交数量 %1，索引不变。").arg(v.amend_preserved_parent_oids_size()):QString{})+(v.publication_authorized()?tr("\n可单独最终确认。"):tr("\n只允许候选复核。")));
+        }else if((p==Confirm&&(stash?r.has_ordinary_stash_keep_confirm():amend?r.has_ordinary_amend_confirm():r.has_ordinary_born_confirm()))||(p==Recover&&(stash?r.has_ordinary_stash_keep_recover():amend?r.has_ordinary_amend_recover():r.has_ordinary_born_recover()))){
+            const auto &v=stash?(p==Confirm?r.ordinary_stash_keep_confirm():r.ordinary_stash_keep_recover()):amend?(p==Confirm?r.ordinary_amend_confirm():r.ordinary_amend_recover()):(p==Confirm?r.ordinary_born_confirm():r.ordinary_born_recover());
             const bool complete=v.state()==FIRST_COMMIT_TASK_STATE_COMPLETED;
             if(v.workspace_id()!=vault->text().toStdString()||v.task_id()<=0||v.sequence()<=0||v.plan_id().size()!=32||
                 (p==Confirm&&(!plan||v.plan_id()!=plan->plan_id()))||(complete&&!hexOid(v.verified_commit_oid(),40)&&!hexOid(v.verified_commit_oid(),64))||
                 (complete&&plan&&v.verified_commit_oid()!=plan->candidate_oid())){review->setText(tr("回执不一致；只读核验。"));refresh();return;}
-            if(complete){changed=true;review->setText((amend?tr("任务 %1 · 仅修订说明已核验：\n%2"):tr("任务 %1 · 普通仓库后续提交已核验：\n%2")).arg(v.task_id()).arg(QString::fromStdString(v.verified_commit_oid())));}
+            if(complete){changed=true;review->setText((stash?tr("任务 %1 · 首次贮藏已核验：\n%2"):amend?tr("任务 %1 · 仅修订说明已核验：\n%2"):tr("任务 %1 · 普通仓库后续提交已核验：\n%2")).arg(v.task_id()).arg(QString::fromStdString(v.verified_commit_oid())));}
             else review->setText(tr("任务 %1 · 尚未确认成功。只读核验，不重试。").arg(v.task_id()));
         }else review->setText(tr("意外核心响应。"));refresh();
     });
     QObject::connect(name,&QLineEdit::textChanged,&d,[&]{refresh();});QObject::connect(email,&QLineEdit::textChanged,&d,[&]{refresh();});QObject::connect(msg,&QPlainTextEdit::textChanged,&d,[&]{refresh();});QObject::connect(consent,&QCheckBox::toggled,&d,[&]{refresh();});QObject::connect(vault,&QLineEdit::textChanged,&d,[&]{refresh();});
     QObject::connect(planButton,&QPushButton::clicked,&d,[&]{if(!planButton->isEnabled())return;
         draft.Clear();for(const auto &key:keys)draft.add_changed_path_keys(key);draft.set_expected_old_oid(expectedOld.toStdString());draft.set_author_name(name->text().toUtf8().toStdString());draft.set_author_email(email->text().toUtf8().toStdString());draft.set_message(msg->toPlainText().toUtf8().toStdString());draft.set_explicitly_all_staged_changes(true);draft.set_explicitly_private_backup(true);draft.set_explicitly_preserve_live(true);start(Plan);});
-    QObject::connect(confirm,&QPushButton::clicked,&d,[&]{if(!confirm->isEnabled()||!plan)return;QMessageBox box(QMessageBox::Warning,amend?tr("最终确认改写当前 HEAD"):tr("最终确认普通仓库后续提交"),amend?tr("此操作改写当前 HEAD，原树和原父提交不变，保留全部索引和工作文件以及独立旧历史备份。不推送。"):tr("仅从已复核的旧提交更新 main 到新候选；索引和工作文件原样保留，不改写历史，不推送。"),QMessageBox::Yes|QMessageBox::No,&d);box.setDefaultButton(QMessageBox::No);if(box.exec()!=QMessageBox::Yes)return;
-        Request r;auto *q=amend?r.mutable_ordinary_amend_confirm():r.mutable_ordinary_born_confirm();q->set_expected_old_oid(expectedOld.toStdString());q->set_tree_id(tree);q->set_vault_id(plan->vault_id());q->set_plan_id(plan->plan_id());q->set_receipt_digest(plan->receipt_digest());q->set_challenge(plan->challenge());q->set_explicitly_confirmed(true);submitted=true;changed=true;review->setText(tr("确认请求处理中；请等待可核验回执，不应中途关闭或假定已取消。"));send(std::move(r),Confirm,planGen);});
+    QObject::connect(confirm,&QPushButton::clicked,&d,[&]{if(!confirm->isEnabled()||!plan)return;QMessageBox box(QMessageBox::Warning,stash?tr("最终确认保存首次贮藏"):amend?tr("最终确认改写当前 HEAD"):tr("最终确认普通仓库后续提交"),stash?tr("仅新增已复核的贮藏引用与日志，当前 HEAD、索引与所有工作文件不变。不会清理、切换或推送。"):amend?tr("此操作改写当前 HEAD，原树和原父提交不变，保留全部索引和工作文件以及独立旧历史备份。不推送。"):tr("仅从已复核的旧提交更新 main 到新候选；索引和工作文件原样保留，不改写历史，不推送。"),QMessageBox::Yes|QMessageBox::No,&d);box.setDefaultButton(QMessageBox::No);if(box.exec()!=QMessageBox::Yes)return;
+        Request r;auto *q=stash?r.mutable_ordinary_stash_keep_confirm():amend?r.mutable_ordinary_amend_confirm():r.mutable_ordinary_born_confirm();q->set_expected_old_oid(expectedOld.toStdString());q->set_tree_id(tree);q->set_vault_id(plan->vault_id());q->set_plan_id(plan->plan_id());q->set_receipt_digest(plan->receipt_digest());q->set_challenge(plan->challenge());q->set_explicitly_confirmed(true);submitted=true;changed=true;review->setText(tr("确认请求处理中；请等待可核验回执，不应中途关闭或假定已取消。"));send(std::move(r),Confirm,planGen);});
     QObject::connect(recover,&QPushButton::clicked,&d,[&]{if(recover->isEnabled())start(Recover);});
     QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);refresh();d.exec();QObject::disconnect(&core,nullptr,&d,nullptr);core.closeSession();return changed;
 }

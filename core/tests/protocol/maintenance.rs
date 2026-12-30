@@ -666,3 +666,90 @@ fn undo_actual_revert_preview_remote_tracking_and_backup_evidence_both_formats()
         assert_eq!(after,snapshot(dir));
     }
 }
+
+// FLOW-15 partial: one real direct repository with an actual registered
+// linked checkout and shared object store, not a generated maintenance lab.
+// A fixture-owned active lock is present during the blocked observations;
+// this does not model an arbitrary concurrent writer or authorize cleanup.
+#[test]
+fn flow15_shared_repository_maintenance_and_redacted_diagnostics_both_formats(){
+    use gitdock_core::pb::{MaintenanceTaskQuery,MaintenanceTaskKind as K,MaintenanceExpiryQuery,WorktreeListQuery,WorktreeOpenQuery};
+    use sha2::{Digest,Sha256};
+    use std::time::{Duration,SystemTime};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();let sites=TempDir::new().unwrap();let linked=sites.path().join("shared-flow15");
+        // A deterministic bounded 512 KiB fixture, not private user contents.
+        let mut bytes=Vec::with_capacity(512*1024);let mut state=42u32;
+        for _ in 0..512*1024{state=state.wrapping_mul(1664525).wrapping_add(1013904223);bytes.push((state>>24)as u8);}
+        std::fs::write(dir.join("large.bin"),&bytes).unwrap();git(dir,&["add","large.bin"]);git(dir,&["commit","-qm","FLOW15_PRIVATE_MESSAGE"]);
+        git(dir,&["repack","-a"]);git(dir,&["worktree","add","-qb","shared-flow15",linked.to_str().unwrap()]);
+        git(dir,&["commit","--allow-empty","-qm","new pack root"]);
+        git(dir,&["config","remote.origin.url","https://FLOW15_PRIVATE_TOKEN@example.invalid/private"]);
+        git(dir,&["config","gc.pruneExpire","token=FLOW15_PRIVATE_POLICY"]);
+        std::fs::write(dir.join("old-unreachable.bin"),b"FLOW15_PRIVATE_OBJECT").unwrap();
+        let old=String::from_utf8(git(dir,&["hash-object","-w","old-unreachable.bin"])).unwrap().trim().to_owned();
+        let old_object=dir.join(".git/objects").join(&old[..2]).join(&old[2..]);
+        let mut permissions=std::fs::metadata(&old_object).unwrap().permissions();
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;permissions.set_mode(0o600);}
+        #[cfg(windows)] permissions.set_readonly(false);
+        std::fs::set_permissions(&old_object,permissions).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&old_object).unwrap().set_times(std::fs::FileTimes::new().set_modified(SystemTime::now()-Duration::from_secs(20*86400))).unwrap();
+        let mtime=std::fs::metadata(&old_object).unwrap().modified().unwrap();let head=oid(dir);
+        let all=||[snapshot(dir),snapshot(&linked)];let initial=all();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open direct repository")};
+        let scope=||MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()};
+        let task=||Action::MaintenanceTask(MaintenanceTaskQuery{tree_id:repo.tree_id.clone(),kind:K::GraphSimulation as i32});
+        let expiry=||Action::MaintenanceExpiry(MaintenanceExpiryQuery{tree_id:repo.tree_id.clone(),expire_days:14});
+        let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:repo.tree_id.clone()}))else{panic!("actual shared worktree inventory")};
+        let entry=list.entries.iter().find(|e|e.branch=="refs/heads/shared-flow15").expect("registered linked checkout");
+        assert_eq!(Path::new(std::str::from_utf8(&entry.path_key).unwrap()).canonicalize().unwrap(),linked.canonicalize().unwrap());
+        let linked_key=entry.path_key.clone();
+        // External fixture process holds an actual exclusive lock in the
+        // direct index location while the core runs in another process.
+        let lock=dir.join(".git/index.lock");let mut owner=std::fs::OpenOptions::new().create_new(true).write(true).open(&lock).unwrap();
+        owner.write_all(b"FLOW15_PRIVATE_LOCK").unwrap();owner.sync_all().unwrap();let locked=all();
+        let Reply::MaintenanceTask(t)=c.call(task())else{panic!("blocked task")};
+        assert!(t.busy&&!t.captured&&!t.task_completed&&!t.readback_verified);
+        let Reply::MaintenanceGcPlan(g)=c.call(Action::MaintenanceGcPlan(scope()))else{panic!("blocked gc")};
+        assert!(g.busy&&!g.check_complete&&!g.space_known);
+        assert!(matches!(c.call(expiry()),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
+        assert!(matches!(c.call(Action::MaintenanceRepackPreview(scope())),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
+        assert_eq!(all(),locked);assert_eq!(std::fs::read(&lock).unwrap(),b"FLOW15_PRIVATE_LOCK");
+        // Only this fixture owns and releases the lock. The linked checkout
+        // remains registered throughout the entire subsequent review.
+        drop(owner);std::fs::remove_file(&lock).unwrap();assert_eq!(all(),initial);
+        let Reply::MaintenanceSpace(s)=c.call(Action::MaintenanceSpace(scope()))else{panic!("space")};
+        assert!(s.pack_count==1&&s.pack_bytes>=256*1024&&s.loose_count>0);
+        let Reply::MaintenanceGcPlan(g)=c.call(Action::MaintenanceGcPlan(scope()))else{panic!("gc plan")};
+        assert!(!g.busy&&g.requires_protection&&g.unreachable_count>0&&g.prune_policy=="未知（需复核）");
+        let Reply::MaintenanceExpiry(p)=c.call(expiry())else{panic!("expiry preview")};
+        assert!(p.excluded_packed_duplicates>0&&p.candidates.iter().any(|r|r.oid==old&&r.object_type=="blob"));
+        let Reply::MaintenanceRepackPreview(r)=c.call(Action::MaintenanceRepackPreview(scope()))else{panic!("repack preview")};
+        assert!(r.verified&&r.before_bytes>0&&r.after_bytes>=r.before_bytes&&r.packs.iter().any(|p|p.existing)&&r.packs.iter().any(|p|!p.existing));
+        let Reply::MaintenanceDiagnosticArchive(a)=c.call(Action::MaintenanceDiagnosticArchive(scope()))else{panic!("statistics archive")};
+        assert!(a.stats_available&&a.entries.len()==2&&a.sha256==format!("{:x}",Sha256::digest(&a.data)));
+        let mut at=0;let mut names=std::collections::BTreeSet::new();
+        for entry in &a.entries{
+            assert_eq!(&a.data[at..at+4],b"PK\x03\x04");let size=u32::from_le_bytes(a.data[at+22..at+26].try_into().unwrap()) as usize;
+            let n=u16::from_le_bytes(a.data[at+26..at+28].try_into().unwrap()) as usize;at+=30;
+            assert_eq!(&a.data[at..at+n],entry.name.as_bytes());at+=n;assert_eq!(size,entry.bytes as usize);
+            let data=&a.data[at..at+size];assert_eq!(entry.sha256,format!("{:x}",Sha256::digest(data)));at+=size;
+            assert!(names.insert(entry.name.as_str()));if entry.name=="summary.json"{let text=std::str::from_utf8(data).unwrap();assert!(text.contains("statistics-only")&&text.contains("\"stats_available\": true"));}
+        }
+        assert_eq!(names,std::collections::BTreeSet::from(["README.txt","summary.json"]));assert_eq!(&a.data[at..at+4],b"PK\x01\x02");
+        let Reply::MaintenanceIssueDraft(draft)=c.call(Action::MaintenanceIssueDraft(scope()))else{panic!("local draft")};
+        assert!(draft.stats_available&&draft.text.contains("Reproduction steps")&&draft.sha256==format!("{:x}",Sha256::digest(draft.text.as_bytes())));
+        for text in [String::from_utf8_lossy(&a.data).as_ref(),draft.text.as_str()]{
+            for forbidden in ["FLOW15_PRIVATE_","example.invalid","shared-flow15",dir.to_str().unwrap(),linked.to_str().unwrap(),&head,&old]{assert!(!text.contains(forbidden));}
+        }
+        assert_eq!(all(),initial);assert_eq!(std::fs::metadata(&old_object).unwrap().modified().unwrap(),mtime);
+        // Linked checkout is a distinct context sharing the same object
+        // store. Existing bounded direct-maintenance gate must still refuse
+        // it, not pretend all linked roots were captured or protected.
+        let Reply::Repository(other)=c.call(Action::WorktreeOpen(WorktreeOpenQuery{tree_id:repo.tree_id.clone(),path_key:linked_key,trusted:true}))else{panic!("linked open")};
+        assert_eq!(other.repo_id,repo.repo_id);assert_ne!(other.tree_id,repo.tree_id);
+        assert!(matches!(c.call(task()),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(Action::MaintenanceGcPlan(MaintenanceSpaceQuery{tree_id:other.tree_id})),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+        assert_eq!(all(),initial);
+    }
+}

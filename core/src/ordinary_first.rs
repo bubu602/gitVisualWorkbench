@@ -85,28 +85,29 @@ impl OrdinarySource{
             config:key(&cfg),format,members,multi,born,index_identity:(ix.dev(),ix.ino()),index_mode:ix.mode()&0o7777,mnt:mount(&root,true)?,raw:key(&regular(&g.join("index"),RAW_CAP)?),root,identity};
         source.check(false,c)?;Ok(source)
     }
-    fn check(&self,locks:bool,c:&Cancel)->Result<()>{
+    fn check(&self,locks:bool,c:&Cancel)->Result<()>{self.check_profile(locks,false,c)}
+    fn check_profile(&self,locks:bool,stash:bool,c:&Cancel)->Result<()>{
         let root=&self.root;let g=root.join(".git");
         if root.canonicalize().map_err(|_|bad())?!=*root||mount(root,true)?!=self.mnt||dir_key(root)?!=self.tree||dir_key(&g)?!=self.repository||
             dir_key(&g.join("objects"))?!=self.objects||dir_key(&g.join("refs/heads"))?!=self.heads{return Err(bad());}
         let rm=fs::symlink_metadata(root).map_err(|_|bad())?;let gm=fs::symlink_metadata(&g).map_err(|_|bad())?;
         if (rm.dev(),rm.ino())!=self.identity[0]||(gm.dev(),gm.ino())!=self.identity[1]||rm.uid()!=unsafe{libc::geteuid()}||rm.mode()&0o022!=0{return Err(bad());}
         let mut count=0;
-        fn walk(p:&Path,root:&Path,dev:u64,mnt:u64,locks:bool,depth:usize,count:&mut usize,c:&Cancel)->Result<()>{
+        fn walk(p:&Path,root:&Path,dev:u64,mnt:u64,locks:bool,stash:bool,depth:usize,count:&mut usize,c:&Cancel)->Result<()>{
             *count+=1;if *count>512||depth>12||*c.borrow(){return Err(od());}
             let m=fs::symlink_metadata(p).map_err(|_|bad())?;
             if !(m.is_dir()||(m.is_file()&&m.nlink()==1))||m.dev()!=dev||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o022!=0||mount(p,m.is_dir())?!=mnt{return Err(od());}
             let name=p.file_name().and_then(|n|n.to_str()).ok_or_else(od)?;
             if name.ends_with(".lock"){
                 let part=p.strip_prefix(root).map_err(|_|bad())?;
-                if !locks||![Path::new("index.lock"),Path::new("HEAD.lock"),Path::new("refs/heads/main.lock")].contains(&part){return Err(od());}
+                if !locks||(![Path::new("index.lock"),Path::new("HEAD.lock"),Path::new("refs/heads/main.lock")].contains(&part)&&!(stash&&part==Path::new("refs/stash.lock"))){return Err(od());}
             }
             if name.starts_with("sharedindex.")||name.ends_with(".promisor"){return Err(od());}
-            if m.is_dir(){for e in fs::read_dir(p).map_err(|_|bad())?{walk(&e.map_err(|_|bad())?.path(),root,dev,mnt,locks,depth+1,count,c)?;}}
+            if m.is_dir(){for e in fs::read_dir(p).map_err(|_|bad())?{walk(&e.map_err(|_|bad())?.path(),root,dev,mnt,locks,stash,depth+1,count,c)?;}}
             else if !m.is_file()||m.nlink()!=1{return Err(od());}
             Ok(())
         }
-        walk(&g,&g,rm.dev(),self.mnt,locks,0,&mut count,c)?;
+        walk(&g,&g,rm.dev(),self.mnt,locks,stash,0,&mut count,c)?;
         for name in ["commondir","worktrees","reftable","objects/info/alternates","info/attributes","config.worktree","packed-refs","shallow","MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer","rebase-merge","rebase-apply","modules","refs/replace","info/grafts","info/sparse-checkout","objects/info/packs"]{absent(&g.join(name))?;}
         if let Ok(_)=fs::symlink_metadata(g.join("hooks")){if fs::read_dir(g.join("hooks")).map_err(|_|bad())?.next().is_some(){return Err(od());}}
         let ix=fs::symlink_metadata(g.join("index")).map_err(|_|bad())?;
@@ -124,7 +125,7 @@ impl OrdinarySource{
 }
 // Git's v2 SHA-1 index trailer is a raw (not object-framed) SHA-1.
 // This is format validation only. Transaction integrity uses SHA-256.
-fn index_sha1(b:&[u8])->[u8;20]{
+pub(crate) fn index_sha1(b:&[u8])->[u8;20]{
     let mut bytes=b.to_vec();bytes.push(0x80);while bytes.len()%64!=56{bytes.push(0);}bytes.extend((b.len() as u64*8).to_be_bytes());
     let mut h=[0x67452301u32,0xefcdab89,0x98badcfe,0x10325476,0xc3d2e1f0];
     for block in bytes.chunks_exact(64){
@@ -187,8 +188,10 @@ fn parse_bounded_index(raw:&[u8],fmt:ObjectFormat,multi:bool,born:bool)->Result<
     if start!=end&&!(born&&&raw[start..end]==b"TREE\0\0\0\x06\0-1 0\n"){return Err(od());}
     Ok(entries)
 }
-fn ordinary_observe(n:&Native,s:&OrdinarySource,locks:bool,c:&Cancel)->Result<(Image,Contents,Vec<u8>)>{
-    s.check(locks,c)?;let g=s.root.join(".git");let raw=regular(&g.join("index"),RAW_CAP)?;
+fn ordinary_observe(n:&Native,s:&OrdinarySource,locks:bool,c:&Cancel)->Result<(Image,Contents,Vec<u8>)>{ordinary_observe_profile(n,s,locks,false,c).map(|(i,b,r,_)|(i,b,r))}
+fn ordinary_observe_profile(n:&Native,s:&OrdinarySource,locks:bool,stash:bool,c:&Cancel)->Result<(Image,Contents,Vec<u8>,Option<String>)>{
+    s.check_profile(locks,stash,c)?;let g=s.root.join(".git");let raw=regular(&g.join("index"),RAW_CAP)?;
+    let log_seal=if stash{Some(crate::first_commit_cli::RefLogSnapshot::read(&s.root).map_err(map)?)}else{None};
     let oid_len=if s.format==ObjectFormat::Sha1{40}else{64};
     let parsed=parse_bounded_index(&raw,s.format,s.multi,s.born)?;
     if parsed.len()!=s.members.len(){return Err(od());}
@@ -203,7 +206,21 @@ fn ordinary_observe(n:&Native,s:&OrdinarySource,locks:bool,c:&Cancel)->Result<(I
         contents.insert(key(&data).0.to_vec(),data);contents.insert(key(&live).0.to_vec(),live.clone());live_bytes.push(live);
     }
     if n.run(&s.root,&["ls-files","--stage","-z"],None,c)?!=native_index_lines(&index)?{return Err(bad());}
-    let refs=n.run(&s.root,&["for-each-ref","--format=%(refname) %(objectname)"],None,c)?;
+    let mut refs=n.run(&s.root,&["for-each-ref","--format=%(refname) %(objectname)"],None,c)?;
+    let stash_oid=if stash{
+        if !s.born{return Err(od());}
+        let body=refs.strip_suffix(b"\n").ok_or_else(bad)?;
+        let mut rows=body.split(|b|*b==b'\n');
+        let head=rows.next().ok_or_else(bad)?;
+        let found=if let Some(row)=rows.next(){
+            let oid=row.strip_prefix(b"refs/stash ").ok_or_else(od)?;
+            if oid.len()!=oid_len||!oid.iter().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(b))||rows.next().is_some(){return Err(od());}
+            let oid=String::from_utf8(oid.to_vec()).map_err(|_|bad())?;
+            if regular(&g.join("refs/stash"),128)?!=format!("{oid}\n").as_bytes(){return Err(bad());}
+            Some(oid)
+        }else{absent(&g.join("refs/stash"))?;absent(&g.join("logs/refs/stash"))?;None};
+        refs=[head,b"\n"].concat();found
+    }else{None};
     let (head,refs,commit)=if refs.is_empty(){if s.born{return Err(od());}(Vec::new(),Vec::new(),None)}else{
         let row=line(refs)?;let (name,oid)=row.split_once(' ').ok_or_else(bad)?;
         if name!="refs/heads/main"||oid.len()!=oid_len||!oid.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(od());}
@@ -213,13 +230,28 @@ fn ordinary_observe(n:&Native,s:&OrdinarySource,locks:bool,c:&Cancel)->Result<(I
     let catalog=Manifest{version:if head.is_empty(){UNBORN_VERSION}else{1},object_format:s.format as i32,platform:Platform::Unix as i32,
         head_oid:head.clone(),target_oid:head,head_ref:b"refs/heads/main".to_vec(),refs,index,worktree,..Default::default()};
     if regular(&g.join("index"),RAW_CAP)?!=raw{return Err(bad());}
-    for (member,live) in s.members.iter().zip(live_bytes){if regular(&s.root.join(&member.file),MAX_TEXT as u64)?!=live{return Err(bad());}}
-    s.check(locks,c)?;
+    for (member,live) in s.members.iter().zip(&live_bytes){if regular(&s.root.join(&member.file),MAX_TEXT as u64)?!=*live{return Err(bad());}}
+    s.check_profile(locks,stash,c)?;
     let mut safeguard=Vec::new();for k in [s.config,s.objects,s.heads]{safeguard.extend(k.0);}
     if s.multi{safeguard.extend(if s.born{b"born-v1".as_slice()}else{b"multi-v1".as_slice()});safeguard.push(s.members.len() as u8);for member in &s.members{safeguard.extend((member.file.len() as u16).to_be_bytes());safeguard.extend(member.file.as_bytes());safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());safeguard.extend(member.mode.to_be_bytes());}}
     else{let member=&s.members[0];safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());}
     safeguard.extend(s.mnt.to_be_bytes());safeguard.extend(s.index_identity.0.to_be_bytes());safeguard.extend(s.index_identity.1.to_be_bytes());safeguard.extend(s.index_mode.to_be_bytes());
-    Ok((Image{repository:s.repository,tree:s.tree,safeguards:key(&safeguard),index_image:key(&raw),catalog,commit},contents,raw))
+    if let Some(logs)=&log_seal{
+        let tip=std::str::from_utf8(&catalog.head_oid).map_err(|_|bad())?;
+        if !logs.valid_tip(tip){return Err(od());}
+        logs.same(&s.root).map_err(map)?;safeguard.extend(logs.seal());
+    }
+    let mut seal=key(&safeguard);
+    if let Some(oid)=&stash_oid{
+        let old=commit.as_ref().ok_or_else(bad)?;
+        let (stamp,index_stamp)=born::observed_stash(n,s,old,oid,&catalog,c)?;
+        seal=crate::born_commit::stash_safeguard(seal,&stamp,&index_stamp);
+        if regular(&g.join("refs/stash"),128)?!=format!("{oid}\n").as_bytes()||regular(&g.join("index"),RAW_CAP)?!=raw{return Err(bad());}
+        for (member,live) in s.members.iter().zip(&live_bytes){if regular(&s.root.join(&member.file),MAX_TEXT as u64)?!=*live{return Err(bad());}}
+        s.check_profile(locks,stash,c)?;
+        log_seal.as_ref().ok_or_else(bad)?.same(&s.root).map_err(map)?;
+    }
+    Ok((Image{repository:s.repository,tree:s.tree,safeguards:seal,index_image:key(&raw),catalog,commit},contents,raw,stash_oid))
 }
 struct OrdinaryDestination<'a>{n:&'a Native,root:PathBuf,names:Vec<String>,multi:bool,fmt:ObjectFormat,c:Cancel}
 impl UnbornRestoreTarget for OrdinaryDestination<'_>{

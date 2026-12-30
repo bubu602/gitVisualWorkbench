@@ -48,9 +48,37 @@ impl Git{
     }
     pub async fn commit_construct(&self,ctx:&Context,q:&CommitConstructQuery,cancel:Cancel)->Result<CommitConstructResult>{
         if q.production_write||q.sign||!matches!(q.mode.as_str(),"commit"|"tag"){return Err(unsupported());}
+        if q.from_private_index{
+            if q.mode!="commit"||q.expected_index_snapshot.len()!=64||!q.expected_index_snapshot.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(invalid());}
+        }else if !q.expected_index_snapshot.is_empty(){return Err(invalid());}
         crate::commit_review::validate_message(&q.message)?;
-        let(_,objects)=paths(ctx,&q.tree_id)?;let config=Box::pin(self.draft_config(ctx,&cancel)).await?;
-        let view=self.fixed_object_view(ctx,&objects,&cancel).await?;let dir=view.path();
+        let preview=if q.from_private_index{
+            let proof=ctx.private_tree_preview.lock().map_err(|_|failed())?.clone().ok_or_else(||failure(ErrorCode::StaleContext,"请先生成私有暂存树"))?;
+            if proof.tree_id!=q.tree_id||proof.tree_oid!=q.tree_oid||ctx.opened_identity!=Some(proof.repository)
+                ||super::private_index_ops::digest_label(Some(proof.physical.digest))!=q.expected_index_snapshot
+                ||self.physical_index_preview(ctx,&cancel).await?.as_ref()!=Some(&proof.physical){
+                return Err(failure(ErrorCode::StaleContext,"原暂存树或物理索引快照已变化"));
+            }
+            Some(proof)
+        }else{None};
+        let (view,config,index_digest)=if q.from_private_index{
+            // GD101's private tree object is deliberately not published or
+            // retained in a shared object database. Re-create the exact
+            // object from the same captured staged source, and compare both
+            // the full index snapshot hash and native tree OID.
+            let (view,config,copied_physical)=self.private_index_context_physical(ctx,&q.tree_id,true,&cancel).await?;
+            let digest=copied_physical.as_ref().map(|p|p.digest);
+            if copied_physical.as_ref()!=preview.as_ref().map(|p|&p.physical)||digest.is_none()||super::private_index_ops::digest_label(digest)!=q.expected_index_snapshot{return Err(failure(ErrorCode::StaleContext,"原暂存快照已变化；请重新生成私有树"));}
+            strict_oid(q.tree_oid.as_bytes(),ctx.oid_len).map_err(|_|invalid())?;
+            let (state,_,tree)=self.write_private_index_tree(view.path(),ctx.oid_len,&cancel).await?;
+            if state!="private_tree"{return Err(unsupported());}
+            if tree!=q.tree_oid{return Err(failure(ErrorCode::StaleContext,"原暂存树标识不一致；请重新生成私有树"));}
+            (view,config,digest)
+        }else{
+            let(_,objects)=paths(ctx,&q.tree_id)?;let config=Box::pin(self.draft_config(ctx,&cancel)).await?;
+            (self.fixed_object_view(ctx,&objects,&cancel).await?,config,None)
+        };
+        let dir=view.path();
         let mut result=CommitConstructResult{tree_id:q.tree_id.clone(),mode:q.mode.clone(),private_only:true,identity:"GitDock Preview (synthetic)".into(),..Default::default()};
         let (args,input,expected_headers)=if q.mode=="commit"{
             if q.parents.len()>8||q.parents.is_empty()&&!q.allow_root||!q.target_oid.is_empty()||!q.tag_name.is_empty(){return Err(invalid());}
@@ -87,7 +115,21 @@ impl Git{
         let args=["cat-file",&q.mode,&oid].map(str::to_owned);
         let(code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(15),true,None,16384).await?;
         if code!=Some(0){return Err(failed());}
-        let mut lines=raw.split(|b|*b==b'\n');for expected in expected_headers{if lines.next()!=Some(expected.as_bytes()){return Err(failed());}}
-        result.oid=oid;paths(ctx,&q.tree_id)?;config.recheck(&cancel).await?;Ok(result)
+        let mut lines=raw.split(|b|*b==b'\n');for expected in &expected_headers{if lines.next()!=Some(expected.as_bytes()){return Err(failed());}}
+        if q.from_private_index{
+            let mut expected=expected_headers.join("\n").into_bytes();
+            expected.extend_from_slice(b"\nauthor GitDock Preview <preview@example.invalid> 946684800 +0000\ncommitter GitDock Preview <preview@example.invalid> 946684800 +0000\n\n");
+            expected.extend_from_slice(q.message.as_bytes());
+            if raw!=expected{return Err(failed());}
+            let args=["hash-object","-t","commit","--stdin"].map(str::to_owned);
+            let(code,verified)=self.run_child(self.command(Some(dir),&args),Some(raw),cancel.clone(),Duration::from_secs(12),true,None,128).await?;
+            if code!=Some(0)||strict_oid(verified.strip_suffix(b"\n").ok_or_else(failed)?,ctx.oid_len)?!=oid{return Err(failed());}
+            self.private_index_recheck(ctx,&q.tree_id,&config,true,index_digest,&cancel).await?;
+            if self.physical_index_preview(ctx,&cancel).await?.as_ref()!=preview.as_ref().map(|p|&p.physical)
+                ||*ctx.private_tree_preview.lock().map_err(|_|failed())?!=preview{
+                return Err(failure(ErrorCode::StaleContext,"原暂存树或物理索引快照已变化"));
+            }
+        }else{paths(ctx,&q.tree_id)?;config.recheck(&cancel).await?;}
+        result.oid=oid;Ok(result)
     }
 }

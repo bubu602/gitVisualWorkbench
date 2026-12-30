@@ -15,6 +15,9 @@ impl Session{
     pub async fn recover(_:pb::OwnedFirstRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
 }
 
+#[cfg(target_os="linux")]
+pub(crate) use unix::ordinary::index_sha1;
+
 #[cfg(unix)]
 mod unix{
     use super::*;
@@ -521,6 +524,9 @@ pub use unix::ordinary::born::OrdinaryBornSession;
 pub struct OrdinaryBornSession;
 #[cfg(not(target_os="linux"))]
 impl OrdinaryBornSession{
+    pub fn is_stash(&self)->bool{false}
+    pub async fn prepare_stash(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryStashKeepPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{Err(denied())}
+    pub async fn recover_stash(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
     pub fn is_amend(&self)->bool{false}
     pub async fn prepare_amend(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryAmendPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{Err(denied())}
     pub async fn recover_amend(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}

@@ -1,0 +1,50 @@
+//! Separate unborn selected-new-file IPC; never shares a born StageSession
+//! authority slot. A fresh open, navigation, unrelated query or denial retires.
+use super::*;
+use crate::pb::{UnbornStagePreviewQuery,UnbornStagePreview,UnbornStageReview,OrdinaryStagePublicationReviewQuery,
+    OrdinaryStagePublicationBackupQuery,OrdinaryStagePublicationBackup,OrdinaryStagePublicationConfirmQuery,OrdinaryStagePublicationStatusQuery,OrdinaryStagePublicationStatus};
+fn stale()->Failure{failure(ErrorCode::StaleContext,"未出生新文件选区或源索引已变化；不回退整文件暂存")}
+impl Context{
+    pub fn discard_unborn_stage_preview(&mut self){self.unborn_stage_preview=None;}
+    pub fn discard_unborn_stage_publication(&mut self){self.unborn_stage_publication=None;}
+}
+fn scope(ctx:&Context,tree:&str)->Result<[(u64,u64);3]>{
+    if !ctx.repo.head_oid.is_empty()||ctx.repo.head_ref!="refs/heads/main"||ctx.head_ref_raw!="refs/heads/main"{return Err(stale());}
+    super::config_overview::direct_context(ctx,tree)?;
+    let identity=preview_context_identity(ctx)?;if ctx.opened_identity!=Some(identity){return Err(stale());}Ok(identity)
+}
+impl Git{
+    pub async fn unborn_stage_preview(&self,ctx:&mut Context,q:&UnbornStagePreviewQuery,id:u64,c:Cancel)->Result<UnbornStagePreview>{
+        ctx.discard_unborn_stage_preview();ctx.discard_unborn_stage_publication();
+        #[cfg(not(target_os="linux"))]{let _=(q,id,c);Err(unsupported())}
+        #[cfg(target_os="linux")]{
+            if !q.explicitly_read_new_file{return Err(failure(ErrorCode::TrustRequired,"未授权读取所选新文件及适用本地忽略规则"));}
+            let selected=q.selection.as_ref().ok_or_else(invalid)?;let identity=scope(ctx,&selected.tree_id)?;
+            let repo=ctx.repo.clone();let head=ctx.head_ref_raw.clone();let exe=self.exe.clone();let q=q.clone();
+            let (v,p)=tokio::task::spawn_blocking(move||ordinary_untrack::StageSession::unborn_preview(repo,identity,head,exe,q,id,c)).await.map_err(|_|failed())??;
+            if v.encoded_len()>crate::framing::MAX_FRAME-64{return Err(limited());}ctx.unborn_stage_preview=Some(Arc::new(p));Ok(v)
+        }
+    }
+    pub async fn unborn_stage_review(&self,ctx:&mut Context,q:&OrdinaryStagePublicationReviewQuery,c:Cancel)->Result<UnbornStageReview>{
+        let plan=ctx.unborn_stage_preview.take();ctx.discard_unborn_stage_publication();
+        #[cfg(not(target_os="linux"))]{let _=(q,c,plan);Err(unsupported())}
+        #[cfg(target_os="linux")]{
+            let selected=q.selection.as_ref().and_then(|s|s.selection.as_ref()).ok_or_else(invalid)?;let identity=scope(ctx,&selected.tree_id)?;
+            let repo=ctx.repo.clone();let head=ctx.head_ref_raw.clone();let exe=self.exe.clone();let q=q.clone();let plan=plan.ok_or_else(stale)?;
+            let(v,s)=tokio::task::spawn_blocking(move||ordinary_untrack::StageSession::unborn_review(repo,identity,head,exe,plan,q,c)).await.map_err(|_|failed())??;
+            if v.encoded_len()>crate::framing::MAX_FRAME-64{return Err(limited());}ctx.unborn_stage_publication=Some(Arc::new(std::sync::Mutex::new(s)));Ok(v)
+        }
+    }
+    pub async fn unborn_stage_backup(&self,ctx:&Context,q:&OrdinaryStagePublicationBackupQuery,c:Cancel)->Result<OrdinaryStagePublicationBackup>{
+        #[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(unsupported())}
+        #[cfg(target_os="linux")]{scope(ctx,&q.tree_id)?;let s=ctx.unborn_stage_publication.clone().ok_or_else(stale)?;let q=q.clone();tokio::task::spawn_blocking(move||s.lock().map_err(|_|failed())?.backup(q,c)).await.map_err(|_|failed())?}
+    }
+    pub async fn unborn_stage_confirm(&self,ctx:&Context,q:&OrdinaryStagePublicationConfirmQuery,c:Cancel)->Result<OrdinaryStagePublicationStatus>{
+        #[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(unsupported())}
+        #[cfg(target_os="linux")]{scope(ctx,&q.tree_id)?;let s=ctx.unborn_stage_publication.clone().ok_or_else(stale)?;let q=q.clone();tokio::task::spawn_blocking(move||s.lock().map_err(|_|failed())?.confirm(q,c)).await.map_err(|_|failed())?}
+    }
+    pub async fn unborn_stage_status(&self,ctx:&Context,q:&OrdinaryStagePublicationStatusQuery,c:Cancel)->Result<OrdinaryStagePublicationStatus>{
+        #[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(unsupported())}
+        #[cfg(target_os="linux")]{let s=ctx.unborn_stage_publication.clone().ok_or_else(stale)?;let q=q.clone();tokio::task::spawn_blocking(move||s.lock().map_err(|_|failed())?.status(q,c)).await.map_err(|_|failed())?}
+    }
+}

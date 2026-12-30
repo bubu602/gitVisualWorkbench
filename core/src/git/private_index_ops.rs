@@ -12,15 +12,33 @@ pub(super) fn safe_path(key:&[u8])->Result<()>{
 pub(super) fn digest_label(digest:Option<[u8;32]>)->String{
     digest.map(|s|s.iter().map(|b|format!("{b:02x}")).collect::<String>()).unwrap_or_default()
 }
+#[derive(Clone,PartialEq,Eq)]
+pub(super) struct TreePreview{
+    pub tree_id:String,pub tree_oid:String,pub physical:staged_index::PhysicalSnapshot,
+    pub repository:[(u64,u64);3],
+}
 impl Git{
+    pub(super) async fn physical_index_preview(&self,ctx:&Context,cancel:&Cancel)->Result<Option<staged_index::PhysicalSnapshot>>{
+        if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(failure(ErrorCode::StaleContext,"仓库身份已变化，请重新打开"));}
+        Self::staged_lock_free(ctx)?;
+        let src=PathBuf::from(&ctx.repo.git_dir);let worker=cancel.clone();
+        let physical=tokio::task::spawn_blocking(move||staged_index::capture_physical(&src,None,&worker)).await.map_err(|_|failed())??;
+        Self::staged_lock_free(ctx)?;
+        if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?){return Err(failure(ErrorCode::StaleContext,"仓库身份已变化，请重新打开"));}
+        Ok(physical)
+    }
     pub(super) async fn private_index_context(&self,ctx:&Context,id:&str,copy:bool,cancel:&Cancel)->Result<(cache_lease::Cache,DraftConfig,Option<[u8;32]>)>{
+        let(view,config,physical)=self.private_index_context_physical(ctx,id,copy,cancel).await?;
+        Ok((view,config,physical.map(|p|p.digest)))
+    }
+    pub(super) async fn private_index_context_physical(&self,ctx:&Context,id:&str,copy:bool,cancel:&Cancel)->Result<(cache_lease::Cache,DraftConfig,Option<staged_index::PhysicalSnapshot>)>{
         if ctx.repo.bare&&copy{return Err(unsupported());}
         let(_,objects)=paths(ctx,id)?;let config=Box::pin(self.draft_config(ctx,cancel)).await?;
         let view=self.fixed_object_view(ctx,&objects,cancel).await?;
         let digest=if copy{
             Self::staged_lock_free(ctx)?;
             let src=PathBuf::from(&ctx.repo.git_dir);let dst=view.path().join("index");let worker=cancel.clone();
-            tokio::task::spawn_blocking(move||staged_index::capture(&src,Some(&dst),&worker)).await.map_err(|_|failed())??
+            tokio::task::spawn_blocking(move||staged_index::capture_physical(&src,Some(&dst),&worker)).await.map_err(|_|failed())??
         }else{None};
         Ok((view,config,digest))
     }
@@ -51,10 +69,41 @@ impl Git{
         crate::worktree_member::tracked_candidates(&raw,len,if cfg!(windows){crate::backup_manifest::Platform::Windows}else{crate::backup_manifest::Platform::Unix})
             .map_err(|e|if matches!(e,crate::worktree_member::MemberError::Limit){limited()}else{unsupported()})
     }
+    /// Verify and write a complete staged tree exclusively in the already
+    /// allocated private copied-index/object view. Used by GD101 and the
+    /// explicit GD103 continuation; neither may fall back to source index.
+    pub(super) async fn write_private_index_tree(&self,dir:&Path,len:usize,cancel:&Cancel)->Result<(String,Vec<IndexInspectRow>,String)>{
+        let before=self.index_rows(dir,len,cancel).await?;
+        let inventory=self.verified_regular_inventory(dir,len,cancel).await?;
+        if before.iter().any(|r|r.stages.iter().any(|s|s.stage!=0)){return Ok(("conflict".into(),before,String::new()));}
+        if inventory.excluded as usize!=inventory.exceptions.len()||inventory.exceptions.iter().any(|e|!matches!(e.kind,crate::pb::IndexExceptionKind::IndexSymlink|crate::pb::IndexExceptionKind::IndexSubmodule)){
+            return Ok(("unsupported_index_flags".into(),before,String::new()));
+        }
+        let started=Instant::now();
+        for row in &before{
+            if started.elapsed()>Duration::from_secs(30){return Err(limited());}
+            let entry=row.stages.first().ok_or_else(unsupported)?;
+            if row.stages.len()!=1{return Err(unsupported());}
+            let expected=if entry.mode==0o160000{"commit"}else{"blob"};
+            if !matches!(entry.mode,0o100644|0o100755|0o120000|0o160000)||self.immutable_object_type(dir,&entry.oid,len,cancel).await?!=expected{return Err(unsupported());}
+        }
+        let args=["write-tree".to_owned()];let(code,raw)=self.private_index_cmd(dir,&args,None,128,cancel).await?;
+        if code!=Some(0){return Err(unsupported());}
+        let tree=strict_oid(raw.strip_suffix(b"\n").ok_or_else(failed)?,len)?;
+        if self.immutable_object_type(dir,&tree,len,cancel).await?!="tree"||before!=self.index_rows(dir,len,cancel).await?{return Err(failed());}
+        Ok(("private_tree".into(),before,tree))
+    }
     pub async fn index_object(&self,ctx:&Context,q:&IndexObjectQuery,cancel:Cancel)->Result<IndexObjectResult>{
         if !matches!(q.mode.as_str(),"read_tree"|"write_tree"|"chmod")||q.production_write||q.sync_worktree{return Err(unsupported());}
+        let physical=if q.mode=="write_tree"{
+            *ctx.private_tree_preview.lock().map_err(|_|failed())?=None;
+            paths(ctx,&q.tree_id)?;
+            self.physical_index_preview(ctx,&cancel).await?
+        }else{None};
         let copy=q.mode!="read_tree";
-        let(view,config,digest)=self.private_index_context(ctx,&q.tree_id,copy,&cancel).await?;
+        let(view,config,copied_physical)=self.private_index_context_physical(ctx,&q.tree_id,copy,&cancel).await?;
+        let digest=copied_physical.as_ref().map(|p|p.digest);
+        if q.mode=="write_tree"&&physical!=copied_physical{return Err(failure(ErrorCode::StaleContext,"原索引物理快照已变化"));}
         let mut result=IndexObjectResult{selection:Some(q.clone()),private_only:true,snapshot_id:digest_label(digest),..Default::default()};
         let dir=view.path();
         if copy&&!q.expected_snapshot.is_empty()&&q.expected_snapshot!=result.snapshot_id{return Err(failure(ErrorCode::StaleContext,"索引快照不一致"));}
@@ -67,27 +116,12 @@ impl Git{
             result.rows=self.index_rows(dir,ctx.oid_len,&cancel).await?;result.tree_oid=q.tree_oid.clone();result.status="loaded_private".into();
         }else if digest.is_none(){result.status="index_absent".into();}
         else{
-            let before=self.index_rows(dir,ctx.oid_len,&cancel).await?;
-            let inventory=self.verified_regular_inventory(dir,ctx.oid_len,&cancel).await?;
             if q.mode=="write_tree"{
-                if before.iter().any(|r|r.stages.iter().any(|s|s.stage!=0)){result.status="conflict".into();result.rows=before;}
-                else if inventory.excluded as usize!=inventory.exceptions.len()||inventory.exceptions.iter().any(|e|!matches!(e.kind,crate::pb::IndexExceptionKind::IndexSymlink|crate::pb::IndexExceptionKind::IndexSubmodule)){
-                    result.status="unsupported_index_flags".into();result.rows=before;
-                }else{
-                    let started=Instant::now();
-                    for row in &before{
-                        if started.elapsed()>Duration::from_secs(30){return Err(limited());}
-                        let entry=&row.stages[0];let expected=if entry.mode==0o160000{"commit"}else{"blob"};
-                        if !matches!(entry.mode,0o100644|0o100755|0o120000|0o160000)||self.immutable_object_type(dir,&entry.oid,ctx.oid_len,&cancel).await?!=expected{return Err(unsupported());}
-                    }
-                    let args=["write-tree".to_owned()];let(code,raw)=self.private_index_cmd(dir,&args,None,128,&cancel).await?;
-                    if code!=Some(0){return Err(unsupported());}
-                    let tree=strict_oid(raw.strip_suffix(b"\n").ok_or_else(failed)?,ctx.oid_len)?;
-                    if self.immutable_object_type(dir,&tree,ctx.oid_len,&cancel).await?!="tree"{return Err(unsupported());}
-                    if before!=self.index_rows(dir,ctx.oid_len,&cancel).await?{return Err(failed());}
-                    result.rows=before;result.tree_oid=tree;result.status="private_tree".into();
-                }
+                let (status,rows,tree)=self.write_private_index_tree(dir,ctx.oid_len,&cancel).await?;
+                result.status=status;result.rows=rows;result.tree_oid=tree;
             }else{
+                let before=self.index_rows(dir,ctx.oid_len,&cancel).await?;
+                let inventory=self.verified_regular_inventory(dir,ctx.oid_len,&cancel).await?;
                 safe_path(&q.path_key)?;
                 let selected=before.iter().find(|r|r.path_key==q.path_key).ok_or_else(unsupported)?;
                 if !inventory.candidates.iter().any(|c|c.key==q.path_key){return Err(unsupported());}
@@ -105,7 +139,16 @@ impl Git{
                 result.rows=after;result.status="mode_simulated_live_unverified".into();
             }
         }
-        self.private_index_recheck(ctx,&q.tree_id,&config,copy,digest,&cancel).await?;Ok(result)
+        self.private_index_recheck(ctx,&q.tree_id,&config,copy,digest,&cancel).await?;
+        if q.mode=="write_tree"{
+            let again=self.physical_index_preview(ctx,&cancel).await?;
+            if physical!=again||physical.as_ref().map(|p|p.digest)!=digest{return Err(failure(ErrorCode::StaleContext,"原索引物理快照已变化"));}
+            if result.status=="private_tree"{
+                let preview=TreePreview{tree_id:q.tree_id.clone(),tree_oid:result.tree_oid.clone(),physical:physical.ok_or_else(failed)?,repository:ctx.opened_identity.ok_or_else(failed)?};
+                *ctx.private_tree_preview.lock().map_err(|_|failed())?=Some(preview);
+            }
+        }
+        Ok(result)
     }
     pub async fn private_export(&self,ctx:&Context,q:&PrivateExportQuery,cancel:Cancel)->Result<PrivateExportResult>{
         if !q.confirm_private||q.external_destination||q.auto_open||!matches!(q.mode.as_str(),"index"|"blob"){return Err(unsupported());}

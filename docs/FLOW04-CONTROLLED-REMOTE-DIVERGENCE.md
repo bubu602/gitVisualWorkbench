@@ -1,0 +1,13 @@
+# FLOW-04 — controlled local remote divergence / obsolete confirmation
+Source-level coherent native fixture, not formal FLOW-04 acceptance. Tests not yet executed on this checkpoint.
+
+Original flow: GD-003 → GD-050 → GD-230 → GD-067 → GD-049 → GD-003. One ordinary selected working copy using a strict controlled local file endpoint, one enrolled bare receiver, one other generated fixture actor. Dual SHA-1/SHA-256; fixed native Git pin mandatory for evidence.
+
+The normal core protocol test `flow04_divergence_old_confirmation_refuses_and_fresh_comparison_dual_format` first creates actual shared ancestry with a different local commit and remote-only commit. It observes local tracking (not live destination) via remote review, reads actual remote refs with explicit consent, fetches the verified private pack, and prepares a separately approved durable controlled-import plan. An independent native Git fixture actor advances the receiver after that review. The old confirm must return StaleContext; source files and receiver bytes must match the separately established before/after actor seals, and replay must refuse. The next fresh native advertisement must flag changed tip; a new actual private pack, new durable receipt and explicit fresh confirmation may import only verified pack/idx and update the tracking ref by expected-old CAS. Local HEAD, index, checkout and every other source file must remain unchanged. Actual receiver is never written by the product.
+
+After reopening the same source, actual local tracking review must identify one local-only and two remote-only commits with the exact common ancestor, and two typed RevisionRange operations must enumerate the exact exclusive commit IDs. The existing local-only merge-strategy gate must refuse the remote-only candidate: no artificial local branch is created to make a preview pass.
+
+## Boundaries
+- Source fixture targets actual normal protocol entries, not UI navigation clicks or screenshots. It proves stale **fetch/tracking publication** consent, not remote **push lease** or force-with-lease. Push remains disabled; no push, overwrite, external networking, credentials, or unrestricted transport. The actor updates only the generated enrolled receiver, independently of product.
+- GD-067 actual integration from a remote-only commit and GD-049 actual pull/merge choices are not closed here; the current merge-strategy entry refuses that target. No conflict resolution, actual pull, or new publication authorization claim. Original cross-page UI visual acceptance remains open.
+- Result pending exact compiled pinned native run. No mock, skip or source-only assertion counts as a verified pass.

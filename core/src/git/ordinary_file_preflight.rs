@@ -102,7 +102,7 @@ impl Git{
         config.recheck(&cancel).await?;local.recheck(&cancel)?;
         if self.ordinary_identity(ctx,&q.tree_id)?!=identity{return Err(failed());}Ok(result)
     }
-    async fn ordinary_raw_observation(&self,ctx:&Context,cap:&StagedCapture,key:&[u8],cancel:&Cancel)->Result<(R,Option<ObservationSeal>)>{
+    pub(super) async fn ordinary_raw_observation(&self,ctx:&Context,cap:&StagedCapture,key:&[u8],cancel:&Cancel)->Result<(R,Option<ObservationSeal>)>{
         // Explicit selected-path consent is verified by the caller. This is
         // only the existing scoped identity/config/attributes byte acquisition,
         // NOT the semantic WorktreePreview/WorktreeStatus production gate.

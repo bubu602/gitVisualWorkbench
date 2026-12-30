@@ -36,6 +36,8 @@ mod collaboration_local;
 mod internal_components;
 #[path = "protocol/private_objects.rs"]
 mod private_objects;
+#[path="protocol/flow13.rs"]
+mod flow13;
 #[path = "protocol/replacements.rs"]
 mod replacements;
 #[path = "protocol/attr_object.rs"]
@@ -2592,3 +2594,13 @@ mod ordinary_rebase_action;
 #[cfg(unix)]
 #[path="protocol/rebase_abort.rs"]
 mod rebase_abort;
+
+#[cfg(target_os="linux")]
+#[path="protocol/ordinary_conflict_index.rs"]
+mod ordinary_conflict_index;
+
+#[path="protocol/flow14_local_preflight.rs"]
+mod flow14_local_preflight;
+
+#[path="protocol/unborn_stage.rs"]
+mod unborn_stage;
