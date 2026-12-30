@@ -68,3 +68,30 @@ fn reference_update_review_is_read_only_and_fixture_compare_swap_both_formats(){
         let Reply::RefUpdateReview(v)=c.call(req("refs/heads/alias",&new,&old))else{panic!("symbolic review")};assert_eq!(v.status,"not_direct");assert!(!v.write_enabled);
     }
 }
+
+#[test]
+fn revision_gd115_gd116_old_and_new_exact_selected_receipts_both_formats(){
+    use gitdock_core::pb::{RevisionRangeQuery,RevisionResolveQuery};
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","base"]);let base=oid(dir);
+        git(dir,&["checkout","-qb","side"]);git(dir,&["commit","--allow-empty","-qm","side"]);let side=oid(dir);
+        git(dir,&["checkout","-q","main"]);git(dir,&["commit","--allow-empty","-qm","main"]);let parent=oid(dir);
+        git(dir,&["merge","--no-ff","side","-m","merge"]);let tip=oid(dir);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};let before=snapshot(dir);
+        let range=|start:&str,merges_only|RevisionRangeQuery{tree_id:repo.tree_id.clone(),start:start.into(),end:tip.clone(),merges_only,limit:100,..Default::default()};
+        let resolve=|expression:&str|RevisionResolveQuery{tree_id:repo.tree_id.clone(),expression:expression.into(),expected_type:"commit".into()};
+        let old=range(&base,false);let new=range(&parent,true);
+        let Reply::RevisionRange(a)=c.call(Action::RevisionRange(old.clone()))else{panic!("original range")};
+        assert_eq!(a.selection,Some(old));assert_eq!(a.status,"ok");assert_eq!(a.rows.len(),3);assert_eq!(a.rows[0].oid,tip);
+        let Reply::RevisionRange(b)=c.call(Action::RevisionRange(new.clone()))else{panic!("fresh range")};
+        assert_eq!(b.selection,Some(new));assert_eq!(b.status,"ok");assert_eq!(b.rows.len(),1);assert_eq!(b.start_oid,parent);assert_eq!(b.end_oid,tip);
+        assert_eq!(b.rows[0].oid,tip);assert_eq!(b.rows[0].parents,vec![parent.clone(),side.clone()]);
+        let old=resolve("HEAD^1");let new=resolve("HEAD^2");
+        let Reply::RevisionResolve(a)=c.call(Action::RevisionResolve(old.clone()))else{panic!("first parent")};
+        let Reply::RevisionResolve(b)=c.call(Action::RevisionResolve(new.clone()))else{panic!("second parent")};
+        assert_eq!(a.selection,Some(old));assert_eq!(b.selection,Some(new));assert_eq!(a.status,"resolved");assert_eq!(b.status,"resolved");
+        assert_eq!(a.base_oid,tip);assert_eq!(b.base_oid,tip);assert_eq!(a.oid,parent);assert_eq!(b.oid,side);assert_ne!(a.oid,b.oid);
+        assert_unchanged(&before,dir);c.close_cleanly();
+    }
+}

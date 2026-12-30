@@ -222,6 +222,8 @@ void MainWindow::savePatchFiles(const google::protobuf::RepeatedPtrField<gitdock
     }
 }
 void MainWindow::previewMailDelivery(const google::protobuf::RepeatedPtrField<gitdock::v1::PatchMailFile> &files){
+    if(!validPatchFiles(files)||files.empty()||!hasRepo_||active_||pages_->currentWidget()!=historyPage_)return;
+    const auto tree=repo_.tree_id();const auto gen=generation_;auto current=[&]{return hasRepo_&&!active_&&tree==repo_.tree_id()&&gen==generation_&&pages_->currentWidget()==historyPage_;};
     if(std::any_of(files.begin(),files.end(),[](const auto &f){return f.status()=="partial_unverified";})){setStatus(tr("邮件候选未完整核验，不进入发送草稿。"));return;}
     bool ok=false;QString recipient;
     {
@@ -231,10 +233,30 @@ void MainWindow::previewMailDelivery(const google::protobuf::RepeatedPtrField<gi
         ok=input.exec()==QDialog::Accepted;if(ok)recipient=input.textValue();
     }
     static const QRegularExpression email("^[^\\s@,;<>]+@[^\\s@,;<>]+\\.[^\\s@,;<>]+$");
-    if(!ok||recipient.size()>254||!email.match(recipient).hasMatch()){setStatus(tr("未提供有效邮箱；未发送或上传。"));return;}
-    QDialog d(this);d.resize(900,520);d.setWindowTitle(tr("邮件发送 / 上传草稿复核"));auto *l=column(&d);l->setSpacing(10);
+    if(!ok||!current()||recipient.size()>254||!email.match(recipient).hasMatch()){setStatus(tr("未提供有效邮箱；未发送或上传。"));return;}
+    QDialog d(this);d.resize(960,640);d.setWindowTitle(tr("邮件发送 / 上传草稿复核"));auto *l=column(&d);l->setSpacing(10);
     auto *title=new QHBoxLayout;title->addWidget(label(tr("发信草稿预览"),"title"));title->addWidget(label(QString::number(files.size()),"info"));title->addStretch();title->addWidget(label(tr("仅本地 / 不发送"),"info"));l->addLayout(title);
-    auto *destination=label(tr("拟定目标：%1").arg(recipient));destination->setObjectName("patchDeliveryRecipient");l->addWidget(destination);
+    auto *destination=label();destination->setObjectName("patchDeliveryRecipient");l->addWidget(destination);
+    auto *edit=new QLineEdit(recipient);edit->setObjectName("patchDeliveryRecipientEdit");edit->setAccessibleName(tr("本地草稿拟定目标邮箱"));edit->setMaxLength(1024);auto *review=button(tr("重新复核当前输入"));review->setObjectName("patchDeliveryRecheck");
+    auto *editRow=new QHBoxLayout;editRow->addWidget(label(tr("拟定邮箱")));editRow->addWidget(edit,1);editRow->addWidget(review);l->addLayout(editRow);
+    auto *scopeStatus=label();scopeStatus->setObjectName("patchDeliveryReviewStatus");l->addWidget(scopeStatus);
+    auto *scopeDigest=new QLineEdit;scopeDigest->setObjectName("patchDeliveryScopeDigest");scopeDigest->setReadOnly(true);scopeDigest->setAccessibleName(tr("本地复核范围摘要（不是发送授权）"));scopeDigest->setPlaceholderText(tr("未复核当前输入"));l->addWidget(scopeDigest);
+    // A typed, ephemeral local receipt covers exactly this native candidate
+    // sequence and recipient. It cannot authorize any upload or send; it is
+    // never persisted, transmitted or reused after an input edit.
+    struct LocalMailDraftReview {QString recipient,digest;quint64 sequence;};
+    std::optional<LocalMailDraftReview> reviewed;quint64 sequence=0;
+    auto validRecipient=[&]{return edit->text().size()<=254&&email.match(edit->text()).hasMatch();};
+    auto invalidate=[&]{reviewed.reset();scopeDigest->clear();scopeDigest->setToolTip({});destination->setText(tr("原草稿范围已失效；请重新复核当前拟定邮箱。"));scopeStatus->setText(tr("当前输入尚未复核 · 旧摘要已撤销 · 不允许发送或上传。"));review->setEnabled(current()&&validRecipient());};
+    auto recheck=[&]{
+        if(!current()||!validRecipient()){invalidate();return;}
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        auto bind=[&](const QByteArray &v){hash.addData(QByteArray::number(v.size()));hash.addData(QByteArray(":"));hash.addData(v);};
+        bind(QByteArray("GitDock-local-mail-review-v1"));bind(QByteArray::fromStdString(tree));bind(QByteArray::number(gen));bind(QByteArray::number(++sequence));bind(edit->text().toUtf8());
+        for(const auto &file:files)bind(QByteArray::fromStdString(file.SerializeAsString()));
+        reviewed=LocalMailDraftReview{edit->text(),QString::fromLatin1(hash.result().toHex()),sequence};destination->setText(tr("拟定目标：%1").arg(reviewed->recipient));scopeStatus->setText(tr("本地复核 #%1 · 当前输入已复核 · 不授予发送权限。").arg(reviewed->sequence));scopeDigest->setText(reviewed->digest);scopeDigest->setToolTip(reviewed->digest);review->setEnabled(false);
+    };
+    connect(edit,&QLineEdit::textChanged,&d,[&]{invalidate();});connect(review,&QPushButton::clicked,&d,[&]{recheck();});recheck();
     auto *zero=label(tr("已发送 0，已上传 0；以下只为本地预览。嵌入地址未经确认，不会使用。"),"info");zero->setObjectName("patchDeliveryZero");l->addWidget(zero);
     auto *t=new QTableWidget(files.size(),4,&d);t->setObjectName("patchDeliveryRows");t->setHorizontalHeaderLabels({tr("次序 / 文件"),tr("主题"),tr("字节"),tr("地址策略")});
     for(int i=0;i<files.size();++i){
@@ -252,7 +274,7 @@ void MainWindow::previewMailDelivery(const google::protobuf::RepeatedPtrField<gi
     auto *warning=label(tr("额外地址仅供复核，不会作为实际收件人；发送和上传功能均未开放。"));
     warning->setObjectName("patchDeliveryPolicyWarning");warning->setStyleSheet("background:#FFF4DF;color:#9B5D0C;padding:8px;border-radius:6px;");l->addWidget(warning);
     auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);b->button(QDialogButtonBox::Close)->setText(tr("关闭"));
-    auto *send=b->addButton(tr("发送 / 上传（未开放）"),QDialogButtonBox::ActionRole);send->setEnabled(false);
+    auto *send=b->addButton(tr("发送 / 上传（未开放）"),QDialogButtonBox::ActionRole);send->setObjectName("patchDeliverySendBlocked");send->setEnabled(false);
     auto *footer=new QHBoxLayout;footer->addWidget(patchCopyName(t,&d,"patchDeliveryCopyName"));footer->addStretch();footer->addWidget(b);
     connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addLayout(footer);d.exec();
 }

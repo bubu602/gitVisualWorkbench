@@ -1,0 +1,12 @@
+# GD115/GD116 editable pending revision selection
+
+The existing real traversal and resolve input dialogs now stay editable while their typed native query is pending. Any actual edit (either range boundary, merge-only flag, expression or expected type) retires the selected generation, clears the submitted scope, and requests cancellation only for the dialog's own bounded active work. Changing a field back does not restore authorization for an old result. A fresh explicit Run can queue a replacement while the retired request drains; unrelated jobs are not canceled or removed. Closing the form or leaving the actual history page similarly invalidates its own selection.
+
+Only a matching request, generation, opened tree, exact typed selection and current visible input can close the input and render the original read-only result dialog. Late old results cannot close the current form, copy an identifier, or open a range row. Result copy/open/paging also retain the generation guard. Pagination keeps the existing pinned boundary behavior, and the separate history replay routes are unchanged. No protocol schema or core capability has changed.
+
+Validation source:
+- `revision_gd115_gd116_old_and_new_exact_selected_receipts_both_formats`: disposable real merge commit, exact three-row initial range and one-row merge-only replacement, actual distinct first and second parent receipts, exact echoed query selections, full source snapshot unchanged.
+- `revisionEditableScopeRejectsAuthenticOldReply`: four SHA-1/SHA-256 range/resolve rows. Intercept the genuine first native reply before the normal production consumer; edit the actual still-visible input, assert old authorization retired, explicitly run the fresh selection and deliver the unmodified old receipt, then verify no stale dialog/result/clipboard update and actual fresh typed rows/parent identity. Full source file snapshot and branch/index/HEAD/reflog unchanged. Capture fresh actual result after assertions.
+- Existing ordinary symbolic/range/resolve and controlled divergence tests retain their real result paths; input and copy assertions now invoke the actual visible actions.
+
+The standalone pinned Git oracle verified both actual range/parent pairs in both object formats before local recovery. Source checks only here. Product native/Qt execution, source image capture and formal installed visual acceptance remain pending.

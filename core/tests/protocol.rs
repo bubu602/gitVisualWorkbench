@@ -2320,7 +2320,7 @@ fn private_diff3_reuses_only_exact_observed_record_and_generates_merge_draft(){
             assert_eq!(v.conflicts,0);assert_eq!(v.original_conflicts,1);assert_eq!(v.lines[0].text,text);
         }
         let bad=MergeConflictQuery{expected_base_blob:"0".repeat(base.len()),..q};assert!(matches!(c.call(Action::ThreeWayFile(bad)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
-        let Reply::MergeMessage(draft)=c.call(Action::MergeMessage(MergeMessageQuery{tree_id:repo.tree_id,left_oid:left,right_oid:right.clone(),base_oid:base}))else{panic!("draft")};assert_eq!(draft.sources.len(),1);assert_eq!(draft.sources[0].oid,right);assert!(draft.text.contains("source"));
+        let Reply::MergeMessage(draft)=c.call(Action::MergeMessage(MergeMessageQuery{tree_id:repo.tree_id,left_oid:left,right_oid:right.clone(),base_oid:base,..Default::default()}))else{panic!("draft")};assert_eq!(draft.sources.len(),1);assert_eq!(draft.sources[0].oid,right);assert!(draft.text.contains("source"));
         assert_unchanged(&before,p);
     }
 }
@@ -3096,3 +3096,31 @@ mod preview_metadata_scope;
 
 #[path = "protocol/contributor_expansion.rs"]
 mod contributor_expansion;
+
+#[test]
+fn merge_message_actual_source_changed_missing_and_fresh_readback_both_formats(){
+    use gitdock_core::pb::MergeMessageQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let p=d.path();
+        std::fs::write(p.join("base"),b"base\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","base"]);let base=oid(p);
+        git(p,&["switch","-c","source"]);std::fs::write(p.join("incoming"),b"source\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","incoming first"]);let right=oid(p);
+        git(p,&["branch","source-alias"]);git(p,&["switch","main"]);std::fs::write(p.join("target"),b"target\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","target"]);let left=oid(p);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
+        let q=MergeMessageQuery{tree_id:repo.tree_id,left_oid:left.clone(),right_oid:right.clone(),base_oid:base.clone(),..Default::default()};
+        let read=|c:&mut Client,q:MergeMessageQuery|{let r=c.call(Action::MergeMessage(q));let Reply::MergeMessage(v)=r else{panic!("actual source summary: {r:?}")};assert!(v.source_rechecked);assert_eq!(v.source_binding.len(),32);v};
+        let before=snapshot(p);let v=read(&mut c,q.clone());assert_eq!(v.target_refs,vec!["refs/heads/main"]);assert_eq!(v.source_refs,vec!["refs/heads/source","refs/heads/source-alias"]);assert_eq!(v.sources.len(),1);assert_eq!(v.sources[0].oid,right);assert_eq!(v.sources[0].subject,"incoming first");
+        let oracle=git(p,&["log","--format=%H%x00%s","--reverse",&format!("{left}..{right}")]);assert_eq!(oracle,format!("{right}\0incoming first\n").as_bytes());
+        let confirm=MergeMessageQuery{expected_source_binding:v.source_binding.clone(),..q.clone()};
+        let again=read(&mut c,confirm.clone());assert_eq!(again.source_binding,v.source_binding);assert_eq!(again.text,v.text);assert_eq!(again.sources,v.sources);assert_unchanged(&before,p);
+        assert!(matches!(c.call(Action::MergeMessage(MergeMessageQuery{expected_source_binding:vec![0;32],..q.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        git(p,&["update-ref","refs/heads/source",&left,&right]);let changed=snapshot(p);
+        assert!(matches!(c.call(Action::MergeMessage(confirm.clone())),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(Action::MergeMessage(q.clone())),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&changed,p);
+        git(p,&["update-ref","-d","refs/heads/source",&left]);let missing=snapshot(p);
+        assert!(matches!(c.call(Action::MergeMessage(confirm)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(Action::MergeMessage(q.clone())),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&missing,p);
+        let Reply::Repository(repo)=c.open(p,true)else{panic!("reopen")};
+        let fresh=read(&mut c,MergeMessageQuery{tree_id:repo.tree_id,..q});assert_eq!(fresh.source_refs,vec!["refs/heads/source-alias"]);assert_ne!(fresh.source_binding,v.source_binding);
+        assert_unchanged(&missing,p);
+    }
+}

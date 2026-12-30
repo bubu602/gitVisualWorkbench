@@ -61,12 +61,12 @@ fn local_identity_url_privacy_and_native_columns_real_protocol_both_formats(){
         let Reply::TextPresentation(v)=c.call(req("url","/tmp/local/archive",0,false))else{panic!("local")};assert!(v.local&&v.host.is_empty()&&v.scheme.is_empty());
         let Reply::TextPresentation(v)=c.call(req("url","git.example.com:team/repo",0,false))else{panic!("scp")};assert_eq!(v.host,"git.example.com");assert_eq!(v.scheme,"ssh");
         let text="main\nfeature\nrelease\n";
-        let Reply::TextPresentation(row)=c.call(req("column",text,40,false))else{panic!("row")};assert!(row.native_confirmed&&row.output.contains("main")&&row.output.contains("feature")&&row.output.contains("release"));
+        let Reply::TextPresentation(row)=c.call(req("column",text,40,false))else{panic!("row")};assert!(row.native_confirmed&&row.output.contains("main")&&row.output.contains("feature")&&row.output.contains("release"));assert_eq!(row.column_source_text,text);assert_eq!(row.column_width,40);assert!(!row.column_major&&!row.column_compact&&row.column_input_blob_oid.is_empty());
         let long="a long value longer than the configured width";
-        let Reply::TextPresentation(col)=c.call(req("column",&format!("fixture\n{long}\n"),20,true))else{panic!("column")};assert!(col.output.contains(long));
-        let Reply::TextPresentation(v)=c.call(Action::TextPresentation(TextPresentationQuery{tree_id:repo.tree_id.clone(),mode:"column".into(),width:60,input_blob_oid:column_blob,..Default::default()}))else{panic!("blob columns")};
-        assert!(v.output.contains("first")&&v.output.contains("third"));
-        let Reply::TextPresentation(v)=c.call(Action::TextPresentation(TextPresentationQuery{tree_id:repo.tree_id.clone(),mode:"column".into(),width:60,input_blob_oid:secret_blob,..Default::default()}))else{panic!("secret blob")};assert_eq!(v.status,"sensitive_hidden");assert!(v.output.is_empty());
+        let Reply::TextPresentation(col)=c.call(req("column",&format!("fixture\n{long}\n"),20,true))else{panic!("column")};assert!(col.output.contains(long));assert_eq!(col.column_source_text,format!("fixture\n{long}\n"));assert_eq!(col.column_width,20);assert!(col.column_major);
+        let Reply::TextPresentation(v)=c.call(Action::TextPresentation(TextPresentationQuery{tree_id:repo.tree_id.clone(),mode:"column".into(),width:60,input_blob_oid:column_blob.clone(),..Default::default()}))else{panic!("blob columns")};
+        assert!(v.output.contains("first")&&v.output.contains("third"));assert_eq!(v.column_input_blob_oid,column_blob);assert_eq!(v.column_source_text,"first\nsecond\nthird\n");
+        let Reply::TextPresentation(v)=c.call(Action::TextPresentation(TextPresentationQuery{tree_id:repo.tree_id.clone(),mode:"column".into(),width:60,input_blob_oid:secret_blob,..Default::default()}))else{panic!("secret blob")};assert_eq!(v.status,"sensitive_hidden");assert!(v.output.is_empty()&&v.column_source_text.is_empty()&&!v.native_confirmed);assert_eq!(v.column_width,60);
         assert_eq!(before,snapshot(dir));git(dir,&["config","--unset-all","user.email"]);
         let Reply::IdentityVariable(v)=c.call(identity())else{panic!("missing identity")};assert_eq!(v.status,"missing");assert!(!v.effective_available);
     }

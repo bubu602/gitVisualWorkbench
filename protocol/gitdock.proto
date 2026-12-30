@@ -1046,7 +1046,11 @@ message IdentityNativeObservation {
 message IdentityVariableQuery { string tree_id=1; }
 message IdentityVariableResult { string tree_id=1; string status=2; uint32 name_count=3; uint32 email_count=4; bool include_present=5; bool effective_available=6; string display_name=7; bool email_configured=8; bool native_local_check=9; }
 message TextPresentationQuery { string tree_id=1; string mode=2; string text=3; uint32 width=4; bool column_major=5; bool compact=6; string input_blob_oid=7; }
-message TextPresentationResult { string tree_id=1; string mode=2; string status=3; string scheme=4; string host=5; string port=6; string path_hint=7; bool local=8; bool credentials_hidden=9; bool native_confirmed=10; string output=11; }
+message TextPresentationResult { string tree_id=1; string mode=2; string status=3; string scheme=4; string host=5; string port=6; string path_hint=7; bool local=8; bool credentials_hidden=9; bool native_confirmed=10; string output=11;
+ // Exact selected column scope; raw UTF-8 source only for successful,
+ // non-hidden native column previews. Never echo hidden blob contents.
+ uint32 column_width=12; bool column_major=13; bool column_compact=14; string column_input_blob_oid=15; string column_source_text=16;
+}
 message ArchiveOriginQuery { string tree_id=1; string blob_oid=2; bool live_file=3; }
 message ArchiveOriginResult { string tree_id=1; string blob_oid=2; string status=3; string commit_oid=4; bool local_commit=5; }
 message RefUpdateQuery { string tree_id=1; string name=2; string expected_old=3; string target_oid=4; }
@@ -1785,9 +1789,9 @@ message StageConfirmation { int64 task_id = 1; uint32 state = 2; }
 
 message ThreeWayFileResult { MergeConflictQuery query = 1; string base_blob = 2; string left_blob = 3; string right_blob = 4; uint32 conflicts = 5; uint32 total_lines = 6; bool truncated = 7; repeated CommitSourceLine lines = 8; ReuseCandidate reuse = 9; uint32 original_conflicts = 10; }
 
-message MergeMessageQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4; }
+message MergeMessageQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4; bytes expected_source_binding = 5; }
 message MergeMessageSource { string oid = 1; string subject = 2; }
-message MergeMessageDraft { MergeMessageQuery query = 1; string text = 2; repeated MergeMessageSource sources = 3; }
+message MergeMessageDraft { MergeMessageQuery query = 1; string text = 2; repeated MergeMessageSource sources = 3; bytes source_binding = 4; repeated string target_refs = 5; repeated string source_refs = 6; bool source_rechecked = 7; }
 
 message ReuseCandidate { string status = 1; string cache_id = 2; uint32 total_lines = 3; bool truncated = 4; repeated CommitSourceLine lines = 5; }
 message MaintenanceExpiryQuery { string tree_id = 1; uint32 expire_days = 2; }

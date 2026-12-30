@@ -167,6 +167,8 @@ impl Git{
                 }result.status=if result.local{"local"}else if result.native_confirmed{"ok"}else{"local_parser_only"}.into();
             }
             "column"=>{
+                if q.width<20||q.width>240{return Err(invalid());}
+                result.column_width=q.width;result.column_major=q.column_major;result.column_compact=q.compact;result.column_input_blob_oid=q.input_blob_oid.clone();
                 let text=if q.input_blob_oid.is_empty(){q.text.clone()}else{
                     if !q.text.is_empty(){return Err(invalid());}
                     let(_,objects)=paths(ctx,&q.tree_id)?;let config=Box::pin(self.draft_config(ctx,&cancel)).await?;
@@ -188,7 +190,7 @@ impl Git{
                 let args=["column".to_owned(),flags,format!("--width={}",q.width),"--padding=2".into()];
                 let(code,raw)=self.run_child(self.command(Some(scratch.path()),&args),Some(input),cancel.clone(),Duration::from_secs(12),true,None,OUTPUT_LIMIT).await?;
                 if code!=Some(0){return Err(unsupported());}
-                result.output=String::from_utf8(raw).map_err(|_|failed())?;result.native_confirmed=true;result.status="ok".into();
+                result.output=String::from_utf8(raw).map_err(|_|failed())?;result.column_source_text=text;result.native_confirmed=true;result.status="ok".into();
             }
             _=>return Err(invalid())
         }

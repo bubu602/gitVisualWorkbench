@@ -26,17 +26,42 @@ void MainWindow::showThreeWayFile(const gitdock::v1::MergeConflictQuery &q,const
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||gen!=generation_||q.tree_id()!=repo_.tree_id()||pages_->currentWidget()!=historyPage_)return;
     gitdock::v1::Request request;*request.mutable_merge_conflict()=q;request.mutable_merge_conflict()->clear_expected_base_blob();request.mutable_merge_conflict()->clear_expected_left_blob();request.mutable_merge_conflict()->clear_expected_right_blob();request.mutable_merge_conflict()->set_include_reuse(false);request.mutable_merge_conflict()->set_preference(gitdock::v1::CONFLICT_PREFERENCE_NONE);queue({Kind::MergeConflict,std::move(request)});
 }
-void MainWindow::showMergeMessage(const gitdock::v1::MergeMessageQuery &q,const gitdock::v1::MergeMessageDraft &r){
-    if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||r.sources_size()>30||r.text().size()>4096){offline(tr("合并说明来源不一致"));return;}
-    auto len=repo_.object_format()=="sha256"?64u:40u;QSet<QString> seen;for(const auto &source:r.sources()){if(source.oid().size()!=len||source.oid().find_first_not_of("0123456789abcdef")!=std::string::npos||seen.contains(qs(source.oid()))){offline(tr("合并说明来源对象不一致"));return;}seen.insert(qs(source.oid()));}
+void MainWindow::showMergeMessageFailure(const QString &message,const std::optional<QString> &candidate){
+    const auto gen=generation_;const auto tree=repo_.tree_id();QDialog d(this);d.resize(820,500);d.setWindowTitle(tr("合并说明来源需重新选择"));auto *l=column(&d);
+    auto *why=label(message+tr("\n未更新专用说明草稿，不执行合并或提交；请重新打开仓库并选择来源。"));why->setTextFormat(Qt::PlainText);why->setObjectName("mergeMessageSourceFailure");l->addWidget(why);
+    if(!mergeMessageDraft_.isEmpty()){l->addWidget(label(tr("原有手工说明（已保留）")));auto *old=new QTextEdit;old->setObjectName("mergeMessageRetainedDraft");old->setReadOnly(true);old->setPlainText(mergeMessageDraft_);l->addWidget(old,1);}
+    if(candidate){l->addWidget(label(tr("本次未应用的文字（可复制）")));auto *draft=new QTextEdit;draft->setObjectName("mergeMessageUnappliedDraft");draft->setReadOnly(true);draft->setPlainText(*candidate);l->addWidget(draft,1);}
+    auto *reload=button(tr("重新打开仓库（然后重选来源）"));reload->setObjectName("mergeMessageReopen");l->addWidget(reload);connect(reload,&QPushButton::clicked,&d,&QDialog::accept);
+    auto *close=button(tr("关闭，保留原说明"));close->setObjectName("mergeMessageFailureClose");l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    if(d.exec()==QDialog::Accepted&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==tree&&pages_->currentWidget()==historyPage_&&!authorizedPath_.isEmpty())openTrusted(authorizedPath_);
+}
+void MainWindow::showMergeMessage(const gitdock::v1::MergeMessageQuery &q,const gitdock::v1::MergeMessageDraft &r,const std::optional<QString> &candidate){
+    if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||r.sources_size()<1||r.sources_size()>30||r.text().size()>4096||
+        !r.source_rechecked()||r.source_binding().size()!=32||candidate.has_value()!=!q.expected_source_binding().empty()||
+        (candidate&&q.expected_source_binding()!=r.source_binding())){offline(tr("合并说明来源不一致"));return;}
+    auto len=repo_.object_format()=="sha256"?64u:40u;QSet<QString> seen;
+    auto oid=[len](const std::string &v){return v.size()==len&&v.find_first_not_of("0123456789abcdef")==std::string::npos&&v.find_first_not_of('0')!=std::string::npos;};
+    if(!oid(q.left_oid())||!oid(q.right_oid())||!oid(q.base_oid())||q.left_oid()==q.right_oid()){offline(tr("合并说明固定范围不一致"));return;}
+    std::string expected="Merge "+q.right_oid().substr(0,12)+" into "+q.left_oid().substr(0,12)+"\n\n";
+    for(const auto &source:r.sources()){if(!oid(source.oid())||seen.contains(qs(source.oid()))){offline(tr("合并说明来源对象不一致"));return;}seen.insert(qs(source.oid()));expected+="- "+source.subject()+" ("+source.oid().substr(0,12)+")\n";}
+    auto aliases=[&](const std::string &id,const auto &actual){QStringList opened,observed;for(const auto &b:repo_.branches())if(b.oid()==id)opened<<qs(b.name());for(const auto &n:actual)observed<<qs(n);opened.removeDuplicates();opened.sort();observed.sort();return !opened.empty()&&opened==observed;};
+    if(expected!=r.text()||!aliases(q.left_oid(),r.target_refs())||!aliases(q.right_oid(),r.source_refs())){offline(tr("合并说明来源或文本不一致"));return;}
     if(pages_->currentWidget()!=historyPage_)return;
-    const auto gen=generation_;QDialog d(this);d.resize(1000,560);d.setWindowTitle(tr("合并说明草稿"));auto *l=column(&d);l->addWidget(label(tr("目标：%1\n来源：%2\n以下说明取自固定源提交；使用只更新当前编辑器草稿，不执行合并或提交。").arg(qs(q.left_oid()),qs(q.right_oid()))));
-    auto *edit=new QTextEdit(&d);edit->setPlainText(mergeMessageTree_==qs(q.tree_id())&&mergeMessageLeft_==qs(q.left_oid())&&mergeMessageRight_==qs(q.right_oid())?mergeMessageDraft_:qs(r.text()));l->addWidget(edit,1);
-    if(!mergeMessageDraft_.isEmpty())l->addWidget(label(tr("已有手写说明；只有选择使用才覆盖当前编辑器草稿。取消保持原文。")));
-    auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *use=b->addButton(tr("使用合并说明"),QDialogButtonBox::AcceptRole);connect(use,&QPushButton::clicked,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);
+    if(candidate){
+        if(utf8(*candidate).size()>4096){setStatus(tr("说明超过4096字节，未覆盖原草稿。"));return;}
+        mergeMessageTree_=qs(q.tree_id());mergeMessageLeft_=qs(q.left_oid());mergeMessageRight_=qs(q.right_oid());mergeMessageDraft_=*candidate;
+        setStatus(tr("来源已重新核验，已更新专用合并说明草稿；未修改当前提交草稿，未执行合并或提交。"));return;
+    }
+    const auto gen=generation_;QDialog d(this);d.resize(1000,620);d.setWindowTitle(tr("合并说明草稿"));auto *l=column(&d);
+    QStringList targets,sources;for(const auto &n:r.target_refs())targets<<qs(n);for(const auto &n:r.source_refs())sources<<qs(n);
+    auto *scope=label(tr("目标：%1\n来源：%2\n已核对本机原始引用记录及固定源提交；按使用时重新核验来源，仅更新会话草稿。").arg(targets.join(", ")+" / "+qs(q.left_oid()),sources.join(", ")+" / "+qs(q.right_oid())));scope->setObjectName("mergeMessageSourceScope");scope->setTextFormat(Qt::PlainText);l->addWidget(scope);
+    auto *edit=new QTextEdit(&d);edit->setObjectName("mergeMessageEditor");edit->setPlainText(mergeMessageTree_==qs(q.tree_id())&&mergeMessageLeft_==qs(q.left_oid())&&mergeMessageRight_==qs(q.right_oid())?mergeMessageDraft_:qs(r.text()));l->addWidget(edit,1);
+    if(!mergeMessageDraft_.isEmpty())l->addWidget(label(tr("已有手写说明；只有来源再次核验成功才覆盖当前编辑器草稿。取消保持原文。")));
+    auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *use=b->addButton(tr("使用合并说明"),QDialogButtonBox::AcceptRole);use->setObjectName("mergeMessageUse");connect(use,&QPushButton::clicked,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||gen!=generation_||q.tree_id()!=repo_.tree_id()||pages_->currentWidget()!=historyPage_)return;
-    if(utf8(edit->toPlainText()).size()>4096){setStatus(tr("说明超过4096字节，未覆盖原草稿。"));return;}
-    mergeMessageTree_=qs(q.tree_id());mergeMessageLeft_=qs(q.left_oid());mergeMessageRight_=qs(q.right_oid());mergeMessageDraft_=edit->toPlainText();setStatus(tr("已更新专用合并说明草稿；未修改当前提交草稿，未执行合并或提交。"));
+    const auto draft=edit->toPlainText();if(utf8(draft).size()>4096){setStatus(tr("说明超过4096字节，未覆盖原草稿。"));return;}
+    gitdock::v1::Request req;auto *next=req.mutable_merge_message();*next=q;next->set_expected_source_binding(r.source_binding());
+    Job job{Kind::MergeMessage,std::move(req)};job.mergeMessageCandidate=draft;queue(std::move(job));
 }
 
 std::optional<gitdock::v1::PreviewObjectScope> MainWindow::externalDiffScope() const {
