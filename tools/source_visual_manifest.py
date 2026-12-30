@@ -157,7 +157,10 @@ for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("n
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-170-masked-policy-{_variant}--legacyHttpPushWorkbenchActualSelectedPolicyAndPassiveAudit--sha1.png"]=(_scope,"legacy_http_push_masked_policy_page",_size)
     SCOPED_FIXTURES[f"GD-169-masked-policy-{_variant}--legacyHttpFetchWorkbenchActualSelectedPolicyAndFetchRoute--sha1.png"]=(_scope,"legacy_http_fetch_masked_policy_page",_size)
+    SCOPED_FIXTURES[f"GD-172-masked-policy-{_variant}--httpsRemoteWorkbenchActualSelectedPolicyAndRefsRoute--sha1.png"]=(_scope,"https_remote_masked_policy_page",_size)
     SCOPED_FIXTURES[f"GD-087-stable-equivalent-{_variant}--patchStableWorkbenchActualEquivalentAndLateScope--sha1.png"]=(_scope,"stable_patch_equivalence_page",_size)
+    SCOPED_FIXTURES[f"GD-083-fixed-mapped-{_variant}--mailmapWorkbenchActualFixedIdentityAndLateScope--sha1.png"]=(_scope,"mailmap_fixed_mapped_page",_size)
+    SCOPED_FIXTURES[f"GD-094-normalized-retained-comments-{_variant}--stripspaceWorkbenchActualRuleInputCancellation--sha1.png"]=(_scope,"stripspace_normalized_retained_comments_page",_size)
 # GD080 actual immutable commit envelope metadata; no cryptographic verification.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-080-unverified-metadata-{_variant}--commitSignatureWorkbenchActualMetadataAndLateScope--sha1.png"]=(_scope,"commit_signature_unverified_page",_size)
@@ -167,6 +170,9 @@ for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("n
 # GD064 actual in-memory private draft ambiguity, not live Git bisect.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-064-private-ambiguous-{_variant}--bisectWorkbenchActualPrivateJudgmentsAndResume--sha1.png"]=(_scope,"bisect_private_ambiguous_page",_size)
+# GD188 actual opened context and native catalog, path-only standard entry.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-188-path-handoff-{_variant}--initCompatWorkbenchActualCatalogAndPassiveHandoff--sha1.png"]=(_scope,"init_compat_path_handoff_page",_size)
 # GD199 actual bounded Qt locale and fixed source fallback, not script execution.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-199-source-fallback-{_variant}--scriptLocaleWorkbenchActualFallbackAndPassiveAudit--sha1.png"]=(_scope,"script_locale_source_fallback_page",_size)

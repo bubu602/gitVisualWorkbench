@@ -1014,10 +1014,10 @@ jobs:
       github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' ||
       (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')
     runs-on: ubuntu-24.04
-    # Add bounded W70–W74 test-only work on this independent runner, never
+    # Add bounded W70–W75 test-only work on this independent runner, never
     # the existing 360-minute formal matrix.
-    name: pinned source (W68–W74 Linux)
-    timeout-minutes: 225
+    name: pinned source (W68–W75 Linux)
+    timeout-minutes: 265
     env:
       EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       PINNED_QT_FIXTURE_PLATFORM: ubuntu-24.04
@@ -1293,6 +1293,31 @@ jobs:
             acceptance/pinned-qt-workbench-w74/manifest.json
             acceptance/pinned-qt-workbench-w74/qt-workbench-w74.log
             ${{ steps.pinned_qt_workbench_w74.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w74/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate W75 evidence parser (synthetic tests only)
+        id: w75_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: PYTHONPATH=tests python -m unittest test_pinned_qt_w75_gate
+      - name: Isolated build-pinned native Qt W75 source fixtures
+        id: pinned_qt_workbench_w75
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.w75_parser.outcome == 'success' }}
+        timeout-minutes: 32
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_workbench_w75.sh
+      - name: Upload pinned Qt W75 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_workbench_w75.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-workbench-w75-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-workbench-w75/manifest.json
+            acceptance/pinned-qt-workbench-w75/qt-workbench-w75.log
+            ${{ steps.pinned_qt_workbench_w75.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w75/visual/' || '' }}
           if-no-files-found: error
           retention-days: 30
   installed-preview:

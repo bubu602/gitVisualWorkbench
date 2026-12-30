@@ -465,6 +465,7 @@ void MainWindow::buildUi() {
     transportSecurity_=button(tr("传输组件安全诊断"));transportSecurity_->setObjectName("transportSecurityButton");side->addWidget(transportSecurity_);
     connect(transportSecurity_,&QPushButton::clicked,this,&MainWindow::openTransportSecurity);
     legacyHttpFetchNav_=button(tr("旧式 HTTP 获取 · 本地诊断"));legacyHttpFetchNav_->setObjectName("legacyHttpFetchNav");side->addWidget(legacyHttpFetchNav_);connect(legacyHttpFetchNav_,&QPushButton::clicked,this,[this]{openLegacyHttpFetchWorkbench(QString{});});
+    httpsRemoteNav_=button(tr("HTTPS 远程助手 · 本地诊断"));httpsRemoteNav_->setObjectName("httpsRemoteNav");side->addWidget(httpsRemoteNav_);connect(httpsRemoteNav_,&QPushButton::clicked,this,[this]{openHttpsRemoteWorkbench(QString{});});
     legacyHttpPushNav_=button(tr("旧式 HTTP 推送 · 安全诊断"));legacyHttpPushNav_->setObjectName("legacyHttpPushNav");side->addWidget(legacyHttpPushNav_);connect(legacyHttpPushNav_,&QPushButton::clicked,this,[this]{openLegacyHttpPushWorkbench(QStringLiteral("origin"));});
     privateAuth_=button(tr("远程认证失败（本机诊断）"));privateAuth_->setObjectName("privateAuthButton");side->addWidget(privateAuth_);connect(privateAuth_,&QPushButton::clicked,this,&MainWindow::openPrivateAuth);
     environment_=button(tr("环境与版本诊断"));side->addWidget(environment_);connect(environment_,&QPushButton::clicked,this,&MainWindow::showEnvironment);
@@ -514,13 +515,16 @@ void MainWindow::buildUi() {
     auto *ownedUpstream=button(tr("自有本地跟踪核验"));ownedUpstream->setObjectName("ownedUpstreamEntry");side->addWidget(ownedUpstream);
     connect(ownedUpstream,&QPushButton::clicked,this,[this]{showOwnedUpstreamDialog(this,gitPath_,{},{});});
     repoOverview_=button(tr("仓库结构"));repoOverview_->setObjectName("repositoryStructure");side->addWidget(repoOverview_);connect(repoOverview_,&QPushButton::clicked,this,&MainWindow::showRepositoryOverview);
+    stripspaceNav_=button(tr("规范提交说明"));stripspaceNav_->setObjectName("stripspaceWorkbenchNav");side->addWidget(stripspaceNav_);connect(stripspaceNav_,&QPushButton::clicked,this,&MainWindow::openStripspaceWorkbench);
     patchStableNav_=button(tr("稳定补丁标识"));patchStableNav_->setObjectName("patchStableWorkbenchNav");side->addWidget(patchStableNav_);connect(patchStableNav_,&QPushButton::clicked,this,&MainWindow::openPatchStableWorkbench);
+    mailmapPageNav_=button(tr("作者身份映射"));mailmapPageNav_->setObjectName("mailmapPageWorkbenchNav");side->addWidget(mailmapPageNav_);connect(mailmapPageNav_,&QPushButton::clicked,this,&MainWindow::openMailmapWorkbench);
     patchMailTools_=button(tr("本地补丁与邮件"));side->addWidget(patchMailTools_);connect(patchMailTools_,&QPushButton::clicked,this,&MainWindow::openPatchMailTools);
     auto *advanced=button(tr("高级参数编辑"));advanced->setObjectName("advancedLogButton");side->addWidget(advanced);connect(advanced,&QPushButton::clicked,this,[this]{prepareAdvancedLog();});
     auto *terminal=button(tr("仓库终端与输出（只读）"));terminal->setObjectName("terminalOutputButton");side->addWidget(terminal);connect(terminal,&QPushButton::clicked,this,[this]{showTerminalSessions();});
     checkoutStateNav_=button(tr("当前检出状态 · 只读核对"));checkoutStateNav_->setObjectName("checkoutStateNav");side->addWidget(checkoutStateNav_);connect(checkoutStateNav_,&QPushButton::clicked,this,&MainWindow::openCheckoutStateWorkbench);
     auto *internal=button(tr("兼容与内部组件"));internal->setObjectName("internalComponentsButton");side->addWidget(internal);connect(internal,&QPushButton::clicked,this,&MainWindow::chooseInternalComponent);
     commitSignatureNav_=button(tr("提交签名元数据"));commitSignatureNav_->setObjectName("commitSignatureWorkbenchNav");side->addWidget(commitSignatureNav_);connect(commitSignatureNav_,&QPushButton::clicked,this,&MainWindow::openCommitSignatureWorkbench);
+    initCompatNav_=button(tr("初始化兼容入口"));initCompatNav_->setObjectName("initCompatWorkbenchNav");side->addWidget(initCompatNav_);connect(initCompatNav_,&QPushButton::clicked,this,&MainWindow::openInitCompatWorkbench);
     scriptLocaleNav_=button(tr("脚本语言环境"));scriptLocaleNav_->setObjectName("scriptLocaleWorkbenchNav");side->addWidget(scriptLocaleNav_);connect(scriptLocaleNav_,&QPushButton::clicked,this,&MainWindow::openScriptLocaleWorkbench);
     privateClone_=button(tr("克隆仓库（私有本地）"));privateClone_->setObjectName("privateCloneButton");side->addWidget(privateClone_);connect(privateClone_,&QPushButton::clicked,this,&MainWindow::openPrivateClone);
     auto *addTree=button(tr("添加工作树（私有预检）"));addTree->setObjectName("worktreeAddReviewButton");side->addWidget(addTree);connect(addTree,&QPushButton::clicked,this,&MainWindow::prepareWorktreeAddReview);
@@ -1576,8 +1580,12 @@ void MainWindow::buildUi() {
     buildStreamTargetWorkbench();
     buildBisectWorkbench();
     buildPatchStableWorkbench();
+    buildMailmapWorkbench();
+    buildStripspaceWorkbench();
     buildScriptLocaleWorkbench();
+    buildInitCompatWorkbench();
     buildLegacyHttpFetchWorkbench();
+    buildHttpsRemoteWorkbench();
     buildLegacyHttpPushWorkbench();
     buildMaintenanceWorkbench();
     buildIntegrityWorkbench();
@@ -1624,10 +1632,14 @@ void MainWindow::buildUi() {
         else if(page==commitSignaturePage_){active=commitSignatureNav_;context=tr("提交签名元数据");}
         else if(page==streamTargetPage_){active=streamTargetNav_;context=tr("历史流目标预检");}
         else if(page==cvsExportPage_){active=cvsExportNav_;context=tr("CVS 导出预检");}
+        else if(page==stripspacePage_){active=stripspaceNav_;context=tr("规范提交说明");}
         else if(page==patchStablePage_){active=patchStableNav_;context=tr("稳定补丁标识");}
+        else if(page==mailmapPagePage_){active=mailmapPageNav_;context=tr("作者身份映射");}
         else if(page==bisectWorkbenchPage_){active=bisectWorkbenchNav_;context=tr("二分定位判定草稿");}
+        else if(page==initCompatPage_){active=initCompatNav_;context=tr("初始化兼容入口");}
         else if(page==scriptLocalePage_){active=scriptLocaleNav_;context=tr("脚本语言环境");}
         else if(page==legacyHttpFetchPage_){active=legacyHttpFetchNav_;context=tr("旧式 HTTP 获取");}
+        else if(page==httpsRemotePage_){active=httpsRemoteNav_;context=tr("HTTPS 远程助手");}
         else if(page==legacyHttpPushPage_){active=legacyHttpPushNav_;context=tr("旧式 HTTP 推送");}
         else if(page==urlWorkbench_){active=urlWorkbenchNav_;context=tr("解析远程地址");}
         else if(page==revisionFormatWorkbench_){active=revisionFormatWorkbenchNav_;context=tr("格式化修订");}
@@ -1658,7 +1670,7 @@ void MainWindow::buildUi() {
         else if(page==previewPage_)context=tr("文件预览");
         else if(page==recoveryPage_)context=tr("恢复现场");
         else if(page)context=page->accessibleName();
-        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,scriptLocaleNav_,legacyHttpPushNav_,legacyHttpFetchNav_,cvsExportNav_,bisectWorkbenchNav_,patchStableNav_,streamTargetNav_}){
+        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,scriptLocaleNav_,legacyHttpPushNav_,legacyHttpFetchNav_,httpsRemoteNav_,cvsExportNav_,bisectWorkbenchNav_,patchStableNav_,mailmapPageNav_,stripspaceNav_,streamTargetNav_,initCompatNav_}){
             const bool selected=entry==active;
             if(entry->property("shellNavActive").isNull()||entry->property("shellNavActive").toBool()!=selected){
                 entry->setProperty("shellNavActive",selected);entry->style()->unpolish(entry);entry->style()->polish(entry);entry->update();
@@ -1714,14 +1726,15 @@ void MainWindow::saveRecent(const QString &path) {
     for(auto it=favorites.begin();it!=favorites.end();){if(!list.contains(*it))it=favorites.erase(it);else++it;}
     st.setValue("recents",list);st.setValue("recentFavorites",favorites);st.setValue("recentObserved",metadata);loadRecents();
 }
-void MainWindow::showInitForm(){
+void MainWindow::showInitForm(){showInitFormWithDirectory({});}
+void MainWindow::showInitFormWithDirectory(const QString &initialDirectory){
     if(active_||pendingInit_)return;
     QDialog dialog(this);dialog.setWindowTitle(tr("初始化仓库 · GD-012"));
     auto *outer=column(&dialog);
     outer->addWidget(label(tr("选择已有源码目录，检查分支、目录边界和对象格式。预检不创建仓库。"),"info"));
     auto *body=new QHBoxLayout;outer->addLayout(body);
     auto *form=new QFormLayout;body->addLayout(form,1);
-    auto *path=new QLineEdit(&dialog);path->setObjectName("initPath");
+    auto *path=new QLineEdit(&dialog);path->setObjectName("initPath");path->setText(initialDirectory);
     auto *choose=button(tr("选择目录…"));auto *pathRow=new QHBoxLayout;pathRow->addWidget(path);pathRow->addWidget(choose);
     form->addRow(tr("本地目录"),pathRow);
     connect(choose,&QPushButton::clicked,&dialog,[&]{auto dir=QFileDialog::getExistingDirectory(&dialog,tr("选择已有源码目录"));if(!dir.isEmpty())path->setText(dir);});
@@ -2543,14 +2556,22 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completeStreamTargetWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::CvsExportWorkbench){
         completeCvsExportWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::StripspaceWorkbench){
+        completeStripspaceWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::PatchStableWorkbench){
         completePatchStableWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::MailmapWorkbench){
+        completeMailmapWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::BisectWorkbench){
         completeBisectWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::InitCompatWorkbench){
+        completeInitCompatWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::ScriptLocaleWorkbench){
         completeScriptLocaleWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::LegacyHttpFetchWorkbench){
         completeLegacyHttpFetchWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::HttpsRemoteWorkbench){
+        completeHttpsRemoteWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::LegacyHttpPushWorkbench){
         completeLegacyHttpPushWorkbench(finished,r,current&&!cancellationRequested);
     } else if(finished.maintenanceReportWorkbench){
@@ -7136,8 +7157,12 @@ void MainWindow::updateControls() {
     updateStreamTargetWorkbench();
     updateBisectWorkbench();
     updatePatchStableWorkbench();
+    updateMailmapWorkbench();
+    updateStripspaceWorkbench();
     updateScriptLocaleWorkbench();
+    updateInitCompatWorkbench();
     updateLegacyHttpFetchWorkbench();
+    updateHttpsRemoteWorkbench();
     updateLegacyHttpPushWorkbench();
     updateMaintenanceWorkbench();
     updateIntegrityWorkbench();
@@ -7868,10 +7893,14 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "ArchWorkbench.inc"
 #include "CheckoutStateWorkbench.inc"
 #include "ScriptLocaleWorkbench.inc"
+#include "InitCompatWorkbench.inc"
 #include "BisectWorkbench.inc"
 #include "PatchStableWorkbench.inc"
+#include "MailmapWorkbench.inc"
+#include "StripspaceWorkbench.inc"
 #include "LegacyHttpPushWorkbench.inc"
 #include "LegacyHttpFetchWorkbench.inc"
+#include "HttpsRemoteWorkbench.inc"
 #include "MaintenanceWorkbench.inc"
 #include "IntegrityWorkbench.inc"
 #include "PackIndexWorkbench.inc"
@@ -8111,11 +8140,13 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
         auto *search=buttons->addButton(tr("返回历史筛选"),QDialogButtonBox::ActionRole);search->setEnabled(repo);
         connect(search,&QPushButton::clicked,&dlg,[&]{choice=3;dlg.accept();});
     }
+    if(v.screen()==188&&repo){auto *workbench=buttons->addButton(tr("完整工作台（重新核对）"),QDialogButtonBox::ActionRole);workbench->setObjectName("componentInitCompatOpen");connect(workbench,&QPushButton::clicked,&dlg,[&]{choice=4;dlg.accept();});}
     auto *close=buttons->addButton(tr("关闭"),QDialogButtonBox::RejectRole);close->setObjectName("componentDiagnosticClose");connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);close->setDefault(true);close->setFocus();layout->addWidget(buttons);
     if(dlg.exec()!=QDialog::Accepted||active_||generation_!=generation||tree!=(hasRepo_?repo_.tree_id():std::string())||pages_->currentWidget()!=page)return;
     if(v.screen()==190&&!legacyCurrent())return;
     if(choice==2&&v.screen()==190){const auto selected=legacyLog();if(selected)core_.taskAudit().showDialog(this,{}, {},&*selected,[legacyLog]{return legacyLog().has_value();});return;}
     if(choice==2&&ledger){ledger->click();return;}
+    if(choice==4&&v.screen()==188&&repo){openInitCompatWorkbench();return;}
     if(choice==3&&repo){leavePreview();pages_->setCurrentWidget(historyPage_);search_->setFocus();setStatus(tr("内容增减搜索需在历史筛选中另选条件；未运行作者统计。"));return;}
     if(choice!=1||!enabled)return;
     switch(action){
