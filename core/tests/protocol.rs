@@ -2292,24 +2292,38 @@ fn remote_review_observes_real_local_remote_fetch_prune_divergence_and_staleness
 
 #[test]
 fn private_diff3_reuses_only_exact_observed_record_and_generates_merge_draft(){
-    use gitdock_core::pb::{MergeConflictQuery,MergePreviewQuery,MergeMessageQuery};
+    use gitdock_core::pb::{MergeConflictQuery,MergePreviewQuery,MergeMessageQuery,MergePreviewStatus};
     for fmt in ["sha1","sha256"]{
         let r=workspace_fixture(fmt);let p=r.path();
         std::fs::write(p.join("f"),"base\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","base"]);let base=oid(p);
         git(p,&["branch","source"]);std::fs::write(p.join("f"),"target\n").unwrap();git(p,&["commit","-qam","target"]);let left=oid(p);
         git(p,&["switch","-q","source"]);std::fs::write(p.join("f"),"source\n").unwrap();git(p,&["commit","-qam","source"]);let right=oid(p);
         git(p,&["switch","-q","main"]);git(p,&["config","rerere.enabled","true"]);
-        // Test-only actual conflict in the disposable repository.
+        // Test-only actual conflict in the disposable repository. Use an
+        // ordinary empty config file (not a Windows device name) and prove
+        // all three native conflict stages before recording a resolution.
+        let isolated=TempDir::new().unwrap();let global=isolated.path().join("empty-global");std::fs::write(&global,b"").unwrap();
         let mut cmd=Command::new(executable());
         for (key,_) in std::env::vars_os(){if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(key);}}
         let status=cmd.current_dir(p).args(["-c","maintenance.auto=false","-c","gc.auto=0","merge","--no-ff","source"])
-            .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).output().unwrap();
-        assert!(!status.status.success());std::fs::write(p.join("f"),"verified historic resolution\n").unwrap();git(p,&["rerere"]);git(p,&["merge","--abort"]);
+            .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",&global).output().unwrap();
+        assert_eq!(status.status.code(),Some(1),"{fmt} native fixture merge did not report conflict");
+        let expected_stages=[&base,&left,&right].into_iter().enumerate().flat_map(|(i,commit)|{
+            let member=String::from_utf8(git(p,&["rev-parse",&format!("{commit}:f")])).unwrap();
+            format!("100644 {} {}\tf\0",member.trim(),i+1).into_bytes()
+        }).collect::<Vec<_>>();
+        assert_eq!(git(p,&["ls-files","--unmerged","-z","--","f"]),expected_stages,"{fmt} actual fixture conflict stages differ");
+        std::fs::write(p.join("f"),"verified historic resolution\n").unwrap();git(p,&["rerere"]);git(p,&["merge","--abort"]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
         let preview=MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone()};
-        assert!(matches!(c.call(Action::MergePreview(preview.clone())),Reply::MergePreview(_)));
+        let reply=c.call(Action::MergePreview(preview.clone()));
+        let Reply::MergePreview(observed)=reply else{panic!("{fmt} actual native merge preview refused: {reply:?}")};
+        assert_eq!(observed.status,MergePreviewStatus::MergePreviewConflict as i32,"{fmt} actual preview not conflict: {observed:?}");
+        assert_eq!(observed.base_oid,base,"{fmt} actual base differs");
+        assert!(observed.entries.iter().any(|entry|entry.path_key==b"f"),"{fmt} native conflict preview lacks expected exact path: {observed:?}");
         let q=MergeConflictQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone(),base_oid:base.clone(),path_key:b"f".to_vec(),..Default::default()};
-        let Reply::MergeConflict(sides)=c.call(Action::MergeConflict(q.clone()))else{panic!("sides")};
+        let reply=c.call(Action::MergeConflict(q.clone()));
+        let Reply::MergeConflict(sides)=reply else{panic!("{fmt} exact conflict-side query refused after verified preview: {reply:?}")};
         let q=MergeConflictQuery{expected_base_blob:sides.sides[0].object_oid.clone(),expected_left_blob:sides.sides[1].object_oid.clone(),expected_right_blob:sides.sides[2].object_oid.clone(),..q};
         let Reply::ThreeWayFile(sim)=c.call(Action::ThreeWayFile(q.clone()))else{panic!("diff3")};
         assert_eq!(sim.conflicts,1);assert!(sim.reuse.is_none());assert!(sim.lines.iter().any(|v|v.text.contains("TARGET")));assert!(sim.lines.iter().any(|v|v.text=="source"));
