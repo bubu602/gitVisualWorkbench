@@ -542,18 +542,97 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_observer_samples_only_actual_admitted_job_members(){
+        use std::{mem::size_of,os::windows::io::{AsRawHandle,FromRawHandle,OwnedHandle}};
+        use windows_sys::Win32::{
+            Foundation::{HANDLE,WAIT_OBJECT_0,WAIT_TIMEOUT},
+            System::{JobObjects::{QueryInformationJobObject,JobObjectBasicProcessIdList,IsProcessInJob},
+                Threading::{OpenProcess,GetProcessId,WaitForSingleObject,PROCESS_QUERY_LIMITED_INFORMATION}},
+        };
+        // Independent fixture oracle: query the exact owned job using its
+        // original handle, not the observer's copied handle, parser, set, or
+        // cached process handles. The fixed kernel cap is also the capacity.
+        #[repr(C)]
+        struct KernelList{assigned:u32,listed:u32,ids:[usize;JOB_ACTIVE_PROCESS_LIMIT as usize]}
+        fn kernel_ids(job:HANDLE)->Vec<u32>{
+            let mut list=KernelList{assigned:0,listed:0,ids:[0;JOB_ACTIVE_PROCESS_LIMIT as usize]};let mut returned=0u32;
+            assert_ne!(unsafe{QueryInformationJobObject(job,JobObjectBasicProcessIdList,(&mut list as *mut KernelList).cast(),size_of::<KernelList>() as u32,&mut returned)},0,"fixture independent kernel list failed");
+            assert_eq!(list.assigned,list.listed);assert!(list.listed<=JOB_ACTIVE_PROCESS_LIMIT);
+            assert!((returned as usize)>=8+list.listed as usize*size_of::<usize>()&&(returned as usize)<=size_of::<KernelList>());
+            let mut ids=list.ids[..list.listed as usize].iter().map(|v|u32::try_from(*v).unwrap()).collect::<Vec<_>>();
+            assert!(ids.iter().all(|id|*id>1));ids.sort_unstable();assert!(ids.windows(2).all(|pair|pair[0]!=pair[1]));ids
+        }
+        fn admitted(process:HANDLE,job:HANDLE)->bool{
+            let mut yes=0;assert_ne!(unsafe{IsProcessInJob(process,job,&mut yes)},0,"fixture independent membership check failed");yes!=0
+        }
         let other=tempfile::tempdir().unwrap();let d=tempfile::tempdir().unwrap();
         let mut outsider=Command::from(helper("observer-outsider",other.path())).kill_on_drop(true).spawn().unwrap();
         let outside_pid=outsider.id().unwrap();ready(other.path()).await;
         let (mut child,mut guard)=spawn(Command::from(helper("observer-leader-hold",d.path()))).await.unwrap();
         let root=child.id().unwrap();let observation=guard.resource_observation(&child).unwrap();ready(d.path()).await;
         let descendant=std::fs::read_to_string(d.path().join("descendant-pid")).unwrap().parse::<u32>().unwrap();
-        let sample=observation.members().unwrap();let mut expected=vec![root,descendant];expected.sort_unstable();
-        assert_eq!(sample.ids,expected);assert!(sample.is_live(root).unwrap()&&sample.is_live(descendant).unwrap());assert!(!sample.ids.contains(&outside_pid));
-        drop(sample);guard.stop().unwrap();assert!(!tokio::time::timeout(Duration::from_secs(10),child.wait()).await.unwrap().unwrap().success());
+        assert_ne!(root,descendant);assert_ne!(root,outside_pid);assert_ne!(descendant,outside_pid);
+        let job=guard.job.as_ref().unwrap().as_raw_handle();
+        assert!(!admitted(outsider.raw_handle().unwrap(),job));
+        // Windows may admit additional native runtime/console helpers even
+        // though this fixture deliberately spawns only two in the owned job.
+        // Their precise role is not inferred from a PID. Accept no guessed
+        // or ignored member: every reported identity must exactly match an
+        // independently observed complete authoritative job list, and be
+        // independently opened, pinned, live and in this exact job.
+        let mut checked=None;
+        for _ in 0..3{
+            let before=kernel_ids(job);let sample=observation.members().unwrap();let after=kernel_ids(job);
+            if before!=after{tokio::time::sleep(Duration::from_millis(25)).await;continue;}
+            assert_eq!(sample.ids,before,"observer differs from independent stable kernel list");
+            assert!(sample.ids.contains(&root)&&sample.ids.contains(&descendant)&&!sample.ids.contains(&outside_pid));
+            assert!(sample.ids.len()<=JOB_ACTIVE_PROCESS_LIMIT as usize);
+            let mut pinned=Vec::new();let mut incomplete=None;
+            for &id in &sample.ids{
+                let raw=unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|0x00100000,0,id)};
+                if raw.is_null(){incomplete=Some(id);break;}
+                let handle=unsafe{OwnedHandle::from_raw_handle(raw)};
+                if unsafe{GetProcessId(handle.as_raw_handle())}!=id||!admitted(handle.as_raw_handle(),job){
+                    incomplete=Some(id);break;
+                }
+                if unsafe{WaitForSingleObject(handle.as_raw_handle(),0)}!=WAIT_TIMEOUT||!sample.is_live(id).unwrap(){
+                    incomplete=Some(id);break;
+                }
+                pinned.push((id,handle));
+            }
+            // Retry only when an independently observed set actually changed.
+            // A stable set with an unverified identity remains a hard failure.
+            if kernel_ids(job)!=after{tokio::time::sleep(Duration::from_millis(25)).await;continue;}
+            assert!(incomplete.is_none(),"stable admitted PID failed independent live identity check: {incomplete:?}");
+            assert_eq!(pinned.len(),sample.ids.len());
+            let extra=sample.ids.iter().copied().filter(|id|*id!=root&&*id!=descendant).collect::<Vec<_>>();
+            eprintln!("synthetic job membership: root={root} descendant={descendant} additional_admitted_pids={extra:?} outsider_excluded={outside_pid}");
+            checked=Some((sample,pinned));break;
+        }
+        let (sample,pinned)=checked.expect("fixture job list did not stabilize in three bounded observations");
+        guard.stop().unwrap();
+        assert!(!tokio::time::timeout(Duration::from_secs(10),child.wait()).await.unwrap().unwrap().success());
+        // Retain both independent sets of handles across termination. Every
+        // actual admitted member, not just the two expected fixture nodes,
+        // must signal exit within one bounded shared deadline.
+        tokio::time::timeout(Duration::from_secs(10),async{
+            loop{
+                let mut all_exited=true;
+                for (id,handle) in &pinned{
+                    assert_eq!(unsafe{GetProcessId(handle.as_raw_handle())},*id);
+                    match unsafe{WaitForSingleObject(handle.as_raw_handle(),0)}{
+                        WAIT_OBJECT_0=>{assert!(!sample.is_live(*id).unwrap());}
+                        WAIT_TIMEOUT=>all_exited=false,
+                        _=>panic!("cannot independently check termination of admitted PID {id}"),
+                    }
+                }
+                if all_exited{break;}
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("owned admitted members did not all exit");
         assert!(!d.path().join("release").exists()&&!d.path().join("survived").exists()&&!d.path().join("leader-completed").exists());
         // Only the owned admitted job was stopped. The unrelated disposable
-        // process is released normally and proves it was not affected.
+        // process remains live until explicitly released normally.
+        assert_eq!(unsafe{WaitForSingleObject(outsider.raw_handle().unwrap(),0)},WAIT_TIMEOUT);
         std::fs::write(other.path().join("release"),b"release").unwrap();
         assert!(tokio::time::timeout(Duration::from_secs(10),outsider.wait()).await.unwrap().unwrap().success());
         assert!(other.path().join("survived").exists());
