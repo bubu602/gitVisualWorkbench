@@ -120,7 +120,7 @@ pub(super) fn live_endpoint(raw:&[u8],name:&str)->Result<String>{
 // This is an allowlist, not a general effective config parser. Ordinary
 // publication avoids reflogs by requiring explicitly disabled reflogs; it
 // never edits the source config to make a repository eligible.
-fn ordinary_profile(raw:&[u8],name:&str,workspace:&str,format:&str)->Result<()>{
+pub(super) fn ordinary_profile(raw:&[u8],name:&str,workspace:&str,format:&str)->Result<()>{
     let refused=||failure(ErrorCode::Unsupported,"普通仓库跟踪发布仅支持唯一直接受控远端、文件引用布局和明确关闭 reflog 的安全配置");
     if !review_remote_name(name)||workspace.len()!=16||!workspace.bytes().all(|b|b.is_ascii_alphanumeric()){return Err(refused());}
     let url=format!("file:///tmp/gitdock-owned-remote-{workspace}/receiver.git");

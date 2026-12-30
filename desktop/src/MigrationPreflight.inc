@@ -1,6 +1,7 @@
 // GD151–163 actual local preflight and capability observations. No bridge,
 // external client, web service or source migration execution here.
 #include <QUrl>
+#include <QUuid>
 #include <QSpinBox>
 #include <optional>
 namespace {
@@ -33,6 +34,8 @@ void MainWindow::prepareMigrationBridge(){
     QDialog dialog(this);dialog.setWindowTitle(tr("迁移桥接（仅预检）"));dialog.resize(700,420);auto *l=column(&dialog);
     auto *kind=new QComboBox;kind->setObjectName("migrationBridgeKind");kind->addItems(bridgeNames);l->addWidget(kind);
     auto *source=new QLineEdit;source->setObjectName("migrationBridgeSource");source->setEchoMode(QLineEdit::PasswordEchoOnEdit);l->addWidget(label(tr("来源（仅在本机校验语法，不传输地址或凭据）")));l->addWidget(source);
+    auto *sourcePick=button(tr("选择本地 SVN 来源目录…"));sourcePick->setObjectName("migrationLocalSourcePick");l->addWidget(sourcePick);
+    connect(sourcePick,&QPushButton::clicked,&dialog,[&]{const auto p=QFileDialog::getExistingDirectory(&dialog,tr("明确选择本地 SVN 来源目录"));if(!p.isEmpty())source->setText(p);});
     auto *mode=new QComboBox;mode->setObjectName("migrationBridgeMode");l->addWidget(label(tr("计划范围")));l->addWidget(mode);
     auto *target=new QLineEdit;target->setObjectName("migrationBridgeTarget");l->addWidget(label(tr("已存在的目标目录（必须为空）")));l->addWidget(target);
     auto *browse=button(tr("选择目标目录…"));l->addWidget(browse);connect(browse,&QPushButton::clicked,&dialog,[&]{auto p=QFileDialog::getExistingDirectory(&dialog,tr("选择迁移目标目录"));if(!p.isEmpty())target->setText(p);});
@@ -43,7 +46,7 @@ void MainWindow::prepareMigrationBridge(){
         case 1:source->setPlaceholderText(tr("//depot/…"));mode->addItem(tr("仅当前快照"),1);mode->addItem(tr("计划全部修订"),2);break;
         case 2:source->setPlaceholderText(tr("Arch 档案标识"));mode->addItem(tr("只检测档案依赖"),1);break;
         default:source->setPlaceholderText(tr("CVS 来源模块"));mode->addItem(tr("作者映射与目标预检"),1);break;
-    }authors->setEnabled(kind->currentIndex()==3);pick->setEnabled(kind->currentIndex()==3);};
+    }sourcePick->setEnabled(kind->currentIndex()==0);authors->setEnabled(kind->currentIndex()==3);pick->setEnabled(kind->currentIndex()==3);};
     connect(kind,&QComboBox::currentIndexChanged,&dialog,[&](int){modes();});modes();
     l->addWidget(label(tr("不访问外部来源、不启动迁移工具、不创建目标历史。")));
     auto *run=button(tr("检查迁移环境"));run->setObjectName("migrationBridgeRun");l->addWidget(run);connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
@@ -53,13 +56,23 @@ void MainWindow::prepareMigrationBridge(){
     using namespace gitdock::v1;MigrationSourceKind category=MIGRATION_SOURCE_KIND_UNSPECIFIED;
     const int k=kind->currentIndex();
     if(k==0){
-        if(QDir::isAbsolutePath(raw)&&QFileInfo(raw).isDir())category=MIGRATION_SOURCE_KIND_LOCAL;
-        else{QUrl u(raw,QUrl::StrictMode);if(u.isLocalFile()&&QFileInfo(u.toLocalFile()).isDir())category=MIGRATION_SOURCE_KIND_LOCAL;
-            else if(u.isValid()&&QStringList({"http","https","svn","svn+ssh"}).contains(u.scheme())&&!u.host().isEmpty())category=MIGRATION_SOURCE_KIND_NETWORK;}
+        if(QDir::isAbsolutePath(raw)&&!raw.startsWith("//"))category=MIGRATION_SOURCE_KIND_LOCAL;
+        else{QUrl u(raw,QUrl::StrictMode);
+            if(u.isValid()&&QStringList({"http","https","svn","svn+ssh"}).contains(u.scheme())&&!u.host().isEmpty())category=MIGRATION_SOURCE_KIND_NETWORK;}
     }else if(k==1&&raw.startsWith("//")&&raw.size()>2&&!raw.contains(QRegularExpression("\\s")))category=MIGRATION_SOURCE_KIND_DEPOT;
     else if(k==2)category=MIGRATION_SOURCE_KIND_ARCHIVE;
     else if(k==3)category=MIGRATION_SOURCE_KIND_MODULE;
     if(category==MIGRATION_SOURCE_KIND_UNSPECIFIED){setStatus(tr("来源格式无法识别；未访问外部来源。"));return;}
+    if(k<2){
+        // Keep exact explicitly selected local spelling; do not canonicalize
+        // an alias away or infer emptiness from a failed Qt enumeration.
+        if(!QDir::isAbsolutePath(target->text())){setStatus(tr("请明确选择或填写目标绝对路径"));return;}
+        Request q;auto *v=q.mutable_migration_target_review();v->set_tree_id(tree);v->set_kind(static_cast<MigrationBridgeKind>(k+1));
+        v->set_mode(mode->currentData().toUInt());v->set_source(category);v->set_target_directory(utf8(target->text()));
+        if(category==MIGRATION_SOURCE_KIND_LOCAL)v->set_local_source_directory(utf8(raw));
+        v->set_explicitly_selected(true);auto id=QUuid::createUuid().toString(QUuid::WithoutBraces);id.remove('-');v->set_input_id(utf8(id));
+        leavePreview();pages_->setCurrentWidget(historyPage_);queue({Kind::MigrationTargetReview,std::move(q)});return;
+    }
     const auto canonical=canonicalMaintenanceDirectory(target->text());
     if(!allowedMaintenanceDirectory(canonical,{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())})){setStatus(tr("目标目录不存在、位于仓库或元数据目录中；请另选"));return;}
     QByteArray mapping;
@@ -92,6 +105,48 @@ void MainWindow::showMigrationBridge(const gitdock::v1::MigrationBridge &bridge)
     auto *again=button(tr("重新检查输入"));l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==bridge.tree_id())prepareMigrationBridge();
+}
+void MainWindow::showMigrationTargetReview(const gitdock::v1::MigrationTargetReview &review){
+    using namespace gitdock::v1;
+    const auto &q=review.selection();
+    QDialog dialog(this);dialog.setWindowTitle(tr("所选迁移目录 · 只读核验"));dialog.resize(870,480);auto *l=column(&dialog);
+    l->addWidget(label(bridgeNames.value(int(q.kind())-1),"section"));
+    const auto pathState=[&](int state)->QString{
+        switch(state){
+        case MIGRATION_PATH_STATE_DIRECTORY_OBSERVED:return tr("已观察本地目录；未验证仓库类型或内容");
+        case MIGRATION_PATH_STATE_EMPTY:return tr("已核验目录可枚举且为空；非写入许可");
+        case MIGRATION_PATH_STATE_NONEMPTY:return tr("实际目录非空；禁止覆盖");
+        case MIGRATION_PATH_STATE_MISSING:return tr("所选路径不存在；不创建");
+        case MIGRATION_PATH_STATE_INACCESSIBLE:return tr("目录不可访问；不能判断为空");
+        case MIGRATION_PATH_STATE_UNSAFE:return tr("链接、别名、挂载或目录类型不支持；未核验");
+        case MIGRATION_PATH_STATE_OVERLAP:return tr("与另一选择或已打开仓库重叠；禁止使用");
+        case MIGRATION_PATH_STATE_REMOTE_NOT_CHECKED:return tr("未连接外部来源；可访问性未知");
+        default:return tr("未验证");
+        }
+    };
+    QString dependency;
+    switch(review.dependency_state()){
+    case MIGRATION_DEPENDENCY_STATE_EXECUTABLE_FILE_OBSERVED:dependency=tr("观察到可执行文件元数据（未运行）");break;
+    case MIGRATION_DEPENDENCY_STATE_NOT_FOUND:dependency=tr("安全观察范围内未找到");break;
+    default:dependency=tr("无法完整核验；不视为已安装");break;
+    }
+    auto *status=label(tr("Git 已安装桥接命令清单：%1；%2 CLI：%3\n来源：%4\n%5\n目标：%6\n%7")
+        .arg(review.command_inventory_observed()?(review.command_present()?tr("已检测到"):tr("未检测到")):tr("未安全检查"),qs(review.dependency()),dependency,
+             q.source()==MIGRATION_SOURCE_KIND_LOCAL?visiblePath(qs(q.local_source_directory())):tr("外部来源地址不传入核心"),
+             pathState(review.source_state()),visiblePath(qs(q.target_directory())),pathState(review.target_state())));
+    status->setObjectName("migrationTargetReviewStatus");status->setWordWrap(true);l->addWidget(status);
+    const auto mapping=q.kind()==MIGRATION_BRIDGE_KIND_SVN?(q.mode()==1?tr("计划映射：trunk → main；branches/tags 待核查"):tr("计划映射：仅 trunk；未读取来源布局")):
+        (q.mode()==1?tr("计划读取当前快照；未读取 depot"):tr("计划读取全部修订；未读取 depot"));
+    auto *map=label(mapping);map->setObjectName("migrationTargetReviewMapping");l->addWidget(map);
+    l->addWidget(label(tr("仅限元数据观察；未验证远程连接、目标写权限、实际版本映射或依赖组合。旧观察随输入或目录变化失效；没有导入、克隆、同步或可执行计划。")));
+    auto *recheck=button(tr("复核当前选择"));recheck->setObjectName("migrationTargetReviewRecheck");l->addWidget(recheck);
+    auto *again=button(tr("更改输入并重新检查"));again->setObjectName("migrationTargetReviewChange");l->addWidget(again);
+    auto *close=button(tr("关闭"));l->addWidget(close);
+    bool same=false;connect(recheck,&QPushButton::clicked,&dialog,[&]{same=true;dialog.accept();});
+    connect(again,&QPushButton::clicked,&dialog,&QDialog::accept);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=q.tree_id())return;
+    if(same){Request request;auto *v=request.mutable_migration_target_review();*v=q;v->set_expected_observation_id(review.observation_id());queue({Kind::MigrationTargetReview,std::move(request)});}
+    else prepareMigrationBridge();
 }
 void MainWindow::prepareMigrationQuilt(){
     if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();

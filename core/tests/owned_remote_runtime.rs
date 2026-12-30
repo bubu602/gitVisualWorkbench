@@ -431,6 +431,44 @@ mod linux {
         }
     }
     #[test]
+    fn ordinary_association_readiness_private_native_binding_cancel_and_changed_dual_format(){
+        let exe=exe();if !pin_matches(&exe){return;}
+        fn seal(root:&Path)->Vec<(PathBuf,Vec<u8>)>{
+            fn walk(root:&Path,p:&Path,out:&mut Vec<(PathBuf,Vec<u8>)>){for e in fs::read_dir(p).unwrap(){let p=e.unwrap().path();if p.is_dir(){walk(root,&p,out);}else if p.is_file(){out.push((p.strip_prefix(root).unwrap().to_owned(),fs::read(p).unwrap()));}}}let mut out=vec![];walk(root,root,&mut out);out.sort_by(|a,b|a.0.cmp(&b.0));out
+        }
+        for format in ["sha1","sha256"]{
+            let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare(format))else{panic!("receiver")};let fixture=Fixture::new(&base);
+            assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
+            let receiver=fixture.receiver();let source=tempfile::tempdir().unwrap();let dir=source.path();
+            git(&exe,dir,&["init","-q","-b","main",&format!("--object-format={format}")]);git(&exe,dir,&["config","core.logAllRefUpdates","false"]);
+            let mut pack=Command::new(&exe).current_dir(&receiver).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["pack-objects","--stdout","--revs"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();pack.stdin.take().unwrap().write_all(format!("{}\n",base.candidate_oid).as_bytes()).unwrap();let out=pack.wait_with_output().unwrap();assert!(out.status.success());
+            let mut index=Command::new(&exe).current_dir(dir).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["index-pack","--stdin","--strict"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();index.stdin.take().unwrap().write_all(&out.stdout).unwrap();assert!(index.wait().unwrap().success());
+            git(&exe,dir,&["update-ref","refs/heads/main",&base.candidate_oid]);git(&exe,dir,&["reset","--hard","HEAD"]);git(&exe,dir,&["remote","add","origin",&format!("file://{}",receiver.display())]);git(&exe,dir,&["update-ref","refs/remotes/origin/main",&base.candidate_oid]);
+            let before=seal(dir);let remote_before=seal(&receiver);
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary open")};
+            let prepare=|c:&mut Client|{let result=c.call(4,Action::OrdinaryAssociationPrepare(pb::OrdinaryAssociationPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into()}));let Reply::OrdinaryAssociationPlan(p)=result else{panic!("association preflight: {result:?}")};p};
+            let read=|p:&pb::OrdinaryAssociationPlan,consent|pb::OrdinaryAssociationRead{tree_id:p.tree_id.clone(),remote_name:p.remote_name.clone(),receipt_id:p.receipt_id.clone(),explicitly_read_local_remote:consent};
+            let p=prepare(&mut c);assert!(p.association_absent&&p.profile_verified&&p.receipt_id.len()==32);assert_eq!(p.tracking_oid,base.candidate_oid);assert_eq!(p.local_oid,base.candidate_oid);
+            let q=read(&p,true);let result=c.call(5,Action::OrdinaryAssociationRead(q.clone()));let Reply::OrdinaryAssociationObservation(v)=result else{panic!("actual private candidate: {result:?}")};
+            use pb::OrdinaryAssociationResultState as State;
+            assert_eq!(v.state,State::Match as i32);assert!(v.native_candidate_verified&&v.native_remote_verified&&v.exact_old_config_unchanged&&v.receipt_consumed);assert!(!v.setting_available&&!v.source_write_performed&&!v.network_used);assert_eq!(v.actual_remote_oid,base.candidate_oid);
+            assert_eq!(seal(dir),before);assert_eq!(seal(&receiver),remote_before);assert!(matches!(c.call(6,Action::OrdinaryAssociationRead(q)),Reply::Failure(_)));
+            let p=prepare(&mut c);assert!(matches!(c.call(5,Action::OrdinaryAssociationRead(read(&p,false))),Reply::Failure(_)));assert!(matches!(c.call(6,Action::OrdinaryAssociationRead(read(&p,true))),Reply::Failure(_)));
+            let p=prepare(&mut c);let plan_request=c.1;assert!(matches!(c.call(5,Action::Cancel(pb::Cancel{target_request_id:plan_request})),Reply::Cancel(v) if v.target_request_id==plan_request&&v.accepted));assert!(matches!(c.call(6,Action::OrdinaryAssociationRead(read(&p,true))),Reply::Failure(_)));
+
+            let p=prepare(&mut c);assert!(matches!(c.call(5,Action::RemoteConfig(pb::LocalConfigQuery{tree_id:repo.tree_id.clone()})),Reply::RemoteConfig(_)));assert!(matches!(c.call(6,Action::OrdinaryAssociationRead(read(&p,true))),Reply::Failure(_)));
+            let p=prepare(&mut c);let old_conf=fs::read(dir.join(".git/config")).unwrap();git(&exe,dir,&["config","branch.main.remote","origin"]);let changed_source=seal(dir);
+            assert!(matches!(c.call(5,Action::OrdinaryAssociationRead(read(&p,true))),Reply::Failure(f) if f.code==pb::ErrorCode::StaleContext as i32));assert_eq!(seal(dir),changed_source);let p=prepare(&mut c);assert!(!p.association_absent&&p.receipt_id.is_empty());fs::write(dir.join(".git/config"),old_conf).unwrap();
+            let p=prepare(&mut c);
+            let tree=String::from_utf8(git(&exe,&receiver,&["rev-parse",&format!("{}^{{tree}}",base.candidate_oid)])).unwrap().trim().to_owned();let advanced=String::from_utf8(git(&exe,&receiver,&["-c","user.name=External fixture","-c","user.email=external@example.invalid","commit-tree",&tree,"-p",&base.candidate_oid,"-m","external advance"])).unwrap().trim().to_owned();
+            git(&exe,&receiver,&["update-ref","refs/heads/main",&advanced,&base.candidate_oid]);let receiver_changed=seal(&receiver);let before=seal(dir);
+            let Reply::OrdinaryAssociationObservation(v)=c.call(5,Action::OrdinaryAssociationRead(read(&p,true)))else{panic!("actual receiver changed")};assert_eq!(v.state,State::Diverged as i32);assert_eq!(v.actual_remote_oid,advanced);assert!(!v.native_candidate_verified&&!v.setting_available&&v.native_remote_verified);
+            assert_eq!(seal(dir),before);assert_eq!(seal(&receiver),receiver_changed);
+            git(&exe,&receiver,&["update-ref","-d","refs/heads/main",&advanced]);let p=prepare(&mut c);let Reply::OrdinaryAssociationObservation(v)=c.call(5,Action::OrdinaryAssociationRead(read(&p,true)))else{panic!("actual absent remote")};assert_eq!(v.state,State::RemoteAbsent as i32);assert!(v.native_remote_verified&&!v.native_candidate_verified&&!v.setting_available);assert_eq!(seal(dir),before);
+            git(&exe,dir,&["config","remote.origin.url","https://unverified.invalid/never-query"]);assert!(matches!(c.call(6,Action::OrdinaryAssociationPrepare(pb::OrdinaryAssociationPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into()})),Reply::Failure(_)));c.finish();
+        }
+    }
+    #[test]
     fn ordinary_upstream_actual_binding_sync_local_edit_stale_and_changed_dual_format(){
         let exe=exe();if !pin_matches(&exe){return;}
         fn seal(root:&Path)->Vec<(PathBuf,Vec<u8>)>{
@@ -478,6 +516,8 @@ mod linux {
             assert!(matches!(c.call(5,Action::OrdinaryUpstreamRead(wrong)),Reply::Failure(_)));
             assert!(matches!(c.call(5,Action::OrdinaryUpstreamRead(read(&p,vec![]))),Reply::Failure(_)));
             let p=prepare(&mut c,&repo);let mut denied=read(&p,vec![]);denied.explicitly_read_local_remote=false;assert!(matches!(c.call(5,Action::OrdinaryUpstreamRead(denied)),Reply::Failure(_)));
+            let p=prepare(&mut c,&repo);let plan_request=c.1;assert!(matches!(c.call(5,Action::Cancel(pb::Cancel{target_request_id:plan_request})),Reply::Cancel(v) if v.target_request_id==plan_request&&v.accepted));assert!(matches!(c.call(6,Action::OrdinaryUpstreamRead(read(&p,vec![]))),Reply::Failure(_)));
+
             let p=prepare(&mut c,&repo);assert!(matches!(c.call(5,Action::RemoteConfig(pb::LocalConfigQuery{tree_id:repo.tree_id.clone()})),Reply::RemoteConfig(_)));
             assert!(matches!(c.call(5,Action::OrdinaryUpstreamRead(read(&p,vec![]))),Reply::Failure(_)));
             // In-flight selection change: explicit cancellation must retire

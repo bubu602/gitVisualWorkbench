@@ -22,14 +22,26 @@ void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live){
     d->addWidget(label(tr("原尖端：%1\n目标基底：%2\n当前进度：%3").arg(qs(live.original_oid()),qs(live.onto_oid()),progress)));
     auto *rows=new QTableWidget(live.conflicts_size(),4);rows->setObjectName("recoveryLiveRows");d->addWidget(rows);
     rows->setHorizontalHeaderLabels({tr("路径"),tr("基底 Stage 1"),tr("目标 Stage 2"),tr("重放 Stage 3")});rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->horizontalHeader()->setStretchLastSection(true);
+    const auto oidLength=repo_.object_format()=="sha256"?64u:40u;
     for(int i=0;i<live.conflicts_size();++i){
-        const auto &f=live.conflicts(i);rows->setItem(i,0,new QTableWidgetItem(qs(f.display_path())));
+        const auto &f=live.conflicts(i);auto *path=new QTableWidgetItem(qs(f.display_path()));path->setToolTip(path->text());rows->setItem(i,0,path);
         for(int j=1;j<=3;++j)rows->setItem(i,j,new QTableWidgetItem(tr("缺失")));
-        for(const auto &s:f.stages())if(s.stage()>=1&&s.stage()<=3)rows->item(i,s.stage())->setText(qs(s.oid()));
+        for(const auto &s:f.stages())if(s.stage()>=1&&s.stage()<=3){
+            auto *cell=rows->item(i,s.stage());cell->setText(qs(s.oid()));
+            // Only a well-formed actual stage OID is exposed through the
+            // exact-value clipboard affordance. Never use a display path or
+            // arbitrary payload as a copyable object identifier.
+            if(s.oid().size()==oidLength&&s.oid().find_first_not_of("0123456789abcdef")==std::string::npos){cell->setToolTip(cell->text());cell->setData(Qt::UserRole,cell->text());}
+        }
     }
     d->addWidget(label(tr("关闭编辑器不会改变未解决路径数。可复核所选真实冲突的整份版本，在独立私有索引预演；不暂存真实文件。")));
     int action=0;QByteArray path;
-    auto *whole=button(tr("复核所选冲突整份版本"));whole->setObjectName("recoveryLiveWhole");whole->setEnabled(false);d->addWidget(whole);
+    auto *whole=button(tr("复核所选冲突整份版本"));whole->setObjectName("recoveryLiveWhole");whole->setEnabled(false);
+    auto *rowActions=new QHBoxLayout;d->addLayout(rowActions);rowActions->addWidget(whole,1);
+    auto *copy=button(tr("复制所选完整标识"));copy->setObjectName("recoveryLiveCopyOid");copy->setEnabled(false);copy->setToolTip(tr("选择实际阶段对象单元格，只复制完整对象标识。"));rowActions->addWidget(copy);
+    auto refreshCopy=[&]{const auto *cell=rows->currentItem();copy->setEnabled(cell&&!cell->data(Qt::UserRole).toString().isEmpty());};
+    connect(rows,&QTableWidget::currentCellChanged,&detail,[&](int,int,int,int){refreshCopy();});
+    connect(copy,&QPushButton::clicked,&detail,[&]{const auto *cell=rows->currentItem();if(copy->isEnabled()&&cell)QApplication::clipboard()->setText(cell->data(Qt::UserRole).toString());});
     auto *text=button(tr("复核实际文本冲突"));text->setObjectName("recoveryLiveText");text->setEnabled(false);d->addWidget(text);
     rows->setSelectionBehavior(QAbstractItemView::SelectRows);rows->setSelectionMode(QAbstractItemView::SingleSelection);
     connect(rows,&QTableWidget::currentCellChanged,&detail,[&](int row,int,int,int){const bool selected=row>=0&&row<live.conflicts_size()&&live.index_snapshot_id().size()==64&&!live.conflicts(row).path_key().empty();whole->setEnabled(selected);text->setEnabled(selected);});
@@ -64,14 +76,23 @@ void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPrev
     auto *table=new QTableWidget(3,6);table->setObjectName("binaryConflictStages");table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setHorizontalHeaderLabels({tr("阶段"),tr("模式"),tr("对象"),tr("字节"),tr("原始摘要 SHA-256"),tr("状态")});table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);table->horizontalHeader()->setSectionResizeMode(4,QHeaderView::Stretch);l->addWidget(table);
     auto verified=[](const BinaryConflictSide &s){return s.status()=="verified_binary"||s.status()=="verified_whole";};
-    auto *pick=new QComboBox;pick->setObjectName("binaryConflictChoice");pick->addItem(tr("请选择整份版本"),0);l->addWidget(pick);
+    auto *pick=new QComboBox;pick->setObjectName("binaryConflictChoice");pick->addItem(tr("请选择整份版本"),0);
+    auto *selectionRow=new QHBoxLayout;l->addLayout(selectionRow);selectionRow->addWidget(pick,1);
+    auto *copy=button(tr("复制所选完整标识 / 摘要"));copy->setObjectName("binaryConflictCopyValue");copy->setEnabled(false);copy->setToolTip(tr("选择对象标识或已核验摘要单元格，不复制文件内容。"));selectionRow->addWidget(copy);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    auto refreshCopy=[&]{const auto *cell=table->currentItem();copy->setEnabled(cell&&!cell->data(Qt::UserRole).toString().isEmpty());};
+    connect(table,&QTableWidget::currentCellChanged,&dlg,[&](int,int,int,int){refreshCopy();});
+    connect(copy,&QPushButton::clicked,&dlg,[&]{const auto *cell=table->currentItem();if(copy->isEnabled()&&cell)QApplication::clipboard()->setText(cell->data(Qt::UserRole).toString());});
     for(int i=0;i<3;++i){const auto &s=v.sides(i);const bool missing=s.status()=="missing",good=verified(s);
         if(s.stage()!=uint(i+1)||(missing&&(!s.oid().empty()||s.mode()!=0||s.byte_length()!=0))||(!missing&&!validOid(s.oid()))||
             (good&&(s.sha256().size()!=32||s.byte_length()>4u*1024u*1024u||(s.mode()!=0100644&&s.mode()!=0100755)))||(!good&&!s.sha256().empty())||(!missing&&!good&&s.status()!="unsupported_type"&&s.status()!="over_limit")){bad();return;}
         const auto digest=QByteArray(s.sha256().data(),qsizetype(s.sha256().size())).toHex();
         const QString state=missing?tr("缺失（非空文件）"):s.status()=="verified_binary"?tr("整份二进制已核验"):s.status()=="verified_whole"?tr("整份对象已核验"):s.status()=="over_limit"?tr("超限，不读取内容"):tr("类型不支持");
         const QStringList cols{QString::number(s.stage()),QString::number(s.mode(),8),qs(s.oid()),QString::number(qulonglong(s.byte_length())),QString::fromLatin1(digest),state};
-        for(int j=0;j<cols.size();++j)table->setItem(i,j,new QTableWidgetItem(cols[j]));
+        for(int j=0;j<cols.size();++j){auto *cell=new QTableWidgetItem(cols[j]);cell->setToolTip(cell->text());
+            if((j==2&&!missing&&validOid(s.oid()))||(j==4&&good&&digest.size()==64))cell->setData(Qt::UserRole,cell->text());
+            table->setItem(i,j,cell);
+        }
         if(good&&i==1)pick->addItem(tr("整份 Stage 2（目标 / 我方）"),BINARY_CONFLICT_STAGE2);
         if(good&&i==2)pick->addItem(tr("整份 Stage 3（重放 / 对方）"),BINARY_CONFLICT_STAGE3);
     }
@@ -95,14 +116,18 @@ void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPrev
         auto *selected=label(v.deletion()?tr("已验证：仅私有候选删除路径"):tr("已验证：整份 Stage %1；对象 %2").arg(int(choice)).arg(qs(v.candidate_oid())));
         selected->setObjectName("binaryConflictSelected");l->addWidget(selected);
     }
-    l->addWidget(label(tr("不从预览重建二进制，不调用外部转换或合并工具。未提供真实暂存、任意目录导出或外部文件导入权限。")));
+    l->addWidget(label(tr("不从预览重建二进制，不调用外部转换或合并工具。当前私有复核不授予实际写入、任意目录导出或外部文件导入权限。")));
     auto *run=button(tr("验证所选整份版本（仅私有）"),true);run->setObjectName("binaryConflictRun");run->setEnabled(false);pick->setEnabled(!proof);l->addWidget(run);bool requested=false;
     connect(pick,qOverload<int>(&QComboBox::currentIndexChanged),&dlg,[&]{run->setEnabled(!proof&&pick->currentData().toInt()!=0);});
     connect(run,&QPushButton::clicked,&dlg,[&]{if(run->isEnabled()){requested=true;dlg.accept();}});
-    bool returnProgress=false,reviewActual=false;
+    bool returnProgress=false,reviewActual=false,reviewManual=false;
     if(proof&&!v.deletion()&&v.sequence()=="rebase"){
         auto *actual=button(tr("若外部已完成整份文件：复核实际索引解决"));actual->setObjectName("binaryConflictActualIndex");l->addWidget(actual);
         connect(actual,&QPushButton::clicked,&dlg,[&]{reviewActual=true;dlg.accept();});
+    }
+    if(!proof&&v.sequence()=="rebase"&&v.sides_size()==3&&std::all_of(v.sides().begin(),v.sides().end(),[&](const auto &side){return side.status()=="verified_whole"&&side.mode()==v.sides(0).mode();})){
+        auto *manual=button(tr("复核外部已完成的手工文本"));manual->setObjectName("binaryConflictManualText");l->addWidget(manual);
+        connect(manual,&QPushButton::clicked,&dlg,[&]{reviewManual=true;dlg.accept();});
     }
     auto *back=button(tr("返回变基进度"));back->setObjectName("binaryConflictBack");back->setEnabled(v.sequence().find("rebase")!=std::string::npos);l->addWidget(back);
     connect(back,&QPushButton::clicked,&dlg,[&]{if(back->isEnabled()){returnProgress=true;dlg.accept();}});
@@ -111,6 +136,19 @@ void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPrev
     if(dlg.exec()==QDialog::Accepted&&!active_&&hasRepo_&&generation_==generation&&repo_.tree_id()==q.tree_id()&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
         if(returnProgress)queryRecoveryLive();
         else if(reviewActual&&proof)queryOrdinaryConflictIndex(v);
+        else if(reviewManual&&!proof){
+            QDialog form(this);form.setWindowTitle(tr("实际手工稿 · 仅复核已外部保存文件"));form.resize(850,590);auto *layout=column(&form);
+            layout->addWidget(label(tr("完整 UTF-8 LF 手工稿必须事先通过外部编辑器保存到当前选定工作文件。本操作不会修改工作文件，也不会继续变基。")));
+            auto *draft=new QTextEdit;draft->setObjectName("ordinaryManualConflictDraft");draft->setPlaceholderText(tr("粘贴与已外部保存文件完全相同的完整手工稿"));layout->addWidget(draft,1);
+            auto *consent=new QCheckBox(tr("明确授权核对当前所选工作文件及冲突索引；不授权写入"));layout->addWidget(consent);
+            auto *run=button(tr("复核手工稿"));run->setObjectName("ordinaryManualConflictReviewRun");run->setEnabled(false);layout->addWidget(run);connect(consent,&QCheckBox::toggled,run,&QPushButton::setEnabled);connect(run,&QPushButton::clicked,&form,&QDialog::accept);
+            auto *close=button(tr("取消"));close->setDefault(true);layout->addWidget(close);connect(close,&QPushButton::clicked,&form,&QDialog::reject);
+            if(form.exec()==QDialog::Accepted&&consent->isChecked()&&!active_&&hasRepo_&&generation_==generation&&repo_.tree_id()==q.tree_id()){
+                Request req;auto *next=req.mutable_ordinary_manual_conflict_review();next->set_tree_id(q.tree_id());next->set_snapshot_id(q.snapshot_id());next->set_path_key(q.path_key());
+                for(const auto &side:v.sides())next->add_expected_stage_oids(side.oid());next->set_draft_utf8_lf(utf8(draft->toPlainText()));next->set_explicitly_read_selected(true);
+                queue({Kind::OrdinaryManualConflictReview,std::move(req)});
+            }
+        }
         else if(requested&&!proof){gitdock::v1::Request req;auto *next=req.mutable_binary_conflict();*next=q;next->set_choice(static_cast<BinaryConflictChoice>(pick->currentData().toInt()));next->set_expected_binding(v.binding());queue({Kind::BinaryConflict,std::move(req)});}
     }
 }
@@ -170,11 +208,19 @@ void MainWindow::showTextConflictPreview(const gitdock::v1::TextConflictPreview 
     status->setObjectName("textConflictStatus");l->addWidget(status);
     auto *run=button(tr("验证候选（仅私有）"),true);run->setObjectName("textConflictRun");run->setEnabled(false);choiceBox->setEnabled(!built);l->addWidget(run);
     connect(choiceBox,qOverload<int>(&QComboBox::currentIndexChanged),&dlg,[&]{edit->setEnabled(!built&&choiceBox->currentData().toInt()==TEXT_CONFLICT_MANUAL);run->setEnabled(!built&&choiceBox->currentData().toInt()!=0);});
-    bool requested=false,backToProgress=false;connect(run,&QPushButton::clicked,&dlg,[&]{if(run->isEnabled()){requested=true;dlg.accept();}});
+    bool requested=false,backToProgress=false,actualManual=false;connect(run,&QPushButton::clicked,&dlg,[&]{if(run->isEnabled()){requested=true;dlg.accept();}});
+    if(built&&choice==TEXT_CONFLICT_MANUAL&&p.sequence()=="rebase"){
+        auto *actual=button(tr("若外部已保存完全相同手工稿：复核实际暂存"));actual->setObjectName("textConflictActualManual");l->addWidget(actual);
+        connect(actual,&QPushButton::clicked,&dlg,[&]{actualManual=true;dlg.accept();});
+    }
     auto *back=button(tr("返回变基进度"));back->setEnabled(p.sequence().find("rebase")!=std::string::npos);l->addWidget(back);connect(back,&QPushButton::clicked,&dlg,[&]{backToProgress=true;dlg.accept();});
     auto *close=button(tr("关闭（不保存）"));close->setObjectName("textConflictClose");l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
     const auto generation=generation_;if(dlg.exec()==QDialog::Accepted&&!active_&&hasRepo_&&generation_==generation&&repo_.tree_id()==q.tree_id()&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
-        if(backToProgress)queryRecoveryLive();else if(requested&&!built){
+        if(backToProgress)queryRecoveryLive();else if(actualManual&&built&&choice==TEXT_CONFLICT_MANUAL){
+            Request req;auto *next=req.mutable_ordinary_manual_conflict_review();next->set_tree_id(q.tree_id());next->set_snapshot_id(q.snapshot_id());next->set_path_key(q.path_key());
+            for(const auto &side:p.sides())next->add_expected_stage_oids(side.oid());next->set_draft_utf8_lf(q.draft());next->set_explicitly_read_selected(true);
+            queue({Kind::OrdinaryManualConflictReview,std::move(req)});
+        }else if(requested&&!built){
             Request req;auto *next=req.mutable_text_conflict();*next=q;next->set_choice(static_cast<TextConflictChoice>(choiceBox->currentData().toInt()));next->set_expected_binding(v.binding());
             if(next->choice()==TEXT_CONFLICT_MANUAL)next->set_draft(utf8(edit->toPlainText()));queue({Kind::TextConflict,std::move(req)});
         }
@@ -360,5 +406,44 @@ void MainWindow::showOrdinaryConflictIndexStatus(const gitdock::v1::OrdinaryConf
     auto *recheck=button(tr("仅重新核对结果"));l->addWidget(recheck);bool refresh=false;connect(recheck,&QPushButton::clicked,&d,[&]{refresh=true;d.accept();});auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
     const auto gen=generation_;if(d.exec()==QDialog::Accepted&&refresh&&!active_&&hasRepo_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
         gitdock::v1::Request req;auto *q=req.mutable_ordinary_conflict_index_status();q->set_tree_id(v.tree_id());q->set_plan_id(v.plan_id());queue({Kind::OrdinaryConflictIndexStatus,std::move(req)});
+    }
+}
+
+void MainWindow::showOrdinaryManualConflictReview(const gitdock::v1::OrdinaryManualConflictReview &v){
+    QDialog d(this);d.setWindowTitle(tr("实际手工冲突 · 新对象及私有索引候选"));d.resize(850,480);auto *l=column(&d);
+    auto *summary=label(tr("路径：%1；固定 HEAD：%2\n新候选对象：%3；%4 字节\n稿件摘要：%5\n实际工作文件与明确提交的手工稿完全一致；其他索引记录保持；冲突 %6 → %7（私有）。尚未写入源对象或索引。")
+        .arg(qs(v.display_path()),qs(v.head_oid()),qs(v.candidate_oid())).arg(qulonglong(v.bytes())).arg(QString::fromLatin1(QByteArray::fromStdString(v.sha256()).toHex())).arg(v.conflicts_before()).arg(v.conflicts_after()));
+    summary->setTextFormat(Qt::PlainText);l->addWidget(summary);
+    auto *vault=new QLineEdit;vault->setObjectName("ordinaryManualConflictVault");vault->setPlaceholderText(tr("项目外空的私有 0700 持久备份目录"));l->addWidget(vault);
+    auto *browse=button(tr("选择备份目录"));l->addWidget(browse);connect(browse,&QPushButton::clicked,&d,[&]{const auto p=QFileDialog::getExistingDirectory(&d,tr("选择空的私有持久备份目录"));if(!p.isEmpty())vault->setText(p);});
+    auto *consent=new QCheckBox(tr("授权独立持久备份原始冲突索引、全部三个原阶段及明确核对的实际手工文本"));l->addWidget(consent);
+    auto *run=button(tr("创建独立备份"));run->setObjectName("ordinaryManualConflictBackupRun");run->setEnabled(false);l->addWidget(run);
+    auto update=[&]{run->setEnabled(consent->isChecked()&&!vault->text().isEmpty());};connect(consent,&QCheckBox::toggled,&d,[&]{update();});connect(vault,&QLineEdit::textChanged,&d,[&]{update();});connect(run,&QPushButton::clicked,&d,&QDialog::accept);
+    auto *close=button(tr("取消"));close->setDefault(true);l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    const auto gen=generation_;if(d.exec()!=QDialog::Accepted||!run->isEnabled()||active_||!hasRepo_||generation_!=gen||repo_.tree_id()!=v.tree_id()||(pages_->currentWidget()!=historyPage_&&pages_->currentWidget()!=recoveryPage_))return;
+    gitdock::v1::Request req;auto *q=req.mutable_ordinary_manual_conflict_backup();q->set_tree_id(v.tree_id());q->set_plan_id(v.plan_id());q->set_vault_directory(utf8(vault->text()));q->set_explicitly_create_backup(true);queue({Kind::OrdinaryManualConflictBackup,std::move(req)});
+}
+void MainWindow::showOrdinaryManualConflictBackup(const gitdock::v1::OrdinaryConflictIndexBackup &v){
+    if(ordinaryManualConflictReview_.plan_id()!=v.plan_id())return;
+    QDialog d(this);d.setWindowTitle(tr("实际手工冲突 · 独立备份与最终授权"));d.resize(850,420);auto *l=column(&d);
+    auto *summary=label(tr("路径：%1；候选新对象：%2\n原始索引、原阶段与实际手工文件已独立核验。\n备份：%3\n记录：%4。")
+        .arg(qs(ordinaryManualConflictReview_.display_path()),qs(ordinaryManualConflictReview_.candidate_oid()),qs(v.vault_directory()),qs(v.backup_relative_path())));
+    summary->setTextFormat(Qt::PlainText);l->addWidget(summary);
+    auto *object=new QCheckBox(tr("独立明确授权：只发布已核验、尚不存在的精确新对象；中断后不自动清理"));object->setObjectName("ordinaryManualConflictNewBlobConsent");l->addWidget(object);
+    auto *index=new QCheckBox(tr("最终授权：复核并仅解决此路径的实际冲突索引；不覆盖工作文件、不改 HEAD、不继续变基"));index->setObjectName("ordinaryManualConflictIndexConsent");l->addWidget(index);
+    auto *run=button(tr("确认一次新对象及索引发布"),true);run->setObjectName("ordinaryManualConflictConfirmRun");run->setEnabled(false);l->addWidget(run);
+    auto update=[&]{run->setEnabled(object->isChecked()&&index->isChecked());};connect(object,&QCheckBox::toggled,&d,[&]{update();});connect(index,&QCheckBox::toggled,&d,[&]{update();});connect(run,&QPushButton::clicked,&d,&QDialog::accept);
+    auto *close=button(tr("取消并保留备份"));close->setDefault(true);l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    const auto gen=generation_;if(d.exec()!=QDialog::Accepted||!run->isEnabled()||active_||!hasRepo_||generation_!=gen||repo_.tree_id()!=v.tree_id()||(pages_->currentWidget()!=historyPage_&&pages_->currentWidget()!=recoveryPage_))return;
+    gitdock::v1::Request req;auto *q=req.mutable_ordinary_manual_conflict_confirm();q->set_tree_id(v.tree_id());q->set_plan_id(v.plan_id());q->set_receipt_digest(v.receipt_digest());q->set_challenge(v.challenge());q->set_explicitly_confirmed(true);q->set_explicitly_recheck_selected(true);q->set_explicitly_publish_new_blob(true);queue({Kind::OrdinaryManualConflictConfirm,std::move(req)});
+}
+void MainWindow::showOrdinaryManualConflictStatus(const gitdock::v1::OrdinaryManualConflictStatus &result){
+    if(!result.has_index_status())return;const auto &v=result.index_status();
+    QDialog d(this);d.setWindowTitle(tr("实际手工冲突 · 终态复核"));auto *l=column(&d);
+    const bool complete=v.phase()==gitdock::v1::ORDINARY_CONFLICT_INDEX_COMPLETED&&v.durable_backup_verified()&&v.readback_verified()&&v.working_file_retained()&&!v.index_only()&&result.new_blob_verified()&&result.new_blob_may_exist();
+    auto *status=label(complete?tr("精确新对象和选中冲突索引已实际发布并读回；剩余 %1 个冲突。实际工作文件不变，未继续变基。").arg(v.conflicts_after()):tr("未确认完整成功；禁止重放或清理。新对象可能存在：%1。%2").arg(result.new_blob_may_exist()?tr("是"):tr("未观察到"),qs(v.message())));status->setObjectName("ordinaryManualConflictStatus");l->addWidget(status);
+    auto *recheck=button(tr("仅重新核对结果"));l->addWidget(recheck);connect(recheck,&QPushButton::clicked,&d,&QDialog::accept);auto *close=button(tr("关闭"));close->setDefault(true);l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    const auto gen=generation_;if(d.exec()==QDialog::Accepted&&!active_&&hasRepo_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
+        gitdock::v1::Request req;auto *q=req.mutable_ordinary_manual_conflict_status();q->set_tree_id(v.tree_id());q->set_plan_id(v.plan_id());queue({Kind::OrdinaryManualConflictStatus,std::move(req)});
     }
 }

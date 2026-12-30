@@ -514,6 +514,9 @@ pub async fn recover(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstRecover
 #[cfg(not(target_os="linux"))]
 impl OrdinaryFirstSession{
     pub async fn prepare_multi(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstMultiPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{Err(denied())}
+    pub async fn prepare_four(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstFourPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{Err(denied())}
+    pub async fn confirm_four(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedFirstStatus>,Self){(Err(denied()),self)}
+    pub async fn recover_four(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
     pub async fn confirm_multi(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedFirstStatus>,Self){(Err(denied()),self)}
     pub async fn recover_multi(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
 }

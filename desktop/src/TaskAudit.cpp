@@ -209,6 +209,10 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
         if(!q.durable_backup_restore().has_backup()||q.durable_backup_restore().backup().tree_id()!=treeId_)return;
     }else if(q.action_case()==R::kOrdinaryTwoLayer){
         if(!q.ordinary_two_layer().has_selection()||q.ordinary_two_layer().selection().tree_id()!=treeId_)return;
+    }else if(q.action_case()==R::kUnbornUnstagePreview){
+        if(!q.unborn_unstage_preview().has_selection()||!q.unborn_unstage_preview().explicitly_read_staged_and_live()||q.unborn_unstage_preview().selection().tree_id()!=treeId_)return;
+    }else if(q.action_case()==R::kUnbornUnstageReview){
+        if(!q.unborn_unstage_review().has_selection()||!q.unborn_unstage_review().selection().has_selection()||q.unborn_unstage_review().selection().selection().tree_id()!=treeId_)return;
     }else if(q.action_case()==R::kUnbornStagePreview){
         if(!q.unborn_stage_preview().has_selection()||q.unborn_stage_preview().selection().tree_id()!=treeId_)return;
     }else if(q.action_case()==R::kUnbornStageReview){
@@ -224,14 +228,21 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
     r.action=q.action_case();r.started=now();add(r);
     if(find(q.request_id())){
         switch(q.action_case()){
+        case R::kMigrationTargetReview:sameTipQueryDigest_.insert(q.request_id(),scope(q.migration_target_review().SerializeAsString()));break;
+        case R::kUnbornSharedRuleReview:sameTipQueryDigest_.insert(q.request_id(),scope(q.unborn_shared_rule_review().SerializeAsString()));break;
         case R::kResetReadbackPrepare:sameTipQueryDigest_.insert(q.request_id(),scope(q.reset_readback_prepare().SerializeAsString()));break;
         case R::kResetReadback:sameTipQueryDigest_.insert(q.request_id(),scope(q.reset_readback().SerializeAsString()));break;
+        case R::kRebaseAbortDraftBackup:sameTipQueryDigest_.insert(q.request_id(),scope(q.rebase_abort_draft_backup().SerializeAsString()));break;
         case R::kRebaseAbortCapture:sameTipQueryDigest_.insert(q.request_id(),scope(q.rebase_abort_capture().SerializeAsString()));break;
         case R::kRebaseAbortReview:sameTipQueryDigest_.insert(q.request_id(),scope(q.rebase_abort_review().SerializeAsString()));break;
         case R::kRebaseCompletionCapture:sameTipQueryDigest_.insert(q.request_id(),scope(q.rebase_completion_capture().SerializeAsString()));break;
         case R::kRebaseCompletionReview:sameTipQueryDigest_.insert(q.request_id(),scope(q.rebase_completion_review().SerializeAsString()));break;
         case R::kOrdinaryIgnoreCreatePrepare:sameTipQueryDigest_.insert(q.request_id(),scope(q.ordinary_ignore_create_prepare().SerializeAsString()));break;
         case R::kOrdinaryIgnoreCreateConfirm:sameTipQueryDigest_.insert(q.request_id(),scope(q.ordinary_ignore_create_confirm().SerializeAsString()));break;
+        case R::kOrdinaryManualConflictReview:{auto redacted=q.ordinary_manual_conflict_review();redacted.set_draft_utf8_lf(QCryptographicHash::hash(QByteArray::fromStdString(redacted.draft_utf8_lf()),QCryptographicHash::Sha256).toStdString());conflictQueryDigest_.insert(q.request_id(),scope(redacted.SerializeAsString()));break;}
+        case R::kOrdinaryManualConflictBackup:conflictQueryDigest_.insert(q.request_id(),scope(q.ordinary_manual_conflict_backup().plan_id()));break;
+        case R::kOrdinaryManualConflictConfirm:conflictQueryDigest_.insert(q.request_id(),scope(q.ordinary_manual_conflict_confirm().plan_id()));break;
+        case R::kOrdinaryManualConflictStatus:conflictQueryDigest_.insert(q.request_id(),scope(q.ordinary_manual_conflict_status().plan_id()));break;
         case R::kOrdinaryConflictIndexReview:conflictQueryDigest_.insert(q.request_id(),scope(q.ordinary_conflict_index_review().SerializeAsString()));break;
         case R::kOrdinaryConflictIndexBackup:conflictQueryDigest_.insert(q.request_id(),scope(q.ordinary_conflict_index_backup().plan_id()));break;
         case R::kOrdinaryConflictIndexConfirm:conflictQueryDigest_.insert(q.request_id(),scope(q.ordinary_conflict_index_confirm().plan_id()));break;
@@ -308,6 +319,13 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
                     if(v.busy()&&!v.check_complete()&&!v.space_known()){r->state=Failed;r->error=gitdock::v1::BUSY;}
                     else if(!v.busy()&&v.check_complete()&&v.space_known()&&v.duplicates_known()&&v.integrity_complete())r->state=Completed;
                 }
+            }break;
+        case R::kMigrationTargetReview:
+            if(q.has_migration_target_review()){
+                const auto &v=q.migration_target_review();
+                if(v.has_selection()&&sameTree(v.selection().tree_id())&&!sameTipDigest.isEmpty()&&sameTipDigest==scope(v.selection().SerializeAsString())&&
+                    v.selection().explicitly_selected()&&digest(QString::fromStdString(v.observation_id()))&&
+                    !v.execution_allowed()&&!v.remote_access_checked()&&!v.target_write_permission_verified())r->state=Completed;
             }break;
         case R::kResetReadbackPrepare:
             if(q.has_reset_readback_prepare()){
@@ -391,6 +409,16 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
                     else if(r->action!=R::kOrdinaryTrackingPrepare&&v.completed()&&v.source_config_head_verified()&&v.receiver_unchanged()&&v.only_tracking_written_by_core()&&v.observed_tracking_oid()==v.candidate_oid()&&!v.candidate_oid().empty())r->state=Completed;
                 }
             }break;
+        case R::kUnbornUnstagePreview:
+            if(q.has_unborn_unstage_preview()){
+                const auto &v=q.unborn_unstage_preview();if(v.has_selection()&&sameTree(v.selection().tree_id())&&v.index_present()&&v.empty_base()&&v.raw_only()&&!v.execution_allowed()&&v.session_id()==q.request_id()&&v.total_rows()>1&&v.total_rows()==static_cast<unsigned>(v.lines_size()))r->state=Completed;
+            }break;
+        case R::kUnbornUnstageReview:
+            if(q.has_unborn_unstage_review()){
+                const auto &x=q.unborn_unstage_review();if(x.has_review()){const auto &v=x.review();if(v.has_selection()&&sameTree(v.selection().tree_id())&&x.index_present()&&x.empty_base()&&v.head_oid().empty()&&validBornOid(v.old_index_oid())&&v.old_index_oid()!=v.candidate_oid()&&v.plan_id().size()==32&&v.private_index_verified()&&v.raw_only()&&v.source_candidate_exists()!=v.new_blob_required()&&validBornOid(v.candidate_oid())&&v.selected_edits()>0&&x.result_lines()>0&&x.result_lines()==v.unselected_edits()&&x.result_lines()==static_cast<unsigned>(x.candidate_rows_size()))r->state=Completed;}
+            }break;
+        case R::kUnbornSharedRuleReview:
+            if(q.has_unborn_shared_rule_review()){const auto &v=q.unborn_shared_rule_review();const auto &x=v.query();if(v.has_query()&&sameTree(x.tree_id())&&!sameTipDigest.isEmpty()&&scope(x.SerializeAsString())==sameTipDigest&&x.explicitly_read_shared_rule()&&x.explicitly_review_new_blob()&&v.actual_rule_verified()&&v.private_match_verified()&&v.shared_file_not_ignored()&&!v.execution_allowed()&&v.exact_rule()=="/"+x.literal_path()+"\n"&&v.has_verified_selection()&&v.verified_selection().has_selection()&&v.verified_selection().selection().has_selection()&&v.verified_selection().selection().selection().path_key()==".gitignore"&&v.verified_selection().selection().selection().tree_id()==x.tree_id()&&v.verified_selection().selection().selection().staged_snapshot_id()==x.staged_snapshot_id()&&v.has_candidate()&&v.candidate().has_review()&&v.candidate().review().has_selection()&&v.candidate().review().selection().SerializeAsString()==v.verified_selection().selection().selection().SerializeAsString()&&v.candidate().review().plan_id().size()==32&&v.candidate().review().private_index_verified()&&v.candidate().review().selected_edits()==1&&v.candidate().review().unselected_edits()==0&&v.candidate().result_lines()==1&&validBornOid(v.candidate().review().candidate_oid()))r->state=Completed;}break;
         case R::kUnbornStagePreview:
             if(q.has_unborn_stage_preview()){
                 const auto &v=q.unborn_stage_preview();if(v.has_selection()&&sameTree(v.selection().tree_id())&&v.empty_base()&&v.raw_only()&&!v.execution_allowed()&&v.session_id()==q.request_id()&&v.total_rows()>0&&v.total_rows()==static_cast<unsigned>(v.lines_size()))r->state=Completed;
@@ -399,20 +427,23 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
             if(q.has_unborn_stage_review()){
                 const auto &x=q.unborn_stage_review();if(x.has_review()){const auto &v=x.review();if(v.has_selection()&&sameTree(v.selection().tree_id())&&x.empty_base()&&v.head_oid().empty()&&v.old_index_oid().empty()&&v.plan_id().size()==32&&v.private_index_verified()&&v.raw_only()&&v.source_candidate_exists()!=v.new_blob_required()&&validBornOid(v.candidate_oid())&&x.result_lines()==v.selected_edits()&&x.result_lines()==static_cast<unsigned>(x.candidate_rows_size()))r->state=Completed;}
             }break;
+        case R::kUnbornUnstageBackup:
         case R::kUnbornStageBackup:
         case R::kOrdinaryStagePublicationBackup:
-            if((r->action==R::kUnbornStageBackup&&q.has_unborn_stage_backup())||(r->action==R::kOrdinaryStagePublicationBackup&&q.has_ordinary_stage_publication_backup())){
-                const auto &v=r->action==R::kUnbornStageBackup?q.unborn_stage_backup():q.ordinary_stage_publication_backup();
+            if((r->action==R::kUnbornUnstageBackup&&q.has_unborn_unstage_backup())||(r->action==R::kUnbornStageBackup&&q.has_unborn_stage_backup())||(r->action==R::kOrdinaryStagePublicationBackup&&q.has_ordinary_stage_publication_backup())){
+                const auto &v=r->action==R::kUnbornUnstageBackup?q.unborn_unstage_backup():r->action==R::kUnbornStageBackup?q.unborn_stage_backup():q.ordinary_stage_publication_backup();
                 if(sameTree(v.tree_id())&&v.independently_verified()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)r->state=Completed;
             }break;
+        case R::kUnbornUnstageConfirm:
+        case R::kUnbornUnstageStatus:
         case R::kUnbornStageConfirm:
         case R::kUnbornStageStatus:
         case R::kOrdinaryStagePublicationConfirm:
         case R::kOrdinaryStagePublicationStatus:
-            if((r->action==R::kUnbornStageConfirm&&q.has_unborn_stage_confirm())||(r->action==R::kUnbornStageStatus&&q.has_unborn_stage_status())||
+            if((r->action==R::kUnbornUnstageConfirm&&q.has_unborn_unstage_confirm())||(r->action==R::kUnbornUnstageStatus&&q.has_unborn_unstage_status())||(r->action==R::kUnbornStageConfirm&&q.has_unborn_stage_confirm())||(r->action==R::kUnbornStageStatus&&q.has_unborn_stage_status())||
                (r->action==R::kOrdinaryStagePublicationConfirm&&q.has_ordinary_stage_publication_confirm())||
                (r->action==R::kOrdinaryStagePublicationStatus&&q.has_ordinary_stage_publication_status())){
-                const auto &v=r->action==R::kUnbornStageConfirm?q.unborn_stage_confirm():r->action==R::kUnbornStageStatus?q.unborn_stage_status():r->action==R::kOrdinaryStagePublicationConfirm?q.ordinary_stage_publication_confirm():q.ordinary_stage_publication_status();
+                const auto &v=r->action==R::kUnbornUnstageConfirm?q.unborn_unstage_confirm():r->action==R::kUnbornUnstageStatus?q.unborn_unstage_status():r->action==R::kUnbornStageConfirm?q.unborn_stage_confirm():r->action==R::kUnbornStageStatus?q.unborn_stage_status():r->action==R::kOrdinaryStagePublicationConfirm?q.ordinary_stage_publication_confirm():q.ordinary_stage_publication_status();
                 if(sameTree(v.tree_id())&&v.plan_id().size()==32){
                     if(v.phase()==gitdock::v1::ORDINARY_STAGE_PUBLICATION_PHASE_COMPLETED&&v.durable_backup_verified()&&v.readback_verified()&&v.working_file_retained()&&
                         (v.index_only()?(!v.new_blob_may_exist()&&!v.new_blob_verified()):(v.new_blob_may_exist()&&v.new_blob_verified()))&&
@@ -463,10 +494,12 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
                 if(v.has_query()&&sameTree(v.query().tree_id())&&v.complete()&&!v.write_allowed()&&v.current_head_oid()==v.query().expected_head_oid()&&
                     v.local_uncontained_count()==static_cast<unsigned>(v.commits_size())&&v.uncontained_observed_count()==uncovered)r->state=Completed;
             }break;
+        case R::kRebaseAbortDraftBackup:
+            if(q.has_rebase_abort_draft_backup()){const auto &v=q.rebase_abort_draft_backup();const auto &x=v.query();if(v.has_query()&&sameTree(x.tree_id())&&!sameTipDigest.isEmpty()&&scope(x.SerializeAsString())==sameTipDigest&&x.explicitly_create_backup()&&x.receipt_id().size()==32&&x.challenge().size()==32&&v.independently_verified()&&!v.publication_uncertain()&&v.source_unchanged()&&!v.write_allowed()&&v.backup_digest().size()==32&&v.receipt_digest().size()==32&&v.tracked_paths()<=64&&v.selected_untracked_paths()==unsigned(x.selected_untracked_paths_size())&&!v.backup_relative_path().empty()&&!v.receipt_relative_path().empty())r->state=Completed;}break;
         case R::kRebaseAbortCapture:
             if(q.has_rebase_abort_capture()){const auto &v=q.rebase_abort_capture();const auto &x=v.query();if(v.has_query()&&sameTree(x.tree_id())&&!sameTipDigest.isEmpty()&&scope(x.SerializeAsString())==sameTipDigest&&v.receipt_id().size()==32&&v.no_autostash_verified()&&v.original_tree_verified()&&v.raw_worktree_observed()&&!v.draft_backup_created()&&!v.write_allowed()&&validBornOid(v.original_oid())&&validBornOid(v.observed_detached_oid()))r->state=Completed;}break;
         case R::kRebaseAbortReview:
-            if(q.has_rebase_abort_review()){const auto &v=q.rebase_abort_review();const auto &x=v.query();if(v.has_query()&&sameTree(x.tree_id())&&!sameTipDigest.isEmpty()&&scope(x.SerializeAsString())==sameTipDigest&&x.receipt_id().size()==32&&v.status()=="aborted_observed"&&v.native_abort_verified()&&v.all_refs_unchanged()&&v.index_matches_original()&&v.tracked_worktree_matches_original()&&v.pre_untracked_retained()&&v.no_autostash_verified()&&!v.draft_backup_created()&&!v.write_allowed()&&validBornOid(v.original_oid())&&v.observed_restored_oid()==v.original_oid())r->state=Completed;}break;
+            if(q.has_rebase_abort_review()){const auto &v=q.rebase_abort_review();const auto &x=v.query();if(v.has_query()&&sameTree(x.tree_id())&&!sameTipDigest.isEmpty()&&scope(x.SerializeAsString())==sameTipDigest&&x.receipt_id().size()==32&&v.status()=="aborted_observed"&&v.native_abort_verified()&&v.all_refs_unchanged()&&v.index_matches_original()&&v.tracked_worktree_matches_original()&&v.pre_untracked_retained()&&v.no_autostash_verified()&&(v.draft_backup_created()?v.draft_backup_digest().size()==32:v.draft_backup_digest().empty())&&!v.write_allowed()&&validBornOid(v.original_oid())&&v.observed_restored_oid()==v.original_oid())r->state=Completed;}break;
         case R::kRebaseCompletionCapture:
             if(q.has_rebase_completion_capture()){const auto &v=q.rebase_completion_capture();const auto &x=v.query();if(v.has_query()&&sameTree(x.tree_id())&&!sameTipDigest.isEmpty()&&scope(x.SerializeAsString())==sameTipDigest&&v.receipt_id().size()==32&&v.active_merge_backend()&&v.private_graph_verified()&&!v.write_allowed()&&validBornOid(v.original_oid())&&validBornOid(v.onto_oid())&&validBornOid(v.old_base_oid())&&validBornOid(v.observed_detached_oid()))r->state=Completed;}break;
         case R::kRebaseCompletionReview:
@@ -574,6 +607,26 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
                     else if(v.phase()==gitdock::v1::ORDINARY_UNSTAGE_PHASE_REFUSED)r->state=Failed;
                 }
             }break;
+        case R::kOrdinaryManualConflictReview:
+            if(q.has_ordinary_manual_conflict_review()){
+                const auto &v=q.ordinary_manual_conflict_review();gitdock::v1::OrdinaryManualConflictReviewQuery redacted;
+                redacted.set_tree_id(v.tree_id());redacted.set_snapshot_id(v.snapshot_id());redacted.set_path_key(v.path_key());for(const auto &oid:v.expected_stage_oids())redacted.add_expected_stage_oids(oid);redacted.set_draft_utf8_lf(v.sha256());redacted.set_explicitly_read_selected(true);
+                if(sameTree(v.tree_id())&&!conflictDigest.isEmpty()&&scope(redacted.SerializeAsString())==conflictDigest&&v.plan_id().size()==32&&v.live_exact()&&v.candidate_verified()&&v.new_blob_required()
+                    &&v.sha256().size()==32&&v.expected_stage_oids_size()==3&&validBornOid(v.candidate_oid())&&v.conflicts_before()>0&&v.conflicts_after()==v.conflicts_before()-1)r->state=Completed;
+            }break;
+        case R::kOrdinaryManualConflictBackup:
+            if(q.has_ordinary_manual_conflict_backup()){const auto &v=q.ordinary_manual_conflict_backup();if(sameTree(v.tree_id())&&!conflictDigest.isEmpty()&&scope(v.plan_id())==conflictDigest&&v.plan_id().size()==32&&v.receipt_digest().size()==32&&v.backup_digest().size()==32&&v.independently_verified())r->state=Completed;}break;
+        case R::kOrdinaryManualConflictConfirm:
+        case R::kOrdinaryManualConflictStatus:
+            if((r->action==R::kOrdinaryManualConflictConfirm&&q.has_ordinary_manual_conflict_confirm())||(r->action==R::kOrdinaryManualConflictStatus&&q.has_ordinary_manual_conflict_status())){
+                const auto &result=r->action==R::kOrdinaryManualConflictConfirm?q.ordinary_manual_conflict_confirm():q.ordinary_manual_conflict_status();
+                if(result.has_index_status()){const auto &v=result.index_status();
+                    if(sameTree(v.tree_id())&&!conflictDigest.isEmpty()&&scope(v.plan_id())==conflictDigest&&v.plan_id().size()==32&&!v.index_only()){
+                        if(v.phase()==gitdock::v1::ORDINARY_CONFLICT_INDEX_COMPLETED&&v.durable_backup_verified()&&v.readback_verified()&&v.working_file_retained()&&result.new_blob_verified()&&result.new_blob_may_exist()&&validBornOid(v.verified_candidate_oid()))r->state=Completed;
+                        else if(v.phase()==gitdock::v1::ORDINARY_CONFLICT_INDEX_REFUSED&&!result.new_blob_may_exist()&&!result.new_blob_verified()&&!v.readback_verified()&&!v.working_file_retained()&&v.verified_candidate_oid().empty())r->state=Failed;
+                    }
+                }
+            }break;
         case R::kOrdinaryConflictIndexReview:
             if(q.has_ordinary_conflict_index_review()){const auto &v=q.ordinary_conflict_index_review();if(v.has_query()&&sameTree(v.query().tree_id())&&!conflictDigest.isEmpty()&&scope(v.query().SerializeAsString())==conflictDigest&&v.query().explicitly_read_selected()&&v.plan_id().size()==32&&v.live_exact()&&v.candidate_verified()&&v.sha256().size()==32&&v.conflicts_before()>0&&v.conflicts_after()==v.conflicts_before()-1)r->state=Completed;}break;
         case R::kOrdinaryConflictIndexBackup:
@@ -658,16 +711,22 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
                 const auto &v=q.ordinary_first_plan();
                 if(sameTree(v.tree_id())&&v.independently_restored()&&v.source_unchanged()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)r->state=Completed;
             }break;
+        case R::kOrdinaryFirstFourPlan:
+            if(q.has_ordinary_first_four_plan()){
+                const auto &v=q.ordinary_first_four_plan();if(sameTree(v.tree_id())&&v.explicit_multi_scope()&&v.exact_fourth_verified()&&v.members_size()==3&&!v.kept_path().empty()&&(v.kept_mode()==0600||v.kept_mode()==0644)&&v.kept_bytes()<=65536&&v.independently_restored()&&v.source_unchanged()&&v.publication_authorized()&&validBornOid(v.candidate_oid())&&validBornOid(v.tree_oid())&&v.plan_id().size()==32&&v.receipt_digest().size()==32&&v.raw_index_digest().size()==32)r->state=Completed;
+            }break;
         case R::kOrdinaryFirstMultiPlan:
             if(q.has_ordinary_first_multi_plan()){
                 const auto &v=q.ordinary_first_multi_plan();
                 if(sameTree(v.tree_id())&&v.independently_restored()&&v.source_unchanged()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)r->state=Completed;
             }break;
+        case R::kOrdinaryFirstFourConfirm:
+        case R::kOrdinaryFirstFourRecover:
         case R::kOrdinaryFirstMultiConfirm:
         case R::kOrdinaryFirstMultiRecover:
-            if((r->action==R::kOrdinaryFirstMultiConfirm&&q.has_ordinary_first_multi_confirm())||
+            if((r->action==R::kOrdinaryFirstFourConfirm&&q.has_ordinary_first_four_confirm())||(r->action==R::kOrdinaryFirstFourRecover&&q.has_ordinary_first_four_recover())||(r->action==R::kOrdinaryFirstMultiConfirm&&q.has_ordinary_first_multi_confirm())||
                (r->action==R::kOrdinaryFirstMultiRecover&&q.has_ordinary_first_multi_recover())){
-                const auto &v=r->action==R::kOrdinaryFirstMultiConfirm?q.ordinary_first_multi_confirm():q.ordinary_first_multi_recover();
+                const auto &v=r->action==R::kOrdinaryFirstFourConfirm?q.ordinary_first_four_confirm():r->action==R::kOrdinaryFirstFourRecover?q.ordinary_first_four_recover():r->action==R::kOrdinaryFirstMultiConfirm?q.ordinary_first_multi_confirm():q.ordinary_first_multi_recover();
                 if(v.state()==gitdock::v1::FIRST_COMMIT_TASK_STATE_COMPLETED&&v.plan_id().size()==32&&
                    (v.verified_commit_oid().size()==40||v.verified_commit_oid().size()==64))r->state=Completed;
             }break;
@@ -719,11 +778,14 @@ QString TaskAudit::actionName(int n){
         case R::kMaintenanceRegistration:return tr("本仓库注册配置只读复核");case R::kOrdinaryBatchStatus:return tr("所选仓库原始状态独立核验");
         case R::kOrdinaryRebaseAction:return tr("实际变基现场私有继续 / 跳过复核");case R::kFlow10StashPreview:return tr("所选贮藏固定目标私有预演");case R::kFlow08Review:return tr("分离提交与分支占用复核");case R::kWorktreeOpen:return tr("打开关联工作树");case R::kLinkedStagePreview:return tr("关联工作树原始选行预览");case R::kLinkedStageGuard:return tr("关联工作树暂存请求（写入阻止核查）");case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");
         case R::kAdvancedLog:return tr("高级只读日志查询");
+        case R::kMigrationTargetReview:return tr("所选迁移目录只读核验");
         case R::kResetReadbackPrepare:return tr("既有外部结果前态核验");case R::kResetReadback:return tr("既有外部结果只读复核");
         case R::kDurableBackupExport:return tr("持久备份发布");case R::kDurableRestoreTarget:return tr("新目录恢复核验");
+        case R::kUnbornUnstagePreview:return tr("未出生索引逐行预览");case R::kUnbornUnstageReview:return tr("未出生取消暂存候选");case R::kUnbornUnstageBackup:return tr("未出生取消暂存持久备份");case R::kUnbornUnstageConfirm:return tr("未出生选行取消暂存确认");case R::kUnbornUnstageStatus:return tr("未出生选行取消暂存结果核验");
         case R::kUnbornStagePreview:return tr("未出生新文件逐行预览");case R::kUnbornStageReview:return tr("未出生精确选区候选");case R::kUnbornStageBackup:return tr("未出生选行持久备份");case R::kUnbornStageConfirm:return tr("未出生选行暂存确认");case R::kUnbornStageStatus:return tr("未出生选行暂存结果核验");
+        case R::kUnbornSharedRuleReview:return tr("未出生共享规则整份候选");
         case R::kOrdinaryStagePublicationBackup:return tr("选行暂存持久备份");case R::kOrdinaryStagePublicationConfirm:return tr("选行暂存确认");case R::kOrdinaryStagePublicationStatus:return tr("选行暂存结果复核");
-        case R::kRebaseAbortCapture:return tr("变基中止风险只读回执");case R::kRebaseAbortReview:return tr("外部变基中止终态只读核对");
+        case R::kRebaseAbortDraftBackup:return tr("实际变基草稿持久备份");case R::kRebaseAbortCapture:return tr("变基中止风险只读回执");case R::kRebaseAbortReview:return tr("外部变基中止终态只读核对");
         case R::kRebaseCompletionCapture:return tr("变基现场只读回执");case R::kRebaseCompletionReview:return tr("变基终态只读核对");
         case R::kOrdinaryIgnoreCreatePrepare:return tr("共享规则缺失备份与复核");case R::kOrdinaryIgnoreCreateConfirm:return tr("首次创建共享规则确认");
         case R::kOrdinarySameTipSwitchBackup:return tr("同尖端切换备份");case R::kOrdinarySameTipSwitchPrepare:return tr("同尖端切换复核");case R::kOrdinarySameTipSwitchConfirm:return tr("同尖端切换确认");
@@ -731,9 +793,11 @@ QString TaskAudit::actionName(int n){
         case R::kOrdinaryFileDeleteReview:return tr("跟踪文件删除私有预演");case R::kOrdinaryFileDeleteBackup:return tr("删除预演备份");case R::kOrdinaryFileDeleteRecheck:return tr("删除预演只读复核");case R::kOrdinaryFileDeleteCancel:return tr("取消删除预演");
         case R::kOrdinaryDeleteBackup:return tr("本地分支删除备份");case R::kOrdinaryDeletePrepare:return tr("本地分支删除复核");case R::kOrdinaryDeleteConfirm:return tr("本地分支删除确认");
         case R::kOrdinaryCleanBackup:return tr("清理范围持久备份");case R::kOrdinaryCleanCancel:return tr("取消清理并保留备份");
+        case R::kOrdinaryFirstFourPlan:return tr("严格四文件首次提交候选");case R::kOrdinaryFirstFourConfirm:return tr("严格四文件首次提交确认");case R::kOrdinaryFirstFourRecover:return tr("严格四文件首次提交核验");
         case R::kOrdinaryFirstMultiPlan:return tr("普通多文件首次提交候选");case R::kOrdinaryFirstMultiConfirm:return tr("普通多文件首次提交确认");case R::kOrdinaryFirstMultiRecover:return tr("普通多文件首次提交复核");
         case R::kOrdinaryRenameBackup:return tr("普通分支重命名备份");case R::kOrdinaryRenamePrepare:return tr("普通分支重命名复核");case R::kOrdinaryRenameConfirm:return tr("普通分支重命名确认");
         case R::kOrdinaryUnstageBackup:return tr("取消暂存持久备份");case R::kOrdinaryUnstageConfirm:return tr("取消暂存确认");case R::kOrdinaryUnstageStatus:return tr("取消暂存结果复核");
+        case R::kOrdinaryManualConflictReview:return tr("实际手工稿候选复核");case R::kOrdinaryManualConflictBackup:return tr("实际手工稿独立备份");case R::kOrdinaryManualConflictConfirm:return tr("实际手工稿新对象及索引发布");case R::kOrdinaryManualConflictStatus:return tr("实际手工稿终态复核");
         case R::kOrdinaryConflictIndexReview:return tr("实际冲突索引候选复核");case R::kOrdinaryConflictIndexBackup:return tr("实际冲突索引持久备份");case R::kOrdinaryConflictIndexConfirm:return tr("实际冲突索引解决");case R::kOrdinaryConflictIndexStatus:return tr("冲突索引终态复核");
         case R::kOrdinaryRestoreBackup:return tr("恢复缺失文件持久备份");case R::kOrdinaryRestoreConfirm:return tr("恢复缺失文件确认");case R::kOrdinaryRestoreStatus:return tr("缺失文件恢复结果复核");
         case R::kOrdinaryBranchPrepare:return tr("普通分支创建复核");case R::kOrdinaryBranchConfirm:return tr("普通分支创建确认");

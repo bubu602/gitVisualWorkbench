@@ -1,0 +1,251 @@
+# Explicit opt-in: unsigned production install identity only. Separate native
+# build and archive review / disposable visible UI runner; no product release.
+name: Windows unsigned candidate and external GD010 pilot
+on:
+  workflow_dispatch:
+    inputs:
+      run_external_pilot:
+        description: 'Attempt actual native installed GUI pilot on a separate disposable Windows desktop'
+        type: boolean
+        default: false
+      approved_disposable_desktop:
+        description: 'Operator attests fresh disposable VM/account; no personal files or existing GitDock'
+        type: boolean
+        default: false
+      approved_git_sha256:
+        description: 'Independently approved exact native Git SHA256 for GUI pilot (not launcher)'
+        type: string
+        required: false
+permissions:
+  contents: read
+jobs:
+  build-unsigned-candidate:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    outputs:
+      candidate: ${{ steps.bind.outputs.candidate }}
+      package_sha256: ${{ steps.bind.outputs.package_sha256 }}
+      manifest_sha256: ${{ steps.bind.outputs.manifest_sha256 }}
+      artifact_name: ${{ steps.bind.outputs.artifact_name }}
+      build_attempt: ${{ steps.bind.outputs.build_attempt }}
+    env:
+      EXPECTED_COMMIT: ${{ github.sha }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Exact repository object format
+        id: object_format
+        shell: pwsh
+        run: |
+          if ($env:EXPECTED_COMMIT -cnotmatch '^[0-9a-f]{40}$|^[0-9a-f]{64}$') { throw 'Invalid event commit' }
+          $format = if ($env:EXPECTED_COMMIT.Length -eq 40) { 'sha1' } else { 'sha256' }
+          "format=$format" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify native host and exact clean checkout
+        shell: pwsh
+        env:
+          EXPECTED_FORMAT: ${{ steps.object_format.outputs.format }}
+        run: |
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'Native x64 Windows runner required' }
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit.Trim() -cne $env:EXPECTED_COMMIT) { throw 'Wrong source candidate' }
+          $format = git rev-parse --show-object-format
+          if ($LASTEXITCODE -ne 0 -or $format.Trim() -cne $env:EXPECTED_FORMAT) { throw 'Wrong source object format' }
+          $changes = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Source checkout not clean' }
+          $ignored = @(git ls-files --others --ignored --exclude-standard)
+          if ($LASTEXITCODE -ne 0 -or $ignored.Count -ne 0) { throw 'Unexpected ignored source files' }
+      - name: Source-only artifact parser refusal tests
+        shell: pwsh
+        run: |
+          python -B tools/external-ui/test_windows_candidate_artifact.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: '1.101.0'
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          dir: ${{ runner.temp }}/gitdock-candidate-qt
+          cache: false
+      - name: Native release-only Windows dependencies outside source
+        timeout-minutes: 35
+        shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: clear
+        run: |
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $vcpkg -or -not (Test-Path "$vcpkg/vcpkg.exe" -PathType Leaf)) { throw 'Native vcpkg unavailable' }
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+          if (-not (Test-Path (Join-Path $nsis 'makensis.exe') -PathType Leaf)) { throw 'Native NSIS missing; use approved preprovisioned runner' }
+          $nsis >> $env:GITHUB_PATH
+          & "$vcpkg/vcpkg.exe" version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash -Algorithm SHA256 "$vcpkg/ports/protobuf/portfile.cmake"
+          & "$vcpkg/vcpkg.exe" install protobuf --triplet x64-windows-gitdock-release --host-triplet x64-windows-gitdock-release "--overlay-triplets=$env:GITHUB_WORKSPACE/cmake/triplets"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Configure exact native unsigned production identity (no preview hooks)
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-candidate-build'
+          if (Test-Path $build) { throw 'Build location must be new' }
+          $changes = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Source checkout not clean' }
+          $ignored = @(git ls-files --others --ignored --exclude-standard)
+          if ($LASTEXITCODE -ne 0 -or $ignored.Count -ne 0) { throw 'Unexpected ignored source files' }
+          cmake -S "$env:GITHUB_WORKSPACE" -B "$build" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-gitdock-release -DVCPKG_HOST_TRIPLET=x64-windows-gitdock-release "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE/cmake/triplets" -DCMAKE_CONFIGURATION_TYPES=Release -DBUILD_TESTING=OFF -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=OFF -DGITDOCK_ENABLE_PREVIEW_PACKAGING=OFF -DGITDOCK_ENABLE_FORMAL_CANDIDATE_PACKAGING=ON "-DGITDOCK_CANDIDATE_COMMIT=$env:EXPECTED_COMMIT"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cache = Get-Content (Join-Path $build 'CMakeCache.txt')
+          foreach ($expected in @('GITDOCK_ENABLE_ACCEPTANCE_SMOKE:BOOL=OFF','GITDOCK_ENABLE_PREVIEW_PACKAGING:BOOL=OFF','GITDOCK_ENABLE_FORMAL_CANDIDATE_PACKAGING:BOOL=ON',"GITDOCK_CANDIDATE_COMMIT:STRING=$env:EXPECTED_COMMIT")) {
+            if ($cache -cnotcontains $expected) { throw 'Unexpected candidate build flag' }
+          }
+      - name: Build and package actual unsigned Windows candidate
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-candidate-build'
+          $dist = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-candidate-dist'
+          if (Test-Path $dist) { throw 'Package location must be new' }
+          cmake --build "$build" --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cpack --config "$build/CPackConfig.cmake" -C Release -B "$dist"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Bind actual CPack payload, x64 PE, package SHA and manifest
+        id: bind
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual.Trim() -cne $env:EXPECTED_COMMIT) { throw 'Source candidate changed' }
+          $changes = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Source checkout changed' }
+          $ignored = @(git ls-files --others --ignored --exclude-standard)
+          if ($LASTEXITCODE -ne 0 -or $ignored.Count -ne 0) { throw 'Source checkout gained ignored files' }
+          $dist = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-candidate-dist'
+          python -B tools/external-ui/windows_candidate_artifact.py prepare --dist "$dist" --cpack-stage-parent "$dist/_CPack_Packages" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:GITHUB_RUN_ATTEMPT"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $record = Get-Content (Join-Path $dist 'candidate-artifact.json') -Raw | ConvertFrom-Json
+          $artifact = "GitDock-Windows-candidate-unsigned-$env:EXPECTED_COMMIT-$env:GITHUB_RUN_ATTEMPT"
+          "candidate=$($record.candidate)" >> $env:GITHUB_OUTPUT
+          "package_sha256=$($record.package_sha256)" >> $env:GITHUB_OUTPUT
+          "manifest_sha256=$($record.manifest_sha256)" >> $env:GITHUB_OUTPUT
+          "artifact_name=$artifact" >> $env:GITHUB_OUTPUT
+          "build_attempt=$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
+      - name: Upload unsigned production-identity artifact (not release)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.bind.outputs.artifact_name }}
+          path: |
+            ${{ runner.temp }}/gitdock-unsigned-candidate-dist/*.exe
+            ${{ runner.temp }}/gitdock-unsigned-candidate-dist/independent-payload.json
+            ${{ runner.temp }}/gitdock-unsigned-candidate-dist/candidate-artifact.json
+          if-no-files-found: error
+          retention-days: 14
+  independent-review-and-external-pilot:
+    needs: build-unsigned-candidate
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      EXPECTED_COMMIT: ${{ github.sha }}
+      BUILD_CANDIDATE: ${{ needs.build-unsigned-candidate.outputs.candidate }}
+      PACKAGE_SHA: ${{ needs.build-unsigned-candidate.outputs.package_sha256 }}
+      MANIFEST_SHA: ${{ needs.build-unsigned-candidate.outputs.manifest_sha256 }}
+      BUILD_ATTEMPT: ${{ needs.build-unsigned-candidate.outputs.build_attempt }}
+      APPROVED_GIT_SHA: ${{ inputs.approved_git_sha256 }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Exact independent source checkout object format
+        id: object_format
+        shell: pwsh
+        run: |
+          if ($env:EXPECTED_COMMIT -cnotmatch '^[0-9a-f]{40}$|^[0-9a-f]{64}$' -or $env:BUILD_CANDIDATE -cne $env:EXPECTED_COMMIT) { throw 'Invalid build candidate binding' }
+          if ($env:PACKAGE_SHA -cnotmatch '^[0-9a-f]{64}$' -or $env:MANIFEST_SHA -cnotmatch '^[0-9a-f]{64}$' -or $env:BUILD_ATTEMPT -notmatch '^[1-9][0-9]*$') { throw 'Missing exact build hashes' }
+          $format = if ($env:EXPECTED_COMMIT.Length -eq 40) { 'sha1' } else { 'sha256' }
+          "format=$format" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify exact independent reviewer checkout
+        shell: pwsh
+        env:
+          EXPECTED_FORMAT: ${{ steps.object_format.outputs.format }}
+        run: |
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'Native x64 Windows independent runner required' }
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual.Trim() -cne $env:EXPECTED_COMMIT) { throw 'Wrong independent source candidate' }
+          $format = git rev-parse --show-object-format
+          if ($LASTEXITCODE -ne 0 -or $format.Trim() -cne $env:EXPECTED_FORMAT) { throw 'Wrong independent source object format' }
+          $changes = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Independent source checkout not clean' }
+          $out = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-independent-observations'
+          if (Test-Path $out) { throw 'Diagnostic output location must be new' }
+          New-Item -ItemType Directory -Path $out | Out-Null
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build-unsigned-candidate.outputs.artifact_name }}
+          path: ${{ runner.temp }}/gitdock-unsigned-review-input
+      - name: Independent native NSIS archive and exact payload inspection
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-review-input'
+          $out = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-independent-observations'
+          python -B tools/external-ui/windows_candidate_artifact.py inspect --dist "$dist" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:BUILD_ATTEMPT" --package-sha256 "$env:PACKAGE_SHA" --manifest-sha256 "$env:MANIFEST_SHA" --report "$out/archive-inspection.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Explicit GUI pilot not requested
+        if: inputs.run_external_pilot == false
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-independent-observations'
+          python -B -c 'import json,os,pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"gitdock-unsigned-independent-observations"/"pilot-status.json"; f=p.open("x",encoding="utf-8"); json.dump({"candidate":os.environ["EXPECTED_COMMIT"],"pilot_observations_passed":False,"status":"not_requested","release_eligible":False,"signed_candidate_verified":False,"formal_case_verified":False},f); f.close()'
+      - name: Separate external native desktop pilot (explicit opt-in; never formal)
+        if: inputs.run_external_pilot
+        shell: pwsh
+        env:
+          APPROVED_DESKTOP: ${{ inputs.approved_disposable_desktop }}
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-review-input'
+          $out = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-independent-observations'
+          $approval = @()
+          if ($env:APPROVED_DESKTOP -eq 'true') { $approval += '--approved-disposable-desktop' }
+          if ($env:APPROVED_DESKTOP -ne 'true' -or $env:APPROVED_GIT_SHA -cnotmatch '^[0-9a-f]{64}$') {
+            python -B tools/external-ui/windows_candidate_artifact.py preflight --git-sha256 "$env:APPROVED_GIT_SHA" --report "$out/desktop-preflight.json" @approval
+            throw 'External GUI blocked: explicit disposable desktop and approved native Git SHA256 required.'
+          }
+          $venv = Join-Path $env:RUNNER_TEMP 'gitdock-external-ui-venv'
+          if (Test-Path $venv) { throw 'External driver environment must be new' }
+          py -3.12 -m venv "$venv"
+          if ($LASTEXITCODE -ne 0) { throw 'Python 3.12 unavailable for external desktop driver' }
+          $py = Join-Path $venv 'Scripts/python.exe'
+          & $py -m pip install --disable-pip-version-check -r tools/external-ui/requirements-windows.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -B tools/external-ui/test_windows_gd010.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $git = & $py -B tools/external-ui/windows_candidate_artifact.py preflight --git-sha256 "$env:APPROVED_GIT_SHA" --report "$out/desktop-preflight.json" @approval
+          if ($LASTEXITCODE -ne 0) { throw 'External GUI blocked: see desktop-preflight.json. No installer launch.' }
+          $git = "$git".Trim()
+          $context = Get-Content "$dist/candidate-artifact.json" -Raw | ConvertFrom-Json
+          $package = Join-Path $dist $context.package_name
+          & $py -B tools/external-ui/windows_gd010.py --disposable-vm --candidate "$env:EXPECTED_COMMIT" --package "$package" --manifest "$dist/independent-payload.json" --manifest-sha256 "$env:MANIFEST_SHA" --git "$git" --git-sha256 "$env:APPROVED_GIT_SHA" --output "$out/actual-ui"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify independent source checkout remains clean
+        if: always() && steps.object_format.outcome == 'success'
+        shell: pwsh
+        run: |
+          $changes = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Independent source checkout changed' }
+          $ignored = @(git ls-files --others --ignored --exclude-standard)
+          if ($LASTEXITCODE -ne 0 -or $ignored.Count -ne 0) { throw 'Independent checkout gained ignored files' }
+      - name: Preserve independent unsigned diagnostics even on native refusal
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-Windows-unsigned-independent-observations-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gitdock-unsigned-independent-observations/
+          if-no-files-found: warn
+          retention-days: 14

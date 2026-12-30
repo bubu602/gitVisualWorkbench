@@ -54,18 +54,20 @@ struct Member{file:String,identity:(u64,u64),mode:u32}
 #[derive(Clone)]
 struct OrdinarySource{
     root:PathBuf,identity:[(u64,u64);3],repository:Key,tree:Key,objects:Key,heads:Key,config:Key,format:ObjectFormat,
-    members:Vec<Member>,multi:bool,born:bool,index_identity:(u64,u64),index_mode:u32,mnt:u64,raw:Key
+    members:Vec<Member>,multi:bool,born:bool,extra:Option<Member>,index_identity:(u64,u64),index_mode:u32,mnt:u64,raw:Key
 }
 impl OrdinarySource{
     fn enroll(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,multi:bool,c:&Cancel)->Result<Self>{
-        Self::enroll_profile(repo,identity,names,multi,false,c)
+        Self::enroll_profile(repo,identity,names,multi,false,None,c)
     }
     fn enroll_born(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,c:&Cancel)->Result<Self>{
-        Self::enroll_profile(repo,identity,names,true,true,c)
+        Self::enroll_profile(repo,identity,names,true,true,None,c)
     }
-    fn enroll_profile(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,multi:bool,born:bool,c:&Cancel)->Result<Self>{
+    fn enroll_four(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,extra:String,c:&Cancel)->Result<Self>{Self::enroll_profile(repo,identity,names,true,false,Some(extra),c)}
+    fn enroll_profile(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,multi:bool,born:bool,extra_name:Option<String>,c:&Cancel)->Result<Self>{
         if repo.bare||repo.shallow||!repo.sequence.is_empty()||repo.head_ref!="refs/heads/main"||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||
             names.is_empty()||names.len()>(if multi{4}else{1})||names.iter().any(|v|!member_name(v,multi))||names.windows(2).any(|v|v[0]>=v[1]){return Err(od());}
+        if let Some(extra)=&extra_name{if !multi||born||names.len()!=3||!names.iter().any(|v|v==".gitignore")||!leaf(extra)||names.iter().any(|v|v.eq_ignore_ascii_case(extra))||names.iter().enumerate().any(|(i,v)|names[..i].iter().any(|w|w.eq_ignore_ascii_case(v))){return Err(od());}}
         if born{
             if repo.head_oid.is_empty()||repo.branches.len()!=1||repo.branches[0].name!="refs/heads/main"||repo.branches[0].oid!=repo.head_oid{return Err(od());}
         }else if !repo.head_oid.is_empty()||!repo.branches.is_empty(){return Err(od());}
@@ -80,10 +82,21 @@ impl OrdinarySource{
             if !md.is_file()||md.nlink()!=1{return Err(od());}
             members.push(Member{file,identity:(md.dev(),md.ino()),mode:md.mode()&0o7777});
         }
+        let extra=if let Some(file)=extra_name{let md=fs::symlink_metadata(root.join(&file)).map_err(|_|bad())?;if !md.is_file()||md.nlink()!=1{return Err(od());}Some(Member{file,identity:(md.dev(),md.ino()),mode:md.mode()&0o7777})}else{None};
         let ix=fs::symlink_metadata(g.join("index")).map_err(|_|bad())?;
         let source=Self{repository:dir_key(&g)?,tree:dir_key(&root)?,objects:dir_key(&g.join("objects"))?,heads:dir_key(&g.join("refs/heads"))?,
-            config:key(&cfg),format,members,multi,born,index_identity:(ix.dev(),ix.ino()),index_mode:ix.mode()&0o7777,mnt:mount(&root,true)?,raw:key(&regular(&g.join("index"),RAW_CAP)?),root,identity};
+            config:key(&cfg),format,members,multi,born,extra,index_identity:(ix.dev(),ix.ino()),index_mode:ix.mode()&0o7777,mnt:mount(&root,true)?,raw:key(&regular(&g.join("index"),RAW_CAP)?),root,identity};
         source.check(false,c)?;Ok(source)
+    }
+    // For the new four-root scope use anchored capability reads for every
+    // explicitly selected working member, including the retained extra. The
+    // leaf identity/mode must match enrollment; no path-follow fallback.
+    fn member_bytes(&self,m:&Member,c:&Cancel)->Result<Vec<u8>>{
+        if self.extra.is_none(){return regular(&self.root.join(&m.file),MAX_TEXT as u64);}
+        use crate::worktree_capture::{Reader,Body};
+        let g=self.root.join(".git");let reader=Reader::open(&self.root,&g,&g)?;reader.require_bound_identity(self.identity)?;
+        let observed=reader.capture(m.file.as_bytes(),c)?;reader.recheck(m.file.as_bytes(),&observed,c)?;
+        match observed.body{Body::Regular{bytes,identity,mode:Some(mode),..} if identity==m.identity&&mode==m.mode&&bytes.len()<=MAX_TEXT=>Ok(bytes),_=>Err(bad())}
     }
     fn check(&self,locks:bool,c:&Cancel)->Result<()>{self.check_profile(locks,false,c)}
     fn check_profile(&self,locks:bool,stash:bool,c:&Cancel)->Result<()>{
@@ -114,11 +127,12 @@ impl OrdinarySource{
         if !ix.is_file()||(ix.dev(),ix.ino())!=self.index_identity||ix.mode()&0o7777!=self.index_mode{return Err(bad());}
         if regular(&g.join("HEAD"),1024)?!=b"ref: refs/heads/main\n"||key(&regular(&g.join("config"),64*1024)?)!=self.config||key(&regular(&g.join("index"),RAW_CAP)?)!=self.raw{return Err(bad());}
         let paths=fs::read_dir(root).map_err(|_|bad())?.map(|e|e.map(|e|e.file_name())).collect::<std::io::Result<Vec<_>>>().map_err(|_|bad())?;
-        if paths.len()!=self.members.len()+1||!paths.iter().any(|p|p==".git")||self.members.iter().any(|m|!paths.iter().any(|p|p==m.file.as_str())){return Err(od());}
-        for member in &self.members{
+        if paths.len()!=self.members.len()+1+self.extra.is_some() as usize||!paths.iter().any(|p|p==".git")||self.members.iter().chain(self.extra.iter()).any(|m|!paths.iter().any(|p|p==m.file.as_str())){return Err(od());}
+        for member in self.members.iter().chain(self.extra.iter()){
+            let permitted_mode=if self.extra.is_some()&&member.file==".gitignore"{member.mode==0o600}else if self.extra.as_ref().is_some_and(|e|e.file==member.file){matches!(member.mode,0o600|0o644)}else{matches!(member.mode,0o644|0o755)};
             let f=root.join(&member.file);let md=fs::symlink_metadata(&f).map_err(|_|bad())?;
             if !md.is_file()||md.uid()!=unsafe{libc::geteuid()}||md.nlink()!=1||md.dev()!=rm.dev()||mount(&f,false)?!=self.mnt||(md.dev(),md.ino())!=member.identity||
-                md.mode()&0o7777!=member.mode||!matches!(member.mode,0o644|0o755){return Err(od());}
+                md.mode()&0o7777!=member.mode||!permitted_mode{return Err(od());}
         }
         Ok(())
     }
@@ -197,15 +211,32 @@ fn ordinary_observe_profile(n:&Native,s:&OrdinarySource,locks:bool,stash:bool,c:
     if parsed.len()!=s.members.len(){return Err(od());}
     let mut index=Vec::new();let mut worktree=Vec::new();let mut contents=BTreeMap::new();let mut live_bytes=Vec::new();
     for (e,member) in parsed.into_iter().zip(&s.members){
-        if e.file!=member.file||e.mode!=(0o100000|member.mode){return Err(od());}
+        let git_mode=if s.extra.is_some()&&member.file==".gitignore"&&member.mode==0o600{0o100644}else{0o100000|member.mode};
+        if e.file!=member.file||e.mode!=git_mode{return Err(od());}
         let data=n.run(&s.root,&["cat-file","blob",&e.oid],None,c)?;
-        let live=regular(&s.root.join(&member.file),MAX_TEXT as u64)?;
+        let live=s.member_bytes(member,c)?;
         if data.len()>MAX_TEXT||live.len()>MAX_TEXT||(!s.multi&&data!=live){return Err(od());}
+        if let Some(extra)=&s.extra{if member.file==".gitignore"&&(data!=format!("/{}\n",extra.file).as_bytes()||live!=data){return Err(od());}}
         index.push(IndexEntry{path_key:member.file.as_bytes().to_vec(),mode:e.mode,oid:e.oid.as_bytes().to_vec(),blob:Some(content(&data))});
         worktree.push(WorktreeEntry{path_key:member.file.as_bytes().to_vec(),kind:EntryKind::Regular as i32,mode:member.mode,content:Some(content(&live))});
         contents.insert(key(&data).0.to_vec(),data);contents.insert(key(&live).0.to_vec(),live.clone());live_bytes.push(live);
     }
+    let extra_bytes=if let Some(extra)=&s.extra{
+        let live=s.member_bytes(extra,c)?;
+        // An exact ignored, non-indexed fourth root file is included in the
+        // independently restored worktree catalog, never the commit tree.
+        worktree.push(WorktreeEntry{path_key:extra.file.as_bytes().to_vec(),kind:EntryKind::Regular as i32,mode:extra.mode,content:Some(content(&live))});
+        contents.insert(key(&live).0.to_vec(),live.clone());worktree.sort_by(|a,b|a.path_key.cmp(&b.path_key));Some(live)
+    }else{None};
     if n.run(&s.root,&["ls-files","--stage","-z"],None,c)?!=native_index_lines(&index)?{return Err(bad());}
+    if let Some(extra)=&s.extra{
+        // Pinned native check: exact literal shared rule accounts for the
+        // ignored fourth file. The complete index inventory above excludes it.
+        let mut input=extra.file.as_bytes().to_vec();input.push(0);
+        let actual=n.run(&s.root,&["-c","core.excludesFile=/dev/null","check-ignore","-v","-z","--no-index","--stdin"],Some(&input),c)?;
+        let expected=format!(".gitignore\0{}\0/{}\0{}\0",1,extra.file,extra.file);
+        if actual!=expected.as_bytes(){return Err(od());}
+    }
     let mut refs=n.run(&s.root,&["for-each-ref","--format=%(refname) %(objectname)"],None,c)?;
     let stash_oid=if stash{
         if !s.born{return Err(od());}
@@ -230,11 +261,13 @@ fn ordinary_observe_profile(n:&Native,s:&OrdinarySource,locks:bool,stash:bool,c:
     let catalog=Manifest{version:if head.is_empty(){UNBORN_VERSION}else{1},object_format:s.format as i32,platform:Platform::Unix as i32,
         head_oid:head.clone(),target_oid:head,head_ref:b"refs/heads/main".to_vec(),refs,index,worktree,..Default::default()};
     if regular(&g.join("index"),RAW_CAP)?!=raw{return Err(bad());}
-    for (member,live) in s.members.iter().zip(&live_bytes){if regular(&s.root.join(&member.file),MAX_TEXT as u64)?!=*live{return Err(bad());}}
+    for (member,live) in s.members.iter().zip(&live_bytes){if s.member_bytes(member,c)?!=*live{return Err(bad());}}
+    if let (Some(extra),Some(bytes))=(&s.extra,&extra_bytes){if s.member_bytes(extra,c)?!=*bytes{return Err(bad());}}
     s.check_profile(locks,stash,c)?;
     let mut safeguard=Vec::new();for k in [s.config,s.objects,s.heads]{safeguard.extend(k.0);}
     if s.multi{safeguard.extend(if s.born{b"born-v1".as_slice()}else{b"multi-v1".as_slice()});safeguard.push(s.members.len() as u8);for member in &s.members{safeguard.extend((member.file.len() as u16).to_be_bytes());safeguard.extend(member.file.as_bytes());safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());safeguard.extend(member.mode.to_be_bytes());}}
     else{let member=&s.members[0];safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());}
+    if let Some(extra)=&s.extra{safeguard.extend(b"four-root-v1\0");safeguard.extend((extra.file.len() as u16).to_be_bytes());safeguard.extend(extra.file.as_bytes());safeguard.extend(extra.identity.0.to_be_bytes());safeguard.extend(extra.identity.1.to_be_bytes());safeguard.extend(extra.mode.to_be_bytes());}
     safeguard.extend(s.mnt.to_be_bytes());safeguard.extend(s.index_identity.0.to_be_bytes());safeguard.extend(s.index_identity.1.to_be_bytes());safeguard.extend(s.index_mode.to_be_bytes());
     if let Some(logs)=&log_seal{
         let tip=std::str::from_utf8(&catalog.head_oid).map_err(|_|bad())?;
@@ -253,7 +286,7 @@ fn ordinary_observe_profile(n:&Native,s:&OrdinarySource,locks:bool,stash:bool,c:
     }
     Ok((Image{repository:s.repository,tree:s.tree,safeguards:seal,index_image:key(&raw),catalog,commit},contents,raw,stash_oid))
 }
-struct OrdinaryDestination<'a>{n:&'a Native,root:PathBuf,names:Vec<String>,multi:bool,fmt:ObjectFormat,c:Cancel}
+struct OrdinaryDestination<'a>{n:&'a Native,root:PathBuf,names:Vec<String>,multi:bool,extra:Option<String>,fmt:ObjectFormat,c:Cancel}
 impl UnbornRestoreTarget for OrdinaryDestination<'_>{
     fn identity(&self)->TxResult<(Key,Key)>{Ok((tx(dir_key(&self.root.join(".git")))?,tx(dir_key(&self.root))?))}
     fn add_index(&mut self,e:&IndexEntry,b:&[u8])->TxResult<()>{
@@ -265,7 +298,8 @@ impl UnbornRestoreTarget for OrdinaryDestination<'_>{
     }
     fn create_worktree(&mut self,e:&WorktreeEntry,b:Option<&[u8]>)->TxResult<()>{
         let file=std::str::from_utf8(&e.path_key).map_err(|_|Error::Unsupported)?;
-        if !self.names.iter().any(|v|v==file)||e.kind()!=EntryKind::Regular||!matches!(e.mode,0o644|0o755){return Err(Error::Unsupported);}
+        let allowed=if self.extra.as_deref()==Some(file){matches!(e.mode,0o600|0o644)}else if self.extra.is_some()&&file==".gitignore"{e.mode==0o600}else{self.names.iter().any(|v|v==file)&&matches!(e.mode,0o644|0o755)};
+        if !allowed||e.kind()!=EntryKind::Regular{return Err(Error::Unsupported);}
         let p=self.root.join(file);let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(e.mode).open(&p).map_err(|_|Error::Unverified)?;
         f.write_all(b.ok_or(Error::Invalid)?).and_then(|_|f.sync_all()).map_err(|_|Error::Unverified)?;
         fs::set_permissions(&p,fs::Permissions::from_mode(e.mode)).map_err(|_|Error::Unverified)?;Ok(())
@@ -274,7 +308,8 @@ impl UnbornRestoreTarget for OrdinaryDestination<'_>{
         let g=self.root.join(".git");let md=fs::symlink_metadata(&self.root).map_err(|_|Error::Unverified)?;let gm=fs::symlink_metadata(&g).map_err(|_|Error::Unverified)?;
         let repo=pb::Repository{root:self.root.to_string_lossy().into_owned(),git_dir:g.to_string_lossy().into_owned(),common_dir:g.to_string_lossy().into_owned(),
             tree_id:g.to_string_lossy().into_owned(),object_format:format_text(self.fmt).into(),head_ref:"refs/heads/main".into(),..Default::default()};
-        let s=tx(OrdinarySource::enroll(&repo,[(md.dev(),md.ino()),(gm.dev(),gm.ino()),(gm.dev(),gm.ino())],self.names.clone(),self.multi,&self.c))?;
+        let identity=[(md.dev(),md.ino()),(gm.dev(),gm.ino()),(gm.dev(),gm.ino())];
+        let s=tx(if let Some(extra)=self.extra{OrdinarySource::enroll_four(&repo,identity,self.names.clone(),extra,&self.c)}else{OrdinarySource::enroll(&repo,identity,self.names.clone(),self.multi,&self.c)})?;
         let (i,_,_)=tx(ordinary_observe(self.n,&s,false,&self.c))?;
         tx(self.n.run(&self.root,&["fsck","--full","--strict"],None,&self.c))?;
         Ok(UnbornImage{repository:i.repository,tree:i.tree,catalog:i.catalog})
@@ -289,23 +324,29 @@ fn write_new_sync(p:&Path,b:&[u8])->Result<()>{
     let mut f=fs::OpenOptions::new().create_new(true).write(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(p).map_err(|_|bad())?;
     f.write_all(b).and_then(|_|f.sync_all()).map_err(|_|bad())?;Ok(())
 }
-struct PlanInput{tree_id:String,names:Vec<String>,author_name:String,author_email:String,message:String,multi:bool}
+struct PlanInput{tree_id:String,names:Vec<String>,author_name:String,author_email:String,message:String,multi:bool,extra:Option<String>}
 impl OrdinaryFirstSession{
     pub async fn prepare(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{
         if !q.explicitly_review||!q.explicitly_private_backup{return Err(od());}
-        let input=PlanInput{tree_id:q.tree_id,names:selected_names(vec![q.path_key],false)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:false};
+        let input=PlanInput{tree_id:q.tree_id,names:selected_names(vec![q.path_key],false)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:false,extra:None};
         tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,input,generation,c)).await.map_err(|_|bad())?
     }
     pub async fn prepare_multi(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstMultiPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{
         if !q.explicitly_all_staged||!q.explicitly_private_backup||!q.explicitly_preserve_live{return Err(od());}
-        let input=PlanInput{tree_id:q.tree_id,names:selected_names(q.path_keys,true)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:true};
+        let input=PlanInput{tree_id:q.tree_id,names:selected_names(q.path_keys,true)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:true,extra:None};
+        tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,input,generation,c)).await.map_err(|_|bad())?
+    }
+    pub async fn prepare_four(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstFourPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{
+        if !q.explicitly_all_staged||!q.explicitly_private_backup||!q.explicitly_preserve_live||!q.explicitly_preserve_fourth{return Err(od());}
+        let extra=String::from_utf8(q.kept_path).map_err(|_|od())?;
+        let input=PlanInput{tree_id:q.tree_id,names:selected_names(q.path_keys,true)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:true,extra:Some(extra)};
         tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,input,generation,c)).await.map_err(|_|bad())?
     }
     fn prepare_sync(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:PlanInput,generation:u64,c:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{
         Native::check_pin()?;if generation==0||q.tree_id!=repo.tree_id{return Err(od());}
         crate::commit_review::validate_message(&q.message)?;
         let author=author(&q.author_name,&q.author_email)?;
-        let source=OrdinarySource::enroll(&repo,identity,q.names.clone(),q.multi,&c)?;
+        let source=if let Some(extra)=&q.extra{OrdinarySource::enroll_four(&repo,identity,q.names.clone(),extra.clone(),&c)?}else{OrdinarySource::enroll(&repo,identity,q.names.clone(),q.multi,&c)?};
         let parent=root_dir()?;let temp=tempfile::Builder::new().prefix(ORD_PREFIX).rand_bytes(16).permissions(fs::Permissions::from_mode(0o700)).tempdir_in(parent).map_err(|_|bad())?;
         let root=temp.path().canonicalize().map_err(|_|bad())?;private_dir(&root)?;
         if root.starts_with(&source.root)||source.root.starts_with(&root){return Err(od());}
@@ -343,7 +384,7 @@ impl OrdinaryFirstSession{
         let mut archive=Archive::open(store.read(backup,||*c.borrow()).map_err(|_|bad())?,||*c.borrow()).map_err(|e|map(e.into()))?;
         let restored=restore_unborn(&mut archive,report.manifest_digest,|f,_,_|{
             tx(n.init(&restore_path,f,&c))?;
-            Ok(OrdinaryDestination{n:&n,root:restore_path.clone(),names:q.names.clone(),multi:q.multi,fmt:f,c:c.clone()})
+            Ok(OrdinaryDestination{n:&n,root:restore_path.clone(),names:q.names.clone(),multi:q.multi,extra:q.extra.clone(),fmt:f,c:c.clone()})
         },||*c.borrow()).map_err(map)?;
         if line(n.run(&restore_path,&["write-tree"],None,&c)?)?!=tree{return Err(bad());}
         let prepared=review.verify(&before,&restored,&mut archive,||*c.borrow()).map_err(map)?;
@@ -353,7 +394,7 @@ impl OrdinaryFirstSession{
         // Durable registration binds only opaque identities and immutable
         // records, no absolute user repository paths. Recovery must reopen
         // the same physical repository through trusted ordinary Open.
-        let mut enrolled=if source.multi{b"GDOF\x03".to_vec()}else{b"GDOF\x02".to_vec()};for k in [dir_key(&root)?,source.repository,source.tree,source.objects,source.heads,source.config,source.raw,store.registration(),plan]{enrolled.extend(k.0);}
+        let mut enrolled=if source.extra.is_some(){b"GDOF\x04".to_vec()}else if source.multi{b"GDOF\x03".to_vec()}else{b"GDOF\x02".to_vec()};for k in [dir_key(&root)?,source.repository,source.tree,source.objects,source.heads,source.config,source.raw,store.registration(),plan]{enrolled.extend(k.0);}
         for r in [backup,stored,raw_record]{enrolled.extend(r.id.0);enrolled.extend(r.len.to_be_bytes());enrolled.extend(r.digest.0);}
         if source.multi{
             enrolled.push(source.members.len() as u8);
@@ -361,6 +402,7 @@ impl OrdinaryFirstSession{
         }else{
             let m=&source.members[0];enrolled.extend((m.file.len() as u16).to_be_bytes());enrolled.extend(m.file.as_bytes());enrolled.extend(m.identity.0.to_be_bytes());enrolled.extend(m.identity.1.to_be_bytes());enrolled.extend(m.mode.to_be_bytes());
         }
+        if let Some(m)=&source.extra{enrolled.extend((m.file.len() as u16).to_be_bytes());enrolled.extend(m.file.as_bytes());enrolled.extend(m.identity.0.to_be_bytes());enrolled.extend(m.identity.1.to_be_bytes());enrolled.extend(m.mode.to_be_bytes());}
         enrolled.extend(source.mnt.to_be_bytes());enrolled.extend(source.index_identity.0.to_be_bytes());enrolled.extend(source.index_identity.1.to_be_bytes());enrolled.extend(source.index_mode.to_be_bytes());
         write_new_sync(&root.join("enrollment"),&enrolled)?;
         let mut challenge=[0;32];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut challenge)).map_err(|_|bad())?;
@@ -369,14 +411,16 @@ impl OrdinaryFirstSession{
         fs::File::open(root.parent().ok_or_else(bad)?).and_then(|f|f.sync_all()).map_err(|_|bad())?;
         if temp.into_path()!=root{return Err(bad());}
         let members=if q.multi{
-            before.catalog.index.iter().zip(&before.catalog.worktree).map(|(i,w)|{
+            before.catalog.index.iter().map(|i|{let w=before.catalog.worktree.iter().find(|w|w.path_key==i.path_key).ok_or_else(bad)?;
                 let staged=i.blob.as_ref().ok_or_else(bad)?;let live=w.content.as_ref().ok_or_else(bad)?;
                 Ok(pb::OrdinaryFirstMember{path_key:i.path_key.clone(),staged_oid:String::from_utf8(i.oid.clone()).map_err(|_|bad())?,staged_bytes:staged.length,live_bytes:live.length,live_differs:staged.digest!=live.digest})
             }).collect::<Result<Vec<_>>>()?
         }else{Vec::new()};
         let p=pb::OrdinaryFirstPlan{tree_id:q.tree_id,vault_id:id.clone(),plan_id:plan.0.to_vec(),receipt_digest:stored.digest.0.to_vec(),challenge:challenge.to_vec(),
             candidate_oid:candidate,tree_oid:tree,author,message:q.message,path_key:if q.multi{Vec::new()}else{source.members[0].file.as_bytes().to_vec()},raw_index_digest:source.raw.0.to_vec(),
-            independently_restored:true,source_unchanged:true,publication_authorized:true,members,explicit_multi_scope:q.multi};
+            independently_restored:true,source_unchanged:true,publication_authorized:true,members,explicit_multi_scope:q.multi,
+            kept_path:source.extra.as_ref().map(|m|m.file.as_bytes().to_vec()).unwrap_or_default(),kept_mode:source.extra.as_ref().map(|m|m.mode).unwrap_or_default(),
+            kept_bytes:source.extra.as_ref().and_then(|m|before.catalog.worktree.iter().find(|w|w.path_key==m.file.as_bytes())).and_then(|w|w.content.as_ref()).map(|r|r.length).unwrap_or_default(),exact_fourth_verified:source.extra.is_some()};
         Ok((p,Self{id,n,source,stamp,pack,author_name:q.author_name,author_email:q.author_email,prepared:Some(prepared),receipt,store,ledger:Some(ledger),records:Records{backup,receipt:stored},raw_record,challenge,generation,task:None}))
     }
 }
@@ -435,16 +479,17 @@ fn ordinary_verified(receipt:&fc::Receipt,store:&Store,records:Records,raw:Recor
 }
 impl OrdinaryFirstSession{
     pub async fn confirm(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){
-        self.confirm_profile(repo,identity,q,generation,false,c).await
+        self.confirm_profile(repo,identity,q,generation,false,false,c).await
     }
     pub async fn confirm_multi(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){
-        self.confirm_profile(repo,identity,q,generation,true,c).await
+        self.confirm_profile(repo,identity,q,generation,true,false,c).await
     }
-    async fn confirm_profile(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,multi:bool,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){
-        tokio::task::spawn_blocking(move||{let mut s=self;let r=s.confirm_sync(repo,identity,q,generation,multi,c);(r,s)}).await.expect("ordinary first worker stopped; no replay")
+    pub async fn confirm_four(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){self.confirm_profile(repo,identity,q,generation,true,true,c).await}
+    async fn confirm_profile(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,multi:bool,four:bool,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){
+        tokio::task::spawn_blocking(move||{let mut s=self;let r=s.confirm_sync(repo,identity,q,generation,multi,four,c);(r,s)}).await.expect("ordinary first worker stopped; no replay")
     }
-    fn confirm_sync(&mut self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,multi:bool,c:Cancel)->Result<pb::OwnedFirstStatus>{
-        if multi!=self.source.multi||generation!=self.generation||q.tree_id!=repo.tree_id||identity!=self.source.identity||Path::new(&repo.root)!=self.source.root||
+    fn confirm_sync(&mut self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,multi:bool,four:bool,c:Cancel)->Result<pb::OwnedFirstStatus>{
+        if four!=self.source.extra.is_some()||multi!=self.source.multi||generation!=self.generation||q.tree_id!=repo.tree_id||identity!=self.source.identity||Path::new(&repo.root)!=self.source.root||
             Path::new(&repo.git_dir)!=self.source.root.join(".git")||q.vault_id!=self.id||q.plan_id!=self.receipt.plan_key().0||
             q.receipt_digest!=self.records.receipt.digest.0||q.challenge!=self.challenge||!q.explicitly_confirmed{return Err(od());}
         let mut ledger=self.ledger.take().ok_or_else(bad)?;
@@ -473,11 +518,12 @@ impl OrdinaryFirstSession{
         })();self.ledger=Some(ledger);result
     }
     pub async fn recover(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,c:Cancel)->Result<pb::OwnedFirstStatus>{
-        tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,false,c)).await.map_err(|_|bad())?
+        tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,false,false,c)).await.map_err(|_|bad())?
     }
     pub async fn recover_multi(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,c:Cancel)->Result<pb::OwnedFirstStatus>{
-        tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,true,c)).await.map_err(|_|bad())?
+        tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,true,false,c)).await.map_err(|_|bad())?
     }
+    pub async fn recover_four(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,c:Cancel)->Result<pb::OwnedFirstStatus>{tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,true,true,c)).await.map_err(|_|bad())?}
 }
 struct OrdinaryRecovered<'a>{n:&'a Native,s:&'a OrdinarySource,store:&'a Store,records:Records,raw:RecordSpec,c:Cancel}
 impl fc::RecoveryGuard for OrdinaryRecovered<'_>{
@@ -485,11 +531,11 @@ impl fc::RecoveryGuard for OrdinaryRecovered<'_>{
         r.recheck_backup(self.store.read(self.records.backup,||*self.c.borrow()).map_err(|_|Error::Unverified)?,||*self.c.borrow())}
     fn observe_after_stop(&self,_:Task)->TxResult<Image>{Ok(tx(ordinary_observe(self.n,self.s,false,&self.c))?.0)}
 }
-fn recover_ordinary(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,multi:bool,c:Cancel)->Result<pb::OwnedFirstStatus>{
+fn recover_ordinary(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,multi:bool,four:bool,c:Cancel)->Result<pb::OwnedFirstStatus>{
     Native::check_pin()?;if !name_valid(&q.vault_id)||q.tree_id!=repo.tree_id||repo.bare||repo.shallow||!repo.sequence.is_empty()||
         repo.head_ref!="refs/heads/main"||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||Path::new(&repo.git_dir)!=Path::new(&repo.root).join(".git"){return Err(od());}
     let root=root_dir()?.join(format!("{ORD_PREFIX}{}",q.vault_id));private_dir(&root)?;
-    let e=regular(&root.join("enrollment"),2048)?;let e=e.strip_prefix(if multi{b"GDOF\x03"}else{b"GDOF\x02"}).ok_or_else(bad)?;
+    let e=regular(&root.join("enrollment"),2048)?;let e=e.strip_prefix(if four{b"GDOF\x04"}else if multi{b"GDOF\x03"}else{b"GDOF\x02"}).ok_or_else(bad)?;
     if e.len()<9*32+3*72+2+48{return Err(bad());}
     let mut k=e[..9*32].chunks_exact(32);let mut get=||k.next().and_then(|b|b.try_into().ok()).map(Key).ok_or_else(bad);
     if get()?!=dir_key(&root)?{return Err(bad());}
@@ -501,7 +547,7 @@ fn recover_ordinary(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFir
     if backup.id!=plan||receipt.id!=plan||raw_record.digest!=raw{return Err(bad());}
     let data=&e[9*32+3*72..];
     let mut offset=0;let count=if multi{offset=1;*data.first().ok_or_else(bad)? as usize}else{1};
-    if count==0||count>(if multi{4}else{1}){return Err(bad());}
+    if count==0||(four&&count!=3)||count>(if multi{4}else{1}){return Err(bad());}
     let mut members:Vec<Member>=Vec::new();
     for _ in 0..count{
         let len=u16::from_be_bytes(data.get(offset..offset+2).ok_or_else(bad)?.try_into().map_err(|_|bad())?) as usize;offset+=2;
@@ -512,9 +558,15 @@ fn recover_ordinary(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFir
         let mode=u32::from_be_bytes(r[16..20].try_into().map_err(|_|bad())?);
         members.push(Member{file,identity,mode});
     }
+    let extra=if four{
+        let len=u16::from_be_bytes(data.get(offset..offset+2).ok_or_else(bad)?.try_into().map_err(|_|bad())?) as usize;offset+=2;
+        let file=String::from_utf8(data.get(offset..offset+len).ok_or_else(bad)?.to_vec()).map_err(|_|bad())?;offset+=len;
+        if !leaf(&file)||members.iter().any(|m|m.file.eq_ignore_ascii_case(&file))||!members.iter().any(|m|m.file==".gitignore")||members.iter().enumerate().any(|(i,m)|members[..i].iter().any(|w|w.file.eq_ignore_ascii_case(&m.file))){return Err(bad());}
+        let r=data.get(offset..offset+20).ok_or_else(bad)?;offset+=20;let identity=(u64::from_be_bytes(r[..8].try_into().map_err(|_|bad())?),u64::from_be_bytes(r[8..16].try_into().map_err(|_|bad())?));let mode=u32::from_be_bytes(r[16..20].try_into().map_err(|_|bad())?);Some(Member{file,identity,mode})
+    }else{None};
     let r=data.get(offset..).ok_or_else(bad)?;if r.len()!=28{return Err(bad());}
     let mnt=u64::from_be_bytes(r[..8].try_into().map_err(|_|bad())?);let index_identity=(u64::from_be_bytes(r[8..16].try_into().map_err(|_|bad())?),u64::from_be_bytes(r[16..24].try_into().map_err(|_|bad())?));let index_mode=u32::from_be_bytes(r[24..].try_into().map_err(|_|bad())?);
-    let s=OrdinarySource{root:PathBuf::from(repo.root),identity,repository,tree,objects,heads,config,format:format(&repo.object_format)?,members,multi,born:false,index_identity,index_mode,mnt,raw};
+    let s=OrdinarySource{root:PathBuf::from(repo.root),identity,repository,tree,objects,heads,config,format:format(&repo.object_format)?,members,multi,born:false,extra,index_identity,index_mode,mnt,raw};
     s.check(false,&c)?;let n=Native{exe:root.join("pinned-git"),home:root.join("home")};n.attest()?;
     let vault=root.join("vault");let store=Store::open(&vault,&[&s.root],reg).map_err(|_|bad())?;
     let mut ledger=Ledger::open_private(&vault.join("tasks.sqlite")).map_err(|_|bad())?;

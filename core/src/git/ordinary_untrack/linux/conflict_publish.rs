@@ -1,8 +1,11 @@
 //! Actual existing-stage resolution, index only, paused merge-backend rebase.
-//! No source file/object/ref write other than the exact expected-old index.
+//! Existing-stage index-only or separate manual external-prepared new-blob gate.
+//! No source workfile/ref write or automatic continuation.
 use super::*;
+use super::stage_publish::loose::{NewLoose,PublishedLoose};
 use crate::pb::{OrdinaryConflictIndexReviewQuery,OrdinaryConflictIndexReview,OrdinaryConflictIndexBackupQuery,OrdinaryConflictIndexBackup,
- OrdinaryConflictIndexConfirmQuery,OrdinaryConflictIndexStatusQuery,OrdinaryConflictIndexStatus,OrdinaryConflictIndexPhase as P};
+ OrdinaryConflictIndexConfirmQuery,OrdinaryConflictIndexStatusQuery,OrdinaryConflictIndexStatus,OrdinaryConflictIndexPhase as P,
+ OrdinaryManualConflictReviewQuery,OrdinaryManualConflictReview,OrdinaryManualConflictStatus};
 use std::{time::Instant,collections::BTreeMap};
 const TTL:Duration=Duration::from_secs(600);
 fn refuse()->Failure{failure(ErrorCode::Unsupported,"当前现场不支持；仅允许严格直接 merge 变基暂停、实际文件已完全等于所选原阶段的索引解决；未写入")}
@@ -36,12 +39,13 @@ fn read_state(source:&Source,c:&Cancel)->Result<(String,String,String,String,Key
     for(k,v)in files{d.update((k.len() as u64).to_be_bytes());d.update(k.as_bytes());d.update((v.len() as u64).to_be_bytes());d.update(v);}
     d.update(orig_head);d.update(rebase_head);Ok((branch,orig,onto,stopped,Key(d.finalize().into())))
 }
-fn structure(source:&Source,old:&str,allow:bool,c:&Cancel)->Result<Key>{
+fn structure(source:&Source,old:&str,allow:bool,delta:Option<&PublishedLoose>,c:&Cancel)->Result<Key>{
     let(root,g,dev,mnt)=source.ensure_open()?;let md=root.dir_metadata().map_err(|_|stale_conflict())?;
     let mut d=Sha256::new();d.update(b"gitdock/ordinary-conflict-index-structure");d.update(dev.to_be_bytes());d.update(mnt.to_be_bytes());
     for v in [md.dev(),md.ino(),md.mode() as u64,md.uid() as u64]{d.update(v.to_be_bytes());}
     let branch_lock=format!("refs/heads/{}.lock",source.branch);let mut count=0;let mut found=false;
-    source.walk(&g,"",dev,mnt,0,&mut count,&mut d,allow,&branch_lock,None,&mut found,c)?;
+    source.walk(&g,"",dev,mnt,0,&mut count,&mut d,allow,&branch_lock,delta,&mut found,c)?;
+    if found!=delta.is_some(){return Err(stale_conflict());}
     for name in ["commondir","worktrees","reftable","objects/info/alternates","objects/info/http-alternates","info/attributes","config.worktree","packed-refs","shallow","MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer","rebase-apply","modules","refs/replace","info/grafts","info/sparse-checkout","BISECT_LOG"]{require_absent(&g,name)?;}
     if !matches!(g.symlink_metadata("hooks"),Err(e)if e.kind()==ErrorKind::NotFound){
         if open_child(&g,Path::new("hooks"),dev,mnt)?.entries().map_err(|_|refuse())?.next().is_some(){return Err(refuse());}
@@ -103,26 +107,50 @@ fn index_stamp(source:&Source)->Result<[u64;10]>{
     let _=open_file(&g,Path::new("index"),&m,dev,mnt)?;Ok(stamp(&m))
 }
 fn marker_free(bytes:&[u8])->bool{bytes.contains(&0)||std::str::from_utf8(bytes).is_err()||!bytes.split(|b|*b==b'\n').any(|s|s.len()>=7&&matches!(s[0],b'<'|b'='|b'>'|b'|')&&s[..7].iter().all(|b|*b==s[0]))}
+fn manual_text(bytes:&[u8])->bool{
+    !bytes.is_empty()&&bytes.len()<=256*1024&&bytes.ends_with(b"\n")&&
+    std::str::from_utf8(bytes).is_ok_and(|t|!t.starts_with('\u{feff}')&&!t.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\t')||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')))&&
+    !bytes.split(|b|*b==b'\n').any(|row|{
+        let s=row.iter().skip_while(|b|b.is_ascii_whitespace()).copied().take(7).collect::<Vec<_>>();
+        s.len()==7&&matches!(s[0],b'<'|b'='|b'>'|b'|')&&s.iter().all(|b|*b==s[0])
+    })
+}
+struct ManualDraft{expected_stage_oids:Vec<String>,bytes:Vec<u8>}
 struct Selected{row:Row,bytes:Vec<u8>}
 pub(in crate::git) struct ConflictSession{scratch:tempfile::TempDir,native:Native,source:Source,original_branch:String,structure:Key,raw:Vec<u8>,old_index_stamp:[u64;10],rows:Vec<Row>,
     selected:Vec<Selected>,live:Vec<u8>,live_seal:ObservationSeal,live_mode:u32,attributes:AttributeAbsence,candidate:Vec<u8>,oid:String,plan:Key,started:Instant,
-    before:u32,after:u32,backup:Option<Backup>,attempt:Option<RecordSpec>,result:Option<RecordSpec>,attempted:bool,phase:P,verified:bool,message:String}
+    before:u32,after:u32,new_loose:Option<NewLoose>,published_loose:Option<PublishedLoose>,object_may_exist:bool,published_index_id:Option<Id>,backup:Option<Backup>,attempt:Option<RecordSpec>,result:Option<RecordSpec>,attempted:bool,phase:P,verified:bool,message:String}
 impl ConflictSession{
     pub(in crate::git) fn review(repo:Repository,identity:[Id;3],raw_head:String,exe:PathBuf,q:OrdinaryConflictIndexReviewQuery,c:Cancel)->Result<(OrdinaryConflictIndexReview,Self)>{
-        if !q.explicitly_read_selected||q.tree_id!=repo.tree_id||!matches!(q.selected_stage,2|3)||!raw_head.is_empty()||repo.shallow||repo.bare||repo.sequence!="rebase"||PIN.len()!=64{return Err(refuse());}
+        Self::review_with(repo,identity,raw_head,exe,q,None,c)
+    }
+    pub(in crate::git) fn review_manual(repo:Repository,identity:[Id;3],raw_head:String,exe:PathBuf,q:OrdinaryManualConflictReviewQuery,c:Cancel)->Result<(OrdinaryManualConflictReview,Self)>{
+        if !q.explicitly_read_selected||!manual_text(&q.draft_utf8_lf)||q.expected_stage_oids.len()!=3{return Err(invalid_conflict());}
+        let base=OrdinaryConflictIndexReviewQuery{tree_id:q.tree_id.clone(),snapshot_id:q.snapshot_id.clone(),path_key:q.path_key.clone(),selected_stage:0,expected_oid:String::new(),explicitly_read_selected:true};
+        let (v,s)=Self::review_with(repo,identity,raw_head,exe,base,Some(ManualDraft{expected_stage_oids:q.expected_stage_oids.clone(),bytes:q.draft_utf8_lf}),c)?;
+        Ok((OrdinaryManualConflictReview{tree_id:q.tree_id,snapshot_id:q.snapshot_id,path_key:q.path_key,expected_stage_oids:q.expected_stage_oids,
+            plan_id:v.plan_id,display_path:v.display_path,head_oid:v.head_oid,mode:v.mode,bytes:v.bytes,sha256:v.sha256,conflicts_before:v.conflicts_before,
+            conflicts_after:v.conflicts_after,live_exact:v.live_exact,candidate_verified:v.candidate_verified,candidate_oid:s.oid.clone(),new_blob_required:true},s))
+    }
+    pub(in crate::git) fn is_manual(&self)->bool{self.new_loose.is_some()}
+    fn review_with(repo:Repository,identity:[Id;3],raw_head:String,exe:PathBuf,q:OrdinaryConflictIndexReviewQuery,manual:Option<ManualDraft>,c:Cancel)->Result<(OrdinaryConflictIndexReview,Self)>{
+        if !q.explicitly_read_selected||q.tree_id!=repo.tree_id||(!matches!(q.selected_stage,2|3)&&manual.is_none())||!raw_head.is_empty()||repo.shallow||repo.bare||repo.sequence!="rebase"||PIN.len()!=64{return Err(refuse());}
         backup_manifest::validate_path(&q.path_key,Platform::Unix).map_err(|_|refuse())?;
         let path_str=std::str::from_utf8(&q.path_key).map_err(|_|refuse())?.to_string();if path_str.len()>512||path_str.chars().any(char::is_control)||path_str.split('/').count()>16{return Err(refuse());}
         let oid_len=match repo.object_format.as_str(){"sha1"=>40,"sha256"=>64,_=>return Err(refuse())};
-        if !is_oid(&repo.head_oid,oid_len)||!is_oid(&q.expected_oid,oid_len)||!is_oid(&q.snapshot_id,64){return Err(invalid_conflict());}
+        if !is_oid(&repo.head_oid,oid_len)||manual.is_none()&&!is_oid(&q.expected_oid,oid_len)||!is_oid(&q.snapshot_id,64){return Err(invalid_conflict());}
         let mut source=Source{repo:repo.clone(),identity,branch:String::new(),head:repo.head_oid.clone(),path:q.path_key.clone(),path_str,format:repo.object_format.clone(),oid_len};
         let(branch,original_branch,onto,stopped,_)=read_state(&source,&c)?;source.branch=branch;
-        let structure=structure(&source,&original_branch,false,&c)?;let old_index_stamp=index_stamp(&source)?;let raw=source.raw_index()?;
+        let structure=structure(&source,&original_branch,false,None,&c)?;let old_index_stamp=index_stamp(&source)?;let raw=source.raw_index()?;
         if index_stamp(&source)?!=old_index_stamp||hex(&h(&raw).0)!=q.snapshot_id{return Err(stale_conflict());}
         let rows=parse(&raw,oid_len)?;
         let stages=rows.iter().filter(|r|r.path==source.path).collect::<Vec<_>>();
         if stages.is_empty()||stages.iter().any(|r|r.stage==0){return Err(stale_conflict());}
-        let chosen=stages.iter().find(|r|r.stage==q.selected_stage as u16&&r.oid==q.expected_oid).ok_or_else(stale_conflict)?;
-        let candidate_mode=chosen.mode;let mode=candidate_mode&0o777;let oid=chosen.oid.clone();
+        let candidate_mode=if let Some(draft)=&manual{
+            if stages.len()!=3||stages.iter().enumerate().any(|(i,r)|r.stage!=i as u16+1||r.oid!=draft.expected_stage_oids[i]||r.mode!=stages[0].mode){return Err(stale_conflict());}
+            stages[0].mode
+        }else{stages.iter().find(|r|r.stage==q.selected_stage as u16&&r.oid==q.expected_oid).ok_or_else(stale_conflict)?.mode};
+        let mode=candidate_mode&0o777;
         let temp=std::env::temp_dir().canonicalize().map_err(|_|refuse())?;if temp.starts_with(source.root()){return Err(refuse());}
         let mut b=tempfile::Builder::new();b.prefix("gitdock-conflict-index-").rand_bytes(16).permissions(fs::Permissions::from_mode(0o700));
         let scratch=b.tempdir_in(&temp).map_err(|_|failed())?;private_dir(scratch.path())?;
@@ -147,8 +175,16 @@ impl ConflictSession{
         let attrs=AttributeAbsence::capture(source.root(),&source.git(),&source.git(),&source.path,&c)?;
         Session::verify_no_attrs(&native,&dir,&source,&attrs,&c)?;
         let (live,live_seal,live_mode)=source.live(&attrs,&c)?;
-        let data=selected.iter().find(|r|r.row.stage==q.selected_stage as u16).ok_or_else(stale_conflict)?;
-        if live!=data.bytes||live_mode!=mode||!marker_free(&live){return Err(failure(ErrorCode::InvalidRequest,"实际工作文件必须已在外部完成并与所选原阶段的整份字节和模式精确一致；不能直接暂存冲突标记或覆盖文件"));}
+        let (oid,new_loose)=if let Some(draft)=manual{
+            if live!=draft.bytes||live_mode!=mode||!manual_text(&live)||selected.iter().any(|s|s.bytes==live){return Err(failure(ErrorCode::InvalidRequest,"实际工作文件必须已在外部准备并与明确的 UTF-8 LF 手工稿完全一致；仅限新的无冲突标记文本对象"));}
+            let oid=line(&native.run(&dir,&["hash-object","--no-filters","--stdin"],Some(&live),&c)?)?;
+            let new=NewLoose::prepare(&native,&source,&dir,scratch.path(),&oid,&live,&c)?;
+            (oid,Some(new))
+        }else{
+            let data=selected.iter().find(|r|r.row.stage==q.selected_stage as u16).ok_or_else(stale_conflict)?;
+            if live!=data.bytes||live_mode!=mode||!marker_free(&live){return Err(failure(ErrorCode::InvalidRequest,"实际工作文件必须已在外部完成并与所选原阶段的整份字节和模式精确一致；不能直接暂存冲突标记或覆盖文件"));}
+            (data.row.oid.clone(),None)
+        };
         let mut input=format!("0 {}\t","0".repeat(oid_len)).into_bytes();input.extend(&source.path);input.push(0);
         input.extend(format!("{:06o} {oid}\t",candidate_mode).as_bytes());input.extend(&source.path);input.push(0);
         native.run(&dir,&["update-index","-z","--index-info"],Some(&input),&c)?;
@@ -159,9 +195,10 @@ impl ConflictSession{
             r.stages.len()!=selected.len()||r.stages.iter().zip(&selected).any(|(s,v)|s.stage!=v.row.stage as u32||s.oid!=v.row.oid||s.mode!=v.row.mode)){return Err(stale_conflict());}
         let before=conflict_count(&rows);let after=conflict_count(&after_rows);
         let stamp_bytes=old_index_stamp.iter().flat_map(|n|n.to_be_bytes()).collect::<Vec<_>>();
-        let plan=ck(b"plan",&[scratch.path().as_os_str().as_encoded_bytes(),&structure.0,&h(&raw).0,&stamp_bytes,&h(&candidate).0,&h(&live).0,&source.path,oid.as_bytes()]);
+        let loose_identity=new_loose.as_ref().map(NewLoose::identity_bytes).unwrap_or_default();
+        let plan=ck(b"plan",&[scratch.path().as_os_str().as_encoded_bytes(),&structure.0,&h(&raw).0,&stamp_bytes,&h(&candidate).0,&h(&live).0,&source.path,oid.as_bytes(),&loose_identity]);
         let session=Self{scratch,native,source,original_branch,structure,raw,old_index_stamp,rows,selected,live,live_seal,live_mode,attributes:attrs,candidate,oid,plan,started:Instant::now(),before,after,
-            backup:None,attempt:None,result:None,attempted:false,phase:P::OrdinaryConflictIndexReviewed,verified:false,message:"原阶段与工作文件已核验；尚未备份或授权写入。".into()};
+            new_loose,published_loose:None,object_may_exist:false,published_index_id:None,backup:None,attempt:None,result:None,attempted:false,phase:P::OrdinaryConflictIndexReviewed,verified:false,message:"原阶段与工作文件已核验；尚未备份或授权写入。".into()};
         session.verify_original(false,&c)?;
         let v=OrdinaryConflictIndexReview{query:Some(q),plan_id:session.plan.0.to_vec(),display_path:path_display(&session.source.path),head_oid:session.source.head.clone(),mode:session.live_mode,
             bytes:session.live.len() as u64,sha256:h(&session.live).0.to_vec(),conflicts_before:before,conflicts_after:after,live_exact:true,candidate_verified:true};
@@ -180,19 +217,25 @@ impl ConflictSession{
             let bytes=self.native.run(&dir,&["cat-file","blob",&stage.row.oid],None,c)?;
             if bytes!=stage.bytes||line(&self.native.run(&dir,&["hash-object","--no-filters","--stdin"],Some(&bytes),c)?)?!=stage.row.oid{return Err(stale_conflict());}
         }
+        if let Some(new)=&self.new_loose{
+            let candidate=self.native.run(&dir,&["cat-file","blob",&self.oid],None,c)?;
+            if candidate!=self.live||line(&self.native.run(&dir,&["hash-object","--no-filters","--stdin"],Some(&candidate),c)?)?!=self.oid{return Err(stale_conflict());}
+            if self.published_loose.is_some(){new.verify_source(&self.native,&self.live,c)?;}else{new.check_absent(&self.native,&self.source,&dir,c)?;}
+        }
         Ok(())
     }
     fn verify_original(&self,allow:bool,c:&Cancel)->Result<()>{
         self.native.attest()?;canceled_check(c)?;
-        if self.started.elapsed()>TTL||structure(&self.source,&self.original_branch,allow,c)?!=self.structure||index_stamp(&self.source)?!=self.old_index_stamp||self.source.raw_index()?!=self.raw{return Err(stale_conflict());}
+        if self.started.elapsed()>TTL||structure(&self.source,&self.original_branch,allow,self.published_loose.as_ref(),c)?!=self.structure||index_stamp(&self.source)?!=self.old_index_stamp||self.source.raw_index()?!=self.raw{return Err(stale_conflict());}
         self.verify_live(c)?;self.verify_private(c)?;
-        if structure(&self.source,&self.original_branch,allow,c)?!=self.structure||index_stamp(&self.source)?!=self.old_index_stamp||self.source.raw_index()?!=self.raw{return Err(stale_conflict());}Ok(())
+        if structure(&self.source,&self.original_branch,allow,self.published_loose.as_ref(),c)?!=self.structure||index_stamp(&self.source)?!=self.old_index_stamp||self.source.raw_index()?!=self.raw{return Err(stale_conflict());}Ok(())
     }
     fn backup_bytes(&self)->Vec<u8>{
         let mut b=b"GDCONFLICTIDX\x01".to_vec();
         for v in [&self.plan.0[..],&self.structure.0,&self.source.path,self.source.head.as_bytes(),self.oid.as_bytes(),&self.live_mode.to_be_bytes(),&self.raw,&self.live,&h(&self.candidate).0]{field(&mut b,v);}
         b.push(self.selected.len() as u8);
         for s in &self.selected{field(&mut b,&s.row.stage.to_be_bytes());field(&mut b,&s.row.mode.to_be_bytes());field(&mut b,s.row.oid.as_bytes());field(&mut b,&s.bytes);}
+        if let Some(new)=&self.new_loose{field(&mut b,&new.identity_bytes());}
         b
     }
     fn verify_backup(&self,bytes:&[u8],independent:bool,c:&Cancel)->Result<()>{
@@ -206,6 +249,7 @@ impl ConflictSession{
             if get(&mut b,2)?!=s.row.stage.to_be_bytes()||get(&mut b,4)?!=s.row.mode.to_be_bytes()||get(&mut b,64)?!=s.row.oid.as_bytes(){return Err(stale_conflict());}
             let data=get(&mut b,FILE_CAP)?;if data!=s.bytes{return Err(stale_conflict());}objects.push((&s.row.oid,data));
         }
+        if let Some(new)=&self.new_loose{if get(&mut b,512)?!=new.identity_bytes(){return Err(stale_conflict());}}
         if !b.is_empty(){return Err(stale_conflict());}
         if independent{
             let dir=self.scratch.path().join("backup-independent");self.native.init(&dir,&self.source.format,c)?;
@@ -218,6 +262,7 @@ impl ConflictSession{
             }
             let file=dir.join("selected-live");write_new(&file,live,self.live_mode)?;
             if private_read(&file,FILE_CAP)?!=live||line(&self.native.run(&dir,&["hash-object","--stdin"],Some(live),c)?)?!=self.oid{return Err(stale_conflict());}
+            if self.is_manual()&&(line(&self.native.run(&dir,&["hash-object","-w","--no-filters","--stdin"],Some(live),c)?)?!=self.oid||self.native.run(&dir,&["cat-file","blob",&self.oid],None,c)?!=live){return Err(stale_conflict());}
         }
         Ok(())
     }
@@ -233,6 +278,7 @@ impl ConflictSession{
         let mut challenge=[0;32];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut challenge)).map_err(|_|failed())?;
         let mut receipt_bytes=b"GDCONFLICTRECEIPT\x01".to_vec();
         for v in [&self.plan.0,&self.structure.0,&h(&self.raw).0,&h(&self.candidate).0,&backup.id.0,&backup.digest.0,&store.registration().0,&h(&challenge).0]{receipt_bytes.extend(v);}
+        if let Some(new)=&self.new_loose{field(&mut receipt_bytes,&new.identity_bytes());}
         let receipt=record_spec(Kind::Receipt,ck(b"receipt",&[&self.plan.0]),&receipt_bytes);put(&store,receipt,receipt_bytes.clone(),&c)?;
         if read_record(&store,receipt,&c)?!=receipt_bytes{return Err(stale_conflict());}
         self.verify_original(false,&c)?;self.phase=P::OrdinaryConflictIndexBackedUp;self.message="原始冲突索引、原阶段与实际工作文件已独立备份；尚未授权写入。".into();
@@ -245,7 +291,7 @@ impl ConflictSession{
         if read_record(&b.store,b.receipt,c)?!=b.receipt_bytes{return Err(stale_conflict());}
         self.verify_backup(&read_record(&b.store,b.backup,c)?,false,c)
     }
-    fn publish(&self,c:&Cancel)->Result<Publication>{
+    fn publish(&mut self,c:&Cancel)->Result<Publication>{
         self.verify_original(false,c)?;self.durable(c)?;
         let lease=tx(IndexLease::acquire(self.source.root()))?;
         let lock=fs::symlink_metadata(self.source.git().join("index.lock")).map_err(|_|stale_conflict())?;
@@ -253,14 +299,28 @@ impl ConflictSession{
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|failed())?;
         let pinned=rt.block_on(PreparedStage::pin_detached_rebase(self.source.root(),&self.native.exe,&self.source.branch,&self.source.head,&self.original_branch,&lease)).map_err(|_|stale_conflict())?;
         let check=(||{self.verify_original(true,c)?;self.durable(c)?;tx(pinned.verify())?;canceled_check(c)})();
-        if let Err(e)=check{rt.block_on(pinned.abort());return Err(e);}
-        let outcome=rt.block_on(pinned.publish(&self.candidate,h(&self.candidate).0));drop(lease);Ok(outcome)
+        if let Err(e)=check{
+            let released=rt.block_on(pinned.abort_verified());return if released{Err(e)}else{Ok(Publication::Unknown)};
+        }
+        if let Some(new)=&self.new_loose{
+            match new.publish(&self.native,&self.source,&self.scratch.path().join("candidate"),&self.live,&mut self.object_may_exist,c){
+                Ok(proof)=>self.published_loose=Some(proof),
+                Err(_)=>{let released=rt.block_on(pinned.abort_verified());return Ok(if self.object_may_exist||!released{Publication::Unknown}else{Publication::Rejected});}
+            }
+            let check=(||{self.verify_original(true,c)?;self.durable(c)?;tx(pinned.verify())?;canceled_check(c)})();
+            if check.is_err(){rt.block_on(pinned.abort_verified());return Ok(Publication::Unknown);}
+        }
+        let outcome=rt.block_on(pinned.publish(&self.candidate,h(&self.candidate).0));
+        if matches!(&outcome,Publication::Published)&&self.is_manual(){self.published_index_id=Some((lock.dev(),lock.ino()));}
+        drop(lease);Ok(if self.object_may_exist&&!matches!(&outcome,Publication::Published){Publication::Unknown}else{outcome})
     }
     fn verify_published(&self,c:&Cancel)->Result<()>{
         self.native.attest()?;
-        if structure(&self.source,&self.original_branch,false,c)?!=self.structure||self.source.raw_index()?!=self.candidate{return Err(stale_conflict());}
+        if structure(&self.source,&self.original_branch,false,self.published_loose.as_ref(),c)?!=self.structure||self.source.raw_index()?!=self.candidate{return Err(stale_conflict());}
+        if self.is_manual(){let stamp=index_stamp(&self.source)?;if self.published_index_id!=Some((stamp[0],stamp[1]))||self.published_loose.is_none(){return Err(stale_conflict());}}
         self.verify_live(c)?;self.verify_private(c)?;self.durable(c)?;
-        if structure(&self.source,&self.original_branch,false,c)?!=self.structure||self.source.raw_index()?!=self.candidate{return Err(stale_conflict());}Ok(())
+        if self.is_manual(){let stamp=index_stamp(&self.source)?;if self.published_index_id!=Some((stamp[0],stamp[1])){return Err(stale_conflict());}}
+        if structure(&self.source,&self.original_branch,false,self.published_loose.as_ref(),c)?!=self.structure||self.source.raw_index()?!=self.candidate{return Err(stale_conflict());}Ok(())
     }
     pub(in crate::git) fn confirm(&mut self,q:OrdinaryConflictIndexConfirmQuery,c:Cancel)->Result<OrdinaryConflictIndexStatus>{
         if q.tree_id!=self.source.repo.tree_id||q.plan_id!=self.plan.0||!q.explicitly_confirmed||!q.explicitly_recheck_selected||self.phase!=P::OrdinaryConflictIndexBackedUp||self.attempted{return Err(invalid_conflict());}
@@ -268,19 +328,25 @@ impl ConflictSession{
         if q.receipt_digest!=b.receipt.digest.0||q.challenge!=b.challenge{return Err(invalid_conflict());}
         self.attempted=true;self.phase=P::OrdinaryConflictIndexRefused;self.message="旧确认已消耗；不能自动重试。".into();
         self.durable(&c)?;self.verify_original(false,&c)?;
-        let mut bytes=b"GDCONFLICTATTEMPT\x01".to_vec();bytes.extend(self.plan.0);bytes.extend(h(&self.raw).0);bytes.extend(h(&self.candidate).0);
+        let mut bytes=b"GDCONFLICTATTEMPT\x01".to_vec();bytes.extend(self.plan.0);bytes.extend(h(&self.raw).0);bytes.extend(h(&self.candidate).0);if let Some(new)=&self.new_loose{field(&mut bytes,&new.identity_bytes());bytes.extend(b.receipt.digest.0);bytes.extend(h(&b.challenge).0);}
         let attempt=record_spec(Kind::Receipt,ck(b"attempt",&[&self.plan.0]),&bytes);put(&b.store,attempt,bytes.clone(),&c)?;
         if read_record(&b.store,attempt,&c)?!=bytes{return Err(stale_conflict());}self.attempt=Some(attempt);
         match self.publish(&c){
-            Ok(Publication::Published)if self.verify_published(&c).is_ok()=>{self.phase=P::OrdinaryConflictIndexCompleted;self.verified=true;self.message="实际索引所选冲突已解决并读回；工作文件、HEAD、变基现场和其他索引记录未改变。没有继续变基。".into();},
-            Ok(Publication::Published|Publication::Unknown)=>{self.phase=P::OrdinaryConflictIndexUnknown;self.message="发布后读回或状态未知；保留备份，不重试。".into();},
+            Ok(Publication::Published)if self.verify_published(&c).is_ok()=>{self.phase=P::OrdinaryConflictIndexCompleted;self.verified=true;self.message=if self.is_manual(){"手工稿新对象及实际索引已核验；工作文件、HEAD、变基现场和其他索引记录未改变。没有继续变基。".into()}else{"实际索引所选冲突已解决并读回；工作文件、HEAD、变基现场和其他索引记录未改变。没有继续变基。".into()};},
+            Ok(Publication::Published|Publication::Unknown)=>{self.phase=P::OrdinaryConflictIndexUnknown;self.message="发布后读回或状态未知；新对象可能已存在，保留备份，不清理或重试。".into();},
             _=>{self.phase=P::OrdinaryConflictIndexRefused;self.message="发布前核验拒绝；保留备份，不重试。".into();}
         }
         let b=self.backup.as_ref().ok_or_else(stale_conflict)?;let mut bytes=b"GDCONFLICTRESULT\x01".to_vec();bytes.extend(self.plan.0);bytes.push(self.phase as u8);bytes.extend(h(&self.candidate).0);
+        if self.is_manual(){bytes.push(self.object_may_exist as u8);bytes.push(self.published_loose.is_some() as u8);field(&mut bytes,self.oid.as_bytes());}
         let result=record_spec(Kind::Receipt,ck(b"result",&[&self.plan.0]),&bytes);
-        if put(&b.store,result,bytes.clone(),&c).and_then(|_|read_record(&b.store,result,&c)).ok()!=Some(bytes){self.phase=P::OrdinaryConflictIndexUnknown;self.verified=false;self.message="结果记录无法确认；禁止重试，需核对实际索引。".into();}
+        let (_sender,result_cancel)=tokio::sync::watch::channel(false);
+        if put(&b.store,result,bytes.clone(),&result_cancel).and_then(|_|read_record(&b.store,result,&result_cancel)).ok()!=Some(bytes){self.phase=P::OrdinaryConflictIndexUnknown;self.verified=false;self.message="结果记录无法确认；禁止重试，需核对实际索引。".into();}
         else{self.result=Some(result);}
         self.status(OrdinaryConflictIndexStatusQuery{tree_id:q.tree_id,plan_id:q.plan_id},c)
+    }
+    pub(in crate::git) fn manual_status(&self,v:OrdinaryConflictIndexStatus)->OrdinaryManualConflictStatus{
+        let verified=v.readback_verified&&self.published_loose.is_some()&&v.phase==P::OrdinaryConflictIndexCompleted as i32;
+        OrdinaryManualConflictStatus{index_status:Some(v),new_blob_may_exist:self.object_may_exist,new_blob_verified:verified}
     }
     pub(in crate::git) fn status(&self,q:OrdinaryConflictIndexStatusQuery,c:Cancel)->Result<OrdinaryConflictIndexStatus>{
         if q.tree_id!=self.source.repo.tree_id||q.plan_id!=self.plan.0{return Err(invalid_conflict());}
@@ -289,7 +355,7 @@ impl ConflictSession{
         let ok=self.verified&&durable&&receipts&&self.verify_published(&c).is_ok();
         let phase=if self.phase==P::OrdinaryConflictIndexCompleted&&!ok{P::OrdinaryConflictIndexUnknown}else{self.phase};
         Ok(OrdinaryConflictIndexStatus{tree_id:q.tree_id,plan_id:q.plan_id,phase:phase as i32,durable_backup_verified:durable,readback_verified:ok,working_file_retained:ok,
-            verified_candidate_oid:if ok{self.oid.clone()}else{String::new()},conflicts_after:if ok{self.after}else{self.before},index_only:true,
+            verified_candidate_oid:if ok{self.oid.clone()}else{String::new()},conflicts_after:if ok{self.after}else{self.before},index_only:!self.is_manual(),
             message:if phase!=self.phase{"原发布读回无法重新核实，禁止重试。".into()}else{self.message.clone()}})
     }
 }

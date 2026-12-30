@@ -93,3 +93,48 @@ exec "$DOCK_TEST_REAL_GIT" "$@"
     let Reply::AdvancedLog(v)=c.call(query(&repo.tree_id,203,&["log","--oneline","--max-count=3","--","f"]))else{panic!("new session")};
     assert_eq!(v.session_id,203);assert_eq!(v.exit_code,0);assert!(v.stdout_display.contains("base"));assert_eq!(before,snapshot(root));
 }
+
+// FLOW-12 partial composite: actual native fixed-log sessions on one selected
+// repository, separately observed output and re-opened staged status. The
+// typed native core never offers an interactive terminal or arbitrary shell.
+#[test]
+fn flow12_fixed_sessions_spaced_path_refusal_and_refreshed_staged_scope_both_formats(){
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::create_dir(dir.join("docs")).unwrap();
+        for (value,subject) in [(b"one".as_slice(),"flow12 one"),(b"two".as_slice(),"flow12 two"),(b"three".as_slice(),"flow12 three"),(b"four".as_slice(),"token=FLOW12_PRIVATE_CANARY")]{
+            std::fs::write(dir.join("docs/export plan.md"),value).unwrap();git(dir,&["add","--","docs/export plan.md"]);git(dir,&["commit","-qm",subject]);
+        }
+        let path_tip=oid(dir);
+        std::fs::write(dir.join("unrelated.txt"),b"unrelated").unwrap();git(dir,&["add","unrelated.txt"]);git(dir,&["commit","-qm","unrelated FLOW12 commit"]);
+        let head=oid(dir);assert_ne!(head,path_tip);
+        std::fs::write(dir.join("staged.txt"),b"staged FLOW12 fixture").unwrap();git(dir,&["add","staged.txt"]);
+        let staged_oid=String::from_utf8(git(dir,&["rev-parse",":staged.txt"])).unwrap().trim().to_owned();
+        std::fs::write(dir.join("docs/export plan.md"),b"unsaved live bytes").unwrap();
+        let original=snapshot(dir);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("source open")};
+        let path_args=["log","--oneline","--max-count=3","--","docs/export plan.md"];
+        let Reply::AdvancedLog(first)=c.call(query(&repo.tree_id,1201,&path_args))else{panic!("actual selected path log")};
+        assert_eq!((first.session_id,first.argument_count,first.stdout_lines),(1201,5,3));assert!(first.has_exit_code&&first.exit_code==0&&first.output_redacted&&first.stderr_display.is_empty());assert_eq!(first.resolved_oid,head);
+        // Independent real native invocation receives precisely one path arg.
+        let native=String::from_utf8(git(dir,&["--literal-pathspecs","log","--no-color","--no-decorate","--no-notes","--no-show-signature","--no-patch","--oneline","--max-count=3",&head,"--","docs/export plan.md"])).unwrap();
+        let actual=native.lines().collect::<Vec<_>>();let shown=first.stdout_display.lines().collect::<Vec<_>>();assert_eq!(actual.len(),3);assert_eq!(shown.len(),3);
+        assert!(actual[0].contains("FLOW12_PRIVATE_CANARY"));assert!(shown[0].starts_with(actual[0].split_once(' ').unwrap().0)&&shown[0].contains("[敏感内容已隐藏]"));assert_eq!(&shown[1..],&actual[1..]);
+        assert!(!first.stdout_display.contains("FLOW12_PRIVATE_CANARY")&&!first.stdout_display.contains("unrelated FLOW12")&&!first.stdout_display.contains("flow12 one"));
+        let saved=first.encode_to_vec();assert_unchanged(&original,dir);
+        let Reply::AdvancedLog(second)=c.call(query(&repo.tree_id,1202,&["log","--oneline","--max-count=3","--","missing path"]))else{panic!("independent empty native session")};
+        assert!(second.session_id==1202&&second.has_exit_code&&second.exit_code==0&&second.stdout_lines==0&&second.stdout_display.is_empty());assert_eq!(second.resolved_oid,head);assert_eq!(first.encode_to_vec(),saved);
+        let bad=["log","--oneline","--max-count=3","--pretty=format:%B","--","docs/export plan.md"];
+        assert!(matches!(c.call(query(&repo.tree_id,1203,&bad)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32&&f.message.contains("不会执行或转交 Shell")&&!f.message.contains("FLOW12_PRIVATE_CANARY")));
+        assert_unchanged(&original,dir);
+        // Native context switch invalidates the old tree's request. No output
+        // from an unrelated repository can be assigned to the prior session.
+        let other=workspace_fixture(fmt);git(other.path(),&["commit","--allow-empty","-qm","other repository"]);let other_before=snapshot(other.path());
+        let Reply::Repository(other_repo)=c.open(other.path(),true)else{panic!("other open")};assert_ne!(other_repo.tree_id,repo.tree_id);
+        assert!(matches!(c.call(query(&repo.tree_id,1204,&path_args)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_unchanged(&other_before,other.path());assert_unchanged(&original,dir);
+        let Reply::Repository(refreshed)=c.open(dir,true)else{panic!("source reopen")};assert_eq!(refreshed.tree_id,repo.tree_id);assert_eq!(refreshed.head_oid,head);
+        let Reply::Staged(staged)=c.call(Action::Staged(StagedQuery{tree_id:refreshed.tree_id.clone()}))else{panic!("fresh staged status")};
+        assert_eq!(staged.tree_id,refreshed.tree_id);assert!(!staged.snapshot_id.is_empty());assert_eq!(staged.files.len(),1);
+        assert_eq!(staged.files[0].path_key,b"staged.txt");assert_eq!(staged.files[0].new_oid,staged_oid);assert_eq!(first.encode_to_vec(),saved);
+        assert_unchanged(&original,dir);assert_unchanged(&other_before,other.path());c.close_cleanly();
+    }
+}

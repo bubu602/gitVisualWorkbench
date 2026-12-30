@@ -41,12 +41,12 @@ fn make_source_verifier(n:&Native,source:&Source,scratch:&Path,c:&Cancel)->Resul
     // private object library is deliberately not an alternate.
     Ok(root)
 }
-pub(super) struct NewLoose{
+pub(in crate::git::ordinary_untrack::linux) struct NewLoose{
     pub(super) oid:String,prefix:String,leaf:String,compressed:Vec<u8>,digest:Key,
     objects_id:Id,fanout_before:Option<Id>,verifier:PathBuf,
 }
 impl NewLoose{
-    pub(super) fn prepare(n:&Native,source:&Source,candidate_repo:&Path,scratch:&Path,oid:&str,bytes:&[u8],c:&Cancel)->Result<Self>{
+    pub(in crate::git::ordinary_untrack::linux) fn prepare(n:&Native,source:&Source,candidate_repo:&Path,scratch:&Path,oid:&str,bytes:&[u8],c:&Cancel)->Result<Self>{
         if !is_oid(oid,source.oid_len)||oid.bytes().all(|b|b==b'0'){return Err(denied());}
         let (prefix,leaf)=oid.split_at(2);let original=anchor(source,prefix,leaf)?;
         let verifier=make_source_verifier(n,source,scratch,c)?;source_missing(n,&verifier,oid,c)?;
@@ -59,7 +59,7 @@ impl NewLoose{
         let result=Self{oid:oid.into(),prefix:prefix.into(),leaf:leaf.into(),compressed,digest,objects_id:original.objects_id,fanout_before:original.fanout_id,verifier};
         result.check_absent(n,source,candidate_repo,c)?;Ok(result)
     }
-    pub(super) fn identity_bytes(&self)->Vec<u8>{
+    pub(in crate::git::ordinary_untrack::linux) fn identity_bytes(&self)->Vec<u8>{
         let mut out=b"GDSLOOSE\x01".to_vec();field(&mut out,self.oid.as_bytes());out.extend_from_slice(&self.digest.0);
         out.extend_from_slice(&(self.compressed.len() as u64).to_be_bytes());for v in [self.objects_id.0,self.objects_id.1]{out.extend_from_slice(&v.to_be_bytes());}
         if let Some(id)=self.fanout_before{out.push(1);for v in [id.0,id.1]{out.extend_from_slice(&v.to_be_bytes());}}else{out.push(0);}out
@@ -68,15 +68,15 @@ impl NewLoose{
         let bytes=private_read(&repo.join(".git/objects").join(&self.prefix).join(&self.leaf),LOOSE_CAP)?;
         if bytes!=self.compressed||h(&bytes)!=self.digest{return Err(stale());}Ok(())
     }
-    pub(super) fn check_absent(&self,n:&Native,source:&Source,repo:&Path,c:&Cancel)->Result<()>{
+    pub(in crate::git::ordinary_untrack::linux) fn check_absent(&self,n:&Native,source:&Source,repo:&Path,c:&Cancel)->Result<()>{
         self.check_private(repo)?;let now=anchor(source,&self.prefix,&self.leaf)?;
         if now.objects_id!=self.objects_id||now.fanout_id!=self.fanout_before{return Err(stale());}
         source_missing(n,&self.verifier,&self.oid,c)
     }
-    pub(super) fn verify_source(&self,n:&Native,bytes:&[u8],c:&Cancel)->Result<()>{source_blob(n,&self.verifier,&self.oid,bytes,c)}
+    pub(in crate::git::ordinary_untrack::linux) fn verify_source(&self,n:&Native,bytes:&[u8],c:&Cancel)->Result<()>{source_blob(n,&self.verifier,&self.oid,bytes,c)}
     // Caller has already persisted a one-shot attempt and holds index/ref
     // locks. changed is a conservative irreversible/unknown marker.
-    pub(super) fn publish(&self,n:&Native,source:&Source,repo:&Path,bytes:&[u8],changed:&mut bool,c:&Cancel)->Result<PublishedLoose>{
+    pub(in crate::git::ordinary_untrack::linux) fn publish(&self,n:&Native,source:&Source,repo:&Path,bytes:&[u8],changed:&mut bool,c:&Cancel)->Result<PublishedLoose>{
         self.check_absent(n,source,repo,c)?;
         let first=anchor(source,&self.prefix,&self.leaf)?;
         if first.objects_id!=self.objects_id||first.fanout_id!=self.fanout_before{return Err(stale());}

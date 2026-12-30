@@ -118,3 +118,262 @@ fn unborn_stage_cancel_after_actual_new_blob_preserves_unknown_and_absent_index(
     let after=snapshot(p);assert!(matches!(c.call(confirm(&b,true)),Reply::Failure(_)));assert_unchanged(&after,p);c.close_cleanly();
     }
 }
+
+// FLOW-01 boundary integration: same real ordinary repository for each leg.
+// The current strict profile cannot stage the dotfile and refuses a
+// fourth root member. This is intentionally NOT original complete flow
+// acceptance; the narrowed fixture now verifies 4 staged / 7 live and 21
+// additions, but cannot claim actual hook execution or full 4-candidate UX. The narrowed three-file
+// leg pre-stages only the shared rule using fixture Git, never a product fallback.
+#[test]
+fn unborn_stage_flow01_partial_real_chain_both_formats(){
+    use gitdock_core::pb::{self,OrdinaryIgnoreCreatePrepare,OrdinaryIgnoreCreateConfirm,OrdinaryUnstageLinesPreviewQuery};
+    use std::os::unix::fs::PermissionsExt;
+    if !pinned(){return;}
+    const README:&[u8]=b"# Fixture\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13\n14\n15\n";
+    const RULE:&[u8]=b"/local.properties\n";
+    const SECRET:&[u8]=b"unborn-fixture-only";
+    fn no_secret<M:Message>(m:&M){assert!(!m.encode_to_vec().windows(SECRET.len()).any(|w|w==SECRET));}
+    fn same_generation(c:&mut Client,generation:u64,action:Action)->Reply{
+        c.id+=1;let id=c.id;let bytes=Request{request_id:id,generation,action:Some(action)}.encode_to_vec();
+        let w=c.child.stdin.as_mut().unwrap();w.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();w.write_all(&bytes).unwrap();w.flush().unwrap();
+        let r=c.receive();assert_eq!((r.request_id,r.generation),(id,generation));r.result.unwrap()
+    }
+    fn staged(c:&mut Client,tree:&str)->pb::StagedList{
+        let r=c.call(Action::Staged(StagedQuery{tree_id:tree.into()}));let Reply::Staged(s)=r else{panic!("fresh staged summary {r:?}")};s
+    }
+    fn stage(c:&mut Client,staged:&pb::StagedList,path:&str,n:usize,total:usize,p:&Path,wanted:&[u8]){
+        let q=RawWorktreePrepareQuery{tree_id:staged.tree_id.clone(),staged_snapshot_id:staged.snapshot_id.clone(),path_key:path.as_bytes().to_vec()};
+        let r=c.call(Action::UnbornStagePreview(UnbornStagePreviewQuery{selection:Some(q.clone()),explicitly_read_new_file:true}));
+        let Reply::UnbornStagePreview(preview)=r else{panic!("actual staged preview {r:?}")};assert_eq!(preview.total_rows as usize,total);no_secret(&preview);
+        let selected=preview.lines.iter().take(n).map(|r|StageEdit{hunk:r.hunk,added:r.added,ordinal:r.ordinal}).collect();
+        let before=snapshot(p);let r=c.call(Action::UnbornStageReview(OrdinaryStagePublicationReviewQuery{selection:Some(OrdinaryStageBuildQuery{selection:Some(q),session_id:preview.session_id,total_rows:preview.total_rows,selected,confirm_private_candidate:true,confirm_masked_rows:path=="application.yml"}),explicitly_review_real_stage:true,explicitly_review_new_blob:true}));
+        let Reply::UnbornStageReview(v)=r else{panic!("actual staged review {r:?}")};assert_eq!(v.result_lines as usize,n);no_secret(&v);let v=v.review.unwrap();assert!(v.private_index_verified&&v.new_blob_required);assert_unchanged(&before,p);
+        let vault=TempDir::new().unwrap();let b=backup(c,&v,&vault);assert_unchanged(&before,p);no_secret(&b);
+        let Reply::UnbornStageConfirm(done)=c.call(confirm(&b,true))else{panic!("actual staging confirmation")};
+        assert_eq!(done.phase,Phase::Completed as i32,"{done:?}");assert!(done.new_blob_verified&&done.readback_verified&&done.working_file_retained&&done.durable_backup_verified);no_secret(&done);
+        assert_eq!(git(p,&["show",&format!(":{path}")]),wanted);assert!(!p.join(".git/refs/heads/main").exists());
+    }
+    for fmt in ["sha1","sha256"]{for fourth in [true,false]{
+        let (source,_,live)=fixture(fmt,false);let p=source.path();std::fs::write(p.join("README.md"),README).unwrap();
+        if fourth{std::fs::remove_file(p.join(".gitignore")).unwrap();std::fs::write(p.join("local.properties"),b"fixture local only\n").unwrap();}
+        else{std::fs::write(p.join(".gitignore"),RULE).unwrap();}
+        let cache=TempDir::new().unwrap();let(mut c,s)=open_workspace(p,cache.path());let tree=s.tree_id.clone();
+        if fourth{
+            // GD218 requires a physical source index. Establish it through
+            // the real selected README staging route, not native fixture add.
+            stage(&mut c,&s,"README.md",16,16,p,README);
+            let vault=TempDir::new().unwrap();std::fs::set_permissions(vault.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+            let before=snapshot(p);let r=c.call(Action::OrdinaryIgnoreCreatePrepare(OrdinaryIgnoreCreatePrepare{tree_id:tree.clone(),literal_path:"local.properties".into(),vault_path:vault.path().canonicalize().unwrap().to_str().unwrap().into(),explicitly_approve_vault:true,missing_shared_only:true}));
+            let Reply::OrdinaryIgnoreCreatePrepare(plan)=r else{panic!("actual shared rule review {r:?}")};assert_eq!(plan.exact_rule,"/local.properties\n");assert!(!plan.selected_tracked&&plan.independent_absence_restore&&plan.private_match_verified);assert_unchanged(&before,p);
+            let Reply::OrdinaryIgnoreCreateConfirm(done)=c.call(Action::OrdinaryIgnoreCreateConfirm(OrdinaryIgnoreCreateConfirm{tree_id:tree.clone(),plan_id:plan.plan_id,receipt_digest:plan.receipt_digest,challenge:plan.challenge,explicitly_confirmed:true,missing_shared_only:true}))else{panic!("actual shared rule creation")};
+            assert_eq!(done.status,"completed");assert!(done.real_match_verified&&done.only_shared_rule_added);assert_eq!(std::fs::read(p.join(".gitignore")).unwrap(),RULE);
+        }
+        let s=staged(&mut c,&tree);let before=snapshot(p);
+        assert!(matches!(c.call(Action::UnbornStagePreview(UnbornStagePreviewQuery{selection:Some(RawWorktreePrepareQuery{tree_id:tree.clone(),staged_snapshot_id:s.snapshot_id,path_key:b".gitignore".to_vec()}),explicitly_read_new_file:true})),Reply::Failure(_)));assert_unchanged(&before,p);
+        // Explicit disposable test-preparation boundary, not product action.
+        // The ordinary shared-rule writer only creates the file; it never stages it.
+        git(p,&["add","--",".gitignore"]);c.close_cleanly();let(mut c,s)=open_workspace(p,cache.path());let tree=s.tree_id.clone();
+        let s=if fourth{s}else{stage(&mut c,&s,"README.md",16,16,p,README);staged(&mut c,&tree)};
+        stage(&mut c,&s,"application.yml",5,7,p,FIRST5);
+        assert_eq!(std::fs::read(p.join("application.yml")).unwrap(),live);assert_eq!(git(p,&["ls-files","-z"]),b".gitignore\0README.md\0application.yml\0");
+        let before=snapshot(p);let r=c.call(Action::OrdinaryUnstageLinesPreview(OrdinaryUnstageLinesPreviewQuery{tree_id:tree.clone(),path_key:b"application.yml".to_vec(),explicitly_read_selected:true}));
+        assert!(matches!(r,Reply::Failure(_)),"unborn unstage must not fall back to a committed HEAD");assert_unchanged(&before,p);
+        // Explicit new unborn-only route removes exactly the fifth staged row.
+        let q=removal(&mut c,&tree);let Reply::UnbornUnstageReview(removal_plan)=c.call(Action::UnbornUnstageReview(q))else{panic!("flow actual selected removal")};assert_eq!(removal_plan.result_lines,4);let removal_vault=TempDir::new().unwrap();let receipt=removal_backup(&mut c,&removal_plan.review.unwrap(),&removal_vault);
+        let Reply::UnbornUnstageConfirm(removed)=c.call(removal_confirm(&receipt,true))else{panic!("flow actual removal confirm")};assert_eq!(removed.phase,Phase::Completed as i32);assert!(removed.new_blob_verified&&removed.working_file_retained&&removed.readback_verified);assert_eq!(git(p,&["show",":application.yml"]),FIRST4);assert_eq!(std::fs::read(p.join("application.yml")).unwrap(),live);
+        let before=snapshot(p);
+        let mut q=pb::OrdinaryFirstMultiPlanRequest{tree_id:tree.clone(),path_keys:vec![b".gitignore".to_vec(),b"README.md".to_vec(),b"application.yml".to_vec()],author_name:"Fixture Author".into(),author_email:"fixture@example.invalid".into(),message:"first rejected title".into(),explicitly_all_staged:true,explicitly_private_backup:true,explicitly_preserve_live:true};
+        let hook=p.join(".git/hooks/commit-msg");std::fs::create_dir(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook,b"#!/bin/sh\nprintf ran > HOOK_RAN\ntest \"$(cat \"$1\")\" != 'first rejected title'\n").unwrap();std::fs::set_permissions(&hook,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let guarded=snapshot(p);let r=c.call(Action::OrdinaryFirstMultiPlan(q.clone()));assert!(matches!(r,Reply::Failure(_)));assert_unchanged(&guarded,p);assert!(!p.join("HOOK_RAN").exists()&&!p.join(".git/refs/heads/main").exists());
+        // Fixture operator removes unsupported hook explicitly. It was not run,
+        // nor bypassed by the product. This is not corrected-hook execution.
+        std::fs::remove_file(&hook).unwrap();std::fs::remove_dir(hook.parent().unwrap()).unwrap();assert_unchanged(&before,p);
+        q.message="corrected fixture title".into();let plan_generation=c.id+1;let r=c.call(Action::OrdinaryFirstMultiPlan(q.clone()));
+        if fourth{assert!(matches!(r,Reply::Failure(_)));assert_unchanged(&before,p);assert_eq!(std::fs::read(p.join("local.properties")).unwrap(),b"fixture local only\n");c.close_cleanly();continue;}
+        let Reply::OrdinaryFirstMultiPlan(plan)=r else{panic!("narrowed actual multi plan {r:?}")};no_secret(&plan);assert!(plan.explicit_multi_scope&&plan.independently_restored&&plan.source_unchanged&&plan.publication_authorized);assert_eq!(plan.members.len(),3);assert_unchanged(&before,p);
+        let selected=plan.members.iter().find(|m|m.path_key==b"application.yml").unwrap();assert!(selected.live_differs);assert_eq!(selected.staged_bytes,FIRST4.len() as u64);assert_eq!(selected.live_bytes,live.len() as u64);
+        let raw=std::fs::read(p.join(".git/index")).unwrap();let confirm=pb::OrdinaryFirstConfirmRequest{tree_id:tree,vault_id:plan.vault_id.clone(),plan_id:plan.plan_id,receipt_digest:plan.receipt_digest,challenge:plan.challenge,explicitly_confirmed:true};
+        let r=same_generation(&mut c,plan_generation,Action::OrdinaryFirstMultiConfirm(confirm.clone()));let Reply::OrdinaryFirstMultiConfirm(done)=r else{panic!("narrowed actual multi confirm {r:?}")};
+        assert_eq!(done.state,pb::FirstCommitTaskState::Completed as i32,"{done:?}");assert_eq!(done.verified_commit_oid,plan.candidate_oid);no_secret(&done);
+        assert_eq!(git(p,&["rev-list","--count","HEAD"]),b"1\n");assert_eq!(git(p,&["show","HEAD:application.yml"]),FIRST4);assert_eq!(git(p,&["show","HEAD:README.md"]),README);assert_eq!(git(p,&["show","HEAD:.gitignore"]),RULE);
+        assert_eq!(git(p,&["ls-tree","--name-only","-z","HEAD"]),b".gitignore\0README.md\0application.yml\0");
+        assert_eq!(git(p,&["show","--numstat","--format=","HEAD"]),b"1\t0\t.gitignore\n16\t0\tREADME.md\n4\t0\tapplication.yml\n");assert_eq!(std::fs::read(p.join("application.yml")).unwrap(),live);assert_eq!(std::fs::read(p.join(".git/index")).unwrap(),raw);
+        assert_eq!(git(p,&["for-each-ref","--format=%(refname)"]),b"refs/heads/main\n");assert!(git(p,&["remote"]).is_empty());
+        let after=snapshot(p);let r=same_generation(&mut c,plan_generation,Action::OrdinaryFirstMultiConfirm(confirm));assert!(matches!(r,Reply::OrdinaryFirstMultiConfirm(v)if v.task_id==done.task_id));assert_unchanged(&after,p);
+        c.close_cleanly();let retained=Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-ordinary-first-{}",plan.vault_id));std::fs::remove_dir_all(retained).unwrap();
+    }}
+}
+
+// Actual unborn 5→4 from the application's own prior 7→5 publication.
+// No fixture object preload, no whole-file fallback, no source worktree edit.
+const FIRST4:&[u8]=b"export:\n  worker:\n    threads: 4\n    queue-size: 500\n";
+fn stage_five(c:&mut Client,s:&gitdock_core::pb::StagedList,vault:&TempDir){
+    let action=review(c,s,true);let Reply::UnbornStageReview(x)=c.call(action)else{panic!("prior stage review")};let b=backup(c,&x.review.unwrap(),vault);
+    let Reply::UnbornStageConfirm(done)=c.call(confirm(&b,true))else{panic!("prior stage publication")};assert_eq!(done.phase,Phase::Completed as i32);
+}
+fn removal(c:&mut Client,tree:&str)->OrdinaryStagePublicationReviewQuery{
+    let Reply::Staged(s)=c.call(Action::Staged(StagedQuery{tree_id:tree.into()}))else{panic!("fresh staging")};let q=query(&s);
+    let r=c.call(Action::UnbornUnstagePreview(gitdock_core::pb::UnbornUnstagePreviewQuery{selection:Some(q.clone()),explicitly_read_staged_and_live:true}));
+    let Reply::UnbornUnstagePreview(p)=r else{panic!("actual removal preview {r:?}")};assert_eq!(p.total_rows,5);assert!(p.index_present&&p.empty_base&&p.raw_only&&!p.execution_allowed);assert_eq!(p.lines[4].kind(),PreviewLineKind::PreviewMasked);assert!(p.lines[4].display_text.is_empty());
+    let row=&p.lines[4];let selected=vec![StageEdit{hunk:row.hunk,added:row.added,ordinal:row.ordinal}];
+    OrdinaryStagePublicationReviewQuery{selection:Some(OrdinaryStageBuildQuery{selection:Some(q),session_id:p.session_id,total_rows:p.total_rows,selected,confirm_private_candidate:true,confirm_masked_rows:true}),explicitly_review_real_stage:true,explicitly_review_new_blob:true}
+}
+fn removal_backup(c:&mut Client,v:&OrdinaryStagePublicationReview,vault:&TempDir)->OrdinaryStagePublicationBackup{
+    use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(vault.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+    let q=OrdinaryStagePublicationBackupQuery{tree_id:v.selection.as_ref().unwrap().tree_id.clone(),plan_id:v.plan_id.clone(),vault_directory:vault.path().canonicalize().unwrap().to_str().unwrap().into(),explicitly_create_backup:true,explicitly_recheck_selected:true};
+    assert!(matches!(c.call(Action::UnbornStageBackup(q.clone())),Reply::Failure(_)));let r=c.call(Action::UnbornUnstageBackup(q));let Reply::UnbornUnstageBackup(b)=r else{panic!("removal backup {r:?}")};assert!(b.independently_verified);b
+}
+fn removal_confirm(b:&OrdinaryStagePublicationBackup,new_blob:bool)->Action{
+    let Action::UnbornStageConfirm(q)=confirm(b,new_blob)else{unreachable!()};Action::UnbornUnstageConfirm(q)
+}
+#[test]
+fn unborn_stage_selected_unstage_exact_four_of_five_both_hashes(){
+    if !pinned(){return;}
+    for fmt in ["sha1","sha256"]{
+        let (source,old_oid,live)=fixture(fmt,true);let p=source.path();let cache=TempDir::new().unwrap();let(mut c,s)=open_workspace(p,cache.path());let tree=s.tree_id.clone();let stage_vault=TempDir::new().unwrap();stage_five(&mut c,&s,&stage_vault);
+        let expected=native_hash(p,FIRST4);let object=object_path(&expected);assert!(!p.join(&object).exists());let before=snapshot(p);
+        let mut q=removal(&mut c,&tree);q.selection.as_mut().unwrap().confirm_masked_rows=false;assert!(matches!(c.call(Action::UnbornUnstageReview(q)),Reply::Failure(_)));assert_unchanged(&before,p);
+        let q=removal(&mut c,&tree);assert!(matches!(c.call(Action::UnbornStageReview(q.clone())),Reply::Failure(_)));assert!(matches!(c.call(Action::UnbornUnstageReview(q)),Reply::Failure(_)));assert_unchanged(&before,p);
+        let q=removal(&mut c,&tree);let r=c.call(Action::UnbornUnstageReview(q));let Reply::UnbornUnstageReview(x)=r else{panic!("removal review {r:?}")};assert_eq!(x.result_lines,4);assert_eq!(x.other_index_records_verified,2);assert_eq!(x.candidate_rows.len(),4);
+        let v=x.review.unwrap();assert_eq!(v.old_index_oid,old_oid);assert_eq!(v.candidate_oid,expected);assert_eq!(v.selected_edits,1);assert_eq!(v.unselected_edits,4);assert!(v.head_oid.is_empty()&&v.private_index_verified&&v.new_blob_required);assert_unchanged(&before,p);
+        let vault=TempDir::new().unwrap();let b=removal_backup(&mut c,&v,&vault);assert_unchanged(&before,p);let bytes=std::fs::read(vault.path().join(&b.backup_relative_path)).unwrap();
+        assert!(bytes.windows(FIRST5.len()).any(|w|w==FIRST5)&&bytes.windows(FIRST4.len()).any(|w|w==FIRST4)&&bytes.windows(live.len()).any(|w|w==live));let raw=before.get(Path::new(".git/index")).unwrap().as_ref().unwrap();assert!(bytes.windows(raw.len()).any(|w|w==raw));
+        assert!(matches!(c.call(confirm(&b,true)),Reply::Failure(_)));assert!(matches!(c.call(removal_confirm(&b,false)),Reply::Failure(_)));assert_unchanged(&before,p);
+        let r=c.call(removal_confirm(&b,true));let Reply::UnbornUnstageConfirm(done)=r else{panic!("actual removal confirm {r:?}")};assert_eq!(done.phase,Phase::Completed as i32,"{done:?}");assert!(done.new_blob_may_exist&&done.new_blob_verified&&done.working_file_retained&&done.readback_verified&&done.durable_backup_verified&&!done.index_only);assert_eq!(done.verified_candidate_oid,expected);
+        assert_eq!(git(p,&["show",":application.yml"]),FIRST4);assert_eq!(git(p,&["cat-file","blob",&old_oid]),FIRST5);assert_eq!(std::fs::read(p.join("application.yml")).unwrap(),live);assert_eq!(git(p,&["show",":other.txt"]),b"retained index\n");assert_eq!(std::fs::read(p.join("other.txt")).unwrap(),b"retained live\n");assert_eq!(git(p,&["show",":.gitignore"]),b"build/\n");assert!(!p.join(".git/refs/heads/main").exists()&&!p.join(".git/logs").exists());
+        let after=snapshot(p);assert!(before.keys().chain(after.keys()).filter(|k|before.get(*k)!=after.get(*k)).all(|k|k==Path::new(".git/index")||k==&object||k==object.parent().unwrap()));assert!(matches!(c.call(removal_confirm(&b,true)),Reply::Failure(_)));assert_unchanged(&after,p);
+        let Reply::UnbornUnstageStatus(status)=c.call(Action::UnbornUnstageStatus(OrdinaryStagePublicationStatusQuery{tree_id:b.tree_id,plan_id:b.plan_id}))else{panic!("actual removal status")};assert_eq!(status.phase,Phase::Completed as i32);assert_unchanged(&after,p);c.close_cleanly();
+    }
+}
+#[test]
+fn unborn_stage_selected_unstage_rejects_stale_and_foreign_lock_both_hashes(){
+    if !pinned(){return;}
+    for fmt in ["sha1","sha256"]{
+        let(source,_,live)=fixture(fmt,true);let p=source.path();let cache=TempDir::new().unwrap();let(mut c,s)=open_workspace(p,cache.path());let tree=s.tree_id.clone();let stage_vault=TempDir::new().unwrap();stage_five(&mut c,&s,&stage_vault);
+        let q=removal(&mut c,&tree);let mut forged=q.clone();forged.selection.as_mut().unwrap().selected[0].ordinal=999;let before=snapshot(p);assert!(matches!(c.call(Action::UnbornUnstageReview(forged)),Reply::Failure(_)));assert_unchanged(&before,p);assert!(matches!(c.call(Action::UnbornUnstageReview(q)),Reply::Failure(_)));
+        let q=removal(&mut c,&tree);std::fs::write(p.join("application.yml"),b"later edit\n").unwrap();let changed=snapshot(p);assert!(matches!(c.call(Action::UnbornUnstageReview(q)),Reply::Failure(_)));assert_unchanged(&changed,p);std::fs::write(p.join("application.yml"),&live).unwrap();
+        let q=removal(&mut c,&tree);let Reply::UnbornUnstageReview(x)=c.call(Action::UnbornUnstageReview(q))else{panic!("fresh removal review")};let vault=TempDir::new().unwrap();let b=removal_backup(&mut c,&x.review.unwrap(),&vault);std::fs::write(p.join(".git/index.lock"),b"foreign lock").unwrap();let locked=snapshot(p);assert!(matches!(c.call(removal_confirm(&b,true)),Reply::Failure(_)));assert_unchanged(&locked,p);std::fs::remove_file(p.join(".git/index.lock")).unwrap();let after=snapshot(p);assert!(matches!(c.call(removal_confirm(&b,true)),Reply::Failure(_)));assert_unchanged(&after,p);c.close_cleanly();
+    }
+}
+#[test]
+fn unborn_stage_selected_unstage_cancel_after_object_is_unknown_both_hashes(){
+    if !pinned(){return;}
+    for fmt in ["sha1","sha256"]{
+        let(source,_,live)=fixture(fmt,true);let p=source.path();let cache=TempDir::new().unwrap();let(mut c,s)=open_workspace(p,cache.path());let tree=s.tree_id.clone();let stage_vault=TempDir::new().unwrap();stage_five(&mut c,&s,&stage_vault);
+        let before=snapshot(p);let expected=native_hash(p,FIRST4);let object=object_path(&expected);let q=removal(&mut c,&tree);let Reply::UnbornUnstageReview(x)=c.call(Action::UnbornUnstageReview(q))else{panic!("fresh removal review")};let vault=TempDir::new().unwrap();let b=removal_backup(&mut c,&x.review.unwrap(),&vault);
+        let id=c.send(removal_confirm(&b,true));let start=std::time::Instant::now();while !p.join(&object).exists(){assert!(start.elapsed()<std::time::Duration::from_secs(120));std::thread::sleep(std::time::Duration::from_millis(1));}
+        let cancel=c.send(Action::Cancel(Cancel{target_request_id:id}));let ack=c.receive();assert_eq!(ack.request_id,cancel);assert!(matches!(ack.result,Some(Reply::Cancel(v))if v.accepted));let response=c.receive();assert_eq!(response.request_id,id);let Some(Reply::UnbornUnstageConfirm(out))=response.result else{panic!("typed terminal {response:?}")};assert_eq!(out.phase,Phase::Unknown as i32);assert!(out.new_blob_may_exist&&!out.new_blob_verified&&!out.readback_verified);
+        assert_eq!(git(p,&["show",":application.yml"]),FIRST5);assert_eq!(git(p,&["cat-file","blob",&expected]),FIRST4);assert_eq!(std::fs::read(p.join("application.yml")).unwrap(),live);assert!(!p.join(".git/refs/heads/main").exists()&&!p.join(".git/logs").exists());let after=snapshot(p);assert!(before.keys().chain(after.keys()).filter(|k|before.get(*k)!=after.get(*k)).all(|k|k==&object||k==object.parent().unwrap()));
+        assert!(matches!(c.call(removal_confirm(&b,true)),Reply::Failure(_)));assert_unchanged(&after,p);c.close_cleanly();
+    }
+}
+
+#[test]
+fn unborn_shared_rule_actual_gd218_to_gd219_both_hashes_and_existing_index(){
+    use gitdock_core::pb::{UnbornSharedRuleReviewQuery,OrdinaryIgnoreCreatePrepare,OrdinaryIgnoreCreateConfirm};
+    use std::os::unix::fs::PermissionsExt;
+    for fmt in ["sha1","sha256"]{
+        let source=TempDir::new().unwrap();let p=source.path();git(p,&["init","-q","--template=","-b","main",&format!("--object-format={fmt}")]);
+        for(k,v)in[("core.autocrlf","false"),("core.ignorecase","false"),("core.filemode","true")]{git(p,&["config",k,v]);}
+        std::fs::write(p.join("local.properties"),b"local config\n").unwrap();std::fs::write(p.join("README.md"),b"first staged member\n").unwrap();git(p,&["add","README.md"]);
+        let cache=TempDir::new().unwrap();let(mut c,s)=open_workspace(p,cache.path());let before=snapshot(p);let create_vault=TempDir::new().unwrap();std::fs::set_permissions(create_vault.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let create=OrdinaryIgnoreCreatePrepare{tree_id:s.tree_id.clone(),literal_path:"local.properties".into(),vault_path:create_vault.path().canonicalize().unwrap().to_str().unwrap().into(),explicitly_approve_vault:true,missing_shared_only:true};
+        let reply=c.call(Action::OrdinaryIgnoreCreatePrepare(create));if !pinned(){assert!(matches!(reply,Reply::Failure(_)));assert_unchanged(&before,p);continue;}
+        let Reply::OrdinaryIgnoreCreatePrepare(plan)=reply else{panic!("actual GD218 create backup {reply:?}")};assert!(plan.private_match_verified&&plan.independent_absence_restore);
+        let confirm_rule=OrdinaryIgnoreCreateConfirm{tree_id:s.tree_id.clone(),plan_id:plan.plan_id,receipt_digest:plan.receipt_digest,challenge:plan.challenge,explicitly_confirmed:true,missing_shared_only:true};
+        let Reply::OrdinaryIgnoreCreateConfirm(result)=c.call(Action::OrdinaryIgnoreCreateConfirm(confirm_rule))else{panic!("actual GD218 create")};assert_eq!(result.status,"completed");assert!(result.real_match_verified&&result.only_shared_rule_added);
+        let rule=b"/local.properties\n";assert_eq!(std::fs::read(p.join(".gitignore")).unwrap(),rule);assert_eq!(std::fs::metadata(p.join(".gitignore")).unwrap().permissions().mode()&0o777,0o600);
+        let mut expected=before;expected.insert(PathBuf::from(".gitignore"),Some(rule.to_vec()));assert_unchanged(&expected,p);
+        let Reply::Staged(s)=c.call(Action::Staged(StagedQuery{tree_id:s.tree_id}))else{panic!("fresh staged receipt")};
+        let fixed=RawWorktreePrepareQuery{tree_id:s.tree_id.clone(),staged_snapshot_id:s.snapshot_id.clone(),path_key:b".gitignore".to_vec()};
+        // Generic selected-new-file path stays blocked for all dotfiles.
+        assert!(matches!(c.call(Action::UnbornStagePreview(UnbornStagePreviewQuery{selection:Some(fixed),explicitly_read_new_file:true})),Reply::Failure(_)));assert_unchanged(&expected,p);
+        let req=UnbornSharedRuleReviewQuery{tree_id:s.tree_id.clone(),staged_snapshot_id:s.snapshot_id.clone(),literal_path:"local.properties".into(),explicitly_read_shared_rule:true,explicitly_review_new_blob:true};
+        let mut bad=req.clone();bad.explicitly_read_shared_rule=false;assert!(matches!(c.call(Action::UnbornSharedRuleReview(bad)),Reply::Failure(_)));
+        let mut bad=req.clone();bad.literal_path="README.md".into();assert!(matches!(c.call(Action::UnbornSharedRuleReview(bad)),Reply::Failure(_)));
+        let mut bad=req.clone();bad.literal_path="*".into();assert!(matches!(c.call(Action::UnbornSharedRuleReview(bad)),Reply::Failure(_)));
+        assert_unchanged(&expected,p);
+        let reply=c.call(Action::UnbornSharedRuleReview(req.clone()));let Reply::UnbornSharedRuleReview(v)=reply else{panic!("actual shared rule {reply:?}")};assert!(v.actual_rule_verified&&v.private_match_verified&&v.shared_file_not_ignored&&!v.execution_allowed);assert_eq!(v.exact_rule.as_bytes(),rule);
+        let candidate=v.candidate.unwrap();assert_eq!(candidate.result_lines,1);assert_eq!(candidate.other_index_records_verified,1);assert_eq!(candidate.result_bytes,rule.len() as u32);
+        let review=candidate.review.unwrap();assert_eq!(review.selection.as_ref().unwrap().path_key,b".gitignore");assert_eq!(review.selected_edits,1);assert_eq!(review.unselected_edits,0);assert!(review.new_blob_required);let oid=native_hash(p,rule);assert_eq!(review.candidate_oid,oid);assert_unchanged(&expected,p);
+        let stale_vault=TempDir::new().unwrap();
+        // Existing removal authorization may never consume an exact shared-rule addition plan.
+        std::fs::set_permissions(stale_vault.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let wrong=OrdinaryStagePublicationBackupQuery{tree_id:s.tree_id.clone(),plan_id:review.plan_id.clone(),vault_directory:stale_vault.path().canonicalize().unwrap().to_str().unwrap().into(),explicitly_create_backup:true,explicitly_recheck_selected:true};
+        assert!(matches!(c.call(Action::UnbornUnstageBackup(wrong)),Reply::Failure(_)));assert!(std::fs::read_dir(stale_vault.path()).unwrap().next().is_none());assert_unchanged(&expected,p);
+        let b=backup(&mut c,&review,&stale_vault);let Action::UnbornStageConfirm(wrong)=confirm(&b,true)else{panic!("typed addition")};assert!(matches!(c.call(Action::UnbornUnstageConfirm(wrong)),Reply::Failure(_)));assert_unchanged(&expected,p);std::fs::write(p.join(".gitignore"),b"/README.md\n").unwrap();let changed=snapshot(p);assert!(matches!(c.call(confirm(&b,true)),Reply::Failure(_)));assert_unchanged(&changed,p);
+        std::fs::write(p.join(".gitignore"),rule).unwrap();assert_unchanged(&expected,p);assert!(matches!(c.call(confirm(&b,true)),Reply::Failure(_)));
+        let Reply::UnbornSharedRuleReview(v)=c.call(Action::UnbornSharedRuleReview(req.clone()))else{panic!("fresh shared candidate")};let review=v.candidate.unwrap().review.unwrap();let vault=TempDir::new().unwrap();let b=backup(&mut c,&review,&vault);
+        let raw=std::fs::read(vault.path().join(&b.backup_relative_path)).unwrap();assert!(raw.windows(rule.len()).any(|w|w==rule));let original=expected.get(Path::new(".git/index")).unwrap().as_ref().unwrap();assert!(raw.windows(original.len()).any(|w|w==original.as_slice()));assert_unchanged(&expected,p);
+        assert!(matches!(c.call(confirm(&b,false)),Reply::Failure(_)));assert_unchanged(&expected,p);
+        let response=c.call(confirm(&b,true));let Reply::UnbornStageConfirm(v)=response else{panic!("actual shared rule publication {response:?}")};assert_eq!(v.phase,Phase::Completed as i32,"{v:?}");assert!(v.durable_backup_verified&&v.readback_verified&&v.working_file_retained&&v.new_blob_verified);assert_eq!(v.verified_candidate_oid,oid);
+        assert_eq!(git(p,&["show",":.gitignore"]),rule);assert_eq!(git(p,&["show",":README.md"]),b"first staged member\n");assert_eq!(std::fs::read(p.join(".gitignore")).unwrap(),rule);assert_eq!(std::fs::metadata(p.join(".gitignore")).unwrap().permissions().mode()&0o777,0o600);
+        let after=snapshot(p);let obj=object_path(&oid);let changed=expected.keys().chain(after.keys()).filter(|k|expected.get(*k)!=after.get(*k)).cloned().collect::<std::collections::BTreeSet<_>>();assert!(changed.iter().all(|k|k==Path::new(".git/index")||k==&obj||k==obj.parent().unwrap()),"{changed:?}");
+        assert!(!p.join(".git/refs/heads/main").exists());assert!(matches!(c.call(confirm(&b,true)),Reply::Failure(_)));assert_unchanged(&after,p);
+    }
+}
+#[test]
+fn unborn_shared_rule_rejects_alias_ignored_unsafe_and_protected_mode_stale(){
+    use gitdock_core::pb::UnbornSharedRuleReviewQuery;
+    use std::os::unix::fs::PermissionsExt;
+    if !pinned(){return;}
+    for fmt in ["sha1","sha256"]{
+        let (source,_,_)=fixture(fmt,false);let p=source.path();let cache=TempDir::new().unwrap();let(mut c,s)=open_workspace(p,cache.path());
+        let req=UnbornSharedRuleReviewQuery{tree_id:s.tree_id.clone(),staged_snapshot_id:s.snapshot_id.clone(),literal_path:"local.properties".into(),explicitly_read_shared_rule:true,explicitly_review_new_blob:true};
+        for (rule,mode) in [(b"/local.properties\r\n".as_slice(),0o600),(b"/local.properties\n!foo\n".as_slice(),0o600),(b"/local.properties\n".as_slice(),0o755)]{
+            std::fs::write(p.join(".gitignore"),rule).unwrap();std::fs::set_permissions(p.join(".gitignore"),std::fs::Permissions::from_mode(mode)).unwrap();let before=snapshot(p);assert!(matches!(c.call(Action::UnbornSharedRuleReview(req.clone())),Reply::Failure(_)));assert_unchanged(&before,p);
+        }
+        std::fs::write(p.join(".gitignore"),b"/local.properties\n").unwrap();std::fs::set_permissions(p.join(".gitignore"),std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(p.join(".GITIGNORE"),b"alias\n").unwrap();let before=snapshot(p);assert!(matches!(c.call(Action::UnbornSharedRuleReview(req.clone())),Reply::Failure(_)));assert_unchanged(&before,p);std::fs::remove_file(p.join(".GITIGNORE")).unwrap();
+        std::fs::write(p.join(".git/info/exclude"),b".gitignore\n").unwrap();let before=snapshot(p);assert!(matches!(c.call(Action::UnbornSharedRuleReview(req.clone())),Reply::Failure(_)));assert_unchanged(&before,p);
+        std::fs::write(p.join(".git/info/exclude"),b"local-secret\n").unwrap();let Reply::UnbornSharedRuleReview(v)=c.call(Action::UnbornSharedRuleReview(req))else{panic!("actual absent index exact rule")};let review=v.candidate.unwrap();assert!(!review.index_present);let vault=TempDir::new().unwrap();let b=backup(&mut c,&review.review.unwrap(),&vault);
+        std::fs::set_permissions(p.join(".gitignore"),std::fs::Permissions::from_mode(0o644)).unwrap();let before=snapshot(p);assert!(matches!(c.call(confirm(&b,true)),Reply::Failure(_)));assert_unchanged(&before,p);assert!(!p.join(".git/index").exists());
+    }
+}
+
+#[test]
+fn ordinary_first_four_exact_ignored_member_and_mode_both_hashes(){
+    use gitdock_core::pb::{self,OrdinaryFirstFourPlanRequest,OrdinaryIgnoreCreatePrepare,OrdinaryIgnoreCreateConfirm,UnbornSharedRuleReviewQuery};
+    use std::os::unix::fs::{PermissionsExt,MetadataExt};
+    if !pinned(){return;}
+    const RULE:&[u8]=b"/local.properties\n";
+    const README:&[u8]=b"# Fixture\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13\n14\n15\n";
+    const KEPT:&[u8]=b"fixture-only-private-ignored-content\n";
+    fn same_gen(c:&mut Client,generation:u64,action:Action)->Reply{
+        c.id+=1;let id=c.id;let bytes=Request{request_id:id,generation,action:Some(action)}.encode_to_vec();let w=c.child.stdin.as_mut().unwrap();w.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();w.write_all(&bytes).unwrap();w.flush().unwrap();let r=c.receive();assert_eq!((r.request_id,r.generation),(id,generation));r.result.unwrap()
+    }
+    for fmt in ["sha1","sha256"]{
+        let(source,_,live)=fixture(fmt,false);let p=source.path();
+        // Only disposable working bytes are prepared. All three staged
+        // files now come from actual typed product transactions. README
+        // first establishes the physical index required by GD218.
+        std::fs::remove_file(p.join(".gitignore")).unwrap();std::fs::write(p.join("README.md"),README).unwrap();std::fs::write(p.join("local.properties"),KEPT).unwrap();std::fs::set_permissions(p.join("local.properties"),std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cache=TempDir::new().unwrap();let(mut c,s)=open_workspace(p,cache.path());let tree=s.tree_id.clone();let q=RawWorktreePrepareQuery{tree_id:tree.clone(),staged_snapshot_id:s.snapshot_id,path_key:b"README.md".to_vec()};
+        let Reply::UnbornStagePreview(preview)=c.call(Action::UnbornStagePreview(UnbornStagePreviewQuery{selection:Some(q.clone()),explicitly_read_new_file:true}))else{panic!("actual README preview")};assert_eq!(preview.total_rows,16);assert!(!preview.index_present);
+        let selected=preview.lines.iter().map(|r|StageEdit{hunk:r.hunk,added:r.added,ordinal:r.ordinal}).collect();let Reply::UnbornStageReview(x)=c.call(Action::UnbornStageReview(OrdinaryStagePublicationReviewQuery{selection:Some(OrdinaryStageBuildQuery{selection:Some(q),session_id:preview.session_id,total_rows:preview.total_rows,selected,confirm_private_candidate:true,confirm_masked_rows:false}),explicitly_review_real_stage:true,explicitly_review_new_blob:true}))else{panic!("actual README candidate")};
+        let readme_vault=TempDir::new().unwrap();let b=backup(&mut c,&x.review.unwrap(),&readme_vault);let Reply::UnbornStageConfirm(done)=c.call(confirm(&b,true))else{panic!("actual README stage")};assert_eq!(done.phase,Phase::Completed as i32);assert_eq!(git(p,&["show",":README.md"]),README);
+        let rule_vault=TempDir::new().unwrap();std::fs::set_permissions(rule_vault.path(),std::fs::Permissions::from_mode(0o700)).unwrap();let before_rule=snapshot(p);let Reply::OrdinaryIgnoreCreatePrepare(creation)=c.call(Action::OrdinaryIgnoreCreatePrepare(OrdinaryIgnoreCreatePrepare{tree_id:tree.clone(),literal_path:"local.properties".into(),vault_path:rule_vault.path().canonicalize().unwrap().to_str().unwrap().into(),explicitly_approve_vault:true,missing_shared_only:true}))else{panic!("actual GD218 rule backup")};assert!(creation.private_match_verified&&creation.independent_absence_restore);assert_unchanged(&before_rule,p);
+        let Reply::OrdinaryIgnoreCreateConfirm(created)=c.call(Action::OrdinaryIgnoreCreateConfirm(OrdinaryIgnoreCreateConfirm{tree_id:tree.clone(),plan_id:creation.plan_id,receipt_digest:creation.receipt_digest,challenge:creation.challenge,explicitly_confirmed:true,missing_shared_only:true}))else{panic!("actual GD218 rule create")};assert_eq!(created.status,"completed");assert!(created.real_match_verified&&created.only_shared_rule_added);assert_eq!(std::fs::read(p.join(".gitignore")).unwrap(),RULE);assert_eq!(std::fs::metadata(p.join(".gitignore")).unwrap().mode()&0o777,0o600);
+        let Reply::Staged(s)=c.call(Action::Staged(StagedQuery{tree_id:tree.clone()}))else{panic!("staged snapshot after rule create")};let Reply::UnbornSharedRuleReview(rule)=c.call(Action::UnbornSharedRuleReview(UnbornSharedRuleReviewQuery{tree_id:tree.clone(),staged_snapshot_id:s.snapshot_id,literal_path:"local.properties".into(),explicitly_read_shared_rule:true,explicitly_review_new_blob:true}))else{panic!("actual dedicated shared rule stage")};assert!(rule.actual_rule_verified&&rule.private_match_verified&&rule.shared_file_not_ignored);assert_eq!(rule.exact_rule.as_bytes(),RULE);
+        let rule_stage_vault=TempDir::new().unwrap();let b=backup(&mut c,&rule.candidate.unwrap().review.unwrap(),&rule_stage_vault);let Reply::UnbornStageConfirm(published)=c.call(confirm(&b,true))else{panic!("actual rule index publication")};assert_eq!(published.phase,Phase::Completed as i32);assert!(published.new_blob_verified&&published.working_file_retained);assert_eq!(git(p,&["show",":.gitignore"]),RULE);assert_eq!(std::fs::metadata(p.join(".gitignore")).unwrap().mode()&0o777,0o600);
+        let Reply::Staged(s)=c.call(Action::Staged(StagedQuery{tree_id:tree.clone()}))else{panic!("staged snapshot for config")};let stage_vault=TempDir::new().unwrap();stage_five(&mut c,&s,&stage_vault);
+        let q=removal(&mut c,&tree);let Reply::UnbornUnstageReview(x)=c.call(Action::UnbornUnstageReview(q))else{panic!("actual selected removal")};let removal_vault=TempDir::new().unwrap();let b=removal_backup(&mut c,&x.review.unwrap(),&removal_vault);let Reply::UnbornUnstageConfirm(done)=c.call(removal_confirm(&b,true))else{panic!("actual four-line index")};assert_eq!(done.phase,Phase::Completed as i32);
+        assert_eq!(git(p,&["show",":application.yml"]),FIRST4);let before=snapshot(p);let raw=std::fs::read(p.join(".git/index")).unwrap();let ignored=std::fs::metadata(p.join("local.properties")).unwrap();let shared=std::fs::metadata(p.join(".gitignore")).unwrap();
+        let q=OrdinaryFirstFourPlanRequest{tree_id:tree.clone(),path_keys:vec![b"README.md".to_vec(),b".gitignore".to_vec(),b"application.yml".to_vec()],kept_path:b"local.properties".to_vec(),author_name:"Fixture Author".into(),author_email:"fixture@example.invalid".into(),message:"first four-root commit".into(),explicitly_all_staged:true,explicitly_private_backup:true,explicitly_preserve_live:true,explicitly_preserve_fourth:true};
+        let mut wrong=q.clone();wrong.explicitly_preserve_fourth=false;assert!(matches!(c.call(Action::OrdinaryFirstFourPlan(wrong)),Reply::Failure(_)));let mut wrong=q.clone();wrong.kept_path=b"README.md".to_vec();assert!(matches!(c.call(Action::OrdinaryFirstFourPlan(wrong)),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::OrdinaryFirstMultiPlan(pb::OrdinaryFirstMultiPlanRequest{tree_id:tree.clone(),path_keys:q.path_keys.clone(),author_name:q.author_name.clone(),author_email:q.author_email.clone(),message:q.message.clone(),explicitly_all_staged:true,explicitly_private_backup:true,explicitly_preserve_live:true})),Reply::Failure(_)));assert_unchanged(&before,p);
+        let hook=p.join(".git/hooks/commit-msg");std::fs::create_dir(hook.parent().unwrap()).unwrap();std::fs::write(&hook,b"#!/bin/sh\nprintf ran > HOOK_RAN\nexit 1\n").unwrap();std::fs::set_permissions(&hook,std::fs::Permissions::from_mode(0o700)).unwrap();let blocked=snapshot(p);assert!(matches!(c.call(Action::OrdinaryFirstFourPlan(q.clone())),Reply::Failure(_)));assert_unchanged(&blocked,p);assert!(!p.join("HOOK_RAN").exists());std::fs::remove_file(&hook).unwrap();std::fs::remove_dir(hook.parent().unwrap()).unwrap();assert_unchanged(&before,p);
+        // First independently reviewed plan is invalidated by changed extra
+        // bytes; no source ref/object publication and no old ticket replay.
+        let g=c.id+1;let Reply::OrdinaryFirstFourPlan(plan)=c.call(Action::OrdinaryFirstFourPlan(q.clone()))else{panic!("actual four-root review")};let stale_vault=Path::new("/tmp").join(format!("gitdock-ordinary-first-{}",plan.vault_id));let command=pb::OrdinaryFirstConfirmRequest{tree_id:tree.clone(),vault_id:plan.vault_id,plan_id:plan.plan_id,receipt_digest:plan.receipt_digest,challenge:plan.challenge,explicitly_confirmed:true};
+        std::fs::write(p.join("local.properties"),b"later extra contents\n").unwrap();let changed=snapshot(p);assert!(matches!(same_gen(&mut c,g,Action::OrdinaryFirstFourConfirm(command.clone())),Reply::Failure(_)));assert_unchanged(&changed,p);std::fs::write(p.join("local.properties"),KEPT).unwrap();assert!(matches!(same_gen(&mut c,g,Action::OrdinaryFirstFourConfirm(command)),Reply::Failure(_)));assert_unchanged(&before,p);c.close_cleanly();std::fs::remove_dir_all(stale_vault).unwrap();
+        let(mut c,s)=open_workspace(p,cache.path());let tree=s.tree_id.clone();let mut q=q;q.tree_id=tree.clone();let g=c.id+1;let r=c.call(Action::OrdinaryFirstFourPlan(q));let Reply::OrdinaryFirstFourPlan(plan)=r else{panic!("fresh four-root review {r:?}")};assert!(plan.exact_fourth_verified&&plan.independently_restored&&plan.source_unchanged&&plan.publication_authorized);assert_eq!(plan.kept_path,b"local.properties");assert_eq!(plan.kept_bytes,KEPT.len() as u64);assert_eq!(plan.kept_mode,0o600);assert_eq!(plan.members.len(),3);assert!(!plan.encode_to_vec().windows(KEPT.len()).any(|w|w==KEPT));assert!(!plan.encode_to_vec().windows(b"unborn-fixture-only".len()).any(|w|w==b"unborn-fixture-only"));assert_unchanged(&before,p);
+        let retained=Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-ordinary-first-{}",plan.vault_id));assert_eq!(std::fs::read(retained.join("independent-restore/local.properties")).unwrap(),KEPT);assert_eq!(std::fs::metadata(retained.join("independent-restore/local.properties")).unwrap().mode()&0o777,0o600);assert_eq!(std::fs::metadata(retained.join("independent-restore/.gitignore")).unwrap().mode()&0o777,0o600);assert_eq!(git(&retained.join("independent-restore"),&["ls-files","-z"]),b".gitignore\0README.md\0application.yml\0");assert_eq!(git(&retained.join("candidate"),&["ls-tree","--name-only","-z",&plan.tree_oid]),b".gitignore\0README.md\0application.yml\0");
+        let confirm=pb::OrdinaryFirstConfirmRequest{tree_id:tree.clone(),vault_id:plan.vault_id.clone(),plan_id:plan.plan_id,receipt_digest:plan.receipt_digest,challenge:plan.challenge,explicitly_confirmed:true};assert!(matches!(same_gen(&mut c,g,Action::OrdinaryFirstMultiConfirm(confirm.clone())),Reply::Failure(_)));assert_unchanged(&before,p);
+        let r=same_gen(&mut c,g,Action::OrdinaryFirstFourConfirm(confirm.clone()));let Reply::OrdinaryFirstFourConfirm(done)=r else{panic!("actual four-root publication {r:?}")};assert_eq!(done.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(done.verified_commit_oid,plan.candidate_oid);
+        assert_eq!(git(p,&["rev-list","--count","HEAD"]),b"1\n");assert_eq!(git(p,&["show","--numstat","--format=","HEAD"]),b"1\t0\t.gitignore\n16\t0\tREADME.md\n4\t0\tapplication.yml\n");assert_eq!(git(p,&["show","HEAD:application.yml"]),FIRST4);assert_eq!(std::fs::read(p.join("application.yml")).unwrap(),live);assert_eq!(std::fs::read(p.join("local.properties")).unwrap(),KEPT);assert_eq!(std::fs::read(p.join(".git/index")).unwrap(),raw);let now=std::fs::metadata(p.join("local.properties")).unwrap();assert_eq!((now.dev(),now.ino(),now.mode()),(ignored.dev(),ignored.ino(),ignored.mode()));let now=std::fs::metadata(p.join(".gitignore")).unwrap();assert_eq!((now.dev(),now.ino(),now.mode()),(shared.dev(),shared.ino(),shared.mode()));assert!(git(p,&["remote"]).is_empty());
+        let after=snapshot(p);assert!(matches!(same_gen(&mut c,g,Action::OrdinaryFirstFourConfirm(confirm)),Reply::OrdinaryFirstFourConfirm(v)if v.task_id==done.task_id));assert_unchanged(&after,p);c.close_cleanly();let(mut c,s)=open_workspace(p,cache.path());let rec=pb::OrdinaryFirstRecoverRequest{tree_id:s.tree_id,vault_id:plan.vault_id};assert!(matches!(c.call(Action::OrdinaryFirstMultiRecover(rec.clone())),Reply::Failure(_)));let Reply::OrdinaryFirstFourRecover(result)=c.call(Action::OrdinaryFirstFourRecover(rec))else{panic!("actual four-root recovery")};assert_eq!(result.task_id,done.task_id);assert_eq!(result.verified_commit_oid,done.verified_commit_oid);assert_unchanged(&after,p);c.close_cleanly();std::fs::remove_dir_all(retained).unwrap();
+    }
+}

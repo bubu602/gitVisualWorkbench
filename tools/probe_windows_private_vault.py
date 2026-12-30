@@ -16,7 +16,8 @@ import sys
 import tempfile
 
 GENERIC_READ, GENERIC_WRITE, DELETE = 0x80000000, 0x40000000, 0x10000
-READ_CONTROL, READ_ATTR = 0x20000, 0x80
+READ_CONTROL, READ_ATTR, FILE_TRAVERSE = 0x20000, 0x80, 0x20
+STATUS_OBJECT_NAME_COLLISION = 0xC0000035
 SHARE_READ, SHARE_WRITE, SHARE_DELETE = 1, 2, 4
 CREATE_NEW, OPEN_EXISTING = 1, 3
 BACKUP, NO_REPARSE = 0x02000000, 0x00200000
@@ -49,6 +50,24 @@ class Rename(C.Structure):
                 ("name_bytes", W.DWORD), ("name", W.WCHAR * 1)]
 
 
+class IoStatusBlock(C.Structure):
+    # IO_STATUS_BLOCK union is pointer-sized; Information is ULONG_PTR.
+    _fields_ = [("status_or_pointer", C.c_void_p), ("information", C.c_size_t)]
+
+
+class NativeNtError(RuntimeError):
+    def __init__(self, status):
+        super().__init__("native NtSetInformationFile failed")
+        self.ntstatus = status
+
+
+class UnexpectedDenial(RuntimeError):
+    def __init__(self, domain, code):
+        super().__init__("unexpected native denial, not a successful no-replace proof")
+        self.winerror = code if domain == "win32" else None
+        self.ntstatus = code if domain == "ntstatus" else None
+
+
 class Acl(C.Structure):
     _fields_ = [("revision", C.c_ubyte), ("unused", C.c_ubyte),
                 ("size", W.WORD), ("count", W.WORD), ("unused2", W.WORD)]
@@ -64,13 +83,23 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def denial(action, accepted_errors):
+def denial(action, accepted_errors, domain="win32"):
     try:
         action()
-    except OSError as exc:
-        require(exc.winerror in accepted_errors, f"unexpected denial: {exc.winerror}")
-        return exc.winerror
+    except (OSError, NativeNtError) as exc:
+        actual_domain = "ntstatus" if isinstance(exc, NativeNtError) else "win32"
+        code = exc.ntstatus if actual_domain == "ntstatus" else exc.winerror
+        if actual_domain != domain or code not in accepted_errors:
+            raise UnexpectedDenial(actual_domain, code) from None
+        return code
     raise RuntimeError("native operation unexpectedly accepted")
+
+
+def failure_observation(exc):
+    return {"type": type(exc).__name__,
+            "message": str(exc) if isinstance(exc, RuntimeError) else "native diagnostic failed",
+            "winerror": getattr(exc, "winerror", None), "ntstatus": getattr(exc, "ntstatus", None),
+            "errno": getattr(exc, "errno", None)}
 
 
 class Native:
@@ -78,6 +107,9 @@ class Native:
         require(os.name == "nt", "Windows native runner required")
         self.k = C.WinDLL("kernel32", use_last_error=True)
         self.a = C.WinDLL("advapi32", use_last_error=True)
+        self.nt = C.WinDLL("ntdll")
+        self.bind(self.nt, "NtSetInformationFile", C.c_int32, W.HANDLE,
+                  C.POINTER(IoStatusBlock), C.c_void_p, W.DWORD, C.c_int)
         self.bind(self.k, "CreateFileW", W.HANDLE, W.LPCWSTR, W.DWORD, W.DWORD,
                   C.POINTER(SecurityAttributes), W.DWORD, W.DWORD, W.HANDLE)
         self.bind(self.k, "CreateDirectoryW", W.BOOL, W.LPCWSTR, C.POINTER(SecurityAttributes))
@@ -247,17 +279,39 @@ class Native:
         require(n.value == len(payload), "short native write")
         self.check(self.k.FlushFileBuffers(h))
 
-    def rename(self, h, parent, leaf):
+    def rename(self, h, parent, leaf, method):
         require(leaf in ("published", "foreign", "FOREIGN"), "unapproved test leaf")
+        require(method in ("nt_same_directory", "win32_root_relative"), "unknown native rename method")
+        require(C.sizeof(W.DWORD)==4 and C.sizeof(W.WCHAR)==2 and
+                Rename.root.offset==(8 if C.sizeof(C.c_void_p)==8 else 4) and
+                Rename.name.offset==(20 if C.sizeof(C.c_void_p)==8 else 12),
+                "unexpected Windows rename ABI")
         name = leaf.encode("utf-16-le")
-        data = C.create_string_buffer(max(C.sizeof(Rename), Rename.name.offset + len(name) + 2))
+        # WDK FILE_RENAME_INFORMATION requires >= sizeof(struct)+name bytes.
+        # Keep extra NUL and full alignment, not just offsetof(FileName).
+        data = C.create_string_buffer(C.sizeof(Rename) + len(name) + 2)
         header = Rename.from_buffer(data)
-        header.flags, header.root, header.name_bytes = 0, parent, len(name)
+        header.flags, header.root, header.name_bytes = 0, (
+            None if method=="nt_same_directory" else parent), len(name)
         C.memmove(C.addressof(data) + Rename.name.offset, name, len(name))
-        self.check(self.k.SetFileInformationByHandle(h, 3, data, C.sizeof(data)))
+        if method=="nt_same_directory":
+            # Native kernel semantics explicitly anchor a simple leaf with
+            # NULL RootDirectory to the source file's existing directory.
+            # Do not call the Win32 path translator with a relative path.
+            io = IoStatusBlock()
+            status = self.nt.NtSetInformationFile(h, C.byref(io), data, C.sizeof(data), 10) & 0xffffffff
+            if status != 0:
+                raise NativeNtError(status)
+            require((io.status_or_pointer or 0)&0xffffffff==0,"native rename completion not verified")
+        else:
+            self.check(self.k.SetFileInformationByHandle(h, 3, data, C.sizeof(data)))
 
 
-def run(report):
+def run_fixture(report, method, adversarial_checks):
+    report["rename_method"] = method
+    report["collision_code_domain"] = "ntstatus" if method=="nt_same_directory" else "win32"
+    collision = {STATUS_OBJECT_NAME_COLLISION} if method=="nt_same_directory" else {80,183}
+    domain = report["collision_code_domain"]
     n = Native()
     # No caller-selected fixture directory. No repository operation. Keep each
     # ancestor open without delete-sharing and reject reparse points/volume changes.
@@ -284,6 +338,12 @@ def run(report):
         root_handle = stack.enter_context(n.open(root, GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
                                                  SHARE_READ | SHARE_WRITE))
         root_id = n.verify(root_handle, True, volume)
+        # The WDK describes traverse/read-attributes on a separate target
+        # directory handle to avoid sharing conflicts. The NT same-directory
+        # mode does not consume this handle, but retains root protection.
+        rename_root=stack.enter_context(n.open(root, FILE_TRAVERSE|READ_ATTR|READ_CONTROL,
+                                                SHARE_READ|SHARE_WRITE))
+        require(n.verify(rename_root, True, volume)[:2]==root_id[:2], "rename parent identity changed")
         report["observations"]["protected_same_volume_directory"] = True
         source, target, foreign = root / "pending", root / "published", root / "foreign"
         payload, foreign_data = b"GitDock synthetic pending receipt\n", b"FOREIGN immutable sentinel\n"
@@ -305,13 +365,13 @@ def run(report):
             foreign_id = n.verify(f, False, volume)
         # No open handle to foreign: denial must come from no-replace semantics,
         # not a sharing violation. Exercise case alias too on default NTFS.
-        report["foreign_rename_error"] = denial(lambda: n.rename(h, root_handle, "foreign"), {80, 183})
+        report["foreign_rename_error"] = denial(lambda: n.rename(h, rename_root, "foreign", method), collision, domain)
         n.readback(foreign, volume, foreign_id, foreign_data)
         n.readback(source, volume, source_id, payload)
-        report["case_alias_error"] = denial(lambda: n.rename(h, root_handle, "FOREIGN"), {80, 183})
+        report["case_alias_error"] = denial(lambda: n.rename(h, rename_root, "FOREIGN", method), collision, domain)
         n.readback(foreign, volume, foreign_id, foreign_data)
         report["observations"]["foreign_target_preserved"] = True
-        n.rename(h, root_handle, "published")
+        n.rename(h, rename_root, "published", method)
         n.check(n.k.FlushFileBuffers(h))
         require(n.verify(h, False, volume) == source_id, "published live handle changed")
         n.readback(target, volume, source_id, payload)
@@ -327,13 +387,15 @@ def run(report):
         with n.open(root, READ_ATTR | READ_CONTROL) as reopened_root:
             require(n.verify(reopened_root, True, volume)[:2] == root_id[:2], "root reopen differs")
         require(set(os.listdir(root)) == {"published", "foreign"}, "unexpected namespace changes")
-        report["observations"]["handle_relative_no_replace_publication"] = True
+        report["observations"]["handle_anchored_no_replace_publication"] = True
         report["payload_sha256"] = hashlib.sha256(payload).hexdigest()
         # Actual directory flush HRESULT/Win32 error, not an inference about
         # crash persistence, and never an elevated full-volume flush.
         ok = n.k.FlushFileBuffers(root_handle)
         report["directory_flush"] = {"returned_success": bool(ok),
                                       "win32_error": 0 if ok else C.get_last_error()}
+        if not adversarial_checks:
+            return
         # Actual adversarial fixture: symlink open must expose the link itself
         # rather than resolving target; unavailable symlink privilege is a
         # diagnostic failure, never a passing case.
@@ -382,12 +444,29 @@ def run(report):
         report["observations"]["inherited_dacl_rejected"] = True
 
 
+def run(report):
+    require(os.name=="nt", "Windows native runner required")
+    # Separate newly created fixture for the original Win32 method: never
+    # recover/retry a possibly partial rename with an alternate API on one
+    # source. Keep the precise 87 (or new actual outcome) as a diagnostic.
+    comparative={"observations":{},"directory_flush":None,"primitive_observations_passed":False}
+    report["win32_root_relative_comparison"]=comparative
+    try:
+        run_fixture(comparative,"win32_root_relative",False)
+        comparative["primitive_observations_passed"]=True
+    except Exception as exc:
+        comparative["failure"]=failure_observation(exc)
+    # Required proof uses source-handle-anchored same-directory native NT
+    # semantics; independent real collision + absent publication, no path fallback.
+    run_fixture(report,"nt_same_directory",True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     require(args.report.is_absolute(), "report must have absolute new path")
-    result = {"schema": 1, "platform": sys.platform, "python_pointer_bits": C.sizeof(C.c_void_p)*8,
+    result = {"schema": 2, "platform": sys.platform, "python_pointer_bits": C.sizeof(C.c_void_p)*8,
               "fixture_only": True, "windows_build": (list(sys.getwindowsversion()) if os.name == "nt" else None),
               "observations": {}, "directory_flush": None,
               "namespace_crash_durability_verified": False, "production_writes_authorized": False,
@@ -400,9 +479,7 @@ def main():
         except Exception as exc:
             # Only our fixed diagnostic refusal message or native numeric code;
             # arbitrary OSError strings can contain runner-specific paths.
-            result["failure"] = {"type": type(exc).__name__,
-                                 "message": str(exc) if isinstance(exc, RuntimeError) else "native diagnostic failed",
-                                 "winerror": getattr(exc,"winerror",None), "errno": getattr(exc,"errno",None)}
+            result["failure"] = failure_observation(exc)
         json.dump(result, out, indent=2, sort_keys=True)
         out.write("\n")
     return 0 if result["primitive_observations_passed"] else 1

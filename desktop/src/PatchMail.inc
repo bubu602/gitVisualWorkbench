@@ -83,7 +83,9 @@ void MainWindow::showPatchExport(const gitdock::v1::PatchExportQuery &q,const gi
     QDialog d(this);d.resize(950,560);d.setWindowTitle(q.request_summary()?tr("本地合入请求草稿"):tr("生成补丁系列"));auto *l=column(&d);l->addWidget(label(tr("固定范围：%1..%2。仅本地产生，不发送、上传或联网。").arg(qs(q.base_oid()),qs(q.tip_oid()))));
     if(q.request_summary()){
         l->addWidget(label(q.remote_ref().empty()?tr("未选择跟踪引用；远程发布状态未知。"):r.local_tracking_matches()?tr("本地跟踪引用与尖端匹配；真实远程发布状态仍未知。"):tr("本地跟踪引用未找到或与尖端不一致；草稿不能直接发送。")));
-        auto *edit=new QTextEdit(&d);edit->setPlainText(qs(r.summary()));l->addWidget(edit);auto *copy=button(tr("复制可编辑请求摘要"));connect(copy,&QPushButton::clicked,&d,[&]{QApplication::clipboard()->setText(edit->toPlainText());});l->addWidget(copy);
+        // The widget is dialog-owned, but this block-local pointer variable
+        // dies before d.exec(). The click happens later: retain its value.
+        auto *edit=new QTextEdit(&d);edit->setPlainText(qs(r.summary()));l->addWidget(edit);auto *copy=button(tr("复制可编辑请求摘要"));connect(copy,&QPushButton::clicked,&d,[edit]{QApplication::clipboard()->setText(edit->toPlainText());});l->addWidget(copy);
     }else{
         auto *t=new QTableWidget(r.files_size(),4,&d);t->setObjectName("patchExportRows");t->setHorizontalHeaderLabels({tr("文件"),tr("主题"),tr("类型"),tr("字节")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);
         for(int i=0;i<r.files_size();++i){const auto &f=r.files(i);t->setItem(i,0,new QTableWidgetItem(qs(f.name())));t->setItem(i,1,new QTableWidgetItem(qs(f.subject())));t->setItem(i,2,new QTableWidgetItem(f.cover()?tr("封面"):tr("补丁")));t->setItem(i,3,new QTableWidgetItem(QString::number(f.data().size())));}l->addWidget(t);
@@ -106,7 +108,8 @@ void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitd
         auto *t=new QTableWidget(r.files_size(),5,&d);t->setHorizontalHeaderLabels({tr("文件"),tr("主题"),tr("作者"),tr("字节"),tr("状态")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);for(int i=0;i<r.files_size();++i){const auto &f=r.files(i);t->setItem(i,0,new QTableWidgetItem(qs(f.name())));t->setItem(i,1,new QTableWidgetItem(qs(f.subject())));t->setItem(i,2,new QTableWidgetItem(qs(f.author())));t->setItem(i,3,new QTableWidgetItem(QString::number(f.data().size())));t->setItem(i,4,new QTableWidgetItem(statusText(f.status())));}l->addWidget(t);
         auto *save=button(tr("另存全部文件"));save->setEnabled(r.files_size()>0);connect(save,&QPushButton::clicked,&d,[&]{savePatchFiles(r.files());});l->addWidget(save);auto *preview=button(tr("预览邮件发送 / 上传草稿"));preview->setEnabled(q.mode()==gitdock::v1::PATCH_MAIL_SPLIT);connect(preview,&QPushButton::clicked,&d,[&]{previewMailDelivery(r.files());});l->addWidget(preview);
     }else{
-        auto *text=new QTextEdit(&d);text->setObjectName("patchPreviewText");text->setReadOnly(true);text->setPlainText(qs(r.preview_text()));l->addWidget(text);auto *copy=button(tr("复制预览结果"));copy->setObjectName("patchPreviewCopy");copy->setEnabled(!r.preview_text().empty()&&!qs(r.preview_text()).trimmed().isEmpty());connect(copy,&QPushButton::clicked,&d,[&]{QApplication::clipboard()->setText(text->toPlainText());});l->addWidget(copy);if(!copy->isEnabled())l->addWidget(label(tr("结果为空，不覆盖原文。")));
+        auto *text=new QTextEdit(&d);text->setObjectName("patchPreviewText");text->setReadOnly(true);text->setPlainText(qs(r.preview_text()));l->addWidget(text);auto *copy=button(tr("复制预览结果"));copy->setObjectName("patchPreviewCopy");copy->setEnabled(!r.preview_text().empty()&&!qs(r.preview_text()).trimmed().isEmpty());// Keep the dialog-owned widget pointer by value across the end of this block.
+        connect(copy,&QPushButton::clicked,&d,[text]{QApplication::clipboard()->setText(text->toPlainText());});l->addWidget(copy);if(!copy->isEnabled())l->addWidget(label(tr("结果为空，不覆盖原文。")));
     }
     auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);d.exec();
 }

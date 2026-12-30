@@ -54,3 +54,28 @@ fn rebase_abort_refuses_autostash_stale_worktree_refs_markers_and_nonabort(){
         else{assert!(matches!(v,Reply::Failure(_)),"must refuse {case}: {v:?}");}assert_unchanged(&after,p);
     }
 }
+#[cfg(target_os="linux")]
+#[test]
+fn rebase_abort_draft_backup_real_dualformat_new_only_and_abort_observation(){
+    use gitdock_core::pb::RebaseAbortDraftBackupQuery;
+    use std::os::unix::fs::PermissionsExt;
+    let exe=executable();for fmt in ["sha1","sha256"]{
+        let root=tempfile::tempdir().unwrap();let p=root.path().canonicalize().unwrap();let (old,_)=fixture(&exe,&p,fmt,false);
+        std::fs::write(p.join("excluded.txt"),b"not selected\n").unwrap();
+        let (mut c,r)=client(&exe,&p);let receipt=capture(&mut c,&r);assert_eq!(receipt.draft_backup_challenge.len(),32);
+        let make_vault=||{let v=tempfile::tempdir().unwrap();std::fs::set_permissions(v.path(),std::fs::Permissions::from_mode(0o700)).unwrap();v};
+        let vault=make_vault();let dst=vault.path().canonicalize().unwrap();
+        let request=|receipt:&RebaseAbortReceipt,dst:&Path|RebaseAbortDraftBackupQuery{tree_id:r.tree_id.clone(),receipt_id:receipt.receipt_id.clone(),challenge:receipt.draft_backup_challenge.clone(),vault_directory:dst.to_str().unwrap().into(),selected_untracked_paths:vec!["keep.txt".into()],explicitly_create_backup:true};
+        let mut bad=request(&receipt,&dst);bad.challenge[0]^=1;assert!(matches!(c.call(Action::RebaseAbortDraftBackup(bad)),Reply::Failure(_)));assert!(std::fs::read_dir(&dst).unwrap().next().is_none());
+        std::fs::write(p.join("a.txt"),b"external changed\n").unwrap();let changed=snapshot(&p);assert!(matches!(c.call(Action::RebaseAbortDraftBackup(request(&receipt,&dst))),Reply::Failure(_)));assert_unchanged(&changed,&p);assert!(std::fs::read_dir(&dst).unwrap().next().is_none());
+        std::fs::write(p.join("a.txt"),b"real paused rebase user draft\n").unwrap();let pre=snapshot(&p);let receipt=capture(&mut c,&r);
+        let occupied=make_vault();std::fs::write(occupied.path().join("existing"),b"do not overwrite").unwrap();assert!(matches!(c.call(Action::RebaseAbortDraftBackup(request(&receipt,&occupied.path().canonicalize().unwrap()))),Reply::Failure(_)));assert_eq!(std::fs::read(occupied.path().join("existing")).unwrap(),b"do not overwrite");assert_unchanged(&pre,&p);
+        let receipt=capture(&mut c,&r);let req=request(&receipt,&dst);let reply=c.call(Action::RebaseAbortDraftBackup(req.clone()));let Reply::RebaseAbortDraftBackup(b)=reply else{panic!("actual independent backup: {reply:?}")};
+        assert!(b.independently_verified&&!b.publication_uncertain&&b.source_unchanged&&!b.write_allowed);assert_eq!(b.tracked_paths,2);assert_eq!(b.selected_untracked_paths,1);assert!(b.stage_objects>=3);assert_eq!(b.backup_digest.len(),32);assert_eq!(b.receipt_digest.len(),32);
+        let raw=std::fs::read(dst.join(&b.backup_relative_path)).unwrap();assert!(raw.starts_with(b"GITDOCK-REBASE-DRAFT\x01"));assert!(raw.windows(b"real paused rebase user draft\n".len()).any(|w|w==b"real paused rebase user draft\n"));assert!(raw.windows(b"untracked user file\n".len()).any(|w|w==b"untracked user file\n"));assert!(!raw.windows(b"not selected\n".len()).any(|w|w==b"not selected\n"));let index=std::fs::read(p.join(".git/index")).unwrap();assert!(raw.windows(index.len()).any(|w|w==index.as_slice()));assert!(dst.join(&b.receipt_relative_path).is_file());assert_unchanged(&pre,&p);
+        assert!(matches!(c.call(Action::RebaseAbortDraftBackup(req)),Reply::Failure(_)));assert_unchanged(&pre,&p);
+        ok(&exe,&p,&["rebase","--abort"]);assert_eq!(tip(&exe,&p),old);let post=snapshot(&p);let Reply::Repository(reopened)=c.open(&p,true)else{panic!("reopen")};
+        let Reply::RebaseAbortReview(v)=c.call(Action::RebaseAbortReview(review(&reopened,&receipt)))else{panic!("verified independent backup and external abort")};assert!(v.native_abort_verified&&v.draft_backup_created&&!v.write_allowed);assert_eq!(v.draft_backup_digest,b.backup_digest);assert_unchanged(&post,&p);
+        std::fs::write(dst.join(&b.backup_relative_path),b"external damaged archive").unwrap();let Reply::RebaseAbortReview(v)=c.call(Action::RebaseAbortReview(review(&reopened,&receipt)))else{panic!("external abort still proven independently")};assert!(v.native_abort_verified&&!v.draft_backup_created&&v.draft_backup_digest.is_empty());assert_unchanged(&post,&p);
+    }
+}

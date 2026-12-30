@@ -784,6 +784,7 @@ impl<'a> PreparedStage<'a>{
     async fn stop(&mut self)->bool{self.child.stdin.take();match timeout(WAIT,self.isolation.wait(&mut self.child)).await{Ok(Ok(s))=>s.success(),_=>{let _=self.isolation.stop();false}}}
     async fn finish(&mut self)->bool{let ok=self.exchange("abort\n",b"abort: ok\n").await.is_ok();self.stop().await&&ok}
     pub(crate) async fn abort(mut self){let _=self.finish().await;}
+    pub(crate) async fn abort_verified(mut self)->bool{self.finish().await}
     pub(crate) async fn publish(mut self,bytes:&[u8],expected:[u8;32])->Publication{
         use std::io::Write;
         if self.verify().is_err()||bytes.len()>LIMIT as usize||bytes.len()<12||!bytes.starts_with(b"DIRC")||

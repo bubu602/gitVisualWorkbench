@@ -123,7 +123,7 @@ class Native:
                     env[name] = os.environ[name]
             system = pathlib.Path(env.get("SystemRoot", r"C:\Windows")) / "System32"
             paths = [self.exe.parent, system]
-            if self.exe.parent.name.lower() == "bin" and self.exe.parent.parent.name.lower() in ("mingw64", "mingw32", "clangarm64"):
+            if self.exe.parent.name.lower() == "bin" and self.exe.parent.parent.name.lower() in ("mingw64", "mingw32", "ucrt64", "clangarm64"):
                 paths.insert(1, self.exe.parent.parent.parent / "usr" / "bin")
         else:
             paths = [self.exe.parent, pathlib.Path("/usr/bin"), pathlib.Path("/bin")]
@@ -422,6 +422,7 @@ def execute(args):
         "scope": "native_disposable_ref_transaction_primitives_only",
         "actual_os": platform.system(), "actual_arch": platform.machine(),
         "git_executable_sha256": digest,
+        "runner_layout": args.runner_layout,
         "production_writes_authorized": False,
         "platform_writer_verified": False,
         "dependency_trust_closure_verified": False,
@@ -468,6 +469,11 @@ def main():
     p.add_argument("--git-executable", required=True, help="explicit canonical real native test executable")
     p.add_argument("--git-sha256", required=True, help="independently selected exact test binary digest")
     p.add_argument("--report", required=True, help="new JSON report path (never an existing file)")
+    runtimes=("mingw64","mingw32","ucrt64","clangarm64")
+    layouts=["linux_canonical_native","darwin_xcrun_native","explicit_exact_executable"]
+    layouts += [prefix+runtime for prefix in ("windows_native_","windows_cmd_launcher_","windows_root_bin_launcher_")
+                for runtime in runtimes]
+    p.add_argument("--runner-layout",choices=layouts,default="explicit_exact_executable")
     args = p.parse_args()
     target = pathlib.Path(args.report)
     demand(target.is_absolute() and not target.exists() and not target.is_symlink(), "report must be new absolute path")
@@ -476,6 +482,7 @@ def main():
     except Exception as exc:
         result = {"scope": "native_disposable_ref_transaction_primitives_only",
                   "actual_os": platform.system(), "all_native_primitives_observed": False,
+                  "runner_layout": args.runner_layout,
                   "production_writes_authorized": False, "platform_writer_verified": False,
                   "dependency_trust_closure_verified": False, "private_durable_store_verified": False,
                   "installed_package_verified": False,

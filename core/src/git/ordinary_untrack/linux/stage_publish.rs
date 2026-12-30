@@ -49,6 +49,8 @@ fn native_hash(n:&Native,repo:&Path,bytes:&[u8],c:&Cancel)->Result<String>{
     line(&n.run(repo,&["hash-object","--no-filters","--stdin"],Some(bytes),c)?)
 }
 impl StageSession{
+    pub(in crate::git) fn is_unborn_removal(&self)->bool{self.source.head.is_empty()&&!self.original.selected_oid.is_empty()}
+
     pub(in crate::git) fn review(repo:Repository,identity:[Id;3],raw_head:String,exe:PathBuf,
         original_plan:Arc<StagePlan>,build:OrdinaryStageBuildQuery,allow_new:bool,c:Cancel)
         ->Result<(OrdinaryStagePublicationReview,Self)>{
@@ -150,8 +152,9 @@ impl StageSession{
         if let Some(id)=self.original.unborn_index{
             let mut extra=vec![id.is_some() as u8];if let Some((dev,ino))=id{extra.extend(dev.to_be_bytes());extra.extend(ino.to_be_bytes());}
             if let Some(rules)=&self.unborn_rules{extra.extend(rules.key.0);}
-            return key(b"unborn-stage-publish-original",&[&self.original.structure.0,&h(&self.original.raw).0,&h(&self.original.live).0,
+            let original=key(b"unborn-stage-publish-original",&[&self.original.structure.0,&h(&self.original.raw).0,&h(&self.original.live).0,
                 &self.source.path,&self.original.live_mode.to_be_bytes(),&extra]);
+            return if self.is_unborn_removal(){key(b"unborn-unstage-publish-original",&[&original.0,self.original.selected_oid.as_bytes(),&h(&self.original.old).0])}else{original};
         }
         key(b"stage-publish-original",&[&self.original.structure.0,&h(&self.original.raw).0,&h(&self.original.old).0,&h(&self.original.live).0,
             &self.source.path,self.source.head.as_bytes(),self.original.selected_oid.as_bytes(),&self.original.live_mode.to_be_bytes()])
@@ -162,7 +165,7 @@ impl StageSession{
             native_hash(&self.native,&repo,&self.candidate_bytes,c)?!=self.candidate_oid||
             private_read(&repo.join(".git/index"),INDEX_CAP)?!=self.candidate_index{return Err(stale());}
         let parsed=if self.source.head.is_empty(){unborn::records(&self.candidate_index,self.source.oid_len)?}else{parse_index(&self.candidate_index,self.source.oid_len)?};
-        if !stage_records(&self.original.records,&parsed,&self.source.path,&self.candidate_oid,self.candidate_mode,self.source.head.is_empty()){return Err(stale());}
+        if !stage_records(&self.original.records,&parsed,&self.source.path,&self.candidate_oid,self.candidate_mode,self.source.head.is_empty()&&!self.is_unborn_removal()){return Err(stale());}
         Session::verify_catalog(&self.native,&repo,&parsed,c)
     }
     fn verify_object_phase(&self,c:&Cancel)->Result<()>{
@@ -174,14 +177,19 @@ impl StageSession{
     fn verify_structure(&self,locks:bool,c:&Cancel)->Result<()>{
         if self.source.structural_loose(locks,self.published_loose.as_ref(),c)?!=self.original.structure{return Err(stale());}Ok(())
     }
+    fn selected_live(&self,c:&Cancel)->Result<(Vec<u8>,ObservationSeal,u32)>{
+        if let Some(rules)=&self.unborn_rules{return rules.selected_live(&self.attributes,c);}
+        self.source.live(&self.attributes,c)
+    }
     fn verify_original(&self,allow_locks:bool,c:&Cancel)->Result<()>{
         self.native.attest()?;canceled_check(c)?;if self.started.elapsed()>=REVIEW_TTL{return Err(stale());}
         self.verify_structure(allow_locks,c)?;if self.source.raw_index()?!=self.original.raw{return Err(stale());}
         if let Some(id)=self.original.unborn_index{if self.source.unborn_index_identity()?!=id{return Err(stale());}}
         if let Some(rules)=&self.unborn_rules{rules.recheck(c)?;}
         self.config.recheck(c)?;
-        let (bytes,seal,mode)=self.source.live(&self.attributes,c)?;
+        let (bytes,seal,mode)=self.selected_live(c)?;
         if bytes!=self.original.live||seal!=self.original.live_seal||mode!=self.original.live_mode{return Err(stale());}
+        if self.is_unborn_removal(){let private=self._scratch.path().join("candidate");if self.native.run(&private,&["cat-file","blob",&self.original.selected_oid],None,c)?!=self.original.old||native_hash(&self.native,&private,&self.original.old,c)?!=self.original.selected_oid{return Err(stale());}}
         self.verify_candidate_object(c)?;self.verify_object_phase(c)?;
         self.verify_structure(allow_locks,c)?;if self.source.raw_index()?!=self.original.raw{return Err(stale());}
         if let Some(id)=self.original.unborn_index{if self.source.unborn_index_identity()?!=id{return Err(stale());}}
@@ -214,7 +222,7 @@ impl StageSession{
             if (if raw.is_empty(){verify.join(".git/index").exists()}else{private_read(&verify.join(".git/index"),INDEX_CAP)?!=raw})||
                 private_read(&old_path,FILE_CAP)?!=old||private_read(&live_path,FILE_CAP)?!=live{return Err(stale());}
             Session::verify_catalog(&self.native,&verify,&parsed,c)?;
-            if (if self.source.head.is_empty(){!old.is_empty()||!self.original.selected_oid.is_empty()}else{native_hash(&self.native,&verify,old,c)?!=self.original.selected_oid})||
+            if (if self.source.head.is_empty()&&!self.is_unborn_removal(){!old.is_empty()||!self.original.selected_oid.is_empty()}else{native_hash(&self.native,&verify,old,c)?!=self.original.selected_oid})||
                 native_hash(&self.native,&verify,candidate,c)?!=self.candidate_oid{return Err(stale());}
         }
         Ok(())
@@ -289,7 +297,7 @@ impl StageSession{
         self.verify_structure(false,c)?;if self.source.raw_index()?!=self.candidate_index{return Err(stale());}
         if self.source.head.is_empty()&&(self.published_index_identity.is_none()||self.source.unborn_index_identity()?!=self.published_index_identity){return Err(stale());}
         if let Some(rules)=&self.unborn_rules{rules.recheck(c)?;}
-        let (live,seal,mode)=self.source.live(&self.attributes,c)?;
+        let (live,seal,mode)=self.selected_live(c)?;
         if live!=self.original.live||seal!=self.original.live_seal||mode!=self.original.live_mode{return Err(stale());}
         self.verify_structure(false,c)?;if self.source.raw_index()?!=self.candidate_index{return Err(stale());}
         if self.source.head.is_empty()&&self.source.unborn_index_identity()?!=self.published_index_identity{return Err(stale());}
@@ -314,7 +322,7 @@ impl StageSession{
         let result=self.publish_once(&c);
         match result{
             Ok(Publication::Published)=>{
-                if self.verify_published(&c).is_ok(){self.phase=Phase::Completed;self.readback=true;self.message="实际索引所选行暂存已读回；工作文件、固定 HEAD 和其他索引记录未改变。".into();}
+                if self.verify_published(&c).is_ok(){self.phase=Phase::Completed;self.readback=true;self.message=if self.is_unborn_removal(){"实际索引所选取消暂存行已读回；工作文件、未出生 HEAD 和其他索引记录未改变。".into()}else{"实际索引所选行暂存已读回；工作文件、固定 HEAD 和其他索引记录未改变。".into()};}
                 else {self.phase=Phase::Unknown;self.message="索引发布后读回未证实；保留备份和尝试记录，不重试。".into();}
             },
             Ok(Publication::Unknown)=>{self.phase=Phase::Unknown;self.message="发布或停止状态未知；源候选对象可能已存在，保留备份和尝试记录，不清理、不重试。".into();},

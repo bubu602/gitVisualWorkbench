@@ -91,6 +91,8 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     auto *actions=new QHBoxLayout;v->addLayout(actions);auto *edit=new QPushButton(tr("编辑选中远端（草稿）"));actions->addWidget(edit);auto *again=new QPushButton(tr("重新核对本地快照"));actions->addWidget(again);auto *live=new QPushButton(tr("实时读取资格复核"));live->setObjectName("liveRemotePrepare");live->setEnabled(p.fetch_urls()==1&&p.include_count()==0&&!p.rewrite_rules_present());actions->addWidget(live);auto *auth=new QPushButton(tr("所选远端认证复核"));auth->setObjectName("selectedAuthPrepare");actions->addWidget(auth);auto *close=new QPushButton(tr("关闭"));actions->addWidget(close);
     auto *recoverActions=new QHBoxLayout;v->addLayout(recoverActions);
     auto *upstreamStatus=new QPushButton(tr("核对当前上游与同步状态"));upstreamStatus->setObjectName("ordinaryUpstreamPrepare");upstreamStatus->setEnabled(!repo_.bare()&&!repo_.head_ref().empty());recoverActions->addWidget(upstreamStatus);
+    auto *association=new QPushButton(tr("核实远程与跟踪 · 补设上游"));association->setObjectName("ordinaryAssociationPrepare");association->setEnabled(!repo_.bare()&&!repo_.head_ref().empty());recoverActions->addWidget(association);
+    bool associationRead=false;connect(association,&QPushButton::clicked,&dialog,[&]{associationRead=true;dialog.accept();});
     bool upstreamRead=false;connect(upstreamStatus,&QPushButton::clicked,&dialog,[&]{upstreamRead=true;dialog.accept();});
     auto *publicationRecover=new QPushButton(tr("跟踪发布只读核验"));publicationRecover->setObjectName("liveFetchPublicationRecover");
     publicationRecover->setEnabled(p.remote_name()=="owned"&&repo_.root().rfind("/tmp/gitdock-owned-remote-",0)==0);recoverActions->addWidget(publicationRecover);
@@ -107,6 +109,9 @@ void MainWindow::showRemoteReview(const gitdock::v1::RemoteReview &p,const gitdo
     if(importReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openControlledImportRecheck(p.remote_name());
     if(ordinaryReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openOrdinaryTrackingRecheck(p.remote_name());
     if(publicationReadback&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_)openLiveFetchPublicationRecheck();
+    if(associationRead&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request r;auto *next=r.mutable_ordinary_association_prepare();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());queue({Kind::OrdinaryAssociationPrepare,std::move(r)});
+    }
     if(upstreamRead&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==p.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request r;auto *next=r.mutable_ordinary_upstream_prepare();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());queue({Kind::OrdinaryUpstreamPrepare,std::move(r)});
     }
@@ -355,7 +360,7 @@ void MainWindow::openControlledImportRecheck(const std::string &remote){
     gitdock::v1::Request r;auto *n=r.mutable_controlled_import_recheck();n->set_tree_id(repo_.tree_id());n->set_workspace_id(vault->text().toStdString());n->set_remote_name(remote);n->set_plan_id(QByteArray::fromHex(plan->text().toLatin1()).toStdString());queue({Kind::ControlledImportRecheck,std::move(r)});
 }
 
-void MainWindow::showOrdinaryUpstreamPlan(const gitdock::v1::OrdinaryUpstreamPlan &p,const gitdock::v1::OrdinaryUpstreamPrepare &q){
+void MainWindow::showOrdinaryUpstreamPlan(const gitdock::v1::OrdinaryUpstreamPlan &p,const gitdock::v1::OrdinaryUpstreamPrepare &q,quint64 requestId){
     using namespace gitdock::v1;
     const auto len=repo_.object_format()=="sha256"?64u:40u;
     auto oid=[&](const std::string &s){return s.size()==len&&s.find_first_not_of("0123456789abcdef")==std::string::npos&&s.find_first_not_of('0')!=std::string::npos;};
@@ -396,9 +401,9 @@ void MainWindow::showOrdinaryUpstreamPlan(const gitdock::v1::OrdinaryUpstreamPla
     auto refresh=[&]{const auto count=files->selectionModel()->selectedRows().size();editConsent->setEnabled(ready&&count>0&&count<=4);if(count==0||count>4)editConsent->setChecked(false);
         run->setEnabled(ready&&consent->isChecked()&&count<=4&&(count==0||editConsent->isChecked()));};
     connect(files,&QTableWidget::itemSelectionChanged,&dialog,refresh);connect(consent,&QCheckBox::toggled,&dialog,refresh);connect(editConsent,&QCheckBox::toggled,&dialog,refresh);connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
-    const auto gen=generation_;if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=p.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    const auto gen=generation_;if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=p.tree_id()||pages_->currentWidget()!=historyPage_){if(ready&&!active_&&gen==generation_)retireScopedReadReceipt(requestId);return;}
     if(reread){gitdock::v1::Request r;auto *next=r.mutable_remote_review();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());queue({Kind::RemoteReview,std::move(r)});return;}
-    const auto selection=files->selectionModel()->selectedRows();if(!ready||!consent->isChecked()||selection.size()>4||(!selection.empty()&&!editConsent->isChecked()))return;
+    const auto selection=files->selectionModel()->selectedRows();if(!ready||!consent->isChecked()||selection.size()>4||(!selection.empty()&&!editConsent->isChecked())){if(ready)retireScopedReadReceipt(requestId);return;}
     gitdock::v1::Request r;auto *next=r.mutable_ordinary_upstream_read();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());next->set_receipt_id(p.receipt_id());next->set_explicitly_read_local_remote(true);
     for(const auto &row:selection)next->add_edit_path_keys(p.edit_candidates(row.row()).path_key());next->set_explicitly_read_selected_edits(!selection.empty());queue({Kind::OrdinaryUpstreamRead,std::move(r)});
 }
@@ -437,4 +442,32 @@ void MainWindow::showOrdinaryUpstreamObservation(const gitdock::v1::OrdinaryUpst
     if(action==1){workspaceNav_->click();return;}
     gitdock::v1::Request r;if(action==2){auto *next=r.mutable_ordinary_upstream_prepare();next->set_tree_id(v.tree_id());next->set_remote_name(v.remote_name());queue({Kind::OrdinaryUpstreamPrepare,std::move(r)});}
     if(action==3){auto *next=r.mutable_remote_review();next->set_tree_id(v.tree_id());next->set_remote_name(v.remote_name());queue({Kind::RemoteReview,std::move(r)});}
+}
+
+
+void MainWindow::showOrdinaryAssociationPlan(const gitdock::v1::OrdinaryAssociationPlan &p,const gitdock::v1::OrdinaryAssociationPrepare &q,quint64 requestId){
+    const auto len=repo_.object_format()=="sha256"?64u:40u;auto oid=[&](const std::string &s){return s.size()==len&&s.find_first_not_of("0123456789abcdef")==std::string::npos&&s.find_first_not_of('0')!=std::string::npos;};
+    const bool ready=p.association_absent()&&p.profile_verified()&&p.receipt_id().size()==32&&oid(p.tracking_oid());
+    if(p.tree_id()!=q.tree_id()||p.remote_name()!=q.remote_name()||p.local_branch()!="refs/heads/main"||p.local_oid()!=repo_.head_oid()||!oid(p.local_oid())||p.tracking_ref()!="refs/remotes/"+p.remote_name()+"/main"||(!ready&&!p.receipt_id().empty())){offline(tr("补设上游预核验响应与当前选择不一致。"));return;}
+    QDialog d(this);d.setWindowTitle(tr("核实远程与跟踪 · 上游补设预核验"));d.resize(760,430);auto *layout=new QVBoxLayout(&d);
+    layout->addWidget(plain(tr("本地分支：%1\n完整 HEAD：%2\n所选远端：%3\n本地跟踪：%4\n尖端：%5").arg(text(p.local_branch()),text(p.local_oid()),text(p.remote_name()),text(p.tracking_ref()),p.tracking_oid().empty()?tr("未确认"):text(p.tracking_oid()))));
+    layout->addWidget(plain(ready?tr("仅本仓库直接配置，两项上游配置均不存在。尚未实际核实远端；不保存。"):tr("已有上游配置或范围未通过核验，不覆盖既有配置。")));
+    auto *consent=new QCheckBox(tr("明确同意实际读取已登记的本地接收器；不联网、不抓取、不写入"));consent->setObjectName("ordinaryAssociationConsent");consent->setEnabled(ready);layout->addWidget(consent);
+    auto *readButton=new QPushButton(tr("核实三方完整标识"));readButton->setObjectName("ordinaryAssociationRead");readButton->setEnabled(false);layout->addWidget(readButton);
+    auto *save=new QPushButton(tr("仅设置上游（当前安装尚未开放配置原子写入）"));save->setObjectName("ordinaryAssociationSaveBlocked");save->setEnabled(false);layout->addWidget(save);auto *cancel=new QPushButton(tr("暂不设置"));layout->addWidget(cancel);
+    connect(consent,&QCheckBox::toggled,&d,[&](bool on){readButton->setEnabled(ready&&on);});connect(readButton,&QPushButton::clicked,&d,&QDialog::accept);connect(cancel,&QPushButton::clicked,&d,&QDialog::reject);
+    const auto gen=generation_;if(d.exec()!=QDialog::Accepted||!ready||!consent->isChecked()||!hasRepo_||active_||gen!=generation_||repo_.tree_id()!=p.tree_id()||pages_->currentWidget()!=historyPage_){if(ready&&!active_&&gen==generation_)retireScopedReadReceipt(requestId);return;}
+    gitdock::v1::Request r;auto *next=r.mutable_ordinary_association_read();next->set_tree_id(p.tree_id());next->set_remote_name(p.remote_name());next->set_receipt_id(p.receipt_id());next->set_explicitly_read_local_remote(true);queue({Kind::OrdinaryAssociationRead,std::move(r)});
+}
+void MainWindow::showOrdinaryAssociationObservation(const gitdock::v1::OrdinaryAssociationObservation &v,const gitdock::v1::OrdinaryAssociationRead &q){
+    using namespace gitdock::v1;const auto len=repo_.object_format()=="sha256"?64u:40u;auto oid=[&](const std::string &s){return s.size()==len&&s.find_first_not_of("0123456789abcdef")==std::string::npos&&s.find_first_not_of('0')!=std::string::npos;};
+    const auto state=v.state();const bool match=state==ORDINARY_ASSOCIATION_RESULT_STATE_MATCH,diverged=state==ORDINARY_ASSOCIATION_RESULT_STATE_DIVERGED,absent=state==ORDINARY_ASSOCIATION_RESULT_STATE_REMOTE_ABSENT,unknown=state==ORDINARY_ASSOCIATION_RESULT_STATE_REMOTE_UNKNOWN;
+    const bool remote=v.native_remote_verified();const bool equal=v.local_oid()==v.tracking_oid()&&v.local_oid()==v.actual_remote_oid();
+    if(v.tree_id()!=q.tree_id()||v.remote_name()!=q.remote_name()||v.receipt_id()!=q.receipt_id()||v.receipt_id().size()!=32||v.local_branch()!="refs/heads/main"||v.local_oid()!=repo_.head_oid()||!oid(v.local_oid())||!oid(v.tracking_oid())||v.tracking_ref()!="refs/remotes/"+v.remote_name()+"/main"||!v.receipt_consumed()||!v.exact_old_config_unchanged()||v.setting_available()||v.source_write_performed()||v.network_used()||v.native_candidate_verified()!=match||!(match||diverged||absent||unknown)|| (match&&(!remote||!equal))||(diverged&&(!remote||equal||!oid(v.actual_remote_oid())))||(absent&&(!remote||!v.actual_remote_oid().empty()))||(unknown&&(remote||!v.actual_remote_oid().empty()))){offline(tr("补设上游观察响应与实际选择不一致。"));return;}
+    QDialog d(this);d.setWindowTitle(tr("核实远程与跟踪 · 实际只读结果"));d.resize(760,430);auto *layout=new QVBoxLayout(&d);
+    layout->addWidget(plain(tr("本地提交：%1\n本地跟踪：%2\n实际远程：%3").arg(text(v.local_oid()),text(v.tracking_oid()),v.actual_remote_oid().empty()?tr("未确认"):text(v.actual_remote_oid()))));
+    auto *status=plain(match?tr("三方一致。私有原生候选配置核实通过，但没有写入本机配置。"):diverged?tr("三方不一致，必须先重新核对差异，不设置上游。"):absent?tr("实际远程引用不存在，不设置上游。"):tr("实际远程状态未知，不设置上游。"));status->setObjectName("ordinaryAssociationStatus");layout->addWidget(status);
+    auto *save=new QPushButton(tr("仅设置上游（未开放原子写入）"));save->setObjectName("ordinaryAssociationSaveBlocked");save->setEnabled(false);layout->addWidget(save);layout->addWidget(plain(tr("本机旧配置保持原样；没有生产配置备份、写入回读或推送结果。此次核验已使用，后续须重新核验。")));
+    auto *back=new QPushButton(tr("返回重新核验"));auto *close=new QPushButton(tr("暂不设置"));layout->addWidget(back);layout->addWidget(close);connect(back,&QPushButton::clicked,&d,&QDialog::accept);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    const auto gen=generation_;if(d.exec()==QDialog::Accepted&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_){gitdock::v1::Request r;auto *next=r.mutable_ordinary_association_prepare();next->set_tree_id(v.tree_id());next->set_remote_name(v.remote_name());queue({Kind::OrdinaryAssociationPrepare,std::move(r)});}
 }

@@ -1,11 +1,12 @@
 //! GD208 bounded read-only prior-original abort risk and terminal proof.
-//! Never execute abort, reset, checkout, stash, source Git, draft save, or
+//! Never execute abort, reset, checkout, stash, source Git, or
 //! destructive action. The external native abort is independently observed.
 use super::*;
 use crate::pb::{RebaseAbortCaptureQuery,RebaseAbortReceipt,RebaseAbortReviewQuery,RebaseAbortReview};
 use cap_std::{ambient_authority,fs::Dir};
 use cap_fs_ext::MetadataExt as CapMetadataExt;
 use std::collections::{BTreeMap,BTreeSet};
+#[cfg(target_os="linux")] mod draft_backup;
 const MAX_FILES:usize=64;
 const MAX_BYTES:u64=16*1024*1024;
 fn reject()->Failure{failure(ErrorCode::Unsupported,"实际中止回读仅支持无自动贮藏、简单根文件的普通工作树；不会中止或另存草稿")}
@@ -77,17 +78,17 @@ async fn index_paths(g:&Git,ctx:&Context,view:&Path,c:&Cancel)->Result<BTreeSet<
         if paths.insert(path.to_vec()){add_path(&mut seen,path)?;}
     }Ok(paths)
 }
-pub(super) struct AbortPreimage{old:Tree,live:Work,untracked:BTreeSet<Vec<u8>>,risk:Vec<String>,extra:Vec<ObservationSeal>}
+pub(super) struct AbortPreimage{old:Tree,live:Work,untracked:BTreeSet<Vec<u8>>,risk:Vec<String>,extra:Vec<ObservationSeal>,index_seal:ObservationSeal,#[cfg(target_os="linux")] draft:draft_backup::State}
 pub(super) async fn capture(g:&Git,ctx:&Context,view:&Path,old:&str,c:&Cancel)->Result<AbortPreimage>{
     let x=extra(ctx,c,true)?;let original=Box::pin(old_tree(g,ctx,view,old,c)).await?;let indexed=index_paths(g,ctx,view,c).await?;let live=work_stable(ctx,c)?;
     let mut all=BTreeSet::new();for path in original.keys().chain(live.keys()).chain(indexed.iter()){all.insert(path.clone());}
     let mut names=BTreeSet::new();for p in &all{add_path(&mut names,p)?;}
     let untracked=live.keys().filter(|p|!original.contains_key(*p)&&!indexed.contains(*p)).cloned().collect::<BTreeSet<_>>();
     let risk=all.iter().filter(|p|!untracked.contains(*p)&&original.get(*p)!=live.get(*p).map(|v|&v.blob)).map(|p|path_display(p)).collect::<Vec<_>>();
-    let a=AbortPreimage{old:original,live,untracked,risk,extra:x};recheck_pre(ctx,&a,c)?;Ok(a)
+    let index_seal=field(&Reader::fixed_metadata_root(Path::new(&ctx.repo.git_dir))?,"index",c)?.seal();let a=AbortPreimage{old:original,live,untracked,risk,extra:x,index_seal,#[cfg(target_os="linux")]draft:draft_backup::State::new()?};recheck_pre(ctx,&a,c)?;Ok(a)
 }
 pub(super) fn recheck_pre(ctx:&Context,p:&AbortPreimage,c:&Cancel)->Result<()>{
-    if work_stable(ctx,c)?!=p.live||extra(ctx,c,true)?!=p.extra{return Err(stale());}Ok(())
+    if work_stable(ctx,c)?!=p.live||extra(ctx,c,true)?!=p.extra||field(&Reader::fixed_metadata_root(Path::new(&ctx.repo.git_dir))?,"index",c)?.seal()!=p.index_seal{return Err(stale());}Ok(())
 }
 fn abort_logs(p:&Receipt,after:&Snapshot)->Result<()>{
     // Direct abort does not update the original branch or append its log.
@@ -109,13 +110,14 @@ impl Git{
         let p=self.rebase_completion.lock().map_err(|_|failed())?.clone().ok_or_else(stale)?;let a=p.abort.as_ref().ok_or_else(stale)?;
         if p.report.receipt_id!=report.receipt_id{return Err(stale());}
         Ok(RebaseAbortReceipt{query:Some(q),receipt_id:report.receipt_id,original_branch:report.branch,original_oid:report.original_oid,observed_detached_oid:report.observed_detached_oid,
-            draft_risk_paths:a.risk.clone(),untracked_paths:a.untracked.iter().map(|v|path_display(v)).collect(),no_autostash_verified:true,original_tree_verified:true,raw_worktree_observed:true,draft_backup_created:false,write_allowed:false})
+            draft_risk_paths:a.risk.clone(),untracked_paths:a.untracked.iter().map(|v|path_display(v)).collect(),no_autostash_verified:true,original_tree_verified:true,raw_worktree_observed:true,draft_backup_created:false,write_allowed:false,draft_backup_challenge:{#[cfg(target_os="linux")]{a.draft.challenge.to_vec()}#[cfg(not(target_os="linux"))]{vec![]}}})
     }
     pub async fn rebase_abort_review(&self,ctx:&Context,q:RebaseAbortReviewQuery,c:Cancel)->Result<RebaseAbortReview>{
         let p=self.rebase_completion.lock().map_err(|_|failed())?.clone().ok_or_else(stale)?;
         let a=p.abort.as_ref().ok_or_else(stale)?;
         if q.receipt_id!=p.report.receipt_id||p.report.query.as_ref().map(|v|v.tree_id.as_str())!=Some(q.tree_id.as_str())||identity(ctx,&q.tree_id)?!=p.id{return Err(stale());}
         let mut out=RebaseAbortReview{query:Some(q.clone()),status:"not_aborted".into(),original_branch:p.report.branch.clone(),original_oid:p.report.original_oid.clone(),draft_backup_created:false,write_allowed:false,..Default::default()};
+        #[cfg(target_os="linux")] if let Some(digest)=a.draft.verified_digest(ctx,&c){out.draft_backup_created=true;out.draft_backup_digest=digest.to_vec();}
         let after=stable(ctx,&q.tree_id,&p.report.branch,&c)?;
         if after.markers.active{return Ok(out);} // not evidence of abort
         let old=attached(&after,&p.report.branch,ctx.oid_len)?;
@@ -130,5 +132,11 @@ impl Git{
         if stable(ctx,&q.tree_id,&p.report.branch,&c)?!=after||super::super::maintenance::snapshot(ctx,&q.tree_id,&c,None)?!=objects||extra(ctx,&c,false)?!=x||work_stable(ctx,&c)?!=work||self.rebase_completion.lock().map_err(|_|failed())?.as_ref().map(|v|v.report.receipt_id.as_slice())!=Some(q.receipt_id.as_slice()){return Err(stale());}
         if *c.borrow(){return Err(canceled());}
         out.status="aborted_observed".into();out.observed_restored_oid=old;out.native_abort_verified=true;out.all_refs_unchanged=true;out.index_matches_original=true;out.tracked_worktree_matches_original=true;out.pre_untracked_retained=true;out.no_autostash_verified=true;out.remaining_untracked_paths=a.untracked.iter().map(|v|path_display(v)).collect();Ok(out)
+    }
+}
+impl Git{
+    pub async fn rebase_abort_draft_backup(&self,ctx:&Context,q:crate::pb::RebaseAbortDraftBackupQuery,c:Cancel)->Result<crate::pb::RebaseAbortDraftBackup>{
+        #[cfg(target_os="linux")]{Box::pin(draft_backup::backup(self,ctx,q,c)).await}
+        #[cfg(not(target_os="linux"))]{let _=(ctx,q,c);Err(reject())}
     }
 }

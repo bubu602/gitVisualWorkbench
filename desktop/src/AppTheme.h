@@ -11,6 +11,7 @@ inline void applyGitDockTheme(QApplication &app) {
         QLabel#brand { color: #131C30; font-size: 26px; font-weight: 700; }
         QLabel#title { color: #131C30; font-size: 22px; font-weight: 700; }
         QLabel#section { color: #131C30; font-size: 17px; font-weight: 700; }
+        QLabel[sidebarHeading="true"] { color: #53637F; font-size: 14px; font-weight: 700; padding: 4px 2px 2px 2px; }
         QLabel#info, QLabel[semanticInfo="true"] { color: #53637F; background: #F4F8FF; padding: 10px; border-radius: 6px; }
         QLabel[commandPreview="true"] { color: #F7FAFF; background: #1D2A42; border: 1px solid #1D2A42; border-radius: 6px; padding: 10px 12px; }
         QScrollBar#commandPreviewHorizontal:horizontal { background: #EDF2FA; height: 12px; margin: 0; border-radius: 5px; }
@@ -19,7 +20,9 @@ inline void applyGitDockTheme(QApplication &app) {
         QScrollBar#commandPreviewHorizontal::add-page:horizontal, QScrollBar#commandPreviewHorizontal::sub-page:horizontal { background: transparent; }
         QPushButton { border: 1px solid #B6C3D8; border-radius: 7px; padding: 8px 12px; min-height: 23px; background: #FFF; }
         QPushButton:hover { background: #E5EEFF; border-color: #164FEB; }
-        QWidget#sidebar QPushButton { padding: 8px 8px; }
+        QWidget#sidebar QPushButton { padding: 5px 8px; min-height: 23px; text-align: left; }
+        QWidget#sidebarNavigation { background: #F4F8FF; }
+        QComboBox#sidebarCategoryJump { background: #FFFFFF; margin: 4px 6px; }
         QPushButton[primary="true"] { background: #164FEB; border-color: #164FEB; color: white; font-weight: 700; }
         QPushButton[primary="true"]:hover { background: #1642CB; }
         QPushButton:disabled { background: #F6F8FC; color: #697996; border-color: #D9E1EE; }

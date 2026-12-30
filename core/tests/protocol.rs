@@ -20,6 +20,8 @@ mod commit_note;
 mod ref_check;
 #[path = "protocol/file_hash.rs"]
 mod file_hash;
+#[path = "protocol/selected_live_hash.rs"]
+mod selected_live_hash;
 #[path = "protocol/object_diagnostics.rs"]
 mod object_diagnostics;
 #[path = "protocol/ref_diagnostics.rs"]
@@ -2586,6 +2588,9 @@ mod binary_conflict_preview;
 mod text_conflict_preview;
 #[path="protocol/reset_readback.rs"]
 mod reset_readback;
+#[cfg(target_os="linux")]
+#[path="protocol/flow07_reset_restore.rs"]
+mod flow07_reset_restore;
 #[cfg(unix)]
 #[path="protocol/rebase_completion.rs"]
 mod rebase_completion;
@@ -2598,9 +2603,31 @@ mod rebase_abort;
 #[cfg(target_os="linux")]
 #[path="protocol/ordinary_conflict_index.rs"]
 mod ordinary_conflict_index;
+#[cfg(target_os="linux")]
+#[path="protocol/manual_conflict_publish.rs"]
+mod manual_conflict_publish;
 
 #[path="protocol/flow14_local_preflight.rs"]
 mod flow14_local_preflight;
 
 #[path="protocol/unborn_stage.rs"]
 mod unborn_stage;
+
+#[cfg(target_os="linux")]
+#[path="protocol/migration_target_readiness.rs"]
+mod migration_target_readiness;
+
+#[cfg(not(target_os="linux"))]
+#[test]
+fn selected_migration_local_unsupported_platform_no_false_empty(){
+    use gitdock_core::pb::{MigrationTargetReviewQuery,MigrationBridgeKind,MigrationSourceKind};
+    let repo=workspace_fixture("sha1");let root=repo.path();
+    std::fs::write(root.join("f"),b"source fixture").unwrap();git(root,&["add","f"]);git(root,&["commit","-qm","base"]);
+    let selected=TempDir::new().unwrap();let path=selected.path().canonicalize().unwrap().join("target");std::fs::create_dir(&path).unwrap();
+    let mut c=Client::new();c.hello();let Reply::Repository(open)=c.open(root,true)else{panic!("open")};
+    let before=snapshot(root);
+    let response=c.call(Action::MigrationTargetReview(MigrationTargetReviewQuery{tree_id:open.tree_id,kind:MigrationBridgeKind::P4 as i32,mode:1,source:MigrationSourceKind::Depot as i32,
+        target_directory:path.to_str().unwrap().into(),explicitly_selected:true,input_id:"a".repeat(32),..Default::default()}));
+    assert!(matches!(response,Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
+    assert!(std::fs::read_dir(path).unwrap().next().is_none());assert_unchanged(&before,root);c.close_cleanly();
+}

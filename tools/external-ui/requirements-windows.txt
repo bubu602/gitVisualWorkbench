@@ -1,0 +1,6 @@
+# Driver dependencies only; install in a fresh isolated Python environment.
+pywinauto==0.6.9
+pywin32==310
+comtypes==1.4.11
+Pillow==11.3.0
+psutil==7.0.0

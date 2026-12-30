@@ -315,6 +315,17 @@ jobs:
             cargo test --locked --manifest-path core/Cargo.toml --test protocol linked_stage_flow09_ \
               --config 'profile.dev.package.sha2.opt-level=3' \
               --config 'profile.dev.package.digest.opt-level=3'
+          # New ordinary-source scoped paths must run the actual pinned
+          # native binary rather than receive credit for unpinned refusals.
+          for case in unborn_stage:: selected_live_hash:: manual_conflict_publish:: \
+                      migration_target_readiness:: rebase_abort:: flow07_reset_restore:: \
+                      flow13:: flow14_local_preflight:: flow15_shared_repository_; do
+            GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
+              CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
+              cargo test --locked --manifest-path core/Cargo.toml --test protocol "$case" \
+                --config 'profile.dev.package.sha2.opt-level=3' \
+                --config 'profile.dev.package.digest.opt-level=3'
+          done
       - name: Build desktop and core
         run: cmake --build build --config Release --parallel 2
       - name: Prepare optional source-build visual evidence directory

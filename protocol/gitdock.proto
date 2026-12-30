@@ -7,6 +7,11 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    RebaseAbortDraftBackupQuery rebase_abort_draft_backup = 540;
+    OrdinaryManualConflictReviewQuery ordinary_manual_conflict_review = 560;
+    OrdinaryConflictIndexBackupQuery ordinary_manual_conflict_backup = 561;
+    OrdinaryManualConflictConfirmQuery ordinary_manual_conflict_confirm = 562;
+    OrdinaryConflictIndexStatusQuery ordinary_manual_conflict_status = 563;
     RebaseAbortCaptureQuery rebase_abort_capture = 530;
     RebaseAbortReviewQuery rebase_abort_review = 532;
     OrdinaryConflictIndexReviewQuery ordinary_conflict_index_review = 535;
@@ -49,6 +54,9 @@ message Request {
     OrdinaryBornConfirmRequest ordinary_born_confirm = 421;
     OrdinaryBornRecoverRequest ordinary_born_recover = 422;
     OrdinaryFirstMultiPlanRequest ordinary_first_multi_plan = 380;
+    OrdinaryFirstFourPlanRequest ordinary_first_four_plan = 575;
+    OrdinaryFirstConfirmRequest ordinary_first_four_confirm = 576;
+    OrdinaryFirstRecoverRequest ordinary_first_four_recover = 577;
     OrdinaryFirstConfirmRequest ordinary_first_multi_confirm = 381;
     OrdinaryFirstRecoverRequest ordinary_first_multi_recover = 382;
     OrdinaryFirstPlanRequest ordinary_first_plan = 350;
@@ -101,6 +109,8 @@ message Request {
     LiveFetchPreview live_fetch_preview = 321;
     LiveRemotePrepare live_remote_prepare = 301;
     LiveRemoteRead live_remote_read = 302;
+    OrdinaryAssociationPrepare ordinary_association_prepare = 545;
+    OrdinaryAssociationRead ordinary_association_read = 546;
     OrdinaryUpstreamPrepare ordinary_upstream_prepare = 520;
     OrdinaryUpstreamRead ordinary_upstream_read = 521;
     OwnedPolicyProbe owned_policy_probe = 266;
@@ -191,6 +201,7 @@ message Request {
     RecoveryLabAction recovery_lab_action = 212;
     RecoveryLabOutcomeQuery recovery_lab_outcome = 213;
     MigrationBridgeQuery migration_bridge = 181;
+    MigrationTargetReviewQuery migration_target_review = 570;
     MigrationQuiltQuery migration_quilt = 182;
     MigrationCvsQuery migration_cvs = 183;
     MigrationToolQuery migration_tool = 184;
@@ -231,11 +242,17 @@ message Request {
     OrdinaryStagePreviewQuery ordinary_stage_preview = 311;
     OrdinaryStageBuildQuery ordinary_stage_build = 313;
     OrdinaryStagePublicationReviewQuery ordinary_stage_publication_review = 340;
+    UnbornSharedRuleReviewQuery unborn_shared_rule_review = 565;
     UnbornStagePreviewQuery unborn_stage_preview = 525;
     OrdinaryStagePublicationReviewQuery unborn_stage_review = 526;
     OrdinaryStagePublicationBackupQuery unborn_stage_backup = 527;
     OrdinaryStagePublicationConfirmQuery unborn_stage_confirm = 528;
     OrdinaryStagePublicationStatusQuery unborn_stage_status = 529;
+    UnbornUnstagePreviewQuery unborn_unstage_preview = 550;
+    OrdinaryStagePublicationReviewQuery unborn_unstage_review = 551;
+    OrdinaryStagePublicationBackupQuery unborn_unstage_backup = 552;
+    OrdinaryStagePublicationConfirmQuery unborn_unstage_confirm = 553;
+    OrdinaryStagePublicationStatusQuery unborn_unstage_status = 554;
     OrdinaryStagePublicationBackupQuery ordinary_stage_publication_backup = 341;
     OrdinaryStagePublicationConfirmQuery ordinary_stage_publication_confirm = 342;
     OrdinaryStagePublicationStatusQuery ordinary_stage_publication_status = 343;
@@ -281,6 +298,8 @@ message Request {
     RefLookupQuery ref_lookup = 98;
     ObjectInspectQuery object_inspect = 96;
     IndexInspectQuery index_inspect = 95;
+    SelectedLiveHashPrepare selected_live_hash_prepare = 555;
+    SelectedLiveHashRead selected_live_hash_read = 556;
     FileHashQuery file_hash = 94;
     RefNameQuery ref_name_check = 93;
     ReplacementQuery replacements = 69;
@@ -422,6 +441,11 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    RebaseAbortDraftBackup rebase_abort_draft_backup = 541;
+    OrdinaryManualConflictReview ordinary_manual_conflict_review = 560;
+    OrdinaryConflictIndexBackup ordinary_manual_conflict_backup = 561;
+    OrdinaryManualConflictStatus ordinary_manual_conflict_confirm = 562;
+    OrdinaryManualConflictStatus ordinary_manual_conflict_status = 563;
     RebaseAbortReceipt rebase_abort_capture = 531;
     RebaseAbortReview rebase_abort_review = 533;
     OrdinaryConflictIndexReview ordinary_conflict_index_review = 535;
@@ -464,6 +488,9 @@ message Response {
     OwnedFirstStatus ordinary_born_confirm = 421;
     OwnedFirstStatus ordinary_born_recover = 422;
     OrdinaryFirstPlan ordinary_first_multi_plan = 380;
+    OrdinaryFirstPlan ordinary_first_four_plan = 575;
+    OwnedFirstStatus ordinary_first_four_confirm = 576;
+    OwnedFirstStatus ordinary_first_four_recover = 577;
     OwnedFirstStatus ordinary_first_multi_confirm = 381;
     OwnedFirstStatus ordinary_first_multi_recover = 382;
     OrdinaryFirstPlan ordinary_first_plan = 350;
@@ -510,6 +537,8 @@ message Response {
     LiveFetchObservation live_fetch_observation = 322;
     LiveRemotePlan live_remote_plan = 303;
     LiveRemoteObservation live_remote_observation = 304;
+    OrdinaryAssociationPlan ordinary_association_plan = 547;
+    OrdinaryAssociationObservation ordinary_association_observation = 548;
     OrdinaryUpstreamPlan ordinary_upstream_plan = 522;
     OrdinaryUpstreamObservation ordinary_upstream_observation = 523;
     OwnedRemoteResultObservation owned_remote_result_observation = 461;
@@ -597,6 +626,7 @@ message Response {
     RecoveryLabState recovery_lab_action = 212;
     RecoveryLabOutcome recovery_lab_outcome = 213;
     MigrationBridge migration_bridge = 181;
+    MigrationTargetReview migration_target_review = 570;
     MigrationQuilt migration_quilt = 182;
     MigrationCvs migration_cvs = 183;
     MigrationTool migration_tool = 184;
@@ -632,11 +662,17 @@ message Response {
     OrdinaryStagePreview ordinary_stage_preview = 312;
     OrdinaryStageCandidate ordinary_stage_candidate = 314;
     OrdinaryStagePublicationReview ordinary_stage_publication_review = 340;
+    UnbornSharedRuleReview unborn_shared_rule_review = 565;
     UnbornStagePreview unborn_stage_preview = 525;
     UnbornStageReview unborn_stage_review = 526;
     OrdinaryStagePublicationBackup unborn_stage_backup = 527;
     OrdinaryStagePublicationStatus unborn_stage_confirm = 528;
     OrdinaryStagePublicationStatus unborn_stage_status = 529;
+    UnbornStagePreview unborn_unstage_preview = 550;
+    UnbornStageReview unborn_unstage_review = 551;
+    OrdinaryStagePublicationBackup unborn_unstage_backup = 552;
+    OrdinaryStagePublicationStatus unborn_unstage_confirm = 553;
+    OrdinaryStagePublicationStatus unborn_unstage_status = 554;
     OrdinaryStagePublicationBackup ordinary_stage_publication_backup = 341;
     OrdinaryStagePublicationStatus ordinary_stage_publication_confirm = 342;
     OrdinaryStagePublicationStatus ordinary_stage_publication_status = 343;
@@ -685,6 +721,8 @@ message Response {
     RefLookupResult ref_lookup = 98;
     ObjectInspectResult object_inspect = 96;
     IndexInspectResult index_inspect = 95;
+    SelectedLiveHashPlan selected_live_hash_plan = 557;
+    SelectedLiveHashObservation selected_live_hash_observation = 558;
     FileHashResult file_hash = 94;
     RefNameCheck ref_name_check = 93;
     ReplacementOverview replacements = 70;
@@ -862,6 +900,11 @@ message ObjectInspectField { string name=1; string value=2; string kind=3; strin
 message IndexInspectQuery { string tree_id=1; bytes path_prefix=2; bool conflicts_only=3; }
 message IndexInspectResult { string tree_id=1; bytes path_prefix=2; bool conflicts_only=3; bool index_present=4; string snapshot_id=5; repeated IndexInspectRow rows=6; }
 message IndexInspectRow { bytes path_key=1; string display_path=2; repeated IndexStage stages=3; }
+// Separate exact selected tracked live byte digest; default FileHash remains committed-only.
+message SelectedLiveHashPrepare { string tree_id = 1; bytes path_key = 2; }
+message SelectedLiveHashPlan { string tree_id = 1; bytes path_key = 2; bytes receipt_id = 3; string head_oid = 4; string head_blob_oid = 5; string index_oid = 6; string index_snapshot = 7; string object_format = 8; uint64 max_bytes = 9; }
+message SelectedLiveHashRead { string tree_id = 1; bytes path_key = 2; bytes receipt_id = 3; bool explicitly_read_raw = 4; }
+message SelectedLiveHashObservation { string tree_id = 1; bytes path_key = 2; bytes receipt_id = 3; string head_oid = 4; string head_blob_oid = 5; string index_oid = 6; string index_snapshot = 7; string object_format = 8; string oid = 9; uint64 size = 10; bool no_filters = 11; bool source_rechecked = 12; bool source_write_performed = 13; bool receipt_consumed = 14; }
 message FileHashQuery { string tree_id=1; bytes path_key=2; bool confirm_raw=3; bool use_filters=4; bool write_object=5; bool committed_only=6; }
 message FileHashResult { string tree_id=1; bytes path_key=2; string oid=3; uint64 size=4; string object_format=5; bool committed_only=6; }
 message RefNameQuery { string tree_id=1; string name=2; bool branch=3; }
@@ -1672,6 +1715,12 @@ message OwnedProtectedReviewObservation {
 
 // GD228 ordinary source, direct selected binding and controlled local remote
 // read only. The optional raw edit evidence reads only explicit tracked keys.
+// GD227 read-only readiness; no setting/write command is exposed.
+message OrdinaryAssociationPrepare { string tree_id = 1; string remote_name = 2; }
+message OrdinaryAssociationRead { string tree_id = 1; string remote_name = 2; bytes receipt_id = 3; bool explicitly_read_local_remote = 4; }
+message OrdinaryAssociationPlan { string tree_id = 1; string remote_name = 2; string local_branch = 3; string local_oid = 4; string tracking_ref = 5; string tracking_oid = 6; bytes receipt_id = 7; bool association_absent = 8; bool profile_verified = 9; }
+enum OrdinaryAssociationResultState { ORDINARY_ASSOCIATION_RESULT_STATE_UNSPECIFIED = 0; ORDINARY_ASSOCIATION_RESULT_STATE_MATCH = 1; ORDINARY_ASSOCIATION_RESULT_STATE_DIVERGED = 2; ORDINARY_ASSOCIATION_RESULT_STATE_REMOTE_ABSENT = 3; ORDINARY_ASSOCIATION_RESULT_STATE_REMOTE_UNKNOWN = 4; }
+message OrdinaryAssociationObservation { string tree_id = 1; string remote_name = 2; string local_branch = 3; string local_oid = 4; string tracking_ref = 5; string tracking_oid = 6; string actual_remote_oid = 7; bytes receipt_id = 8; OrdinaryAssociationResultState state = 9; bool native_candidate_verified = 10; bool exact_old_config_unchanged = 11; bool native_remote_verified = 12; bool setting_available = 13; bool source_write_performed = 14; bool network_used = 15; bool receipt_consumed = 16; }
 message OrdinaryUpstreamPrepare { string tree_id = 1; string remote_name = 2; }
 enum OrdinaryUpstreamBindingState {
  ORDINARY_UPSTREAM_BINDING_STATE_UNSPECIFIED = 0;
@@ -1734,6 +1783,37 @@ message MigrationBridge {
   string tree_id = 1; MigrationBridgeKind kind = 2; uint32 mode = 3; MigrationSourceKind source = 4;
   bool command_present = 5; string dependency = 6; bool dependency_present = 7; bool cvsps_present = 8;
   uint32 author_rows = 9; repeated uint32 duplicate_lines = 10; repeated uint32 malformed_lines = 11; bool authors_supplied = 12;
+}
+// GD151/152 selected local metadata review only. Remote addresses/depot
+// strings are never sent; no executable migration plan is returned.
+enum MigrationPathState {
+  MIGRATION_PATH_STATE_UNSPECIFIED = 0;
+  MIGRATION_PATH_STATE_DIRECTORY_OBSERVED = 1;
+  MIGRATION_PATH_STATE_EMPTY = 2;
+  MIGRATION_PATH_STATE_NONEMPTY = 3;
+  MIGRATION_PATH_STATE_MISSING = 4;
+  MIGRATION_PATH_STATE_INACCESSIBLE = 5;
+  MIGRATION_PATH_STATE_UNSAFE = 6;
+  MIGRATION_PATH_STATE_OVERLAP = 7;
+  MIGRATION_PATH_STATE_REMOTE_NOT_CHECKED = 8;
+}
+enum MigrationDependencyState {
+  MIGRATION_DEPENDENCY_STATE_UNSPECIFIED = 0;
+  MIGRATION_DEPENDENCY_STATE_EXECUTABLE_FILE_OBSERVED = 1;
+  MIGRATION_DEPENDENCY_STATE_NOT_FOUND = 2;
+  MIGRATION_DEPENDENCY_STATE_UNVERIFIED = 3;
+}
+message MigrationTargetReviewQuery {
+  string tree_id = 1; MigrationBridgeKind kind = 2; uint32 mode = 3; MigrationSourceKind source = 4;
+  string local_source_directory = 5; string target_directory = 6;
+  bool explicitly_selected = 7; string input_id = 8; string expected_observation_id = 9;
+}
+message MigrationTargetReview {
+  MigrationTargetReviewQuery selection = 1; string observation_id = 2;
+  MigrationPathState source_state = 3; MigrationPathState target_state = 4;
+  bool command_inventory_observed = 5; bool command_present = 6;
+  string dependency = 7; MigrationDependencyState dependency_state = 8;
+  bool remote_access_checked = 9; bool execution_allowed = 10; bool target_write_permission_verified = 11;
 }
 message MigrationQuiltItem { string name = 1; bytes data = 2; }
 message MigrationQuiltQuery { string tree_id = 1; string base_oid = 2; bytes series = 3; repeated MigrationQuiltItem patches = 4; bool skip_empty = 5; }
@@ -2220,7 +2300,7 @@ message OrdinaryRestoreStatusQuery { string tree_id = 1; bytes plan_id = 2; }
 enum OrdinaryRestorePhase { ORDINARY_RESTORE_PHASE_REVIEWED = 0; ORDINARY_RESTORE_PHASE_BACKED_UP = 1; ORDINARY_RESTORE_PHASE_COMPLETED = 2; ORDINARY_RESTORE_PHASE_REFUSED = 3; ORDINARY_RESTORE_PHASE_UNKNOWN = 4; }
 message OrdinaryRestoreStatus { string tree_id = 1; bytes plan_id = 2; OrdinaryRestorePhase phase = 3; bool durable_backup_verified = 4; bool readback_verified = 5; bool working_file_restored = 6; bool index_unchanged = 7; string message = 8; }
 message OrdinaryFirstPlanRequest { string tree_id=1; bytes path_key=2; string author_name=3; string author_email=4; string message=5; bool explicitly_review=6; bool explicitly_private_backup=7; }
-message OrdinaryFirstPlan { string tree_id=1; string vault_id=2; bytes plan_id=3; bytes receipt_digest=4; bytes challenge=5; string candidate_oid=6; string tree_oid=7; string author=8; string message=9; bytes path_key=10; bytes raw_index_digest=11; bool independently_restored=12; bool source_unchanged=13; bool publication_authorized=14; repeated OrdinaryFirstMember members=15; bool explicit_multi_scope=16; }
+message OrdinaryFirstPlan { string tree_id=1; string vault_id=2; bytes plan_id=3; bytes receipt_digest=4; bytes challenge=5; string candidate_oid=6; string tree_oid=7; string author=8; string message=9; bytes path_key=10; bytes raw_index_digest=11; bool independently_restored=12; bool source_unchanged=13; bool publication_authorized=14; repeated OrdinaryFirstMember members=15; bool explicit_multi_scope=16; bytes kept_path=17; uint32 kept_mode=18; uint64 kept_bytes=19; bool exact_fourth_verified=20; }
 
 message OrdinaryFirstConfirmRequest { string tree_id=1; string vault_id=2; bytes plan_id=3; bytes receipt_digest=4; bytes challenge=5; bool explicitly_confirmed=6; }
 message OrdinaryFirstRecoverRequest { string tree_id=1; string vault_id=2; }
@@ -2228,6 +2308,7 @@ message OrdinaryFirstRecoverRequest { string tree_id=1; string vault_id=2; }
 // No arbitrary blob, index bytes, or output path accepted from IPC.
 // GD219 ordinary unborn new-file line selection. No source writes in
 // preview/review. Subsequent durable backup/confirm uses a separate session.
+message UnbornUnstagePreviewQuery { RawWorktreePrepareQuery selection=1; bool explicitly_read_staged_and_live=2; }
 message UnbornStagePreviewQuery { RawWorktreePrepareQuery selection=1; bool explicitly_read_new_file=2; }
 message UnbornStagePreview { RawWorktreePrepareQuery selection=1; uint64 session_id=2; uint32 total_rows=3; repeated FilePreviewLine lines=4; bool index_present=5; bool empty_base=6; bool raw_only=7; bool execution_allowed=8; }
 message UnbornStageReview { OrdinaryStagePublicationReview review=1; repeated OrdinaryCandidateLine candidate_rows=2; uint32 result_lines=3; bool index_present=4; uint32 other_index_records_verified=5; bool empty_base=6; uint32 result_bytes=7; }
@@ -2255,6 +2336,7 @@ message OrdinaryRenamePlan { OrdinaryRenamePrepare query=1; bytes plan_id=2; byt
 message OrdinaryRenameConfirm { string tree_id=1; string old_name=2; string new_name=3; string target_oid=4; bytes plan_id=5; bytes receipt_digest=6; bytes challenge=7; bool explicitly_confirmed=8; }
 message OrdinaryRenameResult { OrdinaryRenameConfirm query=1; int64 task_id=2; string state=3; bool confirmed_renamed=4; string verified_new_ref=5; string verified_oid=6; bool verified_old_absent=7; bool index_head_worktree_unchanged=8; }
 
+message OrdinaryFirstFourPlanRequest { string tree_id=1; repeated bytes path_keys=2; bytes kept_path=3; string author_name=4; string author_email=5; string message=6; bool explicitly_all_staged=7; bool explicitly_private_backup=8; bool explicitly_preserve_live=9; bool explicitly_preserve_fourth=10; }
 message OrdinaryFirstMultiPlanRequest { string tree_id=1; repeated bytes path_keys=2; string author_name=3; string author_email=4; string message=5; bool explicitly_all_staged=6; bool explicitly_private_backup=7; bool explicitly_preserve_live=8; }
 message OrdinaryFirstMember { bytes path_key=1; string staged_oid=2; uint64 staged_bytes=3; uint64 live_bytes=4; bool live_differs=5; }
 
@@ -2351,9 +2433,9 @@ message OrdinaryRebaseActionReview { OrdinaryRebaseActionQuery query = 1; string
 
 // GD208 actual ordinary read-only abort risk and terminal observation.
 message RebaseAbortCaptureQuery { string tree_id=1; }
-message RebaseAbortReceipt { RebaseAbortCaptureQuery query=1; bytes receipt_id=2; string original_branch=3; string original_oid=4; string observed_detached_oid=5; repeated string draft_risk_paths=6; repeated string untracked_paths=7; bool no_autostash_verified=8; bool original_tree_verified=9; bool raw_worktree_observed=10; bool draft_backup_created=11; bool write_allowed=12; }
+message RebaseAbortReceipt { RebaseAbortCaptureQuery query=1; bytes receipt_id=2; string original_branch=3; string original_oid=4; string observed_detached_oid=5; repeated string draft_risk_paths=6; repeated string untracked_paths=7; bool no_autostash_verified=8; bool original_tree_verified=9; bool raw_worktree_observed=10; bool draft_backup_created=11; bool write_allowed=12; bytes draft_backup_challenge=13; }
 message RebaseAbortReviewQuery { string tree_id=1; bytes receipt_id=2; }
-message RebaseAbortReview { RebaseAbortReviewQuery query=1; string status=2; string original_branch=3; string original_oid=4; string observed_restored_oid=5; bool native_abort_verified=6; bool all_refs_unchanged=7; bool index_matches_original=8; bool tracked_worktree_matches_original=9; bool pre_untracked_retained=10; repeated string remaining_untracked_paths=11; bool no_autostash_verified=12; bool draft_backup_created=13; bool write_allowed=14; }
+message RebaseAbortReview { RebaseAbortReviewQuery query=1; string status=2; string original_branch=3; string original_oid=4; string observed_restored_oid=5; bool native_abort_verified=6; bool all_refs_unchanged=7; bool index_matches_original=8; bool tracked_worktree_matches_original=9; bool pre_untracked_retained=10; repeated string remaining_untracked_paths=11; bool no_autostash_verified=12; bool draft_backup_created=13; bool write_allowed=14; bytes draft_backup_digest=15; }
 
 message OrdinaryStashKeepPlanRequest { string tree_id=1; string expected_old_oid=2; string author_name=3; string author_email=4; string message=5; bool explicitly_keep_index=6; bool explicitly_private_backup=7; bool explicitly_first_stash=8; bool explicitly_staged_only=9; bool include_untracked=10; }
 
@@ -2366,3 +2448,17 @@ message OrdinaryConflictIndexConfirmQuery { string tree_id=1; bytes plan_id=2; b
 message OrdinaryConflictIndexStatusQuery { string tree_id=1; bytes plan_id=2; }
 enum OrdinaryConflictIndexPhase { ORDINARY_CONFLICT_INDEX_UNSPECIFIED=0; ORDINARY_CONFLICT_INDEX_REVIEWED=1; ORDINARY_CONFLICT_INDEX_BACKED_UP=2; ORDINARY_CONFLICT_INDEX_REFUSED=3; ORDINARY_CONFLICT_INDEX_COMPLETED=4; ORDINARY_CONFLICT_INDEX_UNKNOWN=5; }
 message OrdinaryConflictIndexStatus { string tree_id=1; bytes plan_id=2; OrdinaryConflictIndexPhase phase=3; bool durable_backup_verified=4; bool readback_verified=5; bool working_file_retained=6; string verified_candidate_oid=7; uint32 conflicts_after=8; bool index_only=9; string message=10; }
+
+message RebaseAbortDraftBackupQuery { string tree_id=1; bytes receipt_id=2; bytes challenge=3; string vault_directory=4; repeated string selected_untracked_paths=5; bool explicitly_create_backup=6; }
+message RebaseAbortDraftBackup { RebaseAbortDraftBackupQuery query=1; bool independently_verified=2; bool publication_uncertain=3; string backup_relative_path=4; string receipt_relative_path=5; bytes backup_digest=6; bytes receipt_digest=7; uint32 tracked_paths=8; uint32 selected_untracked_paths=9; uint32 stage_objects=10; bool source_unchanged=11; bool write_allowed=12; }
+// GD204 strict external-prepared manual UTF8-LF selected conflict draft. No
+// working file overwrite, auto-continue or source object write during review.
+// Existing stage IDs are explicitly ordered stage 1,2,3. New-only blob scope.
+message OrdinaryManualConflictReviewQuery { string tree_id=1; string snapshot_id=2; bytes path_key=3; repeated string expected_stage_oids=4; bytes draft_utf8_lf=5; bool explicitly_read_selected=6; }
+message OrdinaryManualConflictReview { string tree_id=1; string snapshot_id=2; bytes path_key=3; repeated string expected_stage_oids=4; bytes plan_id=5; string display_path=6; string head_oid=7; uint32 mode=8; uint64 bytes=9; bytes sha256=10; uint32 conflicts_before=11; uint32 conflicts_after=12; bool live_exact=13; bool candidate_verified=14; string candidate_oid=15; bool new_blob_required=16; }
+message OrdinaryManualConflictConfirmQuery { string tree_id=1; bytes plan_id=2; bytes receipt_digest=3; bytes challenge=4; bool explicitly_confirmed=5; bool explicitly_recheck_selected=6; bool explicitly_publish_new_blob=7; }
+message OrdinaryManualConflictStatus { OrdinaryConflictIndexStatus index_status=1; bool new_blob_may_exist=2; bool new_blob_verified=3; }
+
+// GD218 → GD219 explicit exact whole existing shared literal rule, not generic dotfile staging.
+message UnbornSharedRuleReviewQuery { string tree_id=1; string staged_snapshot_id=2; string literal_path=3; bool explicitly_read_shared_rule=4; bool explicitly_review_new_blob=5; }
+message UnbornSharedRuleReview { UnbornSharedRuleReviewQuery query=1; OrdinaryStagePublicationReviewQuery verified_selection=2; UnbornStageReview candidate=3; string exact_rule=4; bool actual_rule_verified=5; bool private_match_verified=6; bool shared_file_not_ignored=7; bool execution_allowed=8; }

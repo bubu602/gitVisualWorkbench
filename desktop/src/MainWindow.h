@@ -35,7 +35,7 @@ private:
     friend int runV3RepositoryEvidenceProbe(QApplication &, MainWindow &, const QString &, const QString &, const QString &);
     friend int runV3PrivateStageEvidenceProbe(QApplication &, MainWindow &, const QString &, const QString &);
 #endif
-    enum class Kind { OrdinaryUpstreamPrepare, OrdinaryUpstreamRead, UnbornStagePreview, UnbornStageReview, UnbornStageBackup, UnbornStageConfirm, UnbornStageStatus, RebaseAbortCapture, RebaseAbortReview, SelectedAuthPrepare, SelectedAuthRun, OrdinaryRebaseAction, RebaseCompletionCapture, RebaseCompletionReview, ResetReadbackPrepare, ResetReadback, TextConflict, BinaryConflict, OrdinaryConflictIndexReview, OrdinaryConflictIndexBackup, OrdinaryConflictIndexConfirm, OrdinaryConflictIndexStatus, OrdinaryIgnoreCreatePrepare, OrdinaryIgnoreCreateConfirm, OrdinaryTwoLayerPrepare, OrdinaryTwoLayerRead, Flow10StashChoices, Flow10StashPreview, MaintenanceRegistration, OrdinarySameTipSwitchBackup, OrdinarySameTipSwitchPrepare, OrdinarySameTipSwitchConfirm, Flow08Review, OrdinaryFileDeleteReview, OrdinaryFileDeleteBackup, OrdinaryFileDeleteRecheck, OrdinaryFileDeleteCancel, OrdinaryDetachedBackup, OrdinaryDetachedPrepare, OrdinaryDetachedConfirm, LinkedStagePreview, LinkedStageGuard, OrdinaryDeleteBackup, OrdinaryDeletePrepare, OrdinaryDeleteConfirm, OrdinaryUnstageLinesPreview, OrdinaryUnstageLinesBuild, OrdinaryUnstageLinesBackup, OrdinaryUnstageLinesConfirm, OrdinaryUnstageLinesStatus, OrdinaryCleanReview, OrdinaryCleanBackup, OrdinaryCleanRecheck, OrdinaryCleanCancel, OrdinaryRenameBackup, OrdinaryRenamePrepare, OrdinaryRenameConfirm, OrdinaryStagePublicationReview, OrdinaryStagePublicationBackup, OrdinaryStagePublicationConfirm, OrdinaryStagePublicationStatus, OrdinaryUnstageReview, OrdinaryUnstageBackup, OrdinaryUnstageConfirm, OrdinaryUnstageStatus, OrdinaryRestoreReview, OrdinaryRestoreBackup, OrdinaryRestoreConfirm, OrdinaryRestoreStatus, OrdinaryBranchPrepare, OrdinaryBranchConfirm, ControlledImportPrepare, ControlledImportConfirm, ControlledImportRecheck, OrdinaryTrackingPrepare, OrdinaryTrackingConfirm, OrdinaryTrackingRecheck, OrdinaryUntrackReview, OrdinaryUntrackBackup, OrdinaryUntrackConfirm, OrdinaryUntrackStatus, LiveFetchPublishPrepare, LiveFetchPublishConfirm, LiveFetchPublishRecheck, DurableRestoreTarget, OrdinaryStagePreview, OrdinaryStageBuild, NativeHistorySplit, NativeReplay, LiveFetchPreview, LiveRemotePrepare, LiveRemoteRead, RawWorktreePrepare, RawWorktreeRead, DurableBackupExport, DurableBackupRestore, OrdinaryFileKeys, OrdinaryFilePlan, OrdinaryFileRecheck, OrdinaryStashChoices, PrivateAuth, HistoryEditPreview, ReplayBasePreview, ReplayRangePreview, PrivateClone, AdvancedLog, IgnoreEditorOpen, IgnoreEditorPreview, IgnoreEditorSave, IgnoreEditorAdvance, UndoPreflight, UndoBackup, TransportSecurity, ResetRehearsal, BranchProtection, FileOperationPlan, FileOperationRead, FileOperationBackup, FileOperationExecute, FileOperationCleanRecheck, CommitIgnore, CollaborationLocal, SnapshotExport, WorktreeAddReview, OpenRelatedWorktree, RecoveryLive, RecoveryLabStart, RecoveryLabQuery, RecoveryLabResolve, RecoveryLabBackup, RecoveryLabAction, RecoveryLabOutcome, ComponentDiagnostic, MergeStrategy, ConnectionSecurity, MigrationBridge, MigrationQuilt, MigrationCvs, MigrationTool, MigrationWeb, IndexConflict, Mailmap, IndexObject, PrivateExport, TreeConstruct, CommitConstruct, TreeIndexDiff, ObjectPairDiff, StorageStream, StorageStreamImport, StorageStaticInfo, StorageCapability, StoragePack, StorageIndex, StorageUnpack, PatchExport, PatchInput, MaintenanceTask, EnrollmentPreflight, MaintenanceDiagnosticArchive, MaintenanceIssueDraft, RevisionFormat, IdentityVariable, TextPresentation, ArchiveOrigin, MaintenanceExpiry, RemoteEndpointDraft, ThreeWayFile, MergeMessage, StageCandidate, MaintenanceGcPlan, MaintenanceRedundant, RemoteReview, RefUpdateReview, SymbolicQuery, RevisionRange, RevisionResolve, MaintenanceRepackPreview, MaintenancePackRefsPreview, MaintenanceIntegrity, RefStorage, RefLookup, RepositoryStructure, MaintenanceGraph, MaintenanceMidx, ConfigDraft, BackupInspect, BackupRestorePrecheck, WriteOccupancy, MaintenancePrunePacked, CherryReview, ObjectInspect, IndexInspect, MaintenanceConfig, MaintenanceIndex, InitPreflight, MaintenanceSpace, MaintenancePack, FileHash, RefNameCheck, HistoricalChanges, LastModified, Replacements, CommitNote, TrackingDraft, CommitAncestors, PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, AliasConfig, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectDraft, CommitAttributes, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
+    enum class Kind { SelectedLiveHashPrepare, SelectedLiveHashRead, MigrationTargetReview, OrdinaryManualConflictBackup, OrdinaryManualConflictConfirm, OrdinaryManualConflictReview, OrdinaryManualConflictStatus, UnbornUnstageBackup, UnbornUnstageConfirm, UnbornUnstagePreview, UnbornUnstageReview, UnbornUnstageStatus, OrdinaryAssociationPrepare, OrdinaryAssociationRead, OrdinaryUpstreamPrepare, OrdinaryUpstreamRead, UnbornSharedRuleReview, UnbornStagePreview, UnbornStageReview, UnbornStageBackup, UnbornStageConfirm, UnbornStageStatus, RebaseAbortDraftBackup, RebaseAbortCapture, RebaseAbortReview, SelectedAuthPrepare, SelectedAuthRun, OrdinaryRebaseAction, RebaseCompletionCapture, RebaseCompletionReview, ResetReadbackPrepare, ResetReadback, TextConflict, BinaryConflict, OrdinaryConflictIndexReview, OrdinaryConflictIndexBackup, OrdinaryConflictIndexConfirm, OrdinaryConflictIndexStatus, OrdinaryIgnoreCreatePrepare, OrdinaryIgnoreCreateConfirm, OrdinaryTwoLayerPrepare, OrdinaryTwoLayerRead, Flow10StashChoices, Flow10StashPreview, MaintenanceRegistration, OrdinarySameTipSwitchBackup, OrdinarySameTipSwitchPrepare, OrdinarySameTipSwitchConfirm, Flow08Review, OrdinaryFileDeleteReview, OrdinaryFileDeleteBackup, OrdinaryFileDeleteRecheck, OrdinaryFileDeleteCancel, OrdinaryDetachedBackup, OrdinaryDetachedPrepare, OrdinaryDetachedConfirm, LinkedStagePreview, LinkedStageGuard, OrdinaryDeleteBackup, OrdinaryDeletePrepare, OrdinaryDeleteConfirm, OrdinaryUnstageLinesPreview, OrdinaryUnstageLinesBuild, OrdinaryUnstageLinesBackup, OrdinaryUnstageLinesConfirm, OrdinaryUnstageLinesStatus, OrdinaryCleanReview, OrdinaryCleanBackup, OrdinaryCleanRecheck, OrdinaryCleanCancel, OrdinaryRenameBackup, OrdinaryRenamePrepare, OrdinaryRenameConfirm, OrdinaryStagePublicationReview, OrdinaryStagePublicationBackup, OrdinaryStagePublicationConfirm, OrdinaryStagePublicationStatus, OrdinaryUnstageReview, OrdinaryUnstageBackup, OrdinaryUnstageConfirm, OrdinaryUnstageStatus, OrdinaryRestoreReview, OrdinaryRestoreBackup, OrdinaryRestoreConfirm, OrdinaryRestoreStatus, OrdinaryBranchPrepare, OrdinaryBranchConfirm, ControlledImportPrepare, ControlledImportConfirm, ControlledImportRecheck, OrdinaryTrackingPrepare, OrdinaryTrackingConfirm, OrdinaryTrackingRecheck, OrdinaryUntrackReview, OrdinaryUntrackBackup, OrdinaryUntrackConfirm, OrdinaryUntrackStatus, LiveFetchPublishPrepare, LiveFetchPublishConfirm, LiveFetchPublishRecheck, DurableRestoreTarget, OrdinaryStagePreview, OrdinaryStageBuild, NativeHistorySplit, NativeReplay, LiveFetchPreview, LiveRemotePrepare, LiveRemoteRead, RawWorktreePrepare, RawWorktreeRead, DurableBackupExport, DurableBackupRestore, OrdinaryFileKeys, OrdinaryFilePlan, OrdinaryFileRecheck, OrdinaryStashChoices, PrivateAuth, HistoryEditPreview, ReplayBasePreview, ReplayRangePreview, PrivateClone, AdvancedLog, IgnoreEditorOpen, IgnoreEditorPreview, IgnoreEditorSave, IgnoreEditorAdvance, UndoPreflight, UndoBackup, TransportSecurity, ResetRehearsal, BranchProtection, FileOperationPlan, FileOperationRead, FileOperationBackup, FileOperationExecute, FileOperationCleanRecheck, CommitIgnore, CollaborationLocal, SnapshotExport, WorktreeAddReview, OpenRelatedWorktree, RecoveryLive, RecoveryLabStart, RecoveryLabQuery, RecoveryLabResolve, RecoveryLabBackup, RecoveryLabAction, RecoveryLabOutcome, ComponentDiagnostic, MergeStrategy, ConnectionSecurity, MigrationBridge, MigrationQuilt, MigrationCvs, MigrationTool, MigrationWeb, IndexConflict, Mailmap, IndexObject, PrivateExport, TreeConstruct, CommitConstruct, TreeIndexDiff, ObjectPairDiff, StorageStream, StorageStreamImport, StorageStaticInfo, StorageCapability, StoragePack, StorageIndex, StorageUnpack, PatchExport, PatchInput, MaintenanceTask, EnrollmentPreflight, MaintenanceDiagnosticArchive, MaintenanceIssueDraft, RevisionFormat, IdentityVariable, TextPresentation, ArchiveOrigin, MaintenanceExpiry, RemoteEndpointDraft, ThreeWayFile, MergeMessage, StageCandidate, MaintenanceGcPlan, MaintenanceRedundant, RemoteReview, RefUpdateReview, SymbolicQuery, RevisionRange, RevisionResolve, MaintenanceRepackPreview, MaintenancePackRefsPreview, MaintenanceIntegrity, RefStorage, RefLookup, RepositoryStructure, MaintenanceGraph, MaintenanceMidx, ConfigDraft, BackupInspect, BackupRestorePrecheck, WriteOccupancy, MaintenancePrunePacked, CherryReview, ObjectInspect, IndexInspect, MaintenanceConfig, MaintenanceIndex, InitPreflight, MaintenanceSpace, MaintenancePack, FileHash, RefNameCheck, HistoricalChanges, LastModified, Replacements, CommitNote, TrackingDraft, CommitAncestors, PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, AliasConfig, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectDraft, CommitAttributes, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
                       RefreshInventory, Tracked, WorktreePreview, WorktreeStatus };
     struct Job { Kind kind; gitdock::v1::Request request; };
     void buildUi();
@@ -74,6 +74,7 @@ private:
     void queue(Job job);
     void dispatch(Job job);
     void cancelActive();
+    void retireScopedReadReceipt(quint64 requestId);
     void result(const gitdock::v1::Response &response);
     void offline(const QString &message);
     void showRepository(const gitdock::v1::Repository &repo);
@@ -125,12 +126,18 @@ private:
     void showOrdinaryStagePreview(const gitdock::v1::OrdinaryStagePreview &,const gitdock::v1::OrdinaryStagePreviewQuery &,quint64);
     void showOrdinaryStageCandidate(const gitdock::v1::OrdinaryStageCandidate &,const gitdock::v1::OrdinaryStageBuildQuery &);
     void openUnbornStage();
+    void openUnbornUnstage();
+    void openUnbornSelection(bool removing);
     bool unbornStageSelectionMatches(const gitdock::v1::RawWorktreePrepareQuery &) const;
+    void openUnbornSharedRule();
+    void showUnbornSharedRuleReview(const gitdock::v1::UnbornSharedRuleReview &,const gitdock::v1::UnbornSharedRuleReviewQuery &,quint64);
     void showUnbornStagePreview(const gitdock::v1::UnbornStagePreview &,const gitdock::v1::UnbornStagePreviewQuery &,quint64);
     void showUnbornStageReview(const gitdock::v1::UnbornStageReview &,const gitdock::v1::OrdinaryStagePublicationReviewQuery &);
     void showUnbornStageBackup(const gitdock::v1::OrdinaryStagePublicationBackup &,const gitdock::v1::OrdinaryStagePublicationBackupQuery &);
     void showUnbornStageStatus(const gitdock::v1::OrdinaryStagePublicationStatus &,const std::string &,const std::string &);
-    QPushButton *unbornStageOpen_=nullptr;
+    QPushButton *unbornStageOpen_=nullptr,*unbornUnstageOpen_=nullptr;
+    bool unbornStageRemoving_=false;
+    QPushButton *unbornSharedRuleOpen_=nullptr;
     std::optional<gitdock::v1::OrdinaryStagePublicationReview> unbornStageReview_;
     bool unbornStageConfirmed_=false;
     void showOrdinaryStagePublicationReview(const gitdock::v1::OrdinaryStagePublicationReview &,const gitdock::v1::OrdinaryStagePublicationReviewQuery &);
@@ -239,6 +246,7 @@ private:
     gitdock::v1::OrdinaryUntrackBackup ordinaryUntrackBackup_;
     bool ordinaryUntrackConfirmed_=false;
     gitdock::v1::OrdinaryConflictIndexReview ordinaryConflictIndexReview_;
+    gitdock::v1::OrdinaryManualConflictReview ordinaryManualConflictReview_;
     gitdock::v1::OrdinaryConflictIndexBackup ordinaryConflictIndexBackup_;
     gitdock::v1::OrdinaryRestoreReview ordinaryRestoreReview_;
     gitdock::v1::OrdinaryRestoreBackup ordinaryRestoreBackup_;
@@ -303,12 +311,16 @@ private:
     void showBinaryConflictPreview(const gitdock::v1::BinaryConflictPreview &preview);
     void queryOrdinaryConflictIndex(const gitdock::v1::BinaryConflictPreview &proof);
     void showOrdinaryConflictIndexReview(const gitdock::v1::OrdinaryConflictIndexReview &review);
+    void showOrdinaryManualConflictReview(const gitdock::v1::OrdinaryManualConflictReview &review);
+    void showOrdinaryManualConflictBackup(const gitdock::v1::OrdinaryConflictIndexBackup &backup);
+    void showOrdinaryManualConflictStatus(const gitdock::v1::OrdinaryManualConflictStatus &status);
     void showOrdinaryConflictIndexBackup(const gitdock::v1::OrdinaryConflictIndexBackup &backup);
     void showOrdinaryConflictIndexStatus(const gitdock::v1::OrdinaryConflictIndexStatus &status);
     void showTextConflictPreview(const gitdock::v1::TextConflictPreview &preview);
     void showTextConflictFailure(const gitdock::v1::TextConflictQuery &query,const QString &message);
     void queryRebaseCompletion();
     void queryRebaseAbort();
+    void showRebaseAbortDraftBackup(const gitdock::v1::RebaseAbortDraftBackupQuery &,const gitdock::v1::RebaseAbortDraftBackup &);
     void showRebaseAbortReceipt(const gitdock::v1::RebaseAbortCaptureQuery &,const gitdock::v1::RebaseAbortReceipt &);
     void showRebaseAbortReview(const gitdock::v1::RebaseAbortReviewQuery &,const gitdock::v1::RebaseAbortReview &);
     gitdock::v1::RebaseAbortReceipt rebaseAbortReceipt_;
@@ -333,6 +345,7 @@ private:
     void queryMigrationTool();
     void prepareMigrationWeb();
     void showMigrationBridge(const gitdock::v1::MigrationBridge &bridge);
+    void showMigrationTargetReview(const gitdock::v1::MigrationTargetReview &review);
     void showMigrationQuilt(const gitdock::v1::MigrationQuilt &quilt);
     void showMigrationCvs(const gitdock::v1::MigrationCvs &cvs);
     void showMigrationTool(const gitdock::v1::MigrationTool &tool);
@@ -377,7 +390,9 @@ private:
     void openLiveFetchPublicationRecheck();
     void showOrdinaryTrackingPublication(const gitdock::v1::OrdinaryTrackingPublication &publication,const gitdock::v1::Request &query);
     void openOrdinaryTrackingRecheck(const std::string &remote);
-    void showOrdinaryUpstreamPlan(const gitdock::v1::OrdinaryUpstreamPlan &,const gitdock::v1::OrdinaryUpstreamPrepare &);
+    void showOrdinaryAssociationPlan(const gitdock::v1::OrdinaryAssociationPlan &,const gitdock::v1::OrdinaryAssociationPrepare &,quint64 requestId);
+    void showOrdinaryAssociationObservation(const gitdock::v1::OrdinaryAssociationObservation &,const gitdock::v1::OrdinaryAssociationRead &);
+    void showOrdinaryUpstreamPlan(const gitdock::v1::OrdinaryUpstreamPlan &,const gitdock::v1::OrdinaryUpstreamPrepare &,quint64 requestId);
     void showOrdinaryUpstreamObservation(const gitdock::v1::OrdinaryUpstreamObservation &,const gitdock::v1::OrdinaryUpstreamRead &);
     void showControlledImportPublication(const gitdock::v1::ControlledImportPublication &publication,const gitdock::v1::Request &query);
     void openControlledImportRecheck(const std::string &remote);

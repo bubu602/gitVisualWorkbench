@@ -21,6 +21,8 @@ void MainWindow::showCommandCenter(bool helpMode) {
     const QVector<Entry> entries={
         {"log",tr("提交历史"),"GD-001 GD-060 history 历史 查看提交",tr("查看本地对象和提交历史，不切换分支。"),historyNav_},
         {"log",tr("搜索提交说明"),"search message 搜索 查找",tr("按提交说明检索现有历史范围。"),messageSearch_},
+        {"log",tr("高级参数编辑（固定只读日志）"),"GD-234 FLOW-12 log 参数 高级",tr("打开已有逐行参数表，保持路径空格；只运行受限日志语法，未知参数不执行。"),findChild<QPushButton*>("advancedLogButton")},
+        {"git",tr("仓库终端与输出（受控查询）"),"GD-235 FLOW-12 terminal 终端 会话 输出",tr("查看实际受控 Git 查询会话及退出码；不开放交互式 Shell。"),findChild<QPushButton*>("terminalOutputButton"),true},
         {"status",tr("工作区"),"GD-002 GD-021 status index 暂存 状态",tr("打开暂存与工作区，实时文件读取仍需单独请求。"),workspaceNav_},
         {"diff",tr("刷新文件状态"),"GD-025 GD-219 diff 文件 差异",tr("在文件清单中重新核对索引；不会暂存内容。"),inventoryRefresh_},
         {"ls-tree",tr("提交文件树"),"GD-009 tree 对象 文件",tr("从已选提交读取固定树对象；不读取当前工作树。"),commitTree_},

@@ -52,8 +52,27 @@ The opt-in .github/workflows/native-ref-probe.yml is separate workflow_dispatch 
 
 Actual disposable Linux Git 2.47.3 and 2.56.1 primitive observations (explicit observed executable SHA, both object formats) are independent Linux facts only. No Windows/macOS runner, ACL/volume Store durability, platform ordinary writer or installed package verified by this source lane. Existing Windows/macOS product mutation refusal unchanged. Portable production implementation deliberately not activated without the native OS verification gates above.
 
-### Reusing existing all-native CI allocation (proposed, not applied)
+### Reusing existing all-native CI allocation (implemented in wave17)
 
 The single portable test runner is tools/run_native_ref_probe_runner.py. On Windows it identifies the actual mingw64/mingw32/clangarm64 native executable from a known installed layout, refusing missing/ambiguous candidates and launcher fallback; on macOS it resolves the actual xcrun developer-tool result, refusing the dispatcher; on Linux it resolves the runner Git. It observes exact bytes via the same fixture-only hash/identity helper and invokes the independent primitive probe. Selection failure itself writes a false-status diagnostic JSON, never guesses a path or marks success.
 
-To avoid a second macOS queue, integrate the same command (python3 on Unix, python on Windows) in existing all-native V3 jobs before core build, with the exact existing native CI condition. Use a separate step named "Native ref primitive probe (non-product diagnostic)" and continue-on-error: true; the script returns nonzero if primitive/selection failure but the report explicitly records actual failure. Upload independently as GitDock-native-ref-primitives-<OS>-<arch>-<attempt> from runner.temp/native-ref-primitives.json, if always() for that V3 condition (separate diagnostic artifact, continue-on-error on artifact upload if needed). Do not count it in product tests or release acceptance manifests. The opt-in standalone workflow remains available for independent retests and pins checkout/upload-artifact to the same reviewed immutable action SHAs as existing ci.yml. No change to root ci.yml or actual remote invocation is made by this lane.
+To avoid a second macOS queue, integrate the same command (python3 on Unix, python on Windows) in existing all-native V3 jobs before core build, with the exact existing native CI condition. Use a separate step named "Native ref primitive probe (non-product diagnostic)" and continue-on-error: true; the script returns nonzero if primitive/selection failure but the report explicitly records actual failure. Upload independently as GitDock-native-ref-primitives-<OS>-<arch>-<attempt> from runner.temp/native-ref-primitives.json, if always() for that V3 condition (separate diagnostic artifact, continue-on-error on artifact upload if needed). Do not count it in product tests or release acceptance manifests. The opt-in standalone workflow remains available for independent retests and pins checkout/upload-artifact to the same reviewed immutable action SHAs as existing ci.yml. Wave17 integrated the explicit separate diagnostic in the normal all-native CI; CI57 actual runner reports are recorded below.
+
+## CI57 actual independent runner observation
+
+Exact candidate `3dff0e9b8f8d192d629ae02a360cb6068fa60256f6a0024dbbfaa7546ad6edb9`, run `52681533283`. Linux independent diagnostic artifact `18210873810`: actual native Git 2.56.1 8/8 across both hash formats, executable SHA `08ca4d2ee4d8915e86f1faaa52603752507c57af1d16d451dec9992bc9b6d801`, test-only primitive scope and all production permission/durable store/install flags false. Windows artifact `18211023826`: native executable selection declined unknown Git for Windows layout; no launcher fallback or protocol success. Windows vault artifact `18211667417`: actual protected same-volume ACL-capable NTFS directory, CREATE_NEW, file flush, independent readback and duplicate creation error 80 observed; native foreign-target relative rename returned unexpected ERROR_INVALID_PARAMETER 87, so no no-replace publication or namespace crash durability proof. This is an actionable native blocker, not an allowed production write. The raw diagnostic reports bind the same exact candidate, platform and run, independently of normal product tests. The next native correction must prove real expected-collision failure and successful absent publication, not redefine error 87 as success.
+
+### CI57 Windows selector correction (source only)
+
+Exact 3dff0e9 artifact 18211023826 refused the unclassified Windows PATH Git
+layout before executing anything; Linux actual native primitive probe 8/8.
+The revised selector recognizes Git for Windows root/bin as well as cmd
+wrapper locations and the known mingw64, mingw32, ucrt64, clangarm64 native
+runtime directories. A wrapper is never executed: require exactly one
+canonical same-install-root native sibling, reject ambiguous/missing/redirected
+sibling or usr/bin/unknown layout and report a sanitized fixed category.
+The selected executable hash still binds only the disposable diagnostic.
+Source layout fixture tests are not a Windows-native protocol pass, and native
+dependency closure/production trust remain unverified. Git for Windows documents
+its native MinGW executable organization:
+https://github.com/git-for-windows/git-for-windows.github.io/blob/main/content/the-difference-between-mingw-and-msys2.md

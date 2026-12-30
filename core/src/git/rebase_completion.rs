@@ -77,7 +77,7 @@ fn finish_logs(p:&Receipt,after:&Snapshot,new:&str,n:usize)->Result<()>{
         last=b;
     }if last!=new{return Err(stale());}Ok(())
 }
-pub(super) struct Receipt{report:RebaseCompletionReceipt,id:Id,refs:super::ref_diagnostics::Snapshot,config:ObservationSeal,head_log:LogPrefix,branch_log:LogPrefix,stopped:String,abort:Option<abort::AbortPreimage>}
+pub(super) struct Receipt{report:RebaseCompletionReceipt,id:Id,refs:super::ref_diagnostics::Snapshot,config:ObservationSeal,head_log:LogPrefix,branch_log:LogPrefix,stopped:String,pre_index:[u8;32],pre_markers:Markers,abort:Option<abort::AbortPreimage>}
 async fn ancestor(g:&Git,dir:&Path,base:&str,tip:&str,c:&Cancel)->Result<()>{
     let (code,raw)=g.run_status(Some(dir),&["merge-base","--is-ancestor",base,tip].map(str::to_owned),c.clone()).await?;if code!=Some(0)||!raw.is_empty(){return Err(stale());}Ok(())
 }
@@ -124,7 +124,7 @@ impl Git{
         if let Some(a)=&abort{abort::recheck_pre(ctx,a,&c)?;}
         let mut token=[0u8;32];#[cfg(unix)]{std::fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut token)).map_err(|_|failed())?;}#[cfg(not(unix))]{return Err(refuse());}
         let report=RebaseCompletionReceipt{query:Some(q),receipt_id:token.to_vec(),branch,original_oid:old,onto_oid:onto,old_base_oid:base,observed_detached_oid:observed,active_merge_backend:true,private_graph_verified:true,write_allowed:false};
-        *self.rebase_completion.lock().map_err(|_|failed())?=Some(Arc::new(Receipt{report:report.clone(),id,refs:pre.refs,config:pre.config,head_log:log_prefix(bytes(&pre.head_log)?)?,branch_log:log_prefix(bytes(&pre.branch_log)?)?,stopped,abort}));Ok(report)
+        *self.rebase_completion.lock().map_err(|_|failed())?=Some(Arc::new(Receipt{report:report.clone(),id,refs:pre.refs,config:pre.config,head_log:log_prefix(bytes(&pre.head_log)?)?,branch_log:log_prefix(bytes(&pre.branch_log)?)?,stopped,pre_index:pre.index,pre_markers:pre.markers,abort}));Ok(report)
     }
     pub async fn rebase_completion_review(&self,ctx:&Context,q:RebaseCompletionReviewQuery,c:Cancel)->Result<RebaseCompletionReview>{
         let p=self.rebase_completion.lock().map_err(|_|failed())?.clone().ok_or_else(stale)?;

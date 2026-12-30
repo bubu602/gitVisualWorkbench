@@ -1,0 +1,143 @@
+# Explicitly independent diagnostic on a dedicated disposable GUI runner.
+# Never grants Accessibility, Screen Recording, signing or release approval.
+name: macOS installed external GD010 pilot (diagnostic)
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_commit:
+        description: Exact independently reviewed source commit of build and driver
+        required: true
+        type: string
+      candidate_build_run_id:
+        description: Reviewed successful macOS unsigned candidate workflow run ID in this repository
+        required: true
+        type: string
+      approved_package_sha256:
+        description: Independently verified DMG SHA256 from reviewed build (not automatically copied)
+        required: true
+        type: string
+      approved_git_path:
+        description: Exact canonical native executable named git on disposable runner
+        required: true
+        type: string
+      approved_git_sha256:
+        description: Independently reviewed SHA256 of that exact Git executable
+        required: true
+        type: string
+      runner_kind:
+        description: Hosted permission diagnostic or independently prepared disposable GUI runner
+        required: true
+        type: choice
+        default: hosted
+        options: [hosted, isolated-gui]
+      isolated_runner_ack:
+        description: Confirm a fresh disposable empty logged-in GUI account, no user repositories, and ordinary unsigned diagnostic authorization
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gitdock-macos-external-pilot-${{ github.sha }}-${{ inputs.candidate_build_run_id }}
+  cancel-in-progress: false
+jobs:
+  external-native-gd010-diagnostic:
+    runs-on: ${{ fromJSON(inputs.runner_kind == 'isolated-gui' && '["self-hosted","macOS","ARM64","gitdock-macos-disposable-gui"]' || '["macos-15"]') }}
+    # Configure required reviewer protection on this environment BEFORE allowing
+    # use of an isolated self-hosted runner. No secrets are required by this job.
+    environment: macos-unsigned-ui-diagnostic-review
+    timeout-minutes: 20
+    steps:
+      - name: Validate reviewed immutable inputs and explicit isolated-runner authorization
+        id: identity
+        shell: bash
+        env:
+          CANDIDATE: ${{ inputs.candidate_commit }}
+          BUILD_RUN: ${{ inputs.candidate_build_run_id }}
+          PACKAGE_PIN: ${{ inputs.approved_package_sha256 }}
+          GIT_PIN: ${{ inputs.approved_git_sha256 }}
+          GUI_ACK: ${{ inputs.isolated_runner_ack }}
+        run: |
+          set -euo pipefail
+          test "$GUI_ACK" = true
+          test "$(uname -m)" = arm64
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] && test "$CANDIDATE" = "$GITHUB_SHA"
+          [[ "$BUILD_RUN" =~ ^[0-9]{1,20}$ ]]
+          [[ "$PACKAGE_PIN" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$GIT_PIN" =~ ^[0-9a-f]{64}$ ]]
+          case ${#CANDIDATE} in 40) echo 'format=sha1' >> "$GITHUB_OUTPUT" ;; 64) echo 'format=sha256' >> "$GITHUB_OUTPUT" ;; *) exit 1 ;; esac
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.identity.outputs.format }}
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify exact clean independent driver source
+        shell: bash
+        env:
+          CANDIDATE: ${{ inputs.candidate_commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse --show-object-format)" = "${{ steps.identity.outputs.format }}"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Download only the explicitly reviewed same-repository build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: GitDock-unsigned-macos-external-pilot-input
+          path: ${{ runner.temp }}/gitdock-macos-reviewed-input
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.candidate_build_run_id }}
+      - name: Verify permissions and install exact unsigned candidate on empty runner
+        shell: bash
+        env:
+          CANDIDATE: ${{ inputs.candidate_commit }}
+          BUILD_RUN: ${{ inputs.candidate_build_run_id }}
+          PACKAGE_PIN: ${{ inputs.approved_package_sha256 }}
+          GIT_PATH: ${{ inputs.approved_git_path }}
+          GIT_PIN: ${{ inputs.approved_git_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/gitdock-macos-ui-diagnostic"
+          # Never auto-install GUI driver dependencies or enable OS permissions.
+          # A hosted runner lacking ready PyObjC/TCC or visible desktop fails closed.
+          python3 -B tools/macos_candidate_pilot_artifact.py install-for-pilot \
+            --directory "$RUNNER_TEMP/gitdock-macos-reviewed-input" --candidate "$CANDIDATE" \
+            --run-id "$BUILD_RUN" --package-sha256 "$PACKAGE_PIN" --git "$GIT_PATH" --git-sha256 "$GIT_PIN" \
+            --isolated-runner --report "$RUNNER_TEMP/gitdock-macos-ui-diagnostic/install-outcome.json"
+      - name: Drive actual native installed UI, never preview hooks
+        shell: bash
+        env:
+          CANDIDATE: ${{ inputs.candidate_commit }}
+          PACKAGE_PIN: ${{ inputs.approved_package_sha256 }}
+          GIT_PATH: ${{ inputs.approved_git_path }}
+          GIT_PIN: ${{ inputs.approved_git_sha256 }}
+        run: |
+          set -euo pipefail
+          set -- "$RUNNER_TEMP"/gitdock-macos-reviewed-input/*candidate-unsigned*.dmg
+          test "$#" -eq 1 && test -f "$1"
+          mkdir "$RUNNER_TEMP/gitdock-macos-ui-diagnostic/pilot"
+          python3 -B tools/run_macos_native_ui_pilot.py --package "$1" --package-sha256 "$PACKAGE_PIN" \
+            --candidate "$CANDIDATE" --git "$GIT_PATH" --git-sha256 "$GIT_PIN" \
+            --output "$RUNNER_TEMP/gitdock-macos-ui-diagnostic/pilot" --isolated-runner
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Record explicit result including blocked or failed permissions
+        if: always()
+        shell: bash
+        env:
+          RESULT: ${{ job.status }}
+          CANDIDATE: ${{ inputs.candidate_commit }}
+          BUILD_RUN: ${{ inputs.candidate_build_run_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/gitdock-macos-ui-diagnostic"
+          python3 -B -c 'import json,os,pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"gitdock-macos-ui-diagnostic"/"workflow-outcome.json"; p.write_text(json.dumps({"schema":"gitdock-macos-native-ui-workflow-outcome-v1","candidate":os.environ["CANDIDATE"],"candidate_build_run_id":os.environ["BUILD_RUN"],"result":os.environ["RESULT"],"formal_release_approved":False,"release_eligible":False,"signature_verified":False},indent=2))'
+      - name: Preserve diagnostic outcome and any actual native screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-unsigned-macos-external-GD010-diagnostic
+          path: ${{ runner.temp }}/gitdock-macos-ui-diagnostic/
+          if-no-files-found: error
+          retention-days: 7

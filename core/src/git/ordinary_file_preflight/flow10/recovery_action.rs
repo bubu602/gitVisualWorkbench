@@ -5,6 +5,7 @@ use crate::pb::{OrdinaryRebaseActionQuery,OrdinaryRebaseActionReview};
 use crate::worktree_capture::{Observation,Body};
 const FIELDS:[&str;23]=["HEAD","ORIG_HEAD","REBASE_HEAD","rebase-merge/head-name","rebase-merge/orig-head","rebase-merge/onto","rebase-merge/stopped-sha","rebase-merge/msgnum","rebase-merge/end","rebase-merge/done","rebase-merge/git-rebase-todo","rebase-merge/author-script","rebase-merge/message","rebase-merge/patch","rebase-merge/git-rebase-todo.backup","rebase-merge/interactive","rebase-merge/drop_redundant_commits","rebase-merge/no-reschedule-failed-exec","rebase-merge/quiet","rebase-merge/verbose","rebase-merge/keep_redundant_commits","AUTO_MERGE","MERGE_MSG"];
 fn blocked()->Failure{failure(ErrorCode::Unsupported,"仅支持普通合并后端最后一个明确 pick 的独立私有演练；未知现场不复制、不重放")}
+fn ascii_only()->Failure{failure(ErrorCode::Unsupported,"此配置下私有变基仅允许完整 ASCII 仓库及路径；不会执行 Unicode 路径规范化")}
 fn changed()->Failure{failure(ErrorCode::StaleContext,"变基序列、分支或索引已改变；请重新核对，不执行旧预演")}
 fn body(o:&Observation)->Result<&[u8]>{match &o.body{Body::Regular{bytes,..}=>Ok(bytes),_=>Err(blocked())}}
 fn absent(path:&Path)->Result<()>{match std::fs::symlink_metadata(path){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),_=>Err(blocked())}}
@@ -52,23 +53,29 @@ impl Git{
         if self.run_status(Some(&ctx.cwd),&args,c.clone()).await?.0!=Some(1){return Err(blocked());}
         if line(&self.query(&ctx.cwd,&["show-ref","--verify","--hash",name],c).await?)?!=oid{return Err(changed());}Ok(())
     }
-    async fn ordinary_rebase_config(&self,cap:&StagedCapture,local:&LocalConfigObservation,c:&Cancel)->Result<()> {
+    async fn ordinary_rebase_config(&self,cap:&StagedCapture,local:&LocalConfigObservation,c:&Cancel)->Result<bool> {
         // Source local configuration is parsed only from observed bytes in an
         // app-owned private Git directory, never used by the replay process.
         let args=["config","--file","-","--no-includes","--null","--list"].map(str::to_owned);
         let mut command=self.command(Some(cap.scratch.path()),&args);command.env("GIT_DIR",cap.scratch.path());
         let (code,raw)=self.run_child(command,Some(local.bytes()?.to_vec()),c.clone(),Duration::from_secs(10),true,None,64*1024).await?;
-        if code!=Some(0){return Err(blocked());}let mut seen=BTreeSet::new();
+        if code!=Some(0){return Err(blocked());}let mut seen=BTreeSet::new();let mut precompose=false;
         for row in raw.strip_suffix(&[0]).ok_or_else(blocked)?.split(|b|*b==0){
             let sep=row.iter().position(|b|*b==b'\n').ok_or_else(blocked)?;let key=row[..sep].to_ascii_lowercase();let v=&row[sep+1..];
             if !seen.insert(key.clone()){return Err(blocked());}
             match key.as_slice(){
                 b"core.repositoryformatversion"|b"core.filemode"|b"core.logallrefupdates"|b"core.symlinks"|b"user.name"|b"user.email"|b"extensions.objectformat"=>(),
                 b"core.bare"|b"core.autocrlf"|b"core.ignorecase"|b"commit.gpgsign" if v==b"false"=>(),
+                // Native macOS Git init may record this exact boolean.
+                // Never transfer it into the private replay's config and
+                // never assume Unicode path-equivalence. Even explicit
+                // false uses the conservative ASCII-only profile because a
+                // fresh private macOS Git init may otherwise choose true.
+                b"core.precomposeunicode" if matches!(v,b"true"|b"false")=>precompose=true,
                 _=>return Err(blocked()),
             }
         }
-        if !seen.contains(b"core.autocrlf".as_slice()){return Err(blocked());}Ok(())
+        if !seen.contains(b"core.autocrlf".as_slice()){return Err(blocked());}Ok(precompose)
     }
     pub async fn ordinary_rebase_action(&self,ctx:&Context,q:&OrdinaryRebaseActionQuery,c:Cancel)->Result<OrdinaryRebaseActionReview>{
         if !q.confirm_private_review||!matches!(q.operation.as_str(),"continue"|"skip"){return Err(failure(ErrorCode::TrustRequired,"请明确选择仅私有继续或跳过复核"));}
@@ -83,16 +90,20 @@ impl Git{
         Box::pin(self.ordinary_rebase_ref(ctx,&name,&orig,&c)).await?;
         let cap=Box::pin(self.capture_staged(ctx,&q.tree_id,c.clone())).await?;let view=cap.scratch.path();
         if cap.identity!=identity||cap.digest.is_none(){return Err(changed());}
-        Box::pin(self.ordinary_rebase_config(&cap,&local,&c)).await?;
+        let precompose=Box::pin(self.ordinary_rebase_config(&cap,&local,&c)).await?;
+        if precompose&&(!ctx.repo.root.is_ascii()||!ctx.repo.git_dir.is_ascii()||!ctx.repo.common_dir.is_ascii()
+            ||!view.to_str().is_some_and(str::is_ascii)){return Err(ascii_only());}
         let parents=Box::pin(self.flow10_parents(view,&orig,ctx.oid_len,&c)).await?;if parents.len()!=1{return Err(blocked());}let base=&parents[0];
         if self.fixed_bases(ctx,view,base,&onto,&c).await?!=vec![base.clone()]{return Err(blocked());}
         let (bt,bn)=Box::pin(self.flow10_tree(view,base,ctx.oid_len,&c)).await?;let (ot,on)=Box::pin(self.flow10_tree(view,&orig,ctx.oid_len,&c)).await?;let (tt,tn)=Box::pin(self.flow10_tree(view,&onto,ctx.oid_len,&c)).await?;
         if bt.len()>32||bn+on+tn>MAX_TREE_BYTES||!same_shape(&bt,&ot)||!same_shape(&bt,&tt){return Err(blocked());}
+        if precompose&&[&bt,&ot,&tt].into_iter().any(|t|t.keys().any(|k|!k.is_ascii())){return Err(ascii_only());}
         let workreader=Reader::open(Path::new(&ctx.repo.root),gd,Path::new(&ctx.repo.common_dir))?;workreader.require_bound_identity(identity)?;attrs_absent(&workreader,&tt,&c)?;
         let patch=bt.iter().filter(|(k,v)|ot.get(*k)!=Some(*v)).map(|(k,_)|k.clone()).collect::<BTreeSet<_>>();
         if patch.is_empty()||patch.len()>MAX_CHANGED{return Err(blocked());}
         let mut checked=BTreeSet::new();for k in &patch{for t in [&bt,&ot,&tt]{let e=t.get(k).ok_or_else(blocked)?;if checked.insert(e.oid.clone()){self.preview_blob_bounded(view,e.mode,&e.oid,MAX_BLOB,&c).await?;}}}
         let source=index(&self.query(view,&["ls-files","--stage","-z"],&c).await?,ctx.oid_len,&tt)?;
+        if precompose&&source.keys().any(|k|!k.is_ascii()){return Err(ascii_only());}
         let flags=self.query(view,&["ls-files","-v","-z"],&c).await?;
         if flags.strip_suffix(&[0]).ok_or_else(blocked)?.split(|b|*b==0).any(|r|r.len()<3||!matches!(&r[..2],b"H "|b"M ")){return Err(blocked());}
         let count=source.values().filter(|r|!r.contains_key(&0)).count();
@@ -108,10 +119,13 @@ impl Git{
             let objects=Path::new(&ctx.repo.common_dir).join("objects").canonicalize().map_err(|_|changed())?;
             let alternate=line(&self.query(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","objects"],&c).await?)?;
             if alternate.chars().any(char::is_control)||!Path::new(&alternate).is_absolute()||Path::new(&alternate).canonicalize().map_err(|_|changed())?!=objects{return Err(blocked());}
-            let scratch=Self::private_git_cache(ctx,Some(&objects))?;if fs2::available_space(scratch.path()).map_err(|_|failed())?<super::super::super::merge_preview::DISK_MIN{return Err(limited());}let p=scratch.path().join("repo");std::fs::create_dir(&p).map_err(|_|failed())?;
+            let scratch=Self::private_git_cache(ctx,Some(&objects))?;
+            if precompose&&(!alternate.is_ascii()||!scratch.path().to_str().is_some_and(str::is_ascii)){return Err(ascii_only());}
+            if fs2::available_space(scratch.path()).map_err(|_|failed())?<super::super::super::merge_preview::DISK_MIN{return Err(limited());}let p=scratch.path().join("repo");std::fs::create_dir(&p).map_err(|_|failed())?;
             self.query(&p,&["init","-q","--template=","-b","review",&format!("--object-format={}",ctx.repo.object_format),"."],&c).await?;
             let pg=p.join(".git");{use std::io::Write;let mut f=std::fs::OpenOptions::new().create_new(true).write(true).open(pg.join("objects/info/alternates")).map_err(|_|failed())?;writeln!(f,"{alternate}").map_err(|_|failed())?;}
             for (k,v) in [("user.name","GitDock Private"),("user.email","private@example.invalid"),("core.autocrlf","false"),("core.ignorecase","false"),("commit.gpgsign","false"),("rerere.enabled","false"),("merge.renames","false")]{self.query(&p,&["config","--local",k,v],&c).await?;}
+            if precompose{self.query(&p,&["config","--local","core.precomposeunicode","false"],&c).await?;}
             self.query(&p,&["checkout","-q","-B","review",&orig],&c).await?;
             let (code,_)=self.lab_run(&p,&["rebase","--merge","--onto",&onto,base,"review"],&c).await?;
             if code!=Some(1)||line(&self.query(&p,&["rev-parse","HEAD"],&c).await?)?!=onto||line(&self.query(&p,&["rev-parse","REBASE_HEAD"],&c).await?)?!=orig{return Err(blocked());}

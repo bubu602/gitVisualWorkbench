@@ -81,3 +81,48 @@ without assuming a volume's namespace persists from file flush. Crash/restart
 and independent restore proof on approved APFS configurations plus runtime
 trust and installed-package gates are still required. No enabling code or
 macOS empirical pass yet.
+
+## CI57 actual native observation and corrected comparison (not yet rerun)
+
+Exact candidate `3dff0e9`, Windows diagnostic artifact 18211667417 actually
+observed protected same-volume NTFS root DACL and new-file CREATE_NEW,
+FlushFileBuffers and independent readback. Duplicate creation returned Win32
+80. The first Win32 root-relative same-parent no-replace rename returned 87
+(ERROR_INVALID_PARAMETER), **not** a demonstrated collision or publication.
+Do not infer namespace durability from those observations.
+
+Two separate random protected fixtures now distinguish namespaces/API contracts:
+
+* Required source-handle-anchored native NT same-directory trial uses
+  `NtSetInformationFile(FileRenameInformation=10)`, DELETE-capable synchronous
+  source handle, NULL RootDirectory, fixed **simple leaf only**, ReplaceIfExists
+  false, native structure size plus UTF-16 byte length and terminator.
+  The Windows driver SDK describes this precise same-directory form; the
+  user-mode Nt entrypoint is documented. Only native STATUS_OBJECT_NAME_COLLISION
+  (0xC0000035) proves refusal of each existing foreign/case-alias target; exact
+  identity/bytes are independently verified and a separate absent name must
+  genuinely publish with unchanged source handle identity, absent old name,
+  fresh reopen after writer close and exact namespace. No path translation,
+  absolute-path replacement, retries after uncertainty or Win32 fallback.
+* The prior Win32 non-NULL target-root relative trial remains separately
+  observable with corrected full-size buffer and dedicated traverse/read-
+  attribute directory handle. The Windows Win32 documentation permits a
+  target-root relative form, while the native driver documentation describes
+  same-directory simple names using NULL RootDirectory. The old 87 could be
+  an API-specific same-parent restriction or insufficient structure buffer;
+  neither is proven in isolation. Only actual Win32 80/183 plus actual absent
+  publication count for this comparative primitive. The result (including
+  unexpected numeric failure) stays separate; its failure cannot substitute
+  for a successful required native anchored proof, and a successful comparative
+  probe does not certify the required native case.
+
+The required NT trial still performs the independent directory flush
+observation and reparse/hardlink/inherited DACL refusals. No success claim for
+Windows since the corrected source has not run on native Windows yet. Namespace
+crash durability, installed package verification and production write permission
+remain false regardless of primitive pass.
+
+Primary API references:
+* https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information
+* https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationfile
+* https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info

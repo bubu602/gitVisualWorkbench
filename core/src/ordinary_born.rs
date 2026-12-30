@@ -217,7 +217,7 @@ impl OrdinaryBornSession{
         let proof=it::restore_independent(&mut a,report.manifest_digest,|fmt,_|{
             tx(n.init(&restored,fmt,&c))?;let path=vault.join("restore.bundle");
             let b=fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|_|Error::Unverified)?;
-            Ok(OrdinaryBornDestination{inner:OrdinaryDestination{n:&n,root:restored.clone(),names:names.clone(),multi:true,fmt,c:c.clone()},bundle:b,bundle_path:path})
+            Ok(OrdinaryBornDestination{inner:OrdinaryDestination{n:&n,root:restored.clone(),names:names.clone(),multi:true,extra:None,fmt,c:c.clone()},bundle:b,bundle_path:path})
         },||*c.borrow()).map_err(map)?;
         let restored_stamp=stamp(&n,&restored,&old_oid,&c)?;let restored_tree=line(n.run(&restored,&["write-tree"],None,&c)?)?;
         let prepared=review.verify(&initial,&proof,&restored_stamp,restored_tree.as_bytes(),&mut a,||*c.borrow()).map_err(map)?;
@@ -382,7 +382,7 @@ fn recover_born(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryBornRec
     }
     let r=data.get(offset..).ok_or_else(bad)?;if r.len()!=28{return Err(bad());}
     let mnt=u64::from_be_bytes(r[..8].try_into().map_err(|_|bad())?);let index_identity=(u64::from_be_bytes(r[8..16].try_into().map_err(|_|bad())?),u64::from_be_bytes(r[16..24].try_into().map_err(|_|bad())?));let index_mode=u32::from_be_bytes(r[24..].try_into().map_err(|_|bad())?);
-    let s=OrdinarySource{root:PathBuf::from(repo.root),identity,repository,tree,objects,heads,config,format:format(&repo.object_format)?,members,multi:true,born:true,index_identity,index_mode,mnt,raw};
+    let s=OrdinarySource{root:PathBuf::from(repo.root),identity,repository,tree,objects,heads,config,format:format(&repo.object_format)?,members,multi:true,born:true,extra:None,index_identity,index_mode,mnt,raw};
     s.check(false,&c)?;let n=Native{exe:root.join("pinned-git"),home:root.join("home")};n.attest()?;
     let vault=root.join("vault");let store=Store::open(&vault,&[&s.root],reg).map_err(|_|bad())?;
     let mut ledger=Ledger::open_private(&vault.join("tasks.sqlite")).map_err(|_|bad())?;

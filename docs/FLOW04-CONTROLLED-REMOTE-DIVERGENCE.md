@@ -1,5 +1,5 @@
 # FLOW-04 — controlled local remote divergence / obsolete confirmation
-Source-level coherent native fixture, not formal FLOW-04 acceptance. Tests not yet executed on this checkpoint.
+Actual coherent native fixture proof, not full formal FLOW-04 acceptance.
 
 Original flow: GD-003 → GD-050 → GD-230 → GD-067 → GD-049 → GD-003. One ordinary selected working copy using a strict controlled local file endpoint, one enrolled bare receiver, one other generated fixture actor. Dual SHA-1/SHA-256; fixed native Git pin mandatory for evidence.
 
@@ -10,4 +10,4 @@ After reopening the same source, actual local tracking review must identify one 
 ## Boundaries
 - Source fixture targets actual normal protocol entries, not UI navigation clicks or screenshots. It proves stale **fetch/tracking publication** consent, not remote **push lease** or force-with-lease. Push remains disabled; no push, overwrite, external networking, credentials, or unrestricted transport. The actor updates only the generated enrolled receiver, independently of product.
 - GD-067 actual integration from a remote-only commit and GD-049 actual pull/merge choices are not closed here; the current merge-strategy entry refuses that target. No conflict resolution, actual pull, or new publication authorization claim. Original cross-page UI visual acceptance remains open.
-- Result pending exact compiled pinned native run. No mock, skip or source-only assertion counts as a verified pass.
+- Exact integrated source `a1ca1c5ceaa82d6772aa036f8061d8014a60c08577149fbb8a503513cfca302a` mandatory pinned actual product test passed 1/1, both SHA formats, 65.86 seconds, zero failures or skips. No actual push lease or full flow claim.
