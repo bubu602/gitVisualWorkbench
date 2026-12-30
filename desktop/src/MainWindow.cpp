@@ -34,6 +34,7 @@
 #include <QFontDatabase>
 #include <QHeaderView>
 #include <QHBoxLayout>
+#include <QGridLayout>
 #include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
@@ -2275,6 +2276,8 @@ void MainWindow::result(const gitdock::v1::Response &r) {
         } else if(kind==Kind::RebaseAbortReview&&r.has_rebase_abort_review()){showRebaseAbortReview(finished.request.rebase_abort_review(),r.rebase_abort_review());
         } else if(kind==Kind::RebaseCompletionCapture&&r.has_rebase_completion_capture()){showRebaseCompletionReceipt(finished.request.rebase_completion_capture(),r.rebase_completion_capture());
         } else if(kind==Kind::RebaseCompletionReview&&r.has_rebase_completion_review()){showRebaseCompletionReview(finished.request.rebase_completion_review(),r.rebase_completion_review());
+        } else if(kind==Kind::RebaseStagedContinue&&r.has_rebase_staged_continue()){
+            if(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)showRebaseStagedContinue(r.rebase_staged_continue(),finished.request.rebase_staged_continue());
         } else if(kind==Kind::OrdinaryRebaseAction&&r.has_ordinary_rebase_action()&&r.ordinary_rebase_action().has_query()&&r.ordinary_rebase_action().query().tree_id()==repo_.tree_id()) {
             showOrdinaryRebaseAction(r.ordinary_rebase_action());
         } else if(kind==Kind::RecoveryLive&&r.has_recovery_live()&&r.recovery_live().tree_id()==repo_.tree_id()&&r.recovery_live().tree_id()==finished.request.recovery_live().tree_id()){

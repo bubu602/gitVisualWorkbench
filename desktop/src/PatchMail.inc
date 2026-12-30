@@ -21,7 +21,10 @@ void MainWindow::queryPatchExport(bool summary){
     auto *cover=new QCheckBox(tr("包含封面（草稿身份占位，不可直接发送）"),&d);cover->setChecked(true);l->addWidget(cover);cover->setVisible(!summary);
     auto *ref=new QLineEdit(&d);ref->setPlaceholderText("refs/remotes/origin/branch");auto *refLabel=label(tr("本地远程跟踪引用（可选；不是服务器发布确认）"));l->addWidget(refLabel);l->addWidget(ref);refLabel->setVisible(summary);ref->setVisible(summary);
     l->addWidget(label(tr("至多8条线性提交。生成的补丁字节可包含真实作者邮箱和源代码，只有另存时写入你选择的新文件，不会自动发送。")));
-    auto *b=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&d);l->addWidget(b);connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
+    auto *b=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&d);
+    b->button(QDialogButtonBox::Ok)->setText(summary?tr("生成本地摘要"):tr("生成本地清单"));b->button(QDialogButtonBox::Ok)->setProperty("primary",true);
+    b->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+    l->addWidget(b);connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     const auto gen=generation_;const auto tree=repo_.tree_id();
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||gen!=generation_||tree!=repo_.tree_id()||pages_->currentWidget()!=historyPage_)return;
     gitdock::v1::Request r;auto *q=r.mutable_patch_export();q->set_tree_id(tree);q->set_base_oid(utf8(base->text().trimmed()));q->set_tip_oid(utf8(tip->text().trimmed()));q->set_cover_letter(!summary&&cover->isChecked());q->set_request_summary(summary);if(summary)q->set_remote_ref(utf8(ref->text().trimmed()));queue({Kind::PatchExport,std::move(r)});
@@ -49,6 +52,85 @@ template<class Files> bool validPatchFiles(const Files &files){
         total+=f.data().size();if(total>384*1024||!allowed.match(name).hasMatch()||seen.contains(name)||f.recipient_hints_size()>8||f.embedded_addresses()!=(f.recipient_hints_size()>0))return false;seen.insert(name);}
     return true;
 }
+// The native filename grammar is already validated and bounded. Reserve
+// its measured complete width (and type/bytes/address policy) before giving
+// only the subject the remaining viewport. Do not rewrite actual subjects,
+// filenames or the mail bytes. A genuinely small dialog scrolls horizontally
+// rather than reducing a fixed filename or warning to an ambiguous ellipsis.
+class PatchReviewTableSizing final : public QObject {
+    QTableWidget *table_;bool pending_=false,dirty_=true;
+    int subjectWidth_=-1;
+    int completeWidth(int column)const{
+        const QFontMetrics fm(table_->font()),heading(table_->horizontalHeader()->font());
+        int width=heading.horizontalAdvance(table_->horizontalHeaderItem(column)->text())+32;
+        for(int i=0;i<table_->rowCount();++i)if(const auto *item=table_->item(i,column))
+            width=std::max(width,fm.horizontalAdvance(item->text())+26);
+        return std::max(72,width);
+    }
+    void schedule(bool dirty=false){
+        dirty_=dirty_||dirty;if(pending_)return;pending_=true;
+        QTimer::singleShot(0,this,[this]{pending_=false;update();});
+    }
+    void update(){
+        bool changed=false;
+        for(const int column:{0,2,3}){
+            const auto width=completeWidth(column);
+            if(table_->columnWidth(column)!=width){table_->setColumnWidth(column,width);changed=true;}
+        }
+        const auto current=table_->columnWidth(1);
+        if(subjectWidth_!=current){subjectWidth_=current;changed=true;}
+        if(changed||dirty_){dirty_=false;table_->resizeRowsToContents();}
+    }
+public:
+    explicit PatchReviewTableSizing(QTableWidget *table):QObject(table),table_(table){
+        table_->installEventFilter(this);table_->viewport()->installEventFilter(this);
+        connect(table_->horizontalHeader(),&QHeaderView::sectionResized,this,[this](int,int,int){schedule();});
+        connect(table_->model(),&QAbstractItemModel::dataChanged,this,[this]{schedule(true);});
+        // Complete initial widths before the first visible layout; queued
+        // events recalculate if platform fonts or scrollbar geometry settle.
+        update();schedule(true);
+    }
+private:
+    bool eventFilter(QObject *obj,QEvent *event)override{
+        if(event->type()==QEvent::Resize||event->type()==QEvent::Show)schedule();
+        else if(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange)schedule(true);
+        return QObject::eventFilter(obj,event);
+    }
+};
+QTableWidgetItem *patchNameItem(const QString &name){
+    auto *item=new QTableWidgetItem(name);item->setToolTip(name);item->setData(Qt::AccessibleTextRole,name);return item;
+}
+QTableWidgetItem *patchSubjectItem(const QString &subject){
+    auto *item=new QTableWidgetItem(subject);
+    // The subject is actual core-returned bounded metadata, not a rewritten
+    // translation. A plain-escaped tooltip only exposes that same subject.
+    item->setToolTip("<qt>"+subject.toHtmlEscaped()+"</qt>");return item;
+}
+void configurePatchReviewTable(QTableWidget *table,const QString &name){
+    table->setAccessibleName(name);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->verticalHeader()->hide();table->setShowGrid(false);
+    table->verticalHeader()->setMinimumSectionSize(34);table->verticalHeader()->setDefaultSectionSize(46);
+    table->horizontalHeader()->setMinimumSectionSize(72);
+    for(const int column:{0,2,3})table->horizontalHeader()->setSectionResizeMode(column,QHeaderView::Fixed);
+    table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);
+    table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);table->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    // The bounded wrapping helper is presentation-only; use it on variable
+    // subject text, never on the fixed complete filename/policy columns.
+    table->setItemDelegateForColumn(1,new StructureWrapDelegate(table,3));
+    new PatchReviewTableSizing(table);
+}
+QPushButton *patchCopyName(QTableWidget *table,QDialog *dialog,const char *objectName){
+    auto *copy=button(QObject::tr("复制所选文件名"));copy->setObjectName(objectName);
+    copy->setAccessibleName(QObject::tr("复制实际完整文件名"));copy->setEnabled(false);
+    auto update=[table,copy]{copy->setEnabled(table->currentRow()>=0&&!table->selectedItems().isEmpty()&&table->item(table->currentRow(),0));};
+    QObject::connect(table,&QTableWidget::itemSelectionChanged,dialog,update);
+    QObject::connect(table,&QTableWidget::currentCellChanged,dialog,[update](int,int,int,int){update();});
+    QObject::connect(copy,&QPushButton::clicked,dialog,[table]{
+        if(table->currentRow()>=0&&!table->selectedItems().isEmpty())if(auto *item=table->item(table->currentRow(),0))
+            QApplication::clipboard()->setText(item->text());
+    });
+    return copy;
+}
 }
 void MainWindow::savePatchFiles(const google::protobuf::RepeatedPtrField<gitdock::v1::PatchMailFile> &files){
     if(!validPatchFiles(files)||files.empty()||!hasRepo_||active_)return;
@@ -69,29 +151,63 @@ void MainWindow::savePatchFiles(const google::protobuf::RepeatedPtrField<gitdock
     setStatus(tr("已另存 %1 个本地新文件；未发送或应用。").arg(written));
 }
 void MainWindow::previewMailDelivery(const google::protobuf::RepeatedPtrField<gitdock::v1::PatchMailFile> &files){
-    bool ok=false;auto recipient=QInputDialog::getText(this,tr("邮件草稿复核（不发送）"),tr("拟定目标邮箱，仅用于本地清单"),QLineEdit::Normal,{},&ok);
+    bool ok=false;QString recipient;
+    {
+        QInputDialog input(this);input.setWindowTitle(tr("邮件草稿复核（不发送）"));input.setLabelText(tr("拟定目标邮箱，仅用于本地清单"));
+        input.setInputMode(QInputDialog::TextInput);input.setTextEchoMode(QLineEdit::Normal);
+        input.setOkButtonText(tr("复核本地草稿"));input.setCancelButtonText(tr("取消"));
+        ok=input.exec()==QDialog::Accepted;if(ok)recipient=input.textValue();
+    }
     static const QRegularExpression email("^[^\\s@,;<>]+@[^\\s@,;<>]+\\.[^\\s@,;<>]+$");
     if(!ok||recipient.size()>254||!email.match(recipient).hasMatch()){setStatus(tr("未提供有效邮箱；未发送或上传。"));return;}
-    QDialog d(this);d.resize(900,520);d.setWindowTitle(tr("邮件发送 / 上传草稿复核"));auto *l=column(&d);l->addWidget(label(tr("拟定目标：%1\n已发送 0，已上传 0；以下只为本地预览。嵌入地址未经确认，不会使用。").arg(recipient)));
-    auto *t=new QTableWidget(files.size(),4,&d);t->setObjectName("patchDeliveryRows");t->setHorizontalHeaderLabels({tr("次序 / 文件"),tr("主题"),tr("字节"),tr("地址策略")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);
-    for(int i=0;i<files.size();++i){const auto &f=files.Get(i);t->setItem(i,0,new QTableWidgetItem(qs(f.name())));t->setItem(i,1,new QTableWidgetItem(qs(f.subject())));t->setItem(i,2,new QTableWidgetItem(QString::number(f.data().size())));auto *policy=new QTableWidgetItem(f.embedded_addresses()?tr("含额外地址，未确认"):tr("仅拟定目标"));if(f.embedded_addresses()){policy->setForeground(Qt::red);QStringList hints;for(const auto &v:f.recipient_hints())hints<<qs(v);policy->setToolTip(hints.join('\n'));}t->setItem(i,3,policy);}l->addWidget(t);
-    auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);auto *send=b->addButton(tr("发送 / 上传（未开放）"),QDialogButtonBox::ActionRole);send->setEnabled(false);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);d.exec();
+    QDialog d(this);d.resize(900,520);d.setWindowTitle(tr("邮件发送 / 上传草稿复核"));auto *l=column(&d);l->setSpacing(10);
+    auto *title=new QHBoxLayout;title->addWidget(label(tr("发信草稿预览"),"title"));title->addWidget(label(QString::number(files.size()),"info"));title->addStretch();title->addWidget(label(tr("仅本地 / 不发送"),"info"));l->addLayout(title);
+    auto *destination=label(tr("拟定目标：%1").arg(recipient));destination->setObjectName("patchDeliveryRecipient");l->addWidget(destination);
+    auto *zero=label(tr("已发送 0，已上传 0；以下只为本地预览。嵌入地址未经确认，不会使用。"),"info");zero->setObjectName("patchDeliveryZero");l->addWidget(zero);
+    auto *t=new QTableWidget(files.size(),4,&d);t->setObjectName("patchDeliveryRows");t->setHorizontalHeaderLabels({tr("次序 / 文件"),tr("主题"),tr("字节"),tr("地址策略")});
+    for(int i=0;i<files.size();++i){
+        const auto &f=files.Get(i);t->setItem(i,0,patchNameItem(qs(f.name())));t->setItem(i,1,patchSubjectItem(qs(f.subject())));
+        t->setItem(i,2,new QTableWidgetItem(QString::number(f.data().size())));
+        auto *policy=new QTableWidgetItem(f.embedded_addresses()?tr("含额外地址，未确认"):tr("仅拟定目标"));
+        policy->setData(Qt::AccessibleTextRole,policy->text());
+        if(f.embedded_addresses()){
+            policy->setForeground(Qt::red);QStringList hints;for(const auto &v:f.recipient_hints())hints<<qs(v);
+            policy->setToolTip("<qt>"+policy->text().toHtmlEscaped()+"<br>"+hints.join('\n').toHtmlEscaped().replace("\n","<br>")+"</qt>");
+        }else policy->setToolTip(policy->text());
+        t->setItem(i,3,policy);
+    }
+    configurePatchReviewTable(t,tr("实际本地邮件草稿与地址策略清单"));l->addWidget(t,1);
+    auto *warning=label(tr("额外地址仅供复核，不会作为实际收件人；发送和上传功能均未开放。"));
+    warning->setObjectName("patchDeliveryPolicyWarning");warning->setStyleSheet("background:#FFF4DF;color:#9B5D0C;padding:8px;border-radius:6px;");l->addWidget(warning);
+    auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);b->button(QDialogButtonBox::Close)->setText(tr("关闭"));
+    auto *send=b->addButton(tr("发送 / 上传（未开放）"),QDialogButtonBox::ActionRole);send->setEnabled(false);
+    auto *footer=new QHBoxLayout;footer->addWidget(patchCopyName(t,&d,"patchDeliveryCopyName"));footer->addStretch();footer->addWidget(b);
+    connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addLayout(footer);d.exec();
 }
 void MainWindow::showPatchExport(const gitdock::v1::PatchExportQuery &q,const gitdock::v1::PatchExportResult &r){
     if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||!validPatchFiles(r.files())||r.summary().size()>32*1024||(q.request_summary()&&!r.files().empty())||(!q.request_summary()&&!r.summary().empty())){offline(tr("补丁生成响应不一致"));return;}
     if(pages_->currentWidget()!=historyPage_)return;
-    QDialog d(this);d.resize(950,560);d.setWindowTitle(q.request_summary()?tr("本地合入请求草稿"):tr("生成补丁系列"));auto *l=column(&d);l->addWidget(label(tr("固定范围：%1..%2。仅本地产生，不发送、上传或联网。").arg(qs(q.base_oid()),qs(q.tip_oid()))));
+    QDialog d(this);d.resize(950,560);d.setWindowTitle(q.request_summary()?tr("本地合入请求草稿"):tr("生成补丁系列"));auto *l=column(&d);
+    auto *range=label(q.request_summary()?tr("固定范围：%1..%2。仅本地产生，不发送、上传或联网。").arg(qs(q.base_oid()),qs(q.tip_oid())):
+        tr("固定范围（排除起点）\n起点：%1\n终点：%2").arg(qs(q.base_oid()),qs(q.tip_oid())));
+    range->setToolTip(range->text());l->addWidget(range);
+    auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);b->button(QDialogButtonBox::Close)->setText(tr("关闭"));connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     if(q.request_summary()){
         l->addWidget(label(q.remote_ref().empty()?tr("未选择跟踪引用；远程发布状态未知。"):r.local_tracking_matches()?tr("本地跟踪引用与尖端匹配；真实远程发布状态仍未知。"):tr("本地跟踪引用未找到或与尖端不一致；草稿不能直接发送。")));
         // The widget is dialog-owned, but this block-local pointer variable
         // dies before d.exec(). The click happens later: retain its value.
-        auto *edit=new QTextEdit(&d);edit->setPlainText(qs(r.summary()));l->addWidget(edit);auto *copy=button(tr("复制可编辑请求摘要"));connect(copy,&QPushButton::clicked,&d,[edit]{QApplication::clipboard()->setText(edit->toPlainText());});l->addWidget(copy);
+        auto *edit=new QTextEdit(&d);edit->setPlainText(qs(r.summary()));l->addWidget(edit);auto *copy=button(tr("复制可编辑请求摘要"));connect(copy,&QPushButton::clicked,&d,[edit]{QApplication::clipboard()->setText(edit->toPlainText());});l->addWidget(copy);l->addWidget(b);
     }else{
-        auto *t=new QTableWidget(r.files_size(),4,&d);t->setObjectName("patchExportRows");t->setHorizontalHeaderLabels({tr("文件"),tr("主题"),tr("类型"),tr("字节")});t->setEditTriggers(QAbstractItemView::NoEditTriggers);t->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);
-        for(int i=0;i<r.files_size();++i){const auto &f=r.files(i);t->setItem(i,0,new QTableWidgetItem(qs(f.name())));t->setItem(i,1,new QTableWidgetItem(qs(f.subject())));t->setItem(i,2,new QTableWidgetItem(f.cover()?tr("封面"):tr("补丁")));t->setItem(i,3,new QTableWidgetItem(QString::number(f.data().size())));}l->addWidget(t);
-        auto *save=button(tr("另存全部新文件"));save->setObjectName("patchExportSave");save->setEnabled(r.files_size()>0);connect(save,&QPushButton::clicked,&d,[&]{savePatchFiles(r.files());});l->addWidget(save);auto *preview=button(tr("预览发送 / 上传草稿"));preview->setObjectName("patchExportDelivery");preview->setEnabled(r.files_size()>0);connect(preview,&QPushButton::clicked,&d,[&]{previewMailDelivery(r.files());});l->addWidget(preview);
+        auto *heading=new QHBoxLayout;heading->addWidget(label(tr("输出清单"),"title"));heading->addWidget(label(QString::number(r.files_size()),"info"));heading->addStretch();heading->addWidget(label(tr("本地候选 · 不联网"),"info"));l->addLayout(heading);
+        auto *t=new QTableWidget(r.files_size(),4,&d);t->setObjectName("patchExportRows");t->setHorizontalHeaderLabels({tr("文件名"),tr("主题"),tr("类型"),tr("字节")});
+        for(int i=0;i<r.files_size();++i){const auto &f=r.files(i);t->setItem(i,0,patchNameItem(qs(f.name())));t->setItem(i,1,patchSubjectItem(qs(f.subject())));t->setItem(i,2,new QTableWidgetItem(f.cover()?tr("封面"):tr("补丁")));t->setItem(i,3,new QTableWidgetItem(QString::number(f.data().size())));}
+        configurePatchReviewTable(t,tr("实际生成的本地补丁系列候选文件"));l->addWidget(t,1);
+        l->addWidget(label(tr("实际生成的主题及封面占位符保留原样。另存时明确选择目录，同名文件不覆盖；仅本地产生，不发送、上传或联网。"),"info"));
+        auto *save=button(tr("另存全部新文件"),true);save->setObjectName("patchExportSave");save->setEnabled(r.files_size()>0);connect(save,&QPushButton::clicked,&d,[&]{savePatchFiles(r.files());});
+        auto *preview=button(tr("预览发送 / 上传草稿"));preview->setObjectName("patchExportDelivery");preview->setEnabled(r.files_size()>0);connect(preview,&QPushButton::clicked,&d,[&]{previewMailDelivery(r.files());});
+        auto *actions=new QHBoxLayout;actions->addWidget(patchCopyName(t,&d,"patchExportCopyName"));actions->addStretch();actions->addWidget(preview);actions->addWidget(b);actions->addWidget(save);l->addLayout(actions);
     }
-    auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);d.exec();
+    d.exec();
 }
 void MainWindow::showPatchInput(const gitdock::v1::PatchInputQuery &q,const gitdock::v1::PatchInputResult &r){
     const auto bytes=QByteArray(q.input().data(),q.input().size());const auto hash=QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex();

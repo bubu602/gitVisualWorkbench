@@ -16,7 +16,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
-void MainWindow::showCommandCenter(bool helpMode) {
+void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
     struct Entry { QString topic,title,keywords,summary; QPushButton *target; bool guide=false; };
     const QVector<Entry> entries={
         {"log",tr("提交历史"),"GD-001 GD-060 history 历史 查看提交",tr("查看本地对象和提交历史，不切换分支。"),historyNav_},
@@ -65,7 +65,8 @@ void MainWindow::showCommandCenter(bool helpMode) {
         {"fsck",tr("仓库完整性"),"GD-124 对象 完整性",tr("有界私有对象及根快照检查；不声称完整仓库健康证明。"),maintenanceIntegrity_},
         {"git",tr("任务与操作日志"),"GD-231 GD-233 任务 占用",tr("查看真实只读任务、按需检查写入锁；默认不持久化。"),findChild<QPushButton*>("taskAuditButton"),true},
         {"git",tr("本地备份核验"),"GD-210 GD-213 备份 恢复",tr("核验明确选择的备份并预检目标，不执行恢复。"),findChild<QPushButton*>("backupInspectButton"),true},
-        {"credential",tr("身份与连接安全诊断"),"GD-164 GD-165 GD-166 GD-167 GD-168 credential hook browser 凭据 钩子 浏览器",tr("仅观测直接配置、受选标准钩子和已知本机能力，不执行助手。"),connectionSecurity_},
+        {"web--browse",tr("浏览器选择与帮助"),"GD-168 browser 浏览器 选择",tr("返回当前浏览器帮助主题；仅阅读内置资料或复制官方文档链接。不启动浏览器或配置字符串。"),nullptr},
+        {"credential",tr("身份与连接安全诊断"),"GD-164 GD-165 GD-166 GD-167 credential hook 凭据 钩子",tr("仅观测直接配置、受选标准钩子和已知本机能力，不执行助手。"),connectionSecurity_},
         {"gitrevisions",tr("修订范围指南"),"revision restore 版本 范围",tr("Git 修订名可能歧义；图形入口使用已验证的完整对象 ID。"),nullptr,true},
     };
     const QPointer<QWidget> source=pages_->currentWidget(), focus=QApplication::focusWidget();
@@ -133,7 +134,7 @@ void MainWindow::showCommandCenter(bool helpMode) {
     });
     connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     QTimer timer;connect(&timer,&QTimer::timeout,&dialog,refresh);timer.start(250);
-    rebuild();search->setFocus();
+    search->setText(initialTopic);rebuild();search->setFocus();
     const bool accepted=dialog.exec()==QDialog::Accepted;
     if(accepted&&chosen>=0&&availability(entries[chosen]).isEmpty())entries[chosen].target->click();
     else if(sameSource()&&focus&&focus->isVisible()&&focus->isEnabled())focus->setFocus();

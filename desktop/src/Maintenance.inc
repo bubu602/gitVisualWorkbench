@@ -1,48 +1,80 @@
 // GD-125: one captured statistics result, presentation-only unit changes.
 void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space){
-    QDialog dialog(this);dialog.setWindowTitle(tr("对象空间统计（只读）"));dialog.resize(920,520);
-    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-125"),"section"));
-    auto *body=new QHBoxLayout;outer->addLayout(body);
-    auto *left=new QWidget;auto *l=column(left);body->addWidget(left,2);
-    l->addWidget(label(tr("统计位置：%1/objects").arg(visiblePath(qs(repo_.common_dir())))));
-    l->addWidget(label(tr("单位")));auto *units=new QComboBox;units->setObjectName("spaceUnits");
+    QDialog dialog(this);dialog.setWindowTitle(tr("对象空间统计（只读）"));dialog.resize(980,620);
+    auto *outer=column(&dialog,14);outer->setSpacing(8);outer->addWidget(label(tr("维护与诊断 / GD-125"),"section"));
+    // Keep the captured object-space summary as the dominant surface. The
+    // former vertical stack of nine secondary actions consumed the complete
+    // result viewport, even when all four actual statistics were available.
+    auto *body=new QHBoxLayout;outer->addLayout(body,1);
+    auto *left=new QWidget;auto *l=column(left,8);l->setSpacing(6);body->addWidget(left,2);
+    l->addWidget(label(tr("查询条件"),"section"));
+    auto *location=label(tr("统计位置：%1/objects").arg(visiblePath(qs(repo_.common_dir()))));location->setToolTip(location->text());l->addWidget(location);
+    l->addWidget(label(tr("单位")));auto *units=new QComboBox;units->setObjectName("spaceUnits");units->setAccessibleName(tr("空间统计单位"));
     units->addItems({tr("自动换算"),tr("字节"),tr("KiB"),tr("MiB")});l->addWidget(units);
-    auto *packs=new QCheckBox(tr("显示包文件统计"));packs->setChecked(true);l->addWidget(packs);
-    auto *loose=new QCheckBox(tr("只显示松散对象"));l->addWidget(loose);
-    auto *refresh=button(tr("刷新空间统计"));l->addWidget(refresh);
-    l->addWidget(label(tr("文件逻辑字节；不等于磁盘分配空间。共享及间接对象目录不支持。仅在 64 MiB / 10000 文件以内读取独立副本。")));
-    l->addStretch();
-    auto *right=new QWidget;auto *r=column(right);body->addWidget(right,3);
+    auto *packs=new QCheckBox(tr("显示包文件统计"));packs->setObjectName("maintenanceSpaceShowPacks");packs->setChecked(true);l->addWidget(packs);
+    auto *loose=new QCheckBox(tr("只显示松散对象"));loose->setObjectName("maintenanceSpaceLooseOnly");l->addWidget(loose);
+    l->addWidget(label(tr("文件逻辑字节；不等于磁盘分配空间。共享及间接对象目录不支持。仅在 64 MiB / 10000 文件以内读取独立副本。"),"info"));l->addStretch();
+    auto *right=new QWidget;auto *r=column(right,8);r->setSpacing(6);body->addWidget(right,3);
     r->addWidget(label(tr("空间使用"),"section"));
-    auto *table=new QTableWidget(4,3);table->setObjectName("maintenanceSpaceRows");r->addWidget(table);
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setHorizontalHeaderLabels({tr("类别"),tr("数量"),tr("占用")});
-    table->horizontalHeader()->setStretchLastSection(true);
-    auto *packList=new QComboBox;packList->setObjectName("maintenancePackList");
-    for(const auto &id:space.pack_ids())packList->addItem("pack-"+qs(id)+".idx",qs(id));
-    r->addWidget(label(tr("包索引")));r->addWidget(packList);
-    auto *verify=button(tr("校验所选包"));verify->setEnabled(packList->count()>0);r->addWidget(verify);
-    auto *index=button(tr("读取所选包索引"));index->setEnabled(packList->count()>0);r->addWidget(index);
-    auto *prune=button(tr("清理已打包副本（仅预览）"));r->addWidget(prune);
-    auto *graph=button(tr("验证提交图索引"));r->addWidget(graph);
-    auto *midx=button(tr("验证多包索引"));r->addWidget(midx);
-    auto *integrity=button(tr("仓库完整性（限定范围）"));r->addWidget(integrity);
-    auto *repack=button(tr("重新打包（独立副本模拟）"));r->addWidget(repack);
-    auto *packRefs=button(tr("打包引用（独立副本模拟）"));r->addWidget(packRefs);
-    auto *raw=button(tr("原始输出（脱敏统计）"));r->addWidget(raw);
-    auto *output=label("");output->setTextFormat(Qt::PlainText);output->hide();r->addWidget(output);
-    connect(raw,&QPushButton::clicked,&dialog,[&]{
-        output->setText(QString("count: %1\nin-pack: %2\npacks: %3\nprune-packable: %4").arg(space.loose_count()).arg(space.packed_count()).arg(space.pack_count()).arg(space.prune_packable()));output->setVisible(!output->isVisible());
+    auto *table=new QTableWidget(4,3);table->setObjectName("maintenanceSpaceRows");table->setAccessibleName(tr("对象空间统计结果"));r->addWidget(table,1);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setHorizontalHeaderLabels({tr("类别"),tr("数量"),tr("占用")});reviewPathTable(table);
+    table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);
+    table->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    table->ensurePolished();table->horizontalHeader()->ensurePolished();
+    table->setMinimumHeight(table->horizontalHeader()->sizeHint().height()+4*table->verticalHeader()->defaultSectionSize()+2*table->frameWidth()+table->horizontalScrollBar()->sizeHint().height()+4);
+    auto *resultActions=new QHBoxLayout;resultActions->addStretch();r->addLayout(resultActions);
+    auto *copyStats=button(tr("复制所选统计行（精确字节）"));copyStats->setObjectName("maintenanceSpaceCopyRow");copyStats->setEnabled(false);resultActions->addWidget(copyStats);
+    // One bounded, accessible pack selector row; both real selected-pack
+    // actions remain direct buttons. Exact ID remains available through the
+    // item's tooltip and explicit copy, including SHA-256 names.
+    auto *selectedPackRow=new QHBoxLayout;selectedPackRow->setSpacing(6);outer->addLayout(selectedPackRow);
+    selectedPackRow->addWidget(label(tr("包索引")));auto *packList=new QComboBox;packList->setObjectName("maintenancePackList");packList->setAccessibleName(tr("选择完整包索引标识"));
+    packList->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);packList->setMinimumContentsLength(15);packList->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);
+    for(const auto &id:space.pack_ids()){const auto name="pack-"+qs(id)+".idx";packList->addItem(name,qs(id));packList->setItemData(packList->count()-1,name,Qt::ToolTipRole);}
+    selectedPackRow->addWidget(packList,1);
+    auto *copyPack=button(tr("复制包标识"));copyPack->setObjectName("maintenanceSpaceCopyPack");selectedPackRow->addWidget(copyPack);
+    auto *verify=button(tr("校验所选包"));verify->setEnabled(packList->count()>0);selectedPackRow->addWidget(verify);
+    auto *index=button(tr("读取所选包索引"));index->setEnabled(packList->count()>0);selectedPackRow->addWidget(index);
+    auto syncPack=[packList,copyPack]{const bool present=packList->currentIndex()>=0&&!packList->currentData().toString().isEmpty();copyPack->setEnabled(present);packList->setToolTip(present?packList->currentText():QObject::tr("没有已统计的包索引"));};
+    syncPack();connect(packList,&QComboBox::currentIndexChanged,&dialog,[syncPack](int){syncPack();});
+    connect(copyPack,&QPushButton::clicked,&dialog,[packList,copyPack]{if(copyPack->isEnabled())QApplication::clipboard()->setText(packList->currentData().toString());});
+    outer->addWidget(label(tr("关联诊断（只读或独立副本模拟）"),"section"));auto *diagnostics=new QGridLayout;diagnostics->setHorizontalSpacing(6);diagnostics->setVerticalSpacing(5);outer->addLayout(diagnostics);
+    auto *prune=button(tr("清理已打包副本（仅预览）"));auto *graph=button(tr("验证提交图索引"));auto *midx=button(tr("验证多包索引"));
+    auto *integrity=button(tr("仓库完整性（限定范围）"));auto *repack=button(tr("重新打包（独立副本模拟）"));auto *packRefs=button(tr("打包引用（独立副本模拟）"));
+    const QList<QPushButton*> related{prune,graph,midx,integrity,repack,packRefs};
+    for(int i=0;i<related.size();++i){auto *b=related[i];b->setToolTip(b->text());b->setAccessibleName(b->text());diagnostics->addWidget(b,i/3,i%3);diagnostics->setColumnStretch(i%3,1);}
+    // Expanding existing redacted counters does not execute another command.
+    // Keep the exact values available for keyboard selection even when units
+    // display a rounded number. The primary table keeps its four-row minimum.
+    auto *output=new QTextEdit;output->setObjectName("maintenanceSpaceRawStats");output->setReadOnly(true);output->setAccessibleName(tr("已脱敏原统计输出"));
+    output->setMinimumHeight(output->fontMetrics().lineSpacing()*4+18);output->setMaximumHeight(output->minimumHeight()+10);output->hide();outer->addWidget(output);
+    auto *footer=new QHBoxLayout;outer->addLayout(footer);footer->addStretch();
+    auto *raw=button(tr("原始输出（脱敏统计）"));raw->setObjectName("maintenanceSpaceRawToggle");footer->addWidget(raw);
+    auto *refresh=button(tr("刷新空间统计"),true);footer->addWidget(refresh);
+    connect(raw,&QPushButton::clicked,&dialog,[output,&space]{
+        output->setPlainText(QString("count: %1\nin-pack: %2\npacks: %3\nprune-packable: %4").arg(space.loose_count()).arg(space.packed_count()).arg(space.pack_count()).arg(space.prune_packable()));output->setVisible(!output->isVisible());
     });
-    auto format=[&](qulonglong n){int u=units->currentIndex();if(u==0)u=n>=1048576?3:n>=1024?2:1;
+    auto format=[units](qulonglong n){int u=units->currentIndex();if(u==0)u=n>=1048576?3:n>=1024?2:1;
         if(u==1)return QString::number(n)+" B";return QString::number(double(n)/(u==2?1024:1048576),'f',2)+(u==2?" KiB":" MiB");};
-    auto render=[&]{
-        const QStringList classes={tr("已打包对象"),tr("松散对象"),tr("包文件（含索引）"),tr("无效文件")};
+    auto syncSelected=[table,copyStats]{const int row=table->currentRow();copyStats->setEnabled(row>=0&&!table->isRowHidden(row)&&table->item(row,2)&&!table->item(row,2)->data(Qt::UserRole).toString().isEmpty());};
+    connect(table,&QTableWidget::currentCellChanged,&dialog,[syncSelected](int,int,int,int){syncSelected();});
+    connect(copyStats,&QPushButton::clicked,&dialog,[table,copyStats]{const int row=table->currentRow();if(copyStats->isEnabled()&&row>=0&&table->item(row,2))QApplication::clipboard()->setText(table->item(row,2)->data(Qt::UserRole).toString());});
+    auto render=[table,packs,loose,format,syncSelected,&space]{
+        const QStringList classes={QObject::tr("已打包对象"),QObject::tr("松散对象"),QObject::tr("包文件（含索引）"),QObject::tr("无效文件")};
         const QStringList counts={QString::number(space.packed_count()),QString::number(space.loose_count()),QString::number(space.pack_count()),"0"};
-        const QStringList sizes={format(space.pack_bytes()),format(space.loose_bytes()),tr("已统计"),format(0)};
-        for(int i=0;i<4;++i){table->setItem(i,0,new QTableWidgetItem(classes[i]));table->setItem(i,1,new QTableWidgetItem(counts[i]));table->setItem(i,2,new QTableWidgetItem(sizes[i]));table->setRowHidden(i,(i==0||i==2)&&(!packs->isChecked()||loose->isChecked())||(i==3&&loose->isChecked()));}
+        const QStringList sizes={format(space.pack_bytes()),format(space.loose_bytes()),QObject::tr("已统计"),format(0)};
+        const QList<qulonglong> exact{space.pack_bytes(),space.loose_bytes(),space.pack_bytes(),0};
+        for(int i=0;i<4;++i){auto *category=new QTableWidgetItem(classes[i]);category->setToolTip(classes[i]);table->setItem(i,0,category);
+            auto *count=new QTableWidgetItem(counts[i]);count->setToolTip(counts[i]);table->setItem(i,1,count);
+            auto *size=new QTableWidgetItem(sizes[i]);const auto bytes=QString::number(exact[i])+" B";
+            const auto detail=i==2?QObject::tr("%1（已计入已打包对象空间，不能重复相加）").arg(bytes):bytes;
+            size->setToolTip(detail);size->setData(Qt::UserRole,classes[i]+"\t"+counts[i]+"\t"+detail);table->setItem(i,2,size);
+            table->setRowHidden(i,(i==0||i==2)&&(!packs->isChecked()||loose->isChecked())||(i==3&&loose->isChecked()));}
+        if(table->currentRow()>=0&&table->isRowHidden(table->currentRow())){table->clearSelection();table->setCurrentCell(-1,-1);}syncSelected();
     };
-    connect(units,&QComboBox::currentIndexChanged,&dialog,[&](int){render();});
-    connect(packs,&QCheckBox::toggled,&dialog,[&](bool){render();});connect(loose,&QCheckBox::toggled,&dialog,[&](bool){render();});render();
+    connect(units,&QComboBox::currentIndexChanged,&dialog,[render](int){render();});
+    connect(packs,&QCheckBox::toggled,&dialog,[render](bool){render();});connect(loose,&QCheckBox::toggled,&dialog,[render](bool){render();});render();
     enum Next{None,Refresh,Verify,Index,Prune,Graph,Midx,Integrity,Repack,PackRefs};Next next=None;QString selected;
     connect(refresh,&QPushButton::clicked,&dialog,[&]{next=Refresh;dialog.accept();});
     connect(verify,&QPushButton::clicked,&dialog,[&]{next=Verify;selected=packList->currentData().toString();dialog.accept();});
@@ -53,7 +85,7 @@ void MainWindow::showMaintenanceSpace(const gitdock::v1::MaintenanceSpace &space
     connect(midx,&QPushButton::clicked,&dialog,[&]{next=Midx;dialog.accept();});
     connect(prune,&QPushButton::clicked,&dialog,[&]{next=Prune;dialog.accept();});
     connect(index,&QPushButton::clicked,&dialog,[&]{next=Index;selected=packList->currentData().toString();dialog.accept();});
-    auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    auto *close=button(tr("关闭"));footer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     dialog.exec();
     if(!hasRepo_||active_||pages_->currentWidget()!=historyPage_||repo_.tree_id()!=space.tree_id())return;
     if(next==Refresh){gitdock::v1::Request q;q.mutable_maintenance_space()->set_tree_id(space.tree_id());queue({Kind::MaintenanceSpace,std::move(q)});}
@@ -210,17 +242,98 @@ void MainWindow::showMaintenanceDerived(const gitdock::v1::MaintenanceIndexDiagn
     }
 }
 
+namespace {
+// GD-124/128 only: keep actual identity values intact in the model, while
+// allowing unbroken SHA-1/SHA-256 OIDs and long refs to wrap at any character.
+// Fixed compact columns preserve semantics; a truly narrow viewport scrolls
+// rather than collapsing both identities into indistinguishable ellipses.
+class MaintenanceIdentitySizing final : public QObject {
+    QTableWidget *table_;bool refs_,pending_=false,dirty_=true;
+    int completeWidth(int c) const {
+        QFontMetrics body(table_->font()),head(table_->horizontalHeader()->font());
+        int width=head.horizontalAdvance(table_->horizontalHeaderItem(c)->text())+32;
+        for(int i=0;i<table_->rowCount();++i)
+            if(auto *cell=table_->item(i,c))width=std::max(width,body.horizontalAdvance(cell->text())+24);
+        return std::max(76,width);
+    }
+    void update(){
+        const int available=table_->viewport()->width();if(available<=0)return;
+        QVector<int> widths;
+        if(refs_){
+            const int storage=completeWidth(2),action=completeWidth(3);
+            const int room=std::max(320,available-storage-action);
+            const int ref=std::max(150,room*45/100);
+            widths={ref,std::max(170,room-ref),storage,action};
+        }else{
+            const int kind=completeWidth(0),type=completeWidth(1);
+            widths={kind,type,std::max(200,available-kind-type)};
+        }
+        bool changed=false;
+        for(int c=0;c<widths.size();++c)if(table_->columnWidth(c)!=widths[c]){
+            table_->setColumnWidth(c,widths[c]);changed=true;
+        }
+        if(changed||dirty_){dirty_=false;table_->resizeRowsToContents();}
+    }
+    void schedule(bool dirty=false){
+        dirty_=dirty_||dirty;if(pending_)return;pending_=true;
+        QTimer::singleShot(0,this,[this]{pending_=false;update();});
+    }
+public:
+    MaintenanceIdentitySizing(QTableWidget *table,bool refs):QObject(table),table_(table),refs_(refs){
+        table_->installEventFilter(this);table_->viewport()->installEventFilter(this);
+        connect(table_->model(),&QAbstractItemModel::dataChanged,this,[this]{schedule(true);});
+        update();schedule(true);
+    }
+private:
+    bool eventFilter(QObject *obj,QEvent *event) override{
+        if(event->type()==QEvent::Resize||event->type()==QEvent::Show)schedule();
+        else if(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange)schedule(true);
+        return QObject::eventFilter(obj,event);
+    }
+};
+void maintenanceIdentityTable(QTableWidget *table,bool refs){
+    reviewPathTable(table);table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    table->horizontalHeader()->setStretchLastSection(false);
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    table->setItemDelegate(new StructureWrapDelegate(table,6));
+    for(int r=0;r<table->rowCount();++r)for(int c=0;c<table->columnCount();++c)
+        if(auto *cell=table->item(r,c)){
+            cell->setToolTip("<qt>"+cell->text().toHtmlEscaped()+"</qt>");
+            cell->setData(Qt::AccessibleTextRole,cell->text());
+        }
+    new MaintenanceIdentitySizing(table,refs);
+}
+QPushButton *maintenanceIdentityCopy(QTableWidget *table,int column,const QString &title,const char *name){
+    auto *copy=button(title);copy->setObjectName(name);copy->setEnabled(false);
+    const auto selected=[table,column]() -> QTableWidgetItem* {
+        const int row=table->currentRow();
+        if(row<0||table->isRowHidden(row))return nullptr;
+        auto *cell=table->item(row,column);
+        return cell&&cell->isSelected()&&!cell->text().isEmpty()?cell:nullptr;
+    };
+    auto update=[copy,selected]{copy->setEnabled(selected()!=nullptr);};
+    QObject::connect(table,&QTableWidget::itemSelectionChanged,copy,update);
+    QObject::connect(table,&QTableWidget::currentCellChanged,copy,[update](int,int,int,int){update();});
+    QObject::connect(copy,&QPushButton::clicked,copy,[selected]{
+        if(auto *cell=selected())QApplication::clipboard()->setText(cell->text());
+    });
+    return copy;
+}
+}
+
 // GD-124: bounded scope and typed problem rows. Never label overall repo healthy.
 void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrity &data){
     QDialog dialog(this);dialog.setWindowTitle(tr("仓库完整性（限定范围、只读）"));dialog.resize(960,550);
-    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-124"),"section"));
-    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    auto *outer=column(&dialog,14);outer->setSpacing(8);outer->addWidget(label(tr("维护与诊断 / GD-124"),"section"));
+    auto *body=new QHBoxLayout;outer->addLayout(body,1);auto *left=new QWidget;left->setMinimumWidth(220);left->setMaximumWidth(280);body->addWidget(left,2);auto *l=column(left,8);l->setSpacing(8);
     l->addWidget(label(tr("检查范围")));l->addWidget(label(tr("当前直接对象库及已安全捕获的引用、暂存索引")));
     l->addWidget(label(tr("报告级别")));l->addWidget(label(tr("限定范围完整检查：不代表全部仓库健康")));
     auto *reach=new QCheckBox(tr("验证可达性"));reach->setChecked(data.reachability());l->addWidget(reach);
     auto *ignore=new QCheckBox(tr("忽略引用日志"));ignore->setChecked(data.ignore_reflogs());l->addWidget(ignore);
     l->addWidget(label(tr("不检查间接、共享、浅克隆或部分克隆对象库。源对象、引用、日志及索引不写入；异常或超限不输出完整健康结论。")));l->addStretch();
-    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    auto *right=new QWidget;body->addWidget(right,5);auto *r=column(right,8);r->setSpacing(8);
     auto *status=label(data.complete()?tr("本次限定范围检查已完成；非全仓库健康证明"):tr("检查未完成或发现异常；不可作为完整健康结论"));
     status->setObjectName("maintenanceIntegrityStatus");r->addWidget(status);
     r->addWidget(label(tr("捕获的唯一引用/日志根数：%1；诊断项：%2").arg(data.root_count()).arg(data.rows_size())));
@@ -231,9 +344,8 @@ void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrit
     filter->addItem(tr("缺失"),gitdock::v1::MAINTENANCE_INTEGRITY_KIND_MISSING);
     filter->addItem(tr("损坏或错误"),gitdock::v1::MAINTENANCE_INTEGRITY_KIND_DAMAGED);
     filter->addItem(tr("警告/其他"),gitdock::v1::MAINTENANCE_INTEGRITY_KIND_WARNING);
-    auto *rows=new QTableWidget(data.rows_size(),3);rows->setObjectName("maintenanceIntegrityRows");r->addWidget(rows);
+    auto *rows=new QTableWidget(data.rows_size(),3);rows->setObjectName("maintenanceIntegrityRows");rows->setAccessibleName(tr("完整性诊断实际问题清单"));r->addWidget(rows,1);
     rows->setHorizontalHeaderLabels({tr("问题"),tr("对象类型"),tr("对象标识")});rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setSelectionBehavior(QAbstractItemView::SelectRows);
-    rows->horizontalHeader()->setStretchLastSection(true);
     auto type=[&](int kind){if(kind==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_DANGLING)return tr("悬空");
         if(kind==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_UNREACHABLE)return tr("不可达");
         if(kind==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_MISSING)return tr("缺失");
@@ -242,14 +354,14 @@ void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrit
     for(int i=0;i<data.rows_size();++i){const auto &o=data.rows(i);
         rows->setItem(i,0,new QTableWidgetItem(type(o.kind())));
         rows->setItem(i,1,new QTableWidgetItem(qs(o.object_type())));rows->setItem(i,2,new QTableWidgetItem(qs(o.oid())));}
-    auto refilter=[&](bool commitsOnly){int k=filter->currentData().toInt();for(int i=0;i<data.rows_size();++i){const auto &o=data.rows(i);bool keep=k==0||o.kind()==k||(k==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_WARNING&&o.kind()==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_OTHER);
-        rows->setRowHidden(i,!keep||(commitsOnly&&o.object_type()!="commit"));}};
+    maintenanceIdentityTable(rows,false);
+    auto refilter=[&](bool commitsOnly){rows->clearSelection();int k=filter->currentData().toInt();for(int i=0;i<data.rows_size();++i){const auto &o=data.rows(i);bool keep=k==0||o.kind()==k||(k==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_WARNING&&o.kind()==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_OTHER);
+        rows->setRowHidden(i,!keep||(commitsOnly&&o.object_type()!="commit"));}rows->resizeRowsToContents();};
     connect(filter,&QComboBox::currentIndexChanged,&dialog,[&](int){refilter(false);});
-    auto *dangling=button(tr("查看悬空提交"));r->addWidget(dangling);connect(dangling,&QPushButton::clicked,&dialog,[&]{filter->setCurrentIndex(1);refilter(true);});
-    auto *copy=button(tr("复制完整对象标识"));r->addWidget(copy);copy->setEnabled(false);
-    connect(rows,&QTableWidget::itemSelectionChanged,&dialog,[&]{auto *cell=rows->item(rows->currentRow(),2);copy->setEnabled(cell&&!cell->text().isEmpty());});
-    connect(copy,&QPushButton::clicked,&dialog,[&]{if(auto *cell=rows->item(rows->currentRow(),2))QApplication::clipboard()->setText(cell->text());});
-    auto *raw=button(tr("已脱敏诊断输出"));r->addWidget(raw);auto *text=new QTextEdit;text->hide();text->setReadOnly(true);r->addWidget(text);
+    auto *tools=new QHBoxLayout;r->addLayout(tools);
+    auto *dangling=button(tr("查看悬空提交"));tools->addWidget(dangling);connect(dangling,&QPushButton::clicked,&dialog,[&]{filter->setCurrentIndex(1);refilter(true);});
+    auto *copy=maintenanceIdentityCopy(rows,2,tr("复制完整对象标识"),"maintenanceIntegrityCopyOid");tools->addWidget(copy);
+    auto *raw=button(tr("已脱敏诊断输出"));r->addWidget(raw);auto *text=new QTextEdit;text->hide();text->setReadOnly(true);r->addWidget(text,1);
     connect(raw,&QPushButton::clicked,&dialog,[&]{QStringList lines;for(const auto &o:data.rows())lines<<type(o.kind())+" "+qs(o.object_type())+" "+qs(o.oid());text->setPlainText(lines.join("\n"));text->setVisible(!text->isVisible());});
     auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *refresh=button(tr("重新检查"));actions->addWidget(close);actions->addWidget(refresh);
     connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(refresh,&QPushButton::clicked,&dialog,&QDialog::accept);
@@ -286,23 +398,26 @@ void MainWindow::showMaintenanceRepackPreview(const gitdock::v1::MaintenanceRepa
 // GD-128: safe surrogate-name pack-refs simulation, always retain loose refs.
 void MainWindow::showMaintenancePackRefsPreview(const gitdock::v1::MaintenancePackRefsPreview &preview){
     QDialog dialog(this);dialog.setWindowTitle(tr("打包引用（独立副本模拟）"));dialog.resize(950,520);
-    auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-128"),"section"));
-    auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
+    auto *outer=column(&dialog,14);outer->setSpacing(8);outer->addWidget(label(tr("维护与诊断 / GD-128"),"section"));
+    auto *body=new QHBoxLayout;outer->addLayout(body,1);auto *left=new QWidget;left->setMinimumWidth(220);left->setMaximumWidth(280);body->addWidget(left,2);auto *l=column(left,8);l->setSpacing(8);
     l->addWidget(label(tr("存储格式")));l->addWidget(label(tr("files（直接存储）")));
     l->addWidget(label(tr("范围")));l->addWidget(label(tr("捕获的可打包直接引用")));
     auto *retain=new QCheckBox(tr("打包后保留松散引用（强制）"));retain->setChecked(true);retain->setEnabled(false);l->addWidget(retain);
     auto *autoMode=new QCheckBox(tr("自动维护（不可用）"));autoMode->setEnabled(false);l->addWidget(autoMode);
     l->addWidget(label(tr("命令预览：git pack-refs --all --no-prune")));l->addWidget(label(tr("实际 Git 在安全替代名称的独立副本中模拟。原引用名称、对象指向和松散引用不写入或删除。")));l->addStretch();
-    auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
+    auto *right=new QWidget;body->addWidget(right,5);auto *r=column(right,8);r->setSpacing(8);
     auto *status=label(preview.verified()?tr("模拟映射与保留松散引用验证已通过：%1 项").arg(preview.direct_count()):tr("模拟未完成，不授权执行"));
     status->setObjectName("maintenancePackRefsStatus");r->addWidget(status);
-    auto *rows=new QTableWidget(preview.rows_size(),4);rows->setObjectName("maintenancePackRefsRows");r->addWidget(rows);
+    auto *rows=new QTableWidget(preview.rows_size(),4);rows->setObjectName("maintenancePackRefsRows");rows->setAccessibleName(tr("模拟引用分布与真实对象标识"));r->addWidget(rows,1);
     rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("引用"),tr("对象标识"),tr("现有存储"),tr("模拟处理")});
-    rows->horizontalHeader()->setStretchLastSection(true);
     for(int i=0;i<preview.rows_size();++i){const auto &p=preview.rows(i);
         const QString storage=p.symbolic()?tr("符号引用"):p.loose()?(p.packed()?tr("松散 / 已打包"):tr("松散")):tr("已打包");
         const QStringList cols={qs(p.display_name()),qs(p.oid()),storage,p.candidate()?tr("模拟打包并保留"):tr("保留")};
         for(int j=0;j<cols.size();++j)rows->setItem(i,j,new QTableWidgetItem(cols[j]));}
+    maintenanceIdentityTable(rows,true);
+    auto *tools=new QHBoxLayout;r->addLayout(tools);
+    tools->addWidget(maintenanceIdentityCopy(rows,0,tr("复制完整引用"),"maintenancePackRefsCopyName"));
+    tools->addWidget(maintenanceIdentityCopy(rows,1,tr("复制完整对象标识"),"maintenancePackRefsCopyOid"));
     auto *close=button(tr("关闭模拟结果"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
 }
 

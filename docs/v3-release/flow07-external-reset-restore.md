@@ -92,3 +92,7 @@ UI interactions, exact original design screenshots, actual mid-publication
 interruption/retention proof or Windows/macOS installed acceptance. Existing
 formal FLOW-07 ledger level remains unchanged. Original physical visual source
 and full canonical acceptance CSV/flow definitions remain unchanged.
+
+## Later exact integrated native observation
+
+Wave18 local exact source `3a9888e7287f4ca4c04b4ab9c95d2faa4a8cbe7fbb586ff1b51934720ed32e2b` (CI58 candidate tree) was built with the normal pinned Git2.56.1 executable. The exact test above passed **1/1** in 19.49s, both SHA-1 and SHA-256. Product binary SHA-256 `8b66ea34d4840ada9a46c5e229513b5d6ebdbf046938a3563dc631cc1889d240`, protocol test SHA-256 `ad36abfe498be08c9c2b1899bd77ffb29b2860a392008d825283cb0160ccadf8`. This establishes the actual partial core chain described above, not in-app hard reset or complete installed flow.

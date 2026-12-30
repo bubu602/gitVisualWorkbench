@@ -4,6 +4,7 @@ use super::*;
 use std::os::fd::AsRawFd;
 const ORD_PREFIX:&str="gitdock-ordinary-first-";
 const RAW_CAP:u64=1024*1024;
+include!("ordinary_hook.inc.rs");
 fn od()->pb::Failure{failure(pb::ErrorCode::Unsupported,"只支持已打开的受信任 Linux 严格未出生仓库；不扩大写权限")}
 fn bad()->pb::Failure{failure(pb::ErrorCode::StaleContext,"首次提交候选或备份已变化；不自动重放")}
 fn mount(p:&Path,dir:bool)->Result<u64>{
@@ -54,26 +55,28 @@ struct Member{file:String,identity:(u64,u64),mode:u32}
 #[derive(Clone)]
 struct OrdinarySource{
     root:PathBuf,identity:[(u64,u64);3],repository:Key,tree:Key,objects:Key,heads:Key,config:Key,format:ObjectFormat,
-    members:Vec<Member>,multi:bool,born:bool,extra:Option<Member>,index_identity:(u64,u64),index_mode:u32,mnt:u64,raw:Key
+    members:Vec<Member>,multi:bool,born:bool,extra:Option<Member>,hook:Option<HookSeal>,index_identity:(u64,u64),index_mode:u32,mnt:u64,raw:Key
 }
 impl OrdinarySource{
     fn enroll(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,multi:bool,c:&Cancel)->Result<Self>{
-        Self::enroll_profile(repo,identity,names,multi,false,None,c)
+        Self::enroll_profile(repo,identity,names,multi,false,None,false,c)
     }
     fn enroll_born(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,c:&Cancel)->Result<Self>{
-        Self::enroll_profile(repo,identity,names,true,true,None,c)
+        Self::enroll_profile(repo,identity,names,true,true,None,false,c)
     }
-    fn enroll_four(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,extra:String,c:&Cancel)->Result<Self>{Self::enroll_profile(repo,identity,names,true,false,Some(extra),c)}
-    fn enroll_profile(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,multi:bool,born:bool,extra_name:Option<String>,c:&Cancel)->Result<Self>{
+    fn enroll_four(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,extra:String,c:&Cancel)->Result<Self>{Self::enroll_profile(repo,identity,names,true,false,Some(extra),false,c)}
+    fn enroll_born_four(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,extra:String,c:&Cancel)->Result<Self>{Self::enroll_profile(repo,identity,names,true,true,Some(extra),false,c)}
+    fn enroll_profile(repo:&pb::Repository,identity:[(u64,u64);3],names:Vec<String>,multi:bool,born:bool,extra_name:Option<String>,audited:bool,c:&Cancel)->Result<Self>{
         if repo.bare||repo.shallow||!repo.sequence.is_empty()||repo.head_ref!="refs/heads/main"||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||
             names.is_empty()||names.len()>(if multi{4}else{1})||names.iter().any(|v|!member_name(v,multi))||names.windows(2).any(|v|v[0]>=v[1]){return Err(od());}
-        if let Some(extra)=&extra_name{if !multi||born||names.len()!=3||!names.iter().any(|v|v==".gitignore")||!leaf(extra)||names.iter().any(|v|v.eq_ignore_ascii_case(extra))||names.iter().enumerate().any(|(i,v)|names[..i].iter().any(|w|w.eq_ignore_ascii_case(v))){return Err(od());}}
+        if let Some(extra)=&extra_name{if !multi||names.len()!=3||!names.iter().any(|v|v==".gitignore")||!leaf(extra)||names.iter().any(|v|v.eq_ignore_ascii_case(extra))||names.iter().enumerate().any(|(i,v)|names[..i].iter().any(|w|w.eq_ignore_ascii_case(v))){return Err(od());}}
         if born{
             if repo.head_oid.is_empty()||repo.branches.len()!=1||repo.branches[0].name!="refs/heads/main"||repo.branches[0].oid!=repo.head_oid{return Err(od());}
         }else if !repo.head_oid.is_empty()||!repo.branches.is_empty(){return Err(od());}
         let root=PathBuf::from(&repo.root);let g=root.join(".git");
         if root.canonicalize().map_err(|_|bad())?!=root||Path::new(&repo.git_dir)!=g{return Err(od());}
-        let p=crate::enrollment_preflight::preflight(pb::EnrollmentPreflightQuery{tree_id:repo.tree_id.clone()},repo.clone(),identity,"refs/heads/main".into(),c)?;
+        let hook=if audited{if extra_name.is_none()||born{return Err(od());}Some(HookSeal::capture(&g,c)?)}else{None};
+        let p=if audited{crate::enrollment_preflight::preflight_audited_commit_msg(repo.clone(),identity,c)?}else{crate::enrollment_preflight::preflight(pb::EnrollmentPreflightQuery{tree_id:repo.tree_id.clone()},repo.clone(),identity,"refs/heads/main".into(),c)?};
         if !p.structural_candidate||!p.index_present{return Err(od());}
         let format=format(&repo.object_format)?;
         let cfg=regular(&g.join("config"),64*1024)?;if !config_ok(&cfg,format){return Err(od());}
@@ -85,7 +88,7 @@ impl OrdinarySource{
         let extra=if let Some(file)=extra_name{let md=fs::symlink_metadata(root.join(&file)).map_err(|_|bad())?;if !md.is_file()||md.nlink()!=1{return Err(od());}Some(Member{file,identity:(md.dev(),md.ino()),mode:md.mode()&0o7777})}else{None};
         let ix=fs::symlink_metadata(g.join("index")).map_err(|_|bad())?;
         let source=Self{repository:dir_key(&g)?,tree:dir_key(&root)?,objects:dir_key(&g.join("objects"))?,heads:dir_key(&g.join("refs/heads"))?,
-            config:key(&cfg),format,members,multi,born,extra,index_identity:(ix.dev(),ix.ino()),index_mode:ix.mode()&0o7777,mnt:mount(&root,true)?,raw:key(&regular(&g.join("index"),RAW_CAP)?),root,identity};
+            config:key(&cfg),format,members,multi,born,extra,hook,index_identity:(ix.dev(),ix.ino()),index_mode:ix.mode()&0o7777,mnt:mount(&root,true)?,raw:key(&regular(&g.join("index"),RAW_CAP)?),root,identity};
         source.check(false,c)?;Ok(source)
     }
     // For the new four-root scope use anchored capability reads for every
@@ -122,7 +125,7 @@ impl OrdinarySource{
         }
         walk(&g,&g,rm.dev(),self.mnt,locks,stash,0,&mut count,c)?;
         for name in ["commondir","worktrees","reftable","objects/info/alternates","info/attributes","config.worktree","packed-refs","shallow","MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer","rebase-merge","rebase-apply","modules","refs/replace","info/grafts","info/sparse-checkout","objects/info/packs"]{absent(&g.join(name))?;}
-        if let Ok(_)=fs::symlink_metadata(g.join("hooks")){if fs::read_dir(g.join("hooks")).map_err(|_|bad())?.next().is_some(){return Err(od());}}
+        if let Some(hook)=&self.hook{hook.same(&g,c)?;}else if let Ok(_)=fs::symlink_metadata(g.join("hooks")){if fs::read_dir(g.join("hooks")).map_err(|_|bad())?.next().is_some(){return Err(od());}}
         let ix=fs::symlink_metadata(g.join("index")).map_err(|_|bad())?;
         if !ix.is_file()||(ix.dev(),ix.ino())!=self.index_identity||ix.mode()&0o7777!=self.index_mode{return Err(bad());}
         if regular(&g.join("HEAD"),1024)?!=b"ref: refs/heads/main\n"||key(&regular(&g.join("config"),64*1024)?)!=self.config||key(&regular(&g.join("index"),RAW_CAP)?)!=self.raw{return Err(bad());}
@@ -202,6 +205,15 @@ fn parse_bounded_index(raw:&[u8],fmt:ObjectFormat,multi:bool,born:bool)->Result<
     if start!=end&&!(born&&&raw[start..end]==b"TREE\0\0\0\x06\0-1 0\n"){return Err(od());}
     Ok(entries)
 }
+fn source_safeguard(s:&OrdinarySource)->Vec<u8>{
+    let mut safeguard=Vec::new();for k in [s.config,s.objects,s.heads]{safeguard.extend(k.0);}
+    if s.multi{safeguard.extend(if s.born{b"born-v1".as_slice()}else{b"multi-v1".as_slice()});safeguard.push(s.members.len() as u8);for member in &s.members{safeguard.extend((member.file.len() as u16).to_be_bytes());safeguard.extend(member.file.as_bytes());safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());safeguard.extend(member.mode.to_be_bytes());}}
+    else{let member=&s.members[0];safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());}
+    if let Some(extra)=&s.extra{safeguard.extend(b"four-root-v1\0");safeguard.extend((extra.file.len() as u16).to_be_bytes());safeguard.extend(extra.file.as_bytes());safeguard.extend(extra.identity.0.to_be_bytes());safeguard.extend(extra.identity.1.to_be_bytes());safeguard.extend(extra.mode.to_be_bytes());}
+    if let Some(hook)=&s.hook{safeguard.extend(hook.binding());}
+    safeguard.extend(s.mnt.to_be_bytes());safeguard.extend(s.index_identity.0.to_be_bytes());safeguard.extend(s.index_identity.1.to_be_bytes());safeguard.extend(s.index_mode.to_be_bytes());
+    safeguard
+}
 fn ordinary_observe(n:&Native,s:&OrdinarySource,locks:bool,c:&Cancel)->Result<(Image,Contents,Vec<u8>)>{ordinary_observe_profile(n,s,locks,false,c).map(|(i,b,r,_)|(i,b,r))}
 fn ordinary_observe_profile(n:&Native,s:&OrdinarySource,locks:bool,stash:bool,c:&Cancel)->Result<(Image,Contents,Vec<u8>,Option<String>)>{
     s.check_profile(locks,stash,c)?;let g=s.root.join(".git");let raw=regular(&g.join("index"),RAW_CAP)?;
@@ -264,11 +276,7 @@ fn ordinary_observe_profile(n:&Native,s:&OrdinarySource,locks:bool,stash:bool,c:
     for (member,live) in s.members.iter().zip(&live_bytes){if s.member_bytes(member,c)?!=*live{return Err(bad());}}
     if let (Some(extra),Some(bytes))=(&s.extra,&extra_bytes){if s.member_bytes(extra,c)?!=*bytes{return Err(bad());}}
     s.check_profile(locks,stash,c)?;
-    let mut safeguard=Vec::new();for k in [s.config,s.objects,s.heads]{safeguard.extend(k.0);}
-    if s.multi{safeguard.extend(if s.born{b"born-v1".as_slice()}else{b"multi-v1".as_slice()});safeguard.push(s.members.len() as u8);for member in &s.members{safeguard.extend((member.file.len() as u16).to_be_bytes());safeguard.extend(member.file.as_bytes());safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());safeguard.extend(member.mode.to_be_bytes());}}
-    else{let member=&s.members[0];safeguard.extend(member.identity.0.to_be_bytes());safeguard.extend(member.identity.1.to_be_bytes());}
-    if let Some(extra)=&s.extra{safeguard.extend(b"four-root-v1\0");safeguard.extend((extra.file.len() as u16).to_be_bytes());safeguard.extend(extra.file.as_bytes());safeguard.extend(extra.identity.0.to_be_bytes());safeguard.extend(extra.identity.1.to_be_bytes());safeguard.extend(extra.mode.to_be_bytes());}
-    safeguard.extend(s.mnt.to_be_bytes());safeguard.extend(s.index_identity.0.to_be_bytes());safeguard.extend(s.index_identity.1.to_be_bytes());safeguard.extend(s.index_mode.to_be_bytes());
+    let mut safeguard=source_safeguard(s);
     if let Some(logs)=&log_seal{
         let tip=std::str::from_utf8(&catalog.head_oid).map_err(|_|bad())?;
         if !logs.valid_tip(tip){return Err(od());}
@@ -317,36 +325,43 @@ impl UnbornRestoreTarget for OrdinaryDestination<'_>{
 }
 pub struct OrdinaryFirstSession{
     id:String,n:Native,source:OrdinarySource,stamp:CommitStamp,pack:Vec<u8>,author_name:String,author_email:String,prepared:Option<fc::Prepared>,
-    receipt:fc::Receipt,store:Store,ledger:Option<Ledger>,records:Records,raw_record:RecordSpec,challenge:[u8;32],generation:u64,task:Option<i64>
+    receipt:fc::Receipt,store:Store,ledger:Option<Ledger>,records:Records,raw_record:RecordSpec,challenge:[u8;32],generation:u64,task:Option<i64>,hook_message:Option<String>,hook_before:Option<Key>,hook_attempted:bool,hook_outcome:Option<i32>
 }
 fn raw_spec(plan:Key,raw:&[u8])->RecordSpec{let mut b=b"gitdock/ordinary-first/raw-index".to_vec();b.extend(plan.0);spec(Kind::Backup,key(&b),raw)}
 fn write_new_sync(p:&Path,b:&[u8])->Result<()>{
     let mut f=fs::OpenOptions::new().create_new(true).write(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(p).map_err(|_|bad())?;
     f.write_all(b).and_then(|_|f.sync_all()).map_err(|_|bad())?;Ok(())
 }
-struct PlanInput{tree_id:String,names:Vec<String>,author_name:String,author_email:String,message:String,multi:bool,extra:Option<String>}
+struct PlanInput{tree_id:String,names:Vec<String>,author_name:String,author_email:String,message:String,multi:bool,extra:Option<String>,audited:bool}
 impl OrdinaryFirstSession{
     pub async fn prepare(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{
         if !q.explicitly_review||!q.explicitly_private_backup{return Err(od());}
-        let input=PlanInput{tree_id:q.tree_id,names:selected_names(vec![q.path_key],false)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:false,extra:None};
+        let input=PlanInput{tree_id:q.tree_id,names:selected_names(vec![q.path_key],false)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:false,extra:None,audited:false};
         tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,input,generation,c)).await.map_err(|_|bad())?
     }
     pub async fn prepare_multi(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstMultiPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{
         if !q.explicitly_all_staged||!q.explicitly_private_backup||!q.explicitly_preserve_live{return Err(od());}
-        let input=PlanInput{tree_id:q.tree_id,names:selected_names(q.path_keys,true)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:true,extra:None};
+        let input=PlanInput{tree_id:q.tree_id,names:selected_names(q.path_keys,true)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:true,extra:None,audited:false};
         tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,input,generation,c)).await.map_err(|_|bad())?
     }
     pub async fn prepare_four(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstFourPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{
         if !q.explicitly_all_staged||!q.explicitly_private_backup||!q.explicitly_preserve_live||!q.explicitly_preserve_fourth{return Err(od());}
         let extra=String::from_utf8(q.kept_path).map_err(|_|od())?;
-        let input=PlanInput{tree_id:q.tree_id,names:selected_names(q.path_keys,true)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:true,extra:Some(extra)};
+        let input=PlanInput{tree_id:q.tree_id,names:selected_names(q.path_keys,true)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:true,extra:Some(extra),audited:false};
         tokio::task::spawn_blocking(move||Self::prepare_sync(exe,repo,identity,input,generation,c)).await.map_err(|_|bad())?
+    }
+    pub async fn prepare_hook(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstHookPlanRequest,generation:u64,c:Cancel)->Result<(pb::OrdinaryFirstHookPlan,Self)>{
+        if !q.explicitly_run_audited_commit_msg{return Err(od());}let q=q.scope.ok_or_else(od)?;
+        if !q.explicitly_all_staged||!q.explicitly_private_backup||!q.explicitly_preserve_live||!q.explicitly_preserve_fourth{return Err(od());}
+        let extra=String::from_utf8(q.kept_path).map_err(|_|od())?;
+        let input=PlanInput{tree_id:q.tree_id,names:selected_names(q.path_keys,true)?,author_name:q.author_name,author_email:q.author_email,message:q.message,multi:true,extra:Some(extra),audited:true};
+        tokio::task::spawn_blocking(move||{let(plan,s)=Self::prepare_sync(exe,repo,identity,input,generation,c)?;let hook=s.source.hook.as_ref().ok_or_else(bad)?;Ok((pb::OrdinaryFirstHookPlan{plan:Some(plan),hook_digest:key(AUDITED_COMMIT_MSG).0.to_vec(),interpreter_digest:hook.shell_digest.0.to_vec(),exact_policy_verified:true,hook_run_pending:true},s))}).await.map_err(|_|bad())?
     }
     fn prepare_sync(exe:PathBuf,repo:pb::Repository,identity:[(u64,u64);3],q:PlanInput,generation:u64,c:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{
         Native::check_pin()?;if generation==0||q.tree_id!=repo.tree_id{return Err(od());}
         crate::commit_review::validate_message(&q.message)?;
         let author=author(&q.author_name,&q.author_email)?;
-        let source=if let Some(extra)=&q.extra{OrdinarySource::enroll_four(&repo,identity,q.names.clone(),extra.clone(),&c)?}else{OrdinarySource::enroll(&repo,identity,q.names.clone(),q.multi,&c)?};
+        let source=if q.audited{OrdinarySource::enroll_profile(&repo,identity,q.names.clone(),true,false,q.extra.clone(),true,&c)?}else if let Some(extra)=&q.extra{OrdinarySource::enroll_four(&repo,identity,q.names.clone(),extra.clone(),&c)?}else{OrdinarySource::enroll(&repo,identity,q.names.clone(),q.multi,&c)?};
         let parent=root_dir()?;let temp=tempfile::Builder::new().prefix(ORD_PREFIX).rand_bytes(16).permissions(fs::Permissions::from_mode(0o700)).tempdir_in(parent).map_err(|_|bad())?;
         let root=temp.path().canonicalize().map_err(|_|bad())?;private_dir(&root)?;
         if root.starts_with(&source.root)||source.root.starts_with(&root){return Err(od());}
@@ -394,7 +409,7 @@ impl OrdinaryFirstSession{
         // Durable registration binds only opaque identities and immutable
         // records, no absolute user repository paths. Recovery must reopen
         // the same physical repository through trusted ordinary Open.
-        let mut enrolled=if source.extra.is_some(){b"GDOF\x04".to_vec()}else if source.multi{b"GDOF\x03".to_vec()}else{b"GDOF\x02".to_vec()};for k in [dir_key(&root)?,source.repository,source.tree,source.objects,source.heads,source.config,source.raw,store.registration(),plan]{enrolled.extend(k.0);}
+        let mut enrolled=if source.hook.is_some(){b"GDOF\x05".to_vec()}else if source.extra.is_some(){b"GDOF\x04".to_vec()}else if source.multi{b"GDOF\x03".to_vec()}else{b"GDOF\x02".to_vec()};for k in [dir_key(&root)?,source.repository,source.tree,source.objects,source.heads,source.config,source.raw,store.registration(),plan]{enrolled.extend(k.0);}
         for r in [backup,stored,raw_record]{enrolled.extend(r.id.0);enrolled.extend(r.len.to_be_bytes());enrolled.extend(r.digest.0);}
         if source.multi{
             enrolled.push(source.members.len() as u8);
@@ -403,6 +418,7 @@ impl OrdinaryFirstSession{
             let m=&source.members[0];enrolled.extend((m.file.len() as u16).to_be_bytes());enrolled.extend(m.file.as_bytes());enrolled.extend(m.identity.0.to_be_bytes());enrolled.extend(m.identity.1.to_be_bytes());enrolled.extend(m.mode.to_be_bytes());
         }
         if let Some(m)=&source.extra{enrolled.extend((m.file.len() as u16).to_be_bytes());enrolled.extend(m.file.as_bytes());enrolled.extend(m.identity.0.to_be_bytes());enrolled.extend(m.identity.1.to_be_bytes());enrolled.extend(m.mode.to_be_bytes());}
+        if let Some(hook)=&source.hook{let binding=hook.binding();enrolled.extend((binding.len() as u16).to_be_bytes());enrolled.extend(binding);enrolled.extend(key(q.message.as_bytes()).0);}
         enrolled.extend(source.mnt.to_be_bytes());enrolled.extend(source.index_identity.0.to_be_bytes());enrolled.extend(source.index_identity.1.to_be_bytes());enrolled.extend(source.index_mode.to_be_bytes());
         write_new_sync(&root.join("enrollment"),&enrolled)?;
         let mut challenge=[0;32];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut challenge)).map_err(|_|bad())?;
@@ -416,12 +432,13 @@ impl OrdinaryFirstSession{
                 Ok(pb::OrdinaryFirstMember{path_key:i.path_key.clone(),staged_oid:String::from_utf8(i.oid.clone()).map_err(|_|bad())?,staged_bytes:staged.length,live_bytes:live.length,live_differs:staged.digest!=live.digest})
             }).collect::<Result<Vec<_>>>()?
         }else{Vec::new()};
+        let hook_message=if q.audited{Some(q.message.clone())}else{None};let hook_before=if q.audited{Some(before.fingerprint().map_err(map)?)}else{None};
         let p=pb::OrdinaryFirstPlan{tree_id:q.tree_id,vault_id:id.clone(),plan_id:plan.0.to_vec(),receipt_digest:stored.digest.0.to_vec(),challenge:challenge.to_vec(),
             candidate_oid:candidate,tree_oid:tree,author,message:q.message,path_key:if q.multi{Vec::new()}else{source.members[0].file.as_bytes().to_vec()},raw_index_digest:source.raw.0.to_vec(),
             independently_restored:true,source_unchanged:true,publication_authorized:true,members,explicit_multi_scope:q.multi,
             kept_path:source.extra.as_ref().map(|m|m.file.as_bytes().to_vec()).unwrap_or_default(),kept_mode:source.extra.as_ref().map(|m|m.mode).unwrap_or_default(),
             kept_bytes:source.extra.as_ref().and_then(|m|before.catalog.worktree.iter().find(|w|w.path_key==m.file.as_bytes())).and_then(|w|w.content.as_ref()).map(|r|r.length).unwrap_or_default(),exact_fourth_verified:source.extra.is_some()};
-        Ok((p,Self{id,n,source,stamp,pack,author_name:q.author_name,author_email:q.author_email,prepared:Some(prepared),receipt,store,ledger:Some(ledger),records:Records{backup,receipt:stored},raw_record,challenge,generation,task:None}))
+        Ok((p,Self{id,n,source,stamp,pack,author_name:q.author_name,author_email:q.author_email,prepared:Some(prepared),receipt,store,ledger:Some(ledger),records:Records{backup,receipt:stored},raw_record,challenge,generation,task:None,hook_message,hook_before,hook_attempted:false,hook_outcome:None}))
     }
 }
 // Publication and recovery are separately scoped to the already opened
@@ -434,6 +451,7 @@ fn verify_raw(store:&Store,raw:RecordSpec,source:&OrdinarySource,c:&Cancel)->TxR
 impl fc::RecoveryGuard for OrdinaryGuard<'_>{
     fn verify_backup(&self,r:&fc::Receipt)->TxResult<fc::CheckedBackup>{
         verify_raw(&self.s.store,self.s.raw_record,&self.s.source,&self.c)?;
+        if let (Some(hook),Some(message))=(&self.s.source.hook,&self.s.hook_message){verify_hook_record(&self.s.store,self.s.receipt.plan_key(),hook,key(message.as_bytes()),0,&self.c).map_err(|_|Error::Unverified)?;}
         r.recheck_backup(self.s.store.read(self.s.records.backup,||*self.c.borrow()).map_err(|_|Error::Unverified)?,||*self.c.borrow())
     }
     fn observe_after_stop(&self,_:Task)->TxResult<Image>{Ok(tx(ordinary_observe(&self.s.n,&self.s.source,false,&self.c))?.0)}
@@ -479,17 +497,17 @@ fn ordinary_verified(receipt:&fc::Receipt,store:&Store,records:Records,raw:Recor
 }
 impl OrdinaryFirstSession{
     pub async fn confirm(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){
-        self.confirm_profile(repo,identity,q,generation,false,false,c).await
+        self.confirm_profile(repo,identity,q,generation,false,false,false,c).await
     }
     pub async fn confirm_multi(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){
-        self.confirm_profile(repo,identity,q,generation,true,false,c).await
+        self.confirm_profile(repo,identity,q,generation,true,false,false,c).await
     }
-    pub async fn confirm_four(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){self.confirm_profile(repo,identity,q,generation,true,true,c).await}
-    async fn confirm_profile(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,multi:bool,four:bool,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){
-        tokio::task::spawn_blocking(move||{let mut s=self;let r=s.confirm_sync(repo,identity,q,generation,multi,four,c);(r,s)}).await.expect("ordinary first worker stopped; no replay")
+    pub async fn confirm_four(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){self.confirm_profile(repo,identity,q,generation,true,true,false,c).await}
+    async fn confirm_profile(self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,multi:bool,four:bool,audited:bool,c:Cancel)->(Result<pb::OwnedFirstStatus>,Self){
+        tokio::task::spawn_blocking(move||{let mut s=self;let r=s.confirm_sync(repo,identity,q,generation,multi,four,audited,c);(r,s)}).await.expect("ordinary first worker stopped; no replay")
     }
-    fn confirm_sync(&mut self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,multi:bool,four:bool,c:Cancel)->Result<pb::OwnedFirstStatus>{
-        if four!=self.source.extra.is_some()||multi!=self.source.multi||generation!=self.generation||q.tree_id!=repo.tree_id||identity!=self.source.identity||Path::new(&repo.root)!=self.source.root||
+    fn confirm_sync(&mut self,repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstConfirmRequest,generation:u64,multi:bool,four:bool,audited:bool,c:Cancel)->Result<pb::OwnedFirstStatus>{
+        if audited!=self.source.hook.is_some()||(audited&&self.hook_outcome!=Some(0))||four!=self.source.extra.is_some()||multi!=self.source.multi||generation!=self.generation||q.tree_id!=repo.tree_id||identity!=self.source.identity||Path::new(&repo.root)!=self.source.root||
             Path::new(&repo.git_dir)!=self.source.root.join(".git")||q.vault_id!=self.id||q.plan_id!=self.receipt.plan_key().0||
             q.receipt_digest!=self.records.receipt.digest.0||q.challenge!=self.challenge||!q.explicitly_confirmed{return Err(od());}
         let mut ledger=self.ledger.take().ok_or_else(bad)?;
@@ -507,6 +525,7 @@ impl OrdinaryFirstSession{
             let (i,_,_)=ordinary_observe(&self.n,&self.source,false,&c)?;
             if i.commit.is_some(){return Err(bad());}
             verify_raw(&self.store,self.raw_record,&self.source,&c).map_err(map)?;
+            if let (Some(hook),Some(message))=(&self.source.hook,&self.hook_message){verify_hook_record(&self.store,self.receipt.plan_key(),hook,key(message.as_bytes()),0,&c)?;}
             let mut stored=Vec::new();self.store.read(self.records.receipt,||*c.borrow()).map_err(|_|bad())?.read_to_end(&mut stored).map_err(|_|bad())?;
             let (t,pending)=prepared.confirm(&mut ledger,&stored).map_err(map)?;self.task=Some(t.id);
             let before=i.fingerprint().map_err(map)?;
@@ -518,12 +537,12 @@ impl OrdinaryFirstSession{
         })();self.ledger=Some(ledger);result
     }
     pub async fn recover(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,c:Cancel)->Result<pb::OwnedFirstStatus>{
-        tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,false,false,c)).await.map_err(|_|bad())?
+        tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,false,false,false,c)).await.map_err(|_|bad())?
     }
     pub async fn recover_multi(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,c:Cancel)->Result<pb::OwnedFirstStatus>{
-        tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,true,false,c)).await.map_err(|_|bad())?
+        tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,true,false,false,c)).await.map_err(|_|bad())?
     }
-    pub async fn recover_four(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,c:Cancel)->Result<pb::OwnedFirstStatus>{tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,true,true,c)).await.map_err(|_|bad())?}
+    pub async fn recover_four(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,c:Cancel)->Result<pb::OwnedFirstStatus>{tokio::task::spawn_blocking(move||recover_ordinary(repo,identity,q,true,true,false,c)).await.map_err(|_|bad())?}
 }
 struct OrdinaryRecovered<'a>{n:&'a Native,s:&'a OrdinarySource,store:&'a Store,records:Records,raw:RecordSpec,c:Cancel}
 impl fc::RecoveryGuard for OrdinaryRecovered<'_>{
@@ -531,11 +550,12 @@ impl fc::RecoveryGuard for OrdinaryRecovered<'_>{
         r.recheck_backup(self.store.read(self.records.backup,||*self.c.borrow()).map_err(|_|Error::Unverified)?,||*self.c.borrow())}
     fn observe_after_stop(&self,_:Task)->TxResult<Image>{Ok(tx(ordinary_observe(self.n,self.s,false,&self.c))?.0)}
 }
-fn recover_ordinary(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,multi:bool,four:bool,c:Cancel)->Result<pb::OwnedFirstStatus>{
-    Native::check_pin()?;if !name_valid(&q.vault_id)||q.tree_id!=repo.tree_id||repo.bare||repo.shallow||!repo.sequence.is_empty()||
-        repo.head_ref!="refs/heads/main"||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||Path::new(&repo.git_dir)!=Path::new(&repo.root).join(".git"){return Err(od());}
-    let root=root_dir()?.join(format!("{ORD_PREFIX}{}",q.vault_id));private_dir(&root)?;
-    let e=regular(&root.join("enrollment"),2048)?;let e=e.strip_prefix(if four{b"GDOF\x04"}else if multi{b"GDOF\x03"}else{b"GDOF\x02"}).ok_or_else(bad)?;
+fn read_first_enrollment(root:&Path,repo:&pb::Repository,identity:[(u64,u64);3],multi:bool,four:bool)->Result<(OrdinarySource,Key,Key,Records,RecordSpec)>{
+    let(s,reg,plan,records,raw,msg)=read_first_enrollment_profile(root,repo,identity,multi,four,false,None)?;if msg.is_some()||s.hook.is_some(){return Err(bad());}Ok((s,reg,plan,records,raw))
+}
+fn read_first_enrollment_profile(root:&Path,repo:&pb::Repository,identity:[(u64,u64);3],multi:bool,four:bool,audited:bool,c:Option<&Cancel>)->Result<(OrdinarySource,Key,Key,Records,RecordSpec,Option<Key>)>{
+    if audited&&(!multi||!four||c.is_none()){return Err(bad());}
+    let e=regular(&root.join("enrollment"),2048)?;let e=e.strip_prefix(if audited{b"GDOF\x05"}else if four{b"GDOF\x04"}else if multi{b"GDOF\x03"}else{b"GDOF\x02"}).ok_or_else(bad)?;
     if e.len()<9*32+3*72+2+48{return Err(bad());}
     let mut k=e[..9*32].chunks_exact(32);let mut get=||k.next().and_then(|b|b.try_into().ok()).map(Key).ok_or_else(bad);
     if get()?!=dir_key(&root)?{return Err(bad());}
@@ -564,11 +584,22 @@ fn recover_ordinary(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFir
         if !leaf(&file)||members.iter().any(|m|m.file.eq_ignore_ascii_case(&file))||!members.iter().any(|m|m.file==".gitignore")||members.iter().enumerate().any(|(i,m)|members[..i].iter().any(|w|w.file.eq_ignore_ascii_case(&m.file))){return Err(bad());}
         let r=data.get(offset..offset+20).ok_or_else(bad)?;offset+=20;let identity=(u64::from_be_bytes(r[..8].try_into().map_err(|_|bad())?),u64::from_be_bytes(r[8..16].try_into().map_err(|_|bad())?));let mode=u32::from_be_bytes(r[16..20].try_into().map_err(|_|bad())?);Some(Member{file,identity,mode})
     }else{None};
+    let (hook,hook_message)=if audited{let len=u16::from_be_bytes(data.get(offset..offset+2).ok_or_else(bad)?.try_into().map_err(|_|bad())?) as usize;offset+=2;let binding=data.get(offset..offset+len).ok_or_else(bad)?;offset+=len;
+        let hook=HookSeal::capture(Path::new(&repo.git_dir),c.ok_or_else(bad)?)?;if hook.binding()!=binding{return Err(bad());}let msg=Key(data.get(offset..offset+32).ok_or_else(bad)?.try_into().map_err(|_|bad())?);offset+=32;(Some(hook),Some(msg))}else{(None,None)};
     let r=data.get(offset..).ok_or_else(bad)?;if r.len()!=28{return Err(bad());}
     let mnt=u64::from_be_bytes(r[..8].try_into().map_err(|_|bad())?);let index_identity=(u64::from_be_bytes(r[8..16].try_into().map_err(|_|bad())?),u64::from_be_bytes(r[16..24].try_into().map_err(|_|bad())?));let index_mode=u32::from_be_bytes(r[24..].try_into().map_err(|_|bad())?);
-    let s=OrdinarySource{root:PathBuf::from(repo.root),identity,repository,tree,objects,heads,config,format:format(&repo.object_format)?,members,multi,born:false,extra,index_identity,index_mode,mnt,raw};
+    let s=OrdinarySource{root:PathBuf::from(&repo.root),identity,repository,tree,objects,heads,config,format:format(&repo.object_format)?,members,multi,born:false,extra,hook,index_identity,index_mode,mnt,raw};
+    Ok((s,reg,plan,Records{backup,receipt},raw_record,hook_message))
+}
+fn recover_ordinary(repo:pb::Repository,identity:[(u64,u64);3],q:pb::OrdinaryFirstRecoverRequest,multi:bool,four:bool,audited:bool,c:Cancel)->Result<pb::OwnedFirstStatus>{
+    Native::check_pin()?;if !name_valid(&q.vault_id)||q.tree_id!=repo.tree_id||repo.bare||repo.shallow||!repo.sequence.is_empty()||
+        repo.head_ref!="refs/heads/main"||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||Path::new(&repo.git_dir)!=Path::new(&repo.root).join(".git"){return Err(od());}
+    let root=root_dir()?.join(format!("{ORD_PREFIX}{}",q.vault_id));private_dir(&root)?;
+    let (s,reg,plan,records,raw_record,hook_message)=read_first_enrollment_profile(&root,&repo,identity,multi,four,audited,Some(&c))?;
+    let Records{backup,receipt}=records;
     s.check(false,&c)?;let n=Native{exe:root.join("pinned-git"),home:root.join("home")};n.attest()?;
     let vault=root.join("vault");let store=Store::open(&vault,&[&s.root],reg).map_err(|_|bad())?;
+    if let (Some(hook),Some(msg))=(&s.hook,hook_message){verify_hook_record(&store,plan,hook,msg,0,&c)?;}
     let mut ledger=Ledger::open_private(&vault.join("tasks.sqlite")).map_err(|_|bad())?;
     let mut bytes=Vec::new();store.read(receipt,||*c.borrow()).map_err(|_|bad())?.read_to_end(&mut bytes).map_err(|_|bad())?;
     let (r,mut t)=fc::Receipt::load_record(&ledger,&bytes).map_err(map)?;

@@ -44,6 +44,33 @@ private slots:
         // Clearing persisted history doesn't erase currently visible session rows.
         QCOMPARE(audit.records().size(),4);
     }
+    void fetchResultRequiresExactSelectedTaskAndPrivateReadback(){
+        QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        using namespace gitdock::v1;TaskAudit audit;
+        Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);
+        Response opened;opened.set_request_id(1);opened.set_generation(1);opened.mutable_repository()->set_repo_id("repo");opened.mutable_repository()->set_tree_id("tree");audit.responded(opened);
+        Request request;auto *v=request.mutable_live_fetch_preview();v->set_tree_id("tree");v->set_remote_name("fixture-private-remote");v->set_workspace_id("fixture-private-workspace");v->set_challenge(std::string(32,'s'));v->set_explicitly_consented(true);v->set_reviewed_local_oid(std::string(40,'a'));v->set_reviewed_remote_oid(std::string(40,'b'));
+        Response response;auto *r=response.mutable_live_fetch_observation();r->set_tree_id("tree");r->set_remote_name(v->remote_name());r->set_workspace_id(v->workspace_id());r->set_local_oid(v->reviewed_local_oid());r->set_remote_oid(v->reviewed_remote_oid());r->set_local_tree_oid(std::string(40,'c'));r->set_remote_tree_oid(std::string(40,'d'));r->set_object_format("sha1");r->set_pack_bytes(123);r->set_private_receiver_verified(true);r->set_source_config_unchanged(true);r->set_source_head_unchanged(true);
+        auto send=[&](quint64 id){request.set_request_id(id);request.set_generation(id);response.set_request_id(id);response.set_generation(id);audit.submitted(request);audit.responded(response);for(const auto &row:audit.records())if(row.request==id)return row.state;return int(-1);};
+        QCOMPARE(send(2),int(TaskAudit::Completed));r->set_workspace_id("wrong-workspace");QCOMPARE(send(3),int(TaskAudit::Unknown));r->set_workspace_id(v->workspace_id());
+        r->set_network_used(true);QCOMPARE(send(4),int(TaskAudit::Unknown));r->set_network_used(false);r->set_private_receiver_verified(false);QCOMPARE(send(5),int(TaskAudit::Unknown));r->set_private_receiver_verified(true);
+        QVERIFY(audit.setRetention(true));QSettings settings;for(const auto &key:settings.allKeys())for(const auto &field:settings.value(key).toMap()){
+            QVERIFY(!field.toString().contains("fixture-private")&&!field.toString().contains(QString(32,'s'))&&!field.toString().contains(QString(40,'a')));
+        }
+        QVERIFY(audit.setRetention(false));
+    }
+    void auditedHookResponseMustMatchSubmittedPlanAndVault(){
+        QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        using namespace gitdock::v1;TaskAudit audit;const std::string tree="fixture/hook/tree",plan(32,'p'),vault="known-vault";
+        Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);Response opened;opened.set_request_id(1);opened.set_generation(1);opened.mutable_repository()->set_repo_id("fixture/hook");opened.mutable_repository()->set_tree_id(tree);audit.responded(opened);
+        Request req;auto *q=req.mutable_ordinary_first_hook_confirm();q->set_explicitly_run_audited_commit_msg(true);auto *c=q->mutable_confirmation();c->set_tree_id(tree);c->set_plan_id(plan);c->set_vault_id(vault);c->set_explicitly_confirmed(true);
+        auto send=[&](Request r,Response v,quint64 id){r.set_request_id(id);r.set_generation(id);v.set_request_id(id);v.set_generation(id);audit.submitted(r);audit.responded(v);for(const auto &row:audit.records())if(row.request==id)return row.state;return int(-1);};
+        Response result;auto *h=result.mutable_ordinary_first_hook_confirm();h->set_tree_id(tree);h->set_hook_executed(true);h->set_hook_exit_code(1);h->set_source_unchanged(true);h->set_safe_reason("summary-prefix-required");h->set_plan_id(std::string(32,'x'));
+        QCOMPARE(send(req,result,2),int(TaskAudit::Unknown));h->set_plan_id(plan);QCOMPARE(send(req,result,3),int(TaskAudit::Failed));
+        h->set_hook_exit_code(0);h->clear_safe_reason();h->set_source_unchanged(false);h->set_publication_attempted(true);auto *v=h->mutable_result();v->set_workspace_id("other-vault");v->set_plan_id(plan);v->set_task_id(1);v->set_sequence(1);v->set_state(FIRST_COMMIT_TASK_STATE_COMPLETED);v->set_verified_commit_oid(std::string(40,'a'));
+        QCOMPARE(send(req,result,4),int(TaskAudit::Unknown));v->set_workspace_id(vault);QCOMPARE(send(req,result,5),int(TaskAudit::Completed));h->set_publication_unknown(true);QCOMPARE(send(req,result,6),int(TaskAudit::Unknown));
+        Request recover;recover.mutable_ordinary_first_hook_recover()->set_tree_id(tree);recover.mutable_ordinary_first_hook_recover()->set_vault_id(vault);Response read;*read.mutable_ordinary_first_hook_recover()=*v;read.mutable_ordinary_first_hook_recover()->set_workspace_id("other-vault");QCOMPARE(send(recover,read,7),int(TaskAudit::Unknown));read.mutable_ordinary_first_hook_recover()->set_workspace_id(vault);QCOMPARE(send(recover,read,8),int(TaskAudit::Completed));
+    }
     void actualOutcomeMetadataDoesNotTurnTypedUnknownIntoSuccess(){
         QTemporaryDir temp;QVERIFY(temp.isValid());
         QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());

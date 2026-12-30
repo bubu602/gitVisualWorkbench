@@ -47,6 +47,9 @@ void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live){
     connect(rows,&QTableWidget::currentCellChanged,&detail,[&](int row,int,int,int){const bool selected=row>=0&&row<live.conflicts_size()&&live.index_snapshot_id().size()==64&&!live.conflicts(row).path_key().empty();whole->setEnabled(selected);text->setEnabled(selected);});
     connect(whole,&QPushButton::clicked,&detail,[&]{const int i=rows->currentRow();if(!whole->isEnabled()||i<0||i>=live.conflicts_size())return;const auto &key=live.conflicts(i).path_key();path=QByteArray(key.data(),qsizetype(key.size()));action=2;detail.accept();});
     connect(text,&QPushButton::clicked,&detail,[&]{const int i=rows->currentRow();if(!text->isEnabled()||i<0||i>=live.conflicts_size())return;const auto &key=live.conflicts(i).path_key();path=QByteArray(key.data(),qsizetype(key.size()));action=3;detail.accept();});
+    auto *staged=button(tr("继续前核对全部暂存路径（只读）"));staged->setObjectName("ordinaryRebaseStagedContinue");d->addWidget(staged);
+    staged->setEnabled(live.backend()=="merge"&&live.progress_known()&&live.current_known()&&live.conflicts_size()==0&&live.index_snapshot_id().size()==64);
+    connect(staged,&QPushButton::clicked,&detail,[&]{if(staged->isEnabled()){action=6;detail.accept();}});
     auto *cont=button(tr("复核私有继续（只用暂存结果）"));cont->setObjectName("ordinaryRebaseContinue");d->addWidget(cont);
     auto *skip=button(tr("复核私有跳过（源现场保留）"));skip->setObjectName("ordinaryRebaseSkip");d->addWidget(skip);
     const bool finalPick=live.backend()=="merge"&&live.progress_known()&&live.step()==1&&live.total()==1&&live.current_known();
@@ -57,6 +60,7 @@ void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live){
     const auto generation=generation_;
     if(detail.exec()==QDialog::Accepted&&!active_&&hasRepo_&&repo_.tree_id()==live.tree_id()&&generation_==generation&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
         if(action==1)queryRecoveryLive();
+        else if(action==6){gitdock::v1::Request req;auto *q=req.mutable_rebase_staged_continue();q->set_tree_id(live.tree_id());q->set_index_snapshot_id(live.index_snapshot_id());q->set_expected_head_oid(repo_.head_oid());q->set_expected_current_oid(live.current_oid());q->set_expected_original_oid(live.original_oid());q->set_expected_onto_oid(live.onto_oid());q->set_expected_step(live.step());q->set_expected_total(live.total());q->set_explicitly_review_staged(true);queue({Kind::RebaseStagedContinue,std::move(req)});}
         else if(action==4||action==5){gitdock::v1::Request req;auto *v=req.mutable_ordinary_rebase_action();v->set_tree_id(live.tree_id());v->set_expected_current_oid(live.current_oid());v->set_expected_original_oid(live.original_oid());v->set_expected_onto_oid(live.onto_oid());v->set_operation(action==4?"continue":"skip");v->set_confirm_private_review(true);queue({Kind::OrdinaryRebaseAction,std::move(req)});}
         else if(action==2&&!path.isEmpty()){gitdock::v1::Request req;auto *q=req.mutable_binary_conflict();q->set_tree_id(live.tree_id());q->set_snapshot_id(live.index_snapshot_id());q->set_path_key(path.constData(),path.size());q->set_explicit_review(true);queue({Kind::BinaryConflict,std::move(req)});}
         else if(action==3&&!path.isEmpty()){gitdock::v1::Request req;auto *q=req.mutable_text_conflict();q->set_tree_id(live.tree_id());q->set_snapshot_id(live.index_snapshot_id());q->set_path_key(path.constData(),path.size());q->set_explicitly_read_selected(true);queue({Kind::TextConflict,std::move(req)});}
@@ -446,4 +450,24 @@ void MainWindow::showOrdinaryManualConflictStatus(const gitdock::v1::OrdinaryMan
     const auto gen=generation_;if(d.exec()==QDialog::Accepted&&!active_&&hasRepo_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
         gitdock::v1::Request req;auto *q=req.mutable_ordinary_manual_conflict_status();q->set_tree_id(v.tree_id());q->set_plan_id(v.plan_id());queue({Kind::OrdinaryManualConflictStatus,std::move(req)});
     }
+}
+
+void MainWindow::showRebaseStagedContinue(const gitdock::v1::RebaseStagedContinueReview &v,const gitdock::v1::RebaseStagedContinueQuery &q){
+    const auto width=repo_.object_format()=="sha256"?64u:40u;
+    auto oid=[width](const std::string &s){return s.size()==width&&s.find_first_not_of("0123456789abcdef")==std::string::npos;};
+    auto mode=[](uint32_t m){return m==0100644||m==0100755;};
+    if(!hasRepo_||!v.has_query()||v.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||q.expected_head_oid()!=repo_.head_oid()||!q.explicitly_review_staged()||q.expected_step()==0||q.expected_step()>q.expected_total()||!v.complete_index_catalog()||!v.source_metadata_rechecked()||!v.source_worktree_not_read()||v.execution_allowed()||v.remaining_after_current()!=q.expected_total()-q.expected_step()||v.paths_size()<1||v.paths_size()>128){offline(tr("继续前完整暂存路径复核不一致；不执行变基"));return;}
+    std::string prior;
+    for(const auto &p:v.paths()){
+        const bool old=oid(p.old_oid())&&mode(p.old_mode()),next=oid(p.new_oid())&&mode(p.new_mode());
+        const bool valid=p.status()=="A"?(!old&&p.old_oid().empty()&&p.old_mode()==0&&next):p.status()=="D"?(old&&!next&&p.new_oid().empty()&&p.new_mode()==0):p.status()=="M"&&old&&next&&(p.old_oid()!=p.new_oid()||p.old_mode()!=p.new_mode());
+        if(!valid||p.path_key().empty()||p.path_key()<=prior||p.display_path().empty()){offline(tr("继续前暂存记录不一致；不执行变基"));return;}prior=p.path_key();
+    }
+    QDialog d(this);d.setWindowTitle(tr("继续前 · 全部已暂存路径（独立只读核对）"));d.resize(1000,570);auto *l=column(&d);
+    auto *status=label(tr("第 %1 / %2 步，全部 %3 个实际暂存差异路径，剩余 %4 个重放提交。未读工作文件；已核验当前索引无冲突。").arg(q.expected_step()).arg(q.expected_total()).arg(v.paths_size()).arg(v.remaining_after_current()));status->setObjectName("rebaseStagedContinueStatus");status->setTextFormat(Qt::PlainText);l->addWidget(status);
+    auto *table=new QTableWidget(v.paths_size(),4);table->setObjectName("rebaseStagedContinueRows");table->setHorizontalHeaderLabels({tr("实际暂存路径"),tr("状态"),tr("当前 HEAD 对象"),tr("索引对象")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);l->addWidget(table);
+    for(int i=0;i<v.paths_size();++i){const auto &p=v.paths(i);const QStringList cells={qs(p.display_path()),qs(p.status()),qs(p.old_oid()),qs(p.new_oid())};for(int j=0;j<cells.size();++j){auto *item=new QTableWidgetItem(cells[j]);item->setToolTip(cells[j]);table->setItem(i,j,item);}}
+    l->addWidget(label(tr("这只是固定索引的完整只读核对，不代表工作区已保存，也不授予继续、跳过或中止权限。真实继续尚未开放；任何外部修改后必须重新核对。")));
+    auto *back=button(tr("返回实际进度"));l->addWidget(back);connect(back,&QPushButton::clicked,&d,&QDialog::accept);auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    const auto gen=generation_;if(d.exec()==QDialog::Accepted&&hasRepo_&&!active_&&gen==generation_&&repo_.tree_id()==q.tree_id()&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_))queryRecoveryLive();
 }

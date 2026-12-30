@@ -81,13 +81,14 @@ bool textConflictShape(const gitdock::v1::TextConflictPreview &v){
 bool validBornVault(const std::string &s){
     return s.size()==16&&std::all_of(s.begin(),s.end(),[](unsigned char c){return (c>='0'&&c<='9')||(c>='a'&&c<='z')||(c>='A'&&c<='Z');});
 }
-bool verifiedBornPlanShape(const gitdock::v1::OrdinaryBornPlan &v,bool amend=false,bool stash=false){
+bool verifiedBornPlanShape(const gitdock::v1::OrdinaryBornPlan &v,bool amend=false,bool stash=false,bool four=false){
     const auto width=v.candidate_oid().size();
     if(!v.independently_restored()||!v.source_unchanged()||!validBornVault(v.vault_id())||
        v.plan_id().size()!=32||v.receipt_digest().size()!=32||v.challenge().size()!=32||v.raw_index_digest().size()!=32||
        !validBornOid(v.candidate_oid())||!validBornOid(v.expected_old_oid())||!validBornOid(v.tree_oid())||
        v.expected_old_oid().size()!=width||v.tree_oid().size()!=width||v.candidate_oid()==v.expected_old_oid()||
        v.members_size()<1||v.members_size()>4||v.changed_path_keys_size()>v.members_size())return false;
+    if(v.exact_fourth_verified()!=four||(four?(v.members_size()!=3||v.kept_path().empty()||(v.kept_mode()!=0600&&v.kept_mode()!=0644)||v.kept_bytes()>65536):(!v.kept_path().empty()||v.kept_mode()!=0||v.kept_bytes()!=0)))return false;
     if(stash){
         if(!v.stash_keeps_index()||!validBornOid(v.stash_index_oid())||v.stash_index_oid().size()!=width||
            v.stash_index_oid()==v.candidate_oid()||v.stash_index_oid()==v.expected_old_oid()||v.changed_path_keys_size()<1||
@@ -170,7 +171,7 @@ void TaskAudit::persist(const Record &r){
 void TaskAudit::startSession(){endSession();}
 void TaskAudit::endSession(){
     for(auto &r:current_)if(r.state==Submitted||r.state==CancelRequested){r.state=Unknown;r.finished=0;persist(r);}
-    pending_.clear();sameTipQueryDigest_.clear();conflictQueryDigest_.clear();repository_.clear();tree_.clear();treeId_.clear();openRequest_=0;openGeneration_=0;relatedOpen_=false;
+    pending_.clear();fetchSelectionDigest_.clear();verifiedFetchBytes_.clear();sameTipQueryDigest_.clear();conflictQueryDigest_.clear();repository_.clear();tree_.clear();treeId_.clear();openRequest_=0;openGeneration_=0;relatedOpen_=false;
 }
 TaskAudit::Record *TaskAudit::find(quint64 request){
     const auto key=pending_.value(request);
@@ -182,7 +183,7 @@ void TaskAudit::add(Record r){
     if(current_.size()>=Limit){
         auto old=std::find_if(current_.begin(),current_.end(),[](const Record &x){return x.state!=Submitted&&x.state!=CancelRequested;});
         if(old==current_.end())return;
-        current_.erase(old);
+        verifiedFetchBytes_.remove(old->id);current_.erase(old);
     }
     if(!r.finished)pending_.insert(r.request,r.id);
     current_.push_back(r);persist(r);
@@ -209,6 +210,10 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
         if(!q.durable_backup_restore().has_backup()||q.durable_backup_restore().backup().tree_id()!=treeId_)return;
     }else if(q.action_case()==R::kOrdinaryTwoLayer){
         if(!q.ordinary_two_layer().has_selection()||q.ordinary_two_layer().selection().tree_id()!=treeId_)return;
+    }else if(q.action_case()==R::kOrdinaryFirstHookPlan){
+        if(!q.ordinary_first_hook_plan().has_scope()||!q.ordinary_first_hook_plan().explicitly_run_audited_commit_msg()||q.ordinary_first_hook_plan().scope().tree_id()!=treeId_)return;
+    }else if(q.action_case()==R::kOrdinaryFirstHookConfirm){
+        if(!q.ordinary_first_hook_confirm().has_confirmation()||!q.ordinary_first_hook_confirm().explicitly_run_audited_commit_msg()||!q.ordinary_first_hook_confirm().confirmation().explicitly_confirmed()||q.ordinary_first_hook_confirm().confirmation().plan_id().size()!=32||q.ordinary_first_hook_confirm().confirmation().vault_id().empty()||q.ordinary_first_hook_confirm().confirmation().tree_id()!=treeId_)return;
     }else if(q.action_case()==R::kUnbornUnstagePreview){
         if(!q.unborn_unstage_preview().has_selection()||!q.unborn_unstage_preview().explicitly_read_staged_and_live()||q.unborn_unstage_preview().selection().tree_id()!=treeId_)return;
     }else if(q.action_case()==R::kUnbornUnstageReview){
@@ -228,8 +233,16 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
     r.action=q.action_case();r.started=now();add(r);
     if(find(q.request_id())){
         switch(q.action_case()){
+        case R::kLiveFetchPreview:{
+            auto v=q.live_fetch_preview();
+            if(v.explicitly_consented()&&v.challenge().size()==32&&!v.workspace_id().empty()&&!v.remote_name().empty()&&validBornOid(v.reviewed_local_oid())&&validBornOid(v.reviewed_remote_oid())){
+                v.clear_challenge();fetchSelectionDigest_.insert(q.request_id(),scope(v.SerializeAsString()));
+            }break;}
+        case R::kOrdinaryFirstHookConfirm:{const auto &v=q.ordinary_first_hook_confirm().confirmation();sameTipQueryDigest_.insert(q.request_id(),scope(v.plan_id()));conflictQueryDigest_.insert(q.request_id(),scope(v.vault_id()));break;}
+        case R::kOrdinaryFirstHookRecover:if(!q.ordinary_first_hook_recover().vault_id().empty())sameTipQueryDigest_.insert(q.request_id(),scope(q.ordinary_first_hook_recover().vault_id()));break;
         case R::kMigrationTargetReview:sameTipQueryDigest_.insert(q.request_id(),scope(q.migration_target_review().SerializeAsString()));break;
         case R::kUnbornSharedRuleReview:sameTipQueryDigest_.insert(q.request_id(),scope(q.unborn_shared_rule_review().SerializeAsString()));break;
+        case R::kRebaseStagedContinue:sameTipQueryDigest_.insert(q.request_id(),scope(q.rebase_staged_continue().SerializeAsString()));break;
         case R::kResetReadbackPrepare:sameTipQueryDigest_.insert(q.request_id(),scope(q.reset_readback_prepare().SerializeAsString()));break;
         case R::kResetReadback:sameTipQueryDigest_.insert(q.request_id(),scope(q.reset_readback().SerializeAsString()));break;
         case R::kRebaseAbortDraftBackup:sameTipQueryDigest_.insert(q.request_id(),scope(q.rebase_abort_draft_backup().SerializeAsString()));break;
@@ -291,6 +304,7 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
     if(q.has_cancel())return;
     auto *r=find(q.request_id());if(!r||r->generation!=q.generation())return;
     r->finished=now();
+    const auto fetchDigest=fetchSelectionDigest_.take(q.request_id());
     const auto sameTipDigest=sameTipQueryDigest_.take(q.request_id());
     const auto conflictDigest=conflictQueryDigest_.take(q.request_id());
     if(q.has_failure()){
@@ -304,6 +318,21 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
         const auto sameTree=[&](const std::string &tree){return !tree.empty()&&scope(tree)==r->tree;};
         r->state=Unknown;
         switch(r->action){
+        case R::kLiveFetchPreview:
+            if(q.has_live_fetch_observation()&&!fetchDigest.isEmpty()){
+                const auto &v=q.live_fetch_observation();
+                gitdock::v1::LiveFetchPreview selected;selected.set_tree_id(v.tree_id());selected.set_remote_name(v.remote_name());
+                selected.set_workspace_id(v.workspace_id());selected.set_explicitly_consented(true);
+                selected.set_reviewed_local_oid(v.local_oid());selected.set_reviewed_remote_oid(v.remote_oid());
+                const auto len=v.object_format()=="sha1"?40u:v.object_format()=="sha256"?64u:0u;
+                const auto oid=[&](const std::string &o){return o.size()==len&&validBornOid(o)&&o.find_first_not_of('0')!=std::string::npos;};
+                if(sameTree(v.tree_id())&&scope(selected.SerializeAsString())==fetchDigest&&
+                   oid(v.local_oid())&&oid(v.remote_oid())&&oid(v.local_tree_oid())&&oid(v.remote_tree_oid())&&
+                   v.private_receiver_verified()&&v.source_config_unchanged()&&v.source_head_unchanged()&&!v.network_used()&&
+                   v.pack_bytes()>0&&v.pack_bytes()<=4u*1024u*1024u){
+                    r->state=Completed;verifiedFetchBytes_.insert(r->id,v.pack_bytes());
+                }
+            }break;
         case R::kMaintenanceTask:
             if(q.has_maintenance_task()){
                 const auto &v=q.maintenance_task();
@@ -478,6 +507,8 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
             if(q.has_maintenance_registration()){const auto &v=q.maintenance_registration();if(v.has_query()&&sameTree(v.query().tree_id())&&v.rechecked()&&!v.execution_allowed()&&!v.disposition().empty())r->state=Completed;}break;
         case R::kOrdinaryBatchStatus:
             if(q.has_ordinary_batch_status()){const auto &v=q.ordinary_batch_status();if(sameTree(v.tree_id())&&v.independently_rechecked()&&v.tracked_count()<=32&&v.modified_count()<=v.tracked_count()&&v.missing_count()<=v.tracked_count()-v.modified_count()&&v.untracked_count()<=128&&((v.object_format()=="sha1"&&v.head_oid().size()==40)||(v.object_format()=="sha256"&&v.head_oid().size()==64))&&v.head_oid().find_first_not_of("0123456789abcdef")==std::string::npos)r->state=Completed;}break;
+        case R::kRebaseStagedContinue:
+            if(q.has_rebase_staged_continue()){const auto &v=q.rebase_staged_continue();const auto &x=v.query();if(v.has_query()&&sameTree(x.tree_id())&&!sameTipDigest.isEmpty()&&scope(x.SerializeAsString())==sameTipDigest&&x.explicitly_review_staged()&&x.expected_step()>0&&x.expected_step()<=x.expected_total()&&v.remaining_after_current()==x.expected_total()-x.expected_step()&&v.paths_size()>0&&v.paths_size()<=128&&v.complete_index_catalog()&&v.source_metadata_rechecked()&&v.source_worktree_not_read()&&!v.execution_allowed())r->state=Completed;}break;
         case R::kOrdinaryRebaseAction:
             if(q.has_ordinary_rebase_action()){const auto &v=q.ordinary_rebase_action();if(v.has_query()&&sameTree(v.query().tree_id())&&v.source_metadata_rechecked()&&v.source_worktree_not_read()&&!v.execution_allowed()&&v.snapshot().size()==64&&v.affected_paths_size()>0&&v.remaining_after_current()==0&&((v.query().expected_snapshot().empty()&&!v.private_completed())||(!v.query().expected_snapshot().empty()&&v.snapshot()==v.query().expected_snapshot()&&v.private_completed()&&validBornOid(v.private_head_oid())&&validBornOid(v.private_tree_oid()))))r->state=Completed;}break;
         case R::kFlow10StashPreview:
@@ -691,6 +722,12 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
                 // successful candidate proof never means the rewrite occurred.
                 if(verifiedBornStatus(v))r->state=Completed;
             }break;
+        case R::kOrdinaryBornFourPlan:
+            if(q.has_ordinary_born_four_plan()&&sameTree(q.ordinary_born_four_plan().tree_id())&&verifiedBornPlanShape(q.ordinary_born_four_plan(),false,false,true))r->state=Completed;
+            break;
+        case R::kOrdinaryBornFourConfirm:
+        case R::kOrdinaryBornFourRecover:
+            if((r->action==R::kOrdinaryBornFourConfirm&&q.has_ordinary_born_four_confirm())||(r->action==R::kOrdinaryBornFourRecover&&q.has_ordinary_born_four_recover())){const auto &v=r->action==R::kOrdinaryBornFourConfirm?q.ordinary_born_four_confirm():q.ordinary_born_four_recover();if(verifiedBornStatus(v))r->state=Completed;}break;
         case R::kOrdinaryBornPlan:
             if(q.has_ordinary_born_plan()){
                 const auto &v=q.ordinary_born_plan();
@@ -711,6 +748,17 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
                 const auto &v=q.ordinary_first_plan();
                 if(sameTree(v.tree_id())&&v.independently_restored()&&v.source_unchanged()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)r->state=Completed;
             }break;
+        case R::kOrdinaryFirstHookPlan:
+            if(q.has_ordinary_first_hook_plan()){
+                const auto &h=q.ordinary_first_hook_plan();if(h.has_plan()&&h.exact_policy_verified()&&h.hook_run_pending()&&h.hook_digest().size()==32&&h.interpreter_digest().size()==32){const auto &v=h.plan();if(sameTree(v.tree_id())&&v.exact_fourth_verified()&&v.members_size()==3&&v.independently_restored()&&v.source_unchanged()&&v.publication_authorized()&&validBornOid(v.candidate_oid())&&v.plan_id().size()==32&&v.receipt_digest().size()==32)r->state=Completed;}
+            }break;
+        case R::kOrdinaryFirstHookConfirm:
+            if(q.has_ordinary_first_hook_confirm()){
+                const auto &h=q.ordinary_first_hook_confirm();if(sameTree(h.tree_id())&&h.plan_id().size()==32&&!sameTipDigest.isEmpty()&&sameTipDigest==scope(h.plan_id())&&h.hook_executed()&&!h.publication_unknown()){
+                    if(h.hook_exit_code()==1&&h.source_unchanged()&&!h.publication_attempted()&&!h.has_result()&&h.safe_reason()=="summary-prefix-required")r->state=Failed;
+                    else if(h.hook_exit_code()==0&&!h.source_unchanged()&&h.publication_attempted()&&h.safe_reason().empty()&&h.has_result()){const auto &v=h.result();if(!conflictDigest.isEmpty()&&conflictDigest==scope(v.workspace_id())&&v.plan_id()==h.plan_id()&&v.task_id()>0&&v.sequence()>0&&v.state()==gitdock::v1::FIRST_COMMIT_TASK_STATE_COMPLETED&&validBornOid(v.verified_commit_oid()))r->state=Completed;}
+                }
+            }break;
         case R::kOrdinaryFirstFourPlan:
             if(q.has_ordinary_first_four_plan()){
                 const auto &v=q.ordinary_first_four_plan();if(sameTree(v.tree_id())&&v.explicit_multi_scope()&&v.exact_fourth_verified()&&v.members_size()==3&&!v.kept_path().empty()&&(v.kept_mode()==0600||v.kept_mode()==0644)&&v.kept_bytes()<=65536&&v.independently_restored()&&v.source_unchanged()&&v.publication_authorized()&&validBornOid(v.candidate_oid())&&validBornOid(v.tree_oid())&&v.plan_id().size()==32&&v.receipt_digest().size()==32&&v.raw_index_digest().size()==32)r->state=Completed;
@@ -721,12 +769,14 @@ void TaskAudit::responded(const gitdock::v1::Response &q){
                 if(sameTree(v.tree_id())&&v.independently_restored()&&v.source_unchanged()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)r->state=Completed;
             }break;
         case R::kOrdinaryFirstFourConfirm:
+        case R::kOrdinaryFirstHookRecover:
         case R::kOrdinaryFirstFourRecover:
         case R::kOrdinaryFirstMultiConfirm:
         case R::kOrdinaryFirstMultiRecover:
-            if((r->action==R::kOrdinaryFirstFourConfirm&&q.has_ordinary_first_four_confirm())||(r->action==R::kOrdinaryFirstFourRecover&&q.has_ordinary_first_four_recover())||(r->action==R::kOrdinaryFirstMultiConfirm&&q.has_ordinary_first_multi_confirm())||
+            if((r->action==R::kOrdinaryFirstHookRecover&&q.has_ordinary_first_hook_recover())||(r->action==R::kOrdinaryFirstFourConfirm&&q.has_ordinary_first_four_confirm())||(r->action==R::kOrdinaryFirstFourRecover&&q.has_ordinary_first_four_recover())||(r->action==R::kOrdinaryFirstMultiConfirm&&q.has_ordinary_first_multi_confirm())||
                (r->action==R::kOrdinaryFirstMultiRecover&&q.has_ordinary_first_multi_recover())){
-                const auto &v=r->action==R::kOrdinaryFirstFourConfirm?q.ordinary_first_four_confirm():r->action==R::kOrdinaryFirstFourRecover?q.ordinary_first_four_recover():r->action==R::kOrdinaryFirstMultiConfirm?q.ordinary_first_multi_confirm():q.ordinary_first_multi_recover();
+                const auto &v=r->action==R::kOrdinaryFirstHookRecover?q.ordinary_first_hook_recover():r->action==R::kOrdinaryFirstFourConfirm?q.ordinary_first_four_confirm():r->action==R::kOrdinaryFirstFourRecover?q.ordinary_first_four_recover():r->action==R::kOrdinaryFirstMultiConfirm?q.ordinary_first_multi_confirm():q.ordinary_first_multi_recover();
+                if(r->action==R::kOrdinaryFirstHookRecover&&(sameTipDigest.isEmpty()||sameTipDigest!=scope(v.workspace_id())))break;
                 if(v.state()==gitdock::v1::FIRST_COMMIT_TASK_STATE_COMPLETED&&v.plan_id().size()==32&&
                    (v.verified_commit_oid().size()==40||v.verified_commit_oid().size()==64))r->state=Completed;
             }break;
@@ -776,7 +826,7 @@ QString TaskAudit::actionName(int n){
         case R::kMaintenanceSpace:return tr("对象空间只读统计");case R::kMaintenanceExpiry:return tr("不可达对象候选预演");case R::kMaintenanceRepackPreview:return tr("独立副本重新打包模拟");
         case R::kMaintenanceDiagnosticArchive:return tr("统计诊断包内容准备（非文件输出）");case R::kMaintenanceIssueDraft:return tr("本地问题草稿内容准备（非文件输出）");
         case R::kMaintenanceRegistration:return tr("本仓库注册配置只读复核");case R::kOrdinaryBatchStatus:return tr("所选仓库原始状态独立核验");
-        case R::kOrdinaryRebaseAction:return tr("实际变基现场私有继续 / 跳过复核");case R::kFlow10StashPreview:return tr("所选贮藏固定目标私有预演");case R::kFlow08Review:return tr("分离提交与分支占用复核");case R::kWorktreeOpen:return tr("打开关联工作树");case R::kLinkedStagePreview:return tr("关联工作树原始选行预览");case R::kLinkedStageGuard:return tr("关联工作树暂存请求（写入阻止核查）");case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");
+        case R::kRebaseStagedContinue:return tr("继续前完整暂存路径只读核对");case R::kOrdinaryRebaseAction:return tr("实际变基现场私有继续 / 跳过复核");case R::kFlow10StashPreview:return tr("所选贮藏固定目标私有预演");case R::kFlow08Review:return tr("分离提交与分支占用复核");case R::kWorktreeOpen:return tr("打开关联工作树");case R::kLinkedStagePreview:return tr("关联工作树原始选行预览");case R::kLinkedStageGuard:return tr("关联工作树暂存请求（写入阻止核查）");case R::kEnrollmentPreflight:return tr("现有仓库登记预检");case R::kStageCandidate:return tr("选行暂存候选复核");case R::kWriteOccupancy:return tr("写入占用检查");
         case R::kAdvancedLog:return tr("高级只读日志查询");
         case R::kMigrationTargetReview:return tr("所选迁移目录只读核验");
         case R::kResetReadbackPrepare:return tr("既有外部结果前态核验");case R::kResetReadback:return tr("既有外部结果只读复核");
@@ -793,6 +843,7 @@ QString TaskAudit::actionName(int n){
         case R::kOrdinaryFileDeleteReview:return tr("跟踪文件删除私有预演");case R::kOrdinaryFileDeleteBackup:return tr("删除预演备份");case R::kOrdinaryFileDeleteRecheck:return tr("删除预演只读复核");case R::kOrdinaryFileDeleteCancel:return tr("取消删除预演");
         case R::kOrdinaryDeleteBackup:return tr("本地分支删除备份");case R::kOrdinaryDeletePrepare:return tr("本地分支删除复核");case R::kOrdinaryDeleteConfirm:return tr("本地分支删除确认");
         case R::kOrdinaryCleanBackup:return tr("清理范围持久备份");case R::kOrdinaryCleanCancel:return tr("取消清理并保留备份");
+        case R::kOrdinaryFirstHookPlan:return tr("固定审计 commit-msg 候选");case R::kOrdinaryFirstHookConfirm:return tr("固定审计 commit-msg 确认");case R::kOrdinaryFirstHookRecover:return tr("固定审计 commit-msg 结果复核");
         case R::kOrdinaryFirstFourPlan:return tr("严格四文件首次提交候选");case R::kOrdinaryFirstFourConfirm:return tr("严格四文件首次提交确认");case R::kOrdinaryFirstFourRecover:return tr("严格四文件首次提交核验");
         case R::kOrdinaryFirstMultiPlan:return tr("普通多文件首次提交候选");case R::kOrdinaryFirstMultiConfirm:return tr("普通多文件首次提交确认");case R::kOrdinaryFirstMultiRecover:return tr("普通多文件首次提交复核");
         case R::kOrdinaryRenameBackup:return tr("普通分支重命名备份");case R::kOrdinaryRenamePrepare:return tr("普通分支重命名复核");case R::kOrdinaryRenameConfirm:return tr("普通分支重命名确认");
@@ -803,9 +854,11 @@ QString TaskAudit::actionName(int n){
         case R::kOrdinaryBranchPrepare:return tr("普通分支创建复核");case R::kOrdinaryBranchConfirm:return tr("普通分支创建确认");
         case R::kOrdinaryStashKeepPlan:return tr("首次贮藏候选");case R::kOrdinaryStashKeepConfirm:return tr("首次贮藏确认");case R::kOrdinaryStashKeepRecover:return tr("首次贮藏结果复核");
         case R::kOrdinaryAmendPlan:return tr("仅修订说明候选");case R::kOrdinaryAmendConfirm:return tr("仅修订说明确认");case R::kOrdinaryAmendRecover:return tr("仅修订说明结果复核");
+        case R::kOrdinaryBornFourPlan:return tr("四文件首次提交后续候选");case R::kOrdinaryBornFourConfirm:return tr("四文件后续提交确认");case R::kOrdinaryBornFourRecover:return tr("四文件后续提交回执核验");
         case R::kOrdinaryBornPlan:return tr("普通后续提交候选");case R::kOrdinaryBornConfirm:return tr("普通后续提交确认");case R::kOrdinaryBornRecover:return tr("普通后续提交结果复核");
         case R::kOrdinaryFirstPlan:return tr("普通首次提交候选");case R::kOrdinaryFirstConfirm:return tr("普通首次提交确认");case R::kOrdinaryFirstRecover:return tr("普通首次提交结果复核");
         case R::kOrdinaryUntrackBackup:return tr("停止跟踪持久备份");case R::kOrdinaryUntrackConfirm:return tr("停止跟踪确认");case R::kOrdinaryUntrackStatus:return tr("停止跟踪结果复核");
+        case R::kLiveFetchPreview:return tr("独立接收器抓取预核验");
         case R::kLiveFetchPublishPrepare:case R::kOrdinaryTrackingPrepare:return tr("跟踪引用备份复核");
         case R::kControlledImportPrepare:return tr("受控缺失对象导入备份");case R::kControlledImportConfirm:return tr("受控缺失对象导入确认");case R::kControlledImportRecheck:return tr("受控对象导入只读核验");
         case R::kLiveFetchPublishConfirm:case R::kOrdinaryTrackingConfirm:return tr("跟踪引用发布确认");
@@ -960,12 +1013,13 @@ void TaskAudit::ownedRemoteObserved(const gitdock::v1::OwnedRemoteStatus &v){
     for(auto &row:ownedCurrent_)if(ownedKey(row)==ownedKey(r)){row=r;persistOwned(r);return;}
     if(ownedCurrent_.size()>=Limit)ownedCurrent_.removeFirst();ownedCurrent_.push_back(r);persistOwned(r);
 }
-void TaskAudit::showOwnedDialog(QWidget *parent,const std::function<void(const QString &,const QString &)> &recheck){
-    QDialog d(parent);d.setWindowTitle(tr("应用自有本地远端任务记录"));d.resize(1040,540);auto *l=new QVBoxLayout(&d);
+void TaskAudit::showOwnedDialog(QWidget *parent,const std::function<void(const QString &,const QString &)> &recheck,int component){
+    QDialog d(parent);d.setWindowTitle(component==2?tr("GD-143 · 发送对象包（既有本地任务）"):component==4?tr("GD-145 · 推送接收端（既有本地任务）"):tr("应用自有本地远端任务记录"));d.resize(1040,540);auto *l=new QVBoxLayout(&d);
     auto *note=new QLabel(tr("真实确认与核验记录；只含显式生成工作区/计划标识、固定对象标识、已观察的回执和时间。没有网络传输、凭据或原始输出。上次记录不是当前远端证明。"),&d);note->setWordWrap(true);l->addWidget(note);
+    if(component){auto *boundary=new QLabel(tr("服务端统计、进程及策略拒绝原因：未采集，无法判断。仅显示生成本地接收器的原任务；未知不能归类为权限拒绝。不重复发送。可对选中原任务另行进入 GD-226 只读核验。"),&d);boundary->setWordWrap(true);l->addWidget(boundary);}
     auto *table=new QTableWidget(0,5,&d);table->setObjectName("ownedRemoteAuditTable");table->setHorizontalHeaderLabels({tr("生成工作区"),tr("任务"),tr("上次观察"),tr("序号"),tr("开始时间")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);l->addWidget(table);
-    auto *detail=new QLabel(&d);detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);detail->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(detail);
-    auto *go=new QPushButton(tr("只读核验选中任务"),&d);go->setObjectName("ownedRemoteAuditRecheck");auto *retain=new QPushButton(&d);auto *close=new QPushButton(tr("关闭"),&d);
+    auto *detail=new QLabel(&d);detail->setObjectName("ownedRemoteAuditDetail");detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);detail->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(detail);
+    auto *go=new QPushButton(component?tr("GD-226 · 只读核验选中任务"):tr("只读核验选中任务"),&d);go->setObjectName("ownedRemoteAuditRecheck");auto *retain=new QPushButton(&d);auto *close=new QPushButton(tr("关闭"),&d);
     auto *row=new QHBoxLayout;for(auto *b:{go,retain,close})row->addWidget(b);l->addLayout(row);
     QVector<OwnedRemoteRecord> shown;QString selectedWorkspace,selectedPlan;
     auto selected=[&]()->const OwnedRemoteRecord*{int i=table->currentRow();return i>=0&&i<shown.size()?&shown[i]:nullptr;};
@@ -977,4 +1031,35 @@ void TaskAudit::showOwnedDialog(QWidget *parent,const std::function<void(const Q
     QObject::connect(table,&QTableWidget::itemSelectionChanged,&d,detailUpdate);QObject::connect(go,&QPushButton::clicked,&d,[&]{if(auto r=selected()){selectedWorkspace=r->workspace;selectedPlan=r->plan;d.accept();}});
     QObject::connect(retain,&QPushButton::clicked,&d,[&]{const bool enabled=ownedRetentionEnabled();if(QMessageBox::question(&d,tr("核验标识本地保存"),enabled?tr("关闭保存并清除持久标识？本次会话仍可见。"):tr("是否仅在本机保存生成工作区和计划的只读核验标识及脱敏回执（最多256条）？不保存确认挑战或源文件。"))==QMessageBox::Yes){setOwnedRetention(!enabled);refresh();}});
     QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);refresh();if(d.exec()==QDialog::Accepted&&!selectedWorkspace.isEmpty()&&recheck)recheck(selectedWorkspace,selectedPlan);
+}
+
+void TaskAudit::showTransferDiagnostic(QWidget *parent,int kind,const std::function<void(const QString &,const QString &)> &ownedRecheck){
+    if(kind==2||kind==4){showOwnedDialog(parent,ownedRecheck,kind);return;}
+    if(kind!=1&&kind!=3)return;
+    QDialog d(parent);d.setWindowTitle(kind==1?tr("GD-142 · 接收远程对象（既有任务）"):tr("GD-144 · 抓取服务端（既有任务）"));d.resize(920,540);
+    auto *outer=new QVBoxLayout(&d);
+    auto *boundary=new QLabel(tr("服务端统计：未提供。服务器进程、日志及远端完成状态：不可观测。仅展开当前工作树的既有独立接收器任务，不发起第二次抓取、不执行传输工具。"),&d);
+    boundary->setWordWrap(true);outer->addWidget(boundary);
+    QVector<Record> rows;for(const auto &r:records())if(!tree_.isEmpty()&&r.tree==tree_&&r.repository==repository_&&r.action==gitdock::v1::Request::kLiveFetchPreview)rows.push_back(r);
+    auto *table=new QTableWidget(rows.size(),3,&d);table->setObjectName("storageTransferTaskTable");
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setHorizontalHeaderLabels({tr("任务标识"),tr("上次状态"),tr("时间")});table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);outer->addWidget(table,1);
+    for(int i=0;i<rows.size();++i){const auto &r=rows[i];table->setItem(i,0,new QTableWidgetItem(r.id));table->setItem(i,1,new QTableWidgetItem(stateName(r.state)));table->setItem(i,2,new QTableWidgetItem(QDateTime::fromMSecsSinceEpoch(r.started).toString(Qt::ISODate)));}
+    auto *detail=new QLabel(&d);detail->setObjectName("storageTransferTaskDetail");detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);detail->setTextInteractionFlags(Qt::TextSelectableByMouse);outer->addWidget(detail);
+    auto *actions=new QHBoxLayout;auto *receive=new QPushButton(tr("查看同一任务的本地接收记录"),&d);receive->setObjectName("storageTransferReceive");auto *copy=new QPushButton(tr("复制脱敏任务标识"),&d);copy->setObjectName("storageTransferCopy");
+    auto *close=new QPushButton(tr("关闭"),&d);close->setObjectName("storageTransferClose");actions->addWidget(receive);actions->addWidget(copy);actions->addWidget(close);outer->addLayout(actions);
+    bool local=kind==1;
+    auto selected=[&]()->const Record*{int i=table->currentRow();return i>=0&&i<rows.size()?&rows[i]:nullptr;};
+    auto refresh=[&]{auto r=selected();receive->setEnabled(r&&!local);copy->setEnabled(r);if(!r){detail->setText(tr("没有当前工作树的真实接收任务记录。"));return;}
+        QString evidence=tr("本地接收结果未核实或详细观察已不在当前会话；服务端统计未提供。");
+        const auto bytes=verifiedFetchBytes_.value(r->id,0);
+        if(local&&r->state==Completed&&bytes)evidence=tr("上次实际独立接收器核验：%1 字节（仅本地包）；源配置及 HEAD 已核验不变，未联网。接收器已释放；不代表实际源仓库已更新，亦不证明现在的远端状态。").arg(bytes);
+        else if(!local)evidence=tr("服务端进程与日志不可观测；可展开同一任务的本地接收记录，不重新连接。");
+        detail->setText(redacted(*r)+"\n"+evidence);
+    };
+    QObject::connect(table,&QTableWidget::itemSelectionChanged,&d,refresh);
+    QObject::connect(receive,&QPushButton::clicked,&d,[&]{if(selected()){local=true;refresh();}});
+    QObject::connect(copy,&QPushButton::clicked,&d,[&]{if(const auto *r=selected())QApplication::clipboard()->setText(r->id);});
+    QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    if(!rows.isEmpty())table->selectRow(0);refresh();d.exec();
 }

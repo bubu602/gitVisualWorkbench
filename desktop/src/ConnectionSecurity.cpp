@@ -19,11 +19,16 @@
 namespace{
 QString cs(const std::string &v){return QString::fromUtf8(v.data(),qsizetype(v.size()));}
 QLabel *text(QString s){auto *l=new QLabel(s);l->setTextFormat(Qt::PlainText);l->setWordWrap(true);return l;}
+bool directRemoteName(const QString &name){
+    return QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").match(name).hasMatch()&&
+        !name.contains("..")&&!name.endsWith('.')&&!name.endsWith(".lock");
+}
+
 }
 void MainWindow::openConnectionSecurity(){
     if(!hasRepo_||active_)return;
     leavePreview();pages_->setCurrentWidget(historyPage_);
-    const auto bound=repo_.tree_id();
+    const auto bound=repo_.tree_id();const auto gen=generation_;
     QDialog d(this);d.setWindowTitle(tr("身份与连接 · 安全观察"));d.resize(720,425);
     auto *l=new QVBoxLayout(&d);l->addWidget(text(tr("仅直接本仓库配置。全局、系统和实际生效来源未验证；不读取凭据文件、不运行助手或脚本、不启动浏览器。")));
     auto *mode=new QComboBox;mode->setObjectName("connectionSecurityMode");
@@ -38,14 +43,15 @@ void MainWindow::openConnectionSecurity(){
     auto *read=new QCheckBox(tr("明确授权读取所选标准钩子有限文本（不执行）"));read->setObjectName("securityHookRead");hl->addWidget(hook);hl->addWidget(read);l->addWidget(hookBox);
     auto update=[&]{cache->setVisible(mode->currentIndex()==1);hookBox->setVisible(mode->currentIndex()==2);read->setChecked(false);};connect(mode,&QComboBox::currentIndexChanged,&d,update);update();
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *go=buttons->addButton(tr("观察 / 预览（只读）"),QDialogButtonBox::AcceptRole);go->setObjectName("connectionSecurityCheck");l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);
-    if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=bound||pages_->currentWidget()!=historyPage_)return;
+    if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=bound||pages_->currentWidget()!=historyPage_)return;
     gitdock::v1::Request req;auto *v=req.mutable_connection_security();v->set_tree_id(bound);v->set_kind(mode->currentIndex()+1);
     if(mode->currentIndex()==1)v->set_cache_draft_seconds(static_cast<uint32_t>(period->value())*(unit->currentIndex()==0?60u:1u));
     if(mode->currentIndex()==2){v->set_hook_name(hook->currentText().toStdString());v->set_explicitly_read_hook(read->isChecked());}
     queue({Kind::ConnectionSecurity,std::move(req)});
 }
 void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v){
-    if(v.write_allowed()||!v.effective_unknown())return;
+    if(v.kind()<1||v.kind()>4||v.write_allowed()||!v.effective_unknown())return;
+    const auto gen=generation_;
     QDialog d(this);d.resize(920,560);
     d.setWindowTitle(v.kind()==1?tr("凭据助手（本地直接配置）"):v.kind()==2?tr("凭据缓存策略预览"):v.kind()==3?tr("标准钩子审查（不执行）"):tr("浏览器诊断"));
     auto *l=new QVBoxLayout(&d);l->addWidget(text(tr("作用域：当前仓库直接配置；有效环境未知。include 记录 %1。未授予写入或启动授权。").arg(v.includes())));
@@ -64,13 +70,16 @@ void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v
         if(v.script_lines_size()){auto *body=new QTextEdit;body->setReadOnly(true);body->setObjectName("securityHookText");QStringList lines;for(const auto &s:v.script_lines())lines<<cs(s);body->setPlainText(lines.join('\n'));l->addWidget(body);}
         auto *run=new QPushButton(tr("试运行（未开放）"));run->setEnabled(false);l->addWidget(run);
     }else{
-        l->addWidget(text(tr("仓库直接浏览器字段：%1；自定义启动配置：%2；观察到的已知候选：%3。未执行配置程序。").arg(v.browser_config_count()).arg(v.custom_browser_count()).arg(cs(v.browser_choice()))));
+        const auto browser=v.browser_choice()=="custom"?tr("未知或自定义程序（原字符串隐藏）"):
+            v.browser_choice().empty()?tr("未观察到直接选择"):cs(v.browser_choice());
+        auto *source=text(tr("仓库直接浏览器字段：%1；自定义启动配置：%2；观察到的选择：%3。有效配置未知，未运行配置字符串。").arg(v.browser_config_count()).arg(v.custom_browser_count()).arg(browser));
+        source->setObjectName("browserDiagnosticSource");l->addWidget(source);
         auto *table=new QTableWidget(4,2,&d);table->setHorizontalHeaderLabels({tr("本地路径候选"),tr("仅查找可执行文件")});table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);table->setEditTriggers(QAbstractItemView::NoEditTriggers);
         const QStringList names{"firefox","chrome","chromium","xdg-open"};for(int i=0;i<names.size();++i){table->setItem(i,0,new QTableWidgetItem(names[i]));table->setItem(i,1,new QTableWidgetItem(QStandardPaths::findExecutable(names[i]).isEmpty()?tr("当前 PATH 未找到"):tr("找到，启动能力未检测")));}l->addWidget(table);
-        auto *back=new QPushButton(tr("返回帮助页"));l->addWidget(back);connect(back,&QPushButton::clicked,&d,&QDialog::accept);
+        auto *back=new QPushButton(tr("返回浏览器帮助主题"));back->setObjectName("browserDiagnosticHelp");l->addWidget(back);connect(back,&QPushButton::clicked,&d,&QDialog::accept);
     }
     auto *close=new QPushButton(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
-    if(d.exec()==QDialog::Accepted&&v.kind()==4&&hasRepo_&&!active_&&repo_.tree_id()==v.tree_id())showCommandCenter(true);
+    if(d.exec()==QDialog::Accepted&&v.kind()==4&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_)showCommandCenter(true,QStringLiteral("GD-168"));
 }
 
 void MainWindow::openTransportSecurity(){
@@ -85,23 +94,44 @@ void MainWindow::openTransportSecurity(){
     connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
     const auto name=remote->text();
-    if(!QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").match(name).hasMatch()||name.contains("..")||name.endsWith('.')||name.endsWith(".lock")){setStatus(tr("输入有效的直接远端名称。"));return;}
+    if(!directRemoteName(name)){setStatus(tr("输入有效的直接远端名称。"));return;}
     gitdock::v1::Request req;auto *q=req.mutable_transport_security();q->set_tree_id(tree);q->set_remote_name(name.toStdString());q->set_kind(kind->currentIndex()+1);queue({Kind::TransportSecurity,std::move(req)});
 }
 void MainWindow::showTransportSecurity(const gitdock::v1::TransportSecurity &v){
-    if(v.kind()<1||v.kind()>8||v.write_allowed()||v.session_verified())return;
+    if(v.kind()<1||v.kind()>8||v.write_allowed()||v.session_verified()||!directRemoteName(cs(v.remote_name())))return;
     QDialog d(this);d.resize(900,540);const QStringList titles{tr("旧式 HTTP 获取"),tr("旧式 HTTP 推送"),tr("HTTP 远程助手"),tr("HTTPS 远程助手"),tr("FTP 兼容助手"),tr("FTPS 兼容助手"),tr("外部传输程序"),tr("文件描述符传输")};
     d.setWindowTitle(titles.at(v.kind()-1));auto *l=new QVBoxLayout(&d);
-    l->addWidget(text(tr("远端：%1；组件：%2；来源：本仓库直接配置，不含全局或系统配置。").arg(cs(v.remote_name()),cs(v.component()))));
+    auto *scope=text(tr("远端：%1；组件：%2；来源：本仓库直接配置，不含全局或系统配置。仅展示协议与脱敏主机；地址路径、账号和令牌不显示。").arg(cs(v.remote_name()),cs(v.component())));
+    scope->setObjectName("transportSelectedScope");l->addWidget(scope);
     auto *catalog=text(v.catalog_observed()?(v.component_listed()?tr("本地 Git 命令清单包含该组件（运行能力未检测）"):tr("本地 Git 命令清单未发现该组件（不会以其他协议重试）")):tr("本地组件清单未知。"));catalog->setObjectName("transportCatalogState");l->addWidget(catalog);
     auto *table=new QTableWidget(v.endpoints_size(),3,&d);table->setObjectName("transportEndpointRows");table->setHorizontalHeaderLabels({tr("方向"),tr("协议"),tr("脱敏主机")});table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     int i=0;for(const auto &row:v.endpoints()){table->setItem(i,0,new QTableWidgetItem(row.push()?tr("独立推送"):tr("抓取")));table->setItem(i,1,new QTableWidgetItem(cs(row.protocol())));table->setItem(i,2,new QTableWidgetItem(cs(row.host())));++i;}l->addWidget(table);
     l->addWidget(text(tr("直接策略：全局协议项 %1（%2 条），所选协议项 %3（%4 条）。TLS 校验 %5；限定地址的 TLS 项 %6 条。include %7，重写规则 %8。禁止自动降级。").arg(cs(v.global_policy())).arg(v.global_policy_count()).arg(cs(v.protocol_policy())).arg(v.protocol_policy_count()).arg(cs(v.tls_verify())).arg(v.scoped_tls_count()).arg(v.includes()).arg(v.rewrites()?tr("存在"):tr("未观察到"))));
     auto *status=text(v.policy_blocked()?tr("当前观察到阻止条件或高风险组件；不运行，不开放写入。"):tr("服务端能力、认证、证书、历史会话和写入能力均未核实。"));status->setObjectName("transportPolicyState");l->addWidget(status);
-    auto *review=new QPushButton(v.kind()==1?tr("打开抓取页（本地复核，不连接）"):v.kind()==4?tr("查看本地远程引用（不连接）"):tr("核对所选远端配置（只读）"));review->setObjectName("transportReview");l->addWidget(review);connect(review,&QPushButton::clicked,&d,&QDialog::accept);
+    // Each explicit destination selects an existing native offline review tab,
+    // rather than inheriting the tab from an unrelated prior remote action.
+    // No URL, hidden token or helper configuration crosses this route.
+    const QStringList actions{tr("打开抓取页（本地复核，不连接）"),tr("检查所选远端地址与配置（脱敏）"),
+        tr("核对所选 HTTP 远端配置"),tr("查看所选远端的本地跟踪引用（不连接）"),
+        tr("检查所选镜像设置（本地配置）"),tr("查看所选 FTPS 远端配置"),
+        tr("核对所选远端配置（只读）"),tr("核对所选远端配置（只读）")};
+    int destination=-1;
+    const auto reviewTab=v.kind()==1||v.kind()==4?1:0;
+    auto *review=new QPushButton(actions.at(v.kind()-1));review->setObjectName("transportReview");l->addWidget(review);
+    connect(review,&QPushButton::clicked,&d,[&]{destination=reviewTab;d.accept();});
+    if(v.kind()==1&&v.policy_blocked()){
+        auto *draft=new QPushButton(tr("修改所选远端（仅地址草稿，不连接或保存）"));draft->setObjectName("transportRemoteDraft");l->addWidget(draft);
+        connect(draft,&QPushButton::clicked,&d,[&]{destination=4;d.accept();});
+    }
+    if(v.kind()==2){
+        auto *push=new QPushButton(tr("查看所选远端的推送风险（无写入授权）"));push->setObjectName("transportPushRisk");l->addWidget(push);
+        connect(push,&QPushButton::clicked,&d,[&]{destination=3;d.accept();});
+    }
     if(v.kind()==8){auto *task=new QPushButton(tr("原始任务日志（未收集）"));task->setEnabled(false);l->addWidget(task);}
     auto *log=new QPushButton(tr("历史操作日志（未收集）"));log->setEnabled(false);l->addWidget(log);auto *close=new QPushButton(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
-    const auto gen=generation_;if(d.exec()==QDialog::Accepted&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_){
+    const auto gen=generation_;if(d.exec()==QDialog::Accepted&&destination>=0&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_){
+        if(destination==4){openRemoteEndpointDraft(v.remote_name(),v.tree_id());return;}
+        remoteReviewTab_=destination;
         gitdock::v1::Request req;auto *q=req.mutable_remote_review();q->set_tree_id(v.tree_id());q->set_remote_name(v.remote_name());queue({Kind::RemoteReview,std::move(req)});
     }
 }

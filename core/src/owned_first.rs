@@ -515,6 +515,9 @@ pub async fn recover(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstRecover
 impl OrdinaryFirstSession{
     pub async fn prepare_multi(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstMultiPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{Err(denied())}
     pub async fn prepare_four(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstFourPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryFirstPlan,Self)>{Err(denied())}
+    pub async fn prepare_hook(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstHookPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryFirstHookPlan,Self)>{Err(denied())}
+    pub async fn confirm_hook(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstHookConfirmRequest,_:u64,_:Cancel)->(Result<pb::OrdinaryFirstHookResult>,Self){(Err(denied()),self)}
+    pub async fn recover_hook(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
     pub async fn confirm_four(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedFirstStatus>,Self){(Err(denied()),self)}
     pub async fn recover_four(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
     pub async fn confirm_multi(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryFirstConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedFirstStatus>,Self){(Err(denied()),self)}
@@ -527,6 +530,10 @@ pub use unix::ordinary::born::OrdinaryBornSession;
 pub struct OrdinaryBornSession;
 #[cfg(not(target_os="linux"))]
 impl OrdinaryBornSession{
+    pub fn is_four(&self)->bool{false}
+    pub async fn confirm_four(self,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornConfirmRequest,_:u64,_:Cancel)->(Result<pb::OwnedFirstStatus>,Self){(Err(denied()),self)}
+    pub async fn prepare_four(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornFourPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{Err(denied())}
+    pub async fn recover_four(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}
     pub fn is_stash(&self)->bool{false}
     pub async fn prepare_stash(_:std::path::PathBuf,_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryStashKeepPlanRequest,_:u64,_:Cancel)->Result<(pb::OrdinaryBornPlan,Self)>{Err(denied())}
     pub async fn recover_stash(_:pb::Repository,_:[(u64,u64);3],_:pb::OrdinaryBornRecoverRequest,_:Cancel)->Result<pb::OwnedFirstStatus>{Err(denied())}

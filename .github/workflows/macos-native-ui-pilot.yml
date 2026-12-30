@@ -2,6 +2,8 @@
 # Never grants Accessibility, Screen Recording, signing or release approval.
 name: macOS installed external GD010 pilot (diagnostic)
 on:
+  push:
+    branches: [ci/v3-pilot-macos]
   workflow_dispatch:
     inputs:
       candidate_commit:
@@ -39,11 +41,11 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: gitdock-macos-external-pilot-${{ github.sha }}-${{ inputs.candidate_build_run_id }}
+  group: gitdock-macos-external-pilot-${{ github.sha }}-${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_BUILD_RUN_ID || inputs.candidate_build_run_id }}
   cancel-in-progress: false
 jobs:
   external-native-gd010-diagnostic:
-    runs-on: ${{ fromJSON(inputs.runner_kind == 'isolated-gui' && '["self-hosted","macOS","ARM64","gitdock-macos-disposable-gui"]' || '["macos-15"]') }}
+    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.runner_kind == 'isolated-gui' && '["self-hosted","macOS","ARM64","gitdock-macos-disposable-gui"]' || '["macos-15"]') }}
     # Configure required reviewer protection on this environment BEFORE allowing
     # use of an isolated self-hosted runner. No secrets are required by this job.
     environment: macos-unsigned-ui-diagnostic-review
@@ -53,16 +55,22 @@ jobs:
         id: identity
         shell: bash
         env:
-          CANDIDATE: ${{ inputs.candidate_commit }}
-          BUILD_RUN: ${{ inputs.candidate_build_run_id }}
-          PACKAGE_PIN: ${{ inputs.approved_package_sha256 }}
-          GIT_PIN: ${{ inputs.approved_git_sha256 }}
-          GUI_ACK: ${{ inputs.isolated_runner_ack }}
+          CANDIDATE: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
+          BUILD_RUN: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_BUILD_RUN_ID || inputs.candidate_build_run_id }}
+          PACKAGE_PIN: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_PACKAGE_SHA256 || inputs.approved_package_sha256 }}
+          GIT_PIN: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_GIT_SHA256 || inputs.approved_git_sha256 }}
+          GUI_ACK: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_DISPOSABLE_GUI == 'true' || github.event_name == 'workflow_dispatch' && inputs.isolated_runner_ack }}
         run: |
           set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push) test "$GITHUB_REF" = refs/heads/ci/v3-pilot-macos ;;
+            workflow_dispatch) ;;
+            *) exit 1 ;;
+          esac
           test "$GUI_ACK" = true
           test "$(uname -m)" = arm64
-          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] && test "$CANDIDATE" = "$GITHUB_SHA"
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]]
+          test "$CANDIDATE" = "$GITHUB_SHA"
           [[ "$BUILD_RUN" =~ ^[0-9]{1,20}$ ]]
           [[ "$PACKAGE_PIN" =~ ^[0-9a-f]{64}$ ]]
           [[ "$GIT_PIN" =~ ^[0-9a-f]{64}$ ]]
@@ -76,7 +84,7 @@ jobs:
       - name: Verify exact clean independent driver source
         shell: bash
         env:
-          CANDIDATE: ${{ inputs.candidate_commit }}
+          CANDIDATE: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
@@ -89,15 +97,15 @@ jobs:
           path: ${{ runner.temp }}/gitdock-macos-reviewed-input
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
-          run-id: ${{ inputs.candidate_build_run_id }}
+          run-id: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_BUILD_RUN_ID || inputs.candidate_build_run_id }}
       - name: Verify permissions and install exact unsigned candidate on empty runner
         shell: bash
         env:
-          CANDIDATE: ${{ inputs.candidate_commit }}
-          BUILD_RUN: ${{ inputs.candidate_build_run_id }}
-          PACKAGE_PIN: ${{ inputs.approved_package_sha256 }}
-          GIT_PATH: ${{ inputs.approved_git_path }}
-          GIT_PIN: ${{ inputs.approved_git_sha256 }}
+          CANDIDATE: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
+          BUILD_RUN: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_BUILD_RUN_ID || inputs.candidate_build_run_id }}
+          PACKAGE_PIN: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_PACKAGE_SHA256 || inputs.approved_package_sha256 }}
+          GIT_PATH: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_GIT_PATH || inputs.approved_git_path }}
+          GIT_PIN: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_GIT_SHA256 || inputs.approved_git_sha256 }}
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/gitdock-macos-ui-diagnostic"
@@ -110,10 +118,10 @@ jobs:
       - name: Drive actual native installed UI, never preview hooks
         shell: bash
         env:
-          CANDIDATE: ${{ inputs.candidate_commit }}
-          PACKAGE_PIN: ${{ inputs.approved_package_sha256 }}
-          GIT_PATH: ${{ inputs.approved_git_path }}
-          GIT_PIN: ${{ inputs.approved_git_sha256 }}
+          CANDIDATE: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
+          PACKAGE_PIN: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_PACKAGE_SHA256 || inputs.approved_package_sha256 }}
+          GIT_PATH: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_GIT_PATH || inputs.approved_git_path }}
+          GIT_PIN: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_GIT_SHA256 || inputs.approved_git_sha256 }}
         run: |
           set -euo pipefail
           set -- "$RUNNER_TEMP"/gitdock-macos-reviewed-input/*candidate-unsigned*.dmg
@@ -128,8 +136,8 @@ jobs:
         shell: bash
         env:
           RESULT: ${{ job.status }}
-          CANDIDATE: ${{ inputs.candidate_commit }}
-          BUILD_RUN: ${{ inputs.candidate_build_run_id }}
+          CANDIDATE: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
+          BUILD_RUN: ${{ github.event_name == 'push' && vars.GITDOCK_MACOS_PILOT_APPROVED_BUILD_RUN_ID || inputs.candidate_build_run_id }}
         run: |
           mkdir -p "$RUNNER_TEMP/gitdock-macos-ui-diagnostic"
           python3 -B -c 'import json,os,pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"gitdock-macos-ui-diagnostic"/"workflow-outcome.json"; p.write_text(json.dumps({"schema":"gitdock-macos-native-ui-workflow-outcome-v1","candidate":os.environ["CANDIDATE"],"candidate_build_run_id":os.environ["BUILD_RUN"],"result":os.environ["RESULT"],"formal_release_approved":False,"release_eligible":False,"signature_verified":False},indent=2))'

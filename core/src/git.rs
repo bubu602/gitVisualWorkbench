@@ -1125,10 +1125,21 @@ impl Git {
         let identity=repository_identity(&ctx.repo)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库已变化，请重新打开"));}
         crate::owned_first::OrdinaryBornSession::prepare_amend(self.exe.clone(),ctx.repo.clone(),identity,q,generation,cancel).await
     }
+    pub async fn ordinary_born_four_plan(&self,ctx:&Context,q:crate::pb::OrdinaryBornFourPlanRequest,generation:u64,cancel:Cancel)->Result<(crate::pb::OrdinaryBornPlan,crate::owned_first::OrdinaryBornSession)>{
+        let p=q.plan.as_ref().ok_or_else(invalid)?;
+        if q.tree_id!=ctx.repo.tree_id||p.tree_id!=q.tree_id||ctx.head_ref_raw!="refs/heads/main"||ctx.repo.head_oid.is_empty()||p.expected_old_oid!=ctx.repo.head_oid{return Err(unsupported());}
+        let identity=repository_identity(&ctx.repo)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库已变化，请重新打开"));}
+        crate::owned_first::OrdinaryBornSession::prepare_four(self.exe.clone(),ctx.repo.clone(),identity,q,generation,cancel).await
+    }
     pub async fn ordinary_born_plan(&self,ctx:&Context,q:crate::pb::OrdinaryBornPlanRequest,generation:u64,cancel:Cancel)->Result<(crate::pb::OrdinaryBornPlan,crate::owned_first::OrdinaryBornSession)>{
         if q.tree_id!=ctx.repo.tree_id||ctx.head_ref_raw!="refs/heads/main"||ctx.repo.head_oid.is_empty()||q.expected_old_oid!=ctx.repo.head_oid{return Err(unsupported());}
         let identity=repository_identity(&ctx.repo)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库已变化，请重新打开"));}
         crate::owned_first::OrdinaryBornSession::prepare(self.exe.clone(),ctx.repo.clone(),identity,q,generation,cancel).await
+    }
+    pub async fn ordinary_first_hook_plan(&self,ctx:&Context,q:crate::pb::OrdinaryFirstHookPlanRequest,generation:u64,cancel:Cancel)->Result<(crate::pb::OrdinaryFirstHookPlan,crate::owned_first::OrdinaryFirstSession)>{
+        if q.scope.as_ref().is_none_or(|s|s.tree_id!=ctx.repo.tree_id)||ctx.head_ref_raw!="refs/heads/main"||!ctx.repo.head_oid.is_empty(){return Err(unsupported());}
+        let identity=repository_identity(&ctx.repo)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"仓库已变化，请重新打开"));}
+        crate::owned_first::OrdinaryFirstSession::prepare_hook(self.exe.clone(),ctx.repo.clone(),identity,q,generation,cancel).await
     }
     pub async fn ordinary_first_four_plan(&self,ctx:&Context,q:crate::pb::OrdinaryFirstFourPlanRequest,generation:u64,cancel:Cancel)->Result<(crate::pb::OrdinaryFirstPlan,crate::owned_first::OrdinaryFirstSession)>{
         if q.tree_id!=ctx.repo.tree_id||ctx.head_ref_raw!="refs/heads/main"||!ctx.repo.head_oid.is_empty(){return Err(unsupported());}

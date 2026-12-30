@@ -44,6 +44,10 @@ public:
     QString currentTree() const{return tree_;}
     void showDialog(QWidget *parent,const std::function<void()> &recheck,
                     const std::function<void(const QString &,const QString &)> &ownedRecheck={});
+    // GD142–145: retained exact task records only. These views never submit IPC;
+    // a separately chosen owned recovery route remains read-only.
+    void showTransferDiagnostic(QWidget *parent,int kind,
+                    const std::function<void(const QString &,const QString &)> &ownedRecheck={});
     static QString actionName(int);
     static QString stateName(int);
     static QString redacted(const Record &);
@@ -51,8 +55,12 @@ private:
     QVector<Record> current_;
     QVector<OwnedRemoteRecord> ownedCurrent_;
     void persistOwned(const OwnedRemoteRecord &);
-    void showOwnedDialog(QWidget *,const std::function<void(const QString &,const QString &)> &);
+    void showOwnedDialog(QWidget *,const std::function<void(const QString &,const QString &)> &,int component=0);
     QHash<quint64,QString> pending_;
+    // Fetch result bytes are bounded verified observation metadata, current
+    // session only. Never retain the request, challenge, remote name or OIDs.
+    QHash<QString,quint64> verifiedFetchBytes_;
+    QHash<quint64,QString> fetchSelectionDigest_;
     // Exact echoed selection binding; memory only, never included in a Record.
     QHash<quint64,QString> sameTipQueryDigest_,conflictQueryDigest_;
     quint64 openRequest_=0,openGeneration_=0;

@@ -816,6 +816,118 @@ mod linux {
         let Reply::OwnedRemoteStatus(b)=c.call(10,recheck(&p))else{panic!("second readback")};assert_eq!((a.task_id,a.sequence),(b.task_id,b.sequence));
         assert_eq!(fs::read(source.join(".git/index")).unwrap(),before);assert_eq!(fixture.tip().as_deref(),Some(p.candidate_oid.as_str()));c.finish();
     }
+    // FLOW-02 on a real generated controlled receiver. Publication is the
+    // existing app-owned absent-only receiver CAS, not an ordinary push.
+    // The ordinary checkout uses this same exact candidate and endpoint;
+    // its config association is read-only pending an ordinary atomic writer.
+    #[test]
+    fn flow02_actual_lost_publication_receipt_tracking_and_ordinary_association_dual_format(){
+        let exe=exe();if !pin_matches(&exe){return;}
+        fn seal(root:&Path,excluded:&[PathBuf])->Vec<(PathBuf,Vec<u8>)>{
+            fn walk(root:&Path,p:&Path,excluded:&[PathBuf],out:&mut Vec<(PathBuf,Vec<u8>)>){for e in fs::read_dir(p).unwrap(){let p=e.unwrap().path();let rel=p.strip_prefix(root).unwrap().to_owned();if excluded.contains(&rel){continue;}let m=fs::symlink_metadata(&p).unwrap();assert!(!m.file_type().is_symlink());if m.is_dir(){walk(root,&p,excluded,out);}else if m.is_file(){out.push((rel,fs::read(&p).unwrap()));}else{panic!("unexpected fixture entry");}}}
+            let mut out=vec![];walk(root,root,excluded,&mut out);out.sort_by(|a,b|a.0.cmp(&b.0));out
+        }
+        fn oid(bytes:Vec<u8>)->String{String::from_utf8(bytes).unwrap().trim().to_owned()}
+        fn ref_identity(path:&Path)->(u64,u64,i64,i64){let m=fs::metadata(path).unwrap();(m.dev(),m.ino(),m.mtime(),m.mtime_nsec())}
+        use pb::{OwnedRemoteResultState as R,OrdinaryAssociationResultState as A,OrdinaryUpstreamResultState as U};
+        for format in ["sha1","sha256"]{
+            let mut sender=Client::new(&exe);let Reply::OwnedRemotePlan(base)=sender.call(7,prepare(format))else{panic!("initial owned publication plan")};let fixture=Fixture::new(&base);
+            assert!(base.independent_receiver_verified&&base.pack_bytes>0);assert!(fixture.tip().is_none());
+            let sending_source=fixture.source();let receiver=fixture.receiver();let sent_source_before=seal(&sending_source,&[]);
+            assert!(!sending_source.join(".git/refs/remotes/owned/main").exists());let previous_config=fs::read(sending_source.join(".git/config")).unwrap();
+            let confirmation=confirm(&base);
+            // One actual approved send; deliberately do not receive its reply.
+            // Kill the actual client/core at the observed receiver CAS boundary.
+            sender.send(7,Action::OwnedRemoteConfirm(confirmation.clone()));
+            let until=Instant::now()+Duration::from_secs(90);
+            while fixture.tip().as_deref()!=Some(base.candidate_oid.as_str()){assert!(Instant::now()<until,"actual receiver first CAS not seen");std::thread::sleep(Duration::from_millis(10));}
+            sender.lose();
+            let receiver_after=seal(&receiver,&[]);let ref_after=ref_identity(&receiver.join("refs/heads/main"));
+            assert_eq!(seal(&sending_source,&[]),sent_source_before);
+            let mut c=Client::new(&exe);assert!(matches!(c.call(8,Action::OwnedRemoteConfirm(confirmation.clone())),Reply::Failure(_)));
+            let query=pb::OwnedRemoteResultQuery{workspace_id:base.workspace_id.clone(),plan_id:base.plan_id.clone(),explicitly_read:true};
+            let Reply::OwnedRemoteResultObservation(matched)=c.call(9,Action::OwnedRemoteResultQuery(query.clone()))else{panic!("actual server result after lost receipt")};
+            assert_eq!(matched.state,R::Match as i32);assert_eq!(matched.observed_oid,base.candidate_oid);assert!(matched.native_read_verified&&!matched.remote_write_performed&&!matched.replay_performed&&!matched.network_used);
+            assert_eq!(seal(&receiver,&[]),receiver_after);assert_eq!(ref_identity(&receiver.join("refs/heads/main")),ref_after);
+            let Reply::OwnedRemoteStatus(recovered)=c.call(10,recheck(&base))else{panic!("separate receipt reconciliation")};
+            assert!(recovered.completed&&recovered.remote_read_verified&&recovered.verified_source_unchanged&&!recovered.upstream_configured);assert_eq!(recovered.task_id,matched.task_id);
+            let mut check=base.plan_id.clone();check[0]^=1;
+            assert!(matches!(c.call(11,Action::OwnedRemoteResultQuery(pb::OwnedRemoteResultQuery{workspace_id:base.workspace_id.clone(),plan_id:check,explicitly_read:true})),Reply::Failure(_)));
+            assert!(matches!(c.call(12,Action::OwnedRemoteConfirm(confirmation)),Reply::Failure(_)));c.finish();
+            // The publication ledger has one actual task and one claim;
+            // the readback did not submit a second transfer.
+            let db=rusqlite::Connection::open_with_flags(fixture.0.join("tasks.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let count:i64=db.query_row("SELECT count(*) FROM task",[],|r|r.get(0)).unwrap();assert_eq!(count,1);
+            let count:i64=db.query_row("SELECT count(*) FROM task_event WHERE task_id=?1 AND state='running'",[recovered.task_id],|r|r.get(0)).unwrap();assert_eq!(count,1);
+            let state:String=db.query_row("SELECT state FROM task WHERE id=?1",[recovered.task_id],|r|r.get(0)).unwrap();assert_eq!(state,"completed");drop(db);
+            assert_eq!(seal(&receiver,&[]),receiver_after);assert_eq!(ref_identity(&receiver.join("refs/heads/main")),ref_after);assert_eq!(seal(&sending_source,&[]),sent_source_before);
+            assert_eq!(fs::read(sending_source.join(".git/config")).unwrap(),previous_config);
+            // The same published commit and registered local endpoint are
+            // selected in an independent ordinary checkout. Its initial
+            // objects are provisioned by the fixture actor from the original
+            // source, not another receiver write. No upstream or tracking.
+            let temp=tempfile::tempdir().unwrap();let dir=temp.path();
+            git(&exe,dir,&["init","-q","--template=","-b","main",&format!("--object-format={format}")]);git(&exe,dir,&["config","core.logAllRefUpdates","false"]);
+            let mut pack=Command::new(&exe).current_dir(&sending_source).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["pack-objects","--stdout","--revs"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();pack.stdin.take().unwrap().write_all(format!("{}\n",base.candidate_oid).as_bytes()).unwrap();let out=pack.wait_with_output().unwrap();assert!(out.status.success());
+            let mut index=Command::new(&exe).current_dir(dir).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["index-pack","--stdin","--strict"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();index.stdin.take().unwrap().write_all(&out.stdout).unwrap();assert!(index.wait().unwrap().success());
+            git(&exe,dir,&["update-ref","refs/heads/main",&base.candidate_oid]);git(&exe,dir,&["reset","--hard","HEAD"]);git(&exe,dir,&["remote","add","origin",&format!("file://{}",receiver.display())]);
+            fs::write(dir.join("draft.txt"),b"actual ordinary unsent local edit\n").unwrap();
+            let work=fs::read(dir.join("draft.txt")).unwrap();let config=fs::read(dir.join(".git/config")).unwrap();
+            let exclude_tracking=[PathBuf::from(".git/refs/remotes/origin/main")];let local_before=seal(dir,&exclude_tracking);
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary open")};
+            let Reply::LiveRemotePlan(p)=c.call(4,Action::LiveRemotePrepare(pb::LiveRemotePrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),previously_observed_oid:matched.observed_oid.clone()}))else{panic!("explicit ordinary live preflight")};
+            let Reply::LiveRemoteObservation(o)=c.call(5,Action::LiveRemoteRead(pb::LiveRemoteRead{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),challenge:p.challenge,explicitly_consented:true,previously_observed_oid:matched.observed_oid.clone(),workspace_id:p.workspace_id}))else{panic!("only actual enrolled endpoint observation")};
+            assert!(!o.snapshot_changed&&!o.network_used);assert_eq!(o.observed_main_oid,base.candidate_oid);assert_eq!(o.local_head_oid,base.candidate_oid);
+            let Reply::LiveFetchObservation(f)=c.call(6,Action::LiveFetchPreview(pb::LiveFetchPreview{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),workspace_id:o.workspace_id,challenge:o.fetch_challenge,explicitly_consented:true,reviewed_remote_oid:o.observed_main_oid,reviewed_local_oid:o.local_head_oid}))else{panic!("actual private fetch")};
+            assert!(f.private_receiver_verified&&!f.network_used&&f.ordinary_publication_challenge.len()==32);
+            let Reply::OrdinaryTrackingPublication(t)=c.call(7,Action::OrdinaryTrackingPrepare(pb::OrdinaryTrackingPrepare{tree_id:repo.tree_id.clone(),workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),challenge:f.ordinary_publication_challenge,explicitly_review:true,explicitly_approve_vault:true}))else{panic!("durable separate tracking write review")};
+            assert!(t.plan_ready&&t.absence_backed_up&&t.exact_old_ref_backed_up);assert!(!dir.join(".git/refs/remotes/origin/main").exists());
+            let tracking_confirm=pb::OrdinaryTrackingConfirm{tree_id:repo.tree_id.clone(),workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:t.plan_id.clone(),receipt_digest:t.receipt_digest,challenge:t.challenge,explicitly_confirmed:true};
+            let Reply::OrdinaryTrackingPublication(done)=c.call(8,Action::OrdinaryTrackingConfirm(tracking_confirm.clone()))else{panic!("actual separately authorized tracking CAS")};
+            assert!(done.completed&&done.only_tracking_written_by_core&&done.source_config_head_verified&&done.receiver_unchanged);assert_eq!(done.observed_tracking_oid,base.candidate_oid);
+            assert_eq!(seal(dir,&exclude_tracking),local_before);assert_eq!(seal(&receiver,&[]),receiver_after);assert_eq!(ref_identity(&receiver.join("refs/heads/main")),ref_after);
+            assert!(matches!(c.call(9,Action::OrdinaryTrackingConfirm(tracking_confirm)),Reply::Failure(_)));
+            c.finish();let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary tracking reopen")};
+            let Reply::OrdinaryTrackingPublication(v)=c.call(4,Action::OrdinaryTrackingRecheck(pb::OrdinaryTrackingRecheck{tree_id:repo.tree_id.clone(),workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:t.plan_id}))else{panic!("separate actual tracking readback")};assert!(v.completed&&v.task_id==done.task_id);
+            let before_association=seal(dir,&[]);
+            let association=|c:&mut Client|{let Reply::OrdinaryAssociationPlan(p)=c.call(5,Action::OrdinaryAssociationPrepare(pb::OrdinaryAssociationPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into()}))else{panic!("ordinary selected local association")};assert!(p.association_absent&&p.profile_verified);pb::OrdinaryAssociationRead{tree_id:p.tree_id,remote_name:p.remote_name,receipt_id:p.receipt_id,explicitly_read_local_remote:true}};
+            let plan=association(&mut c);let mut decline=plan.clone();decline.explicitly_read_local_remote=false;assert!(matches!(c.call(6,Action::OrdinaryAssociationRead(decline)),Reply::Failure(_)));assert!(matches!(c.call(6,Action::OrdinaryAssociationRead(plan)),Reply::Failure(_)));
+            let plan=association(&mut c);let Reply::OrdinaryAssociationObservation(v)=c.call(6,Action::OrdinaryAssociationRead(plan))else{panic!("ordinary exact three-way match")};
+            assert_eq!(v.state,A::Match as i32);assert!(v.native_candidate_verified&&v.native_remote_verified&&v.exact_old_config_unchanged&&!v.setting_available&&!v.source_write_performed);
+            assert_eq!(seal(dir,&[]),before_association);assert_eq!(fs::read(dir.join(".git/config")).unwrap(),config);assert_eq!(fs::read(dir.join("draft.txt")).unwrap(),work);c.finish();
+            // Ordinary config writes are intentionally unavailable. The
+            // independent test actor now establishes exactly the candidate
+            // association solely to prove GD228's ordinary native readback.
+            // This action is NOT product GD227 config save evidence.
+            git(&exe,dir,&["config","branch.main.remote","origin"]);git(&exe,dir,&["config","branch.main.merge","refs/heads/main"]);
+            // GD228's optional actual raw-byte edit comparison needs the
+            // already verified explicit no-autocrlf profile; this too is
+            // generated actor setup, not a product configuration write.
+            git(&exe,dir,&["config","core.autocrlf","false"]);
+            let local_final=seal(dir,&[]);let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary configured reopen")};
+            let upstream=|c:&mut Client|{let Reply::OrdinaryUpstreamPlan(p)=c.call(4,Action::OrdinaryUpstreamPrepare(pb::OrdinaryUpstreamPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into()}))else{panic!("actual post-association upstream")};assert_eq!(p.binding,pb::OrdinaryUpstreamBindingState::Ready as i32);assert_eq!(p.local_head_oid,base.candidate_oid);assert_eq!(p.tracking_oid,base.candidate_oid);assert!(p.edit_candidates.iter().any(|x|x.path_key==b"draft.txt"));pb::OrdinaryUpstreamRead{tree_id:p.tree_id,remote_name:p.remote_name,receipt_id:p.receipt_id,explicitly_read_local_remote:true,edit_path_keys:vec![b"draft.txt".to_vec()],explicitly_read_selected_edits:true}};
+            let request=upstream(&mut c);let Reply::OrdinaryUpstreamObservation(v)=c.call(5,Action::OrdinaryUpstreamRead(request))else{panic!("actual synced and unsent local bytes")};
+            assert_eq!(v.state,U::Synced as i32);assert!(v.native_remote_verified&&v.native_upstream_binding_verified&&v.local_graph_verified&&v.staged_count_known);assert_eq!((v.ahead,v.behind,v.staged_count),(0,0,0));assert_eq!(v.selected_edits[0].raw_evidence,pb::OrdinaryRawEvidence::Different as i32);assert_eq!(seal(dir,&[]),local_final);assert_eq!(seal(&receiver,&[]),receiver_after);assert_eq!(ref_identity(&receiver.join("refs/heads/main")),ref_after);c.finish();
+            // Exceptional branches after the stable success: actual receiver
+            // changes are exclusively generated external fixture actor edits.
+            let tree=oid(git(&exe,&receiver,&["rev-parse",&format!("{}^{{tree}}",base.candidate_oid)]));
+            let advanced=oid(git(&exe,&receiver,&["-c","user.name=External fixture","-c","user.email=advance@example.invalid","commit-tree",&tree,"-p",&base.candidate_oid,"-m","external advance"]));
+            git(&exe,&receiver,&["update-ref","refs/heads/main",&advanced,&base.candidate_oid]);
+            let changed=seal(&receiver,&[]);let mut readback=Client::new(&exe);
+            let Reply::OwnedRemoteResultObservation(v)=readback.call(7,Action::OwnedRemoteResultQuery(query.clone()))else{panic!("remote advanced actual query")};assert_eq!(v.state,R::Changed as i32);assert_eq!(v.observed_oid,advanced);assert_eq!(v.task_id,recovered.task_id);assert!(!v.remote_write_performed&&!v.replay_performed);assert_eq!(seal(&receiver,&[]),changed);readback.finish();
+            let mut ordinary=Client::new(&exe);let Reply::Repository(repo2)=ordinary.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary changed reopened")};assert_eq!(repo2.tree_id,repo.tree_id);
+            let request=upstream(&mut ordinary);let Reply::OrdinaryUpstreamObservation(v)=ordinary.call(5,Action::OrdinaryUpstreamRead(request))else{panic!("changed ordinary status")};assert_eq!(v.state,U::TargetChanged as i32);assert_eq!(v.actual_remote_oid,advanced);assert_eq!(v.tracking_oid,base.candidate_oid);ordinary.finish();
+            // Unsafe receiver metadata is genuinely unverifiable (not
+            // simulated timeout); GD226 must report Unknown, never cache Match.
+            let cfg=receiver.join("config");let orig=fs::read(&cfg).unwrap();let mut unsafe_cfg=orig.clone();unsafe_cfg.extend(b"\n[include]\n\tpath = /nonexistent-gitdock-generated-fixture\n");fs::write(&cfg,&unsafe_cfg).unwrap();let unknown_before=seal(&receiver,&[]);
+            let mut reader=Client::new(&exe);let Reply::OwnedRemoteResultObservation(v)=reader.call(7,Action::OwnedRemoteResultQuery(query.clone()))else{panic!("actual unknown receiver")};assert_eq!(v.state,R::Unknown as i32);assert!(!v.native_read_verified&&v.observed_oid.is_empty()&&!v.remote_write_performed&&!v.replay_performed);assert_eq!(seal(&receiver,&[]),unknown_before);reader.finish();
+            fs::write(&cfg,&orig).unwrap();git(&exe,&receiver,&["update-ref","-d","refs/heads/main",&advanced]);let absent=seal(&receiver,&[]);
+            let mut reader=Client::new(&exe);let Reply::OwnedRemoteResultObservation(v)=reader.call(7,Action::OwnedRemoteResultQuery(query))else{panic!("actual absent receiver")};assert_eq!(v.state,R::Absent as i32);assert!(v.native_read_verified&&v.observed_oid.is_empty()&&!v.remote_write_performed&&!v.replay_performed);assert_eq!(v.task_id,recovered.task_id);assert_eq!(seal(&receiver,&[]),absent);reader.finish();
+            assert_eq!(seal(dir,&[]),local_final);assert_eq!(fs::read(dir.join("draft.txt")).unwrap(),work);assert_eq!(seal(&sending_source,&[]),sent_source_before);
+            let db=rusqlite::Connection::open_with_flags(fixture.0.join("tasks.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let count:i64=db.query_row("SELECT count(*) FROM task_event WHERE task_id=?1 AND state='running'",[recovered.task_id],|r|r.get(0)).unwrap();assert_eq!(count,1);let count:i64=db.query_row("SELECT count(*) FROM task WHERE id=?1 AND state='completed'",[recovered.task_id],|r|r.get(0)).unwrap();assert_eq!(count,1);
+        }
+    }
     #[test]fn owned_upstream_is_separately_confirmed_backed_up_and_read_back_in_both_formats(){
         let exe=exe();if !pin_matches(&exe){return;}
         for format in ["sha1","sha256"]{

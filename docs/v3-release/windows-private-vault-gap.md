@@ -126,3 +126,7 @@ Primary API references:
 * https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information
 * https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationfile
 * https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info
+
+## CI58 independent native result (not production acceptance)
+
+Exact candidate `65718d6dba2f7548b02a7094219ecbeafe5c95cb85213c24ad59a1c906546389`, run [52685100689](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52685100689), artifact 18213672199; ZIP SHA-256 `10eeb078a74efbede2382805b498fa1e436d926013005ceee47aeca0e8ea3990`. Real Windows X64 build 26100 NTFS. Schema 2 selected `nt_same_directory`: protected same-volume directory, CREATE_NEW + file flush/readback, inherited DACL rejection, hardlink and reparse rejection, exact same-directory handle-anchored no-replace publication and foreign target preservation all observed. Existing and case-alias target collisions returned decimal NTSTATUS 3221225525 (0xC0000035), and old name read returned Win32 2. Directory FlushFileBuffers returned success. Comparative Win32 root-relative operation still rejected with error 87 and is not a successful proof. This establishes the isolated primitive observations only; namespace crash durability, hostile concurrent writer coordination, production trust, integrated ordinary writer and installed package are unverified. The artifact explicitly carries `production_writes_authorized=false`.

@@ -1,6 +1,8 @@
 # Manual unsigned production-identity diagnostic only: no release credentials.
 name: macOS unsigned production identity candidate (diagnostic)
 on:
+  push:
+    branches: [ci/v3-pilot-macos]
   workflow_dispatch:
     inputs:
       candidate_commit:
@@ -21,11 +23,17 @@ jobs:
         id: identity
         shell: bash
         env:
-          CANDIDATE: ${{ inputs.candidate_commit }}
+          CANDIDATE: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
         run: |
           set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push) test "$GITHUB_REF" = refs/heads/ci/v3-pilot-macos ;;
+            workflow_dispatch) ;;
+            *) exit 1 ;;
+          esac
           test "$(uname -m)" = arm64
-          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] && test "$CANDIDATE" = "$GITHUB_SHA"
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]]
+          test "$CANDIDATE" = "$GITHUB_SHA"
           case ${#CANDIDATE} in 40) echo 'format=sha1' >> "$GITHUB_OUTPUT" ;; 64) echo 'format=sha256' >> "$GITHUB_OUTPUT" ;; *) exit 1 ;; esac
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         env:
@@ -36,7 +44,7 @@ jobs:
       - name: Check exact clean reviewed checkout
         shell: bash
         env:
-          CANDIDATE: ${{ inputs.candidate_commit }}
+          CANDIDATE: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
@@ -64,7 +72,7 @@ jobs:
       - name: Build ordinary production-identity app with preview hooks disabled
         shell: bash
         env:
-          CANDIDATE: ${{ inputs.candidate_commit }}
+          CANDIDATE: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
@@ -80,7 +88,7 @@ jobs:
       - name: Bind exact unsigned DMG to native bundle and candidate provenance
         shell: bash
         env:
-          CANDIDATE: ${{ inputs.candidate_commit }}
+          CANDIDATE: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/gitdock-macos-candidate-artifact"
@@ -105,7 +113,7 @@ jobs:
         shell: bash
         env:
           RESULT: ${{ job.status }}
-          CANDIDATE: ${{ inputs.candidate_commit }}
+          CANDIDATE: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
         run: |
           mkdir -p "$RUNNER_TEMP/gitdock-macos-candidate-diagnostic"
           python3 -B -c 'import json,os,pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"gitdock-macos-candidate-diagnostic"/"build-outcome.json"; p.write_text(json.dumps({"schema":"gitdock-macos-candidate-build-outcome-v1","candidate":os.environ["CANDIDATE"],"run_id":os.environ["GITHUB_RUN_ID"],"result":os.environ["RESULT"],"formal_release_approved":False,"release_eligible":False,"signature_verified":False},indent=2))'

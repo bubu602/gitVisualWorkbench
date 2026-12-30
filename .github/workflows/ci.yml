@@ -187,6 +187,29 @@ jobs:
           path: ${{ runner.temp }}/gitdock-windows-vault-diagnostic/
           if-no-files-found: warn
           retention-days: 30
+      - name: Windows synthetic runtime alias lease (independent diagnostic only)
+        id: windows_runtime_lease_probe
+        if: runner.os == 'Windows' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        continue-on-error: true
+        shell: pwsh
+        env:
+          VERIFIED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'gitdock-windows-runtime-lease-diagnostic'
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          @{candidate=$env:VERIFIED_COMMIT; run_id=$env:GITHUB_RUN_ID; runner_os=$env:RUNNER_OS; runner_arch=$env:RUNNER_ARCH; release_eligible=$false} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'context.json') -Encoding utf8
+          $env:GITDOCK_WINDOWS_RUNTIME_LEASE_REPORT = Join-Path $dir 'runtime-lease-primitives.json'
+          python -B tools/tests/test_windows_runtime_file_lease.py -v
+          exit $LASTEXITCODE
+      - name: Upload independent Windows runtime lease diagnostic (not product acceptance)
+        if: always() && runner.os == 'Windows' && steps.windows_runtime_lease_probe.outcome != 'skipped' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-windows-runtime-lease-${{ runner.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gitdock-windows-runtime-lease-diagnostic/
+          if-no-files-found: warn
+          retention-days: 30
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: "1.101.0"
@@ -280,9 +303,11 @@ jobs:
           path: ${{ runner.temp }}/gitdock-vcpkg-archives
           key: gitdock-vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg_identity.outputs.revision }}-${{ hashFiles('cmake/triplets/x64-windows-gitdock-release.cmake') }}-${{ steps.vcpkg_identity.outputs.image }}
       - name: Configure (Unix)
+        id: configure_unix
         if: runner.os != 'Windows'
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=ON -DGITDOCK_ENABLE_PREVIEW_PACKAGING=ON
       - name: Configure (Windows)
+        id: configure_windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-gitdock-release -DVCPKG_HOST_TRIPLET=x64-windows-gitdock-release "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE/cmake/triplets" -DCMAKE_CONFIGURATION_TYPES=Release -DBUILD_TESTING=ON -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=ON -DGITDOCK_ENABLE_PREVIEW_PACKAGING=ON
@@ -293,46 +318,63 @@ jobs:
           set -euo pipefail
           pin="$(sha256sum "$(readlink -f "$(command -v git)")" | cut -d' ' -f1)"
           [[ "$pin" =~ ^[a-f0-9]{64}$ ]]
-          # Test-only compiled pin in its own Cargo target. No runtime enable
+          # The exact builtins-only audited hook fixture also requires a
+          # compiled interpreter pin. This is step-local and applies ONLY to
+          # the isolated test Cargo target below; never export to GITHUB_ENV
+          # or derive a production/installer pin in package build steps.
+          hook_shell="$(readlink -f /bin/sh)"
+          [[ -f "$hook_shell" && -x "$hook_shell" ]]
+          hook_pin="$(sha256sum "$hook_shell" | cut -d' ' -f1)"
+          [[ "$hook_pin" =~ ^[a-f0-9]{64}$ ]]
+          export GITDOCK_OWNED_HOOK_SH_SHA256="$hook_pin" GITDOCK_REQUIRE_PINNED_HOOK_TEST=1
+          # Test-only compiled pins in their own Cargo target. No runtime enable
           # flag. The ordinary packaged candidate below remains unpinned.
-          GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
-            CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
-            cargo test --locked --manifest-path core/Cargo.toml --test owned_first_runtime --test owned_remote_runtime --test ordinary_first_runtime --test ordinary_born_runtime \
-              --config 'profile.dev.package.sha2.opt-level=3' \
-              --config 'profile.dev.package.digest.opt-level=3'
-          GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
-            CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
-            cargo test --locked --manifest-path core/Cargo.toml --test protocol ordinary_ \
-              --config 'profile.dev.package.sha2.opt-level=3' \
-              --config 'profile.dev.package.digest.opt-level=3'
-          GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
-            CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
-            cargo test --locked --manifest-path core/Cargo.toml --test protocol flow08_ \
-              --config 'profile.dev.package.sha2.opt-level=3' \
-              --config 'profile.dev.package.digest.opt-level=3'
-          GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
-            CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
-            cargo test --locked --manifest-path core/Cargo.toml --test protocol linked_stage_flow09_ \
-              --config 'profile.dev.package.sha2.opt-level=3' \
-              --config 'profile.dev.package.digest.opt-level=3'
-          # New ordinary-source scoped paths must run the actual pinned
-          # native binary rather than receive credit for unpinned refusals.
-          for case in unborn_stage:: selected_live_hash:: manual_conflict_publish:: \
-                      migration_target_readiness:: rebase_abort:: flow07_reset_restore:: \
-                      flow13:: flow14_local_preflight:: flow15_shared_repository_; do
-            GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1 \
-              CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target" \
-              cargo test --locked --manifest-path core/Cargo.toml --test protocol "$case" \
+          export GITDOCK_OWNED_GIT_SHA256="$pin" GITDOCK_REQUIRE_PINNED_OWNED_TEST=1
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target"
+          # Do not let a single failed independent disposable test hide the
+          # remaining evidence. Every failure is propagated at the end.
+          failures=0
+          run_native() {
+            local label="$1"; shift
+            echo "::group::Pinned native: $label"
+            if cargo test --locked --manifest-path core/Cargo.toml \
                 --config 'profile.dev.package.sha2.opt-level=3' \
-                --config 'profile.dev.package.digest.opt-level=3'
+                --config 'profile.dev.package.digest.opt-level=3' "$@"; then
+              echo "PASS: $label"
+            else
+              local rc=$?
+              echo "::error::Pinned native $label exit $rc"
+              failures=$((failures + 1))
+            fi
+            echo "::endgroup::"
+          }
+          run_native owned-runtime --test owned_first_runtime --test owned_remote_runtime --test ordinary_first_runtime --test ordinary_born_runtime
+          run_native ordinary --test protocol ordinary_
+          run_native flow08 --test protocol flow08_
+          run_native flow09 --test protocol linked_stage_flow09_
+          # Ordinary first/born/hook cases are already covered by ordinary_.
+          # Explicitly execute the remaining source-bound module cases.
+          for case in unborn_stage::unborn_stage_ unborn_stage::unborn_shared_rule_ selected_live_hash:: manual_conflict_publish:: \
+                      migration_target_readiness:: rebase_abort:: flow07_reset_restore:: flow03_auth_protection:: flow05:: \
+                      flow11_merge_revert:: advanced_log::flow12_ flow13:: flow14_local_preflight:: flow15_shared_repository_; do
+            run_native "$case" --test protocol "$case"
           done
+          if (( failures != 0 )); then
+            echo "::error::Pinned native groups failed: $failures"
+            exit 1
+          fi
       - name: Build desktop and core
+        id: desktop_build
+        # Preserve independent source build/visual feedback after a failed
+        # pinned fixture; job still fails, and preview packaging is skipped.
+        if: ${{ !cancelled() && (steps.configure_unix.outcome == 'success' || steps.configure_windows.outcome == 'success') }}
         run: cmake --build build --config Release --parallel 2
       - name: Prepare optional source-build visual evidence directory
-        if: github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')
+        if: ${{ !cancelled() && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
         shell: bash
         run: cmake -E make_directory acceptance/source-visual
       - name: Desktop model tests
+        if: ${{ !cancelled() && steps.desktop_build.outcome == 'success' }}
         env:
           GITDOCK_COMMON_SOURCE_CAPTURE: ${{ (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) && format('{0}/acceptance/source-visual',github.workspace) || '' }}
           GITDOCK_SOURCE_CAPTURE_UNIQUE: '1'

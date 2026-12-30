@@ -1,0 +1,7 @@
+# GD124 / GD128 source presentation corrective checkpoint
+
+References: original atlas physical pages 165 and 169; exact CI57 Linux source captures GD-124 960×550 and GD-128 950×520. CI57 showed a shortened dangling object identifier and tiny 100 px ref/OID cells that abbreviated distinct actual refs to “refs/…”. These are not acceptable identity views.
+
+The source fix limits the parameter pane and gives the actual result list priority. Compact columns reserve measured full heading/value widths, identity columns obtain independent minimum width, and long unbroken OIDs/refs wrap via the existing bounded text delegate. A very narrow viewport scrolls; exceptionally long names get explicit ellipsis after six lines, with full exact value available in the model, escaped tooltip, accessible text and user-selected copy. Actual native object types (commit, etc.), ref names and SHA values are not translated or modified. The raw diagnostic area and follow-up selection stay local. No operation, trust, repository or remote scope changed.
+
+The existing real dangling/missing/late-response and pack simulation/loose-ref-retention/source-no-write fixture assertions remain. Added actual selected full OID and full ref copy, accessibility, and useful geometry assertions in the corresponding real dialogs before source capture. New capture still requires linked Qt runtime; this checkpoint is source-only, not evidence of corrected rendering, installed package, original complete cases, or release acceptance.

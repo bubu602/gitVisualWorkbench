@@ -2,6 +2,11 @@
 //! executable call, backup, lock, authorization token, or source mutation.
 use crate::{git::{Cancel,failure},pb};
 type R<T>=Result<T,pb::Failure>;
+// The only opt-in hook policy this build can audit. Never accepts arbitrary
+// user script bytes, interpreted arguments, commands or a custom hooksPath.
+#[cfg(target_os="linux")]
+pub(crate) const AUDITED_COMMIT_MSG:&[u8]=b"#!/bin/sh\nIFS= read -r title < \"$1\" || [ -n \"$title\" ] || exit 2\ncase \"$title\" in\n  'chore: '*) exit 0 ;;\n  *) printf '%s\\n' 'summary-prefix-required' >&2; exit 1 ;;\nesac\n";
+
 fn stale()->pb::Failure{failure(pb::ErrorCode::StaleContext,"仓库身份或观察状态已变化；请重新打开")}
 fn canceled()->pb::Failure{failure(pb::ErrorCode::Canceled,"查询已取消")}
 fn report(q:pb::EnrollmentPreflightQuery,repo:&pb::Repository,issue:&str,count:u32,index:bool)->pb::EnrollmentPreflight{
@@ -17,7 +22,7 @@ pub fn preflight(q:pb::EnrollmentPreflightQuery,repo:pb::Repository,identity:[(u
         return Ok(report(q,&repo,"unsupported_repository_topology",0,false));}
     if raw_head.is_empty(){return Ok(report(q,&repo,"detached_head",0,false));}
     #[cfg(target_os="linux")]
-    {return linux::run(q,repo,identity,raw_head,cancel);}
+    {return linux::run(q,repo,identity,raw_head,false,cancel);}
     #[cfg(not(target_os="linux"))]
     {Ok(report(q,&repo,"unsupported_platform",0,false))}
 }
@@ -27,7 +32,14 @@ pub fn preflight(q:pb::EnrollmentPreflightQuery,repo:pb::Repository,identity:[(u
 pub(crate) fn preflight_detached(repo:pb::Repository,identity:[(u64,u64);3],cancel:&Cancel)->R<pb::EnrollmentPreflight>{
     let q=pb::EnrollmentPreflightQuery{tree_id:repo.tree_id.clone()};if *cancel.borrow(){return Err(canceled());}
     if repo.bare||repo.shallow||!repo.sequence.is_empty()||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||!repo.head_ref.is_empty()||!crate::git::is_oid(&repo.head_oid,if repo.object_format=="sha1"{40}else if repo.object_format=="sha256"{64}else{0})||repo.head_oid.is_empty(){return Ok(report(q,&repo,"unsupported_detached_topology",0,false));}
-    linux::run(q,repo,identity,String::new(),cancel)
+    linux::run(q,repo,identity,String::new(),false,cancel)
+}
+// Internal-only exact policy profile. Public preflight remains hook-refusing.
+#[cfg(target_os="linux")]
+pub(crate) fn preflight_audited_commit_msg(repo:pb::Repository,identity:[(u64,u64);3],cancel:&Cancel)->R<pb::EnrollmentPreflight>{
+    let q=pb::EnrollmentPreflightQuery{tree_id:repo.tree_id.clone()};if *cancel.borrow(){return Err(canceled());}
+    if repo.bare||repo.shallow||!repo.sequence.is_empty()||repo.git_dir!=repo.common_dir||identity[1]!=identity[2]||!repo.head_oid.is_empty()||repo.head_ref!="refs/heads/main"{return Ok(report(q,&repo,"unsupported_hook_profile",0,false));}
+    linux::run(q,repo,identity,"refs/heads/main".into(),true,cancel)
 }
 #[cfg(target_os="linux")]
 mod linux{
@@ -101,7 +113,7 @@ mod linux{
         seen.contains(&("core","repositoryformatversion"))&&seen.contains(&("core","bare"))&&(fmt!="sha256"||seen.contains(&("extensions","objectformat")))
     }
     fn present(d:&Dir,path:&str)->S<bool>{match d.symlink_metadata(path){Ok(_)=>Ok(true),Err(e)if e.kind()==ErrorKind::NotFound=>Ok(false),_=>Err("metadata_unverified")}}
-    fn observe(repo:&pb::Repository,identity:[(u64,u64);3],head:&str,cancel:&Cancel)->S<(Fingerprint,u32,bool)>{
+    fn observe(repo:&pb::Repository,identity:[(u64,u64);3],head:&str,audited:bool,cancel:&Cancel)->S<(Fingerprint,u32,bool)>{
         let root=open_root(Path::new(&repo.root))?;
         let rm=root.dir_metadata().map_err(|_|"metadata_unverified")?;let dev=rm.dev();let mnt=dir_mount(&root)?;
         if !check(&rm,dev)||id(&rm)!=identity[0]||Path::new(&repo.git_dir)!=Path::new(&repo.root).join(".git"){return Err("metadata_changed");}
@@ -112,7 +124,12 @@ mod linux{
           "MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","sequencer","rebase-merge","rebase-apply","modules","refs/replace","info/grafts","info/sparse-checkout"]{
             if present(&git,p)?{return Err("unsupported_metadata_feature");}}
         if present(&git,"hooks")?{let h=dir(&git,Path::new("hooks"),dev,mnt)?;
-            if h.entries().map_err(|_|"metadata_unverified")?.next().is_some(){return Err("hooks_present");}}
+            let mut entries=h.entries().map_err(|_|"metadata_unverified")?;
+            if audited{let entry=entries.next().ok_or("unsupported_hook_profile")?.map_err(|_|"metadata_unverified")?;if entry.file_name()!="commit-msg"||entries.next().is_some(){return Err("unsupported_hook_profile");}
+                let meta=h.symlink_metadata("commit-msg").map_err(|_|"metadata_unverified")?;
+                if !meta.is_file()||meta.mode()&0o7777!=0o700||read(&h,Path::new("commit-msg"),dev,mnt,1024)?.as_deref()!=Some(AUDITED_COMMIT_MSG){return Err("unsupported_hook_profile");}
+            }else if entries.next().is_some(){return Err("hooks_present");}
+        }else if audited{return Err("unsupported_hook_profile");}
         let detached=head.is_empty();if !detached&&(!head.starts_with("refs/heads/")||head.split('/').any(|p|p.is_empty()||p=="."||p==".."||!p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.')))){return Err("unsupported_head_name");}
         let actual=read(&git,Path::new("HEAD"),dev,mnt,1024)?.ok_or("metadata_unverified")?;
         let expected=if detached{format!("{}\n",repo.head_oid)}else{format!("ref: {head}\n")};if actual!=expected.as_bytes(){return Err("metadata_changed");}add(&mut d,&actual);
@@ -128,9 +145,9 @@ mod linux{
         else if oid.as_deref()!=Some(format!("{}\n",repo.head_oid).as_bytes()){return Err("metadata_changed");}
         add(&mut d,&oid.unwrap_or_default());}Ok((d.finalize().into(),count as u32,index.is_some()))
     }
-    pub(super) fn run(q:pb::EnrollmentPreflightQuery,repo:pb::Repository,identity:[(u64,u64);3],head:String,cancel:&Cancel)->R<pb::EnrollmentPreflight>{
-        let a=observe(&repo,identity,&head,cancel);if *cancel.borrow(){return Err(canceled());}
-        let b=observe(&repo,identity,&head,cancel);if *cancel.borrow(){return Err(canceled());}
+    pub(super) fn run(q:pb::EnrollmentPreflightQuery,repo:pb::Repository,identity:[(u64,u64);3],head:String,audited:bool,cancel:&Cancel)->R<pb::EnrollmentPreflight>{
+        let a=observe(&repo,identity,&head,audited,cancel);if *cancel.borrow(){return Err(canceled());}
+        let b=observe(&repo,identity,&head,audited,cancel);if *cancel.borrow(){return Err(canceled());}
         match (a,b){
             (Ok(a),Ok(b))if a==b=>Ok(report(q,&repo,"",a.1,a.2)),
             (Err(a),Err(b))if a==b=>Ok(report(q,&repo,a,0,false)),

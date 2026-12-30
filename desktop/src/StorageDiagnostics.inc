@@ -28,9 +28,12 @@ QString storageComponentRelation(int kind){
 }
 void MainWindow::queryStorageCapability(){
     if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();bool ok=false;const auto names=storageComponentNames();
-    const auto selected=QInputDialog::getItem(this,tr("选择传输组件诊断"),tr("仅观察本机 Git 命令清单；不启动服务、连接远端或推断真实传输历史。"),names,0,false,&ok);
+    const auto selected=QInputDialog::getItem(this,tr("选择传输组件诊断"),tr("前四项仅展开既有任务记录；其余仅观察本机 Git 命令清单。不启动服务、连接远端或推断服务器历史。"),names,0,false,&ok);
     const int i=names.indexOf(selected);
     if(!ok||i<0||!hasRepo_||active_||repo_.tree_id()!=tree)return;
+    if(i<4){core_.taskAudit().showTransferDiagnostic(this,i+1,[this](const QString &workspace,const QString &plan){
+        showOwnedRemoteDialog(this,gitPath_,&core_.taskAudit(),workspace,plan,true);
+    });return;}
     leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_storage_capability();v->set_tree_id(tree);
     v->set_kind(static_cast<gitdock::v1::StorageComponentKind>(i+1));queue({Kind::StorageCapability,std::move(q)});
 }

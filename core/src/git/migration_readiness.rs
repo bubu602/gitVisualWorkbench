@@ -195,7 +195,15 @@ fn inputs(ctx:&Context,source:&Option<PathBuf>,target:&Path,name:&str,c:&Cancel)
     let mut protected=Vec::new();
     for root in roots{
         let w=walk(root,&table,c)?;
-        if w.dir.is_none(){return Err(stale_selection());}protected.push(w.seal);
+        if w.dir.is_none(){
+            // An intentionally unsupported repository mount is not evidence of
+            // a changing selection. Preserve the strict mount identity policy
+            // (including duplicate mount points and bind aliases), but report
+            // the unsupported boundary rather than an indefinite stale retry.
+            if w.seal.state==P::Unsafe{return Err(failure(ErrorCode::Unsupported,"当前仓库目录或挂载边界未通过安全核验（例如重复挂载或绑定别名）；不能核验迁移路径"));}
+            return Err(stale_selection());
+        }
+        protected.push(w.seal);
     }
     let source_lexical=source.as_ref().is_some_and(|p|roots.iter().any(|r|lexical(p,r)));
     let target_lexical=roots.iter().any(|r|lexical(target,r))||source.as_ref().is_some_and(|p|lexical(p,target));
@@ -247,4 +255,29 @@ impl Git{
             remote_access_checked:false,execution_allowed:false,target_write_permission_verified:false})
     }
 }
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn mount(id:u64,root:&str,point:&str,device:&str,filesystem:&str)->Mount{
+        Mount{id,root:PathBuf::from(root),point:PathBuf::from(point),device:device.into(),filesystem:filesystem.into()}
+    }
+    #[test]
+    fn migration_strict_mount_policy_refuses_stacked_and_bind_aliases(){
+        let root=mount(1,"/","/","0:1","overlay");
+        let direct=mount(2,"/","/tmp","0:2","tmpfs");
+        let direct_table=[root.clone(),direct.clone()];
+        assert_eq!(mount_for(&direct_table,Path::new("/tmp/fixture")).unwrap().id,2);
+        // Actual managed sandbox has same device/root mounted twice at /tmp;
+        // top writable remount does not grant a migration readiness proof.
+        let stacked=[root.clone(),direct.clone(),mount(3,"/","/tmp","0:2","tmpfs")];
+        assert!(mount_for(&stacked,Path::new("/tmp/fixture")).is_none());
+        let subtree=[root.clone(),direct.clone(),mount(3,"/subtree","/workspace/scratch","0:3","ext4")];
+        assert!(mount_for(&subtree,Path::new("/workspace/scratch/fixture")).is_none());
+        let full_alias=[root.clone(),direct.clone(),mount(3,"/","/alias","0:2","tmpfs")];
+        assert!(mount_for(&full_alias,Path::new("/tmp/fixture")).is_none());
+        let network=[root,mount(4,"/","/network","0:4","nfs")];
+        assert!(mount_for(&network,Path::new("/network/fixture")).is_none());
+    }
+}
+
 }

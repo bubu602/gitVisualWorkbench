@@ -60,10 +60,14 @@ fn mutation_outcome_required(action:Option<&Action>)->bool{
         Some(Action::OrdinaryStashKeepConfirm(q))=>q.explicitly_confirmed,
         Some(Action::OrdinaryAmendPlan(q))=>q.explicitly_rewrite_message&&q.explicitly_private_backup&&q.explicitly_preserve_live&&q.explicitly_preserve_index,
         Some(Action::OrdinaryAmendConfirm(q))=>q.explicitly_confirmed,
+        Some(Action::OrdinaryBornFourPlan(q))=>q.explicitly_preserve_fourth&&q.plan.as_ref().is_some_and(|p|p.explicitly_all_staged_changes&&p.explicitly_private_backup&&p.explicitly_preserve_live),
+        Some(Action::OrdinaryBornFourConfirm(q))=>q.explicitly_confirmed,
         Some(Action::OrdinaryBornPlan(q))=>q.explicitly_all_staged_changes&&q.explicitly_private_backup&&q.explicitly_preserve_live,
         Some(Action::OrdinaryBornConfirm(q))=>q.explicitly_confirmed,
         Some(Action::OrdinaryFirstConfirm(q))=>q.explicitly_confirmed,
         Some(Action::OrdinaryFirstMultiPlan(q))=>q.explicitly_all_staged&&q.explicitly_private_backup&&q.explicitly_preserve_live,
+        Some(Action::OrdinaryFirstHookPlan(q))=>q.explicitly_run_audited_commit_msg&&q.scope.as_ref().is_some_and(|s|s.explicitly_all_staged&&s.explicitly_private_backup&&s.explicitly_preserve_live&&s.explicitly_preserve_fourth),
+        Some(Action::OrdinaryFirstHookConfirm(q))=>q.explicitly_run_audited_commit_msg&&q.confirmation.as_ref().is_some_and(|s|s.explicitly_confirmed),
         Some(Action::OrdinaryFirstFourPlan(q))=>q.explicitly_all_staged&&q.explicitly_private_backup&&q.explicitly_preserve_live&&q.explicitly_preserve_fourth,
         Some(Action::OrdinaryFirstFourConfirm(q))=>q.explicitly_confirmed,
         Some(Action::OrdinaryFirstMultiConfirm(q))=>q.explicitly_confirmed,
@@ -311,6 +315,7 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
         Some(Action::RebaseCompletionReview(q)) if git.is_some()&&ctx.is_some()=>Box::pin(git.unwrap().rebase_completion_review(&ctx.unwrap(),q,cancel)).await.map(Reply::RebaseCompletionReview),
         Some(Action::OrdinaryRebaseAction(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().ordinary_rebase_action(&ctx.unwrap(), &q, cancel)).await.map(Reply::OrdinaryRebaseAction),
+        Some(Action::RebaseStagedContinue(q)) if git.is_some()&&ctx.is_some()=>Box::pin(git.unwrap().rebase_staged_continue(&ctx.unwrap(),&q,cancel)).await.map(Reply::RebaseStagedContinue),
         Some(Action::RecoveryLive(q)) if git.is_some() && ctx.is_some() =>
             Box::pin(git.unwrap().recovery_live(&ctx.unwrap(), &q, cancel)).await.map(Reply::RecoveryLive),
         Some(Action::RecoveryLabStart(q)) if git.is_some() && ctx.is_some() => {
@@ -871,11 +876,26 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
                 Ok((repo,identity))=>Box::pin(OrdinaryBornSession::recover_amend(repo,identity,q,cancel)).await.map(Reply::OrdinaryAmendRecover),Err(e)=>Err(e)
             }
         },
+        Some(Action::OrdinaryBornFourPlan(q)) if git.is_some()&&ctx.is_some()=>{
+            drop(ordinary_born);
+            Box::pin(git.unwrap().ordinary_born_four_plan(&ctx.unwrap(),q,r.generation,cancel)).await.map(|(p,session)|{update=Update::OrdinaryBorn(Some(Box::new(session)));Reply::OrdinaryBornFourPlan(p)})
+        },
+        Some(Action::OrdinaryBornFourConfirm(q)) if git.is_some()&&ctx.is_some()&&ordinary_born.as_ref().is_some_and(|s|s.is_four()&&!s.is_amend()&&!s.is_stash())=>{
+            match git.unwrap().ordinary_first_context(&ctx.unwrap(),&q.tree_id){
+                Ok((repo,identity))=>{let (result,s)=Box::pin((*ordinary_born.unwrap()).confirm_four(repo,identity,q,r.generation,cancel)).await;update=Update::OrdinaryBorn(Some(Box::new(s)));result.map(Reply::OrdinaryBornFourConfirm)},
+                Err(e)=>Err(e)
+            }
+        },
+        Some(Action::OrdinaryBornFourRecover(q)) if git.is_some()&&ctx.is_some()=>{
+            drop(ordinary_born);match git.unwrap().ordinary_first_context(&ctx.unwrap(),&q.tree_id){
+                Ok((repo,identity))=>Box::pin(OrdinaryBornSession::recover_four(repo,identity,q,cancel)).await.map(Reply::OrdinaryBornFourRecover),Err(e)=>Err(e)
+            }
+        },
         Some(Action::OrdinaryBornPlan(q)) if git.is_some()&&ctx.is_some()=>{
             drop(ordinary_born);
             Box::pin(git.unwrap().ordinary_born_plan(&ctx.unwrap(),q,r.generation,cancel)).await.map(|(p,session)|{update=Update::OrdinaryBorn(Some(Box::new(session)));Reply::OrdinaryBornPlan(p)})
         },
-        Some(Action::OrdinaryBornConfirm(q)) if git.is_some()&&ctx.is_some()&&ordinary_born.as_ref().is_some_and(|s|!s.is_amend()&&!s.is_stash())=>{
+        Some(Action::OrdinaryBornConfirm(q)) if git.is_some()&&ctx.is_some()&&ordinary_born.as_ref().is_some_and(|s|!s.is_four()&&!s.is_amend()&&!s.is_stash())=>{
             match git.unwrap().ordinary_first_context(&ctx.unwrap(),&q.tree_id){
                 Ok((repo,identity))=>{let (result,s)=Box::pin((*ordinary_born.unwrap()).confirm(repo,identity,q,r.generation,cancel)).await;update=Update::OrdinaryBorn(Some(Box::new(s)));result.map(Reply::OrdinaryBornConfirm)},
                 Err(e)=>Err(e)
@@ -886,7 +906,17 @@ async fn execute(r: Request, git: Option<Git>, ctx: Option<Context>,
                 Ok((repo,identity))=>Box::pin(OrdinaryBornSession::recover(repo,identity,q,cancel)).await.map(Reply::OrdinaryBornRecover),Err(e)=>Err(e)
             }
         },
-        Some(Action::OrdinaryBornPlan(_)|Action::OrdinaryBornConfirm(_)|Action::OrdinaryBornRecover(_)|Action::OrdinaryAmendPlan(_)|Action::OrdinaryAmendConfirm(_)|Action::OrdinaryAmendRecover(_)|Action::OrdinaryStashKeepPlan(_)|Action::OrdinaryStashKeepConfirm(_)|Action::OrdinaryStashKeepRecover(_))=>Err(git::failure(ErrorCode::Unsupported,"普通后续提交需要已打开的直接仓库和明确候选")),
+        Some(Action::OrdinaryBornFourPlan(_)|Action::OrdinaryBornFourConfirm(_)|Action::OrdinaryBornFourRecover(_)|Action::OrdinaryBornPlan(_)|Action::OrdinaryBornConfirm(_)|Action::OrdinaryBornRecover(_)|Action::OrdinaryAmendPlan(_)|Action::OrdinaryAmendConfirm(_)|Action::OrdinaryAmendRecover(_)|Action::OrdinaryStashKeepPlan(_)|Action::OrdinaryStashKeepConfirm(_)|Action::OrdinaryStashKeepRecover(_))=>Err(git::failure(ErrorCode::Unsupported,"普通后续提交需要已打开的直接仓库和明确候选")),
+        Some(Action::OrdinaryFirstHookPlan(q)) if git.is_some()&&ctx.is_some()=>{
+            drop(ordinary_first);Box::pin(git.unwrap().ordinary_first_hook_plan(&ctx.unwrap(),q,r.generation,cancel)).await.map(|(p,session)|{update=Update::OrdinaryFirst(Some(Box::new(session)));Reply::OrdinaryFirstHookPlan(p)})
+        },
+        Some(Action::OrdinaryFirstHookConfirm(q)) if git.is_some()&&ctx.is_some()&&ordinary_first.is_some()=>{
+            let tree=q.confirmation.as_ref().map(|v|v.tree_id.clone()).unwrap_or_default();match git.unwrap().ordinary_first_context(&ctx.unwrap(),&tree){Ok((repo,identity))=>{let(result,s)=Box::pin((*ordinary_first.unwrap()).confirm_hook(repo,identity,q,r.generation,cancel)).await;update=Update::OrdinaryFirst(Some(Box::new(s)));result.map(Reply::OrdinaryFirstHookConfirm)},Err(e)=>Err(e)}
+        },
+        Some(Action::OrdinaryFirstHookRecover(q)) if git.is_some()&&ctx.is_some()=>{
+            drop(ordinary_first);match git.unwrap().ordinary_first_context(&ctx.unwrap(),&q.tree_id){Ok((repo,identity))=>Box::pin(OrdinaryFirstSession::recover_hook(repo,identity,q,cancel)).await.map(Reply::OrdinaryFirstHookRecover),Err(e)=>Err(e)}
+        },
+        Some(Action::OrdinaryFirstHookPlan(_)|Action::OrdinaryFirstHookConfirm(_)|Action::OrdinaryFirstHookRecover(_))=>Err(git::failure(ErrorCode::Unsupported,"仅允许明确受信任并审计的固定提交摘要钩子")),
         Some(Action::OrdinaryFirstFourPlan(q)) if git.is_some()&&ctx.is_some()=>{
             drop(ordinary_first);
             Box::pin(git.unwrap().ordinary_first_four_plan(&ctx.unwrap(),q,r.generation,cancel)).await.map(|(p,session)|{update=Update::OrdinaryFirst(Some(Box::new(session)));Reply::OrdinaryFirstFourPlan(p)})
@@ -1206,8 +1236,8 @@ async fn main() -> std::io::Result<()> {
                 let worker_revert=if matches!(&r.action,Some(Action::OwnedRevertPlan(_)|Action::OwnedRevertConfirm(_)|Action::OwnedRevertRecover(_)|Action::OwnedReplayPlan(_)|Action::OwnedReplayConfirm(_)|Action::OwnedReplayRecover(_))){revert.take()}else{None};
                 let worker_replay=if matches!(&r.action,Some(Action::OwnedReplayPlan(_)|Action::OwnedReplayConfirm(_)|Action::OwnedReplayRecover(_))){replay.take()}else{None};
                 let worker_remote=if remote_request{owned_remote.take()}else{None};
-                let worker_ordinary_first=if matches!(&r.action,Some(Action::OrdinaryFirstFourPlan(_)|Action::OrdinaryFirstFourConfirm(_)|Action::OrdinaryFirstFourRecover(_)|Action::OrdinaryFirstPlan(_)|Action::OrdinaryFirstConfirm(_)|Action::OrdinaryFirstRecover(_)|Action::OrdinaryFirstMultiPlan(_)|Action::OrdinaryFirstMultiConfirm(_)|Action::OrdinaryFirstMultiRecover(_))){ordinary_first.take()}else{ordinary_first=None;None};
-                let worker_ordinary_born=if matches!(&r.action,Some(Action::OrdinaryBornPlan(_)|Action::OrdinaryBornConfirm(_)|Action::OrdinaryBornRecover(_)|Action::OrdinaryAmendPlan(_)|Action::OrdinaryAmendConfirm(_)|Action::OrdinaryAmendRecover(_)|Action::OrdinaryStashKeepPlan(_)|Action::OrdinaryStashKeepConfirm(_)|Action::OrdinaryStashKeepRecover(_))){ordinary_born.take()}else{ordinary_born=None;None};
+                let worker_ordinary_first=if matches!(&r.action,Some(Action::OrdinaryFirstHookPlan(_)|Action::OrdinaryFirstHookConfirm(_)|Action::OrdinaryFirstHookRecover(_)|Action::OrdinaryFirstFourPlan(_)|Action::OrdinaryFirstFourConfirm(_)|Action::OrdinaryFirstFourRecover(_)|Action::OrdinaryFirstPlan(_)|Action::OrdinaryFirstConfirm(_)|Action::OrdinaryFirstRecover(_)|Action::OrdinaryFirstMultiPlan(_)|Action::OrdinaryFirstMultiConfirm(_)|Action::OrdinaryFirstMultiRecover(_))){ordinary_first.take()}else{ordinary_first=None;None};
+                let worker_ordinary_born=if matches!(&r.action,Some(Action::OrdinaryBornFourPlan(_)|Action::OrdinaryBornFourConfirm(_)|Action::OrdinaryBornFourRecover(_)|Action::OrdinaryBornPlan(_)|Action::OrdinaryBornConfirm(_)|Action::OrdinaryBornRecover(_)|Action::OrdinaryAmendPlan(_)|Action::OrdinaryAmendConfirm(_)|Action::OrdinaryAmendRecover(_)|Action::OrdinaryStashKeepPlan(_)|Action::OrdinaryStashKeepConfirm(_)|Action::OrdinaryStashKeepRecover(_))){ordinary_born.take()}else{ordinary_born=None;None};
                 let mutation=mutation_outcome_required(r.action.as_ref());
                 let retire_untrack_on_cancel=matches!(&r.action,Some(Action::OrdinaryUntrackBackup(_)));
                 let retire_restore_on_cancel=matches!(&r.action,Some(Action::OrdinaryRestoreBackup(_)));

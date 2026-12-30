@@ -1,0 +1,130 @@
+"""Native Windows FILE_SHARE_READ-only diagnostic on inert, self-created data.
+
+This is not executable trust enrollment, DLL-loader containment, a production
+writer, or a crash-durability proof. No external path/executable is accepted.
+"""
+import argparse
+import contextlib
+import ctypes as C
+from ctypes import wintypes as W
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import tempfile
+
+from probe_windows_private_vault import (
+    Native, FileId, FileStandard, FileTag, ATTR_REPARSE, ATTR_DIRECTORY,
+    READ_ATTR, READ_CONTROL, GENERIC_READ, GENERIC_WRITE, DELETE,
+    SHARE_READ, SHARE_WRITE, SHARE_DELETE, require, denial, failure_observation,
+)
+
+
+def identity(n, h, volume):
+    i = n.info(h, 18, FileId)
+    s = n.info(h, 1, FileStandard)
+    t = n.info(h, 9, FileTag)
+    require(i.volume == volume and any(i.id) and
+            not s.directory and not s.delete_pending and
+            not (t.attributes & (ATTR_REPARSE | ATTR_DIRECTORY)) and t.tag == 0,
+            "unexpected synthetic runtime object")
+    n.verify_acl(h, False)
+    return i.volume, bytes(i.id), s.length, s.links
+
+
+def read(n, h, payload):
+    buf, count = C.create_string_buffer(len(payload)+1), W.DWORD()
+    n.check(n.k.ReadFile(h, buf, len(buf), C.byref(count), None))
+    require(count.value == len(payload) and buf.raw[:count.value] == payload,
+            "synthetic runtime bytes differ")
+
+
+def run(report):
+    n = Native()
+    base = Path(tempfile.gettempdir()).absolute()
+    require(base.drive and len(base.drive)==2 and base.drive[1]==":" and
+            n.k.GetDriveTypeW(base.anchor)==3, "local fixed drive required")
+    with contextlib.ExitStack() as stack:
+        volume = None
+        for part in reversed((base,*base.parents)):
+            parent = stack.enter_context(n.open(part, READ_ATTR, SHARE_READ|SHARE_WRITE))
+            volume = n.verify(parent, True, volume, private=False)[0]
+        fs, flags, component = C.create_unicode_buffer(64), W.DWORD(), W.DWORD()
+        n.check(n.k.GetVolumeInformationByHandleW(parent,None,0,None,
+                C.byref(component),C.byref(flags),fs,len(fs)))
+        report["filesystem"]=fs.value
+        require(fs.value=="NTFS" and flags.value&8,"local ACL-capable NTFS required")
+        root = base/("gitdock-runtime-lease-"+secrets.token_hex(16))
+        with n.security(True) as sd:
+            n.check(n.k.CreateDirectoryW(str(root),C.byref(sd)))
+        rh=stack.enter_context(n.open(root,GENERIC_READ|READ_CONTROL,SHARE_READ|SHARE_WRITE))
+        root_id=n.verify(rh,True,volume)[:2]
+        original, alias, copied = root/"runtime.dat",root/"runtime-alias.dat",root/"private-copy.dat"
+        payload=b"synthetic inert runtime file - never loaded or executed\n"
+        for path in (original,copied):
+            with n.create(path) as file:
+                n.write(file,payload)
+        n.check(n.k.CreateHardLinkW(str(alias),str(original),None))
+        # Prove a pre-existing writable opener prevents obtaining a read-only
+        # sharing lease, not just that the digest happens to match.
+        def open_and_close(path,access,share):
+            with n.open(path,access,share): pass
+        with n.open(alias,GENERIC_WRITE,SHARE_READ|SHARE_WRITE|SHARE_DELETE):
+            report["preexisting_writer_denial"]=denial(
+                lambda:open_and_close(original,GENERIC_READ|READ_CONTROL,SHARE_READ),{32})
+        with n.open(original,GENERIC_READ|READ_CONTROL,SHARE_READ) as held:
+            first=identity(n,held,volume);require(first[3]==2,"expected actual two hardlinks")
+            read(n,held,payload)
+            # Alias reopen must identify the same underlying file. Access is
+            # read-only; no WRITE/DELETE action is called even on failed proof.
+            with n.open(alias,GENERIC_READ|READ_CONTROL,SHARE_READ) as other:
+                require(identity(n,other,volume)==first,"hardlink identity differs")
+                read(n,other,payload)
+            for label,path in (("original",original),("alias",alias)):
+                for operation,access in (("write",GENERIC_WRITE),("delete",DELETE)):
+                    report[label+"_"+operation+"_denial"]=denial(
+                        lambda:open_and_close(path,access,SHARE_READ|SHARE_WRITE|SHARE_DELETE),{32})
+            with n.open(copied,GENERIC_READ|READ_CONTROL,SHARE_READ) as fresh:
+                distinct=identity(n,fresh,volume)
+                require(distinct[1]!=first[1] and distinct[3]==1,"copy not independent")
+                read(n,fresh,payload)
+            require(identity(n,held,volume)==first,"leased identity changed")
+            for path in (original,alias):
+                with n.open(path,GENERIC_READ|READ_CONTROL,SHARE_READ) as fresh:
+                    require(identity(n,fresh,volume)==first,"independent reopen changed")
+                    read(n,fresh,payload)
+        # Positive control: same inert file is write-openable after lease close;
+        # no write is actually issued. Distinguish sharing violation from ACL.
+        open_and_close(alias,GENERIC_WRITE,SHARE_READ|SHARE_WRITE|SHARE_DELETE)
+        require(n.verify(rh,True,volume)[:2]==root_id,"protected parent identity changed")
+        require(set(os.listdir(root))=={"runtime.dat","runtime-alias.dat","private-copy.dat"},
+                "synthetic namespace changed")
+        report["fixture_hardlink_count"]=first[3]
+        report["independent_copy_single_link"]=True
+        report["post_release_writer_openable"]=True
+        # Tiny protected synthetic fixture left in runner temp. Never delete
+        # after uncertainty, never touch an actual installed executable.
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report",type=Path,required=True)
+    args=parser.parse_args()
+    require(args.report.is_absolute(),"report path must be absolute and new")
+    result={"schema":1,"platform":sys.platform,"fixture_only":True,
+            "primitive_observations_passed":False,"dependency_trust_closure_verified":False,
+            "loader_containment_verified":False,"namespace_crash_durability_verified":False,
+            "production_writes_authorized":False,"installed_package_verified":False}
+    with args.report.open("x",encoding="utf-8") as out:
+        try:
+            run(result)
+            result["primitive_observations_passed"]=True
+        except Exception as exc:
+            result["failure"]=failure_observation(exc)
+        json.dump(result,out,indent=2,sort_keys=True);out.write("\n")
+    return 0 if result["primitive_observations_passed"] else 1
+
+
+if __name__=="__main__":
+    sys.exit(main())

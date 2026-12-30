@@ -72,6 +72,8 @@ mod workspace;
 mod ordinary_file;
 #[path = "protocol/flow10_stash_preview.rs"]
 mod flow10_stash_preview;
+#[path = "protocol/flow11_merge_revert.rs"]
+mod flow11_merge_revert;
 #[path = "protocol/flow08_review.rs"]
 mod flow08_review;
 #[path = "protocol/linked_stage_flow.rs"]
@@ -2631,3 +2633,10 @@ fn selected_migration_local_unsupported_platform_no_false_empty(){
     assert!(matches!(response,Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));
     assert!(std::fs::read_dir(path).unwrap().next().is_none());assert_unchanged(&before,root);c.close_cleanly();
 }
+
+#[path="protocol/flow05.rs"]
+mod flow05;
+
+#[cfg(target_os="linux")]
+#[path="protocol/flow03_auth_protection.rs"]
+mod flow03_auth_protection;

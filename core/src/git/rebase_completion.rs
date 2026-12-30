@@ -7,6 +7,7 @@ use crate::worktree_capture::{Reader,Observation,ObservationSeal,Body};
 use std::collections::BTreeSet;
 use std::io::Read;
 mod abort;
+mod staged_continue;
 type Id=[(u64,u64);3];
 fn stale()->Failure{failure(ErrorCode::StaleContext,"变基现场、引用或回执已变化；不能证明完成")}
 fn refuse()->Failure{failure(ErrorCode::Unsupported,"仅支持同一普通工作树的实际 merge 变基完成回读；不会执行变基")}

@@ -76,3 +76,7 @@ Source layout fixture tests are not a Windows-native protocol pass, and native
 dependency closure/production trust remain unverified. Git for Windows documents
 its native MinGW executable organization:
 https://github.com/git-for-windows/git-for-windows.github.io/blob/main/content/the-difference-between-mingw-and-msys2.md
+
+## CI58 native reference primitives (independent)
+
+Exact candidate `65718d6dba2f7548b02a7094219ecbeafe5c95cb85213c24ad59a1c906546389`, run [52685100689](https://github.com/bubu602/gitVisualWorkbench/actions/runs/52685100689). Windows artifact 18212469055 ZIP SHA-256 `da6baffe87dae6be248d7afa7af0d9f3df1cc92c1bac7907b3c7857575e7c6c2`: actual `windows_native_ucrt64` Git 2.56.1.windows.2, executable SHA-256 `e7a4965b06aa75ac8f1ed6799e19567c30a268e4f12412e748d162c04414d0f0`, hardlink count 4, case-insensitive filesystem observed, all 8 create/rename/switch/existing-logs-abort native primitives pass across SHA-1 and SHA-256. Linux artifact 18213881160 ZIP SHA-256 `95c912a3ae45f424c22c16880fabde81ba0ad0ba5cf3a50a9a64920b62a7a976`, 8/8 again, Git2.56.1 SHA-256 `08ca4d2ee4d8915e86f1faaa52603752507c57af1d16d451dec9992bc9b6d801`, case-sensitive and single link. Dependency trust closure, integrated platform writer, independent private durable store, installed package and production write authority remain unverified in both artifacts. This changes the Windows primitive blocker, not the production write gate.

@@ -2,8 +2,14 @@
 # build and archive review / disposable visible UI runner; no product release.
 name: Windows unsigned candidate and external GD010 pilot
 on:
+  push:
+    branches: [ci/v3-pilot-windows]
   workflow_dispatch:
     inputs:
+      candidate_commit:
+        description: Exact reviewed source commit; must equal the dispatch event SHA
+        type: string
+        required: true
       run_external_pilot:
         description: 'Attempt actual native installed GUI pilot on a separate disposable Windows desktop'
         type: boolean
@@ -29,14 +35,17 @@ jobs:
       artifact_name: ${{ steps.bind.outputs.artifact_name }}
       build_attempt: ${{ steps.bind.outputs.build_attempt }}
     env:
-      EXPECTED_COMMIT: ${{ github.sha }}
+      EXPECTED_COMMIT: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - name: Exact repository object format
         id: object_format
         shell: pwsh
         run: |
-          if ($env:EXPECTED_COMMIT -cnotmatch '^[0-9a-f]{40}$|^[0-9a-f]{64}$') { throw 'Invalid event commit' }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            if ($env:GITHUB_REF -cne 'refs/heads/ci/v3-pilot-windows') { throw 'Unexpected pilot ref' }
+          } elseif ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Unexpected pilot event' }
+          if ($env:EXPECTED_COMMIT -cnotmatch '^[0-9a-f]{40}$|^[0-9a-f]{64}$' -or $env:EXPECTED_COMMIT -cne $env:GITHUB_SHA) { throw 'Invalid event commit' }
           $format = if ($env:EXPECTED_COMMIT.Length -eq 40) { 'sha1' } else { 'sha256' }
           "format=$format" >> $env:GITHUB_OUTPUT
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -149,19 +158,19 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 35
     env:
-      EXPECTED_COMMIT: ${{ github.sha }}
+      EXPECTED_COMMIT: ${{ github.event_name == 'push' && github.sha || inputs.candidate_commit }}
       BUILD_CANDIDATE: ${{ needs.build-unsigned-candidate.outputs.candidate }}
       PACKAGE_SHA: ${{ needs.build-unsigned-candidate.outputs.package_sha256 }}
       MANIFEST_SHA: ${{ needs.build-unsigned-candidate.outputs.manifest_sha256 }}
       BUILD_ATTEMPT: ${{ needs.build-unsigned-candidate.outputs.build_attempt }}
-      APPROVED_GIT_SHA: ${{ inputs.approved_git_sha256 }}
+      APPROVED_GIT_SHA: ${{ github.event_name == 'push' && vars.GITDOCK_WINDOWS_PILOT_APPROVED_GIT_SHA256 || inputs.approved_git_sha256 }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - name: Exact independent source checkout object format
         id: object_format
         shell: pwsh
         run: |
-          if ($env:EXPECTED_COMMIT -cnotmatch '^[0-9a-f]{40}$|^[0-9a-f]{64}$' -or $env:BUILD_CANDIDATE -cne $env:EXPECTED_COMMIT) { throw 'Invalid build candidate binding' }
+          if ($env:EXPECTED_COMMIT -cnotmatch '^[0-9a-f]{40}$|^[0-9a-f]{64}$' -or $env:EXPECTED_COMMIT -cne $env:GITHUB_SHA -or $env:BUILD_CANDIDATE -cne $env:EXPECTED_COMMIT) { throw 'Invalid build candidate binding' }
           if ($env:PACKAGE_SHA -cnotmatch '^[0-9a-f]{64}$' -or $env:MANIFEST_SHA -cnotmatch '^[0-9a-f]{64}$' -or $env:BUILD_ATTEMPT -notmatch '^[1-9][0-9]*$') { throw 'Missing exact build hashes' }
           $format = if ($env:EXPECTED_COMMIT.Length -eq 40) { 'sha1' } else { 'sha256' }
           "format=$format" >> $env:GITHUB_OUTPUT
@@ -198,16 +207,16 @@ jobs:
           python -B tools/external-ui/windows_candidate_artifact.py inspect --dist "$dist" --candidate "$env:EXPECTED_COMMIT" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:BUILD_ATTEMPT" --package-sha256 "$env:PACKAGE_SHA" --manifest-sha256 "$env:MANIFEST_SHA" --report "$out/archive-inspection.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Explicit GUI pilot not requested
-        if: inputs.run_external_pilot == false
+        if: (github.event_name == 'workflow_dispatch' && inputs.run_external_pilot == false) || (github.event_name == 'push' && vars.GITDOCK_WINDOWS_PILOT_RUN_EXTERNAL != 'true')
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-independent-observations'
           python -B -c 'import json,os,pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"gitdock-unsigned-independent-observations"/"pilot-status.json"; f=p.open("x",encoding="utf-8"); json.dump({"candidate":os.environ["EXPECTED_COMMIT"],"pilot_observations_passed":False,"status":"not_requested","release_eligible":False,"signed_candidate_verified":False,"formal_case_verified":False},f); f.close()'
       - name: Separate external native desktop pilot (explicit opt-in; never formal)
-        if: inputs.run_external_pilot
+        if: (github.event_name == 'workflow_dispatch' && inputs.run_external_pilot) || (github.event_name == 'push' && vars.GITDOCK_WINDOWS_PILOT_RUN_EXTERNAL == 'true')
         shell: pwsh
         env:
-          APPROVED_DESKTOP: ${{ inputs.approved_disposable_desktop }}
+          APPROVED_DESKTOP: ${{ github.event_name == 'push' && vars.GITDOCK_WINDOWS_PILOT_APPROVED_DISPOSABLE_DESKTOP == 'true' || github.event_name == 'workflow_dispatch' && inputs.approved_disposable_desktop }}
         run: |
           $dist = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-review-input'
           $out = Join-Path $env:RUNNER_TEMP 'gitdock-unsigned-independent-observations'
