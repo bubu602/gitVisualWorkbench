@@ -550,6 +550,7 @@ void MainWindow::buildUi() {
     migrationCvs_=button(tr("CVS 导出目标复核"));migrationCvs_->setObjectName("migrationCvsButton");side->addWidget(migrationCvs_);connect(migrationCvs_,&QPushButton::clicked,this,&MainWindow::prepareMigrationCvs);
     migrationTool_=button(tr("外部工具与兼容诊断"));migrationTool_->setObjectName("migrationToolButton");side->addWidget(migrationTool_);connect(migrationTool_,&QPushButton::clicked,this,&MainWindow::queryMigrationTool);
     migrationWeb_=button(tr("本地网页预览预检"));migrationWeb_->setObjectName("migrationWebButton");side->addWidget(migrationWeb_);connect(migrationWeb_,&QPushButton::clicked,this,&MainWindow::prepareMigrationWeb);
+    rewriteWorkbenchNav_=button(tr("旧版历史改写"));rewriteWorkbenchNav_->setObjectName("rewriteWorkbenchNav");side->addWidget(rewriteWorkbenchNav_);connect(rewriteWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openRewriteWorkbench);
     localPreviewNav_=button(tr("本地网页预览"));localPreviewNav_->setObjectName("localPreviewNav");side->addWidget(localPreviewNav_);connect(localPreviewNav_,&QPushButton::clicked,this,&MainWindow::openLocalPreviewWorkbench);
     webWorkbenchNav_=button(tr("仓库网页视图"));webWorkbenchNav_->setObjectName("webWorkbenchNav");side->addWidget(webWorkbenchNav_);connect(webWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openWebWorkbench);
     auto *storageHeading=label(tr("存储与传输"),"section");side->addWidget(storageHeading);
@@ -630,6 +631,9 @@ void MainWindow::buildUi() {
     lineAttributionNav_=button(tr("逐行追溯 / 行注释"));lineAttributionNav_->setObjectName("lineAttributionPageNav");side->addWidget(lineAttributionNav_);connect(lineAttributionNav_,&QPushButton::clicked,this,&MainWindow::openLineAttributionPage);
     workspaceNav_=button(tr("▤  工作区"));workspaceNav_->setObjectName("workspaceNav");side->addWidget(workspaceNav_);
     auto *objectHeading=label(tr("对象、索引与引用"),"section");side->addWidget(objectHeading);
+    pullReviewPageNav_=button(tr("拉取整合 · 本地复核"));pullReviewPageNav_->setObjectName("pullReviewPageNav");side->addWidget(pullReviewPageNav_);connect(pullReviewPageNav_,&QPushButton::clicked,this,&MainWindow::openPullReviewPage);
+    fetchReviewPageNav_=button(tr("抓取更新 · 本地复核"));fetchReviewPageNav_->setObjectName("fetchReviewPageNav");side->addWidget(fetchReviewPageNav_);connect(fetchReviewPageNav_,&QPushButton::clicked,this,&MainWindow::openFetchReviewPage);
+    remoteConfigPageNav_=button(tr("远程仓库 · 配置复核"));remoteConfigPageNav_->setObjectName("remoteConfigPageNav");side->addWidget(remoteConfigPageNav_);connect(remoteConfigPageNav_,&QPushButton::clicked,this,&MainWindow::openRemoteConfigPage);
     replacementPageNav_=button(tr("对象替换 · 私有复核"));replacementPageNav_->setObjectName("replacementPageNav");side->addWidget(replacementPageNav_);connect(replacementPageNav_,&QPushButton::clicked,this,&MainWindow::openReplacementPage);
     objectQueryNav_=button(tr("对象检查器"));objectQueryNav_->setObjectName("objectQueryPageNav");side->addWidget(objectQueryNav_);connect(objectQueryNav_,&QPushButton::clicked,this,&MainWindow::openObjectQueryPage);
     connect(workspaceNav_,&QPushButton::clicked,this,[this]{
@@ -732,6 +736,7 @@ void MainWindow::buildUi() {
             auto *row=q->add_pairs();row->set_old_oid(utf8(fields[0]));row->set_new_oid(utf8(fields[1]));row->set_path_key(utf8(line.mid(tab+1)));
         }queue({Kind::ObjectPairDiff,std::move(r)});
     });
+    revisionFormatWorkbenchNav_=button(tr("格式化修订工作台"));revisionFormatWorkbenchNav_->setObjectName("revisionFormatWorkbenchNav");side->addWidget(revisionFormatWorkbenchNav_);connect(revisionFormatWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openRevisionFormatWorkbench);
     auto *formatRevision=button(tr("格式化修订"));formatRevision->setObjectName("revisionFormatButton");side->addWidget(formatRevision);
     connect(formatRevision,&QPushButton::clicked,this,[this]{
         if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);
@@ -790,8 +795,10 @@ void MainWindow::buildUi() {
     symbolicWorkbenchNav_=button(tr("符号引用工作台"));symbolicWorkbenchNav_->setObjectName("symbolicWorkbenchNav");side->addWidget(symbolicWorkbenchNav_);connect(symbolicWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openSymbolicWorkbench);
     auto *symbolic=button(tr("符号引用"));symbolic->setObjectName("symbolicQueryButton");side->addWidget(symbolic);
     connect(symbolic,&QPushButton::clicked,this,[this]{openRevisionQueryInput(Kind::SymbolicQuery);});
+    revisionRangeWorkbenchNav_=button(tr("提交遍历工作台"));revisionRangeWorkbenchNav_->setObjectName("revisionRangeWorkbenchNav");side->addWidget(revisionRangeWorkbenchNav_);connect(revisionRangeWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openRevisionRangeWorkbench);
     auto *range=button(tr("提交遍历"));range->setObjectName("revisionRangeButton");side->addWidget(range);
     connect(range,&QPushButton::clicked,this,[this]{openRevisionQueryInput(Kind::RevisionRange);});
+    revisionResolveWorkbenchNav_=button(tr("修订解析工作台"));revisionResolveWorkbenchNav_->setObjectName("revisionResolveWorkbenchNav");side->addWidget(revisionResolveWorkbenchNav_);connect(revisionResolveWorkbenchNav_,&QPushButton::clicked,this,&MainWindow::openRevisionResolveWorkbench);
     auto *resolve=button(tr("解析修订表达式"));resolve->setObjectName("revisionResolveButton");side->addWidget(resolve);
     connect(resolve,&QPushButton::clicked,this,[this]{openRevisionQueryInput(Kind::RevisionResolve);});
     auto *storageCheck=button(tr("引用存储检查"));storageCheck->setObjectName("refStorageButton");side->addWidget(storageCheck);
@@ -1512,13 +1519,20 @@ void MainWindow::buildUi() {
     buildReferenceWorkbench();
     buildSymbolicWorkbench();
     buildReplacementPage();
+    buildRemoteConfigPage();
+    buildFetchReviewPage();
+    buildPullReviewPage();
     buildRefUpdateWorkbench();
+    buildRevisionRangeWorkbench();
+    buildRevisionResolveWorkbench();
+    buildRevisionFormatWorkbench();
     buildMaintenanceWorkbench();
     buildReportWorkbench(spaceWorkbench_,false);
     buildReportWorkbench(privacyWorkbench_,true);
     buildAttributesPage();
     buildWebWorkbench();
     buildLocalPreviewWorkbench();
+    buildRewriteWorkbench();
     buildBranchManagementPage();
     buildHistoryComparisonPage();
     buildLineAttributionPage();
@@ -1537,11 +1551,18 @@ void MainWindow::buildUi() {
         else if(page==maintenanceWorkbench_){active=maintenanceWorkbenchNav_;context=tr("包校验 / 静态元数据");}
         else if(page==attributesPage_){active=attributesPageNav_;context=tr("文件属性");}
         else if(page==localPreviewPage_){active=localPreviewNav_;context=tr("本地网页预览");}
+        else if(page==rewriteWorkbench_){active=rewriteWorkbenchNav_;context=tr("旧版历史改写");}
         else if(page==webWorkbench_){active=webWorkbenchNav_;context=tr("仓库网页视图");}
         else if(page==identityPage_){active=identityPageNav_;context=tr("Git 逻辑变量");}
         else if(page==referenceWorkbench_){active=referenceWorkbenchNav_;context=page->accessibleName();}
+        else if(page==revisionFormatWorkbench_){active=revisionFormatWorkbenchNav_;context=tr("格式化修订");}
+        else if(page==revisionResolveWorkbench_){active=revisionResolveWorkbenchNav_;context=tr("解析修订表达式");}
+        else if(page==revisionRangeWorkbench_){active=revisionRangeWorkbenchNav_;context=tr("提交遍历");}
         else if(page==refUpdateWorkbench_){active=refUpdateWorkbenchNav_;context=tr("引用更新复核");}
         else if(page==symbolicWorkbench_){active=symbolicWorkbenchNav_;context=tr("符号引用");}
+        else if(page==pullReviewPage_){active=pullReviewPageNav_;context=tr("拉取整合 / 本地复核");}
+        else if(page==fetchReviewPage_){active=fetchReviewPageNav_;context=tr("抓取更新 / 本地复核");}
+        else if(page==remoteConfigPage_){active=remoteConfigPageNav_;context=tr("远程仓库 / 配置复核");}
         else if(page==replacementPage_){active=replacementPageNav_;context=tr("对象替换 / 私有复核");}
         else if(page==objectQueryPage_){active=objectQueryNav_;context=tr("对象检查器");}
         else if(page==branchManagementPage_){active=branchManagementNav_;context=tr("本地分支管理");}
@@ -1558,7 +1579,7 @@ void MainWindow::buildUi() {
         else if(page==previewPage_)context=tr("文件预览");
         else if(page==recoveryPage_)context=tr("恢复现场");
         else if(page)context=page->accessibleName();
-        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_}){
+        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_}){
             const bool selected=entry==active;
             if(entry->property("shellNavActive").isNull()||entry->property("shellNavActive").toBool()!=selected){
                 entry->setProperty("shellNavActive",selected);entry->style()->unpolish(entry);entry->style()->polish(entry);entry->update();
@@ -2410,11 +2431,19 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
 
     if(finished.maintenanceReportWorkbench){
         completeReportWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(finished.pullReviewWorkbench){
+        completePullReviewPage(finished,r,current&&!cancellationRequested);
+    } else if(finished.fetchReviewWorkbench){
+        completeFetchReviewPage(finished,r,current&&!cancellationRequested);
+    } else if(finished.remoteConfigWorkbench){
+        completeRemoteConfigPage(finished,r,current&&!cancellationRequested);
     } else if(finished.replacementWorkbench){
         completeReplacementPage(finished,r,current&&!cancellationRequested);
     } else if(finished.maintenanceWorkbench){
         completeMaintenanceWorkbench(finished,r,current&&!cancellationRequested);
         if(requestBound&&r.has_storage_static_info()&&completedRequest.has_storage_static_info()&&r.storage_static_info().tree_id()==completedRequest.storage_static_info().tree_id()&&r.storage_static_info().export_plan_id().size()==32)retireScopedReadReceipt(r.request_id());
+    } else if(finished.rewriteWorkbench){
+        completeRewriteWorkbench(finished,r,current&&!cancellationRequested);
     } else if(finished.localPreviewWorkbench){
         completeLocalPreviewWorkbench(finished,r,current&&!cancellationRequested);
     } else if(finished.webWorkbench){
@@ -2439,6 +2468,9 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             if(kind==Kind::IdentityVariable&&identityVariableSink_)identityVariableSink_(finished.request.identity_variable(),nullptr,qs(r.failure().message()));
 
             if(kind==Kind::TextPresentation&&finished.request.text_presentation().mode()=="column"&&columnReviewSink_)columnReviewSink_(finished.request.text_presentation(),nullptr,qs(r.failure().message()));
+            if(kind==Kind::RevisionFormatWorkbench&&pages_->currentWidget()==revisionFormatWorkbench_)failRevisionFormatWorkbench(finished.request.revision_format(),r.failure());
+            if(kind==Kind::RevisionResolveWorkbench&&pages_->currentWidget()==revisionResolveWorkbench_)failRevisionResolveWorkbench(finished.request.revision_resolve(),r.failure());
+            if(kind==Kind::RevisionRangeWorkbench&&pages_->currentWidget()==revisionRangeWorkbench_)failRevisionRangeWorkbench(finished.request.revision_range(),r.failure());
             if(kind==Kind::RefUpdateWorkbench&&pages_->currentWidget()==refUpdateWorkbench_)failRefUpdateWorkbench(finished.request.ref_update_review(),r.failure());
             if(kind==Kind::SymbolicQueryPage&&pages_->currentWidget()==symbolicWorkbench_)failSymbolicWorkbench(finished.request.symbolic_query(),r.failure());
             if(kind==Kind::RevisionRange||kind==Kind::RevisionResolve||kind==Kind::SymbolicQuery)completeRevisionQueryInput(finished,cancellationRequested,r.failure().message().empty()?tr("查询未完成，请重新运行。"):qs(r.failure().message()));
@@ -3417,6 +3449,9 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                 auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::accept);dlg.exec();
             }
         }
+        if(!responseMatched&&(kind==Kind::RevisionFormatWorkbench&&r.has_revision_format()&&r.revision_format().tree_id()==repo_.tree_id()&&r.revision_format().tree_id()==finished.request.revision_format().tree_id()&&r.revision_format().full_oid()==finished.request.revision_format().full_oid())){responseMatched=true;
+            if(pages_->currentWidget()==revisionFormatWorkbench_)showRevisionFormatWorkbench(finished.request.revision_format(),r.revision_format(),cancellationRequested);
+        }
         if(!responseMatched&&(kind==Kind::RevisionFormat&&r.has_revision_format()&&r.revision_format().tree_id()==repo_.tree_id()&&r.revision_format().tree_id()==finished.request.revision_format().tree_id()&&r.revision_format().full_oid()==finished.request.revision_format().full_oid())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_){
                 const auto &v=r.revision_format();QDialog dlg(this);dlg.setWindowTitle(tr("格式化修订结果"));dlg.resize(850,490);auto *l=column(&dlg);
@@ -3515,6 +3550,9 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         if(!responseMatched&&(kind==Kind::ReplayRangePreview&&r.has_revision_range()&&r.revision_range().has_selection()&&r.revision_range().selection().SerializeAsString()==finished.request.revision_range().SerializeAsString())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showReplayRange(r.revision_range());
         }
+        if(!responseMatched&&(kind==Kind::RevisionResolveWorkbench&&r.has_revision_resolve()&&r.revision_resolve().has_selection()&&r.revision_resolve().selection().tree_id()==repo_.tree_id()&&r.revision_resolve().selection().SerializeAsString()==finished.request.revision_resolve().SerializeAsString())){responseMatched=true;
+            if(pages_->currentWidget()==revisionResolveWorkbench_)showRevisionResolveWorkbench(finished.request.revision_resolve(),r.revision_resolve(),cancellationRequested);
+        }
         if(!responseMatched&&(kind==Kind::RevisionResolve&&r.has_revision_resolve()&&r.revision_resolve().has_selection()&&r.revision_resolve().selection().tree_id()==repo_.tree_id()&&r.revision_resolve().selection().SerializeAsString()==finished.request.revision_resolve().SerializeAsString())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_&&completeRevisionQueryInput(finished,cancellationRequested)){
                 const auto gen=generation_;const auto &v=r.revision_resolve();QDialog dlg(this);dlg.setWindowTitle(tr("解析修订表达式结果"));
@@ -3533,6 +3571,9 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                 auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);
                 if(dlg.exec()==QDialog::Accepted&&hasRepo_&&!active_&&!pending_&&generation_==gen&&repo_.tree_id()==v.selection().tree_id()&&pages_->currentWidget()==historyPage_&&v.status()=="resolved"&&full&&copyRequested)QApplication::clipboard()->setText(qs(v.oid()));
             }
+        }
+        if(!responseMatched&&(kind==Kind::RevisionRangeWorkbench&&r.has_revision_range()&&r.revision_range().has_selection()&&r.revision_range().selection().tree_id()==repo_.tree_id()&&r.revision_range().selection().SerializeAsString()==finished.request.revision_range().SerializeAsString())){responseMatched=true;
+            if(pages_->currentWidget()==revisionRangeWorkbench_)showRevisionRangeWorkbench(finished.request.revision_range(),r.revision_range(),cancellationRequested);
         }
         if(!responseMatched&&(kind==Kind::RevisionRange&&r.has_revision_range()&&r.revision_range().has_selection()&&r.revision_range().selection().tree_id()==repo_.tree_id()&&r.revision_range().selection().SerializeAsString()==finished.request.revision_range().SerializeAsString())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_&&completeRevisionQueryInput(finished,cancellationRequested)){
@@ -6805,12 +6846,19 @@ void MainWindow::updateControls() {
     updateReferenceWorkbench();
     updateSymbolicWorkbench();
     updateReplacementPage();
+    updateRemoteConfigPage();
+    updateFetchReviewPage();
+    updatePullReviewPage();
     updateRefUpdateWorkbench();
+    updateRevisionRangeWorkbench();
+    updateRevisionResolveWorkbench();
+    updateRevisionFormatWorkbench();
     updateMaintenanceWorkbench();
     updateReportWorkbench(spaceWorkbench_);updateReportWorkbench(privacyWorkbench_);
     updateAttributesPage();
     updateWebWorkbench();
     updateLocalPreviewWorkbench();
+    updateRewriteWorkbench();
     updateBranchManagementPage();
     updateHistoryComparisonPage();
     updateLineAttributionPage();
@@ -7505,12 +7553,20 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "ReferenceWorkbench.inc"
 #include "SymbolicWorkbench.inc"
 #include "ReplacementPage.inc"
+#include "RemoteConfigPage.inc"
+#include "FetchReviewPage.inc"
+#include <QStandardItemModel>
+#include "PullReviewPage.inc"
 #include "RefUpdateWorkbench.inc"
+#include "RevisionRangeWorkbench.inc"
+#include "RevisionResolveWorkbench.inc"
+#include "RevisionFormatWorkbench.inc"
 #include "MaintenanceWorkbench.inc"
 #include "ReportWorkbench.inc"
 #include "AttributesPage.inc"
 #include "WebWorkbench.inc"
 #include "LocalPreviewWorkbench.inc"
+#include "RewriteWorkbench.inc"
 #include "HistoryComparisonPage.inc"
 #include "LineAttributionPage.inc"
 #include "FetchDiagnosticPage.inc"

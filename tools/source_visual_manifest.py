@@ -100,6 +100,23 @@ for _mode,_surface in (("plan","replacement_private_plan_page"),("receipt","repl
         SCOPED_FIXTURES[f"GD-046-private-{_mode}-workbench-{_variant}--replacementWorkbenchActualOneShot--sha1.png"]=(_scope,_surface,_size)
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-113-review-{_variant}--refUpdateWorkbenchActualConditionsAndLateScope--sha1.png"]=(_scope,"ref_update_readonly_review_page",_size)
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-115-merges-{_variant}--revisionRangeWorkbenchActualMergePagingAndLateScope--sha1.png"]=(_scope,"revision_range_merge_page",_size)
+# GD047 actual private direct-config candidate only, not a saved endpoint.
+for _mode,_surface in (("push","remote_config_private_push_page"),("remove","remote_config_private_removal_page")):
+    for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-047-private-{_mode}-workbench-{_variant}--remoteConfigWorkbenchActualPrivateCandidate--sha1.png"]=(_scope,_surface,_size)
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-116-parent-{_variant}--revisionResolveWorkbenchActualParentAmbiguityAndLateScope--sha1.png"]=(_scope,"revision_resolve_parent_page",_size)
+# GD048 actual local tracking only, not fetch or server receipt.
+for _mode,_surface in (("initial","fetch_local_tracking_initial_page"),("changed","fetch_local_tracking_changed_page")):
+    for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-048-local-{_mode}-workbench-{_variant}--fetchReviewWorkbenchActualLocalRecheck--sha1.png"]=(_scope,_surface,_size)
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-117-records-{_variant}--revisionFormatWorkbenchActualRecordsAndLateScope--sha1.png"]=(_scope,"revision_format_records_page",_size)
+# GD049 actual fixed local divergence, strategy input review, never replay.
+for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-049-local-divergence-workbench-{_variant}--pullReviewWorkbenchActualDivergence--sha1.png"]=(_scope,"pull_local_divergence_page",_size)
 SCOPE_KINDS=("workbench_wide","workbench_narrow","modal_dialog","other","unknown")
 SCOPE_KEYS={"schema","file","candidate","runner","run_id","scope","surface",
             "logical_width","logical_height","pixel_width","pixel_height","sha256"}
@@ -110,6 +127,13 @@ for _format in ("sha1","sha256"):
     for _state in ("occupied","available"):
         for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
             SCOPED_FIXTURES[f"GD-162-{_state}-{_variant}-{_format}--localPreviewWorkbenchActualPortScopes--{_format}.png"]=(_scope,"local_preview_preflight_page",_size)
+
+
+# GD158 actual legacy tool review and selected fixed-OID handoff, both formats.
+for _format in ("sha1","sha256"):
+    for _state in ("no-range","selected"):
+        for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+            SCOPED_FIXTURES[f"GD-158-{_state}-{_variant}-{_format}--rewriteWorkbenchActualSelectedScope--{_format}.png"]=(_scope,"legacy_rewrite_diagnostic_page",_size)
 
 
 def unique_object(pairs):

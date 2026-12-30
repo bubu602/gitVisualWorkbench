@@ -370,6 +370,84 @@ class SourceVisualManifestTest(unittest.TestCase):
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
 
+    def test_w49_exact_scope_union_and_rewrite_metadata_refusal(self):
+        # Synthetic binder contract only. Actual native Qt source rows must
+        # be executed independently; legacy images cannot satisfy the lane.
+        expected={}
+        functions=("revisionRangeWorkbenchActualMergePagingAndLateScope","remoteConfigWorkbenchActualPrivateCandidate","rewriteWorkbenchActualSelectedScope")
+        for variant,kind,size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+            expected[f"GD-115-merges-{variant}--{functions[0]}--sha1.png"]=(kind,"revision_range_merge_page",size)
+            for mode in ("no-range","selected"):
+                for fmt in ("sha1","sha256"):
+                    expected[f"GD-158-{mode}-{variant}-{fmt}--{functions[2]}--{fmt}.png"]=(kind,"legacy_rewrite_diagnostic_page",size)
+        for variant,kind,size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+            for mode,surface in (("push","remote_config_private_push_page"),("remove","remote_config_private_removal_page")):
+                expected[f"GD-047-private-{mode}-workbench-{variant}--{functions[1]}--sha1.png"]=(kind,surface,size)
+        self.assertEqual(len(expected),14)
+        self.assertEqual({k:v.SCOPED_FIXTURES[k] for k in v.SCOPED_FIXTURES if any(f"--{fn}--" in k for fn in functions)},expected)
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for file,(kind,surface,size) in expected.items():
+                fixtures.append(self.scope_fixture(d,file,kind,surface,size,size))
+            legacy="GD-158--migrationSelectedDiagnosticRoutesActualLocal--GD158-fresh-rebase.png";(d/legacy).write_bytes(png(1600,900))
+            result=v.manifest(d,g.BASE,"fixture","fixture-run","failure");cover=result["source_capture_scope_coverage"]
+            self.assertEqual(cover["workbench_both_viewports"]["captured_page_ids"],["GD-047","GD-115","GD-158"])
+            self.assertEqual([cover[k]["captures"] for k in ("workbench_wide","workbench_narrow","unknown")],[7,7,1]);self.assertFalse(result["release_eligible"])
+            for p,q,data in fixtures:
+                if not p.name.startswith("GD-158-"):continue
+                args=(q,p,data["pixel_width"],data["pixel_height"],data["sha256"],g.BASE,"fixture","fixture-run")
+                for field,value in (("scope","modal_dialog"),("surface","object_query_page"),("logical_width",900),("logical_height",300),("pixel_height",300),("candidate","f"*64),("runner","wrong"),("run_id","wrong"),("mode","selected"),("format","sha1")):
+                    with self.subTest(file=p.name,field=field):
+                        q.write_text(json.dumps(dict(data,**{field:value})))
+                        with self.assertRaises(g.GateError):v.capture_scope(*args)
+                        q.write_text(json.dumps(data))
+            for file in (legacy,f"GD-158-unknown-full-workbench-sha1--{functions[2]}--sha1.png",f"GD-158-selected-full-workbench-sha1--{functions[2]}--sha256.png"):
+                p,q,data=self.scope_fixture(d,file,"workbench_wide","legacy_rewrite_diagnostic_page")
+                with self.assertRaises(g.GateError):v.capture_scope(q,p,1600,900,data["sha256"],g.BASE,"fixture","fixture-run")
+                q.unlink()
+
+    def test_revision_format_records_workbench_exact_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-117-records-{variant}--revisionFormatWorkbenchActualRecordsAndLateScope--sha1.png",kind,"revision_format_records_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-117"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","revision_resolve_parent_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-117--revisionFormatWorkbenchActualRecordsAndLateScope--sha1.png","workbench_wide","revision_format_records_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_revision_resolve_parent_workbench_exact_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-116-parent-{variant}--revisionResolveWorkbenchActualParentAmbiguityAndLateScope--sha1.png",kind,"revision_resolve_parent_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-116"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","revision_range_merge_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-116--revisionResolveWorkbenchActualParentAmbiguityAndLateScope--sha1.png","workbench_wide","revision_resolve_parent_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_revision_range_merge_workbench_exact_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-115-merges-{variant}--revisionRangeWorkbenchActualMergePagingAndLateScope--sha1.png",kind,"revision_range_merge_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-115"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","ref_update_readonly_review_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-115--revisionRangeWorkbenchActualMergePagingAndLateScope--sha1.png","workbench_wide","revision_range_merge_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_ref_update_readonly_workbench_exact_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
@@ -430,6 +508,80 @@ class SourceVisualManifestTest(unittest.TestCase):
                 with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                 q.unlink()
             self.scope_fixture(d,"GD-046-private-receipt-workbench-wide--replacementWorkbenchActualOneShot--sha256.png","workbench_wide","replacement_private_receipt_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+
+    def test_remote_config_private_candidate_exact_source_scopes(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for mode,surface in (("push","remote_config_private_push_page"),("remove","remote_config_private_removal_page")):
+                for variant,kind,size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+                    fixtures.append(self.scope_fixture(d,f"GD-047-private-{mode}-workbench-{variant}--remoteConfigWorkbenchActualPrivateCandidate--sha1.png",kind,surface,size,size))
+            legacy=["GD-047-actual-private-push-address-candidate--remoteEndpointDraftUsesSelectedRemoteAndMasksAddress.png","GD-047-actual-private-remove-candidate--remoteEndpointDraftUsesSelectedRemoteAndMasksAddress.png"]
+            for file in legacy:(d/file).write_bytes(png(1600,900))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");scope=out["source_capture_scope_coverage"]
+            self.assertEqual(scope["workbench_both_viewports"]["captured_page_ids"],["GD-047"])
+            self.assertEqual([scope[k]["captures"] for k in ("workbench_wide","workbench_narrow","unknown")],[2,2,2])
+            self.assertFalse(out["native_installed"]);self.assertFalse(out["release_eligible"])
+            self.assertTrue(all(x["visual_review"]=="pending" for x in out["captures"]))
+            for p,q,data in fixtures:
+                wrong="remote_config_private_removal_page" if data["surface"]=="remote_config_private_push_page" else "remote_config_private_push_page"
+                for field,value in (("scope","modal_dialog"),("surface",wrong),("logical_width",900),("pixel_height",300),("candidate","f"*64),("run_id","wrong"),("runner","other")):
+                    with self.subTest(file=p.name,field=field):
+                        altered=dict(data);altered[field]=value;q.write_text(json.dumps(altered))
+                        with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                        q.write_text(json.dumps(data))
+            for file,surface in zip(legacy,("remote_config_private_push_page","remote_config_private_removal_page")):
+                _,q,_=self.scope_fixture(d,file,"workbench_wide",surface)
+                with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                q.unlink()
+            self.scope_fixture(d,"GD-047-private-remove-workbench-wide--remoteConfigWorkbenchActualPrivateCandidate--sha256.png","workbench_wide","remote_config_private_removal_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+
+    def test_pull_local_divergence_exact_source_scopes(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-049-local-divergence-workbench-{variant}--pullReviewWorkbenchActualDivergence--sha1.png",kind,"pull_local_divergence_page",size,size))
+            legacy="GD-049-local-tracking--remoteReviewActualLocalTrackingSnapshot.png";(d/legacy).write_bytes(png(1600,900))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");scope=out["source_capture_scope_coverage"]
+            self.assertEqual(scope["workbench_both_viewports"]["captured_page_ids"],["GD-049"])
+            self.assertEqual([scope[k]["captures"] for k in ("workbench_wide","workbench_narrow","unknown")],[1,1,1])
+            self.assertFalse(out["native_installed"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","fetch_local_tracking_initial_page"),("logical_width",900),("pixel_height",300),("candidate","f"*64),("run_id","wrong"),("runner","other")):
+                    altered=dict(data);altered[field]=value;q.write_text(json.dumps(altered))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,legacy,"workbench_wide","pull_local_divergence_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_fetch_local_tracking_exact_source_scopes(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for mode,surface in (("initial","fetch_local_tracking_initial_page"),("changed","fetch_local_tracking_changed_page")):
+                for variant,kind,size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+                    fixtures.append(self.scope_fixture(d,f"GD-048-local-{mode}-workbench-{variant}--fetchReviewWorkbenchActualLocalRecheck--sha1.png",kind,surface,size,size))
+            legacy=["GD-048-actual-local-tracking--remoteReviewActualLocalTrackingSnapshot.png","GD-048-actual-local-recheck--remoteReviewActualLocalTrackingSnapshot.png"]
+            for file in legacy:(d/file).write_bytes(png(1600,900))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");scope=out["source_capture_scope_coverage"]
+            self.assertEqual(scope["workbench_both_viewports"]["captured_page_ids"],["GD-048"])
+            self.assertEqual([scope[k]["captures"] for k in ("workbench_wide","workbench_narrow","unknown")],[2,2,2])
+            self.assertFalse(out["native_installed"]);self.assertFalse(out["release_eligible"])
+            self.assertTrue(all(x["visual_review"]=="pending" for x in out["captures"]))
+            for p,q,data in fixtures:
+                wrong="fetch_local_tracking_changed_page" if data["surface"]=="fetch_local_tracking_initial_page" else "fetch_local_tracking_initial_page"
+                for field,value in (("scope","modal_dialog"),("surface",wrong),("logical_width",900),("pixel_height",300),("candidate","f"*64),("run_id","wrong"),("runner","other")):
+                    with self.subTest(file=p.name,field=field):
+                        altered=dict(data);altered[field]=value;q.write_text(json.dumps(altered))
+                        with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                        q.write_text(json.dumps(data))
+            for file,surface in zip(legacy,("fetch_local_tracking_initial_page","fetch_local_tracking_changed_page")):
+                _,q,_=self.scope_fixture(d,file,"workbench_wide",surface)
+                with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                q.unlink()
+            self.scope_fixture(d,"GD-048-local-changed-workbench-wide--fetchReviewWorkbenchActualLocalRecheck--sha256.png","workbench_wide","fetch_local_tracking_changed_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
 
