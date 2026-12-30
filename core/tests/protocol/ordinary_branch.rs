@@ -46,3 +46,63 @@ fn ordinary_direct_branch_creation_existing_head_reflog_refused_before_writing()
     let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(_)));let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let out=private_dir();let file=out.path().canonicalize().unwrap().join("proof.gda");let Reply::ResetRehearsal(v)=c.call(Action::ResetRehearsal(ResetRehearsalQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),..Default::default()}))else{panic!("backup plan")};let Reply::DurableBackupExport(b)=c.call(Action::DurableBackupExport(DurableBackupExportQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),expected_lease:v.lease,destination_path:file.to_str().unwrap().into(),explicitly_selected:true}))else{panic!("backup")};let vault=private_dir();let q=OrdinaryBranchPrepare{tree_id:repo.tree_id,name:"topic".into(),target_oid:repo.head_oid,backup_path:file.to_str().unwrap().into(),manifest_digest:b.manifest_digest,archive_sha256:b.archive_sha256,vault_path:vault.path().canonicalize().unwrap().to_str().unwrap().into(),explicit_backup_and_vault:true,create_only:true};
     assert!(matches!(c.call(Action::OrdinaryBranchPrepare(q)),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32 && f.message.contains("reflog")));assert_unchanged(&before,p);assert_eq!(std::fs::read_dir(vault.path()).unwrap().count(),0);assert!(!p.join(".git/refs/heads/topic").exists());
 }
+
+#[test]
+fn ordinary_lightweight_tag_actual_gda_bound_decline_cross_scope_stale_and_single_use_dual_format(){
+    let exe=pin_exe();let pinned=option_env!("GITDOCK_OWNED_GIT_SHA256")==Some(format!("{:x}",Sha256::digest(std::fs::read(&exe).unwrap())).as_str());
+    if !pinned{assert!(std::env::var_os("GITDOCK_REQUIRE_PINNED_OWNED_TEST").is_none());}
+    for fmt in ["sha1","sha256"]{
+        let root=private_dir();let p=root.path().canonicalize().unwrap();let p=&p;
+        fixture_git(&exe,p,&["init","-q","--template=","-b","main",&format!("--object-format={fmt}")]);
+        std::fs::write(p.join("file.txt"),b"base\n").unwrap();fixture_git(&exe,p,&["add","file.txt"]);
+        fixture_git(&exe,p,&["-c","core.logAllRefUpdates=false","-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","base"]);
+        std::fs::write(p.join("file.txt"),b"staged\n").unwrap();fixture_git(&exe,p,&["add","file.txt"]);
+        std::fs::write(p.join("file.txt"),b"live\n").unwrap();std::fs::write(p.join("loose.txt"),b"untouched\n").unwrap();
+        let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(_)));
+        let Reply::Repository(repo)=c.open(p,true)else{panic!("ordinary Open")};let before=snapshot(p);
+        let backup=private_dir();let file=backup.path().canonicalize().unwrap().join("proof.gda");
+        let Reply::ResetRehearsal(v)=c.call(Action::ResetRehearsal(ResetRehearsalQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),..Default::default()}))else{panic!("actual backup plan")};
+        let Reply::DurableBackupExport(b)=c.call(Action::DurableBackupExport(DurableBackupExportQuery{tree_id:repo.tree_id.clone(),head_oid:repo.head_oid.clone(),target_oid:repo.head_oid.clone(),expected_lease:v.lease,destination_path:file.to_str().unwrap().into(),explicitly_selected:true}))else{panic!("actual GDA export")};
+        assert!(b.raw_index_verified&&b.logical_restore_verified&&b.source_match_at_readback);let gda=std::fs::read(&file).unwrap();
+        let request=|vault:&Path|OrdinaryBranchPrepare{tree_id:repo.tree_id.clone(),name:"release-1".into(),target_oid:repo.head_oid.clone(),backup_path:file.to_str().unwrap().into(),manifest_digest:b.manifest_digest.clone(),archive_sha256:b.archive_sha256.clone(),vault_path:vault.canonicalize().unwrap().to_str().unwrap().into(),explicit_backup_and_vault:true,create_only:true};
+        let v=private_dir();let q=request(v.path());
+        assert!(matches!(c.call(Action::OrdinaryLightweightTagPrepare(OrdinaryBranchPrepare{explicit_backup_and_vault:false,..q.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::OrdinaryLightweightTagPrepare(OrdinaryBranchPrepare{name:"bad/name".into(),..q.clone()})),Reply::Failure(_)));
+        let reply=c.call(Action::OrdinaryLightweightTagPrepare(q));
+        if !pinned{assert!(matches!(reply,Reply::Failure(_)));assert_unchanged(&before,p);continue;}
+        let Reply::OrdinaryLightweightTagPrepare(plan)=reply else{panic!("actual tag plan {reply:?}")};
+        assert!(plan.independent_restore_verified&&plan.source_match_verified);assert_unchanged(&before,p);
+        let declined=confirm(&plan);assert!(matches!(c.call(Action::OrdinaryLightweightTagConfirm(OrdinaryBranchConfirm{explicitly_confirmed:false,..declined.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::OrdinaryLightweightTagConfirm(declined)),Reply::Failure(_)));assert_unchanged(&before,p);
+        let v=private_dir();let Reply::OrdinaryLightweightTagPrepare(plan)=c.call(Action::OrdinaryLightweightTagPrepare(request(v.path())))else{panic!("fresh tag")};
+        let cross=confirm(&plan);assert!(matches!(c.call(Action::OrdinaryBranchConfirm(cross.clone())),Reply::Failure(_)));
+        assert!(matches!(c.call(Action::OrdinaryLightweightTagConfirm(cross)),Reply::Failure(_)));assert_unchanged(&before,p);
+        let v=private_dir();let Reply::OrdinaryLightweightTagPrepare(plan)=c.call(Action::OrdinaryLightweightTagPrepare(request(v.path())))else{panic!("fresh tag for lock check")};
+        let lock=p.join(".git/refs/tags/release-1.lock");std::fs::write(&lock,b"foreign lock").unwrap();let locked=snapshot(p);
+        assert!(matches!(c.call(Action::OrdinaryLightweightTagConfirm(confirm(&plan))),Reply::Failure(_)));assert_unchanged(&locked,p);
+        std::fs::remove_file(&lock).unwrap();assert_unchanged(&before,p);
+        let v=private_dir();let Reply::OrdinaryLightweightTagPrepare(plan)=c.call(Action::OrdinaryLightweightTagPrepare(request(v.path())))else{panic!("fresh tag for external winner")};
+        // Deliberate independent fixture writer, not the app. A differing
+        // blob-valued tag must survive the stale confirmation exactly.
+        let foreign=String::from_utf8(fixture_git(&exe,p,&["rev-parse","HEAD:file.txt"])).unwrap().trim().to_owned();
+        assert_ne!(foreign,repo.head_oid);fixture_git(&exe,p,&["update-ref","refs/tags/release-1",&foreign]);
+        let won=snapshot(p);assert!(matches!(c.call(Action::OrdinaryLightweightTagConfirm(confirm(&plan))),Reply::Failure(_)));assert_unchanged(&won,p);
+        fixture_git(&exe,p,&["update-ref","-d","refs/tags/release-1",&foreign]);assert_unchanged(&before,p);
+        let v=private_dir();let Reply::OrdinaryLightweightTagPrepare(plan)=c.call(Action::OrdinaryLightweightTagPrepare(request(v.path())))else{panic!("fresh tag after lock and winner")};
+        let confirmed=confirm(&plan);let Reply::OrdinaryLightweightTagConfirm(done)=c.call(Action::OrdinaryLightweightTagConfirm(confirmed.clone()))else{panic!("actual tag result")};
+        assert_eq!(done.state,"completed");assert!(done.confirmed_created&&done.index_head_worktree_unchanged);
+        assert_eq!(done.verified_ref,"refs/tags/release-1");assert_eq!(done.verified_oid,repo.head_oid);
+        let mut after=snapshot(p);assert_eq!(after.remove(Path::new(".git/refs/tags/release-1")),Some(Some(format!("{}\n",repo.head_oid).into_bytes())));assert_eq!(after,before);
+        assert_eq!(fixture_git(&exe,p,&["cat-file","-t","refs/tags/release-1"]),b"commit\n");
+        assert_eq!(fixture_git(&exe,p,&["rev-parse","refs/tags/release-1"]),format!("{}\n",repo.head_oid).as_bytes());
+        c.close_cleanly();
+        let db=rusqlite::Connection::open_with_flags(v.path().join("tasks.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (state,count):(String,i64)=db.query_row("SELECT state,(SELECT COUNT(*) FROM task) FROM task WHERE id=?1",[done.task_id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(state,"completed");assert_eq!(count,1);drop(db);
+        let mut c=Client::new();assert!(matches!(c.call(Action::Hello(Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(_)));
+        let Reply::Repository(_)=c.open(p,true)else{panic!("reopen")};let published=snapshot(p);
+        assert!(matches!(c.call(Action::OrdinaryLightweightTagConfirm(confirmed)),Reply::Failure(_)));
+        let another=private_dir();assert!(matches!(c.call(Action::OrdinaryLightweightTagPrepare(request(another.path()))),Reply::Failure(_)));
+        assert_unchanged(&published,p);assert_eq!(std::fs::read(&file).unwrap(),gda);
+    }
+}

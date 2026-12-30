@@ -1,4 +1,8 @@
 #include <algorithm>
+#include <array>
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
 #include <QCryptographicHash>
 #include <QRegularExpression>
 #include <QDateTime>
@@ -1293,6 +1297,58 @@ private slots:
         QCOMPARE(read(".git/config"),before);QVERIFY(!QFileInfo::exists(QDir(root_).filePath("forbidden-config-ran")));
     }
 
+    void configDraftLocalRemovalShowsOnlyObservedScopeAndRechecks(){
+        QVERIFY(git({"config","--local","--add","pull.rebase","false"}));
+        const auto first=read(".git/config"),head=read(".git/HEAD"),index=read(".git/index"),work=read("focus.txt");
+        MainWindow window;window.show();window.activateWindow();window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
+        QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
+        int phase=0,expected=1;bool form=false,result=false,captured=false,canceled=false;MaintenanceCaptureDriver guard;QTimer timer;timer.setInterval(20);
+        connect(&timer,&QTimer::timeout,&window,[&]{
+            auto *d=guard.next(window,phase);if(!d)return;
+            auto fail=[&](const QString &why){guard.fail(window,phase,why);};
+            auto *table=d->findChild<QTableWidget*>("configDraftScopes");
+            auto *save=d->findChild<QPushButton*>("draftConfigSaveBlocked");
+            auto unknown=[&]{if(!table||table->rowCount()!=4||table->columnCount()!=3)return false;
+                for(int row=1;row<4;++row)if(!table->item(row,1)||!table->item(row,2)||table->item(row,1)->text()!=QStringLiteral("未知（未读取）")||!table->item(row,2)->text().contains(QStringLiteral("不推断")))return false;
+                return true;};
+            if(!save||save->isEnabled()||!unknown()){fail("scope table or blocked save missing");return;}
+            if((phase==0||phase==2)&&d->objectName()=="configDraftEditor"){
+                auto *key=d->findChild<QComboBox*>("draftConfigTarget");auto *value=d->findChild<QLineEdit*>("draftConfigValue");
+                auto *remove=d->findChild<QCheckBox*>("draftConfigRemove"),*local=d->findChild<QCheckBox*>("draftConfigLocalOnly");
+                auto *review=d->findChild<QPushButton*>("draftConfigReview");auto *cancel=d->findChild<QPushButton*>("draftConfigCancel");
+                auto *hint=d->findChild<QLabel*>("draftConfigHint"),*args=d->findChild<QLabel*>("draftConfigActionPreview");
+                if(!key||!value||!remove||!local||!review||!cancel||!hint||!args||!local->isChecked()||local->isEnabled()||key->currentData().toInt()!=gitdock::v1::CONFIG_DRAFT_PULL_REBASE||!value->text().isEmpty()||review->isEnabled()||remove->isChecked()){fail("initial exact local draft controls");return;}
+                value->setText("false");remove->setChecked(true);
+                form=!value->isEnabled()&&review->isEnabled()&&hint->text().contains(QStringLiteral("继承值及全局来源仍未知"))&&args->text().contains(QStringLiteral("移除"));
+                if(!form){fail("remove is not mutually exclusive");return;}
+                if(phase==2){canceled=true;++phase;if(!postModal(cancel,"click"))fail("could not queue cancel");return;}
+                ++phase;if(!postModal(review,"click"))fail("could not queue review");return;
+            }
+            if(phase==1&&d->objectName()=="configDraftResult"){
+                const auto local=table->item(0,1)->text(),projection=table->item(0,2)->text();QString report;for(auto *l:d->findChildren<QLabel*>())report+=l->text();
+                result=local.contains(QStringLiteral("%1 条").arg(expected))&&projection.contains(QStringLiteral("%1 → 0 条").arg(expected))&&report.contains(QStringLiteral("实际继承值及来源未读取"))&&!report.contains(QStringLiteral("false"));
+                if(!result){fail("actual direct count or unknown inheritance mismatch");return;}
+                if(expected==1)captured=captureCommonFixture(d,"GD-014-local-remove-preview");
+                auto *close=d->findChild<QPushButton*>("draftConfigResultClose");if(!close){fail("result close missing");return;}
+                ++phase;if(!postModal(close,"click"))fail("could not queue result close");return;
+            }
+            fail("unexpected configuration dialog");
+        });
+        guard.begin();timer.start();QVERIFY(postModal(window.configDraft_,"click"));
+        QTRY_VERIFY2_WITH_TIMEOUT(!guard.problem.isEmpty()||(phase==2&&!window.active_),qPrintable(fixtureModalState(window,phase)),30000);
+        timer.stop();QVERIFY2(guard.problem.isEmpty(),qPrintable(guard.problem));QVERIFY(form&&result&&captured);QCOMPARE(read(".git/config"),first);
+        // A separate fixture actor adds another direct record. A fresh review
+        // must reflect the new actual count, not a cached projection; no app write.
+        QVERIFY(git({"config","--local","--add","pull.rebase","true"}));const auto changed=read(".git/config");QVERIFY(changed!=first);
+        expected=2;phase=0;form=result=false;guard.begin();timer.start();QVERIFY(postModal(window.configDraft_,"click"));
+        QTRY_VERIFY2_WITH_TIMEOUT(!guard.problem.isEmpty()||(phase==2&&!window.active_),qPrintable(fixtureModalState(window,phase)),30000);
+        timer.stop();QVERIFY2(guard.problem.isEmpty(),qPrintable(guard.problem));QVERIFY(form&&result);QCOMPARE(read(".git/config"),changed);
+        const auto requests=window.id_;guard.begin();timer.start();QVERIFY(postModal(window.configDraft_,"click"));
+        QTRY_VERIFY2_WITH_TIMEOUT(!guard.problem.isEmpty()||(phase==3&&!window.active_),qPrintable(fixtureModalState(window,phase)),15000);
+        timer.stop();QVERIFY2(guard.problem.isEmpty(),qPrintable(guard.problem));QVERIFY(canceled);QCOMPARE(window.id_,requests);
+        QCOMPARE(read(".git/config"),changed);QCOMPARE(read(".git/HEAD"),head);QCOMPARE(read(".git/index"),index);QCOMPARE(read("focus.txt"),work);
+    }
+
     void maintenanceRegistrationActualReadOnlyPlanAndCancel(){
         QVERIFY(git({"config","--add","maintenance.repo","unselected-private-value"}));
         MainWindow window;window.show();window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
@@ -1632,6 +1688,69 @@ private slots:
         QVERIFY(window.hasRepo_);QVERIFY(!window.recoveryAutoPending_);
         QCOMPARE(window.pages_->currentWidget(),window.recoveryPage_);QVERIFY(window.recoveryObserved_->text().contains("rebase"));
         QCOMPARE(read(".git/index"),before);QCOMPARE(read(".git/HEAD"),head);QCOMPARE(read("focus.txt"),work);
+    }
+
+    void pinnedOwnedFlow02LostReceipt_data(){
+        QTest::addColumn<QString>("format");QTest::newRow("sha1")<<QStringLiteral("sha1");QTest::newRow("sha256")<<QStringLiteral("sha256");
+    }
+    void pinnedOwnedFlow02LostReceipt(){
+#if !defined(Q_OS_LINUX)
+        QSKIP("strict generated local receiver profile requires Linux");
+#else
+        if(!qEnvironmentVariableIsSet("GITDOCK_REQUIRE_PINNED_OWNED_TEST"))QSKIP("isolated build-pinned native fixture only");
+        QFETCH(QString,format);MainWindow w;w.show();w.gitPath_=git_;
+        auto *entry=w.findChild<QPushButton*>("ownedRemoteEntry");auto *auditEntry=w.findChild<QPushButton*>("taskAuditButton");auto *upstreamEntry=w.findChild<QPushButton*>("ownedUpstreamEntry");QVERIFY(entry&&auditEntry&&upstreamEntry);
+        QString workspace,plan,candidate,generated,source,receiver;struct Cleanup{QString &id;~Cleanup(){if(!QRegularExpression("^[A-Za-z0-9]{16}$").match(id).hasMatch())return;QDir d(QDir("/tmp").filePath("gitdock-owned-remote-"+id));if(d.exists("enrollment")&&QFileInfo(d.path()).isDir()&&!QFileInfo(d.path()).isSymLink())d.removeRecursively();}} cleanup{workspace};
+        auto bytes=[](const QString &p){QFile f(p);return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray{};};
+        auto seal=[&](const QString &base){QMap<QString,QByteArray> out;QDirIterator it(base,QDir::Files|QDir::Hidden|QDir::System,QDirIterator::Subdirectories);while(it.hasNext()){const auto p=it.next();QFile f(p);if(QFileInfo(p).isSymLink()||!f.open(QIODevice::ReadOnly)){out.clear();return out;}out.insert(QDir(base).relativeFilePath(p),f.readAll());}return out;};
+        auto ref=[&]{return QDir(receiver).filePath("refs/heads/main");};
+        auto refId=[&]{struct stat m{};if(::lstat(QFile::encodeName(ref()).constData(),&m)!=0||!S_ISREG(m.st_mode))return std::array<quint64,4>{};return std::array<quint64,4>{quint64(m.st_dev),quint64(m.st_ino),quint64(m.st_mtim.tv_sec),quint64(m.st_mtim.tv_nsec)};};
+        auto post=[](QAbstractButton *b){if(b)QMetaObject::invokeMethod(b,"click",Qt::QueuedConnection);};
+        auto nativeSource=[&](const QStringList &args){QProcess p;auto env=QProcessEnvironment::systemEnvironment();for(const auto &n:env.keys())if(n.startsWith("GIT_",Qt::CaseInsensitive))env.remove(n);env.insert("GIT_CONFIG_NOSYSTEM","1");env.insert("GIT_CONFIG_GLOBAL",temp_.filePath("empty-global"));env.insert("GIT_OPTIONAL_LOCKS","0");p.setProcessEnvironment(env);p.setWorkingDirectory(source);p.start(git_,QStringList{"-c","maintenance.auto=false","-c","gc.auto=0"}+args);if(!p.waitForFinished(15000)||p.exitCode()!=0)return QByteArray{};return p.readAllStandardOutput();};
+        QMap<QString,QByteArray> sourceBefore,receiverAfter;std::array<quint64,4> receiverIdentity{};QPointer<CoreClient> sender;QPointer<QDialog> sendingDialog;
+        int phase=0;bool ok=true,cut=false;QTimer driver;driver.setInterval(10);QElapsedTimer elapsed;elapsed.start();
+        connect(&driver,&QTimer::timeout,&w,[&]{auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;if(elapsed.elapsed()>150000){ok=false;d->reject();return;}
+            if(phase==0){auto *formatBox=d->findChild<QComboBox*>("ownedRemoteFormat");auto *approve=d->findChild<QCheckBox*>("ownedRemoteCreate");auto *go=d->findChild<QPushButton*>("ownedRemotePrepare");if(formatBox&&approve&&go){ok &= !approve->isChecked()&&!go->isEnabled();formatBox->setCurrentText(format);approve->setChecked(true);ok &= go->isEnabled();phase=1;post(go);return;}}
+            if(phase==1){if(auto *m=qobject_cast<QMessageBox*>(d);m&&m->button(QMessageBox::Yes)){ok &= m->defaultButton()==m->button(QMessageBox::No);phase=2;post(m->button(QMessageBox::Yes));return;}}
+            if(phase==2){auto *ws=d->findChild<QLineEdit*>("ownedRemoteWorkspace");auto *id=d->findChild<QLineEdit*>("ownedRemotePlanId");auto *review=d->findChild<QLabel*>("ownedRemoteReview");auto *consent=d->findChild<QCheckBox*>("ownedRemoteConsent");auto *go=d->findChild<QPushButton*>("ownedRemoteConfirm");if(ws&&id&&review&&consent&&go&&!ws->text().isEmpty()){
+                workspace=ws->text();plan=id->text();if(!QRegularExpression("^[A-Za-z0-9]{16}$").match(workspace).hasMatch()||!QRegularExpression("^[a-f0-9]{64}$").match(plan).hasMatch()){ok=false;d->reject();return;}generated=QDir("/tmp").filePath("gitdock-owned-remote-"+workspace);source=QDir(generated).filePath("source");receiver=QDir(generated).filePath("receiver.git");
+                sourceBefore=seal(source);candidate=QString::fromLatin1(sourceBefore.value(".git/refs/heads/main").trimmed());sender=d->findChild<CoreClient*>();sendingDialog=d;ok &= sender&&sender->ready()&&!sourceBefore.isEmpty()&&candidate.size()==(format=="sha1"?40:64)&&review->text().contains(candidate)&&review->text().contains(QStringLiteral("独立接收与对象完整性核验通过"))&&!QFileInfo::exists(ref())&&!sourceBefore.contains(".git/refs/remotes/owned/main")&&!sourceBefore.value("loose.txt").isEmpty()&&!consent->isChecked()&&!go->isEnabled();
+                if(ok)ok &= captureCommonFixture(d,"GD-224-generated-local-first-publish-review");consent->setChecked(true);ok &= go->isEnabled();phase=3;post(go);return;}}
+            if(phase==3){if(auto *m=qobject_cast<QMessageBox*>(d);m&&m->button(QMessageBox::Yes)){
+                // Inject receipt loss only in this test's disposable dialog:
+                // no response may reach its handler after the one approved
+                // confirmation, but its real core and native CAS still run.
+                if(!sender||!sendingDialog||!QObject::disconnect(sender.data(),&CoreClient::response,sendingDialog.data(),nullptr)){ok=false;m->reject();return;}ok &= m->defaultButton()==m->button(QMessageBox::No);phase=4;post(m->button(QMessageBox::Yes));return;}}
+            if(phase==4&&bytes(ref()).trimmed()==candidate.toLatin1()){
+                if(!sender){ok=false;d->reject();return;}cut=true;phase=5;sender->process_.kill();return;
+            }
+            if(phase==5){auto *status=d->findChild<QLabel*>("ownedRemoteStatus");auto *go=d->findChild<QPushButton*>("ownedRemoteConfirm");if(status&&go&&status->text().contains(QStringLiteral("不自动重放"))&&!sender->ready()){
+                receiverAfter=seal(receiver);receiverIdentity=refId();ok &= cut&&!receiverAfter.isEmpty()&&receiverIdentity[1]!=0&&!go->isEnabled()&&seal(source)==sourceBefore&&bytes(ref()).trimmed()==candidate.toLatin1();
+                if(ok)ok &= captureCommonFixture(d,"GD-226-actual-lost-receipt");phase=6;d->reject();return;}}
+        });driver.start();entry->click();driver.stop();QCOMPARE(phase,6);QVERIFY(ok&&cut);QCOMPARE(seal(source),sourceBefore);QCOMPARE(seal(receiver),receiverAfter);QVERIFY(refId()==receiverIdentity);
+        auto selectedRecord=[&]{TaskAudit::OwnedRemoteRecord selected;for(const auto &r:w.core_.taskAudit().ownedRemoteRecords())if(r.workspace==workspace&&r.plan==plan)selected=r;return selected;};
+        {auto r=selectedRecord();QCOMPARE(r.candidate,candidate);QVERIFY(!r.verified&&r.task==0);}
+        // Start from the actual UI's retained unresolved task, not a second
+        // send button or a fabricated status/receiver response.
+        phase=10;elapsed.restart();QTimer recovery;recovery.setInterval(10);connect(&recovery,&QTimer::timeout,&w,[&]{auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;if(elapsed.elapsed()>150000){ok=false;d->reject();return;}
+            if(phase==10){if(auto *go=d->findChild<QPushButton*>("ownedRemoteAuditEntry")){phase=11;post(go);return;}}
+            if(phase==11){auto *table=d->findChild<QTableWidget*>("ownedRemoteAuditTable");auto *detail=d->findChild<QLabel*>("ownedRemoteAuditDetail");auto *go=d->findChild<QPushButton*>("ownedRemoteAuditRecheck");if(table&&detail&&go){int row=-1;for(int i=0;i<table->rowCount();++i)if(table->item(i,0)&&table->item(i,0)->text()==workspace){if(row!=-1){ok=false;d->reject();return;}row=i;}if(row<0){ok=false;d->reject();return;}table->selectRow(row);ok &= go->isEnabled()&&table->item(row,1)->text().contains(QStringLiteral("未返回回执"))&&detail->text().contains(candidate)&&detail->text().contains(plan)&&detail->text().contains(QStringLiteral("确认结果未知"));if(ok)ok &= captureCommonFixture(d,"GD-231-actual-unreceived-task-record");phase=12;post(go);return;}}
+            if(phase==12){auto *ws=d->findChild<QLineEdit*>("ownedRemoteWorkspace");auto *id=d->findChild<QLineEdit*>("ownedRemotePlanId");auto *go=d->findChild<QPushButton*>("ownedRemoteResultQuery");auto *send=d->findChild<QPushButton*>("ownedRemoteConfirm");if(ws&&id&&go&&send){ok &= ws->text()==workspace&&id->text()==plan&&go->isEnabled()&&!send->isVisible()&&!send->isEnabled();phase=13;post(go);return;}}
+            if(phase==13||phase==14){if(auto *m=qobject_cast<QMessageBox*>(d);m&&m->button(QMessageBox::Yes)){ok &= m->defaultButton()==m->button(QMessageBox::No);++phase;post(m->button(QMessageBox::Yes));return;}}
+            if(phase==15){auto *status=d->findChild<QLabel*>("ownedRemoteStatus");auto *go=d->findChild<QPushButton*>("ownedRemoteRecover");if(status&&go&&status->text().contains(QStringLiteral("目标实际指向期望提交"))){ok &= status->text().count(candidate)>=2&&status->text().contains(QStringLiteral("未联网、未写入远端、未重放"))&&go->isEnabled()&&seal(receiver)==receiverAfter&&refId()==receiverIdentity&&seal(source)==sourceBefore;if(ok)ok &= captureCommonFixture(d,"GD-226-actual-matched-readback");phase=16;post(go);return;}}
+            if(phase==16){auto *status=d->findChild<QLabel*>("ownedRemoteStatus");if(status&&status->text().contains(QStringLiteral("实际生成裸库对象与目标引用已核验"))){ok &= status->text().contains(candidate)&&status->text().contains(QStringLiteral("未设置上游"))&&seal(receiver)==receiverAfter&&refId()==receiverIdentity&&seal(source)==sourceBefore;phase=17;d->reject();return;}}
+            if(phase==17&&d->findChild<QPushButton*>("ownedRemoteAuditEntry")){phase=18;d->reject();return;}
+        });recovery.start();auditEntry->click();recovery.stop();QCOMPARE(phase,18);QVERIFY(ok);{auto r=selectedRecord();QVERIFY(r.verified&&r.task>0);QCOMPARE(r.observed,candidate);}
+        // Separate actual generated-source configuration transaction: the
+        // remote is already verified, never re-send it. This is deliberately
+        // not a general production network or arbitrary repository profile.
+        phase=20;elapsed.restart();QTimer upstream;upstream.setInterval(10);connect(&upstream,&QTimer::timeout,&w,[&]{auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;if(elapsed.elapsed()>150000){ok=false;d->reject();return;}
+            if(phase==20){auto *ws=d->findChild<QLineEdit*>("ownedUpstreamWorkspace");auto *id=d->findChild<QLineEdit*>("ownedUpstreamRemoteId");auto *check=d->findChild<QCheckBox*>("ownedUpstreamReviewConsent");auto *go=d->findChild<QPushButton*>("ownedUpstreamPrepare");if(ws&&id&&check&&go){ok &= !check->isChecked()&&!go->isEnabled();ws->setText(workspace);id->setText(plan);check->setChecked(true);ok &= go->isEnabled();phase=21;post(go);return;}}
+            if(phase==21||phase==23){if(auto *m=qobject_cast<QMessageBox*>(d);m&&m->button(QMessageBox::Yes)){ok &= m->defaultButton()==m->button(QMessageBox::No);++phase;post(m->button(QMessageBox::Yes));return;}}
+            if(phase==22){auto *id=d->findChild<QLineEdit*>("ownedUpstreamPlanId");auto *review=d->findChild<QLabel*>("ownedUpstreamReview");auto *check=d->findChild<QCheckBox*>("ownedUpstreamConsent");auto *go=d->findChild<QPushButton*>("ownedUpstreamConfirm");if(id&&review&&check&&go&&!id->text().isEmpty()){ok &= review->text().contains(candidate)&&review->text().contains("refs/remotes/owned/main")&&review->text().contains(QStringLiteral("已持久保存确切旧配置"))&&!check->isChecked()&&!go->isEnabled()&&seal(source)==sourceBefore&&seal(receiver)==receiverAfter&&refId()==receiverIdentity;if(ok)ok &= captureCommonFixture(d,"GD-227-actual-separate-upstream-plan");check->setChecked(true);ok &= go->isEnabled();phase=23;post(go);return;}}
+            if(phase==24){auto *status=d->findChild<QLabel*>("ownedUpstreamStatus");if(status&&status->text().contains(QStringLiteral("已实际核验本地上游绑定"))){auto current=seal(source);auto previous=sourceBefore;const auto tracking=current.take(".git/refs/remotes/owned/main");const auto newConfig=current.take(".git/config");const auto oldConfig=previous.take(".git/config");ok &= status->text().contains(QStringLiteral("领先 0 / 落后 0"))&&tracking.trimmed()==candidate.toLatin1()&&newConfig!=oldConfig&&current==previous&&seal(receiver)==receiverAfter&&refId()==receiverIdentity&&nativeSource({"rev-parse","--symbolic-full-name","@{u}"})==QByteArray("refs/remotes/owned/main\n")&&nativeSource({"rev-list","--left-right","--count","HEAD...@{u}"})==QByteArray("0\t0\n");if(ok)ok &= captureCommonFixture(d,"GD-228-actual-verified-zero-divergence");phase=25;d->reject();return;}}
+        });upstream.start();upstreamEntry->click();upstream.stop();QCOMPARE(phase,25);QVERIFY(ok);QVERIFY(refId()==receiverIdentity);QCOMPARE(seal(receiver),receiverAfter);QCOMPARE(bytes(QDir(source).filePath("loose.txt")),sourceBefore.value("loose.txt"));QCOMPARE(bytes(QDir(source).filePath(".git/index")),sourceBefore.value(".git/index"));QCOMPARE(bytes(QDir(source).filePath(".git/refs/heads/main")),sourceBefore.value(".git/refs/heads/main"));QVERIFY(selectedRecord().verified);
+#endif
     }
 
     void ownedRemoteDialogGatesTransferAndAllowsOnlyRestartReadback(){
@@ -2666,7 +2785,13 @@ private slots:
         MainWindow window;window.show();window.activateWindow();window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
         QTRY_VERIFY_WITH_TIMEOUT(window.hasRepo_&&!window.active_,30000);
         const auto before=read(".git/index"),work=read("focus.txt"),ref=read(".git/refs/heads/main"),staticRefs=read(".git/info/refs"),staticPacks=read(".git/objects/info/packs");
-        bool staticOk=false,capOk=false,archiveFallback=false;const uint port=29418;gitdock::v1::StorageCapability observed;gitdock::v1::StorageStaticInfo staticInfo;connect(&window.core_,&CoreClient::response,&window,[&](const gitdock::v1::Response &r){if(r.has_storage_capability())observed=r.storage_capability();if(r.has_storage_static_info())staticInfo=r.storage_static_info();});int stage=0;MaintenanceCaptureDriver guard;QTimer timer;timer.setInterval(10);
+        bool staticOk=false,capOk=false,archiveFallback=false;const uint port=29418;gitdock::v1::StorageCapability observed;gitdock::v1::StorageStaticInfo staticInfo;
+        // A passive receipt observer must run before the unchanged production
+        // slot enters its nested modal loop; otherwise its direct signal slot
+        // cannot run until the assertions have already closed that modal.
+        QVERIFY(disconnect(&window.core_,&CoreClient::response,&window,&MainWindow::result));
+        connect(&window.core_,&CoreClient::response,&window,[&](const gitdock::v1::Response &r){if(r.has_storage_capability())observed=r.storage_capability();if(r.has_storage_static_info())staticInfo=r.storage_static_info();});
+        connect(&window.core_,&CoreClient::response,&window,&MainWindow::result);int stage=0;MaintenanceCaptureDriver guard;QTimer timer;timer.setInterval(10);
         connect(&timer,&QTimer::timeout,&window,[&]{auto *d=guard.next(window,stage);if(!d)return;
             if(auto *input=qobject_cast<QInputDialog*>(d)){
                 if(input->inputMode()==QInputDialog::IntInput){if(stage!=1){guard.fail(window,stage,"unexpected listener selector");return;}input->setIntValue(int(port));guard.post(window,stage,input,"accept");return;}
@@ -2701,6 +2826,46 @@ private slots:
         QCOMPARE(read(".git/index"),before);QCOMPARE(read("focus.txt"),work);QCOMPARE(read(".git/refs/heads/main"),ref);
         QCOMPARE(read(".git/info/refs"),staticRefs);QCOMPARE(read(".git/objects/info/packs"),staticPacks);
     }
+
+
+#if defined(Q_OS_LINUX)
+    void storageStaticExplicitLocalZipReadback(){
+        QVERIFY(git({"repack","-a"}));QVERIFY(git({"branch","side"}));QVERIFY(git({"tag","-a","fixture-tag","-m","fixture"}));
+        const auto index=read(".git/index"),live=read("focus.txt"),head=read(".git/HEAD"),ref=read(".git/refs/heads/main"),refs=read(".git/info/refs"),packs=read(".git/objects/info/packs");
+        QTemporaryDir output;QVERIFY(output.isValid());QVERIFY(QFile::setPermissions(output.path(),QFile::ReadOwner|QFile::WriteOwner|QFile::ExeOwner));
+        const auto target=QDir(output.path()).filePath("gitdock-static-metadata.zip");
+        MainWindow w;w.show();w.activateWindow();w.gitPath_=git_;w.pendingOpen_=root_;w.core_.start();QTRY_VERIFY_WITH_TIMEOUT(w.hasRepo_&&!w.active_,30000);
+        gitdock::v1::StorageStaticInfo plan;gitdock::v1::StorageStaticExportResult result;QVERIFY(disconnect(&w.core_,&CoreClient::response,&w,&MainWindow::result));
+        connect(&w.core_,&CoreClient::response,&w,[&](const gitdock::v1::Response &r){if(r.has_storage_static_info())plan=r.storage_static_info();if(r.has_storage_static_export())result=r.storage_static_export();});connect(&w.core_,&CoreClient::response,&w,&MainWindow::result);
+        int phase=0;QString problem;QPointer<QDialog> preview;FixtureFileChooser chooser;QElapsedTimer deadline;deadline.start();QTimer timer;timer.setInterval(10);
+        auto fail=[&](const QString &why){if(problem.isEmpty())problem=why+"; "+fixtureModalState(w,phase);unwindFixtureModals();};
+        auto hash=[](const QByteArray &data){return QString::fromLatin1(QCryptographicHash::hash(data,QCryptographicHash::Sha256).toHex());};
+        connect(&timer,&QTimer::timeout,&w,[&]{
+            if(problem.isEmpty()&&deadline.elapsed()>25000)fail("static output watchdog");if(!problem.isEmpty()){unwindFixtureModals();return;}
+            auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
+            if(phase==1){if(auto *f=qobject_cast<QFileDialog*>(d)){if(!chooser.drive(f,output.path(),true,&w,[&]{phase=2;},[&]{fail("selected directory changed on accept");}))fail("actual directory chooser mismatch");}return;}
+            if(phase==0){auto *choose=d->findChild<QPushButton*>("storageStaticExportChoose");auto *confirm=d->findChild<QPushButton*>("storageStaticExportConfirm");auto *consent=d->findChild<QCheckBox*>("storageStaticExportConsent");
+                if(!choose||!choose->isEnabled()||!confirm||confirm->isEnabled()||!consent||consent->isChecked()||!plan.verified()||plan.export_plan_id().size()!=32||QFileInfo::exists(target)){fail("actual static plan/explicit consent absent");return;}
+                preview=d;phase=1;if(!postModal(choose,"click"))fail("cannot queue real directory chooser");return;}
+            if(phase==2){if(d!=preview)return;auto *dir=d->findChild<QLineEdit*>("storageStaticExportDirectory");auto *id=d->findChild<QLineEdit*>("storageStaticExportName");auto *consent=d->findChild<QCheckBox*>("storageStaticExportConsent");auto *confirm=d->findChild<QPushButton*>("storageStaticExportConfirm");
+                if(!dir||dir->text()!=QFileInfo(output.path()).canonicalFilePath()||!id||id->text()!="metadata"||!consent||consent->isChecked()||!confirm||confirm->isEnabled()||QFileInfo::exists(target)){fail("real directory and new-only consent mismatch");return;}
+                consent->setChecked(true);if(!confirm->isEnabled()){fail("actual consent did not enable publication");return;}phase=3;if(!postModal(confirm,"click"))fail("could not queue explicit ZIP confirmation");return;}
+            if(phase==3){auto *status=d->findChild<QLabel*>("storageStaticExportResult");QFile file(target);if(!status||!status->text().contains(QStringLiteral("独立读回核验"))||!file.open(QIODevice::ReadOnly)){fail("actual local receipt/file absent");return;}
+                const auto bytes=file.readAll();if(!result.destination_created()||!result.published_verified()||!result.source_snapshot_rechecked()||result.export_plan_id()!=plan.export_plan_id()||quint64(bytes.size())!=result.zip_bytes()||result.zip_bytes()!=plan.export_zip_bytes()||hash(bytes)!=QString::fromStdString(result.zip_sha256())||result.zip_sha256()!=plan.export_zip_sha256()){fail("actual ZIP receipt/digest mismatch");return;}
+                // Independent bounded local-header parsing: exact two names,
+                // raw bytes and lengths equal the earlier native file digests.
+                qsizetype at=0;auto u16=[&](qsizetype p){return quint16(uchar(bytes[p]))|(quint16(uchar(bytes[p+1]))<<8);};auto u32=[&](qsizetype p){return quint32(u16(p))|(quint32(u16(p+2))<<16);};
+                const QList<QByteArray> names={"info/refs","objects/info/packs"};const QStringList digests={QString::fromStdString(plan.info_refs_sha256()),QString::fromStdString(plan.info_packs_sha256())};const QList<quint64> sizes={plan.info_refs_bytes(),plan.info_packs_bytes()};
+                for(int i=0;i<2;++i){if(at<0||at+30>bytes.size()||bytes.mid(at,4)!=QByteArray("PK\x03\x04",4)||u16(at+6)!=0||u16(at+8)!=0||u16(at+28)!=0){fail("actual ZIP local header invalid");return;}
+                    const auto n=u16(at+26);const auto count=u32(at+22);if(count!=u32(at+18)||count!=sizes[i]||quint64(at)+30+n+count>quint64(bytes.size())||bytes.mid(at+30,n)!=names[i]||hash(bytes.mid(at+30+n,count))!=digests[i]){fail("actual ZIP member mismatch");return;}at+=30+n+count;}
+                if(bytes.mid(at,4)!=QByteArray("PK\x01\x02",4)){fail("actual ZIP central directory absent");return;}
+                if(!captureCommonFixture(d,"GD-147-local-output-verified")){fail("actual local output capture failed");return;}phase=4;postModal(d,"reject");return;}
+        });timer.start();QVERIFY(postModal(w.storageStatic_,"click"));QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(phase==4&&!w.active_),qPrintable(fixtureModalState(w,phase)),35000);timer.stop();QVERIFY2(problem.isEmpty(),qPrintable(problem));QCOMPARE(phase,4);
+        QCOMPARE(QDir(output.path()).entryList(QDir::Files|QDir::Hidden),QStringList({"gitdock-static-metadata.zip"}));
+        QCOMPARE(read(".git/index"),index);QCOMPARE(read("focus.txt"),live);QCOMPARE(read(".git/HEAD"),head);QCOMPARE(read(".git/refs/heads/main"),ref);QCOMPARE(read(".git/info/refs"),refs);QCOMPARE(read(".git/objects/info/packs"),packs);
+        bool audited=false;for(const auto &record:w.core_.taskAudit().records())if(record.action==gitdock::v1::Request::kStorageStaticExport){QCOMPARE(record.state,int(TaskAudit::Completed));audited=true;}QVERIFY(audited);
+    }
+#endif
 
     void ignoreEditorPrivateTrackedWarningStaleAndExplicitStage(){
         MainWindow window;window.show();window.activateWindow();window.gitPath_=git_;window.pendingOpen_=root_;window.core_.start();
@@ -4606,6 +4771,59 @@ private slots:
         QCOMPARE(w.parents_->count(),2);QCOMPARE(w.files_->rowCount(),1);QCOMPARE(w.files_->item(0,0)->text(),QString("right.txt"));QCOMPARE(w.files_->item(0,3)->text(),QStringLiteral("新增"));
         w.parents_->setFocus();QTest::keyClick(w.parents_,Qt::Key_End);QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&w.files_->rowCount()==1&&w.files_->item(0,0)->text()=="left.txt",30000);QCOMPARE(w.detailOid_,head);QCOMPARE(w.files_->item(0,3)->text(),QStringLiteral("新增"));QVERIFY(w.pages_->currentWidget()==w.historyPage_&&w.files_->isVisible()&&w.parents_->isVisible());QVERIFY(captureCommonFixture(&w,"GD-060"));
     }
+    void commitLineScopeBinaryAndInvalidRangeRealDialogs_data(){QTest::addColumn<QString>("format");QTest::newRow("sha1")<<QStringLiteral("sha1");QTest::newRow("sha256")<<QStringLiteral("sha256");}
+    void commitLineScopeBinaryAndInvalidRangeRealDialogs(){
+        QFETCH(QString,format);
+        const QByteArray binary("a\0b",3),text("first line\nsecond line\n");
+        QVERIFY(write("binary.bin",binary,true));QVERIFY(write("fresh.txt",text,true));
+        QVERIFY(git({"add","--","binary.bin","fresh.txt"}));QVERIFY(git({"commit","-qm","line scope fixture"}));
+        QVERIFY(write("fresh.txt","live unrelated content\n"));const auto before=read(".git/index"),head=read(".git/HEAD"),tip=read(".git/refs/heads/main"),live=read("fresh.txt");
+        auto blob=[&](const QByteArray &bytes){QByteArray raw="blob "+QByteArray::number(bytes.size());raw.append('\0');raw.append(bytes);return QString::fromLatin1(QCryptographicHash::hash(raw,format=="sha256"?QCryptographicHash::Sha256:QCryptographicHash::Sha1).toHex());};
+        MainWindow w;w.show();w.gitPath_=git_;w.pendingOpen_=root_;w.core_.start();QTRY_VERIFY_WITH_TIMEOUT(w.hasRepo_&&!w.active_,30000);
+        w.history_->selectRow(0);QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&!w.detailOid_.isEmpty(),30000);
+        const auto fixed=w.detailOid_;int phase=0,scopeReplies=0,blameReplies=0;QString problem;QPointer<QDialog> acted;QElapsedTimer deadline;QTimer timer;timer.setInterval(10);
+        connect(&w.core_,&CoreClient::response,&w,[&](const gitdock::v1::Response &r){if(r.has_commit_line_scope())++scopeReplies;if(r.has_commit_blame())++blameReplies;});
+        connect(&timer,&QTimer::timeout,&w,[&]{
+            if(problem.isEmpty()&&deadline.elapsed()>30000)problem="line scope watchdog: "+fixtureModalState(w,phase);
+            if(!problem.isEmpty()){unwindFixtureModals();return;}auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d||acted==d)return;acted=d;
+            auto fail=[&](QString why){problem=why+"; "+fixtureModalState(w,phase);unwindFixtureModals();};
+            if(auto *go=d->findChild<QPushButton*>("commitTreeLineScope")){
+                auto *table=d->findChild<QTableWidget*>();if(!table||(phase!=0&&phase!=2)){fail("unexpected actual commit tree");return;}
+                const QString name=phase==0?"binary.bin":"fresh.txt";int row=-1;for(int i=0;i<table->rowCount();++i)if(table->item(i,0)&&table->item(i,0)->text()==name){row=i;break;}
+                if(row<0){fail("actual selected file missing");return;}table->setCurrentCell(row,0);table->selectRow(row);if(!go->isEnabled()){fail("selected file range entry disabled");return;}
+                ++phase;if(!postModal(go,"click"))fail("cannot queue exact selected file range");return;
+            }
+            if(auto *state=d->findChild<QLabel*>("commitLineScopeState")){
+                auto *detail=d->findChild<QLabel*>("commitLineScopeDetail");auto *start=d->findChild<QSpinBox*>("componentBlameStart"),*end=d->findChild<QSpinBox*>("componentBlameEnd");
+                auto *status=d->findChild<QLabel*>("componentBlameRangeStatus");auto *run=d->findChild<QPushButton*>("componentBlameRun"),*previous=d->findChild<QPushButton*>("commitBlamePrevious");
+                if(!detail||!start||!end||!status||!run||!previous||previous->isEnabled()||!detail->text().contains(fixed)){fail("missing actual fixed file scope metadata/gate");return;}
+                if(phase==1){
+                    if(!state->text().contains(QStringLiteral("二进制"))||!detail->text().contains(blob(binary))||!detail->text().contains("binary.bin")||run->isEnabled()||start->isEnabled()||end->isEnabled()||blameReplies){fail("binary file enabled a line query or lost metadata");return;}
+                    phase=2;if(!postModal(d,"reject"))fail("cannot close binary file scope");return;
+                }
+                if(phase==3){
+                    if(!state->text().contains(QStringLiteral("共 2 行"))||!detail->text().contains(blob(text))||!detail->text().contains("fresh.txt")||!run->isEnabled()){fail("actual text line count mismatch");return;}
+                    const auto request=w.id_;end->setValue(3);
+                    if(run->isEnabled()||!status->text().contains(QStringLiteral("1 至 2 行"))||!status->text().contains(QStringLiteral("重新选择"))||w.id_!=request||w.active_||blameReplies){fail("invalid range was not retained and blocked");return;}
+                    end->setValue(2);if(!run->isEnabled()||w.id_!=request||blameReplies){fail("valid reselection did not restore query action");return;}
+                    phase=4;if(!postModal(run,"click"))fail("cannot queue valid selected blame");return;
+                }
+                fail("unexpected file scope phase");return;
+            }
+            if(phase==4&&d->windowTitle()==QStringLiteral("固定提交行归属")){
+                auto *previous=d->findChild<QPushButton*>("commitBlamePrevious");QTableWidget *origins=nullptr,*annotations=nullptr;
+                for(auto *t:d->findChildren<QTableWidget*>()){if(t->columnCount()==6)origins=t;else if(t->columnCount()==3)annotations=t;}
+                if(!previous||!origins||!annotations||origins->rowCount()!=1||origins->item(0,5)->toolTip()!=fixed||annotations->rowCount()!=2||annotations->item(0,1)->text()!="first line"||annotations->item(1,1)->text()!="second line"){fail("actual selected fixed lines/attribution mismatch");return;}
+                origins->setCurrentCell(0,0);origins->selectRow(0);if(previous->isEnabled()){fail("new file without previous path allowed upward navigation");return;}
+                phase=5;if(!postModal(d,"reject"))fail("cannot close actual blame");return;
+            }
+            fail("unexpected line scope dialog");
+        });
+        timer.start();deadline.start();QVERIFY(postModal(w.commitTree_,"click"));QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(phase==2&&!w.active_),qPrintable(fixtureModalState(w,phase)),35000);QVERIFY2(problem.isEmpty(),qPrintable(problem));QCOMPARE(scopeReplies,1);QCOMPARE(blameReplies,0);QCOMPARE(w.detailOid_,fixed);
+        deadline.restart();QVERIFY(postModal(w.commitTree_,"click"));QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(phase==5&&!w.active_),qPrintable(fixtureModalState(w,phase)),35000);timer.stop();QVERIFY2(problem.isEmpty(),qPrintable(problem));QCOMPARE(scopeReplies,2);QCOMPARE(blameReplies,1);QCOMPARE(w.detailOid_,fixed);
+        QCOMPARE(read(".git/index"),before);QCOMPARE(read(".git/HEAD"),head);QCOMPARE(read(".git/refs/heads/main"),tip);QCOMPARE(read("fresh.txt"),live);QCOMPARE(read("binary.bin"),binary);
+    }
+
     void immutableBlameOpensOriginCommit(){
         QVERIFY(write("focus.txt","head\nkeep\nnew\n"));QVERIFY(git({"add","--","focus.txt"}));QVERIFY(git({"commit","-qm","new line"}));
         QVERIFY(write("focus.txt","live only\n"));const auto before=read(".git/index");

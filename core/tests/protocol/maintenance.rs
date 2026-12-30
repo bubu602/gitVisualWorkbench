@@ -435,6 +435,60 @@ fn gd147_private_metadata_matches_independent_native_catalog_both_formats(){
         assert_eq!(v.info_refs_sha256,format!("{:x}",Sha256::digest(&refs_bytes)));
         assert_eq!(v.info_packs_sha256,format!("{:x}",Sha256::digest(&pack_bytes)));
         assert_unchanged(&before,dir);
+        #[cfg(target_os="linux")]{
+            use gitdock_core::pb::StorageStaticExportQuery;
+            use std::os::unix::fs::PermissionsExt;
+            let out=TempDir::new().unwrap();std::fs::set_permissions(out.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+            // An ordinary production runner's private temporary output root
+            // is independent of any checkout. Managed environments with a
+            // synthetic .git ancestor must fail explicitly, never bypass it.
+            let output=out.path().canonicalize().unwrap();let target=output.join("gitdock-static-actual.zip");
+            let make=|p:&gitdock_core::pb::StorageStaticInfo,path:&Path,yes:bool|Action::StorageStaticExport(StorageStaticExportQuery{
+                tree_id:repo.tree_id.clone(),export_plan_id:p.export_plan_id.clone(),destination_path:path.to_str().unwrap().into(),
+                explicitly_publish_local:yes,expected_zip_sha256:p.export_zip_sha256.clone(),expected_zip_bytes:p.export_zip_bytes
+            });
+            assert_eq!(v.export_plan_id.len(),32);assert!(!target.exists());
+            let publication=c.call(make(&v,&target,true));let Reply::StorageStaticExport(receipt)=publication else{
+                let metadata_ancestor=output.ancestors().any(|parent|std::fs::symlink_metadata(parent.join(".git")).is_ok());
+                panic!("actual metadata ZIP publication: {publication:?}; .git ancestor present={metadata_ancestor}; no target created={}",!target.exists())
+            };
+            assert!(receipt.destination_created&&receipt.published_verified&&receipt.source_snapshot_rechecked);
+            let bytes=std::fs::read(&target).unwrap();assert_eq!(receipt.zip_bytes,bytes.len()as u64);
+            assert_eq!(receipt.zip_sha256,format!("{:x}",Sha256::digest(&bytes)));assert_eq!(receipt.zip_sha256,v.export_zip_sha256);
+            let mut off=0usize;
+            for (name,payload) in [("info/refs",&refs_bytes),("objects/info/packs",&pack_bytes)]{
+                assert_eq!(&bytes[off..off+4],b"PK\x03\x04");
+                let len=u16::from_le_bytes(bytes[off+26..off+28].try_into().unwrap())as usize;
+                let size=u32::from_le_bytes(bytes[off+22..off+26].try_into().unwrap())as usize;
+                assert_eq!(size,payload.len());assert_eq!(&bytes[off+30..off+30+len],name.as_bytes());
+                assert_eq!(&bytes[off+30+len..off+30+len+size],payload);off+=30+len+size;
+            }
+            assert_eq!(&bytes[off..off+4],b"PK\x01\x02");
+            let replay=out.path().join("gitdock-static-replay.zip");
+            assert!(matches!(c.call(make(&v,&replay,true)),Reply::Failure(_)));assert!(!replay.exists());
+            let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
+            let foreign=out.path().join("gitdock-static-foreign.zip");std::fs::write(&foreign,b"foreign").unwrap();
+            assert!(matches!(c.call(make(&p,&foreign,true)),Reply::Failure(_)));assert_eq!(std::fs::read(&foreign).unwrap(),b"foreign");
+            let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
+            assert!(matches!(c.call(make(&p,&replay,false)),Reply::Failure(_)));assert!(!replay.exists());
+            let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
+            let source_target=dir.join("gitdock-static-source.zip");assert!(matches!(c.call(make(&p,&source_target,true)),Reply::Failure(_)));assert!(!source_target.exists());
+            let unrelated=TempDir::new().unwrap();git(unrelated.path(),&["init","-q","--template=","--initial-branch=main"]);let nested=unrelated.path().join("empty output");std::fs::create_dir(&nested).unwrap();std::fs::set_permissions(&nested,std::fs::Permissions::from_mode(0o700)).unwrap();let nested_target=nested.join("gitdock-static-refused.zip");
+            let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
+            assert!(matches!(c.call(make(&p,&nested_target,true)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));assert!(!nested_target.exists());
+            let unsafe_dir=out.path().join("shared");std::fs::create_dir(&unsafe_dir).unwrap();std::fs::set_permissions(&unsafe_dir,std::fs::Permissions::from_mode(0o777)).unwrap();
+            let unsafe_target=unsafe_dir.join("gitdock-static-unsafe.zip");
+            let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
+            assert!(matches!(c.call(make(&p,&unsafe_target,true)),Reply::Failure(_)));assert!(!unsafe_target.exists());
+            let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
+            let wrong_digest=match make(&p,&replay,true){Action::StorageStaticExport(mut q)=>{q.expected_zip_sha256="0".repeat(64);Action::StorageStaticExport(q)},_=>unreachable!()};
+            assert!(matches!(c.call(wrong_digest),Reply::Failure(_)));assert!(!replay.exists());
+            let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
+            let old_head=std::fs::read(dir.join(".git/HEAD")).unwrap();std::fs::write(dir.join(".git/HEAD"),b"ref: refs/heads/side\n").unwrap();
+            let changed=snapshot(dir);assert!(matches!(c.call(make(&p,&replay,true)),Reply::Failure(_)));assert!(!replay.exists());assert_unchanged(&changed,dir);
+            std::fs::write(dir.join(".git/HEAD"),old_head).unwrap();assert_unchanged(&before,dir);assert_eq!(std::fs::read(&target).unwrap(),bytes);
+        }
+        #[cfg(not(target_os="linux"))]assert!(v.export_plan_id.is_empty());
         // Owned test-only foreign lock refuses metadata generation. Existing
         // source lock and the two sentinel files stay exactly unchanged.
         std::fs::write(dir.join(".git/index.lock"),b"foreign fixture lock").unwrap();

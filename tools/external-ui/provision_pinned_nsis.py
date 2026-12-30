@@ -15,13 +15,25 @@ PIN="ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8"
 URL="https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip"
 ROOT="nsis-3.13"
 EXE=ROOT+"/makensis.exe"
+BIN_EXE=ROOT+"/Bin/makensis.exe"
+# Exact official 3.13 ZIP members, independently measured from the pinned
+# archive. The top-level entry is the only selected compiler entrypoint;
+# its native Bin sibling is part of the complete verified runtime.
+OFFICIAL_COMPILERS={
+    EXE:{"size":2560,"sha256":"4ec390d0f96f9728507fbc2f4e91311dd90bfc6c8ddfe2159357b3651ae151c0"},
+    BIN_EXE:{"size":468992,"sha256":"65343c225ec88393cc4453b0963caf63f763f42f48cb55736d51893ff2e29d4a"},
+}
 MAX_ARCHIVE=64*1024*1024
 MAX_EXPANDED=256*1024*1024
 DEVICES={"con","prn","aux","nul","conin$","conout$",*[f"com{i}" for i in range(1,10)],*[f"lpt{i}" for i in range(1,10)]}
 
 
+class GuardError(ValueError):
+    """Fixed internal guard reasons only; never forward arbitrary paths/errors."""
+
+
 def require(ok,message):
-    if not ok:raise ValueError(message)
+    if not ok:raise GuardError(message)
 
 
 def plain(path,directory):
@@ -86,7 +98,9 @@ def entries(z):
         else:
             require(name not in dirs and name not in files,"file-dir conflict")
             total+=x.file_size;require(total<=MAX_EXPANDED,"expanded size bound");files[name]=x
-    require(ROOT in dirs and [n for n in files if n.rsplit("/",1)[-1].casefold()=="makensis.exe"]==[EXE],"exact unique makensis missing")
+    # The immutable actual archive has two different exact executables,
+    # root entrypoint and Bin sibling. No other spelling/location is allowed.
+    require(ROOT in dirs and {n for n in files if n.rsplit("/",1)[-1].casefold()=="makensis.exe"}=={EXE,BIN_EXE},"exact official makensis layout differs")
     return files,dirs
 
 
@@ -122,6 +136,8 @@ def process(archive,root,extract=False,pin=PIN):
                 require(expected[0]==info.file_size,"member size mismatch");plain(path,False)
                 with path.open("rb") as out:require(digest(out,info.file_size)==expected,"runtime bytes differ")
                 manifest[name]={"size":expected[0],"sha256":expected[1]}
+            if pin==PIN:
+                require({name:manifest[name] for name in OFFICIAL_COMPILERS}==OFFICIAL_COMPILERS,"official compiler member bytes differ")
             actual_files=set();actual_dirs=set()
             for base,subdirs,names in os.walk(root,followlinks=False):
                 base=Path(base);plain(base,True)
@@ -132,7 +148,8 @@ def process(archive,root,extract=False,pin=PIN):
             require(actual_files==set(files) and actual_dirs==dirs,"runtime namespace differs")
         f.seek(0);require(digest(f,MAX_ARCHIVE)==(size,actual),"archive bytes changed")
     return {"archive_sha256":actual,"archive_bytes":size,"runtime_manifest_sha256":hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(",",":")).encode()).hexdigest(),
-            "file_count":len(files),"makensis_relative":EXE,"makensis_sha256":manifest[EXE]["sha256"]}
+            "file_count":len(files),"makensis_relative":EXE,"makensis_sha256":manifest[EXE]["sha256"],"makensis_size":manifest[EXE]["size"],
+            "makensis_bin_relative":BIN_EXE,"makensis_bin_sha256":manifest[BIN_EXE]["sha256"],"makensis_bin_size":manifest[BIN_EXE]["size"]}
 
 
 def main():
@@ -145,6 +162,10 @@ def main():
     with q.report.open("x",encoding="utf-8") as out:
         result={"schema":"gitdock-pinned-nsis-toolchain-v1","phase":q.phase,"candidate":q.candidate,"run_id":q.run_id,"run_attempt":q.run_attempt,"version_expected":"3.13","source_url":URL,"official_zip_hash_expected":PIN,"scope":"unsigned-diagnostic-build-only","release_eligible":False,"production_writes_authorized":False,"verified":False}
         try:result.update(process(q.archive,q.root,q.phase=="prepare"));result["verified"]=True
+        except GuardError as exc:
+            # All GuardError messages originate from fixed require() call
+            # sites, not untrusted member names, filesystem paths or text.
+            result["failure_type"]="ValueError";result["failure_guard"]=str(exc)
         except Exception as exc:result["failure_type"]=type(exc).__name__
         json.dump(result,out,sort_keys=True,indent=2);out.write("\n")
     return 0 if result["verified"] else 1

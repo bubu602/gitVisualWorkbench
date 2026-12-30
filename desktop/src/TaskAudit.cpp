@@ -256,6 +256,7 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
     r.action=q.action_case();r.started=now();add(r);
     if(find(q.request_id())){
         switch(q.action_case()){
+        case R::kStorageStaticExport:{const auto &v=q.storage_static_export();if(v.explicitly_publish_local()&&v.export_plan_id().size()==32&&v.expected_zip_sha256().size()==64&&v.expected_zip_bytes()>0&&v.expected_zip_bytes()<=64*1024)sameTipQueryDigest_.insert(q.request_id(),scope(v.export_plan_id()+v.expected_zip_sha256()+std::to_string(v.expected_zip_bytes())));break;}
         case R::kSelectedAuthRun:{
             const auto &v=q.selected_auth_run();
             if(v.explicitly_confirm_local()&&v.receipt_id().size()==32&&!v.remote_name().empty()&&(v.direction()==gitdock::v1::SELECTED_AUTH_DIRECTION_FETCH||v.direction()==gitdock::v1::SELECTED_AUTH_DIRECTION_PUSH))
@@ -405,6 +406,10 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                    v.pack_bytes()>0&&v.pack_bytes()<=4u*1024u*1024u){
                     r->state=Completed;verifiedFetchBytes_.insert(r->id,v.pack_bytes());
                 }
+            }break;
+        case R::kStorageStaticExport:
+            if(q.has_storage_static_export()){
+                const auto &v=q.storage_static_export();if(sameTree(v.tree_id())&&v.export_plan_id().size()==32&&!sameTipDigest.isEmpty()&&sameTipDigest==scope(v.export_plan_id()+v.zip_sha256()+std::to_string(v.zip_bytes()))&&v.destination_created()&&v.published_verified()&&v.source_snapshot_rechecked()&&v.zip_bytes()>0&&v.zip_bytes()<=64*1024&&digest(QString::fromStdString(v.zip_sha256())))r->state=Completed;
             }break;
         case R::kStorageStaticInfo:
             if(q.has_storage_static_info()){
@@ -766,14 +771,16 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                 }
             }break;
         case R::kOrdinaryBranchPrepare:
-            if(q.has_ordinary_branch_prepare()){
-                const auto &v=q.ordinary_branch_prepare();
+        case R::kOrdinaryLightweightTagPrepare:
+            if((r->action==R::kOrdinaryBranchPrepare&&q.has_ordinary_branch_prepare())||(r->action==R::kOrdinaryLightweightTagPrepare&&q.has_ordinary_lightweight_tag_prepare())){
+                const auto &v=r->action==R::kOrdinaryBranchPrepare?q.ordinary_branch_prepare():q.ordinary_lightweight_tag_prepare();
                 if(v.has_query()&&sameTree(v.query().tree_id())&&v.independent_restore_verified()&&v.source_match_verified()&&v.plan_id().size()==32&&v.receipt_digest().size()==32)r->state=Completed;
             }break;
         case R::kOrdinaryBranchConfirm:
-            if(q.has_ordinary_branch_confirm()){
-                const auto &v=q.ordinary_branch_confirm();
-                if(v.has_query()&&sameTree(v.query().tree_id())&&v.confirmed_created()&&v.state()=="completed"&&v.index_head_worktree_unchanged()&&v.verified_oid()==v.query().target_oid()&&!v.verified_ref().empty())r->state=Completed;
+        case R::kOrdinaryLightweightTagConfirm:
+            if((r->action==R::kOrdinaryBranchConfirm&&q.has_ordinary_branch_confirm())||(r->action==R::kOrdinaryLightweightTagConfirm&&q.has_ordinary_lightweight_tag_confirm())){
+                const auto &v=r->action==R::kOrdinaryBranchConfirm?q.ordinary_branch_confirm():q.ordinary_lightweight_tag_confirm();
+                if(v.has_query()&&sameTree(v.query().tree_id())&&v.confirmed_created()&&v.state()=="completed"&&v.index_head_worktree_unchanged()&&v.verified_oid()==v.query().target_oid()&&v.verified_ref()==std::string(r->action==R::kOrdinaryLightweightTagConfirm?"refs/tags/":"refs/heads/")+v.query().name())r->state=Completed;
             }break;
         case R::kOrdinaryStashKeepPlan:
             if(q.has_ordinary_stash_keep_plan()){
@@ -931,6 +938,7 @@ QString TaskAudit::actionName(int n){
         case R::kOrdinaryConflictIndexReview:return tr("实际冲突索引候选复核");case R::kOrdinaryConflictIndexBackup:return tr("实际冲突索引持久备份");case R::kOrdinaryConflictIndexConfirm:return tr("实际冲突索引解决");case R::kOrdinaryConflictIndexStatus:return tr("冲突索引终态复核");
         case R::kOrdinaryRestoreBackup:return tr("恢复缺失文件持久备份");case R::kOrdinaryRestoreConfirm:return tr("恢复缺失文件确认");case R::kOrdinaryRestoreStatus:return tr("缺失文件恢复结果复核");
         case R::kOrdinaryBranchPrepare:return tr("普通分支创建复核");case R::kOrdinaryBranchConfirm:return tr("普通分支创建确认");
+        case R::kOrdinaryLightweightTagPrepare:return tr("普通轻量标签创建复核");case R::kOrdinaryLightweightTagConfirm:return tr("普通轻量标签创建确认");
         case R::kOrdinaryStashKeepPlan:return tr("首次贮藏候选");case R::kOrdinaryStashKeepConfirm:return tr("首次贮藏确认");case R::kOrdinaryStashKeepRecover:return tr("首次贮藏结果复核");
         case R::kOrdinaryAmendPlan:return tr("仅修订说明候选");case R::kOrdinaryAmendConfirm:return tr("仅修订说明确认");case R::kOrdinaryAmendRecover:return tr("仅修订说明结果复核");
         case R::kOrdinaryBornFourPlan:return tr("四文件首次提交后续候选");case R::kOrdinaryBornFourConfirm:return tr("四文件后续提交确认");case R::kOrdinaryBornFourRecover:return tr("四文件后续提交回执核验");

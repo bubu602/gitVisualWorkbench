@@ -239,10 +239,69 @@ impl Git{
         }
         Ok(bytes)
     }
+    // Metadata-only: do not expose blob bytes or run blame. The actual
+    // selected commit tree and exact object size/hash define the range.
+    pub async fn commit_line_scope(&self,ctx:&Context,q:&crate::pb::CommitLineScopeQuery,cancel:Cancel)->Result<crate::pb::CommitLineScope>{
+        use crate::pb::CommitLineScope;
+        if !valid_path(&q.path_key)||!is_oid(&q.oid,ctx.oid_len)||
+            (!q.expected_blob_oid.is_empty()&&!is_oid(&q.expected_blob_oid,ctx.oid_len)){return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"选定仓库、路径或对象已变化，请重新选择");
+        if ctx.repo.tree_id!=q.tree_id{return Err(stale());}
+        let identity=preview_context_identity(ctx)?;
+        if ctx.opened_identity!=Some(identity){return Err(stale());}
+        super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
+        self.check_context(ctx,&q.tree_id,&cancel).await?;
+        let shallow=boolean(&self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
+        if shallow!=ctx.repo.shallow{return Err(stale());}
+        let scratch=self.private_object_view(ctx,&cancel).await?;let private=scratch.path();
+        if line(&self.query(private,&["cat-file","-t",&q.oid],&cancel).await?)?!="commit"{return Err(unsupported());}
+        let args=["--literal-pathspecs","ls-tree","-z","--full-tree",&q.oid,"--"].map(str::to_owned);
+        let mut command=self.command(Some(private),&args);command.arg(literal_os_path(&q.path_key)?);
+        let (code,raw)=self.run_child(command,None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
+        if code!=Some(0){return Err(failed());}
+        let mut result=CommitLineScope{query:Some(q.clone()),display_path:path_display(&q.path_key),history_not_shallow:!shallow,..Default::default()};
+        if raw.is_empty(){
+            if !q.expected_blob_oid.is_empty(){return Err(stale());}
+            result.status="missing_path".into();
+        }else{
+            let (mode,oid,path)=tree_entry(raw.strip_suffix(b"\0").ok_or_else(failed)?,ctx.oid_len)?;
+            if path!=q.path_key||(!q.expected_blob_oid.is_empty()&&q.expected_blob_oid!=oid){return Err(stale());}
+            result.mode=mode;result.blob_oid=oid.clone();
+            if !matches!(mode,0o100644|0o100755){result.status="unsupported_entry".into();}
+            else{
+                let (code,meta)=self.run_input(Some(private),&["cat-file".into(),"--batch-check=%(objecttype) %(objectsize)".into()],Some(format!("{oid}\n").into_bytes()),cancel.clone()).await?;
+                if code!=Some(0){return Err(failed());}
+                let meta=line(&meta)?;
+                if meta==format!("{oid} missing"){result.status="missing_object".into();}
+                else{
+                    let size=meta.strip_prefix("blob ").and_then(|v|v.parse::<u64>().ok()).ok_or_else(unsupported)?;
+                    result.byte_size=size;
+                    if size>MAX_SOURCE_BYTES as u64{result.status="limited".into();}
+                    else{
+                        let selection::Blob::Regular{bytes,..}=Box::pin(self.preview_blob_bounded(private,mode,&oid,MAX_SOURCE_BYTES,&cancel)).await?else{return Err(failed());};
+                        if bytes.len() as u64!=size{return Err(stale());}
+                        result.bytes_verified=true;
+                        if bytes.is_empty(){result.status="empty".into();}
+                        else if commit_review::content_hint(&bytes)==ContentHint::Unchecked{result.status="binary".into();}
+                        else{
+                            let count=bytes.strip_suffix(b"\n").unwrap_or(&bytes).split(|b|*b==b'\n').count();
+                            if count>MAX_SOURCE_LINES{result.status="limited".into();}
+                            else{result.status="text".into();result.total_lines=count as u32;}
+                        }
+                    }
+                }
+            }
+        }
+        self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+        if preview_context_identity(ctx)?!=identity||boolean(&self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?!=shallow{return Err(stale());}
+        if *cancel.borrow(){return Err(canceled());}
+        Ok(result)
+    }
     pub async fn commit_blame(&self,ctx:&Context,q:&CommitBlameQuery,cancel:Cancel)->Result<CommitBlame>{
         if q.start_line==0||q.end_line<q.start_line||q.end_line>MAX_SOURCE_LINES as u32||
             q.end_line-q.start_line+1>BLAME_LINE_MAX||!valid_path(&q.path_key){return Err(invalid());}
         if ctx.repo.tree_id!=q.tree_id{return Err(failure(ErrorCode::StaleContext,"工作树已切换"));}
+        let identity=preview_context_identity(ctx)?;if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"行范围仓库已改变，请重新选择"));}
         super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;self.graph_shallow_guard(ctx,&cancel).await?;
         if ctx.repo.shallow{return Err(failure(ErrorCode::Unsupported,"浅克隆历史不完整，暂不提供行归属")); }
@@ -281,6 +340,7 @@ impl Git{
         let source_lines=body.split(|b|*b==b'\n').enumerate().filter(|(i,_)|*i+1>=q.start_line as usize&&*i+1<=q.end_line as usize)
           .map(|(i,b)|{let (text,masked)=if suspect{("[敏感内容已隐藏]".into(),true)}else{snippet(b)};CommitSourceLine{line:(i+1) as u32,text,masked}}).collect();
         self.graph_shallow_guard(ctx,&cancel).await?;self.check_context(ctx,&q.tree_id,&cancel).await?;cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
+        if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"行归属仓库已改变，请重新选择"));}
         Ok(CommitBlame{tree_id:q.tree_id.clone(),oid:q.oid.clone(),path_key:q.path_key.clone(),display_path:path_display(&q.path_key),
             start_line:q.start_line,end_line:q.end_line,blocks,source_lines,ignore_whitespace:q.ignore_whitespace})
     }

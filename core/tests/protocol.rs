@@ -2643,3 +2643,6 @@ mod flow03_auth_protection;
 
 #[path = "protocol/history_c_scope.rs"]
 mod history_c_scope;
+
+#[path = "protocol/commit_line_scope.rs"]
+mod commit_line_scope;

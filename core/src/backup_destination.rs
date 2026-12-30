@@ -22,10 +22,10 @@ mod native{
     type Id=(u64,u64);
     fn cap_id(m:&Metadata)->Id{(CapExt::dev(m),CapExt::ino(m))}
     fn file_id(m:&std::fs::Metadata)->Id{(MetadataExt::dev(m),MetadataExt::ino(m))}
-    fn canonical_parent(path:&Path)->Result<(PathBuf,String,Dir,Id)>{
+    fn canonical_parent(path:&Path,suffix:&str)->Result<(PathBuf,String,Dir,Id)>{
         if !path.is_absolute()||path.as_os_str().len()>8192{return Err(invalid());}
         let leaf=path.file_name().and_then(|x|x.to_str()).ok_or_else(invalid)?;
-        if !leaf.ends_with(".gda")||leaf.len()>120||leaf.len()<5||leaf.starts_with(['.','-'])||
+        if !leaf.ends_with(suffix)||leaf.len()>120||leaf.len()<5||leaf.starts_with(['.','-'])||
             leaf.contains("..")||!leaf.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)){return Err(invalid());}
         let parent=path.parent().ok_or_else(invalid)?;
         let canonical=parent.canonicalize().map_err(|_|invalid())?;
@@ -90,10 +90,34 @@ mod native{
             hash.update(&buf[..n]);out.write_all(&buf[..n]).map_err(|_|failed())?;
         }Ok((hex(&hash.finalize()),size))
     }
-    pub(crate) struct Destination {parent:PathBuf,leaf:String,dir:Dir,id:Id,excluded:Vec<(PathBuf,Id,u64)>}
+    // Refuse other checkout/bare metadata ancestors on every path recheck.
+    // Never create or switch a repository target for this independent ZIP.
+    fn static_destination_ancestor(parent:&Path)->Result<()>{
+        let refused=||failure(ErrorCode::InvalidRequest,"静态元数据目标位于仓库或 Git 元数据祖先下，或无法安全核验该边界；未公布输出");
+        for ancestor in parent.ancestors(){
+            if ancestor.file_name().is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(".git")){return Err(refused());}
+            match std::fs::symlink_metadata(ancestor.join(".git")){Ok(_)=>return Err(refused()),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(refused())}
+            if ancestor.join("HEAD").is_file()&&ancestor.join("objects").is_dir()&&ancestor.join("refs").is_dir(){return Err(refused());}
+        }Ok(())
+    }
+    pub(crate) struct Destination {parent:PathBuf,leaf:String,dir:Dir,id:Id,excluded:Vec<(PathBuf,Id,u64)>,static_zip:bool}
     impl Destination{
         pub(crate) fn prepare(path:&str,roots:&[PathBuf],c:&Cancel)->Result<Self>{
-            let path=Path::new(path);let (parent,leaf,dir,id)=canonical_parent(path)?;
+            Self::prepare_kind(path,roots,c,false)
+        }
+        #[cfg(target_os="linux")]
+        pub(crate) fn prepare_static_zip(path:&str,roots:&[PathBuf],c:&Cancel)->Result<Self>{
+            Self::prepare_kind(path,roots,c,true)
+        }
+        #[cfg(not(target_os="linux"))]
+        pub(crate) fn prepare_static_zip(_:&str,_:&[PathBuf],_:&Cancel)->Result<Self>{Err(invalid())}
+        fn prepare_kind(path:&str,roots:&[PathBuf],c:&Cancel,static_zip:bool)->Result<Self>{
+            let path=Path::new(path);let (parent,leaf,dir,id)=canonical_parent(path,if static_zip{".zip"}else{".gda"})?;
+            if static_zip{
+                let name=leaf.strip_prefix("gitdock-static-").and_then(|v|v.strip_suffix(".zip")).ok_or_else(invalid)?;
+                if name.is_empty()||name.len()>48||!name.as_bytes()[0].is_ascii_alphanumeric()||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b"_-".contains(&b)){return Err(invalid());}
+                static_destination_ancestor(&parent)?;
+            }
             // No shared-writable parent for a sensitive source-code archive.
             safe_parent_mode(&dir)?;
             let mount=crate::worktree_capture::dir_mount(&dir)?;let mut excluded=vec![];
@@ -109,10 +133,11 @@ mod native{
             }
             check_unoccupied(&dir,&leaf,c)?;check_parent(&parent,&dir,id)?;
             if fs2::available_space(&parent).map_err(|_|invalid())?<MAX+32*1024*1024{return Err(invalid());}
-            Ok(Self{parent,leaf,dir,id,excluded})
+            Ok(Self{parent,leaf,dir,id,excluded,static_zip})
         }
         fn recheck(&self,c:&Cancel,unoccupied:bool)->Result<()>{
             check_parent(&self.parent,&self.dir,self.id)?;safe_parent_mode(&self.dir)?;
+            if self.static_zip{static_destination_ancestor(&self.parent)?;}
             for (root,id,mount) in &self.excluded{
                 let d=crate::worktree_capture::open_root(root)?;
                 if cap_id(&d.dir_metadata().map_err(|_|changed())?)!=*id||crate::worktree_capture::dir_mount(&d)?!=*mount{return Err(changed());}
@@ -120,11 +145,30 @@ mod native{
             if unoccupied{check_unoccupied(&self.dir,&self.leaf,c)?;}Ok(())
         }
         pub(crate) fn publish(&self,private:&Path,expected:VerifiedContent,c:&Cancel)->Result<Published>{
+            if self.static_zip{return Err(invalid());}
+            self.publish_checked(private,c,|file,finish|{
+                let mut checked=Archive::open(file,||!finish&&*c.borrow()).map_err(|_|failed())?;
+                if checked.verify(||!finish&&*c.borrow()).map_err(|_|failed())?!=expected{return Err(failed());}Ok(())
+            },||Ok(()))
+        }
+        // Only the typed GD147 path can use this exact, already independently
+        // verified, fixed-two-member metadata ZIP. Never a generic user payload.
+        #[cfg(target_os="linux")]
+        pub(crate) fn publish_static_zip(&self,private:&Path,expected:&[u8],c:&Cancel,before_link:impl FnOnce()->Result<()>)->Result<Published>{
+            if !self.static_zip||expected.is_empty()||expected.len()>64*1024{return Err(invalid());}
+            self.publish_checked(private,c,|file,_|{
+                let mut raw=Vec::new();file.take(expected.len()as u64+1).read_to_end(&mut raw).map_err(|_|failed())?;
+                if raw!=expected{return Err(failed());}Ok(())
+            },before_link)
+        }
+        #[cfg(not(target_os="linux"))]
+        pub(crate) fn publish_static_zip(&self,_:&Path,_:&[u8],_:&Cancel,_:impl FnOnce()->Result<()>)->Result<Published>{Err(invalid())}
+        fn publish_checked(&self,private:&Path,c:&Cancel,verify:impl Fn(File,bool)->Result<()>,before_link:impl FnOnce()->Result<()>)->Result<Published>{
             self.recheck(c,true)?;
             let input=File::open(private).map_err(|_|failed())?;
             let size=input.metadata().map_err(|_|failed())?.len();if size==0||size>MAX{return Err(invalid());}
             let mut nonce=[0;16];File::open("/dev/urandom").map_err(|_|failed())?.read_exact(&mut nonce).map_err(|_|failed())?;
-            let pending=format!(".gitdock-pending-{}.gda",hex(&nonce));
+            let pending=format!(".gitdock-pending-{}{}",hex(&nonce),if self.static_zip{".zip"}else{".gda"});
             let mut opt=OpenOptions::new();opt.read(true).write(true).create_new(true).follow(FollowSymlinks::No).mode(0o600).custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);
             let mut f=self.dir.open_with(&pending,&opt).map_err(|_|invalid())?.into_std();
             let md=f.metadata().map_err(|_|failed())?;let identity=file_id(&md);
@@ -135,9 +179,9 @@ mod native{
                 if n!=size{return Err(failed());}f.sync_all().map_err(|_|failed())?;
                 check_file(&self.dir,&pending,identity,size,1)?;
                 f.seek(SeekFrom::Start(0)).map_err(|_|failed())?;
-                let mut checked=Archive::open(f.try_clone().map_err(|_|failed())?,||*c.borrow()).map_err(|_|failed())?;
-                if checked.verify(||*c.borrow()).map_err(|_|failed())?!=expected{return Err(failed());}
-                drop(checked);self.recheck(c,true)?;safe_file_mode(&f)?;check_file(&self.dir,&pending,identity,size,1)?;
+                verify(f.try_clone().map_err(|_|failed())?,false)?;
+                self.recheck(c,true)?;safe_file_mode(&f)?;check_file(&self.dir,&pending,identity,size,1)?;
+                before_link()?;self.recheck(c,true)?;if *c.borrow(){return Err(failure(ErrorCode::Canceled,"本机输出已取消"));}
                 // The only irreversible step. Never replace an existing name.
                 self.dir.hard_link(&pending,&self.dir,&self.leaf).map_err(|_|invalid())?;
                 // Once the final name exists, finish the bounded readback even
@@ -157,8 +201,7 @@ mod native{
                     let (actual,total)=sha(&mut final_file,std::io::sink(),size,c,true)?;
                     if actual!=digest||total!=size{return Err(failed());}
                     final_file.seek(SeekFrom::Start(0)).map_err(|_|failed())?;
-                    let mut archive=Archive::open(final_file,||false).map_err(|_|failed())?;
-                    if archive.verify(||false).map_err(|_|failed())?!=expected{return Err(failed());}
+                    verify(final_file,true)?;
                     self.recheck(c,false)?;safe_file_mode(&f)?;check_published_name(&self.dir,&self.leaf)?;check_file(&self.dir,&self.leaf,identity,size,1)?;Ok(())
                 })().is_ok();
                 Ok(Published{verified,sha256:digest,bytes:size})
@@ -172,7 +215,7 @@ mod native{
     pub(crate) struct Selected {pub(crate) archive:Archive<File>,parent:PathBuf,leaf:String,dir:Dir,parent_id:Id,file_id:Id,size:u64,stamp:[i64;4]}
     impl Selected{
         pub(crate) fn open(path:&str,c:&Cancel)->Result<Self>{
-            let (parent,leaf,dir,parent_id)=canonical_parent(Path::new(path))?;
+            let (parent,leaf,dir,parent_id)=canonical_parent(Path::new(path),".gda")?;
             let (file,file_id,size)=read_file(&dir,&leaf)?;
             let m=file.metadata().map_err(|_|changed())?;let stamp=[m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()];
             let archive=Archive::open(file,||*c.borrow()).map_err(|_|failed())?;
@@ -209,6 +252,8 @@ pub(crate) struct Destination;
 impl Destination{
     pub(crate) fn prepare(_: &str,_:&[PathBuf],_:&Cancel)->Result<Self>{Err(unsupported())}
     pub(crate) fn publish(&self,_:&Path,_:VerifiedContent,_:&Cancel)->Result<Published>{Err(unsupported())}
+    pub(crate) fn prepare_static_zip(_: &str,_:&[PathBuf],_:&Cancel)->Result<Self>{Err(unsupported())}
+    pub(crate) fn publish_static_zip(&self,_:&Path,_:&[u8],_:&Cancel,_:impl FnOnce()->Result<()>)->Result<Published>{Err(unsupported())}
 }
 #[cfg(not(unix))]
 pub(crate) struct Selected{pub(crate) archive:Archive<File>}

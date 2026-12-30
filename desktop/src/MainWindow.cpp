@@ -1703,6 +1703,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         (kind==Kind::OrdinaryCleanBackup&&completedRequest.ordinary_clean_backup().explicitly_create_backup())||
         (kind==Kind::OrdinaryCleanCancel&&completedRequest.ordinary_clean_cancel().explicitly_cancel())||
         (kind==Kind::DurableRestoreTarget&&completedRequest.durable_restore_target().execute()&&completedRequest.durable_restore_target().explicitly_selected())||
+        (kind==Kind::StorageStaticExport&&completedRequest.storage_static_export().explicitly_publish_local())||
         (kind==Kind::DurableBackupExport&&completedRequest.durable_backup_export().explicitly_selected())||
         (kind==Kind::OrdinaryUntrackBackup&&completedRequest.ordinary_untrack_backup().explicitly_create_backup())||
         (kind==Kind::OrdinaryUntrackConfirm&&completedRequest.ordinary_untrack_confirm().explicitly_confirmed())||
@@ -1741,6 +1742,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         (kind==Kind::OrdinaryDetachedConfirm&&completedRequest.ordinary_detached_confirm().explicitly_confirmed())||
         (kind==Kind::OrdinaryBranchPrepare&&completedRequest.ordinary_branch_prepare().explicit_backup_and_vault()&&completedRequest.ordinary_branch_prepare().create_only())||
         (kind==Kind::OrdinaryBranchConfirm&&completedRequest.ordinary_branch_confirm().explicitly_confirmed())||
+        (kind==Kind::OrdinaryLightweightTagPrepare&&completedRequest.ordinary_lightweight_tag_prepare().explicit_backup_and_vault()&&completedRequest.ordinary_lightweight_tag_prepare().create_only())||
+        (kind==Kind::OrdinaryLightweightTagConfirm&&completedRequest.ordinary_lightweight_tag_confirm().explicitly_confirmed())||
 
         (kind==Kind::LiveFetchPublishPrepare&&completedRequest.live_fetch_publish_prepare().explicitly_review())||
         (kind==Kind::ControlledImportPrepare&&completedRequest.controlled_import_prepare().explicitly_review()&&completedRequest.controlled_import_prepare().explicitly_approve_vault())||
@@ -1772,7 +1775,14 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         // A matched handler owns this response even if a modal changes state.
         // Keep independent guarded blocks: MSVC C1061 rejects the unbounded else-if chain.
         bool staleMatched=false;
-        if(kind==Kind::OrdinaryFileDeleteBackup&&q.ordinary_file_delete_backup().explicitly_create_backup()){staleMatched=true;
+        if(kind==Kind::StorageStaticExport&&q.storage_static_export().explicitly_publish_local()){staleMatched=true;
+            const auto &input=q.storage_static_export();staleMutationNotice=uncertain+tr("\n本机静态元数据目标：%1").arg(visiblePath(qs(input.destination_path())));
+            if(boundGeneration&&r.has_storage_static_export()){const auto &v=r.storage_static_export();
+                if(v.tree_id()==input.tree_id()&&v.export_plan_id()==input.export_plan_id()&&v.destination_created()&&v.published_verified()&&v.source_snapshot_rechecked()&&v.zip_bytes()==input.expected_zip_bytes()&&v.zip_sha256()==input.expected_zip_sha256()&&v.zip_bytes()>0&&v.zip_bytes()<=64*1024&&QRegularExpression("^[0-9a-f]{64}$").match(qs(v.zip_sha256())).hasMatch())
+                    staleMutationNotice=tr("原本机静态元数据 ZIP 已实际发布并读回；不会重放。\n目标：%1").arg(visiblePath(qs(input.destination_path())));
+            }
+        }
+        if(!staleMatched&&(kind==Kind::OrdinaryFileDeleteBackup&&q.ordinary_file_delete_backup().explicitly_create_backup())){staleMatched=true;
             const auto &input=q.ordinary_file_delete_backup();ordinaryFileDeleteReview_.Clear();ordinaryFileDeleteBackup_.Clear();
             staleMutationNotice=uncertain+tr("\n原文件删除预演备份目录：%1").arg(visiblePath(qs(input.vault_directory())));
             if(boundGeneration&&r.has_ordinary_file_delete_backup()){
@@ -2095,6 +2105,10 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                 if(v.has_query()&&v.query().SerializeAsString()==input.SerializeAsString()&&v.confirmed_created()&&v.state()=="completed"&&v.index_head_worktree_unchanged()&&v.verified_oid()==input.target_oid())
                     staleMutationNotice=tr("原本地非当前分支已创建并核验：%1；不会重放。").arg(qs(v.verified_ref()));
             }
+        }
+        if(!staleMatched&&(kind==Kind::OrdinaryLightweightTagPrepare||kind==Kind::OrdinaryLightweightTagConfirm)){
+            // Never surface a stale confirmation as a reusable authorization.
+            staleMatched=true;staleMutationNotice=uncertain+tr("\n原轻量标签任务；请检查实际引用和保管目录，不要自动重试。");
         }
         if(!staleMatched&&(kind==Kind::ControlledImportPrepare&&q.controlled_import_prepare().explicitly_review()&&q.controlled_import_prepare().explicitly_approve_vault())){staleMatched=true;
             const auto &input=q.controlled_import_prepare();
@@ -2665,7 +2679,14 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             if(pages_->currentWidget()==historyPage_)showStorageStreamImport(r.storage_stream_import(),finished.request.storage_stream_import());
         }
         if(!responseMatched&&(kind==Kind::StorageStaticInfo&&r.has_storage_static_info()&&r.storage_static_info().tree_id()==repo_.tree_id()&&r.storage_static_info().tree_id()==finished.request.storage_static_info().tree_id())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_)showStorageStaticInfo(r.storage_static_info());
+            if(pages_->currentWidget()==historyPage_)showStorageStaticInfo(r.storage_static_info(),r.request_id());else if(r.storage_static_info().export_plan_id().size()==32)retireScopedReadReceipt(r.request_id());
+        }
+        if(!responseMatched&&(kind==Kind::StorageStaticExport&&r.has_storage_static_export()&&r.storage_static_export().tree_id()==finished.request.storage_static_export().tree_id()&&r.storage_static_export().export_plan_id()==finished.request.storage_static_export().export_plan_id())){responseMatched=true;
+            const auto &v=r.storage_static_export();const auto &q=finished.request.storage_static_export();
+            const bool done=v.destination_created()&&v.published_verified()&&v.source_snapshot_rechecked()&&v.zip_bytes()==q.expected_zip_bytes()&&v.zip_sha256()==q.expected_zip_sha256()&&v.zip_bytes()>0&&v.zip_bytes()<=64*1024&&QRegularExpression("^[0-9a-f]{64}$").match(qs(v.zip_sha256())).hasMatch();
+            QDialog report(this);report.setWindowTitle(tr("GD-147 · 本机静态元数据输出结果"));report.resize(720,330);auto *layout=column(&report);
+            auto *status=label(done?tr("已生成新 ZIP 并独立读回核验：%1\nSHA-256: %2\n%3 字节；源对象和引用目录再次核验不变。").arg(visiblePath(qs(q.destination_path())),qs(v.zip_sha256())).arg(v.zip_bytes()):tr("可能已输出，但完整读回或源快照不明；检查原目标，不自动删除或重试。\n%1").arg(visiblePath(qs(q.destination_path()))));
+            status->setTextFormat(Qt::PlainText);status->setObjectName("storageStaticExportResult");layout->addWidget(status);layout->addStretch();auto *close=button(tr("关闭"));layout->addWidget(close);connect(close,&QPushButton::clicked,&report,&QDialog::reject);report.exec();
         }
         if(!responseMatched&&(kind==Kind::StorageCapability&&r.has_storage_capability()&&r.storage_capability().tree_id()==repo_.tree_id()&&r.storage_capability().tree_id()==finished.request.storage_capability().tree_id()&&r.storage_capability().kind()==finished.request.storage_capability().kind()&&r.storage_capability().listener_port()==finished.request.storage_capability().listener_port()&&(!r.storage_capability().ipv4_listening()||r.storage_capability().ipv4_observed())&&(!r.storage_capability().ipv6_listening()||r.storage_capability().ipv6_observed()))){responseMatched=true;
             if(pages_->currentWidget()==historyPage_)showStorageCapability(r.storage_capability());
@@ -3450,6 +3471,10 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         }
         if(!responseMatched&&(kind==Kind::OrdinaryBranchConfirm&&r.has_ordinary_branch_confirm())){responseMatched=true;showOrdinaryBranchResult(finished.request.ordinary_branch_confirm(),r.ordinary_branch_confirm());
         }
+        if(!responseMatched&&(kind==Kind::OrdinaryLightweightTagPrepare&&r.has_ordinary_lightweight_tag_prepare())){responseMatched=true;showOrdinaryBranchPlan(finished.request.ordinary_lightweight_tag_prepare(),r.ordinary_lightweight_tag_prepare(),true);
+        }
+        if(!responseMatched&&(kind==Kind::OrdinaryLightweightTagConfirm&&r.has_ordinary_lightweight_tag_confirm())){responseMatched=true;showOrdinaryBranchResult(finished.request.ordinary_lightweight_tag_confirm(),r.ordinary_lightweight_tag_confirm(),true);
+        }
         if(!responseMatched&&(kind==Kind::BranchDraft && r.has_branch_draft()&&
                   r.branch_draft().tree_id()==repo_.tree_id()&&
                   r.branch_draft().target_oid()==finished.request.branch_draft().target_oid()&&
@@ -3475,6 +3500,9 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         if(!responseMatched&&(kind==Kind::HistoricalChanges&&r.has_historical_changes())){responseMatched=true;showHistoricalChanges(finished.request.historical_changes(),r.historical_changes());
         }
         if(!responseMatched&&(kind==Kind::LastModified&&r.has_last_modified())){responseMatched=true;showLastModified(finished.request.last_modified(),r.last_modified());
+        }
+        if(!responseMatched&&(kind==Kind::CommitLineScope&&r.has_commit_line_scope())){responseMatched=true;
+            if(pages_->currentWidget()==historyPage_)showCommitLineScope(finished.request.commit_line_scope(),r.commit_line_scope());
         }
         if(!responseMatched&&(kind==Kind::CommitBlame && r.has_commit_blame()&&
                   r.commit_blame().tree_id()==repo_.tree_id()&&r.commit_blame().oid()==finished.request.commit_blame().oid()&&
@@ -5291,8 +5319,15 @@ void MainWindow::showTagDraft(const gitdock::v1::TagDraft &d){
     l->addWidget(label(tr("本地标签：%1\n目标提交：%2\n类型：%3").arg(qs(d.name()),qs(d.target_oid()),d.annotated()?tr("附注标签"):tr("轻量标签"))));
     l->addWidget(label(finding));if(!d.existing_oid().empty())l->addWidget(label(tr("冲突引用对象：%1").arg(qs(d.existing_oid()))));
     l->addWidget(label(d.signing_hint()?tr("检测到本地签名或相关配置提示，实际签名策略未知。"):tr("未检测到本地签名配置提示，实际签名策略仍未知。")));
-    l->addWidget(label(tr("未创建、签名或推送标签；不存在执行入口。并发变化与文件系统规则仍须复核。")));
-    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);l->addWidget(buttons);dialog.exec();
+    l->addWidget(label(tr("当前草稿未创建、签名或推送标签。仅严格普通仓库可进一步复核轻量标签，附注和签名暂不开放。")));
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);l->addWidget(buttons);
+#ifdef Q_OS_LINUX
+    if(!d.annotated()&&d.status()==gitdock::v1::TAG_DRAFT_NO_KNOWN_COLLISION&&d.target_oid()==repo_.head_oid()&&!repo_.bare()&&!repo_.shallow()&&repo_.sequence().empty()&&repo_.head_ref()=="refs/heads/main"&&repo_.branches_size()==1&&!repo_.branches_truncated()&&d.name().find('/')==std::string::npos){
+        auto *create=buttons->addButton(tr("仅创建轻量标签 · 选择备份及保管目录"),QDialogButtonBox::ActionRole);create->setObjectName("ordinaryLightweightTagCreateOnly");connect(create,&QPushButton::clicked,&dialog,&QDialog::accept);
+    }
+#endif
+    const auto gen=generation_;if(dialog.exec()==QDialog::Accepted&&generation_==gen&&hasRepo_&&!active_&&d.tree_id()==repo_.tree_id()&&d.target_oid()==repo_.head_oid()&&pages_->currentWidget()==historyPage_)
+        prepareOrdinaryRef(d.tree_id(),d.name(),d.target_oid(),true);
 }
 void MainWindow::prepareBranchDraft(){
     if(!hasRepo_||active_||detailOid_.isEmpty()||pages_->currentWidget()!=historyPage_)return;
@@ -5381,6 +5416,7 @@ void MainWindow::showCommitTree(const gitdock::v1::CommitTreePage &page){
     auto *next=buttons->addButton(tr("下一页"),QDialogButtonBox::ActionRole);next->setEnabled(offset+page.entries_size()<total);
     auto *open=buttons->addButton(tr("打开选中项"),QDialogButtonBox::ActionRole);open->setEnabled(false);
     auto *history=buttons->addButton(tr("选中文件历史"),QDialogButtonBox::ActionRole);history->setEnabled(false);
+    auto *lineScope=buttons->addButton(tr("核对行范围 / 追溯"),QDialogButtonBox::ActionRole);lineScope->setObjectName("commitTreeLineScope");lineScope->setEnabled(false);
     auto selectable=[&]{const auto row=table->currentRow();return row>=0&&row<page.entries_size()&&!table->isRowHidden(row)&&!table->selectedItems().isEmpty()&&
         (page.entries(row).mode()==0040000||page.entries(row).mode()==0100644||page.entries(row).mode()==0100755);};
     auto fileSelected=[&]{return selectable()&&page.entries(table->currentRow()).mode()!=0040000&&!repo_.shallow();};
@@ -5396,8 +5432,9 @@ void MainWindow::showCommitTree(const gitdock::v1::CommitTreePage &page){
     connect(attrs,&QPushButton::clicked,&dialog,[&]{if(regular()){action=6;dialog.accept();}});
     connect(metadata,&QPushButton::clicked,&dialog,[&]{if(anySelected()){action=7;dialog.accept();}});
     connect(copy,&QPushButton::clicked,&dialog,[&]{if(anySelected())QApplication::clipboard()->setText(qs(page.entries(table->currentRow()).oid()));});
-    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{open->setEnabled(selectable());history->setEnabled(fileSelected());});
+    connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{open->setEnabled(selectable());history->setEnabled(fileSelected());lineScope->setEnabled(regular());});
     connect(history,&QPushButton::clicked,&dialog,[&]{if(fileSelected()){action=5;dialog.accept();}});
+    connect(lineScope,&QPushButton::clicked,&dialog,[&]{if(regular()){action=9;dialog.accept();}});
     connect(table,&QTableWidget::cellDoubleClicked,&dialog,[&](int,int){if(selectable()){action=4;dialog.accept();}});
     connect(up,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});connect(prev,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
     connect(next,&QPushButton::clicked,&dialog,[&]{action=3;dialog.accept();});connect(open,&QPushButton::clicked,&dialog,[&]{if(selectable()){action=4;dialog.accept();}});
@@ -5412,6 +5449,9 @@ void MainWindow::showCommitTree(const gitdock::v1::CommitTreePage &page){
             gitdock::v1::Request r;auto *q=r.mutable_commit_file_context();q->set_tree_id(page.tree_id());q->set_oid(page.oid());q->set_path_key(entry.path_key());
             q->set_center_line(1);q->set_radius(50);queue({Kind::CommitFileContext,std::move(r)});
         }
+    }else if(action==9&&regular()){
+        const auto &entry=page.entries(table->currentRow());gitdock::v1::Request r;auto *q=r.mutable_commit_line_scope();
+        q->set_tree_id(page.tree_id());q->set_oid(page.oid());q->set_path_key(entry.path_key());q->set_expected_blob_oid(entry.oid());queue({Kind::CommitLineScope,std::move(r)});
     }else if(action==6&&regular()){
         gitdock::v1::Request r;auto *q=r.mutable_commit_attributes();q->set_tree_id(page.tree_id());q->set_oid(page.oid());q->set_path_key(page.entries(table->currentRow()).path_key());queue({Kind::CommitAttributes,std::move(r)});
     }else if(action==7&&anySelected()){
@@ -5540,12 +5580,13 @@ void MainWindow::showCommitContentSearch(const gitdock::v1::CommitContentSearch 
     const auto &hit=results.hits(table->currentRow());gitdock::v1::Request r;auto *q=r.mutable_commit_file_context();
     q->set_tree_id(results.tree_id());q->set_oid(results.oid());q->set_path_key(hit.path_key());q->set_center_line(hit.line());q->set_radius(12);queue({Kind::CommitFileContext,std::move(r)});
 }
+#include "CommitLineScope.inc"
 void MainWindow::showCommitFileContext(const gitdock::v1::CommitFileContext &context,const gitdock::v1::CommitFileContextQuery &query){
     if(qs(context.oid())!=detailOid_)return;
     if(context.center_line()!=query.center_line()||!context.center_line()||(context.total_lines()==0?context.center_line()!=1:context.center_line()>context.total_lines())||context.total_lines()>65536||query.radius()>50){
         offline(tr("文件上下文行号不一致，请重新打开仓库。"));return;}
     const auto start=context.center_line()>query.radius()?context.center_line()-query.radius():1u;
-    const auto end=std::min(context.total_lines(),context.center_line()+query.radius());
+    const auto end=std::min(context.total_lines(),context.center_line()+query.radius());const auto gen=generation_;
     if(context.lines_size()!=(context.total_lines()?static_cast<int>(end-start+1):0)){offline(tr("文件上下文范围不一致，请重新打开仓库。"));return;}
     for(int i=0;i<context.lines_size();++i)if(context.lines(i).line()!=start+static_cast<uint32_t>(i)){
         offline(tr("文件上下文行序不一致，请重新打开仓库。"));return;}
@@ -5564,18 +5605,26 @@ void MainWindow::showCommitFileContext(const gitdock::v1::CommitFileContext &con
     if(repo_.shallow())blame->setToolTip(tr("浅克隆历史不完整，暂不可查询行归属"));
     auto *rangeButton=buttons->addButton(tr("选择行注释范围"),QDialogButtonBox::ActionRole);rangeButton->setEnabled(blame->isEnabled());
     uint32_t customStart=start,customEnd=end;
-    connect(rangeButton,&QPushButton::clicked,&dialog,[&]{bool ok=false;int left=QInputDialog::getInt(&dialog,tr("注释范围"),tr("起始行（1 至 %1）").arg(context.total_lines()),int(start),1,int(context.total_lines()),1,&ok);if(!ok)return;int right=QInputDialog::getInt(&dialog,tr("注释范围"),tr("结束行（%1 至 %2）").arg(left).arg(std::min(int(context.total_lines()),left+100)),std::min(std::max(left,int(end)),std::min(int(context.total_lines()),left+100)),left,std::min(int(context.total_lines()),left+100),1,&ok);if(!ok)return;customStart=left;customEnd=right;action=4;dialog.accept();});
+    connect(rangeButton,&QPushButton::clicked,&dialog,[&]{
+        QDialog range(&dialog);range.setWindowTitle(tr("注释范围"));auto *l=column(&range);
+        l->addWidget(label(tr("固定提交：%1\n文件：%2").arg(qs(context.oid()),qs(context.display_path()))));
+        const auto controls=addCommitLineRange(&range,l,context.total_lines(),start,end,true);
+        connect(controls.go,&QPushButton::clicked,&range,&QDialog::accept);
+        auto *cancel=button(tr("取消"));l->addWidget(cancel);connect(cancel,&QPushButton::clicked,&range,&QDialog::reject);
+        if(range.exec()!=QDialog::Accepted||!controls.valid())return;
+        customStart=controls.start->value();customEnd=controls.end->value();action=4;dialog.accept();
+    });
     connect(blame,&QPushButton::clicked,&dialog,[&]{action=4;dialog.accept();});
     connect(back,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});connect(prev,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
     connect(next,&QPushButton::clicked,&dialog,[&]{action=3;dialog.accept();});connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
     setStatus(tr("已读取固定提交文本，未读取或修改工作树。"));
-    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||context.tree_id()!=repo_.tree_id()||qs(context.oid())!=detailOid_||pages_->currentWidget()!=historyPage_)return;
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||context.tree_id()!=repo_.tree_id()||qs(context.oid())!=detailOid_||pages_->currentWidget()!=historyPage_)return;
     if(action==5&&rememberedSearch_){const auto copy=*rememberedSearch_;showCommitContentSearch(copy);}
     else if(action==1){const auto split=context.path_key().rfind('/');requestCommitTree(split==std::string::npos?std::string{}:context.path_key().substr(0,split));}
     else if(action==2||action==3){gitdock::v1::Request r;auto *q=r.mutable_commit_file_context();*q=query;
         q->set_center_line(action==2?(start>query.radius()+1?start-query.radius()-1:1u):std::min(context.total_lines(),end+query.radius()+1));
         queue({Kind::CommitFileContext,std::move(r)});
-    }else if(action==4&&context.total_lines()&&!repo_.shallow()){
+    }else if(action==4&&context.total_lines()&&!repo_.shallow()&&customStart>0&&customEnd>=customStart&&customEnd<=context.total_lines()&&customEnd-customStart<101){
         gitdock::v1::Request r;auto *q=r.mutable_commit_blame();q->set_tree_id(context.tree_id());q->set_oid(context.oid());
         q->set_path_key(context.path_key());q->set_start_line(customStart);q->set_end_line(customEnd);queue({Kind::CommitBlame,std::move(r)});
     }
@@ -5626,7 +5675,7 @@ void MainWindow::showCommitBlame(const gitdock::v1::CommitBlame &blame){
     auto *whitespace=new QCheckBox(tr("忽略空白"),&dialog);whitespace->setChecked(blame.ignore_whitespace());layout->addWidget(whitespace);
     connect(whitespace,&QCheckBox::toggled,&dialog,[&](bool){action=6;dialog.accept();});
     auto *back=buttons->addButton(tr("返回历史文本"),QDialogButtonBox::ActionRole);auto *open=buttons->addButton(tr("打开来源提交"),QDialogButtonBox::ActionRole);open->setEnabled(false);
-    auto *previous=buttons->addButton(tr("追溯上一个版本"),QDialogButtonBox::ActionRole);previous->setEnabled(false);previous->setToolTip(tr("根提交、无可读取前一版本、二进制或超预算时不可上溯"));
+    auto *previous=buttons->addButton(tr("追溯上一个版本"),QDialogButtonBox::ActionRole);previous->setObjectName("commitBlamePrevious");previous->setEnabled(false);previous->setToolTip(tr("根提交、无可读取前一版本、二进制或超预算时不可上溯"));
     auto selectedBlock=[&]()->int{
         if(annotations->isVisible()&&annotations->currentRow()>=0&&!annotations->selectedItems().isEmpty()){
             const auto line=blame.source_lines(annotations->currentRow()).line();for(int i=0;i<blame.blocks_size();++i){const auto &v=blame.blocks(i);if(line>=v.first_line()&&line<v.first_line()+v.line_count())return i;}
@@ -6314,15 +6363,9 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
         QDialog pending(this);pending.setWindowTitle(tr("仓库完整性 · 待运行"));auto *l=column(&pending);l->addWidget(label(tr("当前未关联历史报告。未执行任何校验，不能判定通过。")));
         auto *back=button(tr("返回"));l->addWidget(back);connect(back,&QPushButton::clicked,&pending,&QDialog::reject);pending.exec();break;}
     case 3:{
-        if(detailOid_!=selectedOid||path.isEmpty())return;
-        QDialog range(this);range.setWindowTitle(tr("逐行追溯"));auto *l=column(&range);
-        l->addWidget(label(tr("固定提交：%1\n文件：%2").arg(selectedOid,visiblePath(QString::fromUtf8(path)))));
-        auto *start=new QSpinBox;start->setRange(1,65536);start->setValue(1);start->setObjectName("componentBlameStart");l->addWidget(start);
-        auto *end=new QSpinBox;end->setRange(1,65536);end->setValue(1);end->setObjectName("componentBlameEnd");l->addWidget(end);
-        auto *run=button(tr("读取选定行"));l->addWidget(run);connect(run,&QPushButton::clicked,&range,&QDialog::accept);
-        if(range.exec()==QDialog::Accepted&&!active_&&repo_.tree_id()==tree&&detailOid_==selectedOid&&pages_->currentWidget()==historyPage_&&end->value()>=start->value()&&end->value()-start->value()<101){
-            gitdock::v1::Request r;auto *q=r.mutable_commit_blame();q->set_tree_id(tree);q->set_oid(utf8(selectedOid));q->set_path_key(path.toStdString());q->set_start_line(start->value());q->set_end_line(end->value());queue({Kind::CommitBlame,std::move(r)});
-        }break;}
+        if(detailOid_!=selectedOid||path.isEmpty()||pages_->currentWidget()!=historyPage_)return;
+        if(files_->currentRow()<0||!files_->item(files_->currentRow(),0)||files_->item(files_->currentRow(),0)->data(Qt::UserRole).toByteArray()!=path)return;
+        gitdock::v1::Request r;auto *q=r.mutable_commit_line_scope();q->set_tree_id(tree);q->set_oid(utf8(selectedOid));q->set_path_key(path.toStdString());queue({Kind::CommitLineScope,std::move(r)});break;}
     case 4:
         // Existing staged coordinates are never reused for a write. A fresh
         // preview query validates the selected snapshot; stale results fail.

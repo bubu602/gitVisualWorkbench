@@ -2,9 +2,9 @@
 //! No source metadata/carried task history or service/network execution.
 use super::*;
 use super::maintenance::{snapshot,read_file,hex};
-use super::maintenance_integrity::capture_roots;
+use super::maintenance_integrity::{capture_roots,Roots};
 use super::storage_pack::sha256;
-use crate::pb::{MaintenanceSpaceQuery,StorageStaticInfo,StorageCapabilityQuery,StorageCapability,StorageComponentKind as K};
+use crate::pb::{MaintenanceSpaceQuery,StorageStaticInfo,StorageCapabilityQuery,StorageCapability,StorageComponentKind as K,StorageStaticExportQuery,StorageStaticExportResult};
 use cap_std::{ambient_authority,fs::Dir};
 use std::collections::{BTreeMap,BTreeSet};
 
@@ -76,8 +76,27 @@ fn static_ref_rows(raw:&[u8],separator:char,len:usize,refs:&BTreeMap<String,Stri
     if direct!=*refs{return Err(failure(ErrorCode::GitFailed,"私有引用目录与固定映射不一致"));}
     Ok((direct,peeled))
 }
+pub(super) struct StaticExportPlan{
+    generation:u64,token:Vec<u8>,zip:Vec<u8>,files_digest:[u8;32],roots:Roots,identity:[(u64,u64);3],
+}
+fn files_digest(files:&BTreeMap<String,Vec<u8>>)->[u8;32]{
+    let mut h=Sha256::new();h.update(b"gitdock-static-object-catalog-v1");
+    for (name,data) in files{h.update((name.len()as u64).to_be_bytes());h.update(name.as_bytes());h.update((data.len()as u64).to_be_bytes());h.update(data);}
+    h.finalize().into()
+}
+impl Context{
+    pub fn discard_static_export(&mut self){self.static_export=None;}
+}
+fn static_source_match(ctx:&Context,plan:&StaticExportPlan,c:&Cancel)->Result<()>{
+    if *c.borrow(){return Err(canceled());}
+    if preview_context_identity(ctx)?!=plan.identity||ctx.opened_identity!=Some(plan.identity)||
+       files_digest(&snapshot(ctx,&ctx.repo.tree_id,c,None)?)!=plan.files_digest||capture_roots(ctx,&ctx.repo.tree_id,true,c)?!=plan.roots{
+        return Err(failure(ErrorCode::StaleContext,"对象或引用目录已变化；重新生成静态元数据复核"));
+    }Ok(())
+}
 impl Git{
-    pub async fn storage_static_info(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<StorageStaticInfo>{
+    pub async fn storage_static_info(&self,ctx:&mut Context,q:&MaintenanceSpaceQuery,generation:u64,cancel:Cancel)->Result<StorageStaticInfo>{
+        ctx.static_export=None;
         let files=snapshot(ctx,&q.tree_id,&cancel,None)?;
         let roots=capture_roots(ctx,&q.tree_id,true,&cancel)?;
         let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;let path=scratch.path();
@@ -128,8 +147,41 @@ impl Git{
         }
         if observed_packs!=pack_names{return Err(failure(ErrorCode::GitFailed,"静态元数据模拟读回不完整"));}
         if snapshot(ctx,&q.tree_id,&cancel,None)?!=files||capture_roots(ctx,&q.tree_id,true,&cancel)?!=roots{return Err(failure(ErrorCode::StaleContext,"源对象或引用变化，模拟结果失效"));}
-        Ok(StorageStaticInfo{tree_id:q.tree_id.clone(),verified:true,direct_refs:refs.len() as u32,packs:pack_names.len() as u32,
-            info_refs_sha256:sha256(&raw_refs),info_packs_sha256:sha256(&raw_packs),peeled_refs:observed.1.len() as u32,info_refs_bytes:raw_refs.len() as u64,info_packs_bytes:raw_packs.len() as u64,independent_ref_catalog_verified:true,source_snapshot_rechecked:true})
+        let mut result=StorageStaticInfo{tree_id:q.tree_id.clone(),verified:true,direct_refs:refs.len() as u32,packs:pack_names.len() as u32,
+            info_refs_sha256:sha256(&raw_refs),info_packs_sha256:sha256(&raw_packs),peeled_refs:observed.1.len() as u32,info_refs_bytes:raw_refs.len() as u64,info_packs_bytes:raw_packs.len() as u64,independent_ref_catalog_verified:true,source_snapshot_rechecked:true,..Default::default()};
+        #[cfg(target_os="linux")]
+        {
+            // Other platforms and over-budget ZIPs retain observation only.
+            // No OID or pack names leave this validated private context until
+            // the user separately selects and confirms a protected output.
+            if let (Ok(zip),Some(identity))=(super::maintenance_export::static_metadata_zip(raw_refs,raw_packs),ctx.opened_identity){
+                use std::io::Read;
+                let mut token=vec![0u8;32];std::fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut token)).map_err(|_|failed())?;
+                let plan=StaticExportPlan{generation,token:token.clone(),zip,files_digest:files_digest(&files),roots,identity};
+                static_source_match(ctx,&plan,&cancel)?;
+                result.export_plan_id=token;result.export_zip_sha256=sha256(&plan.zip);result.export_zip_bytes=plan.zip.len()as u64;
+                ctx.static_export=Some(Arc::new(plan));
+            }
+        }
+        Ok(result)
+    }
+    pub async fn storage_static_export(&self,ctx:&mut Context,q:&StorageStaticExportQuery,generation:u64,cancel:Cancel)->Result<StorageStaticExportResult>{
+        let plan=ctx.static_export.take().ok_or_else(||failure(ErrorCode::StaleContext,"静态元数据复核不存在或已消费"))?;
+        if !q.explicitly_publish_local||q.export_plan_id!=plan.token||q.tree_id!=ctx.repo.tree_id||plan.generation.checked_add(1)!=Some(generation)||q.expected_zip_sha256!=sha256(&plan.zip)||q.expected_zip_bytes!=plan.zip.len()as u64{
+            return Err(failure(ErrorCode::StaleContext,"静态元数据输出授权不匹配；重新复核"));
+        }
+        static_source_match(ctx,&plan,&cancel)?;
+        let roots=[PathBuf::from(&ctx.repo.root),PathBuf::from(&ctx.repo.git_dir),PathBuf::from(&ctx.repo.common_dir)];
+        let dest=crate::backup_destination::Destination::prepare_static_zip(&q.destination_path,&roots,&cancel)?;
+        let scratch=Self::private_git_cache(ctx,None)?;let private=scratch.path().join("static-metadata.zip");
+        use std::io::Write;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&private).and_then(|mut f|{f.write_all(&plan.zip)?;f.sync_all()}).map_err(|_|failed())?;
+        let receipt=dest.publish_static_zip(&private,&plan.zip,&cancel,||static_source_match(ctx,&plan,&cancel))?;
+        let never=watch::channel(false).1;
+        let source_ok=static_source_match(ctx,&plan,&never).is_ok();
+        Ok(StorageStaticExportResult{tree_id:q.tree_id.clone(),export_plan_id:q.export_plan_id.clone(),
+            zip_sha256:receipt.sha256,zip_bytes:receipt.bytes,destination_created:true,
+            published_verified:receipt.verified&&source_ok,source_snapshot_rechecked:source_ok})
     }
     pub async fn storage_capability(&self,ctx:&Context,q:&StorageCapabilityQuery,cancel:Cancel)->Result<StorageCapability>{
         super::config_overview::direct_context(ctx,&q.tree_id)?;

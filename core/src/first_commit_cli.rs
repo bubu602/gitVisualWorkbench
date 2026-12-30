@@ -953,6 +953,25 @@ pub(crate) struct PreparedNavigation<'a>{
     absent:Option<PathBuf>,guard:Option<PreparedStage<'a>>,logs:RefLogSnapshot,head_update:Option<String>,child:Child,isolation:Isolation,locks:Vec<(PathBuf,Identity)>,
 }
 impl<'a> PreparedNavigation<'a>{
+    // Ordinary single-main profile: only an absent lightweight tag for the
+    // unchanged current commit. Never accept a caller-supplied arbitrary
+    // object or existing tag, and never commit the verify-main transaction.
+    pub(crate) async fn tag_current(root:&Path,exe:&Path,main:&str,tag:&str,lease:&'a IndexLease)->Result<Self>{
+        leaf(tag)?;if tag.eq_ignore_ascii_case("main")||tag.eq_ignore_ascii_case("HEAD")||
+            !matches!(main.len(),40|64)||!main.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(Error::Invalid);}
+        let g=root.join(".git");let p=g.join("refs/tags").join(tag);
+        for path in [g.join("packed-refs"),g.join("packed-refs.lock"),p.clone(),g.join("logs/refs/tags").join(tag)]{absent(&path)?;}
+        let mut guard=PreparedStage::pin(root,exe,"main",main,lease).await?;
+        let checks=vec![(g.join("refs/heads/main"),main.to_owned())];
+        let q=format!("start\noption no-deref\ncreate refs/tags/{tag} {main}\nprepare\n");
+        let locks=vec![g.join("refs/tags").join(format!("{tag}.lock"))];
+        let mut result=match Self::pin(root,exe,b"ref: refs/heads/main\n",checks,Some(p),q,locks,lease,None).await{
+            Ok(p)=>p,Err(e)=>{let _=guard.finish().await;return Err(e);}
+        };
+        result.guard=Some(guard);
+        if let Err(e)=result.verify(){result.abort().await;return Err(e);}Ok(result)
+    }
+
     pub(crate) async fn tag(root:&Path,exe:&Path,main:&str,other:&str,tag:&str,object:&str,lease:&'a IndexLease)->Result<Self>{
         leaf(other)?;leaf(tag)?;
         let valid=|x:&str|matches!(x.len(),40|64)&&x.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));

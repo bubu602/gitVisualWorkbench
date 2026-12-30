@@ -119,12 +119,36 @@ HTTPS-only bounded download to a new runner-temp directory; exact hash before
 any extraction. The verifier checks all entries before new-only bounded
 extraction, rejects traversal/reparse/symlinks, hardlinks, case/namespace/DOS
 aliases, encrypted/special entries, and reads back the entire runtime.
-Unique exact `nsis-3.13/makensis.exe` and actual `/VERSION` output `v3.13`
-required; explicitly select absolute `CPACK_NSIS_EXECUTABLE` and exact PATH
+Exactly two canonical compiler members are required: root
+`nsis-3.13/makensis.exe` (2,560 bytes) and
+`nsis-3.13/Bin/makensis.exe` (468,992 bytes). Independently verify their
+SHA-256 and full runtime manifest, and select **only** the absolute root
+entrypoint; actual `/VERSION` output `v3.13` remains required.
+Explicitly select absolute `CPACK_NSIS_EXECUTABLE` and exact PATH
 resolution, reverify the whole runtime before and after CPack. Separate
 toolchain artifact preserves candidate/run, actual archive/runtime/executable
 hashes, observed version and pre/post verification. No system package install,
 fallback, or approval of Git, GUI desktop, signing, package, or release.
 Independent installer artifact remains unchanged and requires its original
-review. Source fixture tests only; native official ZIP provisioning has not
-yet run in this checkpoint.
+review. CI61 native Windows raw-header fixture tests passed, official ZIP download
+and SHA gate passed, but prepare refused the real two-member layout.
+Artifact 18216019738, run 52693470364, candidate
+333e4f37f545684edab9d17419adf61ca67febb68e0133ba742a7a937c8b975e,
+reported ValueError and verified=false. The exact official 2,363,925-byte
+archive was independently retrieved and SHA-256 verified. Before the fix its
+441 entries passed the path/type/raw header guards but the last unique-basename
+guard refused the real root/Bin pair. The independent member hashes are:
+
+- root: `4ec390d0f96f9728507fbc2f4e91311dd90bfc6c8ddfe2159357b3651ae151c0`
+- Bin: `65343c225ec88393cc4453b0963caf63f763f42f48cb55736d51893ff2e29d4a`
+
+They are different actual executable bytes. The corrected parser requires both
+exact paths, rejects all other same-basename locations and spelling aliases,
+and retains the immutable URL/ZIP SHA and every other namespace/readback guard.
+Inert synthetic tests 5/5 passed locally. Bounded actual extraction and
+independent complete readback of the official archive passed locally on Linux,
+with runtime manifest SHA-256
+`1856ea8fe384b3920ecfedfdc5040af20ac3887740f94833ff3bdba33722afc1`.
+No executable was run, no Windows native version/CPack proof or formal release
+claim yet. A future native refusal records only the fixed internal guard
+reason, never arbitrary filesystem paths/error content.

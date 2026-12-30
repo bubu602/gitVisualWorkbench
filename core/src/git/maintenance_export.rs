@@ -33,11 +33,15 @@ fn u32le(v:&mut Vec<u8>,n:u32){v.extend_from_slice(&n.to_le_bytes());}
 fn read16(raw:&[u8],at:usize)->Result<u16>{Ok(u16::from_le_bytes(raw.get(at..at+2).ok_or_else(failed)?.try_into().map_err(|_|failed())?))}
 fn read32(raw:&[u8],at:usize)->Result<u32>{Ok(u32::from_le_bytes(raw.get(at..at+4).ok_or_else(failed)?.try_into().map_err(|_|failed())?))}
 fn fixed_entry(name:&str)->bool{matches!(name,"summary.json"|"README.txt")}
-fn zip_store(entries:&[(&str,Vec<u8>)])->Result<Vec<u8>>{
+fn zip_store(entries:&[(&str,Vec<u8>)])->Result<Vec<u8>>{zip_store_checked(entries,fixed_entry)}
+pub(super) fn static_metadata_zip(refs:Vec<u8>,packs:Vec<u8>)->Result<Vec<u8>>{
+    zip_store_checked(&[("info/refs",refs),("objects/info/packs",packs)],|name|matches!(name,"info/refs"|"objects/info/packs"))
+}
+fn zip_store_checked(entries:&[(&str,Vec<u8>)],allowed:impl Fn(&str)->bool)->Result<Vec<u8>>{
     let mut archive=Vec::new();let mut central=Vec::new();
     if entries.len()!=2{return Err(invalid());}
     for (name,data) in entries{
-        if !fixed_entry(name)||data.len()>ZIP_CAP{return Err(limited());}
+        if !allowed(name)||data.len()>ZIP_CAP{return Err(limited());}
         let offset=archive.len() as u32;let crc=crc32(data);let size=data.len() as u32;let n=name.len() as u16;
         u32le(&mut archive,0x04034b50);u16le(&mut archive,20);u16le(&mut archive,0);u16le(&mut archive,0);
         u16le(&mut archive,0);u16le(&mut archive,0x21);u32le(&mut archive,crc);u32le(&mut archive,size);u32le(&mut archive,size);

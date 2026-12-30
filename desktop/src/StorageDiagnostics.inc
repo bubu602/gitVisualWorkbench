@@ -1,13 +1,14 @@
 // GD-147 actual private info/refs and objects/info/packs generation/readback.
-void MainWindow::showStorageStaticInfo(const gitdock::v1::StorageStaticInfo &info){
-    QDialog dialog(this);dialog.setWindowTitle(tr("静态服务元数据（独立副本模拟）"));dialog.resize(880,470);
+void MainWindow::showStorageStaticInfo(const gitdock::v1::StorageStaticInfo &info,quint64 requestId){
+    QDialog dialog(this);dialog.setWindowTitle(tr("静态服务元数据（独立副本模拟）"));dialog.resize(940,610);
     auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("存储与传输 / GD-147"),"section"));
     auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
     l->addWidget(label(tr("目标：当前仓库的独立对象副本，安全替代引用名称")));
+    auto *source=label(tr("当前源：%1").arg(visiblePath(qs(repo_.root()))));source->setTextFormat(Qt::PlainText);source->setToolTip(visiblePath(qs(repo_.root())));l->addWidget(source);
     l->addWidget(label(tr("更新范围：静态传输辅助文件（模拟）")));
     auto *force=new QCheckBox(tr("强制重写源服务文件（不可用）"));force->setEnabled(false);l->addWidget(force);
     l->addWidget(label(tr("命令：git update-server-info（仅私有副本）")));
-    l->addWidget(label(tr("不假设当前仓库已配置静态服务，不部署服务或修改源文件。")));l->addStretch();
+    l->addWidget(label(tr("不假设当前仓库已配置静态服务，不部署服务或修改源文件。")));
     auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
     const bool verified=info.verified()&&info.independent_ref_catalog_verified()&&info.source_snapshot_rechecked();
     auto *status=label(verified?tr("私有元数据已生成并按映射验证；独立原生引用目录与对象包清单一致；源仓库未更新。"):tr("模拟未通过，禁止依赖结果。"));
@@ -21,7 +22,26 @@ void MainWindow::showStorageStaticInfo(const gitdock::v1::StorageStaticInfo &inf
     exact->setObjectName("storageStaticExactReadback");r->addWidget(exact);
     for(int row=0;row<2;++row)if(auto *item=table->item(row,2))item->setToolTip(verified?item->text():tr("未核实"));
     if(!verified)table->setEnabled(false);
+    const bool exportReady=verified&&info.export_plan_id().size()==32&&QRegularExpression("^[0-9a-f]{64}$").match(qs(info.export_zip_sha256())).hasMatch()&&info.export_zip_bytes()>0&&info.export_zip_bytes()<=64*1024;
+    auto *destination=new QLineEdit;destination->setObjectName("storageStaticExportDirectory");destination->setReadOnly(true);
+    auto *choose=button(tr("选择独立输出目录…"));choose->setObjectName("storageStaticExportChoose");choose->setEnabled(exportReady);
+    auto *name=new QLineEdit("metadata");name->setObjectName("storageStaticExportName");name->setEnabled(exportReady);
+    auto *consent=new QCheckBox(tr("明确同意仅本机新建 ZIP（含实际对象标识和替代引用；不会部署或联网）"));
+    consent->setObjectName("storageStaticExportConsent");consent->setEnabled(exportReady);
+    auto *publish=button(tr("输出已核验私有元数据（新文件）"));publish->setObjectName("storageStaticExportConfirm");publish->setEnabled(false);
+    l->addWidget(label(exportReady?tr("可选输出：仅两份实际私有文件；ZIP SHA-256 %1，%2 字节。选定安全独立目录，永不覆盖。替代引用不是实际服务器配置。").arg(qs(info.export_zip_sha256())).arg(info.export_zip_bytes()):tr("当前平台或预算未提供安全新文件发布；仍可查看私有结果。")));
+    l->addWidget(destination);l->addWidget(choose);l->addWidget(label(tr("输出标识（gitdock-static-标识.zip）")));l->addWidget(name);l->addWidget(consent);l->addWidget(publish);l->addStretch();
+    auto update=[&]{publish->setEnabled(exportReady&&consent->isChecked()&&!destination->text().isEmpty()&&QRegularExpression("^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$").match(name->text()).hasMatch());};
+    connect(choose,&QPushButton::clicked,&dialog,[&]{const auto dir=QFileDialog::getExistingDirectory(&dialog,tr("选择安全独立输出目录"));if(!dir.isEmpty()){destination->setText(canonicalMaintenanceDirectory(dir));consent->setChecked(false);update();}});
+    connect(name,&QLineEdit::textChanged,&dialog,[&]{consent->setChecked(false);update();});
+    connect(destination,&QLineEdit::textChanged,&dialog,[&]{consent->setChecked(false);update();});
+    connect(consent,&QCheckBox::toggled,&dialog,[&]{update();});bool accepted=false;const auto gen=generation_;
+    connect(publish,&QPushButton::clicked,&dialog,[&]{if(publish->isEnabled()){accepted=true;dialog.accept();}});
     auto *close=button(tr("关闭"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
+    if(accepted&&exportReady&&consent->isChecked()&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==info.tree_id()&&pages_->currentWidget()==historyPage_){
+        gitdock::v1::Request request;auto *q=request.mutable_storage_static_export();q->set_tree_id(info.tree_id());q->set_export_plan_id(info.export_plan_id());
+        q->set_destination_path(utf8(QDir(destination->text()).filePath("gitdock-static-"+name->text()+".zip")));q->set_explicitly_publish_local(true);q->set_expected_zip_sha256(info.export_zip_sha256());q->set_expected_zip_bytes(info.export_zip_bytes());queue({Kind::StorageStaticExport,std::move(request)});
+    }else if(exportReady&&!active_&&generation_==gen)retireScopedReadReceipt(requestId);
 }
 namespace {
 QStringList storageComponentNames(){return {"GD-142 · 接收远程对象","GD-143 · 发送对象包","GD-144 · 抓取服务端","GD-145 · 推送接收端","GD-146 · 远程归档服务","GD-148 · Git 服务状态","GD-149 · HTTP 服务适配","GD-150 · 受限登录环境"};}

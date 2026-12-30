@@ -13,6 +13,7 @@
 #include <QPushButton>
 #include <QTableWidget>
 #include <QStackedWidget>
+#include <QSplitter>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -22,6 +23,29 @@
 namespace {
 QString text(const std::string &s){return QString::fromStdString(s);}
 QLabel *plain(const QString &s){auto *l=new QLabel(s);l->setTextFormat(Qt::PlainText);l->setWordWrap(true);return l;}
+// GD-014: only direct local counts are observed. Never imply that scope
+// order is an effective-value computation or that unread layers are absent.
+QTableWidget *configScopeTable(QWidget *parent, const QString &local, const QString &projection){
+    auto *table=new QTableWidget(4,3,parent);
+    table->setObjectName("configDraftScopes");
+    table->setAccessibleName(QObject::tr("配置来源与观察状态（选择行不改变编辑作用域）"));
+    table->setHorizontalHeaderLabels({QObject::tr("配置来源"),QObject::tr("观察值 / 记录"),QObject::tr("作用域状态")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setWordWrap(true);
+    table->verticalHeader()->hide();
+    table->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    const QStringList names={QObject::tr("本仓库 · 直接本地"),QObject::tr("工作树"),QObject::tr("全局"),QObject::tr("系统")};
+    for(int i=0;i<names.size();++i){
+        const QStringList cells={names[i],i==0?local:QObject::tr("未知（未读取）"),i==0?projection:QObject::tr("不推断继承 / 生效值")};
+        for(int j=0;j<cells.size();++j){auto *item=new QTableWidgetItem(cells[j]);item->setToolTip(cells[j]);table->setItem(i,j,item);}
+    }
+    table->selectRow(0);
+    return table;
+}
+
 }
 
 void MainWindow::showMaintenanceConfig(const gitdock::v1::MaintenanceConfigOverview &c){
@@ -196,23 +220,38 @@ void MainWindow::showBatchCheck(){
 void MainWindow::openConfigDraft(){
     if(!hasRepo_||active_)return;
     const auto tree=repo_.tree_id();const auto gen=generation_;
-    QDialog dialog(this);dialog.setWindowTitle(tr("本地配置编辑草稿"));auto *v=new QVBoxLayout(&dialog);
-    v->addWidget(plain(tr("作用域：当前仓库直接本地配置。不会修改全局配置或展开 include。此处仅预览拟议变更，不保存或执行。")));
-    auto *key=new QComboBox;key->setObjectName("draftConfigTarget");
+    QDialog dialog(this);dialog.setWindowTitle(tr("本地配置编辑草稿"));dialog.setObjectName("configDraftEditor");auto *v=new QVBoxLayout(&dialog);
+    v->addWidget(plain(tr("仓库配置 · git config\n作用域：当前仓库直接本地配置。不会修改全局配置或展开 include。此处仅预览拟议变更，不保存或执行。")));
+    auto *split=new QSplitter(Qt::Horizontal,&dialog);split->setObjectName("configDraftSplit");split->setChildrenCollapsible(false);
+    auto *sources=new QWidget(split);auto *sourceLayout=new QVBoxLayout(sources);sourceLayout->setContentsMargins(0,0,4,0);
+    sourceLayout->addWidget(plain(tr("配置来源 · 尚未核对")));
+    auto *scopeTable=configScopeTable(sources,tr("待核对（值不披露）"),tr("唯一拟议目标"));
+    sourceLayout->addWidget(scopeTable,1);
+    sourceLayout->addWidget(plain(tr("本机有效优先级和继承值未知。表格选择不改变编辑作用域；这里只会读取当前仓库的直接记录，不是完整配置链。")));
+    auto *editor=new QWidget(split);auto *editLayout=new QVBoxLayout(editor);editLayout->setContentsMargins(4,0,0,0);
+    editLayout->addWidget(plain(tr("编辑配置（仅草稿）")));
+    auto *key=new QComboBox;key->setObjectName("draftConfigTarget");key->setAccessibleName(tr("配置项"));
     key->addItem("pull.rebase",gitdock::v1::CONFIG_DRAFT_PULL_REBASE);key->addItem("user.name",gitdock::v1::CONFIG_DRAFT_USER_NAME);
     key->addItem("user.email",gitdock::v1::CONFIG_DRAFT_USER_EMAIL);key->addItem("commit.gpgsign",gitdock::v1::CONFIG_DRAFT_SIGNING);
     key->addItem(tr("alias.<name>"),gitdock::v1::CONFIG_DRAFT_ALIAS);
     auto *alias=new QLineEdit;alias->setObjectName("draftAliasName");alias->setMaxLength(64);alias->setPlaceholderText(tr("别名名（字母开头，只含字母、数字、连字符）"));
-    auto *candidate=new QLineEdit;candidate->setObjectName("draftConfigValue");candidate->setMaxLength(1024);candidate->setPlaceholderText(tr("拟议设定值（不回显在结果中）"));
+    auto *candidate=new QLineEdit;candidate->setObjectName("draftConfigValue");candidate->setAccessibleName(tr("拟议本地值"));candidate->setMaxLength(1024);candidate->setPlaceholderText(tr("拟议设定值（不回显在结果中）"));
+    auto *local=new QCheckBox(tr("仅本仓库（直接本地）"));local->setObjectName("draftConfigLocalOnly");local->setChecked(true);local->setEnabled(false);
     auto *remove=new QCheckBox(tr("拟议移除该键的所有本地记录"));remove->setObjectName("draftConfigRemove");
-    auto *hint=plain(QString());v->addWidget(key);v->addWidget(alias);v->addWidget(candidate);v->addWidget(remove);v->addWidget(hint);
-    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *review=new QPushButton(tr("核对只读草稿"));auto *cancel=new QPushButton(tr("取消"));review->setAutoDefault(false);cancel->setAutoDefault(false);actions->addWidget(review);actions->addWidget(cancel);
+    auto *hint=plain(QString());hint->setObjectName("draftConfigHint");
+    editLayout->addWidget(plain(tr("配置项")));editLayout->addWidget(key);editLayout->addWidget(alias);
+    editLayout->addWidget(plain(tr("拟议本地值（不会预填未知旧值）")));editLayout->addWidget(candidate);
+    editLayout->addWidget(local);editLayout->addWidget(remove);editLayout->addWidget(hint);editLayout->addStretch();
+    split->addWidget(sources);split->addWidget(editor);split->setStretchFactor(0,3);split->setStretchFactor(1,2);split->setSizes({540,360});v->addWidget(split,1);
+    auto *args=plain(QString());args->setObjectName("draftConfigActionPreview");v->addWidget(args);
+    auto *actions=new QHBoxLayout;v->addLayout(actions);auto *review=new QPushButton(tr("核对只读草稿"));review->setObjectName("draftConfigReview");auto *cancel=new QPushButton(tr("取消"));cancel->setObjectName("draftConfigCancel");auto *save=new QPushButton(tr("保存配置（未开放）"));save->setObjectName("draftConfigSaveBlocked");save->setEnabled(false);review->setAutoDefault(false);cancel->setAutoDefault(false);save->setAutoDefault(false);actions->addStretch();actions->addWidget(review);actions->addWidget(cancel);actions->addWidget(save);
     auto refresh=[&]{const auto kind=key->currentData().toInt();const bool isAlias=kind==gitdock::v1::CONFIG_DRAFT_ALIAS;alias->setVisible(isAlias);candidate->setEnabled(!remove->isChecked());
         hint->setText(remove->isChecked()?tr("拟议删除本地覆盖；继承值及全局来源仍未知。"):isAlias?tr("只检查别名首词关联与可能外部程序风险；任何命令都不运行。"):kind==gitdock::v1::CONFIG_DRAFT_PULL_REBASE||kind==gitdock::v1::CONFIG_DRAFT_SIGNING?tr("支持布尔值 true / false。"):tr("身份不能空白或包含控制字符；邮箱需有效基本地址形态。"));
+        args->setText(remove->isChecked()?tr("拟议操作：仅本仓库 · 移除所选键的所有记录。不会执行。"):tr("拟议操作：仅本仓库 · 设定所选键。值不在命令预览中回显。不会执行。"));
         review->setEnabled((!isAlias||!alias->text().isEmpty())&&(remove->isChecked()||!candidate->text().trimmed().isEmpty()));
     };
     connect(key,qOverload<int>(&QComboBox::currentIndexChanged),&dialog,refresh);connect(alias,&QLineEdit::textChanged,&dialog,refresh);connect(candidate,&QLineEdit::textChanged,&dialog,refresh);connect(remove,&QCheckBox::toggled,&dialog,refresh);
-    connect(review,&QPushButton::clicked,&dialog,&QDialog::accept);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);refresh();dialog.resize(700,380);
+    connect(review,&QPushButton::clicked,&dialog,&QDialog::accept);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);refresh();dialog.resize(990,560);
     if(dialog.exec()!=QDialog::Accepted||active_||!hasRepo_||repo_.tree_id()!=tree||generation_!=gen)return;
     gitdock::v1::Request r;auto *q=r.mutable_config_draft();q->set_tree_id(tree);q->set_target(static_cast<gitdock::v1::ConfigDraftTarget>(key->currentData().toInt()));q->set_remove(remove->isChecked());
     if(q->target()==gitdock::v1::CONFIG_DRAFT_ALIAS)q->set_alias_name(alias->text().toStdString());
@@ -222,11 +261,15 @@ void MainWindow::openConfigDraft(){
 
 void MainWindow::showConfigDraft(const gitdock::v1::ConfigDraftPreview &p){
     if(p.current_empty_count()>p.current_count()||p.planned_count()!=quint32(!p.remove()))return;
-    QDialog dialog(this);dialog.setWindowTitle(tr("本地配置草稿复核"));auto *v=new QVBoxLayout(&dialog);
+    QDialog dialog(this);dialog.setWindowTitle(tr("本地配置草稿复核"));dialog.setObjectName("configDraftResult");auto *v=new QVBoxLayout(&dialog);
     const QStringList labels={"?", "pull.rebase", "user.name", "user.email", "commit.gpgsign", "alias"};
     const auto kind=int(p.target());if(kind<=0||kind>=labels.size())return;
     v->addWidget(plain(tr("目标：%1 · 直接本地配置\n核对时记录 %2 条（空值 %3 条），拟议记录 %4 条。值未披露。未展开 include %5 条。")
         .arg(labels[kind]).arg(p.current_count()).arg(p.current_empty_count()).arg(p.planned_count()).arg(p.include_count())));
+    auto *table=configScopeTable(&dialog,tr("%1 条（空值 %2 条；值已隐藏）").arg(p.current_count()).arg(p.current_empty_count()),
+        tr("草稿：%1 → %2 条；未保存").arg(p.current_count()).arg(p.planned_count()));
+    v->addWidget(table,1);
+    if(p.remove())v->addWidget(plain(tr("移除覆盖草稿：若未来执行，直接本地记录拟为零。实际继承值及来源未读取；不能确定移除后的生效值。")));
     if(p.current_count()>1)v->addWidget(plain(tr("存在多值记录。拟议替换为单值或全部移除；尚未获得逐项写入授权。")));
     if(p.target()==gitdock::v1::CONFIG_DRAFT_ALIAS&&!p.remove()){
         v->addWidget(plain(p.alias_shell_like()?tr("高风险：拟议首词链可能调用外部解释器。"):tr("未在已识别首词链发现 !；这不表示可安全执行。")));
@@ -234,5 +277,8 @@ void MainWindow::showConfigDraft(const gitdock::v1::ConfigDraftPreview &p){
         if(p.alias_expansion_unknown())v->addWidget(plain(tr("存在未知、含引号、多值或未展开配置，不能确定完整别名展开。")));
     }
     v->addWidget(plain(tr("当前是只读草稿，不是保存结果、写入权限或当前生效值。即使统计相同也不代表配置值未改变；重新核对可读取新快照。")));
-    auto *close=new QPushButton(tr("关闭（不保存）"));v->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.resize(720,360);dialog.exec();
+    auto *actions=new QHBoxLayout;v->addLayout(actions);actions->addStretch();
+    auto *close=new QPushButton(tr("关闭（不保存）"));close->setObjectName("draftConfigResultClose");actions->addWidget(close);
+    auto *save=new QPushButton(tr("保存配置（未开放）"));save->setObjectName("draftConfigSaveBlocked");save->setEnabled(false);actions->addWidget(save);
+    connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);dialog.resize(950,510);dialog.exec();
 }

@@ -25,6 +25,20 @@ pub(super) struct RenamePlan;
 #[cfg(not(target_os="linux"))]
 pub(super) struct Plan;
 impl Context{pub fn discard_ordinary_branch(&mut self){self.ordinary_branch=None;}}
+impl Context{pub fn discard_ordinary_lightweight_tag(&mut self){self.ordinary_lightweight_tag=None;}}
+impl Git{
+    pub async fn ordinary_lightweight_tag_prepare(&self,ctx:&mut Context,q:OrdinaryBranchPrepare,generation:u64,c:Cancel)->Result<OrdinaryBranchPlan>{
+        ctx.discard_ordinary_lightweight_tag();
+        #[cfg(target_os="linux")]{let p=Box::pin(linux::prepare_tag(self,ctx,q,generation,c)).await?;let report=p.report.clone();ctx.ordinary_lightweight_tag=Some(Arc::new(p));Ok(report)}
+        #[cfg(not(target_os="linux"))]{let _=(q,generation,c);Err(unsupported())}
+    }
+    pub async fn ordinary_lightweight_tag_confirm(&self,ctx:&mut Context,q:OrdinaryBranchConfirm,generation:u64,c:Cancel)->Result<OrdinaryBranchResult>{
+        let p=ctx.ordinary_lightweight_tag.take().ok_or_else(||failure(ErrorCode::StaleContext,"未找到一次性轻量标签计划；不要重复执行"))?;
+        #[cfg(target_os="linux")]{Box::pin(linux::confirm_tag(self,ctx,&p,q,generation,c)).await}
+        #[cfg(not(target_os="linux"))]{let _=(p,q,generation,c);Err(unsupported())}
+    }
+}
+
 impl Git{
     pub async fn ordinary_branch_prepare(&self,ctx:&mut Context,q:OrdinaryBranchPrepare,generation:u64,c:Cancel)->Result<OrdinaryBranchPlan>{
         ctx.discard_ordinary_branch();

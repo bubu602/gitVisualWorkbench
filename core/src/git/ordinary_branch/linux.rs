@@ -4,7 +4,7 @@
 //! outside the OS private-vault access boundary; cooperating Git writers are
 //! fenced by native index/HEAD/main/new-ref locks. Unknown is never retried.
 use super::*;
-use crate::{backup_archive::Archive,backup_destination::Selected,backup_manifest::{Manifest,ObjectFormat,Platform,EntryKind},first_commit_cli::{IndexLease,PreparedBranchRefs},index_transaction::Publication,task_ledger::{Ledger,Key,Confirmation,Intent,Outcome,State},task_store::{Store,RecordSpec,Kind}};
+use crate::{backup_archive::Archive,backup_destination::Selected,backup_manifest::{Manifest,ObjectFormat,Platform,EntryKind},first_commit_cli::{IndexLease,PreparedBranchRefs,PreparedNavigation},index_transaction::Publication,task_ledger::{Ledger,Key,Confirmation,Intent,Outcome,State},task_store::{Store,RecordSpec,Kind}};
 use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt};
 use cap_std::{ambient_authority,fs::{Dir,OpenOptions,MetadataExt,OpenOptionsExt}};
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{Read,Write},os::unix::fs::{MetadataExt as StdMeta,OpenOptionsExt as StdOpen,PermissionsExt},os::fd::AsRawFd,path::Path};
@@ -107,37 +107,58 @@ fn vault(q:&OrdinaryBranchPrepare,ctx:&Context,new:bool)->Result<PathBuf>{let v=
 fn spec(kind:Kind,id:Key,b:&[u8])->RecordSpec{RecordSpec{kind,id,len:b.len() as u64,digest:key(b)}}
 fn read(store:&Store,s:RecordSpec,c:&Cancel)->Result<Vec<u8>>{let mut out=Vec::new();store.read(s,||*c.borrow()).map_err(|_|stale())?.read_to_end(&mut out).map_err(|_|stale())?;if key(&out)!=s.digest{return Err(stale());}Ok(out)}
 fn verify_stored(p:&Plan,store:&Store,c:&Cancel)->Result<()> {if read(store,p.receipt,c)?!=p.record||read(store,p.backup,c)?.len() as u64!=p.backup.len{return Err(stale());}Ok(())}
-pub(in crate::git) struct Plan{pub(super) report:OrdinaryBranchPlan,query:OrdinaryBranchPrepare,generation:u64,image:Image,registration:Key,backup:RecordSpec,receipt:RecordSpec,record:Vec<u8>,plan:Key}
-pub(super) async fn prepare(g:&Git,ctx:&Context,q:OrdinaryBranchPrepare,generation:u64,c:Cancel)->Result<Plan>{
+pub(in crate::git) struct Plan{pub(super) report:OrdinaryBranchPlan,tag:bool,query:OrdinaryBranchPrepare,generation:u64,image:Image,registration:Key,backup:RecordSpec,receipt:RecordSpec,record:Vec<u8>,plan:Key}
+fn source_matches_create(ctx:&Context,image:&Image,m:&Manifest,name:&str,tag:bool)->Result<()> {
+    if !tag{return source_matches(ctx,image,m,name);}
+    // Keep exact single-main source/GDA profile and existing no-log gate.
+    // Tag namespace must already be an ordinary directory, completely empty.
+    if !image.get(".git/refs/tags").is_some_and(|r|r.dir)||
+        image.keys().any(|p|p.starts_with(".git/refs/tags/")||p.starts_with(".git/logs/refs/tags/")){
+        return Err(failure(ErrorCode::Unsupported,"仅支持尚无标签的严格普通仓库；现有标签和日志不会改动"));
+    }
+    source_matches_op(ctx,image,m,None,None,false)
+}
+pub(super) async fn prepare(g:&Git,ctx:&Context,q:OrdinaryBranchPrepare,generation:u64,c:Cancel)->Result<Plan>{Box::pin(prepare_scoped(g,ctx,q,generation,false,c)).await}
+pub(super) async fn prepare_tag(g:&Git,ctx:&Context,q:OrdinaryBranchPrepare,generation:u64,c:Cancel)->Result<Plan>{Box::pin(prepare_scoped(g,ctx,q,generation,true,c)).await}
+async fn prepare_scoped(g:&Git,ctx:&Context,q:OrdinaryBranchPrepare,generation:u64,tag:bool,c:Cancel)->Result<Plan>{
     if generation==0||!q.explicit_backup_and_vault||!q.create_only||q.tree_id!=ctx.repo.tree_id||q.target_oid!=ctx.repo.head_oid||!valid_name(&q.name)||!is_oid(&q.manifest_digest,64)||!is_oid(&q.archive_sha256,64){return Err(invalid());}
-    preflight(ctx,&c)?;let no=BTreeSet::new();let before=stable_image(ctx,&no,&c)?;let v=vault(&q,ctx,true)?;let bytes=selected_bytes(&q,&c)?;let selected=Archive::open(std::io::Cursor::new(&bytes),||*c.borrow()).map_err(|_|denied())?;source_matches(ctx,&before,selected.manifest(),&q.name)?;drop(selected);let (_private,native)=private_git(g,ctx)?;
+    preflight(ctx,&c)?;let no=BTreeSet::new();let before=stable_image(ctx,&no,&c)?;let v=vault(&q,ctx,true)?;let bytes=selected_bytes(&q,&c)?;let selected=Archive::open(std::io::Cursor::new(&bytes),||*c.borrow()).map_err(|_|denied())?;source_matches_create(ctx,&before,selected.manifest(),&q.name,tag)?;drop(selected);let (_private,native)=private_git(g,ctx)?;
     let store=Store::create(&v,&[&ctx.cwd]).map_err(|_|denied())?;let mut challenge=[0u8;32];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut challenge)).map_err(|_|failed())?;
-    let mut record=q.encode_to_vec();record.extend(challenge);record.extend(digest_image(&before).0);record.extend(key(&bytes).0);let plan=key(&record);let backup=spec(Kind::Backup,plan,&bytes);store.publish(backup,bytes.as_slice(),||*c.borrow()).map_err(|_|failed())?;
-    let mut archive=Archive::open(store.read(backup,||*c.borrow()).map_err(|_|failed())?,||*c.borrow()).map_err(|_|denied())?;source_matches(ctx,&before,archive.manifest(),&q.name)?;Box::pin(verify_actual_objects(&native,ctx,&before,archive.manifest(),&c)).await?;
+    let mut record=if tag{b"ordinary-lightweight-tag-v1\0".to_vec()}else{vec![]};record.extend(q.encode_to_vec());record.extend(challenge);record.extend(digest_image(&before).0);record.extend(key(&bytes).0);let plan=key(&record);let backup=spec(Kind::Backup,plan,&bytes);store.publish(backup,bytes.as_slice(),||*c.borrow()).map_err(|_|failed())?;
+    let mut archive=Archive::open(store.read(backup,||*c.borrow()).map_err(|_|failed())?,||*c.borrow()).map_err(|_|denied())?;source_matches_create(ctx,&before,archive.manifest(),&q.name,tag)?;Box::pin(verify_actual_objects(&native,ctx,&before,archive.manifest(),&c)).await?;
     let restore=private_temp(ctx)?;if !Box::pin(native.restore_rehearsal(&restore.path().join("independent"),&mut archive,&c)).await?{return Err(denied());}attest(&native)?;
     preflight(ctx,&c)?;if stable_image(ctx,&no,&c)?!=before||key(&selected_bytes(&q,&c)?)!=backup.digest{return Err(stale());}
     let receipt=spec(Kind::Receipt,plan,&record);store.publish(receipt,record.as_slice(),||*c.borrow()).map_err(|_|failed())?;let _ledger=Ledger::create_private(&v.join("tasks.sqlite")).map_err(|_|failed())?;
     let report=OrdinaryBranchPlan{query:Some(q.clone()),plan_id:plan.0.to_vec(),receipt_digest:receipt.digest.0.to_vec(),challenge:challenge.to_vec(),independent_restore_verified:true,source_match_verified:true};
-    let p=Plan{report,query:q,generation,image:before,registration:store.registration(),backup,receipt,record,plan};verify_stored(&p,&store,&c)?;Ok(p)
+    let p=Plan{report,tag,query:q,generation,image:before,registration:store.registration(),backup,receipt,record,plan};verify_stored(&p,&store,&c)?;Ok(p)
 }
-pub(super) async fn confirm(g:&Git,ctx:&Context,p:&Plan,q:OrdinaryBranchConfirm,generation:u64,c:Cancel)->Result<OrdinaryBranchResult>{
-    if !q.explicitly_confirmed||q.tree_id!=p.query.tree_id||q.name!=p.query.name||q.target_oid!=p.query.target_oid||q.plan_id!=p.plan.0||q.receipt_digest!=p.report.receipt_digest||q.challenge!=p.report.challenge||p.generation.checked_add(1)!=Some(generation){return Err(invalid());}
+pub(super) async fn confirm(g:&Git,ctx:&Context,p:&Plan,q:OrdinaryBranchConfirm,generation:u64,c:Cancel)->Result<OrdinaryBranchResult>{Box::pin(confirm_scoped(g,ctx,p,q,generation,false,c)).await}
+pub(super) async fn confirm_tag(g:&Git,ctx:&Context,p:&Plan,q:OrdinaryBranchConfirm,generation:u64,c:Cancel)->Result<OrdinaryBranchResult>{Box::pin(confirm_scoped(g,ctx,p,q,generation,true,c)).await}
+async fn confirm_scoped(g:&Git,ctx:&Context,p:&Plan,q:OrdinaryBranchConfirm,generation:u64,tag:bool,c:Cancel)->Result<OrdinaryBranchResult>{
+    if tag!=p.tag||!q.explicitly_confirmed||q.tree_id!=p.query.tree_id||q.name!=p.query.name||q.target_oid!=p.query.target_oid||q.plan_id!=p.plan.0||q.receipt_digest!=p.report.receipt_digest||q.challenge!=p.report.challenge||p.generation.checked_add(1)!=Some(generation){return Err(invalid());}
     let no=BTreeSet::new();preflight(ctx,&c)?;if stable_image(ctx,&no,&c)?!=p.image{return Err(stale());}let v=vault(&p.query,ctx,false)?;let store=Store::open(&v,&[&ctx.cwd],p.registration).map_err(|_|stale())?;verify_stored(p,&store,&c)?;if key(&selected_bytes(&p.query,&c)?)!=p.backup.digest{return Err(stale());}let (_private,native)=private_git(g,ctx)?;
     let mut ledger=Ledger::open_private(&v.join("tasks.sqlite")).map_err(|_|stale())?;let repository=key(ctx.repo.tree_id.as_bytes());let submission=ledger.submit(&Confirmation{plan:p.plan,dedup:p.plan,fingerprint:digest_image(&p.image),repository,intent:Intent::Branch,resources:vec![repository]}).map_err(|_|stale())?;
     let ticket=submission.ticket.ok_or_else(stale)?;let running=ledger.claim(ticket).map_err(|_|stale())?;
     let publication=async{
         if *c.borrow()||attest(&native).is_err()||stable_image(ctx,&no,&c).ok().as_ref()!=Some(&p.image){return Publication::Unknown;}
         let Ok(lease)=IndexLease::acquire(&ctx.cwd)else{return Publication::Unknown;};let mut locks=BTreeSet::from([".git/index.lock".to_owned()]);if stable_image(ctx,&locks,&c).ok().as_ref()!=Some(&p.image){return Publication::Unknown;}
-        let oid=&p.query.target_oid;let Ok(prepared)=PreparedBranchRefs::pin(&ctx.cwd,&native.exe,oid,None,&p.query.name,oid,&lease).await else{return Publication::Unknown;};
+        let oid=&p.query.target_oid;
+        if tag{
+            let Ok(prepared)=PreparedNavigation::tag_current(&ctx.cwd,&native.exe,oid,&p.query.name,&lease).await else{return Publication::Unknown;};
+            locks.extend([".git/HEAD.lock".to_owned(),".git/refs/heads/main.lock".to_owned(),format!(".git/refs/tags/{}.lock",p.query.name)]);
+            if *c.borrow()||attest(&native).is_err()||stable_image(ctx,&locks,&c).ok().as_ref()!=Some(&p.image){prepared.abort().await;return Publication::Unknown;}
+            return prepared.commit().await;
+        }
+        let Ok(prepared)=PreparedBranchRefs::pin(&ctx.cwd,&native.exe,oid,None,&p.query.name,oid,&lease).await else{return Publication::Unknown;};
         locks.extend([".git/HEAD.lock".to_owned(),".git/refs/heads/main.lock".to_owned(),format!(".git/refs/heads/{}.lock",p.query.name)]);
         if *c.borrow()||attest(&native).is_err()||stable_image(ctx,&locks,&c).ok().as_ref()!=Some(&p.image){prepared.abort().await;return Publication::Unknown;}
         prepared.commit().await
     }.await;
     // No canceled/unknown publication is retried. Verify exact new ref, no
     // other source delta including raw index/HEAD/worktree/remote metadata.
-    let mut verified=None;if matches!(publication,Publication::Published)&&attest(&native).is_ok(){let never=watch::channel(false).1;if let Ok(mut after)=stable_image(ctx,&no,&never){let path=format!(".git/refs/heads/{}",p.query.name);if let Some(r)=after.remove(&path){if !r.dir&&r.size==p.query.target_oid.len() as u64+1&&r.digest==key(format!("{}\n",p.query.target_oid).as_bytes())&&after==p.image{let mut evidence=p.plan.0.to_vec();evidence.extend(digest_image(&after).0);evidence.extend(r.digest.0);evidence.extend(r.id.0.to_be_bytes());evidence.extend(r.id.1.to_be_bytes());let id=key(&evidence);let spec=spec(Kind::Receipt,id,&evidence);if store.publish(spec,evidence.as_slice(),||false).is_ok()&&read(&store,spec,&never).ok().as_deref()==Some(evidence.as_slice()){verified=Some(id);}}}}}
+    let mut verified=None;if matches!(publication,Publication::Published)&&attest(&native).is_ok(){let never=watch::channel(false).1;if let Ok(mut after)=stable_image(ctx,&no,&never){let path=format!(".git/refs/{}/{}",if tag{"tags"}else{"heads"},p.query.name);if let Some(r)=after.remove(&path){if !r.dir&&r.size==p.query.target_oid.len() as u64+1&&r.digest==key(format!("{}\n",p.query.target_oid).as_bytes())&&after==p.image{let mut evidence=p.plan.0.to_vec();evidence.extend(digest_image(&after).0);evidence.extend(r.digest.0);evidence.extend(r.id.0.to_be_bytes());evidence.extend(r.id.1.to_be_bytes());let id=key(&evidence);let spec=spec(Kind::Receipt,id,&evidence);if store.publish(spec,evidence.as_slice(),||false).is_ok()&&read(&store,spec,&never).ok().as_deref()==Some(evidence.as_slice()){verified=Some(id);}}}}}
     let task=ledger.record_outcome(running,verified.map(Outcome::Completed).unwrap_or(Outcome::Unknown)).map_err(|_|stale())?;
-    let done=task.state==State::Completed;Ok(OrdinaryBranchResult{query:Some(q),task_id:task.id,confirmed_created:done,state:if done{"completed"}else{"unknown"}.into(),verified_ref:if done{format!("refs/heads/{}",p.query.name)}else{String::new()},verified_oid:if done{p.query.target_oid.clone()}else{String::new()},index_head_worktree_unchanged:done})
+    let done=task.state==State::Completed;Ok(OrdinaryBranchResult{query:Some(q),task_id:task.id,confirmed_created:done,state:if done{"completed"}else{"unknown"}.into(),verified_ref:if done{format!("refs/{}/{}",if tag{"tags"}else{"heads"},p.query.name)}else{String::new()},verified_oid:if done{p.query.target_oid.clone()}else{String::new()},index_head_worktree_unchanged:done})
 }
 
 pub(in crate::git) mod rename;

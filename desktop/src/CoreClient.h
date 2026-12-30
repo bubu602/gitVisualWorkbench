@@ -24,6 +24,9 @@ signals:
     void offline(const QString &reason);
     void response(const gitdock::v1::Response &response);
 private:
+    // Test harness may sever only its disposable actual core pipe to
+    // reproduce an unreceived result; no runtime fault or production API.
+    friend class WorkspaceFlowTest;
     void readOutput();
     void protocolError();
     QProcess process_;

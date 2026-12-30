@@ -12,7 +12,7 @@ class PinnedNsis(unittest.TestCase):
     def fixture(self,base,extra=()):
         path=base/"fixture.zip"
         with zipfile.ZipFile(path,"w") as z:
-            z.writestr(n.EXE,b"inert fixture");z.writestr(n.ROOT+"/Include/fixture.nsh",b"fixture")
+            z.writestr(n.EXE,b"inert fixture");z.writestr(n.BIN_EXE,b"inert native sibling");z.writestr(n.ROOT+"/Include/fixture.nsh",b"fixture")
             for entry,data in extra:z.writestr(entry,data)
         return path,hashlib.sha256(path.read_bytes()).hexdigest()
     def test_exact_hash_new_only_readback(self):
@@ -20,9 +20,28 @@ class PinnedNsis(unittest.TestCase):
             b=Path(p).absolute();a,pin=self.fixture(b);root=b/"out"
             with self.assertRaises(ValueError):n.process(a,root,True)
             self.assertFalse(root.exists());r=n.process(a,root,True,pin);self.assertEqual(r,n.process(a,root,False,pin))
+            self.assertEqual(r["makensis_relative"],n.EXE)
+            self.assertEqual(r["makensis_bin_relative"],n.BIN_EXE)
+            self.assertEqual(r["makensis_sha256"],hashlib.sha256(b"inert fixture").hexdigest())
+            self.assertEqual(r["makensis_bin_sha256"],hashlib.sha256(b"inert native sibling").hexdigest())
+            self.assertEqual(r["makensis_size"],len(b"inert fixture"))
+            self.assertEqual(r["makensis_bin_size"],len(b"inert native sibling"))
+            (root/n.BIN_EXE).write_bytes(b"modified sibling")
+            with self.assertRaisesRegex(ValueError,"runtime bytes differ|file size bound"):n.process(a,root,False,pin)
+            (root/n.BIN_EXE).write_bytes(b"inert native sibling")
             with self.assertRaises(ValueError):n.process(a,root,True,pin)
             (root/n.EXE).write_bytes(b"tampered")
             with self.assertRaises(ValueError):n.process(a,root,False,pin)
+    def test_exact_two_compiler_members_only(self):
+        for bad in (None,n.ROOT+"/bin/makensis.exe",n.ROOT+"/Bin/MakeNSIS.exe",n.ROOT+"/sub/makensis.exe"):
+            with self.subTest(bad=bad),tempfile.TemporaryDirectory() as p:
+                b=Path(p).absolute();a=b/"fixture.zip"
+                with zipfile.ZipFile(a,"w") as z:
+                    z.writestr(n.EXE,b"entrypoint")
+                    if bad is not None:z.writestr(bad,b"foreign")
+                root=b/"out";pin=hashlib.sha256(a.read_bytes()).hexdigest()
+                with self.assertRaisesRegex(ValueError,"exact official makensis layout differs"):n.process(a,root,True,pin)
+                self.assertFalse(root.exists())
     def test_unsafe_names_and_types(self):
         for name in ("../escape","/absolute","nsis-3.13/../escape","nsis-3.13/a:b","nsis-3.13/CON.txt","nsis-3.13/name.","nsis-3.13/INCLUDE/other","nsis-3.13/include","nsis-3.13/sub/makensis.exe","nsis-3.13/short~1"):
             with self.subTest(name=name),tempfile.TemporaryDirectory() as p:
