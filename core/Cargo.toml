@@ -16,6 +16,10 @@ cap-std = "=3.4.6"
 cap-fs-ext = "=3.4.6"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "sync", "time"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already locked transitively; bounded independent loose-object decode for GD054.
+miniz_oxide = "=0.9.1"
+
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.192"
 

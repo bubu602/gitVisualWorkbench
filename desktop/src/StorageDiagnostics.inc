@@ -58,7 +58,7 @@ QString storageComponentRelation(int kind){
 }
 }
 void MainWindow::queryStorageCapability(){
-    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();const auto gen=generation_;const auto origin=pages_->currentWidget();bool ok=false;const auto names=storageComponentNames();
+    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();const auto gen=generation_;const auto origin=pages_->currentWidget();const auto originalDetail=detailOid_,originalScope=scope_->currentData().toString();bool ok=false;const auto names=storageComponentNames();
     const auto selected=QInputDialog::getItem(this,tr("选择传输组件诊断"),tr("前四项及 HTTP/受限登录仅展开既有任务；服务状态可观察选定本机 TCP 端口，不识别服务归属。不启动服务、连接远端或推断服务器历史。"),names,0,false,&ok);
     const int i=names.indexOf(selected);
     if(!ok||i<0||!hasRepo_||active_||repo_.tree_id()!=tree||generation_!=gen||pages_->currentWidget()!=origin)return;
@@ -82,10 +82,21 @@ void MainWindow::queryStorageCapability(){
         entry->interpretText();const int chosen=entry->value();if(chosen<1||chosen>65535)return;port=uint(chosen);
     }
     leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_storage_capability();v->set_tree_id(tree);
-    v->set_kind(static_cast<gitdock::v1::StorageComponentKind>(i+1));v->set_listener_port(port);queue({Kind::StorageCapability,std::move(q)});
+    v->set_kind(static_cast<gitdock::v1::StorageComponentKind>(i+1));v->set_listener_port(port);
+    Job job{Kind::StorageCapability,std::move(q)};
+    if(i==4){
+        // Retain the actual selected historical version, never silently
+        // substitute current HEAD when a selected immutable commit exists.
+        if(origin==historyPage_&&(originalDetail!=detailOid_||originalScope!=scope_->currentData().toString()))return;
+        job.storageArchiveDetail=detailOid_;job.storageArchiveScope=scope_->currentData().toString();
+        const auto selected=origin==historyPage_&&!detailOid_.isEmpty()?detailOid_:qs(repo_.head_oid());
+        if(queryPageOid(utf8(selected),repo_.object_format()))job.storageArchiveRevision=selected;
+        else if(origin==historyPage_&&!detailOid_.isEmpty())return;
+    }
+    queue(std::move(job));
 }
 // GD-142–146/148–150: only observed local support; no invented runtime.
-void MainWindow::showStorageCapability(const gitdock::v1::StorageCapability &cap){
+void MainWindow::showStorageCapability(const gitdock::v1::StorageCapability &cap,const Job &origin){
     const int kind=int(cap.kind());const auto gen=generation_;const auto names=storageComponentNames();if(kind<1||kind>names.size())return;
     QDialog dialog(this);dialog.setWindowTitle(names[kind-1]+tr("（组件诊断）"));dialog.resize(860,460);
     auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(names[kind-1]+tr(" / 只读组件诊断"),"section"));
@@ -108,12 +119,14 @@ void MainWindow::showStorageCapability(const gitdock::v1::StorageCapability &cap
     auto *local=button(tr("查看本地远端配置（只读）"));auto *logs=button(tr("操作日志（未采集）"));logs->setEnabled(false);
     actions->addWidget(close);actions->addWidget(logs);actions->addWidget(local);actions->addWidget(again);
     auto *archive=button(tr("本地版本导出（另行确认）"));archive->setObjectName("storageLocalArchiveFallback");
-    if(kind==5){l->addWidget(label(tr("远程归档能力、版本和参数未获取；没有已知远程归档记录，不重新传输。只可另行明确选择本地对象导出。")));actions->addWidget(archive);}else{archive->setParent(&dialog);archive->hide();}
+    if(kind==5){l->addWidget(label(tr("远程归档能力、版本和参数未获取；没有已知远程归档记录，不重新传输。只可另行明确选择本地对象导出。")));
+        auto *fixed=new QLineEdit(origin.storageArchiveRevision);fixed->setReadOnly(true);fixed->setObjectName("storageArchiveLocalRevision");fixed->setAccessibleName(tr("本地导出初始版本（完整对象 ID，不是远程记录）"));fixed->setToolTip(fixed->text());l->addWidget(label(tr("保留的本地导出初始版本（非远程参数）")));l->addWidget(fixed);actions->addWidget(archive);}else{archive->setParent(&dialog);archive->hide();}
     enum Next{None,Again,Local,Archive};Next next=None;
     connect(archive,&QPushButton::clicked,&dialog,[&]{next=Archive;dialog.accept();});
     connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(again,&QPushButton::clicked,&dialog,[&]{next=Again;dialog.accept();});connect(local,&QPushButton::clicked,&dialog,[&]{next=Local;dialog.accept();});
     dialog.exec();if(!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=cap.tree_id()||pages_->currentWidget()!=historyPage_)return;
     if(next==Again)queryStorageCapability();
-    if(next==Archive)prepareSnapshotExport(false);
+    if(next==Archive&&kind==5&&origin.storageArchiveDetail==detailOid_&&origin.storageArchiveScope==scope_->currentData().toString())
+        prepareSnapshotExport(false,origin.storageArchiveRevision);
     if(next==Local){gitdock::v1::Request q;q.mutable_remote_config()->set_tree_id(cap.tree_id());queue({Kind::RemoteConfig,std::move(q)});}
 }

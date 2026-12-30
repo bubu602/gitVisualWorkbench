@@ -6,6 +6,70 @@ use crate::pb::{MigrationBridgeQuery,MigrationBridge,MigrationBridgeKind as B,Mi
     MigrationCvsQuery,MigrationCvs,MigrationCvsFile,MigrationToolQuery,MigrationTool,MigrationToolKind as T,
     MigrationWebQuery,MigrationWeb,MigrationPortState as P,MigrationCvsEnableState as E};
 use std::collections::BTreeMap;
+#[cfg(target_os="linux")]
+mod gui_capability {
+    use super::*;
+    use crate::pb::MigrationExecutableState as E;
+    use cap_fs_ext::MetadataExt as CapExt;
+    use cap_std::fs::PermissionsExt;
+    use crate::worktree_capture::{open_root,dir_mount};
+
+    // Metadata of the exact fixed filename only. Never open its contents,
+    // launch it, expand PATHEXT, infer tool installation or return any path.
+    #[derive(PartialEq,Eq)]
+    enum Candidate{Absent,Unknown,Regular{dev:u64,ino:u64,mode:u32,len:u64,stamp:std::time::SystemTime}}
+    #[derive(PartialEq,Eq)]
+    struct Directory{canonical:PathBuf,id:(u64,u64),mount:u64,stamp:std::time::SystemTime,candidate:Candidate}
+    fn stamp(m:&cap_std::fs::Metadata)->Option<std::time::SystemTime>{m.modified().ok().map(|x|x.into_std())}
+    fn scene(path:&Path,name:&str)->Option<Directory>{
+        if !path.is_absolute()||path.as_os_str().len()>8192{return None;}
+        let canonical=path.canonicalize().ok()?;let d=open_root(&canonical).ok()?;
+        let before=d.dir_metadata().ok()?;let id=(CapExt::dev(&before),CapExt::ino(&before));let mount=dir_mount(&d).ok()?;let time=stamp(&before)?;
+        let candidate=match d.symlink_metadata(name){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Candidate::Absent,
+            Err(_)=>Candidate::Unknown,
+            Ok(m) if m.is_file()&&CapExt::dev(&m)==id.0=>Candidate::Regular{dev:CapExt::dev(&m),ino:CapExt::ino(&m),mode:m.permissions().mode(),len:m.len(),stamp:stamp(&m)?},
+            Ok(_)=>Candidate::Unknown, // links, directories and special leaves
+        };
+        let after=d.dir_metadata().ok()?;if (CapExt::dev(&after),CapExt::ino(&after))!=id||stamp(&after)?!=time||path.canonicalize().ok()?!=canonical{return None;}
+        let fresh=open_root(&canonical).ok()?;let meta=fresh.dir_metadata().ok()?;
+        if (CapExt::dev(&meta),CapExt::ino(&meta))!=id||stamp(&meta)?!=time||dir_mount(&fresh).ok()?!=mount{return None;}
+        Some(Directory{canonical,id,mount,stamp:time,candidate})
+    }
+    fn scan(dirs:&[PathBuf],name:&str,c:&Cancel)->Result<(E,u32,Option<Vec<Directory>>)>{
+        if dirs.is_empty()||dirs.len()>128||!matches!(name,"git-gui"|"git-citool"){return Ok((E::Unknown,0,None));}
+        let pass=||->Result<Option<Vec<Directory>>>{
+            let mut records=Vec::new();for dir in dirs{if *c.borrow(){return Err(canceled());}let Some(value)=scene(dir,name)else{return Ok(None)};records.push(value);}
+            Ok(Some(records))
+        };
+        let Some(first)=pass()?else{return Ok((E::Unknown,0,None))};
+        if pass()?.as_ref()!=Some(&first)||first.iter().any(|d|d.candidate==Candidate::Unknown){return Ok((E::Unknown,0,None));}
+        let visible=first.iter().any(|d|matches!(&d.candidate,Candidate::Regular{mode,..}if *mode&0o111!=0));
+        let nonexec=first.iter().any(|d|matches!(&d.candidate,Candidate::Regular{..}));
+        Ok((if visible{E::Visible}else if nonexec{E::NonExecutable}else{E::Absent},first.len()as u32,Some(first)))
+    }
+    pub(super) async fn observe(g:&Git,ctx:&Context,name:&str,c:&Cancel)->Result<(E,E,u32)>{
+        let input=std::env::var_os("PATH");let mut dirs=Vec::new();if let Some(value)=&input{
+            dirs=std::env::split_paths(value).take(129).collect();
+        }
+        let (state,count,seal)=scan(&dirs,name,c)?;
+        // The exact existing trusted Git is asked only for its own native
+        // exec-path (ambient Git routing removed by command()). Unlike PATH
+        // visibility, this does not imply runtime helper availability.
+        let scratch=Git::private_git_cache(ctx,None)?;let dir=scratch.path();let args=["--exec-path".to_owned()];
+        let(code,raw)=g.run_child(g.command(Some(dir),&args),None,c.clone(),Duration::from_secs(8),true,Some(dir),8192).await?;
+        let path=if code==Some(0){raw.strip_suffix(b"\n").and_then(|v|std::str::from_utf8(v).ok()).filter(|v|!v.is_empty()&&!v.chars().any(char::is_control)).map(PathBuf::from)}else{None};
+        let (exec,_,exec_seal)=if let Some(path)=&path{scan(&[path.clone()],name,c)?}else{(E::Unknown,0,None)};
+        let(path_again,count_again,seal_again)=scan(&dirs,name,c)?;
+        let(code_again,raw_again)=g.run_child(g.command(Some(dir),&args),None,c.clone(),Duration::from_secs(8),true,Some(dir),8192).await?;
+        let stable_exec=if code_again==code&&raw_again==raw{
+            if let Some(path)=path{let (again,_,again_seal)=scan(&[path],name,c)?;if again==exec&&again_seal==exec_seal{exec}else{E::Unknown}}else{E::Unknown}
+        }else{E::Unknown};
+        if *c.borrow(){return Err(canceled());}
+        if std::env::var_os("PATH")!=input||state!=path_again||count!=count_again||seal!=seal_again{return Ok((E::Unknown,stable_exec,0));}Ok((state,stable_exec,count))
+    }
+}
+
 
 fn visible_executable(name:&str)->bool{
     let Some(path)=std::env::var_os("PATH")else{return false};
@@ -93,11 +157,23 @@ impl Git{
     }
     pub async fn migration_tool(&self,ctx:&Context,q:&MigrationToolQuery,cancel:Cancel)->Result<MigrationTool>{
         let kind=T::try_from(q.kind).map_err(|_|invalid())?;
+        let gui=matches!(kind,T::Gui|T::Citool);
+        #[cfg(target_os="linux")]
+        if gui&&ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"工具诊断所属仓库已变化"));}
         let name=match kind{T::CvsServer=>"cvsserver",T::FilterBranch=>"filter-branch",T::Gui=>"gui",T::Gitk=>"gitk",T::Citool=>"citool",T::Gitweb=>"gitweb",T::Unspecified=>return Err(invalid())};
         let text=self.migration_commands(ctx,&q.tree_id,&cancel).await?;
         let mut result=MigrationTool{tree_id:q.tree_id.clone(),kind:q.kind,command:name.into(),command_present:text.split_ascii_whitespace().any(|v|v==name),
-            path_executable_visible:visible_executable(if matches!(kind,T::Gitk|T::Gitweb){name}else{match name{"cvsserver"=>"git-cvsserver","filter-branch"=>"git-filter-branch","gui"=>"git-gui","citool"=>"git-citool",_=>return Err(invalid())}}),
+            path_executable_visible:!(cfg!(target_os="linux")&&gui)&&visible_executable(if matches!(kind,T::Gitk|T::Gitweb){name}else{match name{"cvsserver"=>"git-cvsserver","filter-branch"=>"git-filter-branch","gui"=>"git-gui","citool"=>"git-citool",_=>return Err(invalid())}}),
             history_collected:false,git_version:self.version.clone(),..Default::default()};
+        #[cfg(target_os="linux")]
+        if gui{
+            let candidate=if kind==T::Gui{"git-gui"}else{"git-citool"};
+            let(path_state,exec_state,count)=Box::pin(gui_capability::observe(self,ctx,candidate,&cancel)).await?;
+            if ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(failure(ErrorCode::StaleContext,"工具诊断所属仓库已变化"));}
+            result.fixed_gui_filename_observed=true;result.gui_path_candidate_state=path_state as i32;
+            result.gui_exec_path_candidate_state=exec_state as i32;result.gui_path_directories_observed=count;
+            result.path_executable_visible=path_state==crate::pb::MigrationExecutableState::Visible;
+        }
         if kind==T::Gitweb{
             result.web_address_state="unknown".into();
             let local=crate::pb::LocalConfigQuery{tree_id:q.tree_id.clone()};

@@ -63,6 +63,57 @@ fn private_bundle_zip_and_worktree_registration_actual_both_formats(){
         assert_eq!(before,snapshot(root));c.close_cleanly();assert!(!zip.exists()&&!bundle.exists()&&!inc.exists());
     }
 }
+#[cfg(target_os="linux")]
+#[test]
+fn selected_recursive_embedded_gitlink_local_preflight_both_formats(){
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let root=d.path();let module=root.join("selected");let nested=module.join("nested");
+        fn init_module(path:&Path,fmt:&str){
+            std::fs::create_dir(path).unwrap();git(path,&["init","-q","--template=","--ref-format=files","-b","main",&format!("--object-format={fmt}")]);
+            git(path,&["config","user.name","Fixture"]);git(path,&["config","user.email","fixture@example.invalid"]);git(path,&["config","core.autocrlf","false"]);git(path,&["config","commit.gpgsign","false"]);
+        }
+        init_module(&module,fmt);init_module(&nested,fmt);
+        std::fs::write(nested.join("leaf.txt"),b"committed leaf\n").unwrap();git(&nested,&["add","--","leaf.txt"]);git(&nested,&["commit","-qm","nested base"]);let nested_head=oid(&nested);
+        std::fs::write(module.join("module.txt"),b"committed module\n").unwrap();std::fs::write(module.join(".gitmodules"),b"[submodule \"nested\"]\npath = nested\nurl = ./fixture-only\n").unwrap();
+        git(&module,&["add","--","module.txt",".gitmodules"]);input_git(&module,&["update-index","--index-info"],format!("160000 {nested_head}\tnested\n").as_bytes());git(&module,&["commit","-qm","module base"]);let module_head=oid(&module);
+        std::fs::write(root.join(".gitmodules"),b"[submodule \"selected\"]\npath = selected\nurl = ./fixture-only\n[submodule \"unselected\"]\npath = unselected\nurl = ./not-used\n").unwrap();
+        git(root,&["add","--",".gitmodules"]);input_git(root,&["update-index","--index-info"],format!("160000 {module_head}\tselected\n160000 {module_head}\tunselected\n").as_bytes());git(root,&["commit","-qm","parent records"]);let parent_head=oid(root);
+        assert!(String::from_utf8(git(root,&["ls-tree","HEAD","selected"])).unwrap().contains(&module_head));assert!(String::from_utf8(git(&module,&["ls-tree","HEAD","nested"])).unwrap().contains(&nested_head));
+        // Independent fixture writes only. Source starts with staged and
+        // live differences and an unrelated parent edit.
+        std::fs::write(module.join("module.txt"),b"staged module edit\n").unwrap();git(&module,&["add","--","module.txt"]);
+        std::fs::write(nested.join("leaf.txt"),b"uncommitted leaf edit\n").unwrap();std::fs::write(root.join("unrelated.txt"),b"unrelated source edit\n").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open parent")};let before=snapshot(root);
+        let make=|observe|CollaborationLocalQuery{tree_id:repo.tree_id.clone(),screen:54,revision:"HEAD".into(),path_key:b"selected".to_vec(),recursive:true,observe_recursive_local:observe,..Default::default()};
+        let call=|c:&mut Client,q|match c.call(Action::CollaborationLocal(q)){Reply::CollaborationLocal(v)=>v,Reply::Failure(f)=>panic!("recursive local code={} {}",f.code,f.message),_=>panic!("unexpected recursive local reply")};
+        let old=call(&mut c,make(false));assert_eq!(old.status,"recorded_gitlink_only");assert!(!old.recursive_local_observed&&old.rows.len()==1&&old.rows[0].local_head_oid.is_empty());
+        let actual=call(&mut c,make(true));assert!(actual.recursive_local_observed&&!actual.truncated);assert_eq!(actual.status,"recursive_local_preflight");assert_eq!(actual.resolved_oid,parent_head);assert_eq!(actual.total,2);
+        let a=&actual.rows[0];let b=&actual.rows[1];assert_eq!(a.path_key,b"selected");assert_eq!(b.path_key,b"selected/nested");
+        assert_eq!((a.oid.as_str(),a.local_head_oid.as_str()),(module_head.as_str(),module_head.as_str()));assert_eq!((b.oid.as_str(),b.local_head_oid.as_str()),(nested_head.as_str(),nested_head.as_str()));
+        assert_eq!(a.local_observation,"head_matches_recorded");assert_eq!(a.staged_observation,"index_inventory_differs_head");assert_eq!(b.local_observation,"head_matches_recorded");assert_eq!(b.staged_observation,"index_inventory_matches_head");assert_eq!(b.working_observation,"tracked_raw_difference");assert_unchanged(&before,root);
+        let mut denied=make(true);denied.initialize=true;assert!(matches!(c.call(Action::CollaborationLocal(denied)),Reply::Failure(_)));assert_unchanged(&before,root);
+        let parked=d.path().join("nested-fixture-parked");std::fs::rename(&nested,&parked).unwrap();let outside=TempDir::new().unwrap();let external=outside.path().join("canary");std::fs::write(&external,b"unrelated canary").unwrap();std::os::unix::fs::symlink(&external,&nested).unwrap();
+        let symlink_before=snapshot(root);let refused=call(&mut c,make(true));assert_eq!(refused.rows.len(),2);assert_eq!(refused.rows[1].local_observation,"unavailable_or_unsafe");assert!(refused.rows[1].local_head_oid.is_empty()&&refused.rows[1].working_observation=="unknown");assert_eq!(std::fs::read_link(&nested).unwrap(),external);assert_eq!(std::fs::read(&external).unwrap(),b"unrelated canary");assert_unchanged(&symlink_before,root);
+        std::fs::remove_file(&nested).unwrap();std::fs::rename(&parked,&nested).unwrap();assert_unchanged(&before,root);
+        use std::os::unix::fs::PermissionsExt;
+        let head_file=nested.join(".git/HEAD");let original_mode=std::fs::metadata(&head_file).unwrap().permissions();
+        std::fs::set_permissions(&head_file,std::fs::Permissions::from_mode(0o666)).unwrap();let shared=snapshot(root);
+        let refused=call(&mut c,make(true));assert_eq!(refused.rows.len(),2);assert_eq!(refused.rows[1].local_observation,"unavailable_or_unsafe");assert!(refused.rows[1].local_head_oid.is_empty());
+        assert_eq!(std::fs::metadata(&head_file).unwrap().permissions().mode()&0o777,0o666);assert_unchanged(&shared,root);std::fs::set_permissions(&head_file,original_mode).unwrap();assert_unchanged(&before,root);
+        // A tiny compressed but oversized decoded orphan is refused before
+        // native fsck. Only the independent disposable fixture adds/removes it.
+        let big=String::from_utf8(input_git(&nested,&["hash-object","-w","--stdin"],&vec![b'a';600*1024])).unwrap().trim().to_owned();
+        let fanout=nested.join(".git/objects").join(&big[..2]);let object=fanout.join(&big[2..]);assert!(!before.contains_key(object.strip_prefix(root).unwrap()));assert!(std::fs::metadata(&object).unwrap().len()<64*1024);
+        let oversized=snapshot(root);assert!(matches!(c.call(Action::CollaborationLocal(make(true))),Reply::Failure(f) if f.code==ErrorCode::ResourceLimit as i32));assert_unchanged(&oversized,root);
+        std::fs::remove_file(&object).unwrap();if !before.contains_key(fanout.strip_prefix(root).unwrap()){std::fs::remove_dir(&fanout).unwrap();}assert_unchanged(&before,root);
+        git(&nested,&["commit","--allow-empty","-qm","independent new nested HEAD"]);let advanced=oid(&nested);assert_ne!(advanced,nested_head);let changed=snapshot(root);
+        let actual=call(&mut c,make(true));assert_eq!(actual.rows[1].oid,nested_head);assert_eq!(actual.rows[1].local_head_oid,advanced);assert_eq!(actual.rows[1].local_observation,"head_differs_recorded");assert_unchanged(&changed,root);
+        git(&nested,&["rm","--cached","-q","--","leaf.txt"]);git(&nested,&["commit","-qm","no tracked regular files"]);assert_eq!(std::fs::read(nested.join("leaf.txt")).unwrap(),b"uncommitted leaf edit\n");let empty_head=oid(&nested);let changed=snapshot(root);
+        let actual=call(&mut c,make(true));assert_eq!(actual.rows[1].local_head_oid,empty_head);assert_eq!(actual.rows[1].staged_observation,"index_inventory_matches_head");assert_eq!(actual.rows[1].working_observation,"unknown");assert_unchanged(&changed,root);
+        git(root,&["commit","--allow-empty","-qm","independent stale parent HEAD"]);let changed=snapshot(root);assert!(matches!(c.call(Action::CollaborationLocal(make(true))),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&changed,root);
+    }
+}
+
 #[test]
 fn local_sparse_gitlink_lfs_and_missing_estimate_actual_both_formats(){
     for fmt in ["sha1","sha256"]{

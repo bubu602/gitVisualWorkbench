@@ -406,6 +406,34 @@ class SourceVisualManifestTest(unittest.TestCase):
                 with self.assertRaises(g.GateError):v.capture_scope(q,p,1600,900,data["sha256"],g.BASE,"fixture","fixture-run")
                 q.unlink()
 
+    def test_gitk_fixed_file_workbench_exact_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-160-file-history-{variant}--gitkWorkbenchActualFixedFallbackAndCancel--sha1.png",kind,"gitk_fixed_file_history_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-160"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","daemon_local_listener_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-160--gitkWorkbenchActualFixedFallbackAndCancel--sha1.png","workbench_wide","gitk_fixed_file_history_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_arch_dependencies_workbench_exact_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-154-dependencies-{variant}--archWorkbenchActualMaskedSourceAndLateScope--sha1.png",kind,"arch_dependencies_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-154"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","daemon_unconfigured_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-154--archWorkbenchActualMaskedSourceAndLateScope--sha1.png","workbench_wide","arch_dependencies_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_daemon_workbench_exact_local_modes(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]

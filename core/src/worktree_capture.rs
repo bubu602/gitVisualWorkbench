@@ -203,6 +203,12 @@ impl Reader {
             self.protected[0].1!=expected[1]{return Err(stale());}
         self.root_checked()?;Ok(())
     }
+    /// Read-only fixed metadata scope bound to an independently opened
+    /// physical directory handle. No write, path rebinding or permission.
+    pub(crate) fn require_fixed_root_identity(&self,expected:(u64,u64),mount:u64)->Result<()>{
+        if !self.protected.is_empty()||self.root_id!=expected||self.mount!=mount{return Err(stale());}
+        self.root_checked()?;Ok(())
+    }
     /// Separate read-only linked scope. This never substitutes for the
     /// existing direct-only require_bound_identity used by write-capable
     /// candidates. Both distinct metadata identities must be protected.
@@ -268,8 +274,23 @@ impl Reader {
     }
     fn read_once(&self,key:&[u8],parts:&[OsString],byte_limit:u64,absent_only:bool,
         scan:&mut usize,cancel:&Cancel)->Result<Observation>{
+        self.read_once_policy(key,parts,byte_limit,absent_only,false,scan,cancel)
+    }
+    fn read_once_policy(&self,key:&[u8],parts:&[OsString],byte_limit:u64,absent_only:bool,require_owner:bool,
+        scan:&mut usize,cancel:&Cancel)->Result<Observation>{
         check_cancel(cancel)?;
         let mut dir=self.root_checked()?;let mut chain=vec![self.root_id];
+        // The opt-in embedded-module profile binds actual opened handles;
+        // existing ordinary read-only callers retain their existing policy.
+        let owner=|m:&fs::Metadata|->Result<()>{
+            if !require_owner{return Ok(());}
+            #[cfg(target_os="linux")]{
+                use std::os::unix::fs::MetadataExt;
+                if m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o022!=0{return Err(unsupported());}Ok(())
+            }
+            #[cfg(not(target_os="linux"))]{let _=m;Err(unsupported())}
+        };
+        if require_owner{owner(&dir.try_clone().map_err(|_|failed())?.into_std_file().metadata().map_err(|_|failed())?)?;}
         for (i,name) in parts.iter().enumerate(){
             check_cancel(cancel)?;
             let before=match dir.symlink_metadata(name){
@@ -287,6 +308,7 @@ impl Reader {
                 let actual=child.dir_metadata().map_err(|_|failed())?;
                 if !actual.is_dir()||id(&before)!=id(&actual)||self.is_protected(id(&actual))||dir_mount(&child)?!=self.mount||
                     !plain(&child.try_clone().map_err(|_|failed())?.into_std_file().metadata().map_err(|_|failed())?){return Err(unsupported());}
+                if require_owner{owner(&child.try_clone().map_err(|_|failed())?.into_std_file().metadata().map_err(|_|failed())?)?;}
                 chain.push(id(&actual));dir=child;continue;
             }
             if !regular(&before,self.root_id){return Err(unsupported());}
@@ -300,6 +322,7 @@ impl Reader {
             let standard=file.try_clone().map_err(|_|failed())?.into_std();
             let md=standard.metadata().map_err(|_|failed())?;
             if !plain(&md)||mount_id(&standard)?!=self.mount{return Err(unsupported());}
+            owner(&md)?;
             #[cfg(unix)]
             let mode={use std::os::unix::fs::PermissionsExt;Some(md.permissions().mode()&0o7777)};
             #[cfg(windows)]
@@ -313,6 +336,7 @@ impl Reader {
             }
             if bytes.len() as u64!=opened.len()||!same(&opened,&file.metadata().map_err(|_|failed())?,self.root_id)||
                 !same(&opened,&dir.symlink_metadata(name).map_err(|_|stale())?,self.root_id){return Err(stale());}
+            if require_owner{let after=standard.metadata().map_err(|_|failed())?;owner(&after)?;if after.permissions()!=md.permissions(){return Err(stale());}}
             check_cancel(cancel)?;
             return Ok(Observation{body:Body::Regular{bytes,digest:hash.finalize().into(),mode,identity:id(&opened)},key:key.to_vec(),chain,missing_at:None});
         }
@@ -328,6 +352,16 @@ impl Reader {
         let mut scan=0;let again=self.read_once(key,&parts,byte_limit,false,&mut scan,cancel)?;
         if first!=again{return Err(stale());}
         self.root_checked()?;check_cancel(cancel)?;Ok(first)
+    }
+    /// Specific Linux embedded-module read profile: actual opened root,
+    /// intermediate dirs and leaf must be current-owner, not shared writable.
+    /// The caller supplies the stricter per-object/total bound.
+    #[cfg(target_os="linux")]
+    pub(crate) fn capture_owned_bounded(&self,key:&[u8],byte_limit:u64,cancel:&Cancel)->Result<Observation>{
+        let parts=components(key)?;let limit=byte_limit.min(MAX_BYTES);
+        let mut scan=0;let first=self.read_once_policy(key,&parts,limit,false,true,&mut scan,cancel)?;
+        let mut scan=0;let again=self.read_once_policy(key,&parts,limit,false,true,&mut scan,cancel)?;
+        if first!=again{return Err(stale());}self.root_checked()?;check_cancel(cancel)?;Ok(first)
     }
     pub(crate) fn capture(&self,key:&[u8],cancel:&Cancel)->Result<Observation>{
         self.capture_with_limit(key,MAX_BYTES,cancel)

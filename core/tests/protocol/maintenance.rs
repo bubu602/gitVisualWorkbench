@@ -604,8 +604,21 @@ fn gd147_private_metadata_matches_independent_native_catalog_both_formats(){
             let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
             let source_target=dir.join("gitdock-static-source.zip");assert!(matches!(c.call(make(&p,&source_target,true)),Reply::Failure(_)));assert!(!source_target.exists());
             let unrelated=TempDir::new().unwrap();git(unrelated.path(),&["init","-q","--template=","--initial-branch=main"]);let nested=unrelated.path().join("empty output");std::fs::create_dir(&nested).unwrap();std::fs::set_permissions(&nested,std::fs::Permissions::from_mode(0o700)).unwrap();let nested_target=nested.join("gitdock-static-refused.zip");
+            let foreign_before=snapshot(unrelated.path());
             let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
-            assert!(matches!(c.call(make(&p,&nested_target,true)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));assert!(!nested_target.exists());
+            assert!(matches!(c.call(make(&p,&nested_target,true)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32&&f.message.contains("仓库或 Git 元数据祖先")));
+            assert!(!nested_target.exists());assert_eq!(std::fs::read_dir(&nested).unwrap().count(),0);assert_unchanged(&foreign_before,unrelated.path());assert_unchanged(&before,dir);
+            assert!(matches!(c.call(make(&p,&replay,true)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert!(!replay.exists());
+            let read_only=out.path().join("read-only selected");std::fs::create_dir(&read_only).unwrap();std::fs::write(read_only.join("existing.txt"),b"keep exact bytes").unwrap();
+            std::fs::set_permissions(&read_only,std::fs::Permissions::from_mode(0o500)).unwrap();
+            let read_only_target=read_only.join("gitdock-static-refused.zip");
+            let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
+            let refusal=c.call(make(&p,&read_only_target,true));
+            let denied=matches!(refusal,Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32&&f.message.contains("缺少所有者读写或搜索权限"));
+            assert_eq!(std::fs::metadata(&read_only).unwrap().permissions().mode()&0o777,0o500);
+            assert!(!read_only_target.exists());assert_eq!(std::fs::read_dir(&read_only).unwrap().count(),1);assert_eq!(std::fs::read(read_only.join("existing.txt")).unwrap(),b"keep exact bytes");
+            std::fs::set_permissions(&read_only,std::fs::Permissions::from_mode(0o700)).unwrap();assert!(denied,"exact selected read-only mode must refuse before output staging");
+            assert!(matches!(c.call(make(&p,&replay,true)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert!(!replay.exists());assert_unchanged(&before,dir);
             let unsafe_dir=out.path().join("shared");std::fs::create_dir(&unsafe_dir).unwrap();std::fs::set_permissions(&unsafe_dir,std::fs::Permissions::from_mode(0o777)).unwrap();
             let unsafe_target=unsafe_dir.join("gitdock-static-unsafe.zip");
             let Reply::StorageStaticInfo(p)=c.call(query())else{panic!("fresh metadata plan")};
@@ -770,6 +783,42 @@ fn migration_bridge_and_tools_actual_capability_both_formats(){
         assert_eq!(before,snapshot(dir));
     }
 }
+#[cfg(target_os="linux")]
+#[test]
+fn migration_gui_fixed_candidate_path_metadata_actual_both_formats(){
+    use gitdock_core::pb::{MigrationToolQuery,MigrationToolKind as T,MigrationExecutableState as E};
+    use std::os::unix::fs::{MetadataExt,PermissionsExt};
+    let oracle=|exe_path:&Path,name:&str|{
+        let Ok(dir)=exe_path.canonicalize()else{return E::Unknown};
+        let Ok(meta)=std::fs::metadata(&dir)else{return E::Unknown};if !meta.is_dir(){return E::Unknown;}
+        match std::fs::symlink_metadata(dir.join(name)){
+            Err(e)if e.kind()==std::io::ErrorKind::NotFound=>E::Absent,
+            Ok(m)if m.is_file()&&m.dev()==meta.dev()=>if m.permissions().mode()&0o111!=0{E::Visible}else{E::NonExecutable},
+            _=>E::Unknown,
+        }
+    };
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let root=d.path();git(root,&["commit","--allow-empty","-qm","fixture"]);
+        let path_fixture=TempDir::new().unwrap();let paths=path_fixture.path().canonicalize().unwrap();
+        let candidate=paths.join("git-gui");let marker=paths.join("git-gui.executed");let script=b"#!/bin/sh\nprintf 'unexpected' > \"$0.executed\"\n";
+        let mut native=Command::new(executable());for(k,_)in std::env::vars_os(){if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){native.env_remove(k);}}
+        let out=native.env("LC_ALL","C").env("PATH",&paths).arg("--exec-path").output().unwrap();assert!(out.status.success());let exec=PathBuf::from(String::from_utf8(out.stdout).unwrap().trim_end_matches('\n'));
+        let child=Command::new(env!("CARGO_BIN_EXE_gitdock-core")).env("PATH",&paths).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut c=Client{child,id:0};c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("actual open with private PATH")};let before=snapshot(root);
+        let query=|c:&mut Client,kind,name,expected:E,count|{let Reply::MigrationTool(v)=c.call(Action::MigrationTool(MigrationToolQuery{tree_id:repo.tree_id.clone(),kind}))else{panic!("actual GUI capability diagnostic")};
+            assert!(v.fixed_gui_filename_observed&&!v.history_collected&&v.gui_path_candidate_state==expected as i32&&v.gui_path_directories_observed==count&&v.path_executable_visible==(expected==E::Visible));
+            assert_eq!(v.gui_exec_path_candidate_state,oracle(&exec,name)as i32);
+            assert!(!format!("{v:?}").contains(paths.to_str().unwrap())&&!format!("{v:?}").contains("unexpected"));assert!(!marker.exists());assert_unchanged(&before,root);};
+        query(&mut c,T::Gui as i32,"git-gui",E::Absent,1);query(&mut c,T::Citool as i32,"git-citool",E::Absent,1);
+        std::fs::write(&candidate,script).unwrap();std::fs::set_permissions(&candidate,std::fs::Permissions::from_mode(0o600)).unwrap();
+        query(&mut c,T::Gui as i32,"git-gui",E::NonExecutable,1);assert_eq!(std::fs::read(&candidate).unwrap(),script);
+        std::fs::set_permissions(&candidate,std::fs::Permissions::from_mode(0o700)).unwrap();query(&mut c,T::Gui as i32,"git-gui",E::Visible,1);
+        let parked=paths.join("parked");std::fs::rename(&candidate,&parked).unwrap();std::os::unix::fs::symlink(&parked,&candidate).unwrap();
+        query(&mut c,T::Gui as i32,"git-gui",E::Unknown,0);assert_eq!(std::fs::read_link(&candidate).unwrap(),parked);assert_eq!(std::fs::read(&parked).unwrap(),script);
+        c.close_cleanly();assert!(!marker.exists());assert_unchanged(&before,root);
+    }
+}
+
 #[test]
 fn cvs_local_modules_and_existing_config_lock_unknown_both_formats(){
     use gitdock_core::pb::{MigrationToolQuery,MigrationToolKind as T,MigrationCvsEnableState as E};

@@ -51,6 +51,15 @@ mod native{
         let m=dir.try_clone().map_err(|_|changed())?.into_std_file().metadata().map_err(|_|changed())?;
         if m.uid()!=unsafe{libc::geteuid()}||m.permissions().mode()&0o022!=0{return Err(changed());}Ok(())
     }
+    // A static output may not use elevated privileges to bypass the
+    // selected directory's owner write/search policy. Check the anchored
+    // handle before staging and on each pre/post-publication recheck.
+    fn static_parent_writable(dir:&Dir)->Result<()>{
+        let m=dir.try_clone().map_err(|_|changed())?.into_std_file().metadata().map_err(|_|changed())?;
+        if m.permissions().mode()&0o700!=0o700{
+            return Err(failure(ErrorCode::InvalidRequest,"所选本机静态元数据输出目录缺少所有者读写或搜索权限；未取得安全输出凭据"));
+        }Ok(())
+    }
     fn check_published_name(dir:&Dir,leaf:&str)->Result<()>{
         for(i,e) in dir.entries().map_err(|_|changed())?.enumerate(){
             if i>=10000{return Err(changed());}
@@ -178,6 +187,7 @@ mod native{
             if kind!=OutputKind::Backup{static_destination_ancestor(&parent)?;}
             // No shared-writable parent for a sensitive source-code archive.
             safe_parent_mode(&dir)?;
+            if kind==OutputKind::StaticZip{static_parent_writable(&dir)?;}
             let mount=crate::worktree_capture::dir_mount(&dir)?;let mut excluded=vec![];
             for root in roots{
                 let root=root.canonicalize().map_err(|_|invalid())?;
@@ -195,6 +205,7 @@ mod native{
         }
         fn recheck(&self,c:&Cancel,unoccupied:bool)->Result<()>{
             check_parent(&self.parent,&self.dir,self.id)?;safe_parent_mode(&self.dir)?;
+            if self.kind==OutputKind::StaticZip{static_parent_writable(&self.dir)?;}
             if self.kind!=OutputKind::Backup{static_destination_ancestor(&self.parent)?;}
             for (root,id,mount) in &self.excluded{
                 let d=crate::worktree_capture::open_root(root)?;

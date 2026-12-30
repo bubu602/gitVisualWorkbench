@@ -254,6 +254,15 @@ void MainWindow::showMigrationTool(const gitdock::v1::MigrationTool &tool){
     using namespace gitdock::v1;
     if(tool.history_collected()||tool.kind()<MIGRATION_TOOL_KIND_CVS_SERVER||tool.kind()>MIGRATION_TOOL_KIND_GITWEB)return;
     const bool web=tool.kind()==MIGRATION_TOOL_KIND_GITWEB;
+    const bool gui=tool.kind()==MIGRATION_TOOL_KIND_GUI||tool.kind()==MIGRATION_TOOL_KIND_CITOOL;
+    const auto pathState=tool.gui_path_candidate_state(),execState=tool.gui_exec_path_candidate_state();
+    const auto stateOk=[](int v){return v>=MIGRATION_EXECUTABLE_STATE_UNKNOWN&&v<=MIGRATION_EXECUTABLE_STATE_VISIBLE;};
+    if(tool.fixed_gui_filename_observed()){
+        if(!gui||!stateOk(pathState)||!stateOk(execState)||tool.gui_path_directories_observed()>128||
+           (pathState==MIGRATION_EXECUTABLE_STATE_UNKNOWN)!=(tool.gui_path_directories_observed()==0)||
+           tool.path_executable_visible()!=(pathState==MIGRATION_EXECUTABLE_STATE_VISIBLE))return;
+    }else if(pathState!=MIGRATION_EXECUTABLE_STATE_UNKNOWN||execState!=MIGRATION_EXECUTABLE_STATE_UNKNOWN||tool.gui_path_directories_observed())return;
+    if(gui&&tool.command()!=(tool.kind()==MIGRATION_TOOL_KIND_GUI?"gui":"citool"))return;
     if(web){
         const auto state=tool.web_address_state();const bool configured=state=="configured";
         if((state!="unknown"&&state!="not_configured"&&state!="hidden_or_invalid"&&state!="ambiguous"&&!configured)||tool.web_config_observed()!=(state!="unknown")||
@@ -378,8 +387,22 @@ void MainWindow::showMigrationTool(const gitdock::v1::MigrationTool &tool){
         fallback=button(tr("设置本地预览（进入 GD-162）"));break;}
 
       case MIGRATION_TOOL_KIND_GUI:
-      case MIGRATION_TOOL_KIND_CITOOL:
-        fallback=button(tr("打开本机工作区（不启动外部窗口）"));break;
+      case MIGRATION_TOOL_KIND_CITOOL:{
+        const auto fixed=tool.kind()==MIGRATION_TOOL_KIND_GUI?QStringLiteral("git-gui"):QStringLiteral("git-citool");
+        auto state=[&](int value){switch(value){
+            case MIGRATION_EXECUTABLE_STATE_ABSENT:return tr("此固定名称在已核验目录中未找到（不代表未安装）");
+            case MIGRATION_EXECUTABLE_STATE_NON_EXECUTABLE:return tr("找到普通文件，但未发现文件执行位");
+            case MIGRATION_EXECUTABLE_STATE_VISIBLE:return tr("找到带执行位的普通文件（可执行性、依赖和启动未核验）");
+            default:return tr("未知（未核验完整目录、链接或权限）");}};
+        auto *pathLabel=label(tool.fixed_gui_filename_observed()?tr("%1 · 当前 PATH：%2；完整核验目录 %3 个。").arg(fixed,state(pathState)).arg(tool.gui_path_directories_observed()):tr("%1 · 当前平台未提供固定文件元数据核验，PATH 状态未知。").arg(fixed));
+        pathLabel->setObjectName("migrationGuiPathObservation");pathLabel->setWordWrap(true);l->addWidget(pathLabel);
+        auto *execLabel=label(tr("%1 · Git 自身执行目录：%2。").arg(fixed,state(execState)));execLabel->setObjectName("migrationGuiExecObservation");execLabel->setWordWrap(true);l->addWidget(execLabel);
+        auto *boundary=label(tr("这里只核验固定候选名称的本机文件元数据；不读取程序内容、不启动外部程序、不判断安装或退出成功。原仓库、历史范围和文件选择保持不变。"));
+        boundary->setObjectName("migrationGuiNoLaunch");boundary->setWordWrap(true);l->addWidget(boundary);
+        auto *environment=button(tr("打开环境与版本诊断（保留选区）"));environment->setObjectName("migrationGuiEnvironment");l->addWidget(environment);
+        connect(environment,&QPushButton::clicked,&dialog,[&]{if(same()){action=3;dialog.accept();}});
+        fallback=button(tr("打开本机工作区（不启动外部窗口）"));break;}
+
       default:break;
     }
     if(fallback){
@@ -389,6 +412,7 @@ void MainWindow::showMigrationTool(const gitdock::v1::MigrationTool &tool){
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()!=QDialog::Accepted||!same())return;
     if(action==2&&tool.kind()==MIGRATION_TOOL_KIND_GITWEB){if(auto *audit=findChild<QPushButton*>("taskAuditButton"))audit->click();return;}
+    if(action==3&&gui){showEnvironment();return;}
     if(action!=1)return;
     switch(tool.kind()){
       case MIGRATION_TOOL_KIND_FILTER_BRANCH:{

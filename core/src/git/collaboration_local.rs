@@ -1,6 +1,7 @@
 //! GD053–059 local private simulations/observations. No source worktree byte
 //! access, network, user output directory, unapproved repository mutation.
 use super::*;
+mod recursive_gitlink;
 use super::{commit_note::{paths,strict_oid,sensitive_note,optional},ref_diagnostics::{refs,Snapshot,Ref},
     config_overview::records,private_index_ops::safe_path};
 use crate::pb::{CollaborationLocalQuery,CollaborationLocalResult,CollaborationLocalRow,LocalConfigQuery,
@@ -180,7 +181,7 @@ impl Git{
         if code!=Some(0){return Err(failed());}path_rows(&raw,len)
     }
     pub async fn collaboration_local(&self,ctx:&Context,q:&CollaborationLocalQuery,cancel:Cancel)->Result<CollaborationLocalResult>{
-        if !matches!(q.screen,54..=57){return Err(invalid());}
+        if !matches!(q.screen,54..=57)||q.observe_recursive_local&&q.screen!=54{return Err(invalid());}
         let(snapshot,config,view)=self.revision_context(ctx,&q.tree_id,true,&cancel).await.map_err(|e|if q.screen==57{pointer_stage("固定仓库与私有对象目录",e)}else{e})?;let dir=view.path();
         let all=refs(&snapshot,ctx.oid_len).map_err(|e|if q.screen==57{pointer_stage("固定引用目录",e)}else{e})?;
         let oid=self.local_resolve(ctx,dir,&snapshot,&all,&q.revision,"commit",&cancel).await.map_err(|e|if q.screen==57{pointer_stage("固定提交解析",e)}else{e})?;
@@ -211,6 +212,7 @@ impl Git{
                         }else if urls.len()>1{v.transport="ambiguous".into();}
                     }
                 }
+                if q.observe_recursive_local{Box::pin(self.recursive_local_preflight(ctx,q,&mut v,&cancel)).await?;}
             }
             55=>{
                 if q.rules.is_empty()||q.rules.len()>32{return Err(invalid());}

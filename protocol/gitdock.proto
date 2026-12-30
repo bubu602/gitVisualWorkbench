@@ -2196,6 +2196,18 @@ message MigrationTool {
   string web_host = 19;
   string web_port = 20;
   uint32 web_include_count = 21;
+  // GD159/161 only: fixed direct filename metadata, never launch or
+  // guarantee installation/dependency/effective permission.
+  bool fixed_gui_filename_observed = 22;
+  MigrationExecutableState gui_path_candidate_state = 23;
+  MigrationExecutableState gui_exec_path_candidate_state = 24;
+  uint32 gui_path_directories_observed = 25;
+}
+enum MigrationExecutableState {
+  MIGRATION_EXECUTABLE_STATE_UNKNOWN = 0;
+  MIGRATION_EXECUTABLE_STATE_ABSENT = 1;
+  MIGRATION_EXECUTABLE_STATE_NON_EXECUTABLE = 2;
+  MIGRATION_EXECUTABLE_STATE_VISIBLE = 3;
 }
 enum MigrationCvsEnableState {
   MIGRATION_CVS_ENABLE_STATE_UNKNOWN = 0;
@@ -2312,10 +2324,13 @@ message CollaborationLocalQuery {
   bytes path_key = 4; repeated string rules = 5; bool cone = 6;
   string from_revision = 7; uint32 batch_size = 8; bool sparse_only = 9;
   bool boundary = 10; bool initialize = 11; bool recursive = 12;
+  bool observe_recursive_local = 13; // separate explicit local-only read, never update/init
 }
 message CollaborationLocalRow {
   bytes path_key = 1; string display_path = 2; string oid = 3;
   uint64 size = 4; string state = 5;
+  string local_head_oid = 6; string local_observation = 7;
+  string staged_observation = 8; string working_observation = 9;
 }
 message CollaborationLocalResult {
   string tree_id = 1; uint32 screen = 2; string status = 3; string resolved_oid = 4;
@@ -2325,6 +2340,7 @@ message CollaborationLocalResult {
   string local_object_state = 13;
   string committed_filter = 14; // lfs, unspecified, unset, set, other_hidden, unavailable
   bool lfs_catalog_known = 15; // completed clean fixed catalog query; false is unknown, not absence
+  bool recursive_local_observed = 16; // bounded local observation only; not an update or clean claim
 }
 // GD058/059: private bounded output only. Never accepts a destination path.
 message SnapshotExportQuery {

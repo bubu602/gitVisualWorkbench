@@ -2,7 +2,19 @@
 // explicitly a separate generated exercise; no automatic staging.
 void MainWindow::openOrdinaryIgnoreCreate(){
     if(!hasRepo_||active_||!repo_.head_oid().empty()||repo_.head_ref()!="refs/heads/main")return;
-    const auto gen=generation_;const auto tree=repo_.tree_id();const auto root=qs(repo_.root());
+    const auto gen=generation_;const auto tree=repo_.tree_id();auto root=qs(repo_.root());
+#ifdef Q_OS_WIN
+    // Rust's canonicalize returns an extended-length Windows path. Qt's
+    // chooser reports ordinary Qt paths. Convert only the trusted core root,
+    // not arbitrary device/UNC/alias input; retain exact direct identity.
+    root=QDir::fromNativeSeparators(root);
+    if(root.startsWith("//?/"))root=root.mid(4);
+    if(!QRegularExpression("^[A-Za-z]:/").match(root).hasMatch()||
+        QDir::cleanPath(root)!=root||QFileInfo(root).isSymLink()||
+        !QFileInfo(root).isDir()||QFileInfo(root).canonicalFilePath()!=root){
+        setStatus(tr("当前仓库根路径无法核对；未创建规则。"));return;
+    }
+#endif
     QDialog d(this);d.setObjectName("ordinaryIgnoreCreateDialog");d.setWindowTitle(tr("创建共享 .gitignore · 真实未出生仓库"));d.resize(760,470);auto *l=column(&d,16);
     l->addWidget(label(tr("仅首次创建共享规则；选中真实根文件生成一条字面路径规则。已跟踪文件仍受跟踪，不自动暂存任何文件或删除跟踪。"),"info"));
     auto *path=new QLineEdit;path->setObjectName("ordinaryIgnoreLiteralPath");path->setReadOnly(true);l->addWidget(path);
@@ -14,7 +26,17 @@ void MainWindow::openOrdinaryIgnoreCreate(){
     auto *choose=button(tr("选择仓库外现有空 0700 私有备份目录"));choose->setObjectName("ordinaryIgnorePickVault");l->addWidget(choose);
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *review=buttons->addButton(tr("备份并独立预演"),QDialogButtonBox::ActionRole);review->setObjectName("ordinaryIgnorePrepare");review->setEnabled(false);buttons->button(QDialogButtonBox::Cancel)->setDefault(true);l->addWidget(buttons);
     const auto valid=[&]{const auto name=path->text();return !name.isEmpty()&&!vault->text().isEmpty();};
-    connect(pick,&QPushButton::clicked,&d,[&]{QFileDialog chooser(&d,tr("选择仓库根目录内真实文件"),root);chooser.setObjectName("ordinaryIgnoreFilePicker");chooser.setFileMode(QFileDialog::ExistingFile);chooser.setAcceptMode(QFileDialog::AcceptOpen);const auto selected=chooser.exec()==QDialog::Accepted&&chooser.selectedFiles().size()==1?chooser.selectedFiles().first():QString{};if(selected.isEmpty())return;const QFileInfo f(selected);const auto name=f.fileName();if(f.absolutePath()!=root||name.size()>80||name.startsWith('.')||name.startsWith('-')||!QRegularExpression("^[A-Za-z0-9._-]+$").match(name).hasMatch()||name.endsWith(".lock",Qt::CaseInsensitive))return;path->setText(name);rule->setPlainText("/"+name+"\n");review->setEnabled(valid());});
+    connect(pick,&QPushButton::clicked,&d,[&]{QFileDialog chooser(&d,tr("选择仓库根目录内真实文件"),root);chooser.setObjectName("ordinaryIgnoreFilePicker");chooser.setFileMode(QFileDialog::ExistingFile);chooser.setAcceptMode(QFileDialog::AcceptOpen);const auto selected=chooser.exec()==QDialog::Accepted&&chooser.selectedFiles().size()==1?chooser.selectedFiles().first():QString{};if(selected.isEmpty())return;const QFileInfo f(selected);const auto name=f.fileName();if(f.absolutePath()!=root||name.size()>80||name.startsWith('.')||name.startsWith('-')||!QRegularExpression("^[A-Za-z0-9._-]+$").match(name).hasMatch()||name.endsWith(".lock",Qt::CaseInsensitive))return;
+#ifdef Q_OS_WIN
+        // Do not accept a same-named foreign or reparse/alias target. The
+        // chooser can only draft a literal direct existing regular leaf;
+        // native writer authorization and all subsequent rechecks remain.
+        if(f.isSymLink()||!f.isFile()||QFileInfo(root).isSymLink()||
+            QFileInfo(root).canonicalFilePath()!=root||
+            QFileInfo(f.absolutePath()).canonicalFilePath()!=root||
+            f.canonicalFilePath()!=QDir(root).filePath(name))return;
+#endif
+        path->setText(name);rule->setPlainText("/"+name+"\n");review->setEnabled(valid());});
     connect(choose,&QPushButton::clicked,&d,[&]{QFileDialog chooser(&d,tr("选择仓库外现有空 0700 私有目录"));chooser.setObjectName("ordinaryIgnoreVaultPicker");chooser.setFileMode(QFileDialog::Directory);chooser.setOption(QFileDialog::ShowDirsOnly,true);chooser.setAcceptMode(QFileDialog::AcceptOpen);const auto selected=chooser.exec()==QDialog::Accepted&&chooser.selectedFiles().size()==1?chooser.selectedFiles().first():QString{};if(!selected.isEmpty()){vault->setText(selected);review->setEnabled(valid());}});
     connect(review,&QPushButton::clicked,&d,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     if(d.exec()!=QDialog::Accepted||!valid()||!hasRepo_||active_||gen!=generation_||tree!=repo_.tree_id())return;

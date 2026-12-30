@@ -287,6 +287,7 @@ dependencies = [
  "cap-std",
  "fs2",
  "libc",
+ "miniz_oxide",
  "prost",
  "prost-build",
  "protoc-bin-vendored",

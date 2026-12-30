@@ -129,10 +129,15 @@ for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","wo
 for _mode,_surface in (("unconfigured","daemon_unconfigured_page"),("listener","daemon_local_listener_page")):
     for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
         SCOPED_FIXTURES[f"GD-148-{_mode}-{_variant}--daemonWorkbenchActualLocalListenerUnknownAndLateScope--sha1.png"]=(_scope,_surface,_size)
+# GD154 actual local architectural dependency observation only.
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-154-dependencies-{_variant}--archWorkbenchActualMaskedSourceAndLateScope--sha1.png"]=(_scope,"arch_dependencies_page",_size)
 # GD157 actual direct local modules or existing config.lock unknown.
 for _state,_surface in (("mapping","cvs_local_mapping_page"),("locked","cvs_local_config_unknown_page")):
     for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
         SCOPED_FIXTURES[f"GD-157-local-{_state}-workbench-{_variant}--cvsWorkbenchActualMappingLockedAndAudit--sha1.png"]=(_scope,_surface,_size)
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-160-file-history-{_variant}--gitkWorkbenchActualFixedFallbackAndCancel--sha1.png"]=(_scope,"gitk_fixed_file_history_page",_size)
 SCOPE_KINDS=("workbench_wide","workbench_narrow","modal_dialog","other","unknown")
 SCOPE_KEYS={"schema","file","candidate","runner","run_id","scope","surface",
             "logical_width","logical_height","pixel_width","pixel_height","sha256"}
