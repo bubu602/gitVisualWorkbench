@@ -113,7 +113,9 @@ jobs:
     # Bound cold native builds without cutting off actual validation prematurely.
     # The Linux formal lane now runs independent mandatory native and five Qt
     # fixtures. Each fixture retains its own timeout and failure status.
-    timeout-minutes: ${{ matrix.os == 'windows-2025' && 75 || (matrix.os == 'ubuntu-24.04' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))) && 100 || 60 }}
+    # Reserve the additional W46–W48 independently bounded 45-minute step
+    # only on the formal Linux job; Windows and macOS ceilings are unchanged.
+    timeout-minutes: ${{ matrix.os == 'windows-2025' && 75 || (matrix.os == 'ubuntu-24.04' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))) && 145 || 60 }}
     steps:
       - name: Detect repository object format
         id: object_format
@@ -230,7 +232,7 @@ jobs:
           python tests/verify_smoke_diagnostics.py
           python -m unittest discover -s tests -p test_acceptance_report.py
           PYTHONPATH=tests python -m unittest test_v3_release_gate
-          PYTHONPATH=tests python -m unittest test_formal_candidate_packaging test_native_candidate_signature test_source_visual_manifest test_pinned_qt_upload_gate
+          PYTHONPATH=tests python -m unittest test_formal_candidate_packaging test_native_candidate_signature test_source_visual_manifest test_pinned_qt_upload_gate test_pinned_qt_w46_w47_gate
           python tools/v3_release_gate.py --check-ledger
           PYTHONPATH=tests python -m unittest test_package_smoke.ArtifactIdentityTest
           python tests/verify_worktree_attributes.py
@@ -733,6 +735,26 @@ jobs:
             acceptance/pinned-qt-workbench-prototypes/manifest.json
             acceptance/pinned-qt-workbench-prototypes/qt-workbench-prototypes.log
             ${{ steps.pinned_qt_workbench_prototypes.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-prototypes/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Isolated build-pinned native Qt W46–W48 workbench source fixtures
+        id: pinned_qt_workbench_w46_w47
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.desktop_build.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) }}
+        timeout-minutes: 45
+        shell: bash
+        env:
+          PINNED_QT_FIXTURE_PLATFORM: ${{ matrix.os }}
+          EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: bash tools/pinned_qt_workbench_w46_w47.sh
+      - name: Upload pinned Qt W46–W48 workbench source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_workbench_w46_w47.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-workbench-w46-w47-source-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-workbench-w46-w47/manifest.json
+            acceptance/pinned-qt-workbench-w46-w47/qt-workbench-w46-w47.log
+            ${{ steps.pinned_qt_workbench_w46_w47.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w46-w47/visual/' || '' }}
           if-no-files-found: error
           retention-days: 30
       - name: Prepare optional source-build visual evidence directory

@@ -43,13 +43,22 @@ FLOW03_POLICY_SCOPES=frozenset(
 )
 
 
+def qt_log_text(log):
+    # The manifest still hashes the exact original diagnostic bytes. Qt or
+    # Windows text fixtures can emit CRLF; normalize only that complete line
+    # terminator for strict row parsing, never arbitrary control separators.
+    text=log.decode("utf-8",errors="strict").replace("\r\n","\n")
+    gate.require("\r" not in text,"malformed pinned Qt log line termination")
+    return text
+
+
 def validate_flow03_policy_scope(log, actual):
     """Require explicit scoped pages from the actual generated-policy PASS rows.
 
     The legacy modal source images remain separate. Failed actual executions
     can retain independently validated partial diagnostic evidence.
     """
-    text=log.decode("utf-8",errors="strict")
+    text=qt_log_text(log)
     passes=Counter(re.findall(
         r"^PASS[^\S\r\n]*:[^\S\r\n]*WorkspaceFlowTest::pinnedFlow03ActualGeneratedPolicyPreview\(([^\r\n]+)\)[^\S\r\n]*$",
         text,re.MULTILINE))
@@ -75,7 +84,7 @@ def validate_workbench_success(log, actual):
     """
     gate.require(len(WORKBENCH_ROWS)==12 and len(WORKBENCH_REQUIRED_SCOPES)==34,
                  "unexpected workbench fixture contract")
-    text=log.decode("utf-8",errors="strict")
+    text=qt_log_text(log)
     gate.require(not re.search(r"^(?:SKIP|FAIL!|QFATAL)\s*:",text,re.MULTILINE),
                  "workbench row skipped or failed")
     passes=Counter(line.strip() for line in re.findall(r"^PASS[^\S\r\n]*:[^\S\r\n]*WorkspaceFlowTest::([^\r\n]+)$",text,re.MULTILINE)

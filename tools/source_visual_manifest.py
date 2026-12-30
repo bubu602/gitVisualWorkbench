@@ -80,9 +80,36 @@ for _format in ("sha1","sha256"):
     for _state in ("missing","configured"):
         for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
             SCOPED_FIXTURES[f"GD-163-{_state}-{_variant}-{_format}--webWorkbenchActualDirectConfigAndScopedRoute--{_format}.png"]=(_scope,"repository_web_view_page",_size)
+for _format in ("sha1","sha256"):
+    for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650)),("missing-narrow-workbench","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-118-{_variant}--identityVariablePageActualShellAndRoles--{_format}.png"]=(_scope,"identity_variable_page",_size)
+for _gd,_surface in (("111","reference_enumeration_page"),("112","reference_lookup_page")):
+    for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-{_gd}-{_variant}--referenceWorkbenchActualMergedAndExactScopes--sha1.png"]=(_scope,_surface,_size)
+# Separate read-only native metric and private no-output archive previews.
+for _gd,_mode,_surface in (("125","space","maintenance_space_statistics_page"),("135","privacy","maintenance_privacy_candidate_page")):
+    for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-{_gd}-actual-{_mode}-workbench-{_variant}--reportWorkbenchActualMetricsAndPrivacy--sha1.png"]=(_scope,_surface,_size)
+for _state,_surface,_fixture in (("head","symbolic_head_page","symbolicWorkbenchActualChainAndLateScope"),("detached","symbolic_detached_page","symbolicWorkbenchActualDetachedHead")):
+    for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-114-{_state}-{_variant}--{_fixture}--sha1.png"]=(_scope,_surface,_size)
+# GD046 private-only plan and the actual ephemeral private receipt are
+# distinct source surfaces, neither establishes source-write authorization.
+for _mode,_surface in (("plan","replacement_private_plan_page"),("receipt","replacement_private_receipt_page")):
+    for _variant,_scope,_size in (("wide","workbench_wide",(1600,900)),("narrow","workbench_narrow",(1100,650))):
+        SCOPED_FIXTURES[f"GD-046-private-{_mode}-workbench-{_variant}--replacementWorkbenchActualOneShot--sha1.png"]=(_scope,_surface,_size)
+for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+    SCOPED_FIXTURES[f"GD-113-review-{_variant}--refUpdateWorkbenchActualConditionsAndLateScope--sha1.png"]=(_scope,"ref_update_readonly_review_page",_size)
 SCOPE_KINDS=("workbench_wide","workbench_narrow","modal_dialog","other","unknown")
 SCOPE_KEYS={"schema","file","candidate","runner","run_id","scope","surface",
             "logical_width","logical_height","pixel_width","pixel_height","sha256"}
+
+
+# GD162 live selected local-port observation (independent SHA1/SHA256 fixtures).
+for _format in ("sha1","sha256"):
+    for _state in ("occupied","available"):
+        for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+            SCOPED_FIXTURES[f"GD-162-{_state}-{_variant}-{_format}--localPreviewWorkbenchActualPortScopes--{_format}.png"]=(_scope,"local_preview_preflight_page",_size)
 
 
 def unique_object(pairs):

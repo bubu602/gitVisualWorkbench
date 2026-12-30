@@ -28,6 +28,7 @@ QString attributesRuleIdentity(const gitdock::v1::LiveAttributeRule &r){
 }
 void MainWindow::buildAttributesPage(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("文件属性"),QStringLiteral("git check-attr"));attributesPage_=f.page;f.page->setObjectName("attributesPage");
+    f.outer->setContentsMargins(14,10,14,10);f.outer->setSpacing(6);f.conditions->setSpacing(6);f.results->setSpacing(6);
     f.conditions->addWidget(label(tr("查询条件"),"section"));f.conditions->addWidget(label(tr("仓库相对路径（保持原始内容）")));
     attributesPath_=new QLineEdit;attributesPath_->setObjectName("attributesPagePath");attributesPath_->setPlaceholderText(tr("assets/demo.xlsx"));f.conditions->addWidget(attributesPath_);
     attributesStaged_=new QCheckBox(tr("仅检查暂存版本"));attributesStaged_->setObjectName("attributesPageStaged");f.conditions->addWidget(attributesStaged_);
@@ -49,19 +50,31 @@ void MainWindow::buildAttributesPage(){
     attributesRulePanel_=new QWidget;auto *ruleLayout=column(attributesRulePanel_,0);ruleLayout->setSpacing(6);
     ruleLayout->addWidget(label(tr("实际规则来源 · 只读"),"section"));
     attributesSource_=new QComboBox;attributesSource_->setObjectName("attributesPageRuleSource");attributesSource_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);attributesSource_->setMinimumContentsLength(12);ruleLayout->addWidget(attributesSource_);
+    // The narrow real result pane is scrollable and too short to keep two
+    // identifier rows and their actions visible under the rule selector.
+    // Bind a full workbench-width proof area outside that scrolling pane:
+    // same selected typed record, not a second query or duplicated receipt.
+    attributesRuleProofPanel_=new QWidget(f.page);attributesRuleProofPanel_->setObjectName("attributesRuleProofPanel");
+    auto *proofLayout=new QGridLayout(attributesRuleProofPanel_);proofLayout->setContentsMargins(0,0,0,0);proofLayout->setSpacing(5);proofLayout->setColumnStretch(1,1);
+    attributesRuleProofPanel_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+    f.outer->insertWidget(f.outer->indexOf(f.split)+1,attributesRuleProofPanel_);
     auto exact=[&](const QString &title,const char *name,const char *copyName,QLineEdit *&field,QPushButton *&copy){
-        ruleLayout->addWidget(label(title));auto *row=new QHBoxLayout;ruleLayout->addLayout(row);field=new QLineEdit;field->setObjectName(name);field->setReadOnly(true);field->setMinimumWidth(0);field->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);field->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));row->addWidget(field,1);
-        copy=button(tr("复制"));copy->setObjectName(copyName);row->addWidget(copy);
+        const int row=proofLayout->count()/3;
+        auto *caption=label(title);caption->setTextFormat(Qt::PlainText);proofLayout->addWidget(caption,row,0);
+        field=new QLineEdit;field->setObjectName(name);field->setAccessibleName(title);field->setReadOnly(true);field->setMinimumWidth(0);field->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        auto font=QFontDatabase::systemFont(QFontDatabase::FixedFont);font.setPointSize(10);field->setFont(font);proofLayout->addWidget(field,row,1);
+        copy=button(tr("复制"));copy->setObjectName(copyName);copy->setAccessibleName(tr("复制完整%1").arg(title));proofLayout->addWidget(copy,row,2);
     };
     exact(tr("规则 SHA-256"),"attributesPageRuleDigest","attributesPageCopyDigest",attributesDigest_,attributesDigestCopy_);
     exact(tr("索引 blob ID"),"attributesPageRuleBlob","attributesPageCopyBlob",attributesBlob_,attributesBlobCopy_);
+    attributesRuleProofPanel_->hide();
     attributesRuleText_=new QPlainTextEdit;attributesRuleText_->setObjectName("attributesPageRuleText");attributesRuleText_->setReadOnly(true);ruleLayout->addWidget(attributesRuleText_,1);
     attributesViews_->addWidget(attributesRulePanel_);
     attributesRawText_=new QPlainTextEdit;attributesRawText_->setObjectName("attributesPageRawText");attributesRawText_->setReadOnly(true);attributesViews_->addWidget(attributesRawText_);
     attributesViews_->setCurrentWidget(attributesTableView_);
     auto *buttons=f.resultActions;attributesRaw_=button(tr("原始输出（脱敏）"));attributesRaw_->setObjectName("attributesPageRaw");buttons->addWidget(attributesRaw_);buttons->addStretch();
     attributesRules_=button(tr("查看属性规则"));attributesRules_->setObjectName("attributesPageRules");buttons->addWidget(attributesRules_);
-    auto *command=commandPreviewLabel(QStringLiteral("git check-attr · local only"),"attributesPageCommand");command->setMinimumHeight(44);f.actions->addWidget(commandPreviewPane(command,"attributesPageCommandScroll"),1);
+    auto *command=commandPreviewLabel(QStringLiteral("git check-attr · local only"),"attributesPageCommand");command->setMinimumHeight(24);auto *commandPane=commandPreviewPane(command,"attributesPageCommandScroll");commandPane->setMaximumHeight(command->fontMetrics().lineSpacing()*2+20);f.actions->addWidget(commandPane,1);
     attributesClose_=button(tr("返回历史"));attributesClose_->setObjectName("attributesPageClose");f.actions->addWidget(attributesClose_);
     attributesRun_=button(tr("检查属性"),true);attributesRun_->setObjectName("attributesPageRun");f.actions->addWidget(attributesRun_);
     if(auto *split=f.page->findChild<QSplitter*>("readOnlyQuerySplit"))split->setSizes({320,520});
@@ -93,6 +106,11 @@ void MainWindow::buildAttributesPage(){
     connect(attributesRules_,&QPushButton::clicked,this,[this]{
         if(!attributesPageCurrent()||!attributesRules_->isEnabled())return;
         attributesViews_->setCurrentWidget(attributesViews_->currentWidget()==attributesRulePanel_?attributesTableView_:attributesRulePanel_);updateAttributesPageRule();updateAttributesPage();
+        if(attributesViews_->currentWidget()==attributesRulePanel_)QTimer::singleShot(0,this,[this]{
+            if(!attributesPageCurrent()||attributesViews_->currentWidget()!=attributesRulePanel_)return;
+            if(auto *split=attributesPage_->findChild<QSplitter*>("readOnlyQuerySplit"))
+                if(auto *scroll=qobject_cast<QScrollArea*>(split->widget(1)))scroll->ensureWidgetVisible(attributesSource_,0,4);
+        });
     });
     connect(attributesRaw_,&QPushButton::clicked,this,[this]{
         if(!attributesPageCurrent()||!attributesRaw_->isEnabled())return;
@@ -112,7 +130,7 @@ void MainWindow::clearAttributesPageResult(){
     attributesRows_->setRowCount(0);attributesSource_->clear();attributesSpecified_->setChecked(false);
     attributesRawText_->clear();attributesRuleText_->clear();attributesDigest_->clear();attributesBlob_->clear();
     for(auto *field:{attributesDigest_,attributesBlob_}){field->setToolTip({});field->setAccessibleDescription({});}
-    attributesDigestCopy_->setEnabled(false);attributesBlobCopy_->setEnabled(false);
+    attributesDigestCopy_->setEnabled(false);attributesBlobCopy_->setEnabled(false);attributesRuleProofPanel_->hide();
     attributesSelected_->setText(tr("未选择。"));attributesSummary_->setText(tr("尚未查询"));attributesViews_->setCurrentWidget(attributesTableView_);
 }
 void MainWindow::retireAttributesPage(){
@@ -200,7 +218,8 @@ void MainWindow::updateAttributesPageRule(){
     if(!attributesPage_)return;
     const auto setField=[](QLineEdit *field,const QString &value){field->setText(value);field->setCursorPosition(0);field->setAccessibleDescription(value);field->setToolTip(QStringLiteral("<qt>%1</qt>").arg(value.toHtmlEscaped()));};
     const int i=attributesSource_->currentIndex();
-    bool valid=attributesPageCurrent()&&attributesViews_->currentWidget()==attributesRulePanel_&&i>=0&&i<attributesResult_->rule_sources_size()&&attributesSource_->currentData().isValid()&&attributesSource_->currentData().toInt()==i;
+    const bool inspecting=attributesPageCurrent()&&attributesViews_->currentWidget()==attributesRulePanel_;attributesRuleProofPanel_->setVisible(inspecting);
+    bool valid=inspecting&&i>=0&&i<attributesResult_->rule_sources_size()&&attributesSource_->currentData().isValid()&&attributesSource_->currentData().toInt()==i;
     if(valid){const auto &r=attributesResult_->rule_sources(i);const auto identity=attributesRuleIdentity(r);int matches=0;for(const auto &other:attributesResult_->rule_sources())if(attributesRuleIdentity(other)==identity)++matches;
         valid=matches==1&&attributesSource_->currentData(Qt::UserRole+1).toString()==identity&&attributesPageRuleProof(r,repo_.object_format());}
     if(!valid){setField(attributesDigest_,{});setField(attributesBlob_,{});attributesRuleText_->clear();attributesDigestCopy_->setEnabled(false);attributesBlobCopy_->setEnabled(false);return;}

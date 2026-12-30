@@ -93,14 +93,25 @@ class PinnedQtUploadGateTest(unittest.TestCase):
                 (out/"manifest.json").write_text(json.dumps(data),encoding="utf-8")
                 return u.validate(out,"flow03",g.BASE,"fixture","fixture-run",status,True,0 if success else 1)
             self.assertEqual(len(u.FLOW03_POLICY_SCOPES),4)
-            self.assertEqual(bind(True)["visual_bound"],"true")
-            log.write_text(lines.splitlines()[0]+"\n")
+            for separator in ("\n","\r\n"):
+                with self.subTest(separator=repr(separator)):
+                    log.write_bytes(lines.replace("\n",separator).encode())
+                    self.assertEqual(bind(True)["visual_bound"],"true")
+                    for modified in (
+                        lines.splitlines()[0]+"\n",
+                        lines+lines,
+                        lines.replace("(sha1)","(sha1) extra",1),
+                        lines+"SKIP   : WorkspaceFlowTest::pinnedFlow03ActualGeneratedPolicyPreview(sha1)\n",
+                        lines+"FAIL!  : WorkspaceFlowTest::pinnedFlow03ActualGeneratedPolicyPreview(sha1)\n",
+                        lines+"QFATAL : WorkspaceFlowTest::pinnedFlow03ActualGeneratedPolicyPreview(sha1)\n",
+                    ):
+                        log.write_bytes(modified.replace("\n",separator).encode())
+                        with self.assertRaises(g.GateError):bind(True)
+            # A bare CR is not a native line ending and must never hide a
+            # trailing failure or an extra diagnostic record.
+            log.write_bytes((lines+"diagnostic\rhidden").encode())
             with self.assertRaises(g.GateError):bind(True)
-            log.write_text(lines+lines)
-            with self.assertRaises(g.GateError):bind(True)
-            log.write_text(lines+"SKIP   : WorkspaceFlowTest::pinnedFlow03ActualGeneratedPolicyPreview(sha1)\n")
-            with self.assertRaises(g.GateError):bind(True)
-            log.write_text(lines)
+            log.write_bytes(lines.encode())
             image=directory/sorted(u.FLOW03_POLICY_SCOPES)[0]
             image.with_name(image.name+".scope.json").unlink()
             with self.assertRaises(g.GateError):bind(True)
@@ -157,16 +168,27 @@ class PinnedQtUploadGateTest(unittest.TestCase):
             self.assertFalse(result["release_eligible"])
             log=out/"qt-workbench-prototypes.log";original=log.read_text()
             first=u.WORKBENCH_ROWS[0];fn,fmt=first.split(":")
-            for modified in (
-                original.replace(f"PASS   : WorkspaceFlowTest::{fn}({fmt})\n","",1),
-                original+f"PASS   : WorkspaceFlowTest::{fn}({fmt})\n",
-                original+"PASS   : WorkspaceFlowTest::Unexpected(extra)\n",
-                original+"SKIP   : WorkspaceFlowTest::Unexpected()\n",
-                original.replace(f"actual row {first} exit=0",f"actual row {first} exit=1",1),
-                original+f"actual row {first} exit=0\n",
-            ):
-                log.write_text(modified);self.bind_workbench(out)
-                with self.assertRaises(g.GateError):self.check_workbench(out)
+            for separator in ("\n","\r\n"):
+                with self.subTest(separator=repr(separator)):
+                    log.write_bytes(original.replace("\n",separator).encode())
+                    self.bind_workbench(out)
+                    self.assertEqual(self.check_workbench(out)["visual_bound"],"true")
+                    for modified in (
+                        original.replace(f"PASS   : WorkspaceFlowTest::{fn}({fmt})\n","",1),
+                        original+f"PASS   : WorkspaceFlowTest::{fn}({fmt})\n",
+                        original+f"PASS   : WorkspaceFlowTest::{fn}({fmt}) extra\n",
+                        original+ "PASS   : WorkspaceFlowTest::Unexpected(extra)\n",
+                        original+"SKIP   : WorkspaceFlowTest::Unexpected()\n",
+                        original+"FAIL!  : WorkspaceFlowTest::Unexpected()\n",
+                        original+"QFATAL : WorkspaceFlowTest::Unexpected()\n",
+                        original.replace(f"actual row {first} exit=0",f"actual row {first} exit=1",1),
+                        original+f"actual row {first} exit=0\n",
+                    ):
+                        log.write_bytes(modified.replace("\n",separator).encode())
+                        self.bind_workbench(out)
+                        with self.assertRaises(g.GateError):self.check_workbench(out)
+            log.write_bytes((original+"diagnostic\rhidden").encode());self.bind_workbench(out)
+            with self.assertRaises(g.GateError):self.check_workbench(out)
             log.write_text(original);self.bind_workbench(out)
             self.assertEqual(self.check_workbench(out)["visual_bound"],"true")
 
