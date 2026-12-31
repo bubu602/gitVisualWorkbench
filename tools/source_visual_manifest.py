@@ -18,6 +18,10 @@ SCOPED_FIXTURES = {
         ("workbench_wide", "tag_management_selected_fresh_page", (1600,900)),
     "GD-039-selected-b-narrow-workbench--tagManagementActualLateSelectedTag--sha1.png":
         ("workbench_narrow", "tag_management_selected_fresh_page", (1100,650)),
+    "GD-051-controlled-cancel-fresh-b-full-workbench--liveRefsWorkbenchActualCanceledReadAndFreshReceiver--sha1.png":
+        ("workbench_wide", "live_refs_controlled_cancel_fresh_page", (1600,900)),
+    "GD-051-controlled-cancel-fresh-b-narrow-workbench--liveRefsWorkbenchActualCanceledReadAndFreshReceiver--sha1.png":
+        ("workbench_narrow", "live_refs_controlled_cancel_fresh_page", (1100,650)),
     "GD-033-selected-b-full-workbench--liveIgnoreWorkbenchActualLatePathSelection--sha1.png":
         ("workbench_wide", "live_ignore_selected_current_page", (1600,900)),
     "GD-033-selected-b-narrow-workbench--liveIgnoreWorkbenchActualLatePathSelection--sha1.png":
@@ -188,6 +192,8 @@ for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("n
     SCOPED_FIXTURES[f"GD-130-selected-library-{_variant}--midxVerifyWorkbenchActualLibrarySwitchAndLateScope--sha1.png"]=(_scope,"midx_selected_library_page",_size)
     SCOPED_FIXTURES[f"GD-233-fresh-absent-{_variant}--writeOccupancyWorkbenchActualRepositorySwitchAndLateScope--sha1.png"]=(_scope,"write_occupancy_current_absent_page",_size)
     SCOPED_FIXTURES[f"GD-121-stored-local-source-{_variant}--archiveSourceWorkbenchActualStoredAndLateScope--sha1.png"]=(_scope,"archive_stored_local_source_page",_size)
+    SCOPED_FIXTURES[f"GD-194-passive-catalog-{_variant}--archiveWriterWorkbenchActualPassiveAudit--sha1.png"]=(_scope,"archive_writer_passive_catalog_page",_size)
+    SCOPED_FIXTURES[f"GD-198-passive-catalog-{_variant}--graphicalPromptWorkbenchActualPassiveAudit--sha1.png"]=(_scope,"graphical_prompt_passive_catalog_page",_size)
     SCOPED_FIXTURES[f"GD-195-selected-pointer-{_variant}--submoduleComponentWorkbenchActualSelectedAndPassiveAudit--sha1.png"]=(_scope,"submodule_component_selected_pointer_page",_size)
     SCOPED_FIXTURES[f"GD-094-normalized-retained-comments-{_variant}--stripspaceWorkbenchActualRuleInputCancellation--sha1.png"]=(_scope,"stripspace_normalized_retained_comments_page",_size)
     SCOPED_FIXTURES[f"GD-091-selected-collision-{_variant}--mailParseWorkbenchActualCollisionPreflight--sha1.png"]=(_scope,"mail_parse_collision_preflight_page",_size)

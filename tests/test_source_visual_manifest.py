@@ -699,6 +699,22 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-052-registered-selected-full-workbench--registeredWorktreeWorkbenchActualSelectedAndLateScope--sha256.png","workbench_wide","registered_worktree_selected_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_passive_component_distinct_catalog_scopes(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for page,test,surface in (("GD-194","archiveWriterWorkbenchActualPassiveAudit","archive_writer_passive_catalog_page"),("GD-198","graphicalPromptWorkbenchActualPassiveAudit","graphical_prompt_passive_catalog_page")):
+                for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                    fixtures.append(self.scope_fixture(d,f"{page}-passive-catalog-{variant}--{test}--sha1.png",kind,surface,dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-194","GD-198"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                other="graphical_prompt_passive_catalog_page" if data["surface"]=="archive_writer_passive_catalog_page" else "archive_writer_passive_catalog_page"
+                for field,value in (("scope","modal_dialog"),("surface",other),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-198-passive-catalog-full-workbench--graphicalPromptWorkbenchActualPassiveAudit--sha256.png","workbench_wide","graphical_prompt_passive_catalog_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_submodule_component_selected_pointer_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
@@ -893,6 +909,20 @@ class SourceVisualManifestTest(unittest.TestCase):
                     with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                     q.write_text(json.dumps(data))
             self.scope_fixture(d,"GD-039-selected-a-full-workbench--tagManagementActualLateSelectedTag--sha1.png","workbench_wide","tag_management_selected_fresh_page",(1600,900),(1600,900))
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_live_refs_controlled_cancel_fresh_exact_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,scope,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-051-controlled-cancel-fresh-b-{variant}--liveRefsWorkbenchActualCanceledReadAndFreshReceiver--sha1.png",scope,"live_refs_controlled_cancel_fresh_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-051"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","live_refs_controlled_observed_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-051-controlled-cancel-fresh-a-full-workbench--liveRefsWorkbenchActualCanceledReadAndFreshReceiver--sha1.png","workbench_wide","live_refs_controlled_cancel_fresh_page",(1600,900),(1600,900))
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
     def test_lfs_pointer_fresh_selected_object_exact_workbench_scope(self):

@@ -1409,7 +1409,9 @@ jobs:
     runs-on: ubuntu-24.04
     # Independent W79 build and six bounded actual rows; preserve older lane ceilings.
     name: pinned source (W79 Linux)
-    timeout-minutes: 90
+    # W82 adds one independent 24-minute bounded fixture step; retain every
+    # earlier per-step/watchdog bound and reserve setup/build headroom.
+    timeout-minutes: 120
     env:
       EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       PINNED_QT_FIXTURE_PLATFORM: ubuntu-24.04
@@ -1583,6 +1585,31 @@ jobs:
             acceptance/pinned-qt-workbench-w81/manifest.json
             acceptance/pinned-qt-workbench-w81/qt-workbench-w81.log
             ${{ steps.pinned_qt_workbench_w81.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w81/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate W82 evidence parser (synthetic tests only)
+        id: w82_parser
+        if: ${{ !cancelled() && steps.w79_core_pin.outcome == 'success' && steps.w79_test_build.outcome == 'success' }}
+        run: PYTHONPATH=tests python -m unittest test_pinned_qt_w82_gate
+      - name: Isolated build-pinned native Qt W82 source fixtures
+        id: pinned_qt_workbench_w82
+        if: ${{ !cancelled() && steps.w79_core_pin.outcome == 'success' && steps.w79_test_build.outcome == 'success' && steps.w82_parser.outcome == 'success' }}
+        timeout-minutes: 24
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w79_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w79_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w79_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_workbench_w82.sh
+      - name: Upload pinned Qt W82 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_workbench_w82.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-workbench-w82-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-workbench-w82/manifest.json
+            acceptance/pinned-qt-workbench-w82/qt-workbench-w82.log
+            ${{ steps.pinned_qt_workbench_w82.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w82/visual/' || '' }}
           if-no-files-found: error
           retention-days: 30
   installed-preview:
