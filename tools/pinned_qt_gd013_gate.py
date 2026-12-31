@@ -24,12 +24,15 @@ PASS=r"^PASS[^\S\r\n]*:[^\S\r\n]*([^\r\n]*)$"
 EXIT=r"^actual row ([^\s]+) exit=([0-9]+)[^\S\r\n]*$"
 TOTAL=r"^Totals:[^\r\n]*$"
 GOOD_TOTAL=r"Totals: 3 passed, 0 failed, 0 skipped, 0 blacklisted, [0-9]+ms"
+# A successful row cannot contain an expected/blacklisted terminal event,
+# even outside an invocation or after its claimed successful summary.
+NON_SUCCESS_TERMINAL=r"^(?:SKIP|FAIL!|QFATAL|XFAIL|XPASS|BPASS|BFAIL!?|BXFAIL|BXPASS|BSKIP!?)[^\S\r\n]*:"
 
 
 def validate_rows(log, success):
     gate.require(b"\0" not in log,"embedded NUL in GD013 raw log")
     text=qt_log_text(log)
-    gate.require(not success or not re.search(r"^(?:SKIP|FAIL!|QFATAL)[^\S\r\n]*:",text,re.MULTILINE),"GD013 failed/skipped row")
+    gate.require(not success or not re.search(NON_SUCCESS_TERMINAL,text,re.MULTILINE),"GD013 failed/skipped row")
     blocks=re.split(HEADER,text,flags=re.MULTILINE)
     rows=tuple(blocks[1::2])
     gate.require(len(re.findall(r"^=== actual pinned Qt row.*$",text,re.MULTILINE))==len(rows),
@@ -55,7 +58,7 @@ def validate_rows(log, success):
         if success:
             gate.require(actual==expected and exits[0].group(2)=="0" and len(totals)==1 and
                          re.fullmatch(GOOD_TOTAL,totals[0].group()) is not None and
-                         not re.search(r"^(?:FAIL!|QFATAL)[^\S\r\n]*:",body,re.MULTILINE),
+                         not re.search(NON_SUCCESS_TERMINAL,body,re.MULTILINE),
                          "GD013 actual successful terminal differs")
         passes_seen+=len(passes);exits_seen+=len(exits);totals_seen+=len(totals)
     gate.require(len(re.findall(PASS,text,re.MULTILINE))==passes_seen and

@@ -124,6 +124,24 @@ class GD013GateTest(unittest.TestCase):
             self.log.write_bytes(raw);self.bind()
             with self.assertRaises(g.GateError):self.validate()
 
+    def test_expected_and_blacklisted_terminal_markers_never_success(self):
+        lines=self.valid.splitlines(keepends=True)
+        for marker in ("XFAIL","XPASS","BPASS","BFAIL","BXFAIL","BXPASS","BFAIL!","BSKIP","BSKIP!"):
+            for target in ("ForeignSuite::unexpected()", "WorkspaceFlowTest::"+u.ROWS[0].replace(":","(",1)+")"):
+                extra=f"{marker}  : {target} unexpected terminal event\n".encode()
+                # Outside either invocation, before/after proper terminal
+                # events, or trailing the final successful invocation.
+                for pos in (0,1,2,4,5,6,len(lines)):
+                    with self.subTest(marker=marker,target=target,pos=pos):
+                        raw=b"".join(lines[:pos])+extra+b"".join(lines[pos:])
+                        with self.assertRaises(g.GateError):u.validate_rows(raw,True)
+        # Failure diagnostics retain their pre-existing policy; never turn
+        # a real failing invocation into a successful evidence row.
+        head,init,selected,cleanup,total,exit_row=self.blocks[0].splitlines(keepends=True)
+        failed=head+init+b"FAIL! : WorkspaceFlowTest::fixture failure\n"+cleanup+total.replace(b"3 passed, 0 failed",b"2 passed, 1 failed")+exit_row.replace(b"exit=0",b"exit=1")
+        u.validate_rows(failed,False)
+        with self.assertRaises(g.GateError):u.validate_rows(failed,True)
+
     def test_lifecycle_total_exit_order(self):
         head,init,selected,cleanup,total,exit_row=self.blocks[0].splitlines(keepends=True)
         for parts in ((head,selected,init,cleanup,total,exit_row),(head,init,cleanup,selected,total,exit_row),

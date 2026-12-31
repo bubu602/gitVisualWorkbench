@@ -21,7 +21,7 @@ RAW_NAMES={name for fmt in FORMATS for name in (f"qt-{fmt}.log",f"qt-{fmt}.log.f
 def validate_row(raw,fmt):
     gate.require(fmt in FORMATS and b"\0" not in raw,"invalid catalog row")
     text=qt_log_text(raw)
-    terminals=re.findall(r"^(PASS[ \t]*:[^\n]*|FAIL![ \t]*:[^\n]*|SKIP[ \t]*:[^\n]*|QFATAL[ \t]*:[^\n]*|Totals:[^\n]*)$",text,re.MULTILINE)
+    terminals=re.findall(r"^(PASS[ \t]*:[^\n]*|FAIL![ \t]*:[^\n]*|SKIP[ \t]*:[^\n]*|QFATAL[ \t]*:[^\n]*|(?:XFAIL|XPASS|BPASS|BFAIL!?|BXFAIL|BXPASS|BSKIP!?)[ \t]*:[^\n]*|Totals:[^\n]*)$",text,re.MULTILINE)
     gate.require(len(terminals)==4,"catalog exact lifecycle count differs")
     expected=("WorkspaceFlowTest::initTestCase()",
               f"WorkspaceFlowTest::{CASE}({fmt})",

@@ -2879,6 +2879,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             if(kind==Kind::RefLookupPage&&pages_->currentWidget()==referenceWorkbench_)failReferenceWorkbench(finished.request.ref_lookup(),r.failure());
             if(kind==Kind::LiveAttributesPage&&pages_->currentWidget()==attributesPage_){attributesPending_.reset();clearAttributesPageResult();attributesStatus_->setText(qs(r.failure().message()));}
             if(kind==Kind::ObjectInspect&&pages_->currentWidget()==objectQueryPage_)failObjectQueryPage(finished.request.object_inspect(),r.failure());
+            if(kind==Kind::ObjectPrefix&&pages_->currentWidget()==objectQueryPage_)failObjectPrefixPage(finished.request.object_prefix(),r.failure());
             if((kind==Kind::BranchComparison||kind==Kind::CherryReview||kind==Kind::PatchRange)&&pages_->currentWidget()==historyComparisonPage_)failHistoryComparisonPage(finished.request,r.failure());
             if((kind==Kind::CommitLineScope||kind==Kind::CommitBlame)&&pages_->currentWidget()==lineAttributionPage_)failLineAttribution(finished.request,r.failure());
             if(kind==Kind::IdentityVariablePage&&pages_->currentWidget()==identityPage_)showIdentityVariablePage(finished.request.identity_variable(),nullptr,qs(r.failure().message()));
@@ -4073,6 +4074,14 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                   r.ref_lookup().selection().SerializeAsString()==finished.request.ref_lookup().SerializeAsString())){responseMatched=true;
             if(kind==Kind::RefLookupPage&&pages_->currentWidget()==referenceWorkbench_)showReferenceWorkbench(finished.request.ref_lookup(),r.ref_lookup(),cancellationRequested);
             else if(kind==Kind::RefLookup&&pages_->currentWidget()==historyPage_)showReferenceLookupResult(r.ref_lookup());
+        }
+        if(!responseMatched&&kind==Kind::ObjectPrefix&&r.has_object_prefix()&&r.object_prefix().has_selection()&&
+            r.object_prefix().selection().SerializeAsString()==finished.request.object_prefix().SerializeAsString()&&
+            r.object_prefix().selection().tree_id()==repo_.tree_id()&&r.object_prefix().selection().object_format()==repo_.object_format()){
+            responseMatched=true;if(pages_->currentWidget()==objectQueryPage_){
+                if(cancellationRequested){gitdock::v1::Failure canceled;canceled.set_message(utf8(tr("原查询已取消，不显示旧候选。")));failObjectPrefixPage(finished.request.object_prefix(),canceled);}
+                else showObjectPrefixPage(r.object_prefix());
+            }
         }
         if(!responseMatched&&(kind==Kind::ObjectInspect&&r.has_object_inspect()&&r.object_inspect().has_selection()&&r.object_inspect().selection().tree_id()==repo_.tree_id()&&
             r.object_inspect().selection().SerializeAsString()==finished.request.object_inspect().SerializeAsString())){responseMatched=true;

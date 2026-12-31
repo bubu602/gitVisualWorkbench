@@ -299,7 +299,7 @@ if(BUILD_TESTING)
         add_test(NAME workspace_flow_${shard} COMMAND "${CMAKE_COMMAND}"
             "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
             "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_${shard}.txt"
-            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}"
+            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
         set_tests_properties(workspace_flow_${shard} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
@@ -314,6 +314,18 @@ if(BUILD_TESTING)
             "-DDEDICATED_FORMAT=${format}" "-DREQUIRE_TEST_LOG=ON"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
         set_tests_properties(workspace_flow_catalog_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD095's genuine 65-object collision/selection/cancel fixture is a
+    # distinct dedicated Qt row per object format. Excluding only this new
+    # slot from modulo accounting preserves the exact CI102 ordinary groups
+    # and the separate existing GD013 catalog rows; no fixture is omitted.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_prefix_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_prefix_${format}.txt"
+            "-DDEDICATED_PREFIX_FORMAT=${format}" "-DREQUIRE_TEST_LOG=ON"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
+        set_tests_properties(workspace_flow_prefix_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
     set_tests_properties(history_model workspace task_audit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 

@@ -339,6 +339,7 @@ message Request {
     RefStorageQuery ref_storage = 97;
     RefLookupQuery ref_lookup = 98;
     ObjectInspectQuery object_inspect = 96;
+    ObjectPrefixQuery object_prefix = 904;
     IndexInspectQuery index_inspect = 95;
     SelectedLiveHashPrepare selected_live_hash_prepare = 555;
     SelectedLiveHashRead selected_live_hash_read = 556;
@@ -842,6 +843,7 @@ message Response {
     RefStorageResult ref_storage = 97;
     RefLookupResult ref_lookup = 98;
     ObjectInspectResult object_inspect = 96;
+    ObjectPrefixResult object_prefix = 905;
     IndexInspectResult index_inspect = 95;
     SelectedLiveHashPlan selected_live_hash_plan = 557;
     SelectedLiveHashObservation selected_live_hash_observation = 558;
@@ -1079,6 +1081,20 @@ message RefStorageIssue { string display_name=1; string severity=2; string diagn
 message RefLookupQuery { string tree_id=1; string name=2; bool exact=3; bool include_peeled=4; bool enumerate=5; bool merged_only=6; bool newest_first=7; }
 message RefLookupResult { RefLookupQuery selection=1; string merged_target=2; repeated RefLookupRow rows=3; }
 message RefLookupRow { string name=1; string oid=2; string state=3; string peeled_oid=4; string date=5; }
+// GD095 local object-prefix lookup only. It is not an ObjectInspect
+// authorization and never accepts a ref name, revision expression or suffix.
+// An explicit full ID must be selected separately before ObjectInspect.
+message ObjectPrefixQuery { string tree_id=1; string object_format=2; string prefix=3; bool explicitly_lookup_local=4; }
+enum ObjectPrefixState {
+  OBJECT_PREFIX_UNSPECIFIED=0;
+  OBJECT_PREFIX_UNIQUE=1;
+  OBJECT_PREFIX_AMBIGUOUS=2;
+  OBJECT_PREFIX_MISSING=3;
+  OBJECT_PREFIX_CAPPED=4;
+}
+// Only complete, independently parsed full IDs. CAPPED has no selectable
+// partial results; any native resource/error failure remains a Failure reply.
+message ObjectPrefixResult { ObjectPrefixQuery selection=1; ObjectPrefixState state=2; repeated string candidate_oids=3; uint32 candidate_limit=4; }
 message ObjectInspectQuery { string tree_id=1; string oid=2; bool size_only=3; repeated string trail=4; }
 message ObjectInspectResult { ObjectInspectQuery selection=1; string kind=2; uint64 size=3; repeated ObjectInspectField fields=4; }
 message ObjectInspectField { string name=1; string value=2; string kind=3; string target_oid=4; }

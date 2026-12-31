@@ -130,37 +130,93 @@ bool queryPageOid(const std::string &oid,const std::string &format){
     const size_t width=format=="sha256"?64u:format=="sha1"?40u:0u;
     return width&&oid.size()==width&&oid.find_first_not_of("0123456789abcdef")==std::string::npos&&oid.find_first_not_of('0')!=std::string::npos;
 }
+bool queryPagePrefix(const std::string &prefix,const std::string &format){
+    const size_t width=format=="sha256"?64u:format=="sha1"?40u:0u;
+    return width&&prefix.size()>=4&&prefix.size()<width&&prefix.find_first_not_of("0123456789abcdef")==std::string::npos;
+}
 }
 void MainWindow::buildObjectQueryPage(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("对象检查器"),QStringLiteral("git cat-file"),true);objectQueryPage_=f.page;f.page->setObjectName("objectQueryPage");
     f.conditions->addWidget(label(tr("查询条件"),"section"));
-    f.conditions->addWidget(label(tr("完整对象标识")));
+    f.conditions->addWidget(label(tr("完整对象标识 / 缩写")));
     objectQueryOid_=new QLineEdit;objectQueryOid_->setObjectName("objectQueryPageOid");objectQueryOid_->setPlaceholderText(tr("输入完整对象标识"));f.conditions->addWidget(objectQueryOid_);
     objectQuerySize_=new QCheckBox(tr("仅显示大小"));objectQuerySize_->setObjectName("objectQueryPageSize");f.conditions->addWidget(objectQuerySize_);
-    f.conditions->addWidget(label(tr("通过固定 Git 查询读取实际对象类型和大小。完整标识固定于当前打开的仓库；不接受缩写、不运行任意命令、不写入对象库。"),"info"));
+    objectPrefixResolve_=button(tr("本地解析缩写"));objectPrefixResolve_->setObjectName("objectPrefixResolve");objectPrefixResolve_->hide();f.conditions->addWidget(objectPrefixResolve_);
+    f.conditions->addWidget(label(tr("固定 Git 查询只读当前仓库。缩写须明确解析并选择完整标识；不运行任意命令、不写入仓库。"),"info"));
     f.conditions->addWidget(label(tr("选择 tree / parent 等实际对象字段可继续只读查询；返回保留准确对象链。"),"info"));
     f.conditions->addStretch();
     objectQueryStatus_=label(tr("请选择完整对象标识。"),"info");objectQueryStatus_->setObjectName("objectQueryPageStatus");f.conditions->addWidget(objectQueryStatus_);
-    f.results->addWidget(label(tr("对象字段"),"section"));
+    objectQueryResultsHeading_=label(tr("对象字段"),"section");f.results->addWidget(objectQueryResultsHeading_);
     objectQuerySummary_=label(tr("尚未查询"));objectQuerySummary_->setObjectName("objectQueryPageSummary");objectQuerySummary_->setWordWrap(true);f.results->addWidget(objectQuerySummary_);
     objectQueryRows_=new QTableWidget(0,3);objectQueryRows_->setObjectName("objectQueryPageRows");objectQueryRows_->setHorizontalHeaderLabels({tr("字段"),tr("完整值"),tr("对象类型")});
     objectQueryRows_->setSelectionBehavior(QAbstractItemView::SelectRows);objectQueryRows_->setSelectionMode(QAbstractItemView::SingleSelection);objectQueryRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     objectQueryRows_->setShowGrid(false);objectQueryRows_->setAlternatingRowColors(false);objectQueryRows_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     objectQueryRows_->verticalHeader()->hide();objectQueryRows_->verticalHeader()->setDefaultSectionSize(42);objectQueryRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);objectQueryRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);objectQueryRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);
     f.results->addWidget(objectQueryRows_,1);
+    // A dedicated, non-editable candidate table: never interpret candidates
+    // as inspected object fields, and never auto-select the unique candidate.
+    objectPrefixRows_=new QTableWidget(0,1);objectPrefixRows_->setObjectName("objectPrefixRows");objectPrefixRows_->setHorizontalHeaderLabels({tr("本地候选完整标识")});
+    objectPrefixRows_->setSelectionBehavior(QAbstractItemView::SelectRows);objectPrefixRows_->setSelectionMode(QAbstractItemView::SingleSelection);objectPrefixRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);objectPrefixRows_->setTextElideMode(Qt::ElideNone);objectPrefixRows_->setWordWrap(true);objectPrefixRows_->setShowGrid(false);
+    objectPrefixRows_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);objectPrefixRows_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);objectPrefixRows_->setMinimumHeight(108);
+    // One actual full-width column; long hexadecimal IDs must wrap even
+    // without whitespace. Reuse the uncapped native-font delegate, not the
+    // structure page's unrelated multi-column sizing or its compact branch text.
+    objectPrefixRows_->setItemDelegate(new StructureWrapDelegate(objectPrefixRows_,0));
+    objectPrefixRows_->verticalHeader()->hide();objectPrefixRows_->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    objectPrefixRows_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    connect(objectPrefixRows_->horizontalHeader(),&QHeaderView::sectionResized,objectPrefixRows_,[rows=objectPrefixRows_](int,int,int){
+        QTimer::singleShot(0,rows,[rows]{
+            if(!rows->isVisible())return;
+            rows->resizeRowsToContents();
+            auto *cell=rows->currentItem();if(cell&&cell->isSelected())rows->scrollToItem(cell,QAbstractItemView::EnsureVisible);
+        });
+    });
+    objectPrefixRows_->hide();f.results->addWidget(objectPrefixRows_,1);
+
     auto *links=f.resultActions;objectQueryBack_=button(tr("返回上一对象"));objectQueryBack_->setObjectName("objectQueryPageBack");links->addWidget(objectQueryBack_);
     objectQueryCopy_=button(tr("复制所选完整值"));objectQueryCopy_->setObjectName("objectQueryPageCopy");links->addWidget(objectQueryCopy_);links->addStretch();
     objectQueryOpen_=button(tr("进入所选对象"));objectQueryOpen_->setObjectName("objectQueryPageOpen");links->addWidget(objectQueryOpen_);
+    objectPrefixUse_=button(tr("使用所选完整标识"));objectPrefixUse_->setObjectName("objectPrefixUse");objectPrefixUse_->hide();links->addWidget(objectPrefixUse_);
     objectQueryCommand_=commandPreviewLabel(QStringLiteral("git cat-file"),"objectQueryPageCommand");objectQueryCommand_->setMinimumHeight(44);f.actions->addWidget(commandPreviewPane(objectQueryCommand_,"objectQueryPageCommandScroll"),1);
     objectQueryClose_=button(tr("返回历史"));objectQueryClose_->setObjectName("objectQueryPageClose");f.actions->addWidget(objectQueryClose_);
     objectQueryRun_=button(tr("查看对象"),true);objectQueryRun_->setObjectName("objectQueryPageRun");f.actions->addWidget(objectQueryRun_);
     pages_->addWidget(f.page);
     new ObjectQueryVisualGeometry(f,objectQueryRows_);
     if(auto *scroll=findChild<QScrollArea*>("sidebarScroll"))new ObjectQueryNavReveal(scroll,objectQueryNav_,pages_,objectQueryPage_);
-    auto changed=[this]{if(objectQueryPending_)return;objectQueryResult_.reset();objectQueryRows_->setRowCount(0);objectQuerySummary_->setText(tr("尚未查询"));objectQueryStatus_->setText(tr("输入变化，请重新查询。"));if(hasRepo_&&!active_&&pages_->currentWidget()==objectQueryPage_)setStatus(objectQueryStatus_->text());updateObjectQueryPage();};
+    auto changed=[this]{
+        if(objectQueryPending_||objectPrefixPending_){
+            // The retained typed request identifies only the old GD095 read.
+            // Keep that identity until its terminal response drains; nothing
+            // typed now can enqueue a replacement or cancel a different job.
+            if(pages_->currentWidget()!=objectQueryPage_||(!objectQueryOwnRead()&&!objectPrefixOwnRead()))return;
+            if(!objectQueryRetiring_&&objectQueryGeneration_==generation_&&!cancelSent_){
+                objectQueryRetiring_=true;++generation_;
+                objectQueryResult_.reset();clearObjectPrefixResult();
+                {QSignalBlocker rows(objectQueryRows_);objectQueryRows_->setRowCount(0);}
+                objectQuerySummary_->setText(tr("旧查询已失效"));objectQueryStatus_->setText(tr("对象选择已变化；等待旧查询结束后，请重新查询。"));
+                cancelActive();
+            }
+            updateObjectQueryPage();return;
+        }
+        objectQueryResult_.reset();clearObjectPrefixResult();objectQueryRows_->setRowCount(0);objectQuerySummary_->setText(tr("尚未查询"));objectQueryStatus_->setText(tr("输入变化，请查询完整标识或明确解析 4 位以上小写十六进制缩写。"));if(hasRepo_&&!active_&&pages_->currentWidget()==objectQueryPage_)setStatus(objectQueryStatus_->text());updateObjectQueryPage();
+    };
     connect(objectQueryOid_,&QLineEdit::textChanged,this,changed);connect(objectQuerySize_,&QCheckBox::toggled,this,changed);
     connect(objectQueryRows_,&QTableWidget::itemSelectionChanged,this,&MainWindow::updateObjectQueryPage);
     connect(objectQueryRows_,&QTableWidget::currentCellChanged,this,&MainWindow::updateObjectQueryPage);
+    connect(objectPrefixRows_,&QTableWidget::itemSelectionChanged,this,&MainWindow::updateObjectQueryPage);
+    connect(objectPrefixRows_,&QTableWidget::currentCellChanged,this,&MainWindow::updateObjectQueryPage);
+    connect(objectPrefixResolve_,&QPushButton::clicked,this,&MainWindow::submitObjectPrefixPage);
+    connect(objectPrefixUse_,&QPushButton::clicked,this,[this]{
+        if(!objectPrefixResultCurrent())return;
+        const auto picked=objectPrefixRows_->selectionModel()->selectedRows(0);const auto row=objectPrefixRows_->currentRow();
+        if(picked.size()!=1||picked.front().row()!=row||row<0||row>=objectPrefixResult_->candidate_oids_size())return;
+        const auto selected=objectPrefixResult_->candidate_oids(row);
+        auto *item=objectPrefixRows_->item(row,0);if(!item||item->text()!=qs(selected)||!queryPageOid(selected,repo_.object_format()))return;
+        // Selecting a candidate is not reading it: ordinary textChanged
+        // clears the candidate receipt, and the user must separately Run.
+        objectQueryOid_->setText(qs(selected));
+        objectQueryStatus_->setText(tr("已明确选择完整标识；请点击查看对象。尚未读取对象。"));setStatus(objectQueryStatus_->text());updateObjectQueryPage();
+    });
     connect(objectQueryRun_,&QPushButton::clicked,this,[this]{
         gitdock::v1::ObjectInspectQuery q;q.set_tree_id(repo_.tree_id());q.set_oid(utf8(objectQueryOid_->text().trimmed()));q.set_size_only(objectQuerySize_->isChecked());submitObjectQueryPage(q);
     });
@@ -183,7 +239,7 @@ void MainWindow::buildObjectQueryPage(){
         if(objectQueryVisible_&&!now){
             // Invalidate only this page's selected read-only query. A newly
             // queued unrelated job owns its own generation and must survive.
-            if(objectQueryPending_&&active_&&!pending_&&active_->kind==Kind::ObjectInspect&&active_->request.generation()==objectQueryGeneration_&&generation_==objectQueryGeneration_&&active_->request.object_inspect().SerializeAsString()==objectQueryPending_->SerializeAsString()){
+            if((objectQueryOwnRead()||objectPrefixOwnRead())&&generation_==objectQueryGeneration_){
                 ++generation_;cancelActive();
             }
             clearObjectQueryPage();
@@ -202,10 +258,32 @@ void MainWindow::openObjectQueryPage(){
     objectQueryOid_->setFocus();updateObjectQueryPage();
 }
 void MainWindow::clearObjectQueryPage(){
-    objectQueryPending_.reset();objectQueryResult_.reset();objectQueryGeneration_=0;
+    objectQueryPending_.reset();objectQueryResult_.reset();objectQueryGeneration_=0;objectQueryRetiring_=false;objectPrefixPending_.reset();clearObjectPrefixResult();
     if(!objectQueryRows_)return;
     objectQueryRows_->setRowCount(0);objectQuerySummary_->setText(tr("尚未查询"));objectQueryStatus_->setText(tr("请选择完整对象标识。"));
     {QSignalBlocker a(objectQueryOid_),b(objectQuerySize_);objectQueryOid_->clear();objectQuerySize_->setChecked(false);}
+}
+bool MainWindow::objectQueryOwnRead() const{
+    return hasRepo_&&objectQueryPending_&&active_&&!pending_&&active_->kind==Kind::ObjectInspect&&
+        active_->request.has_object_inspect()&&active_->request.request_id()!=0&&
+        active_->request.generation()==objectQueryGeneration_&&
+        objectQueryPending_->tree_id()==repo_.tree_id()&&
+        active_->request.object_inspect().SerializeAsString()==objectQueryPending_->SerializeAsString();
+}
+void MainWindow::clearObjectPrefixResult(){
+    objectPrefixResult_.reset();if(objectPrefixRows_){QSignalBlocker block(objectPrefixRows_);objectPrefixRows_->setRowCount(0);}
+}
+bool MainWindow::objectPrefixOwnRead() const{
+    return hasRepo_&&objectPrefixPending_&&!objectQueryPending_&&active_&&!pending_&&active_->kind==Kind::ObjectPrefix&&
+        active_->request.has_object_prefix()&&active_->request.request_id()!=0&&active_->request.generation()==objectQueryGeneration_&&
+        objectPrefixPending_->tree_id()==repo_.tree_id()&&objectPrefixPending_->object_format()==repo_.object_format()&&
+        active_->request.object_prefix().SerializeAsString()==objectPrefixPending_->SerializeAsString();
+}
+bool MainWindow::objectPrefixResultCurrent() const{
+    return hasRepo_&&!active_&&!pending_&&pages_->currentWidget()==objectQueryPage_&&objectPrefixResult_&&
+        !objectPrefixPending_&&objectQueryGeneration_==generation_&&objectPrefixResult_->has_selection()&&
+        objectPrefixResult_->selection().tree_id()==repo_.tree_id()&&objectPrefixResult_->selection().object_format()==repo_.object_format()&&
+        objectPrefixResult_->selection().explicitly_lookup_local()&&qs(objectPrefixResult_->selection().prefix())==objectQueryOid_->text();
 }
 bool MainWindow::objectQueryResultCurrent() const{
     return hasRepo_&&!active_&&pages_->currentWidget()==objectQueryPage_&&objectQueryResult_&&objectQueryGeneration_==generation_&&objectQueryResult_->selection().tree_id()==repo_.tree_id()&&qs(objectQueryResult_->selection().oid())==objectQueryOid_->text()&&objectQueryResult_->selection().size_only()==objectQuerySize_->isChecked();
@@ -213,21 +291,38 @@ bool MainWindow::objectQueryResultCurrent() const{
 void MainWindow::updateObjectQueryPage(){
     if(!objectQueryPage_)return;
     const bool current=pages_->currentWidget()==objectQueryPage_;
-    if(objectQueryPending_&&!active_&&objectQueryGeneration_!=generation_){objectQueryPending_.reset();objectQueryStatus_->setText(tr("查询已取消或失效，请重新查询。"));}
+    if((objectQueryPending_||objectPrefixPending_)&&!active_&&objectQueryGeneration_!=generation_){
+        objectQueryPending_.reset();objectPrefixPending_.reset();objectQueryRetiring_=false;objectQueryStatus_->setText(tr("查询已取消或失效，请重新查询。"));
+    }
     if(objectQueryResult_&&objectQueryGeneration_!=generation_){objectQueryResult_.reset();objectQueryRows_->setRowCount(0);objectQuerySummary_->setText(tr("旧查询已失效"));}
+    if(objectPrefixResult_&&objectQueryGeneration_!=generation_){clearObjectPrefixResult();objectQuerySummary_->setText(tr("旧查询已失效"));}
     objectQueryNav_->setEnabled(hasRepo_&&!active_);if(objectQueryNav_->property("activeQueryPage").toBool()!=current)objectQueryNav_->setProperty("activeQueryPage",current);
-    objectQueryOid_->setEnabled(current&&hasRepo_&&!active_);objectQuerySize_->setEnabled(current&&hasRepo_&&!active_);
+    // Allow normal editing while the exact read is owned by this page, also
+    // during its own cancellation drain so typing a complete OID is possible.
+    // The pre-existing Run guard still disables dispatch until the core is idle.
+    const bool ownInput=(objectQueryOwnRead()||objectPrefixOwnRead())&&
+        ((!objectQueryRetiring_&&objectQueryGeneration_==generation_&&!cancelSent_)||
+         (objectQueryRetiring_&&objectQueryGeneration_+1==generation_&&cancelSent_));
+    const bool edit=current&&hasRepo_&&((!active_&&!pending_)||ownInput);
+    objectQueryOid_->setEnabled(edit);objectQuerySize_->setEnabled(edit);
     const bool valid=hasRepo_&&queryPageOid(utf8(objectQueryOid_->text().trimmed()),repo_.object_format());
-    objectQueryRun_->setEnabled(current&&!active_&&valid);
-    objectQueryCommand_->setText(valid?QStringLiteral("git cat-file -t %1  ·  -s %1").arg(objectQueryOid_->text().trimmed()):QStringLiteral("git cat-file"));
+    const bool prefix=hasRepo_&&queryPagePrefix(utf8(objectQueryOid_->text().trimmed()),repo_.object_format());
+    objectQueryRun_->setEnabled(current&&!active_&&!pending_&&valid);
+    objectPrefixResolve_->setVisible(prefix);objectPrefixResolve_->setEnabled(current&&!active_&&!pending_&&prefix);
+    objectPrefixRows_->setVisible(prefix);objectQueryRows_->setVisible(!prefix);objectQueryResultsHeading_->setText(prefix?tr("本地对象候选"):tr("对象字段"));
+    objectPrefixUse_->setVisible(prefix);objectQueryBack_->setVisible(!prefix);objectQueryCopy_->setVisible(!prefix);objectQueryOpen_->setVisible(!prefix);
+    const auto prefixRows=objectPrefixRows_->selectionModel()->selectedRows(0);const auto prefixRow=objectPrefixRows_->currentRow();
+    const bool candidate=prefix&&objectPrefixResultCurrent()&&prefixRows.size()==1&&prefixRows.front().row()==prefixRow&&prefixRow>=0&&prefixRow<objectPrefixResult_->candidate_oids_size();
+    objectPrefixUse_->setEnabled(candidate);
+    objectQueryCommand_->setText(valid?QStringLiteral("git cat-file -t %1  ·  -s %1").arg(objectQueryOid_->text().trimmed()):prefix?QStringLiteral("git rev-parse --disambiguate=%1").arg(objectQueryOid_->text().trimmed()):QStringLiteral("git cat-file"));
     const auto row=objectQueryRows_->currentRow();const bool ready=objectQueryResultCurrent();const auto picked=objectQueryRows_->selectionModel()->selectedRows(0);const bool selected=ready&&row>=0&&row<objectQueryResult_->fields_size()&&picked.size()==1&&picked.front().row()==row;
     objectQueryCopy_->setEnabled(selected);objectQueryBack_->setEnabled(ready&&objectQueryResult_->selection().trail_size()>0);
     objectQueryOpen_->setEnabled(selected&&objectQueryResult_->selection().trail_size()<12&&queryPageOid(objectQueryResult_->fields(row).target_oid(),repo_.object_format()));
 }
 void MainWindow::submitObjectQueryPage(const gitdock::v1::ObjectInspectQuery &q){
-    if(!hasRepo_||active_||pages_->currentWidget()!=objectQueryPage_||q.tree_id()!=repo_.tree_id()||!queryPageOid(q.oid(),repo_.object_format())||q.trail_size()>12)return;
+    if(!hasRepo_||active_||pending_||pages_->currentWidget()!=objectQueryPage_||q.tree_id()!=repo_.tree_id()||!queryPageOid(q.oid(),repo_.object_format())||q.trail_size()>12)return;
     for(const auto &id:q.trail())if(!queryPageOid(id,repo_.object_format()))return;
-    objectQueryResult_.reset();objectQueryPending_.reset();
+    objectQueryResult_.reset();objectQueryPending_.reset();objectQueryRetiring_=false;objectPrefixPending_.reset();clearObjectPrefixResult();
     // A selected result row emits itemSelectionChanged synchronously when
     // the table is cleared. Do not expose a future-generation pending query
     // to updateObjectQueryPage before queue() advances that generation.
@@ -239,8 +334,8 @@ void MainWindow::submitObjectQueryPage(const gitdock::v1::ObjectInspectQuery &q)
 }
 void MainWindow::showObjectQueryPage(const gitdock::v1::ObjectInspectResult &v){
     if(!objectQueryPending_||objectQueryGeneration_!=generation_||!v.has_selection()||v.selection().SerializeAsString()!=objectQueryPending_->SerializeAsString()||v.selection().tree_id()!=repo_.tree_id())return;
-    // Read-only inputs are disabled while the request is active, but an
-    // application-side selection change must still not render an old receipt.
+    // Defense in depth: even an application-side change that did not emit
+    // the normal edit signal must never render an old receipt.
     if(qs(v.selection().oid())!=objectQueryOid_->text()||v.selection().size_only()!=objectQuerySize_->isChecked()){
         objectQueryPending_.reset();objectQueryResult_.reset();objectQueryRows_->setRowCount(0);
         objectQuerySummary_->setText(tr("旧查询已失效"));objectQueryStatus_->setText(tr("对象选择已变化，请重新查询。"));if(!active_&&!pending_&&pages_->currentWidget()==objectQueryPage_)setStatus(objectQueryStatus_->text());updateObjectQueryPage();return;
@@ -259,4 +354,57 @@ void MainWindow::showObjectQueryPage(const gitdock::v1::ObjectInspectResult &v){
 void MainWindow::failObjectQueryPage(const gitdock::v1::ObjectInspectQuery &q,const gitdock::v1::Failure &f){
     if(!objectQueryPending_||objectQueryGeneration_!=generation_||q.SerializeAsString()!=objectQueryPending_->SerializeAsString())return;
     objectQueryPending_.reset();objectQueryResult_.reset();objectQueryRows_->setRowCount(0);objectQuerySummary_->setText(tr("查询未完成"));objectQueryStatus_->setText(qs(f.message()));updateObjectQueryPage();
+}
+
+void MainWindow::submitObjectPrefixPage(){
+    if(!hasRepo_||active_||pending_||pages_->currentWidget()!=objectQueryPage_)return;
+    const auto prefix=objectQueryOid_->text().trimmed();
+    if(!queryPagePrefix(utf8(prefix),repo_.object_format()))return;
+    gitdock::v1::ObjectPrefixQuery q;q.set_tree_id(repo_.tree_id());q.set_object_format(repo_.object_format());q.set_prefix(utf8(prefix));q.set_explicitly_lookup_local(true);
+    objectQueryPending_.reset();objectQueryResult_.reset();objectQueryRetiring_=false;objectPrefixPending_.reset();clearObjectPrefixResult();
+    {QSignalBlocker a(objectQueryOid_),b(objectQueryRows_);objectQueryOid_->setText(prefix);objectQueryRows_->setRowCount(0);}
+    objectQuerySummary_->setText(tr("正在解析本地对象缩写…"));objectQueryStatus_->setText(tr("只列出本机对象候选；不下载、不执行对象读取。"));
+    objectPrefixPending_=q;objectQueryGeneration_=generation_+1;
+    gitdock::v1::Request req;*req.mutable_object_prefix()=q;queue({Kind::ObjectPrefix,std::move(req)});
+}
+void MainWindow::showObjectPrefixPage(const gitdock::v1::ObjectPrefixResult &v){
+    using namespace gitdock::v1;
+    if(!objectPrefixPending_||objectQueryGeneration_!=generation_||!v.has_selection()||
+       v.selection().SerializeAsString()!=objectPrefixPending_->SerializeAsString()||v.selection().tree_id()!=repo_.tree_id()||v.selection().object_format()!=repo_.object_format())return;
+    if(qs(v.selection().prefix())!=objectQueryOid_->text()){
+        objectPrefixPending_.reset();clearObjectPrefixResult();objectQuerySummary_->setText(tr("旧查询已失效"));objectQueryStatus_->setText(tr("对象选择已变化，请重新查询。"));setStatus(objectQueryStatus_->text());updateObjectQueryPage();return;
+    }
+    const auto count=v.candidate_oids_size();const auto state=v.state();
+    if(v.candidate_limit()!=64||!v.selection().explicitly_lookup_local()||!queryPagePrefix(v.selection().prefix(),repo_.object_format())||
+       !((state==OBJECT_PREFIX_UNIQUE&&count==1)||(state==OBJECT_PREFIX_AMBIGUOUS&&count>=2&&count<=64)||
+         ((state==OBJECT_PREFIX_MISSING||state==OBJECT_PREFIX_CAPPED)&&count==0))){
+        offline(tr("对象缩写响应范围不一致"));return;
+    }
+    std::string prior;
+    for(const auto &id:v.candidate_oids()){
+        if(!queryPageOid(id,repo_.object_format())||id.compare(0,v.selection().prefix().size(),v.selection().prefix())!=0||(!prior.empty()&&id<=prior)){offline(tr("对象缩写候选标识不一致"));return;}
+        prior=id;
+    }
+    objectPrefixPending_.reset();clearObjectPrefixResult();objectPrefixResult_=v;
+    {
+        QSignalBlocker block(objectPrefixRows_);objectPrefixRows_->setRowCount(count);
+        for(int row=0;row<count;++row){auto *item=new QTableWidgetItem(qs(v.candidate_oids(row)));item->setData(Qt::AccessibleTextRole,item->text());item->setToolTip(QStringLiteral("<qt>%1</qt>").arg(item->text().toHtmlEscaped()));objectPrefixRows_->setItem(row,0,item);}
+        objectPrefixRows_->clearSelection();objectPrefixRows_->setCurrentCell(-1,-1);
+    }
+    if(state==OBJECT_PREFIX_UNIQUE||state==OBJECT_PREFIX_AMBIGUOUS){
+        objectQuerySummary_->setText(tr("本地候选：%1 项").arg(count));objectQueryStatus_->setText(tr("请选择完整标识并明确使用；尚未读取对象内容。"));
+    }else{
+        objectQuerySummary_->setText(tr("无可选候选"));objectQueryStatus_->setText(state==OBJECT_PREFIX_CAPPED?tr("候选超过安全上限；请输入更长缩写或完整标识。"):tr("本地无匹配对象；请补全标识。不读取当前工作区内容。"));
+    }
+    if(!active_&&!pending_&&pages_->currentWidget()==objectQueryPage_)setStatus(objectQueryStatus_->text());updateObjectQueryPage();
+}
+void MainWindow::failObjectPrefixPage(const gitdock::v1::ObjectPrefixQuery &q,const gitdock::v1::Failure &f){
+    if(!objectPrefixPending_||objectQueryGeneration_!=generation_||q.SerializeAsString()!=objectPrefixPending_->SerializeAsString())return;
+    objectPrefixPending_.reset();clearObjectPrefixResult();
+    if(qs(q.prefix())!=objectQueryOid_->text()){
+        objectQuerySummary_->setText(tr("旧查询已失效"));objectQueryStatus_->setText(tr("对象选择已变化，请重新查询。"));
+    }else{
+        objectQuerySummary_->setText(tr("缩写解析未完成"));objectQueryStatus_->setText(tr("请补全对象标识。%1").arg(qs(f.message())));
+    }
+    setStatus(objectQueryStatus_->text());updateObjectQueryPage();
 }

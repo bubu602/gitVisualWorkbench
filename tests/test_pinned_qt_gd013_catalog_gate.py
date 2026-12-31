@@ -47,6 +47,17 @@ class CatalogGate(unittest.TestCase):
             with self.subTest(invalid=invalid[:70]):
                 with self.assertRaises((gate.GateError,UnicodeError)):u.validate_row(invalid,"sha1")
 
+    def test_expected_and_blacklisted_terminal_markers_never_success(self):
+        for fmt in u.FORMATS:
+            lines=log(fmt).splitlines(keepends=True)
+            for marker in ("XFAIL","XPASS","BPASS","BFAIL","BXFAIL","BXPASS","BFAIL!","BSKIP","BSKIP!"):
+                for target in ("ForeignSuite::unexpected()",f"WorkspaceFlowTest::{u.CASE}({fmt})"):
+                    extra=f"{marker}  : {target} unexpected terminal event\n".encode()
+                    for pos in range(len(lines)+1):
+                        with self.subTest(fmt=fmt,marker=marker,target=target,pos=pos):
+                            raw=b"".join(lines[:pos])+extra+b"".join(lines[pos:])
+                            with self.assertRaises(gate.GateError):u.validate_row(raw,fmt)
+
     def test_discovery_requires_exact_single_catalog(self):
         raw=("first\n"+u.CASE+"\nlast\n").encode()
         self.assertEqual(u.validate_discovery(raw),["first",u.CASE,"last"])
@@ -117,6 +128,8 @@ class CMakeSelectorSynthetic(unittest.TestCase):
             "raw=f'PASS   : WorkspaceFlowTest::initTestCase()\\nPASS   : WorkspaceFlowTest::{fn}({fmt})\\nPASS   : WorkspaceFlowTest::cleanupTestCase()\\nTotals: 3 passed, 0 failed, 0 skipped, 0 blacklisted, 42ms\\n'\n"
             "if mode=='skip':raw=raw.replace('PASS   : WorkspaceFlowTest::'+fn,'SKIP   : WorkspaceFlowTest::'+fn)\n"
             "if mode=='foreign':raw+='PASS   : Foreign::x()\\n'\n"
+            "if mode.startswith('terminal-'):\n"
+            " _,marker,position=mode.split('-');lines=raw.splitlines(keepends=True);at=int(position);lines.insert(at,marker+' : Foreign::x() unexpected terminal event\\n');raw=''.join(lines)\n"
             "log.write_text(raw);sys.exit(1 if mode=='failure' else 0)\n")
         self.executable.chmod(0o700)
         self.env=dict(os.environ,SYNTHETIC_DISCOVERY=str(self.discovery),SYNTHETIC_CALLS=str(self.calls),SYNTHETIC_MODE="good")
@@ -150,6 +163,11 @@ class CMakeSelectorSynthetic(unittest.TestCase):
         for mode in ("missing","wrong","skip","foreign","failure"):
             rc,_,raw=self.run_wrapper(names,"-DDEDICATED_FORMAT=sha1",mode=mode)
             self.assertNotEqual(rc,0,raw)
+        for marker in ("XFAIL","XPASS","BPASS","BFAIL","BXFAIL","BXPASS","BFAIL!","BSKIP","BSKIP!"):
+            for pos in range(5):
+                with self.subTest(marker=marker,pos=pos):
+                    rc,_,raw=self.run_wrapper(names,"-DDEDICATED_FORMAT=sha1",mode=f"terminal-{marker}-{pos}")
+                    self.assertNotEqual(rc,0,raw)
         for invalid in ([u.CASE,u.CASE],["first","last"]):
             rc,selected,_=self.run_wrapper(invalid,"-DDEDICATED_FORMAT=sha1")
             self.assertNotEqual(rc,0);self.assertIsNone(selected)

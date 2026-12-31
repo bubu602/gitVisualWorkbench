@@ -7,6 +7,9 @@ pub(super) struct DraftConfig {
     observed:LocalConfigObservation,
     pub(super) signing_hint:bool,
     pub(super) files_backend:bool,
+    // Optional strict observation; old draft callers keep their prior
+    // behavior. Prefix lookup requires an exact current format match.
+    pub(super) object_format:Option<&'static str>,
 }
 impl DraftConfig {
     pub(super) async fn recheck(&self,cancel:&Cancel)->Result<()> {
@@ -29,6 +32,8 @@ impl Git {
         let (code,records)=self.run_child(command,Some(bytes.to_vec()),cancel.clone(),Duration::from_secs(15),true,None,64*1024).await?;
         if code!=Some(0){return Err(unsupported());}
         let mut hint=false;let mut files_backend=true;
+        let(mut version_seen,mut format_seen,mut format_valid)=(false,false,true);
+        let mut version=None;let mut format=Some("sha1");
         for record in records.strip_suffix(b"\0").ok_or_else(unsupported)?.split(|b|*b==0){
             let key=record.split(|b|*b==b'\n').next().ok_or_else(unsupported)?.to_ascii_lowercase();
             if key.is_empty()||key.starts_with(b"include.")||key.starts_with(b"includeif.")||
@@ -36,10 +41,24 @@ impl Git {
                 return Err(failure(ErrorCode::Unsupported,"草稿不读取外部配置、工作树专属配置或重定向工作树"));
             }
             if key==b"extensions.refstorage" {files_backend &= record.splitn(2,|b|*b==b'\n').nth(1)==Some(b"files".as_slice());}
+            if key==b"core.repositoryformatversion"{
+                if version_seen{format_valid=false;}version_seen=true;
+                version=match record.splitn(2,|b|*b==b'\n').nth(1){Some(b"0")=>Some(0),Some(b"1")=>Some(1),_=>None};
+            }
+            if key==b"extensions.objectformat"{
+                if format_seen{format_valid=false;}format_seen=true;
+                format=match record.splitn(2,|b|*b==b'\n').nth(1){Some(b"sha1")=>Some("sha1"),Some(b"sha256")=>Some("sha256"),_=>None};
+            }
             hint|=matches!(key.as_slice(),b"tag.gpgsign"|b"tag.forcesignannotated"|b"gpg.format"|b"gpg.program"|b"user.signingkey")||key.starts_with(b"gpg.");
         }
         observed.recheck(cancel)?;
-        Ok(DraftConfig{observed,signing_hint:hint,files_backend})
+        let object_format=if !format_valid{None}else{match(version,format,format_seen){
+            (Some(0),Some("sha1"),false)=>Some("sha1"),
+            (Some(1),Some("sha1"),_)=>Some("sha1"),
+            (Some(1),Some("sha256"),true)=>Some("sha256"),
+            _=>None,
+        }};
+        Ok(DraftConfig{observed,signing_hint:hint,files_backend,object_format})
     }
     // A raw tree delta's mode does not prove referenced object type. Require
     // actual blob type for regular/symlink data; gitlinks remain foreign OIDs.
