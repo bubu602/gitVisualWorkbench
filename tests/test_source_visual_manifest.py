@@ -547,6 +547,20 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-174-masked-policy-full-workbench--ftpsRemoteWorkbenchActualSelectedPolicyAndConfigRoute--sha256.png","workbench_wide","ftps_remote_masked_policy_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_mail_parse_collision_preflight_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-091-selected-collision-{variant}--mailParseWorkbenchActualCollisionPreflight--sha1.png",kind,"mail_parse_collision_preflight_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-091"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","script_locale_source_fallback_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-091-selected-collision-full-workbench--mailParseWorkbenchActualCollisionPreflight--sha256.png","workbench_wide","mail_parse_collision_preflight_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_extract_private_collision_preserved_workbench_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
@@ -645,6 +659,20 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-195-selected-pointer-full-workbench--submoduleComponentWorkbenchActualSelectedAndPassiveAudit--sha256.png","workbench_wide","submodule_component_selected_pointer_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_graph_top_verified_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-129-top-verified-{variant}--graphVerifyWorkbenchActualMissingTopAndLateScope--sha1.png",kind,"graph_top_verified_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-129"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","script_locale_source_fallback_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-129-top-verified-full-workbench--graphVerifyWorkbenchActualMissingTopAndLateScope--sha256.png","workbench_wide","graph_top_verified_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_commit_signature_unverified_workbench_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
@@ -741,6 +769,20 @@ class SourceVisualManifestTest(unittest.TestCase):
                     with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                     q.write_text(json.dumps(data))
             self.scope_fixture(d,"GD-193--checkoutStateWorkbenchActualCurrentOnly--sha1.png","workbench_wide","checkout_current_state_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_missing_objects_local_rescan_exact_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,scope,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-056-remaining-local-{variant}--missingObjectsActualLocalRescanAndLateSelection--sha1.png",scope,"missing_objects_local_rescan_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");coverage=out["source_capture_scope_coverage"];self.assertEqual(coverage["workbench_both_viewports"]["captured_page_ids"],["GD-056"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","extract_private_collision_preserved_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-056-remaining-local-full-workbench--missingObjectsActualLocalRescanAndLateSelection--sha256.png","workbench_wide","missing_objects_local_rescan_page",(1600,900),(1600,900))
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
     def test_snapshot_zip_collision_and_alternate_modal_only(self):

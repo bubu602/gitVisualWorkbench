@@ -1,20 +1,36 @@
 // GD105-C: explicit separate application-private copy on a same-name existing
 // output. Never accept caller output paths, overwrite or start external programs.
 void MainWindow::buildExtractWorkbench(){
-    auto f=makeReadOnlyQueryFrame(pages_,tr("提取临时文件"),QStringLiteral("private blob extraction · no overwrite"));extractPage_=f.page;f.page->setObjectName("extractWorkbench");
+    auto f=makeReadOnlyQueryFrame(pages_,tr("提取临时文件"),QStringLiteral("private blob · no overwrite"),true);extractPage_=f.page;f.page->setObjectName("extractWorkbench");
     f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);for(auto *p:{f.conditions,f.results}){p->setContentsMargins(6,6,6,6);p->setSpacing(4);}
-    f.page->setStyleSheet(QStringLiteral("QWidget#extractWorkbench QLabel#section {font-size:15px;} QWidget#extractWorkbench QLabel#info {padding:3px 4px;} QWidget#extractWorkbench QPushButton {padding:4px 8px;}"));
-    f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({370,470});auto font=QFontDatabase::systemFont(QFontDatabase::FixedFont);font.setPixelSize(12);
+    f.page->setStyleSheet(QStringLiteral("QWidget#extractWorkbench QLabel#section {font-size:15px;} QWidget#extractWorkbench QLabel#info, QWidget#extractWorkbench QLabel#extractBoundary, QWidget#extractWorkbench QLabel#extractStatus, QWidget#extractWorkbench QLabel#extractSummary {padding:3px 4px;} QWidget#extractWorkbench QLabel[commandPreview=\"true\"] {padding:3px 6px;} QWidget#extractWorkbench QPushButton {padding:4px 8px;} QWidget#extractWorkbench QLineEdit {padding:3px 6px;}"));
+    // The shared nested scroll panes clipped the actual prior-path control
+    // at 1100x650. These two panes contain just their section headings and
+    // real wrapped path editors; the editors already own their own scroll
+    // views. Mount the existing pane widgets directly in the splitter to
+    // avoid a second scroll viewport hiding entire evidence fields.
+    for(int i=0;i<2;++i)if(auto *outer=qobject_cast<QScrollArea*>(f.split->widget(i))){
+        auto *pane=outer->takeWidget();auto *old=f.split->replaceWidget(i,pane);delete old;
+    }
+    // Compact fixed labels occupy only their genuine one-line width; the
+    // full digest, result receipt and status live outside the path panes.
+    for(auto *heading:f.heading->findChildren<QLabel*>()){heading->setWordWrap(false);heading->setSizePolicy(QSizePolicy::Maximum,QSizePolicy::Fixed);}
+    f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({400,400});auto font=QFontDatabase::systemFont(QFontDatabase::FixedFont);font.setPixelSize(12);
     auto *selected=new QHBoxLayout;selected->addWidget(label(tr("固定文件对象"),"section"));extractOid_=new QLineEdit;extractOid_->setObjectName("extractOid");extractOid_->setAccessibleName(tr("完整对象 ID"));extractOid_->setMaxLength(128);extractOid_->setMinimumWidth(0);extractOid_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);extractOid_->setFont(font);selected->addWidget(extractOid_,1);f.outer->insertLayout(f.outer->indexOf(f.split),selected);
-    f.conditions->addWidget(label(tr("目标由应用分配；不接受外部路径。只提取 blob，不会覆盖、自动打开或修改源仓库。"),"info"));
-    auto *prior=label(tr("原有同名私有副本（保留）"),"section");f.conditions->addWidget(prior);extractPrior_=new QPlainTextEdit;extractPrior_->setObjectName("extractPrior");extractPrior_->setAccessibleName(tr("保留的原私有副本路径"));extractPrior_->setReadOnly(true);extractPrior_->setFont(font);extractPrior_->setMinimumSize(0,80);f.conditions->addWidget(extractPrior_,1);
-    extractStatus_=label(tr("请输入完整对象 ID。"),"info");extractStatus_->setObjectName("extractStatus");extractStatus_->setWordWrap(true);f.conditions->addWidget(extractStatus_);
-    f.results->addWidget(label(tr("实际独立临时副本"),"section"));extractSummary_=label(tr("尚未提取。"),"info");extractSummary_->setObjectName("extractSummary");extractSummary_->setWordWrap(true);f.results->addWidget(extractSummary_);
-    extractEvidence_=new QPlainTextEdit;extractEvidence_->setObjectName("extractEvidence");extractEvidence_->setAccessibleName(tr("已核验副本大小及完整 SHA-256"));extractEvidence_->setReadOnly(true);extractEvidence_->setFont(font);extractEvidence_->setWordWrapMode(QTextOption::WrapAnywhere);extractEvidence_->setMinimumWidth(0);extractEvidence_->setFixedHeight(extractEvidence_->fontMetrics().lineSpacing()*4+18);f.results->addWidget(extractEvidence_);
-    extractOutput_=new QPlainTextEdit;extractOutput_->setObjectName("extractOutput");extractOutput_->setAccessibleName(tr("已核验的新私有副本完整位置"));extractOutput_->setReadOnly(true);extractOutput_->setFont(font);extractOutput_->setMinimumSize(0,80);f.results->addWidget(extractOutput_,1);
-    extractCopy_=button(tr("复制新位置"));extractCopy_->setObjectName("extractCopy");f.resultActions->addWidget(extractCopy_);f.resultActions->addStretch();
+    auto *boundary=label(tr("目标由应用分配；不接受外部路径。只提取 blob，不会覆盖、自动打开或修改源仓库。"),"info");boundary->setObjectName("extractBoundary");f.outer->insertWidget(f.outer->indexOf(f.split),boundary);
+    auto pathEditor=[font](const char *name,const QString &accessible){
+        auto *editor=new QPlainTextEdit;editor->setObjectName(name);editor->setAccessibleName(accessible);editor->setReadOnly(true);editor->setFont(font);editor->setWordWrapMode(QTextOption::WrapAnywhere);editor->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Expanding);editor->setMinimumSize(0,editor->fontMetrics().lineSpacing()*3+18);return editor;
+    };
+    extractEvidence_=pathEditor("extractEvidence",tr("已核验副本大小及完整 SHA-256"));extractEvidence_->setFixedHeight(extractEvidence_->fontMetrics().lineSpacing()*2+18);f.outer->insertWidget(f.outer->indexOf(f.split),extractEvidence_);
+    auto *prior=label(tr("原有同名私有副本（保留）"),"section");prior->setObjectName("extractPriorHeading");f.conditions->addWidget(prior);extractPrior_=pathEditor("extractPrior",tr("保留的原私有副本路径"));f.conditions->addWidget(extractPrior_,1);
+    auto *fresh=label(tr("实际独立临时副本"),"section");fresh->setObjectName("extractOutputHeading");f.results->addWidget(fresh);extractOutput_=pathEditor("extractOutput",tr("已核验的新私有副本完整位置"));f.results->addWidget(extractOutput_,1);
+    extractSummary_=label(tr("尚未提取。"),"info");extractSummary_->setObjectName("extractSummary");f.outer->insertWidget(f.outer->indexOf(f.split)+1,extractSummary_);
+    extractStatus_=label(tr("请输入完整对象 ID。"),"info");extractStatus_->setObjectName("extractStatus");f.outer->insertWidget(f.outer->indexOf(extractSummary_)+1,extractStatus_);
+    // One genuine action row, not a second copy-only row consuming height.
+    f.outer->removeItem(f.resultActions);delete f.resultActions;f.resultActions=nullptr;
     auto *command=commandPreviewLabel(tr("仅应用私有新文件 · 关闭仓库后清理"),"extractCommand");command->setWordWrap(false);auto *scroll=commandPreviewPane(command,"extractCommandScroll");f.actions->addWidget(scroll,1);scroll->ensurePolished();command->ensurePolished();scroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);scroll->setFixedHeight(std::max(command->minimumHeight(),command->sizeHint().height())+scroll->horizontalScrollBar()->sizeHint().height()+2);
-    extractClose_=button(tr("取消 / 返回历史"));f.actions->addWidget(extractClose_);extractRun_=button(tr("提取私有副本"),true);extractRun_->setObjectName("extractRun");f.actions->addWidget(extractRun_);extractFresh_=button(tr("另存独立副本"));extractFresh_->setObjectName("extractFresh");f.actions->addWidget(extractFresh_);pages_->addWidget(f.page);
+    extractCopy_=button(tr("复制新位置"));extractCopy_->setObjectName("extractCopy");f.actions->addWidget(extractCopy_);
+    extractClose_=button(tr("取消 / 返回历史"));extractClose_->setObjectName("extractClose");f.actions->addWidget(extractClose_);extractRun_=button(tr("提取私有副本"),true);extractRun_->setObjectName("extractRun");f.actions->addWidget(extractRun_);extractFresh_=button(tr("另存独立副本"));extractFresh_->setObjectName("extractFresh");f.actions->addWidget(extractFresh_);pages_->addWidget(f.page);
     if(auto *side=findChild<QScrollArea*>("sidebarScroll"))new ObjectQueryNavReveal(side,extractNav_,pages_,f.page);
     connect(extractOid_,&QLineEdit::textChanged,this,[this]{invalidateExtractWorkbench();updateExtractWorkbench();});connect(extractRun_,&QPushButton::clicked,this,[this]{submitExtractWorkbench(false);});connect(extractFresh_,&QPushButton::clicked,this,[this]{submitExtractWorkbench(true);});connect(extractClose_,&QPushButton::clicked,this,[this]{pages_->setCurrentWidget(historyPage_);});
     connect(extractCopy_,&QPushButton::clicked,this,[this]{if(!extractCurrent()||extractCurrentPath_.isEmpty())return;const auto observed=PatchSelectedInput::read(extractCurrentPath_,extractCurrentPath_);if(!observed||observed->identity!=extractOutputIdentity_||observed->bytes!=extractOutputBytes_){extractStatus_->setText(tr("当前副本身份或字节已变化；未复制路径。"));updateExtractWorkbench();return;}QApplication::clipboard()->setText(extractCurrentPath_);});

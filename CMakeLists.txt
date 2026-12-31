@@ -286,11 +286,19 @@ if(BUILD_TESTING)
     endif()
     # Every discovered Qt test appears in exactly one shard. Preserve each
     # test's own assertions/watchdogs while avoiding monolithic suite timeout.
-    foreach(shard RANGE 0 11)
+    # Windows native process startup and per-fixture filesystem work are slower:
+    # keep the same per-shard 160s watchdog and 180s CTest bound, but distribute
+    # every discovered test once over smaller serial groups on that platform.
+    set(workspace_flow_shard_count 12)
+    if(WIN32)
+        set(workspace_flow_shard_count 24)
+    endif()
+    math(EXPR workspace_flow_last_shard "${workspace_flow_shard_count} - 1")
+    foreach(shard RANGE 0 ${workspace_flow_last_shard})
         add_test(NAME workspace_flow_${shard} COMMAND "${CMAKE_COMMAND}"
             "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
             "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_${shard}.txt"
-            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=12"
+            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
         set_tests_properties(workspace_flow_${shard} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
