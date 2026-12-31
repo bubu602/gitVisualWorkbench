@@ -1210,7 +1210,7 @@ fn flow15_shared_repository_maintenance_and_redacted_diagnostics_both_formats(){
         let scope=||MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()};
         let task=||Action::MaintenanceTask(MaintenanceTaskQuery{tree_id:repo.tree_id.clone(),kind:K::GraphSimulation as i32});
         let expiry=||Action::MaintenanceExpiry(MaintenanceExpiryQuery{tree_id:repo.tree_id.clone(),expire_days:14});
-        let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:repo.tree_id.clone()}))else{panic!("actual shared worktree inventory")};
+        let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:repo.tree_id.clone(),..Default::default()}))else{panic!("actual shared worktree inventory")};
         let entry=list.entries.iter().find(|e|e.branch=="refs/heads/shared-flow15").expect("registered linked checkout");
         assert_eq!(Path::new(std::str::from_utf8(&entry.path_key).unwrap()).canonicalize().unwrap(),linked.canonicalize().unwrap());
         let linked_key=entry.path_key.clone();

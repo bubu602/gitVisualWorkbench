@@ -455,6 +455,14 @@ jobs:
           run_native_exact maintenance::gd139_selected_pack_damage_ranges_and_stale_recheck_both_formats --test protocol
           run_native_exact git::reset_rehearsal::partial_restore_tests::actual_gda_partial_restore_catalog_failure_retains_stage_and_archive_both_formats --lib
           run_native_exact backup_restore_destination::tests::replaced_stage_name_never_reported_as_retained_identity --lib
+          # The true >200 GD013 catalog and its legacy wire/bounds regressions.
+          # Actual native paging/unborn/bare fixture is Linux-only; the normal
+          # all-platform core test suites remain unchanged.
+          run_native_exact repository_structure_catalog::related_catalog_default_wire_keeps_exact_legacy_shape --test protocol
+          run_native_exact repository_structure_catalog::actual::related_catalog_actual_paging_and_later_selection_stale_trust_both_formats --test protocol
+          run_native_exact repository_structure_catalog::actual::related_catalog_actual_unborn_and_unobservable_bare_scope_both_formats --test protocol
+          run_native_exact git::local_inventory::tests::catalog_request_bounds_reject_unbound_and_overflowing_offsets --lib
+          run_native_exact git::local_inventory::tests::catalog_parser_retains_all_and_rejects_duplicate_beyond_legacy_page --lib
           if (( failures != 0 )); then
             echo "::error::Pinned native groups failed: $failures"
             exit 1
@@ -1514,6 +1522,10 @@ jobs:
         id: gd013_parser
         if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' }}
         run: PYTHONPATH=tests python -m unittest test_pinned_qt_gd013_gate
+      - name: Validate separate GD013 catalog behavior evidence parser (synthetic tests only)
+        id: gd013_catalog_parser
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' }}
+        run: PYTHONPATH=tests python -m unittest test_pinned_qt_gd013_catalog_gate
       - name: Isolated build-pinned native Qt GD013 source fixtures
         id: pinned_qt_workbench_gd013
         if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' && steps.gd013_parser.outcome == 'success' }}
@@ -1533,6 +1545,29 @@ jobs:
             acceptance/pinned-qt-workbench-gd013/manifest.json
             acceptance/pinned-qt-workbench-gd013/qt-workbench-gd013.log
             ${{ steps.pinned_qt_workbench_gd013.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-gd013/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Isolated build-pinned GD013 catalog behavior rows (separate from ordinary and old scopes)
+        id: pinned_qt_gd013_catalog
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' && steps.gd013_catalog_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.gd013_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.gd013_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.gd013_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd013_catalog.sh
+      - name: Upload exact pinned GD013 catalog behavior diagnostics (no visual or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd013_catalog.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd013-catalog-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd013-catalog/manifest.json
+            acceptance/pinned-qt-gd013-catalog/qt-sha1.log
+            acceptance/pinned-qt-gd013-catalog/qt-sha1.log.functions
+            acceptance/pinned-qt-gd013-catalog/qt-sha256.log
+            acceptance/pinned-qt-gd013-catalog/qt-sha256.log.functions
           if-no-files-found: error
           retention-days: 30
   w79-source-linux:

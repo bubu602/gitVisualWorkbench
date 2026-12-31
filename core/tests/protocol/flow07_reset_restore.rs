@@ -388,7 +388,7 @@ fn flow07_external_reset_after_archive_and_independent_restore_both_formats() {
         // GD052: separate standalone repository is NOT a registered linked
         // worktree of the reset source. List and compare actual contexts,
         // refuse foreign scope even with trusted=true; use explicit fresh Open.
-        let Reply::WorktreeList(source_list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:current.tree_id.clone()}))else{panic!("GD052 source worktree list")};
+        let Reply::WorktreeList(source_list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:current.tree_id.clone(),..Default::default()}))else{panic!("GD052 source worktree list")};
         assert_eq!(source_list.total,1);assert!(!source_list.truncated);
         assert!(source_list.entries[0].current_path);
         assert_eq!(source_list.entries[0].head_oid,target);
@@ -400,7 +400,7 @@ fn flow07_external_reset_after_archive_and_independent_restore_both_formats() {
         assert_ne!(reopened.common_dir,current.common_dir);
         assert_eq!(reopened.head_ref,"refs/heads/recovered");
         assert_eq!(reopened.head_oid,head);
-        let Reply::WorktreeList(restored_list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:reopened.tree_id.clone()}))else{panic!("GD052 restored worktree list")};
+        let Reply::WorktreeList(restored_list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:reopened.tree_id.clone(),..Default::default()}))else{panic!("GD052 restored worktree list")};
         assert_eq!(restored_list.total,1);assert!(!restored_list.truncated);
         assert!(restored_list.entries[0].current_path);
         assert_eq!(restored_list.entries[0].head_oid,head);

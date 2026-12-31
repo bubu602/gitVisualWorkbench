@@ -82,6 +82,8 @@ mod flow08_review;
 mod linked_stage_flow;
 #[path = "protocol/repository_structure_receipt.rs"]
 mod repository_structure_receipt;
+#[path = "protocol/repository_structure_catalog.rs"]
+mod repository_structure_catalog;
 #[path = "protocol/ordinary_unstage_lines.rs"]
 mod ordinary_unstage_lines;
 #[path = "protocol/ordinary_unstage.rs"]
@@ -736,7 +738,7 @@ fn local_stash_and_worktree_inventory_preserve_all_registered_resources(){
         assert_eq!(stash.refs[1].oid,first);assert_eq!(stash.refs[1].stash_parents,vec![base.clone(),first_index,first_untracked]);
         assert!(stash.refs[1].reflog_message.contains("隐藏"));let bytes=stash.encode_to_vec();
         assert!(!bytes.windows(b"fixture-hidden-stash".len()).any(|x|x==b"fixture-hidden-stash"));
-        let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:repo.tree_id.clone()})) else{panic!("worktree list")};
+        let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:repo.tree_id.clone(),..Default::default()})) else{panic!("worktree list")};
         assert_eq!(list.total,4);assert_eq!(list.entries.len(),4);assert!(!list.truncated);
         assert!(list.entries.iter().filter(|x|x.current_path).count()<=1);
         #[cfg(unix)]assert!(list.entries.iter().any(|x|x.current_path&&x.branch=="refs/heads/main"));
@@ -748,11 +750,11 @@ fn local_stash_and_worktree_inventory_preserve_all_registered_resources(){
         assert_eq!(snapshot(dir),before);assert_eq!(snapshot(&linked),linked_before);assert_eq!(snapshot(&detached),detached_before);assert!(!pruned.exists());
         let unborn=workspace_fixture(format);let Reply::Repository(other)=c.open(unborn.path(),true) else{panic!("open unborn")};
         let Reply::RefList(empty)=c.call(Action::RefList(RefListQuery{tree_id:other.tree_id.clone(),kind:RefListKind::RefListStash as i32})) else{panic!("empty stash")};assert!(empty.refs.is_empty());
-        let Reply::WorktreeList(unborn_list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:other.tree_id})) else{panic!("unborn list")};
+        let Reply::WorktreeList(unborn_list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:other.tree_id,..Default::default()})) else{panic!("unborn list")};
         assert_eq!(unborn_list.entries.len(),1);assert!(unborn_list.entries[0].unborn);assert!(unborn_list.entries[0].head_oid.is_empty());
         let bare=TempDir::new().unwrap();git(bare.path(),&["init","-q","--bare","--template=",&format!("--object-format={format}")]);
         let Reply::Repository(bare_repo)=c.open(bare.path(),true) else{panic!("open bare")};
-        let Reply::WorktreeList(bare_list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:bare_repo.tree_id})) else{panic!("bare list")};
+        let Reply::WorktreeList(bare_list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:bare_repo.tree_id,..Default::default()})) else{panic!("bare list")};
         assert_eq!(bare_list.entries.len(),1);assert!(bare_list.entries[0].bare);assert!(bare_list.entries[0].head_oid.is_empty());
         c.close_cleanly();
     }
@@ -2213,7 +2215,7 @@ fn repository_structure_real_dispatch_keeps_worker_alive_and_context_unchanged()
         git(d.path(),&["worktree","add","-qb","structure-linked",linked.path().to_str().unwrap(),"HEAD"]);
         let before=snapshot(d.path());let linked_before=snapshot(linked.path());
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(d.path(),true)else{panic!("open")};
-        let mut q=RepositoryStructureQuery{tree_id:repo.tree_id.clone(),include_worktrees:true,selected_path_key:Vec::new(),trust_selected:false,capture_probe_receipt:false};
+        let mut q=RepositoryStructureQuery{tree_id:repo.tree_id.clone(),include_worktrees:true,selected_path_key:Vec::new(),trust_selected:false,capture_probe_receipt:false,..Default::default()};
         let Reply::RepositoryStructure(first)=c.call(Action::RepositoryStructure(q.clone()))else{panic!("structure")};
         let rows=first.associated.as_ref().unwrap();q.selected_path_key=rows.entries.iter().find(|e|e.branch=="refs/heads/structure-linked").unwrap().path_key.clone();
         q.trust_selected=true;

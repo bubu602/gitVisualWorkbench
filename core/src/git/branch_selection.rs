@@ -58,7 +58,7 @@ impl Git{
         let local=LocalConfigObservation::capture(Path::new(&ctx.repo.git_dir),Path::new(&ctx.repo.common_dir),&c)?;
         let raw=Box::pin(self.direct_config_records(ctx,&LocalConfigQuery{tree_id:q.tree_id.clone()},&c)).await?;
         let binding=upstream(&raw,&q.selected_ref)?;
-        let wq=WorktreeListQuery{tree_id:q.tree_id.clone()};let occupancy=Box::pin(self.worktree_list(ctx,&wq,c.clone())).await?;
+        let wq=WorktreeListQuery{tree_id:q.tree_id.clone(),..Default::default()};let occupancy=Box::pin(self.worktree_list(ctx,&wq,c.clone())).await?;
         if occupancy.truncated||occupancy.entries.iter().filter(|w|w.current_path).count()!=1{return Err(unsupported());}
         let current=occupancy.entries.iter().find(|w|w.current_path).ok_or_else(stale)?;
         if current.branch!=ctx.head_ref_raw||current.head_oid!=q.expected_head_oid{return Err(stale());}

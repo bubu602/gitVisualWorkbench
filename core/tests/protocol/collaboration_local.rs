@@ -169,7 +169,7 @@ fn exact_registered_worktree_switch_preserves_independent_indexes_both_formats()
         std::fs::write(path.join("f"),b"linked index").unwrap();git(&path,&["add","f"]);
         let main_index=std::fs::read(root.join(".git/index")).unwrap();let linked_snapshot=snapshot(&path);let before=snapshot(root);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open")};
-        let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:repo.tree_id.clone()}))else{panic!("list")};
+        let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:repo.tree_id.clone(),..Default::default()}))else{panic!("list")};
         let linked=list.entries.iter().find(|e|!e.current_path).unwrap();
         let mut q=WorktreeOpenQuery{tree_id:repo.tree_id.clone(),path_key:linked.path_key.clone(),trusted:false,..Default::default()};
         assert!(matches!(c.call(Action::WorktreeOpen(q.clone())),Reply::Failure(_)));q.trusted=true;

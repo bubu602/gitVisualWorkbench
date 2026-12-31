@@ -303,6 +303,18 @@ if(BUILD_TESTING)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
         set_tests_properties(workspace_flow_${shard} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
+    # The one new >200 real-registration catalog fixture is deliberately
+    # removed from modulo accounting, not from execution. Each data row gets
+    # its own existing 160s child/180s CTest budget, keeping all prior shard
+    # membership and order exactly stable on each platform.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_catalog_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_catalog_${format}.txt"
+            "-DDEDICATED_FORMAT=${format}" "-DREQUIRE_TEST_LOG=ON"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
+        set_tests_properties(workspace_flow_catalog_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
     set_tests_properties(history_model workspace task_audit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 endif()

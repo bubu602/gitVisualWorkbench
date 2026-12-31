@@ -446,6 +446,69 @@ private:
         return QObject::eventFilter(watched,event);
     }
 };
+// GD013 registration catalog: keep a real selected row visible through
+// native row measurement, initial layout and normal selection/resize. The
+// outer pane and the inner table still scroll independently by user input.
+class StructureCatalogSizing final : public QObject {
+    QTableWidget *table_;QScrollArea *outer_;bool pending_=false,dirty_=true,revealPending_=false;
+    int selectedRow()const{
+        const int row=table_->currentRow();const auto *cell=table_->currentItem();
+        return row>=0&&cell&&cell->row()==row&&cell->isSelected()&&!table_->isRowHidden(row)?row:-1;
+    }
+    void reveal(){
+        const int row=selectedRow();if(row<0||!table_->isVisible()||!table_->isEnabled()||table_->property("structurePreserveCatalogScroll").toBool())return;
+        auto *cell=table_->item(row,0);if(!cell||table_->viewport()->height()<=0)return;
+        const bool tall=table_->rowHeight(row)>table_->viewport()->height();
+        table_->scrollToItem(cell,tall?QAbstractItemView::PositionAtTop:QAbstractItemView::EnsureVisible);
+        // Scroll only enough to reveal the actual painted selected row; do not
+        // reset the surrounding scroll position or intercept manual scrolling.
+        const auto rect=table_->visualItemRect(cell).intersected(table_->viewport()->rect());
+        if(rect.isEmpty()||outer_->viewport()->height()<=0)return;
+        const auto top=table_->viewport()->mapTo(outer_->viewport(),rect.topLeft()).y();
+        const auto bottom=top+rect.height()-1;auto *bar=outer_->verticalScrollBar();
+        if(rect.height()>outer_->viewport()->height()||top<0)bar->setValue(bar->value()+top);
+        else if(bottom>=outer_->viewport()->height())bar->setValue(bar->value()+bottom-outer_->viewport()->height()+1);
+    }
+    void measure(){
+        if(!table_->isVisible()||outer_->viewport()->height()<=0)return;
+        if(dirty_){dirty_=false;table_->resizeRowsToContents();}
+        const int header=std::max(table_->horizontalHeader()->height(),table_->horizontalHeader()->sizeHint().height());
+        const int chrome=header+2*table_->frameWidth()+2+(table_->horizontalScrollBar()->maximum()>0?table_->horizontalScrollBar()->sizeHint().height():0);
+        const int budget=std::max(84,outer_->viewport()->height());const int row=selectedRow();
+        const int needed=row>=0?std::clamp(chrome+table_->rowHeight(row),84,budget):84;
+        const int usual=std::max(132,2*table_->verticalHeader()->defaultSectionSize()+chrome);
+        const int available=outer_->viewport()->height()-table_->mapTo(outer_->widget(),QPoint(0,0)).y();
+        // Preserve the usual two-row pane in wide layouts. Compact it to the
+        // actual available height when possible, never below one measured row
+        // (unless that row exceeds the entire viewport and must scroll).
+        const int height=std::clamp(std::max(needed,std::min(usual,available)),84,budget);
+        if(table_->minimumHeight()!=needed||table_->maximumHeight()!=height){
+            table_->setMaximumHeight(height);table_->setMinimumHeight(needed);
+        }
+        if(!table_->property("structurePreserveCatalogScroll").toBool()&&!revealPending_){revealPending_=true;QTimer::singleShot(0,this,[this]{revealPending_=false;reveal();});}
+    }
+    void schedule(bool dirty=false){
+        dirty_=dirty_||dirty;if(pending_)return;pending_=true;
+        QTimer::singleShot(0,this,[this]{pending_=false;measure();});
+    }
+public:
+    StructureCatalogSizing(QTableWidget *table,QScrollArea *outer):QObject(table),table_(table),outer_(outer){
+        table_->installEventFilter(this);table_->viewport()->installEventFilter(this);outer_->viewport()->installEventFilter(this);
+        connect(table_->horizontalHeader(),&QHeaderView::sectionResized,this,[this]{schedule(true);});
+        connect(table_,&QTableWidget::itemSelectionChanged,this,[this]{table_->setProperty("structurePreserveCatalogScroll",false);schedule();});
+        connect(table_,&QTableWidget::currentCellChanged,this,[this](int row,int,int previous,int){if(row!=previous)table_->setProperty("structurePreserveCatalogScroll",false);schedule();});schedule(true);
+    }
+private:
+    bool eventFilter(QObject *watched,QEvent *event)override{
+        if(event->type()==QEvent::Resize||event->type()==QEvent::Show){
+            // A real outer viewport change is new reveal intent; transient
+            // inner layout events during an append must retain manual anchor.
+            if(watched==outer_->viewport()||event->type()==QEvent::Show)table_->setProperty("structurePreserveCatalogScroll",false);
+            schedule();
+        }else if(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange){if(watched==table_)table_->setProperty("structurePreserveCatalogScroll",false);schedule(true);}
+        return QObject::eventFilter(watched,event);
+    }
+};
 // The document split follows the original query/results proportions at a
 // wide viewport without starving native compact path/status columns.
 class StructurePaneSizing final : public QObject {
@@ -2748,6 +2811,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completeInitCompatWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::PassiveComponentWorkbench){
         completePassiveComponentWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::RepositoryStructureCatalogPage){
+        completeRepositoryStructureCatalogPage(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::ScriptLocaleWorkbench){
         completeScriptLocaleWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::LegacyHttpFetchWorkbench){
@@ -2902,7 +2967,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                 auto *side=kind==Kind::PreviewNewObjectMetadata?previewNewMetadata_:previewOldMetadata_;
                 side->setText(tr("未核验对象大小；没有读取或展示正文。可重新核对。"));
             }
-            if(kind==Kind::RepositoryStructure&&pages_->currentWidget()==structurePage_){retireRepositoryStructure(false,false);structureStatus_->setText(qs(r.failure().message()));}
+            if(kind==Kind::RepositoryStructure&&pages_->currentWidget()==structurePage_){if(finished.request.repository_structure().capture_associated_catalog())structureCatalogStale_=true;retireRepositoryStructure(false,false);structureStatus_->setText(qs(r.failure().message()));}
             if(kind==Kind::Hello) {handshaken_=false;pendingOpen_.clear();pendingInit_.reset();relocateFrom_.clear();}
             if(kind==Kind::Open) {relocateFrom_.clear();hasRepo_=false;setHeaderIdentity(repoName_,tr("未打开仓库"));setHeaderIdentity(branchName_,QStringLiteral("—"));}
             if(kind==Kind::History) {
@@ -5774,6 +5839,89 @@ bool MainWindow::repositoryStructureCurrent() const{
         structureSubmittedEpoch_==structureEpoch_&&structureGeneration_==generation_&&
         structureResult_->tree_id()==structureSubmitted_->tree_id()&&structureResult_->selected_path_key()==structureSubmitted_->selected_path_key();
 }
+bool MainWindow::repositoryStructureCatalogCurrent() const{
+    return repositoryStructureScope()&&structurePanel_&&structureIntentInclude_&&structureCatalog_&&!structureCatalogStale_&&structureCatalogGeneration_==generation_&&structureCatalog_->tree_id()==repo_.tree_id();
+}
+namespace {
+bool structureRawKeyBefore(const std::string &a,const std::string &b){
+    return std::lexicographical_compare(a.begin(),a.end(),b.begin(),b.end(),[](unsigned char x,unsigned char y){return x<y;});
+}
+}
+bool MainWindow::validRepositoryStructureCatalogPage(const gitdock::v1::WorktreeList &page,quint32 offset,bool catalog)const{
+    if(page.tree_id()!=repo_.tree_id()||page.total()==0||page.total()>10000||offset>=page.total()||offset%200||page.page_offset()!=offset||
+       page.entries_size()!=int(std::min(200u,page.total()-offset))||page.truncated()!=(offset+quint32(page.entries_size())<page.total())||
+       (catalog?page.catalog_snapshot().size()!=32:(!page.catalog_snapshot().empty()||offset!=0)))return false;
+    QSet<QByteArray> seen;int currentCount=0;std::string previous;bool havePrevious=false;
+    const auto oidWidth=repo_.object_format()=="sha256"?64u:40u;
+    for(int i=0;i<page.entries_size();++i){
+        const auto &e=page.entries(i);const QByteArray key(e.path_key().data(),qsizetype(e.path_key().size()));
+        if(key.isEmpty()||key.size()>8192||key.contains('\0')||seen.contains(key))return false;seen.insert(key);
+        if(e.current_path())++currentCount;
+        if(!catalog)continue; // preserve existing default legacy validation
+        // A verified complete catalog has current first; remaining raw keys
+        // use native unsigned byte order, with no repeated key across pages.
+        if(e.current_path()!=(offset==0&&i==0)||(!e.locked()&&!e.lock_reason().empty())||(!e.prunable()&&!e.prunable_reason().empty())||
+           (e.bare()?(!e.head_oid().empty()||!e.branch().empty()||e.detached()||e.unborn()):
+               (e.unborn()?(!e.head_oid().empty()||e.detached()||e.branch().empty()):
+                   (e.head_oid().size()!=oidWidth||e.head_oid().find_first_not_of("0123456789abcdef")!=std::string::npos||e.head_oid().find_first_not_of('0')==std::string::npos||e.detached()!=e.branch().empty()))))return false;
+        if(havePrevious&&!structureRawKeyBefore(previous,e.path_key()))return false;
+        if(!e.current_path()){previous=e.path_key();havePrevious=true;}
+    }
+    return catalog?currentCount==(offset==0?1:0):currentCount<=1;
+}
+void MainWindow::clearRepositoryStructureCatalogRequest(){
+    structureCatalogSubmitted_.reset();structureCatalogPagePanel_.clear();structureCatalogPageKey_.clear();structureCatalogPageRequest_=structureCatalogPageGeneration_=structureCatalogPageEpoch_=0;
+}
+void MainWindow::appendRepositoryStructureCatalogRow(QTableWidget *table,int row,const gitdock::v1::WorktreeInfo &e){
+    const QByteArray rawKey(e.path_key().data(),qsizetype(e.path_key().size()));const auto decoded=QString::fromUtf8(rawKey);
+    auto *pathItem=new QTableWidgetItem(decoded.toUtf8()==rawKey&&QDir::isAbsolutePath(decoded)?visiblePath(decoded):qs(e.display_path()));pathItem->setData(Qt::UserRole,rawKey);pathItem->setData(Qt::UserRole+1,e.current_path());pathItem->setToolTip(QStringLiteral("<qt>%1</qt>").arg(pathItem->text().toHtmlEscaped()));pathItem->setData(Qt::AccessibleTextRole,pathItem->text());table->setItem(row,0,pathItem);
+    auto *stateItem=new QTableWidgetItem(e.prunable()?tr("可能失效"):e.bare()?tr("裸库"):e.detached()?tr("分离 HEAD"):qs(e.branch()));
+    stateItem->setToolTip(QStringLiteral("<qt>%1</qt>").arg(stateItem->text().toHtmlEscaped()));stateItem->setData(Qt::AccessibleTextRole,stateItem->text());table->setItem(row,1,stateItem);
+}
+void MainWindow::requestRepositoryStructureCatalogPage(){
+    if(!repositoryStructureCatalogCurrent()||active_||pending_||structureCatalogSubmitted_||structureCatalog_->catalog_snapshot().size()!=32||!structureCatalog_->truncated()||structureCatalog_->entries_size()<=0||quint32(structureCatalog_->entries_size())>=structureCatalog_->total()||structureCatalog_->entries_size()%200)return;
+    auto *table=structurePanel_->findChild<QTableWidget*>("repositoryStructureWorktrees");if(!table||table->rowCount()!=structureCatalog_->entries_size())return;
+    table->setProperty("structurePreserveCatalogScroll",true);
+    // A page is another read, not authority over the current selection. The
+    // global request generation retires the previous result and receipt.
+    retireRepositoryStructure(false);
+    gitdock::v1::Request r;auto *q=r.mutable_worktree_list();q->set_tree_id(repo_.tree_id());q->set_capture_catalog(true);q->set_catalog_snapshot(structureCatalog_->catalog_snapshot());q->set_page_offset(quint32(structureCatalog_->entries_size()));
+    structureCatalogSubmitted_=*q;structureCatalogPagePanel_=structurePanel_;structureCatalogPageKey_=structureIntentKey_;structureCatalogPageRequest_=id_+1;structureCatalogPageGeneration_=generation_+1;structureCatalogPageEpoch_=structureEpoch_;structureCatalogGeneration_=generation_+1;
+    structureStatus_->setText(tr("正在只读核对下一页关联工作树…"));queue({Kind::RepositoryStructureCatalogPage,std::move(r)});
+}
+void MainWindow::completeRepositoryStructureCatalogPage(const Job &job,const gitdock::v1::Response &r,bool current){
+    if(!structureCatalogSubmitted_||!structureCatalogPagePanel_||job.request.request_id()!=structureCatalogPageRequest_){
+        if(!active_&&!pending_&&(status_->text()==tr("正在查询…")||status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…")))setStatus(tr("旧目录续页已结束，结果未应用。"));
+        return;
+    }
+    const auto q=*structureCatalogSubmitted_;const auto boundPanel=structureCatalogPagePanel_;const auto key=structureCatalogPageKey_;
+    const bool bound=current&&repositoryStructureCatalogCurrent()&&boundPanel==structurePanel_&&structureCatalogPageGeneration_==generation_&&structureCatalogPageEpoch_==structureEpoch_&&key==structureIntentKey_&&r.request_id()==structureCatalogPageRequest_&&r.generation()==structureCatalogPageGeneration_&&job.request.worktree_list().SerializeAsString()==q.SerializeAsString();
+    clearRepositoryStructureCatalogRequest();
+    if(!bound){if(boundPanel==structurePanel_&&repositoryStructureScope()){structureCatalogStale_=true;structureStatus_->setText(tr("目录续页已过期；请明确刷新当前仓库。"));if(!active_&&!pending_)setStatus(tr("目录续页已过期；未应用旧结果。"));}return;}
+    auto stale=[this]{structureCatalogStale_=true;structureStatus_->setText(tr("关联工作树目录已变化或续页无法核验；请明确刷新当前仓库。"));setStatus(tr("关联目录须刷新（只读）"));};
+    if(!r.has_worktree_list()){stale();return;}
+    const auto &page=r.worktree_list();const int loaded=structureCatalog_->entries_size();
+    if(!q.capture_catalog()||q.page_offset()!=quint32(loaded)||q.catalog_snapshot()!=structureCatalog_->catalog_snapshot()||page.catalog_snapshot()!=q.catalog_snapshot()||page.total()!=structureCatalog_->total()||!validRepositoryStructureCatalogPage(page,q.page_offset(),true)){stale();return;}
+    // Validate the entire new page, the already loaded model, ordering and
+    // exact raw selection before making any visible changes. Never infer a
+    // path from labels or accept a duplicate from another page.
+    auto *table=structurePanel_->findChild<QTableWidget*>("repositoryStructureWorktrees");if(!table||table->rowCount()!=loaded){stale();return;}
+    QSet<QByteArray> seen;for(int i=0;i<loaded;++i){const auto &entry=structureCatalog_->entries(i);const QByteArray raw(entry.path_key().data(),qsizetype(entry.path_key().size()));if(!table->item(i,0)||table->item(i,0)->data(Qt::UserRole).toByteArray()!=raw||seen.contains(raw)){stale();return;}seen.insert(raw);}
+    if(loaded<=1||!structureRawKeyBefore(structureCatalog_->entries(loaded-1).path_key(),page.entries(0).path_key())){stale();return;}
+    auto next=*structureCatalog_;for(const auto &entry:page.entries()){const QByteArray raw(entry.path_key().data(),qsizetype(entry.path_key().size()));if(seen.contains(raw)){stale();return;}seen.insert(raw);*next.add_entries()=entry;}next.set_truncated(page.truncated());
+    const auto selectedRows=table->selectionModel()->selectedRows();const int selected=table->currentRow(),column=table->currentColumn();
+    if((key.isEmpty()&&!selectedRows.isEmpty())||(!key.isEmpty()&&(selectedRows.size()!=1||selectedRows.first().row()!=selected||selected<0||selected>=loaded||table->item(selected,0)->data(Qt::UserRole).toByteArray()!=key))){stale();return;}
+    const int oldOffset=table->verticalScrollBar()->value();table->setProperty("structurePreserveCatalogScroll",true);const QSignalBlocker blocker(table);table->setUpdatesEnabled(false);
+    structureCatalog_=std::move(next);table->setRowCount(structureCatalog_->entries_size());
+    for(int row=loaded;row<table->rowCount();++row){appendRepositoryStructureCatalogRow(table,row,structureCatalog_->entries(row));table->resizeRowToContents(row);}
+    // Appending must not reset earlier selection, focus, or scroll anchor.
+    // Existing row heights are unchanged. Only restore the prior exact row
+    // if the native model moved selection while adding rows.
+    if(!key.isEmpty()&&(table->currentRow()!=selected||table->currentColumn()!=column||table->selectionModel()->selectedRows().size()!=1||table->selectionModel()->selectedRows().first().row()!=selected))table->setCurrentCell(selected,column,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+    else if(key.isEmpty()&&!table->selectionModel()->selectedRows().isEmpty()){table->clearSelection();table->setCurrentCell(-1,-1);}
+    table->verticalScrollBar()->setValue(oldOffset);table->setUpdatesEnabled(true);
+    structureStatus_->setText(tr("已追加实际目录页；当前仓库未切换。所选结构须明确重新核对。"));setStatus(tr("关联工作树目录已追加（只读）"));
+}
 bool MainWindow::validRepositoryStructureProbeReceipt(const gitdock::v1::RepositoryStructure &result){
     using namespace gitdock::v1;
     if(!result.has_probe_receipt()||result.root().empty()||result.git_dir().empty()||result.common_dir().empty()||
@@ -5860,6 +6008,8 @@ void MainWindow::retireRepositoryStructure(bool discard,bool cancelOwn){
     const bool own=cancelOwn&&structurePending_&&structureSubmitted_&&active_&&!pending_&&active_->kind==Kind::RepositoryStructure&&
         active_->request.request_id()==structureRequest_&&active_->request.generation()==structureGeneration_&&generation_==structureGeneration_&&
         active_->request.repository_structure().SerializeAsString()==structureSubmitted_->SerializeAsString();
+    const bool ownPage=cancelOwn&&structureCatalogSubmitted_&&active_&&!pending_&&active_->kind==Kind::RepositoryStructureCatalogPage&&active_->request.request_id()==structureCatalogPageRequest_&&active_->request.generation()==structureCatalogPageGeneration_&&generation_==structureCatalogPageGeneration_&&active_->request.worktree_list().SerializeAsString()==structureCatalogSubmitted_->SerializeAsString();
+    clearRepositoryStructureCatalogRequest();
     ++structureEpoch_;structurePending_=false;structureReceipt_=false;structureSubmitted_.reset();structureResult_.reset();structureRequest_=structureGeneration_=structureSubmittedEpoch_=0;
     if(structureProbeDialog_){
         auto *dialog=structureProbeDialog_.data();structureProbeDialog_.clear();
@@ -5883,21 +6033,31 @@ void MainWindow::retireRepositoryStructure(bool discard,bool cancelOwn){
             }
         }
     }
-    if(discard){structureTree_.clear();structureRepo_.clear();structureHead_.clear();structureIntentKey_.clear();structureIntentInclude_=true;structureSelectable_=structureCurrentPath_=false;}
+    if(discard){structureTree_.clear();structureRepo_.clear();structureHead_.clear();structureIntentKey_.clear();structureIntentInclude_=true;structureSelectable_=structureCurrentPath_=false;structureCatalog_.reset();structureCatalogStale_=false;structureCatalogGeneration_=0;}
     if(structureStatus_)structureStatus_->setText(tr("旧结构结果已失效；请明确重新观察。"));
-    if(own){++generation_;cancelActive();}
+    if(own||ownPage){const auto prior=generation_++;if(structureCatalog_&&!structureCatalogStale_&&structureCatalogGeneration_==prior)structureCatalogGeneration_=generation_;cancelActive();}
 }
 void MainWindow::updateRepositoryStructureControls(){
     if(!structurePage_)return;
     if((structurePanel_||structurePending_)&&!repositoryStructureScope()){retireRepositoryStructure(true);return;}
     if(structureReceipt_&&structureGeneration_!=generation_)retireRepositoryStructure(false);
+    if(structureCatalog_&&!structureCatalogStale_&&structureCatalogGeneration_!=generation_){structureCatalogStale_=true;clearRepositoryStructureCatalogRequest();}
     if(structureRetry_)structureRetry_->setEnabled(hasRepo_&&!active_&&!pending_);
     if(!structurePanel_)return;
     const bool scope=repositoryStructureScope(),idle=scope&&!active_&&!pending_,current=repositoryStructureCurrent();
     if(auto *rows=structurePanel_->findChild<QTableWidget*>("repositoryStructureWorktrees"))rows->setEnabled(scope&&structureIntentInclude_);
     if(auto *include=structurePanel_->findChild<QCheckBox*>("repositoryStructureInclude"))include->setEnabled(scope);
-    if(auto *view=structurePanel_->findChild<QPushButton*>("repositoryStructureSelect"))view->setEnabled(idle&&structureSelectable_);
-    if(auto *refresh=structurePanel_->findChild<QPushButton*>("repositoryStructureRefresh"))refresh->setEnabled(idle);
+    const bool catalog=repositoryStructureCatalogCurrent();
+    if(auto *view=structurePanel_->findChild<QPushButton*>("repositoryStructureSelect"))view->setEnabled(idle&&catalog&&structureSelectable_);
+    if(auto *count=structurePanel_->findChild<QLabel*>("repositoryStructureCatalogCount")){
+        if(!structureIntentInclude_)count->setText(tr("未包含"));else if(!structureCatalog_)count->setText(tr("未知"));else if(structureCatalogStale_)count->setText(tr("%1 / %2（旧目录）").arg(structureCatalog_->entries_size()).arg(structureCatalog_->total()));else count->setText(tr("%1 / %2").arg(structureCatalog_->entries_size()).arg(structureCatalog_->total()));
+        count->setToolTip(structureCatalog_&&structureCatalog_->truncated()&&structureCatalog_->catalog_snapshot().empty()?tr("仅有前 200 个旧协议注册项；目录续页不可用。"):QString());
+    }
+    if(auto *more=structurePanel_->findChild<QPushButton*>("repositoryStructureMore")){const bool pageable=structureCatalog_&&structureCatalog_->total()>200&&structureCatalog_->catalog_snapshot().size()==32;more->setVisible(structureIntentInclude_&&pageable);more->setEnabled(idle&&catalog&&pageable&&structureCatalog_->truncated()&&!structureCatalogSubmitted_);}
+    if(auto *refresh=structurePanel_->findChild<QPushButton*>("repositoryStructureRefresh")){
+        const bool stale=structureIntentInclude_&&structureCatalogStale_;refresh->setEnabled(idle);
+        refresh->setText(stale?tr("刷新当前目录"):tr("刷新结构"));refresh->setToolTip(stale?tr("只刷新当前已打开仓库的关联目录；不读取旧的所选工作树。") : QString());
+    }
     if(auto *raw=structurePanel_->findChild<QCheckBox*>("repositoryStructureRaw"))raw->setEnabled(current);
     if(auto *filter=structurePanel_->findChild<QLineEdit*>("repositoryStructureFilter"))filter->setEnabled(current);
     if(auto *raw=structurePanel_->findChild<QPushButton*>("repositoryStructureProbeReceipt"))raw->setEnabled(current);
@@ -5909,7 +6069,7 @@ void MainWindow::updateRepositoryStructureControls(){
         // The visible registration catalog is an earlier scoped observation,
         // not the selected result. It can be copied without probing a path.
         auto *table=structurePanel_->findChild<QTableWidget*>("repositoryStructureWorktrees");const int row=table?table->currentRow():-1;
-        auto *item=table?table->currentItem():nullptr;copy->setEnabled(scope&&structureIntentInclude_&&row>=0&&!table->isRowHidden(row)&&item&&item->row()==row&&item->isSelected()&&!item->text().isEmpty());
+        auto *item=table?table->currentItem():nullptr;copy->setEnabled(catalog&&row>=0&&!table->isRowHidden(row)&&item&&item->row()==row&&item->isSelected()&&!item->text().isEmpty());
     }
 }
 void MainWindow::showRepositoryOverview(){
@@ -5935,7 +6095,10 @@ void MainWindow::showRepositoryOverview(){
 }
 void MainWindow::requestRepositoryStructure(bool include,const QByteArray &key,bool trusted){
     if(!repositoryStructureScope()||active_||pending_||include!=structureIntentInclude_||
-       (!key.isEmpty()&&(!trusted||!include||!structureSelectable_||structureIntentKey_!=key)))return;
+       (!key.isEmpty()&&(!trusted||!include||!structureSelectable_||structureIntentKey_!=key||!repositoryStructureCatalogCurrent())))return;
+    if(!key.isEmpty()){
+        bool seen=false;for(const auto &entry:structureCatalog_->entries())if(entry.path_key()==key.toStdString()&&!entry.prunable()&&(!entry.bare()||structureCatalog_->catalog_snapshot().empty()))seen=true;if(!seen)return;
+    }else if(structureCatalog_)structureCatalogStale_=true;
     // Keep actual selection controls visible during the pending query. Only the
     // old result rows/receipt are retired; a changed selection may cancel the
     // owned request, but never implicitly issues a replacement request.
@@ -5943,6 +6106,9 @@ void MainWindow::requestRepositoryStructure(bool include,const QByteArray &key,b
     gitdock::v1::Request r;auto *q=r.mutable_repository_structure();
     q->set_tree_id(repo_.tree_id());q->set_include_worktrees(include);
     q->set_selected_path_key(key.constData(),size_t(key.size()));q->set_trust_selected(trusted);q->set_capture_probe_receipt(true);
+    if(include&&key.isEmpty()&&!repo_.bare())q->set_capture_associated_catalog(true);
+    else if(!key.isEmpty()&&structureCatalog_->catalog_snapshot().size()==32){q->set_capture_associated_catalog(true);q->set_associated_catalog_snapshot(structureCatalog_->catalog_snapshot());}
+    if(!key.isEmpty())structureCatalogGeneration_=generation_+1;
     structureSubmitted_=*q;structureSubmittedEpoch_=structureEpoch_;structureRequest_=id_+1;structureGeneration_=generation_+1;structurePending_=true;
     structureStatus_->setText(key.isEmpty()?tr("正在核对当前仓库结构…"):tr("正在只读核对所选注册工作树…"));
     queue({Kind::RepositoryStructure,std::move(r)});
@@ -5956,21 +6122,23 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
         &&r.object_format()==repo_.object_format()&&(r.ref_storage().empty()||r.ref_storage()=="files"||r.ref_storage()=="reftable")
         &&(q.include_worktrees()||!r.has_associated());
     if(!valid){offline(tr("结构响应与当前仓库不一致，请重新打开。"));return;}
+    bool preserveCatalog=false;
     if(r.has_associated()){
-        const auto &a=r.associated();
-        if(a.tree_id()!=repo_.tree_id()||a.entries_size()!=int(std::min(200u,a.total()))||a.truncated()!=(a.total()>200)||a.total()>10000){
-            offline(tr("关联工作树范围不一致，请重新打开。"));return;
+        const auto &a=r.associated();const bool token=!a.catalog_snapshot().empty();
+        if(!validRepositoryStructureCatalogPage(a,0,token)||(token&&!q.capture_associated_catalog())){offline(tr("关联工作树范围不一致，请重新打开。"));return;}
+        if(!q.associated_catalog_snapshot().empty()){
+            if(!repositoryStructureCatalogCurrent()||!token||a.catalog_snapshot()!=q.associated_catalog_snapshot()||a.catalog_snapshot()!=structureCatalog_->catalog_snapshot()||a.total()!=structureCatalog_->total()||a.entries_size()>structureCatalog_->entries_size()){offline(tr("关联目录快照不一致；未应用所选结构。"));return;}
+            for(int i=0;i<a.entries_size();++i)if(a.entries(i).SerializeAsString()!=structureCatalog_->entries(i).SerializeAsString()){offline(tr("关联目录首屏与已加载快照不一致。"));return;}
+            preserveCatalog=true;
         }
-        QSet<QByteArray> seen;
-        for(const auto &e:a.entries()){
-            QByteArray k(e.path_key().data(),qsizetype(e.path_key().size()));
-            if(k.isEmpty()||k.size()>8192||k.contains('\0')||seen.contains(k)){offline(tr("关联路径响应无效。"));return;}
-            seen.insert(k);
+        if(!q.selected_path_key().empty()){
+            const auto &entries=preserveCatalog?structureCatalog_->entries():a.entries();bool seen=false;for(const auto &e:entries)if(e.path_key()==q.selected_path_key()&&!e.prunable())seen=true;
+            if(!seen){offline(tr("关联路径不在已观察列表。"));return;}
         }
-        if(!q.selected_path_key().empty()&&!seen.contains(QByteArray(q.selected_path_key().data(),qsizetype(q.selected_path_key().size())))){
-            offline(tr("关联路径不在已观察列表。"));return;
-        }
+        if(!preserveCatalog)structureCatalog_=a;
     }else if(!q.selected_path_key().empty()){offline(tr("无法核对选中的关联工作树。"));return;}
+    else structureCatalog_.reset();
+    structureCatalogGeneration_=generation_;structureCatalogStale_=false;
     const auto unknown=tr("未知（本机探测不可用）");
     if(structurePanel_){structurePanel_->hide();structurePanel_->deleteLater();structurePanel_=nullptr;}
     structurePending_=false;structureReceipt_=true;structureResult_=r;
@@ -5979,14 +6147,16 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
     auto *outer=new QVBoxLayout(panel);outer->setContentsMargins(0,0,0,0);
     auto *body=new QSplitter(Qt::Horizontal);body->setObjectName("repositoryStructureSplit");body->setChildrenCollapsible(false);outer->addWidget(body,1);
     auto *leftPane=new QWidget;auto *left=column(leftPane,6);left->setSpacing(4);
-    left->addWidget(label(tr("查询条件"),"section"));
+    auto *catalogHeader=new QHBoxLayout;catalogHeader->addWidget(label(tr("查询条件"),"section"));catalogHeader->addStretch();auto *catalogCount=label({},"info");catalogCount->setObjectName("repositoryStructureCatalogCount");catalogHeader->addWidget(catalogCount);
+    auto *more=button(tr("加载更多"));more->setObjectName("repositoryStructureMore");more->hide();more->setEnabled(false);catalogHeader->addWidget(more);left->addLayout(catalogHeader);
+    connect(more,&QPushButton::clicked,panel,[this,panel]{if(panel==structurePanel_)requestRepositoryStructureCatalogPage();});
     const auto rootName=QFileInfo(qs(r.root())).fileName();
     auto *rootLabel=new HeaderIdentityLabel(tr("仓库 / 工作树"),126);rootLabel->setObjectName("repositoryStructureObservedRoot");rootLabel->setProperty("shellCompactInfo",true);
     setHeaderIdentity(rootLabel,tr("仓库 / 工作树：%1").arg(rootName.isEmpty()?visiblePath(qs(r.root())):visiblePath(rootName)),qs(r.root()));left->addWidget(rootLabel);
     auto *modeRow=new QHBoxLayout;modeRow->addWidget(label(tr("视图")));auto *mode=new QComboBox;mode->setAccessibleName(tr("视图"));mode->addItem(tr("目录结构"));modeRow->addWidget(mode,1);left->addLayout(modeRow);
     auto *include=new QCheckBox(tr("包含关联工作树"));include->setObjectName("repositoryStructureInclude");include->setChecked(q.include_worktrees());left->addWidget(include);
     auto *raw=new QCheckBox(tr("显示已观察原始字段"));raw->setObjectName("repositoryStructureRaw");left->addWidget(raw);
-    auto *associated=new QTableWidget(r.has_associated()?r.associated().entries_size():0,2);
+    auto *associated=new QTableWidget(structureCatalog_?structureCatalog_->entries_size():0,2);
     associated->setObjectName("repositoryStructureWorktrees");
     associated->setHorizontalHeaderLabels({tr("注册路径"),tr("分支 / 状态")});associated->setSelectionBehavior(QAbstractItemView::SelectRows);
     associated->setSelectionMode(QAbstractItemView::SingleSelection);associated->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -5998,27 +6168,18 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
     associated->setMaximumHeight(std::max(132,2*associatedRow+associated->horizontalHeader()->sizeHint().height()+2));
     associated->setItemDelegate(new StructureWrapDelegate(associated,0));associated->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     associated->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-    auto resizeRegistrationRows=[associated]{QTimer::singleShot(0,associated,[associated]{associated->resizeRowsToContents();});};
-    connect(associated->horizontalHeader(),&QHeaderView::sectionResized,associated,resizeRegistrationRows);resizeRegistrationRows();
-    const auto records=r.has_associated()?r.associated():gitdock::v1::WorktreeList{};
-    if(r.has_associated()){
-        for(int i=0;i<records.entries_size();++i){
-            const auto &e=records.entries(i);
-            const QByteArray rawKey(e.path_key().data(),qsizetype(e.path_key().size()));const auto decoded=QString::fromUtf8(rawKey);
-            auto *pathItem=new QTableWidgetItem(decoded.toUtf8()==rawKey&&QDir::isAbsolutePath(decoded)?visiblePath(decoded):qs(e.display_path()));pathItem->setData(Qt::UserRole,rawKey);pathItem->setData(Qt::UserRole+1,e.current_path());pathItem->setToolTip(QStringLiteral("<qt>%1</qt>").arg(pathItem->text().toHtmlEscaped()));pathItem->setData(Qt::AccessibleTextRole,pathItem->text());associated->setItem(i,0,pathItem);
-            auto *stateItem=new QTableWidgetItem(e.prunable()?tr("可能失效"):e.bare()?tr("裸库"):e.detached()?tr("分离 HEAD"):qs(e.branch()));
-            stateItem->setToolTip(QStringLiteral("<qt>%1</qt>").arg(stateItem->text().toHtmlEscaped()));stateItem->setData(Qt::AccessibleTextRole,stateItem->text());associated->setItem(i,1,stateItem);
-        }
-        if(records.truncated())left->addWidget(label(tr("仅显示前 200 个注册项。")));
+    const auto records=structureCatalog_.value_or(gitdock::v1::WorktreeList{});
+    if(structureCatalog_){for(int i=0;i<records.entries_size();++i)appendRepositoryStructureCatalogRow(associated,i,records.entries(i));
+        if(records.truncated()&&records.catalog_snapshot().empty())left->addWidget(label(tr("仅有前 200 个注册项；续页不可用。")));
     }else if(q.include_worktrees())left->addWidget(label(tr("关联工作树探测未知；仍显示可观察的路径。")));
     associated->setContextMenuPolicy(Qt::ActionsContextMenu);
     auto *copyRegistration=new QAction(tr("复制完整显示路径或引用"),associated);copyRegistration->setObjectName("repositoryStructureCopyRegistration");
     copyRegistration->setShortcut(QKeySequence(QKeySequence::Copy));copyRegistration->setShortcutContext(Qt::WidgetShortcut);associated->addAction(copyRegistration);copyRegistration->setEnabled(false);
     auto registrationCell=[associated]()->QTableWidgetItem*{auto *cell=associated->currentItem();const int row=associated->currentRow();return row>=0&&!associated->isRowHidden(row)&&cell&&cell->row()==row&&cell->isSelected()&&!cell->text().isEmpty()?cell:nullptr;};
-    auto updateRegistrationCopy=[this,panel,copyRegistration,registrationCell,include]{copyRegistration->setEnabled(panel==structurePanel_&&repositoryStructureScope()&&include->isChecked()&&registrationCell()!=nullptr);};
+    auto updateRegistrationCopy=[this,panel,copyRegistration,registrationCell,include]{copyRegistration->setEnabled(panel==structurePanel_&&repositoryStructureCatalogCurrent()&&include->isChecked()&&registrationCell()!=nullptr);};
     connect(associated,&QTableWidget::itemSelectionChanged,panel,updateRegistrationCopy);
     connect(associated,&QTableWidget::currentCellChanged,panel,[updateRegistrationCopy](int,int,int,int){updateRegistrationCopy();});
-    connect(copyRegistration,&QAction::triggered,panel,[this,panel,registrationCell,include]{if(panel==structurePanel_&&repositoryStructureScope()&&include->isChecked())if(auto *cell=registrationCell())QApplication::clipboard()->setText(cell->text());});
+    connect(copyRegistration,&QAction::triggered,panel,[this,panel,registrationCell,include]{if(panel==structurePanel_&&repositoryStructureCatalogCurrent()&&include->isChecked())if(auto *cell=registrationCell())QApplication::clipboard()->setText(cell->text());});
     // Keep the selection action above the independently scrollable records
     // when height is constrained. Help text may scroll, controls never vanish.
     auto *view=button(tr("查看选中工作树结构"));view->setObjectName("repositoryStructureSelect");view->setEnabled(false);left->addWidget(view);
@@ -6029,7 +6190,7 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
     // Unlike the global tool sidebar, the query pane is not allowed to
     // demand the width of an arbitrary path or starve the result viewport.
     leftScroll->setMinimumWidth(214);leftScroll->setMaximumWidth(480);leftScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    body->addWidget(leftScroll);
+    body->addWidget(leftScroll);new StructureCatalogSizing(associated,leftScroll);
     auto *rightPane=new QWidget;auto *right=column(rightPane,6);right->setSpacing(5);rightPane->setMinimumWidth(280);
     body->addWidget(rightPane);body->setStretchFactor(0,0);body->setStretchFactor(1,1);body->setSizes({300,540});new StructurePaneSizing(body);
     auto *infoHeading=new QHBoxLayout;infoHeading->addWidget(label(tr("仓库信息"),"section"));auto *infoCount=label({},"info");infoCount->setObjectName("repositoryStructureCount");infoHeading->addWidget(infoCount);infoHeading->addStretch();
@@ -6079,12 +6240,11 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
     auto *receiptButton=button(tr("脱敏回执"));receiptButton->setObjectName("repositoryStructureProbeReceipt");footer->addWidget(receiptButton);
     connect(receiptButton,&QPushButton::clicked,panel,[this,panel]{showRepositoryStructureProbeReceipt(panel);});
     auto *refresh=button(tr("刷新结构"),true);refresh->setObjectName("repositoryStructureRefresh");footer->addWidget(refresh);outer->addLayout(footer);
-    const auto intent=[associated,include,records]{
-        const int i=associated->currentRow();const auto selected=associated->selectionModel()->selectedRows();
-        std::tuple<QByteArray,bool,bool> value{};
-        if(i<0||i>=records.entries_size()||selected.size()!=1||selected.first().row()!=i)return value;
-        const auto &e=records.entries(i);const QByteArray key(e.path_key().data(),qsizetype(e.path_key().size()));
-        return std::make_tuple(key,include->isChecked()&&!e.prunable()&&QString::fromUtf8(key).toUtf8()==key&&QDir::isAbsolutePath(QString::fromUtf8(key)),e.current_path());
+    const auto intent=[this,panel,associated,include]{
+        const int i=associated->currentRow();const auto selected=associated->selectionModel()->selectedRows();std::tuple<QByteArray,bool,bool> value{};
+        if(panel!=structurePanel_||!structureCatalog_||i<0||i>=structureCatalog_->entries_size()||selected.size()!=1||selected.first().row()!=i||!associated->item(i,0))return value;
+        const auto &e=structureCatalog_->entries(i);const QByteArray key(e.path_key().data(),qsizetype(e.path_key().size()));if(associated->item(i,0)->data(Qt::UserRole).toByteArray()!=key)return value;
+        return std::make_tuple(key,include->isChecked()&&!e.prunable()&&(!e.bare()||structureCatalog_->catalog_snapshot().empty())&&QString::fromUtf8(key).toUtf8()==key&&QDir::isAbsolutePath(QString::fromUtf8(key)),e.current_path());
     };
     // Initial row is merely the current/observed registration. Later input
     // changes retire the selected receipt before any replacement is allowed.
@@ -6096,7 +6256,7 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
         }
     }
     std::tie(structureIntentKey_,structureSelectable_,structureCurrentPath_)=intent();structureIntentInclude_=include->isChecked();
-    auto *selection=new QPlainTextEdit;selection->setObjectName("repositoryStructureSelection");selection->setAccessibleName(tr("所选注册目录（尚需明确探测）"));selection->setReadOnly(true);selection->setWordWrapMode(QTextOption::WrapAnywhere);selection->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);selection->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);selection->setMinimumHeight(48);selection->setMaximumHeight(78);left->insertWidget(left->indexOf(associated),selection);
+    auto *selection=new QPlainTextEdit;selection->setObjectName("repositoryStructureSelection");selection->setAccessibleName(tr("所选注册目录（尚需明确探测）"));selection->setReadOnly(true);selection->setWordWrapMode(QTextOption::WrapAnywhere);selection->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);selection->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);selection->setMinimumHeight(48);selection->setMaximumHeight(78);left->insertWidget(left->indexOf(associated)+1,selection);
     auto updateSelection=[this,selection]{const auto context=structureIntentKey_.isEmpty()?tr("当前打开仓库"):visiblePath(QString::fromUtf8(structureIntentKey_));
         selection->setPlainText(context);selection->setToolTip(QStringLiteral("<qt>%1</qt>").arg(context.toHtmlEscaped()));selection->setAccessibleDescription(context);
     };updateSelection();
@@ -6117,6 +6277,9 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
     const bool originalTrust=q.trust_selected();
     connect(refresh,&QPushButton::clicked,panel,[this,panel,include,originalKey,originalTrust,expectedTree,view]{
         if(panel!=structurePanel_||!repositoryStructureScope()||active_||pending_||repo_.tree_id()!=expectedTree)return;
+        // A stale catalog cannot authorize the old selected worktree. The
+        // explicit footer refresh is visibly a fresh current-root directory.
+        if(include->isChecked()&&structureCatalogStale_){showRepositoryOverview();return;}
         // Previously consented same selected result can be refreshed. A
         // retired or changed linked selection always needs fresh explicit trust.
         if(repositoryStructureCurrent()&&(originalKey.isEmpty()||structureIntentKey_==originalKey))
@@ -6126,11 +6289,11 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
         else if(view->isEnabled())view->click();
     });
     connect(view,&QPushButton::clicked,panel,[this,panel,expectedTree]{
-        if(panel!=structurePanel_||!repositoryStructureScope()||!structureSelectable_||active_||pending_||repo_.tree_id()!=expectedTree)return;
+        if(panel!=structurePanel_||!repositoryStructureCatalogCurrent()||!structureSelectable_||active_||pending_||repo_.tree_id()!=expectedTree)return;
         const auto selected=structureIntentKey_;const auto epoch=structureEpoch_,gen=generation_;
         QMessageBox trust(QMessageBox::Question,tr("确认关联工作树来源"),tr("只读探测此注册目录：%1。不会切换当前工作树或执行写入。").arg(visiblePath(QString::fromUtf8(selected))),QMessageBox::Yes|QMessageBox::Cancel,this);
         trust.setTextFormat(Qt::PlainText);trust.setDefaultButton(QMessageBox::Cancel);
-        if(trust.exec()==QMessageBox::Yes&&panel==structurePanel_&&repositoryStructureScope()&&!active_&&!pending_&&repo_.tree_id()==expectedTree&&
+        if(trust.exec()==QMessageBox::Yes&&panel==structurePanel_&&repositoryStructureCatalogCurrent()&&!active_&&!pending_&&repo_.tree_id()==expectedTree&&
            generation_==gen&&structureEpoch_==epoch&&structureSelectable_&&structureIntentInclude_&&structureIntentKey_==selected)
             requestRepositoryStructure(true,selected,true);
     });

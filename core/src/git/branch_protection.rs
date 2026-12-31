@@ -43,7 +43,7 @@ impl Git{
         super::fixed_graph::graph_layout(ctx)?;self.graph_shallow_guard(ctx,&c).await?;
         let cfg=Box::pin(self.draft_config(ctx,&c)).await?;
         let refs=Box::pin(self.protection_refs(&ctx.cwd,ctx.oid_len,&c)).await?;
-        let iq=WorktreeListQuery{tree_id:q.tree_id.clone()};let worktrees=Box::pin(self.worktree_list(ctx,&iq,c.clone())).await?;
+        let iq=WorktreeListQuery{tree_id:q.tree_id.clone(),..Default::default()};let worktrees=Box::pin(self.worktree_list(ctx,&iq,c.clone())).await?;
         if worktrees.truncated||!worktrees.entries.iter().any(|w|w.current_path){return Err(unsupported());}
         let full=format!("refs/heads/{}",q.branch_name);
         let mut result=BranchProtectionResult{query:Some(q.clone()),..Default::default()};

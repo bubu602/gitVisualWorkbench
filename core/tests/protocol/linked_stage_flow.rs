@@ -22,7 +22,7 @@ fn linked_stage_flow09_actual_two_worktrees_lock_switch_stale_both_formats(){
         // verbatim prefix and uses backslashes). Check actual directory and branch
         // independently before forwarding the selected record, just like desktop.
         let switch=|c:&mut Client,tree:&str,path:&Path,branch:&str|{
-            let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:tree.into()}))else{panic!("registered worktree inventory")};
+            let Reply::WorktreeList(list)=c.call(Action::WorktreeList(WorktreeListQuery{tree_id:tree.into(),..Default::default()}))else{panic!("registered worktree inventory")};
             let mut matches=list.entries.iter().filter(|e|e.branch==branch);
             let entry=matches.next().expect("selected exact registered branch");assert!(matches.next().is_none());
             let actual=Path::new(std::str::from_utf8(&entry.path_key).unwrap()).canonicalize().unwrap();

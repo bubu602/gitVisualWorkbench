@@ -138,7 +138,7 @@ fn compare_opt_in(c:&mut Client,q:&RepositoryStructureQuery,target:&Path)->Repos
     v.probe_receipt=receipt;v
 }
 fn query(tree_id:String,include_worktrees:bool)->RepositoryStructureQuery{
-    RepositoryStructureQuery{tree_id,include_worktrees,selected_path_key:Vec::new(),trust_selected:false,capture_probe_receipt:false}
+    RepositoryStructureQuery{tree_id,include_worktrees,selected_path_key:Vec::new(),trust_selected:false,capture_probe_receipt:false,..Default::default()}
 }
 fn expect_failure(c:&mut Client,mut q:RepositoryStructureQuery,code:ErrorCode){
     q.capture_probe_receipt=true;

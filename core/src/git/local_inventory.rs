@@ -2,6 +2,7 @@
 //! path, acquires/deletes a worktree lock, prunes or switches a repository.
 use super::*;
 use crate::pb::{WorktreeListQuery,WorktreeList,WorktreeInfo};
+use std::collections::BTreeMap;
 const DISPLAY_MAX:usize=200;
 const MAX_RECORDS:usize=10_000;
 
@@ -48,24 +49,98 @@ fn parse_record(fields:&[&[u8]],oid_len:usize,root:&str)->Result<WorktreeInfo>{
     }else if !have_head||have_branch==item.detached||item.unborn&&!have_branch{return Err(failed());}
     Ok(item)
 }
+type NativeBranches=BTreeMap<Vec<u8>,Vec<u8>>;
 fn parse_worktrees(raw:&[u8],oid_len:usize,root:&str)->Result<(Vec<WorktreeInfo>,u32)>{
+    let (entries,total,_)=parse_worktrees_bounded(raw,oid_len,root,DISPLAY_MAX,false)?;
+    Ok((entries,total))
+}
+fn parse_worktrees_bounded(raw:&[u8],oid_len:usize,root:&str,retain:usize,raw_branches:bool)
+    ->Result<(Vec<WorktreeInfo>,u32,NativeBranches)>{
     if raw.is_empty(){return Err(failed());}
     let raw=raw.strip_suffix(&[0]).ok_or_else(failed)?;
-    let mut seen=HashSet::new();let mut result=Vec::new();let mut record=Vec::new();
+    let mut seen=HashSet::new();let mut result=Vec::new();let mut record=Vec::new();let mut branches=NativeBranches::new();
     for value in raw.split(|b|*b==0){
         if !value.is_empty(){if record.len()>=8{return Err(failed());}record.push(value);continue;}
         if record.is_empty(){return Err(failed());}
-        let item=parse_record(&record,oid_len,root)?;record.clear();
+        let item=parse_record(&record,oid_len,root)?;
         if !seen.insert(item.path_key.clone())||seen.len()>MAX_RECORDS{return Err(limited());}
-        if result.len()<DISPLAY_MAX{result.push(item);}
+        if result.len()<retain{
+            // Native branch bytes are retained only for the opt-in catalog's
+            // private identity comparison, never as display or response data.
+            if raw_branches{
+                let raw=record.iter().find_map(|field|field.strip_prefix(b"branch ")).unwrap_or(b"");
+                branches.insert(item.path_key.clone(),raw.to_vec());
+            }
+            result.push(item);
+        }
+        record.clear();
     }
     if !record.is_empty()||seen.is_empty(){return Err(failed());}
-    Ok((result,seen.len() as u32))
+    Ok((result,seen.len() as u32,branches))
+}
+// All entries only for an explicit catalog read, under the existing native
+// output/record bounds. Not a path handle, open token, or retained authority.
+#[derive(PartialEq)]
+pub(super) struct WorktreeCatalog{
+    pub(super) entries:Vec<WorktreeInfo>,
+    branches:NativeBranches,
+    snapshot:Vec<u8>,
+}
+impl WorktreeCatalog{
+    pub(super) fn page(&self,tree_id:&str,offset:u32)->Result<WorktreeList>{
+        let start=offset as usize;
+        if start>=self.entries.len()||start%DISPLAY_MAX!=0{return Err(invalid());}
+        let end=start.checked_add(DISPLAY_MAX).ok_or_else(limited)?.min(self.entries.len());
+        Ok(WorktreeList{tree_id:tree_id.into(),entries:self.entries[start..end].to_vec(),
+            total:self.entries.len() as u32,truncated:end<self.entries.len(),
+            catalog_snapshot:self.snapshot.clone(),page_offset:offset})
+    }
+    pub(super) fn matches_snapshot(&self,expected:&[u8])->bool{self.snapshot.as_slice()==expected}
+    pub(super) fn matches_opened(&self,entry:&WorktreeInfo,opened:&Context,object_format:&str)->bool{
+        // The porcelain bare record carries no HEAD/ref witness. It cannot
+        // prove this stronger opt-in identity; ordinary legacy inventory is
+        // still supported. Compare the raw branch, not its lossy display label.
+        !entry.bare&&!entry.prunable&&!opened.repo.bare&&opened.repo.object_format==object_format&&
+            entry.head_oid==opened.repo.head_oid&&entry.unborn==opened.repo.head_oid.is_empty()&&
+            entry.detached==opened.head_ref_raw.is_empty()&&
+            self.branches.get(&entry.path_key).is_some_and(|raw|raw.as_slice()==opened.head_ref_raw.as_bytes())&&
+            entry.branch==opened.repo.head_ref
+    }
+}
+fn catalog_digest(git:&Git,ctx:&Context,raw:&[u8])->Vec<u8>{
+    // Domain-separated, length-delimited current repository/worktree scope
+    // plus actual complete validated native bytes (including undisplayed
+    // fields). Observation identity only; no authentication or persistence.
+    // A UI must separately bind its generation/selection epoch. Identical
+    // repeated observations cannot prove absence of a transient external ABA.
+    let mut hash=Sha256::new();hash.update(b"GitDock related worktree catalog v1\0");
+    for field in [git.exe.as_os_str().as_encoded_bytes(),git.version.as_bytes(),
+        ctx.repo.repo_id.as_bytes(),ctx.repo.tree_id.as_bytes(),ctx.repo.root.as_bytes(),
+        ctx.repo.git_dir.as_bytes(),ctx.repo.common_dir.as_bytes(),ctx.repo.object_format.as_bytes(),
+        ctx.repo.head_oid.as_bytes(),ctx.head_ref_raw.as_bytes(),raw]{
+        hash.update((field.len() as u64).to_be_bytes());hash.update(field);
+    }
+    hash.finalize().to_vec()
+}
+fn catalog_absolute_key(raw:&[u8])->bool{
+    #[cfg(unix)]{
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(raw)).is_absolute()
+    }
+    #[cfg(not(unix))]{
+        std::str::from_utf8(raw).is_ok_and(|path|Path::new(path).is_absolute())
+    }
+}
+fn valid_catalog_request(q:&WorktreeListQuery)->bool{
+    if !q.capture_catalog{return q.catalog_snapshot.is_empty()&&q.page_offset==0;}
+    let offset=q.page_offset as usize;
+    offset<MAX_RECORDS&&offset%DISPLAY_MAX==0&&
+        ((q.catalog_snapshot.is_empty()&&offset==0)||q.catalog_snapshot.len()==32)
 }
 impl Git{
     pub async fn open_registered_worktree(&self,ctx:&Context,q:&crate::pb::WorktreeOpenQuery,cancel:Cancel)->Result<Context>{
         if !q.trusted{return Err(failure(ErrorCode::TrustRequired,"打开关联工作树前须确认可信来源"));}
-        let list=self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone()},cancel.clone()).await?;
+        let list=self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone(),..Default::default()},cancel.clone()).await?;
         let entry=list.entries.iter().find(|e|e.path_key==q.path_key).ok_or_else(||failure(ErrorCode::StaleContext,"工作树登记已变化，请刷新"))?;
         if q.expected_branch.is_empty()!=q.expected_head_oid.is_empty()||(!q.expected_branch.is_empty()&&(entry.branch!=q.expected_branch||entry.head_oid!=q.expected_head_oid)){return Err(failure(ErrorCode::StaleContext,"所选分支的工作树绑定已变化，请重新复核"));}
         if entry.prunable||entry.locked||entry.bare{return Err(failure(ErrorCode::Unsupported,"工作树可能失效、已锁定或为裸库，不能直接切换"));}
@@ -102,20 +177,90 @@ impl Git{
         }
         Ok(candidate)
     }
-    pub async fn worktree_list(&self,ctx:&Context,q:&WorktreeListQuery,cancel:Cancel)->Result<WorktreeList>{
-        self.check_context(ctx,&q.tree_id,&cancel).await?;
+    async fn worktree_inventory_bytes(&self,ctx:&Context,tree_id:&str,cancel:&Cancel)->Result<Vec<u8>>{
+        self.check_context(ctx,tree_id,cancel).await?;
         let args=["worktree","list","--porcelain","-z"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
         let (code,raw)=self.run_child(self.command(Some(&ctx.cwd),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
         if code!=Some(0){return Err(failed());}
+        Ok(raw)
+    }
+    pub(super) async fn worktree_catalog(&self,ctx:&Context,tree_id:&str,cancel:&Cancel)->Result<WorktreeCatalog>{
+        let raw=Box::pin(self.worktree_inventory_bytes(ctx,tree_id,cancel)).await?;
+        let (mut entries,total,branches)=parse_worktrees_bounded(&raw,ctx.oid_len,&ctx.repo.root,MAX_RECORDS,true)?;
+        if entries.len()!=total as usize||branches.len()!=entries.len()||
+            entries.iter().any(|e|!catalog_absolute_key(&e.path_key)){return Err(failed());}
+        let snapshot=catalog_digest(self,ctx,&raw);
+        // New opt-in pages use a stable exact raw-key order, current registration
+        // first when actually identified. The legacy first-200 native order
+        // remains unchanged. No display string is used for sort or membership.
+        entries.sort_by(|a,b|b.current_path.cmp(&a.current_path).then_with(||a.path_key.cmp(&b.path_key)));
+        self.check_context(ctx,tree_id,cancel).await?;
+        let catalog=WorktreeCatalog{entries,branches,snapshot};
+        let mut current=catalog.entries.iter().filter(|e|e.current_path);
+        let stale=||failure(ErrorCode::StaleContext,"当前打开工作树登记或 HEAD 已变化；请重新打开");
+        let observed=current.next().ok_or_else(stale)?;
+        if current.next().is_some(){return Err(stale());}
+        if observed.bare&&ctx.repo.bare{return Err(failure(ErrorCode::Unsupported,"裸库登记未给出 HEAD 或引用证据；无法核验目录续页范围"));}
+        if !catalog.matches_opened(observed,ctx,&ctx.repo.object_format){return Err(stale());}
+        Ok(catalog)
+    }
+    pub async fn worktree_list(&self,ctx:&Context,q:&WorktreeListQuery,cancel:Cancel)->Result<WorktreeList>{
+        if !valid_catalog_request(q){return Err(invalid());}
+        if q.capture_catalog{
+            let first=Box::pin(self.worktree_catalog(ctx,&q.tree_id,&cancel)).await?;
+            if !q.catalog_snapshot.is_empty()&&!first.matches_snapshot(&q.catalog_snapshot){
+                return Err(failure(ErrorCode::StaleContext,"关联工作树目录已变化；请刷新"));
+            }
+            let page=first.page(&q.tree_id,q.page_offset)?;
+            let second=Box::pin(self.worktree_catalog(ctx,&q.tree_id,&cancel)).await?;
+            if first!=second{return Err(failure(ErrorCode::StaleContext,"关联工作树目录已变化；请刷新"));}
+            return Ok(page);
+        }
+        // Preserve the legacy query's single native invocation, native order,
+        // first-200 contents and exact default wire response.
+        let raw=Box::pin(self.worktree_inventory_bytes(ctx,&q.tree_id,&cancel)).await?;
         let (entries,total)=parse_worktrees(&raw,ctx.oid_len,&ctx.repo.root)?;
         self.check_context(ctx,&q.tree_id,&cancel).await?;
-        Ok(WorktreeList{tree_id:q.tree_id.clone(),entries,total,truncated:total>DISPLAY_MAX as u32})
+        Ok(WorktreeList{tree_id:q.tree_id.clone(),entries,total,truncated:total>DISPLAY_MAX as u32,..Default::default()})
     }
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn catalog_request_bounds_reject_unbound_and_overflowing_offsets(){
+        let mut q=WorktreeListQuery{tree_id:"tree".into(),..Default::default()};
+        assert!(valid_catalog_request(&q));
+        q.page_offset=200;assert!(!valid_catalog_request(&q));
+        q.capture_catalog=true;assert!(!valid_catalog_request(&q));
+        q.catalog_snapshot=vec![0;31];assert!(!valid_catalog_request(&q));
+        q.catalog_snapshot=vec![0;32];assert!(valid_catalog_request(&q));
+        for invalid_offset in [1,199,201,10_000,u32::MAX]{
+            q.page_offset=invalid_offset;assert!(!valid_catalog_request(&q));
+        }
+        q.page_offset=0;q.catalog_snapshot.clear();assert!(valid_catalog_request(&q));
+        q.capture_catalog=false;q.catalog_snapshot=vec![0;32];assert!(!valid_catalog_request(&q));
+        assert!(!catalog_absolute_key(b"relative/path"));
+        #[cfg(unix)]assert!(catalog_absolute_key(b"/fixture/\xff"));
+    }
+    #[test]
+    fn catalog_parser_retains_all_and_rejects_duplicate_beyond_legacy_page(){
+        // Structural parser fixture only; actual >200 registration proof
+        // belongs to the independent native and product IPC integration tests.
+        let oid="a".repeat(40);let mut raw=Vec::new();
+        for i in 0..DISPLAY_MAX+2{
+            raw.extend(format!("worktree /w/{i:04}\0HEAD {oid}\0detached\0\0").as_bytes());
+        }
+        let (first,total)=parse_worktrees(&raw,40,"/w/0000").unwrap();
+        let (all,complete,branches)=parse_worktrees_bounded(&raw,40,"/w/0000",MAX_RECORDS,true).unwrap();
+        assert_eq!(branches.len(),all.len());assert!(branches.values().all(|raw|raw.is_empty()));
+        assert_eq!(first.len(),DISPLAY_MAX);assert_eq!(complete,total);
+        assert_eq!(all.len(),DISPLAY_MAX+2);assert_eq!(all[..DISPLAY_MAX],first);
+        raw.extend(format!("worktree /w/0000\0HEAD {oid}\0detached\0\0").as_bytes());
+        assert!(parse_worktrees(&raw,40,"/w/0000").is_err());
+        assert!(parse_worktrees_bounded(&raw,40,"/w/0000",MAX_RECORDS,true).is_err());
+    }
     #[test]
     fn registered_worktree_records_are_not_display_path_guesses(){
         let oid="a".repeat(40);let root="/repo";

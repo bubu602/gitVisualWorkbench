@@ -67,7 +67,7 @@ impl Git{
         let config=Box::pin(self.draft_config(ctx,&c)).await?;
         let refs=Box::pin(self.protection_refs(&ctx.cwd,ctx.oid_len,&c)).await?;
         let tags=Box::pin(self.flow08_tags(ctx,&c)).await?;
-        let wq=WorktreeListQuery{tree_id:q.tree_id.clone()};let worktrees=Box::pin(self.worktree_list(ctx,&wq,c.clone())).await?;
+        let wq=WorktreeListQuery{tree_id:q.tree_id.clone(),..Default::default()};let worktrees=Box::pin(self.worktree_list(ctx,&wq,c.clone())).await?;
         if worktrees.truncated||worktrees.entries.iter().filter(|w|w.current_path).count()!=1{return Err(unsupported());}
         let current=worktrees.entries.iter().find(|w|w.current_path).ok_or_else(moved)?;
         if current.head_oid!=ctx.repo.head_oid||current.branch!=ctx.head_ref_raw||current.detached!=detached||current.bare||current.unborn{return Err(moved());}

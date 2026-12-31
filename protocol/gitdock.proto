@@ -976,14 +976,24 @@ message MergePreview {
 }
 // Local metadata only. Raw registered directory key is never opened or used
 // as a Git argument by this query; only known complete commit IDs may be opened.
-message WorktreeListQuery { string tree_id = 1; }
+// Opt-in catalog paging only. Legacy callers omit the extra fields and
+// retain the existing first-page semantics. Snapshot bytes bind observation,
+// not permission to open or modify any registered directory.
+message WorktreeListQuery {
+  string tree_id = 1; bool capture_catalog = 2; bytes catalog_snapshot = 3; uint32 page_offset = 4;
+}
 message WorktreeInfo {
   bytes path_key = 1; string display_path = 2; string head_oid = 3; string branch = 4;
   bool bare = 5; bool detached = 6; bool unborn = 7; bool locked = 8;
   string lock_reason = 9; bool prunable = 10; string prunable_reason = 11;
   bool current_path = 12;
 }
-message WorktreeList { string tree_id = 1; repeated WorktreeInfo entries = 2; uint32 total = 3; bool truncated = 4; }
+message WorktreeList {
+  string tree_id = 1; repeated WorktreeInfo entries = 2; uint32 total = 3; bool truncated = 4;
+  // Present only for opt-in complete bounded native observation; truncated
+  // then means that this page has a following page, not an unknown total.
+  bytes catalog_snapshot = 5; uint32 page_offset = 6;
+}
 // HEAD's recorded gitlinks only; not submodule checkout or remote state.
 message SubmoduleListQuery { string tree_id = 1; string oid = 2; }
 message SubmoduleRecord { bytes path_key = 1; string display_path = 2; string recorded_oid = 3; }
@@ -1735,7 +1745,13 @@ message MaintenanceIndexDiagnostic {
   repeated MaintenanceIndexLayer layers = 5; uint32 pack_count = 6;
 }
 // GD-013: fixed metadata only; linked registration requires explicit trust.
-message RepositoryStructureQuery { string tree_id = 1; bool include_worktrees = 2; bytes selected_path_key = 3; bool trust_selected = 4; bool capture_probe_receipt = 5; }
+message RepositoryStructureQuery {
+  string tree_id = 1; bool include_worktrees = 2; bytes selected_path_key = 3;
+  bool trust_selected = 4; bool capture_probe_receipt = 5;
+  // Opt-in complete catalog observation. A selected key additionally requires
+  // its exact previously observed snapshot AND separate trust_selected.
+  bool capture_associated_catalog = 6; bytes associated_catalog_snapshot = 7;
+}
 message RepositoryStructure { string tree_id = 1; string observed_tree_id = 2; string root = 3; string git_dir = 4; string common_dir = 5; string index_path = 6; string object_dir = 7; string object_format = 8; string ref_storage = 9; bool bare = 10; bool linked = 11; bytes selected_path_key = 12; WorktreeList associated = 13; RepositoryStructureProbeReceipt probe_receipt = 14; }
 // Opt-in observations of the same eight fixed field probes in the existing
 // two verification passes. No paths, stderr, arbitrary argv, or session log.

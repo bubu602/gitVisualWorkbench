@@ -127,8 +127,30 @@ impl Git{
         if q.selected_path_key.len()>8192||(!q.selected_path_key.is_empty()&&(!q.trust_selected||!q.include_worktrees)){
             return Err(invalid());
         }
-        let registrations=if q.include_worktrees{
-            match Box::pin(self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone()},cancel.clone())).await{
+        // A new catalog snapshot is observation only. A selected later-page
+        // key still requires the original explicit trust plus the exact
+        // previous snapshot, never just a caller-supplied path or offset.
+        if (q.capture_associated_catalog&&!q.include_worktrees)
+            ||(!q.capture_associated_catalog&&!q.associated_catalog_snapshot.is_empty())
+            ||(q.capture_associated_catalog&&
+                ((!q.selected_path_key.is_empty()&&q.associated_catalog_snapshot.len()!=32)
+                    ||(q.selected_path_key.is_empty()&&!q.associated_catalog_snapshot.is_empty()))){
+            return Err(invalid());
+        }
+        let mut catalog=None;
+        let registrations=if q.include_worktrees&&q.capture_associated_catalog{
+            match Box::pin(self.worktree_catalog(ctx,&q.tree_id,&cancel)).await{
+                Ok(v)=>{
+                    if !q.associated_catalog_snapshot.is_empty()&&!v.matches_snapshot(&q.associated_catalog_snapshot){
+                        return Err(stale_structure());
+                    }
+                    let page=v.page(&q.tree_id,0)?;catalog=Some(v);Some(page)
+                }
+                Err(e) if q.selected_path_key.is_empty()&&e.code!=ErrorCode::Canceled as i32&&e.code!=ErrorCode::StaleContext as i32=>None,
+                Err(e)=>return Err(e),
+            }
+        }else if q.include_worktrees{
+            match Box::pin(self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone(),..Default::default()},cancel.clone())).await{
                 Ok(v)=>Some(v),
                 Err(e) if q.selected_path_key.is_empty()&&e.code!=ErrorCode::Canceled as i32&&e.code!=ErrorCode::StaleContext as i32=>None,
                 Err(e)=>return Err(e),
@@ -136,13 +158,19 @@ impl Git{
         }else{None};
         let selected=if q.selected_path_key.is_empty(){None}else{
             let list=registrations.as_ref().ok_or_else(stale_structure)?;
-            let observed=list.entries.iter().find(|e|e.path_key==q.selected_path_key&&!e.prunable).ok_or_else(stale_structure)?;
+            let entries=catalog.as_ref().map_or(list.entries.as_slice(),|v|v.entries.as_slice());
+            let observed=entries.iter().find(|e|e.path_key==q.selected_path_key&&!e.prunable).ok_or_else(stale_structure)?;
+            if catalog.is_some()&&observed.bare{return Err(failure(ErrorCode::Unsupported,"裸库登记未给出 HEAD 或引用证据；无法核验所选目录"));}
             let path=std::str::from_utf8(&observed.path_key).map_err(|_|unsupported())?;
+            if q.capture_associated_catalog&&!Path::new(path).is_absolute(){return Err(stale_structure());}
             let actual=Path::new(path).canonicalize().map_err(|_|stale_structure())?;
             // Explicit independent trust, verified registration membership, then
             // actual Git root/common readback. Never persist the selected context.
             let linked=Box::pin(self.open(path,true,cancel.clone())).await?;
             if linked.repo.common_dir!=ctx.repo.common_dir||path_string(&actual)?!=linked.repo.root{return Err(stale_structure());}
+            if let Some(catalog)=&catalog{
+                if !catalog.matches_opened(observed,&linked,&ctx.repo.object_format){return Err(stale_structure());}
+            }
             Some(linked)
         };
         let target=selected.as_ref().unwrap_or(ctx);
@@ -153,8 +181,13 @@ impl Git{
         // mean Unknown, not identical literal evidence.
         if result!=Box::pin(self.observed_structure(target,&cancel,Pass::Recheck,&mut observations)).await?{return Err(stale_structure());}
         Box::pin(self.check_context(ctx,&q.tree_id,&cancel)).await?;
-        if let Some(first)=&registrations{
-            let second:WorktreeList=Box::pin(self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone()},cancel.clone())).await?;
+        if let Some(first)=&catalog{
+            // Compare the complete validated catalog, including native bytes
+            // beyond the visible first page, before publishing either view.
+            let second=Box::pin(self.worktree_catalog(ctx,&q.tree_id,&cancel)).await?;
+            if first!=&second{return Err(stale_structure());}
+        }else if let Some(first)=&registrations{
+            let second:WorktreeList=Box::pin(self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone(),..Default::default()},cancel.clone())).await?;
             if first!=&second{return Err(stale_structure());}
         }
         result.tree_id=q.tree_id.clone();result.selected_path_key=q.selected_path_key.clone();result.associated=registrations;
@@ -242,7 +275,7 @@ mod tests{
         let ctx=g.open(main.to_str().unwrap(),true,c.clone()).await.unwrap();
         let bytes=fs::read(main.join(".git/index")).unwrap();
         let before=ctx.repo.clone();
-        let mut q=RepositoryStructureQuery{tree_id:ctx.repo.tree_id.clone(),include_worktrees:true,selected_path_key:Vec::new(),trust_selected:false,capture_probe_receipt:false};
+        let mut q=RepositoryStructureQuery{tree_id:ctx.repo.tree_id.clone(),include_worktrees:true,selected_path_key:Vec::new(),trust_selected:false,capture_probe_receipt:false,..Default::default()};
         let a=g.repository_structure(&ctx,&q,c.clone()).await.unwrap();
         assert!(!a.linked&&!a.bare&&!a.index_path.is_empty()&&!a.object_dir.is_empty());
         let rows=a.associated.as_ref().unwrap();assert_eq!(rows.total,2);
