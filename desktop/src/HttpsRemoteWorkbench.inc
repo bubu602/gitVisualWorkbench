@@ -1,8 +1,10 @@
 // GD172 selected direct HTTPS configuration/catalog only. No certificate verification, credentials, network, or parent-session claim.
 void MainWindow::buildHttpsRemoteWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("HTTPS 远程助手"),QStringLiteral("remote-https · direct configuration / read only"));httpsRemotePage_=f.page;f.page->setObjectName("httpsRemoteWorkbench");
-    f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);
-    for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,6,6,6);pane->setSpacing(4);}
+    // Reserve the full native status/capability text at compact heights.
+    // Reclaim local vertical layout padding, never reduce the text or row minimum.
+    f.outer->setContentsMargins(8,6,8,6);f.outer->setSpacing(3);
+    for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,4,6,4);pane->setSpacing(3);}
     f.resultActions->setSpacing(4);f.actions->setSpacing(4);
     f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({440,460});
     f.page->setStyleSheet(QStringLiteral(

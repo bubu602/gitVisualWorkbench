@@ -107,7 +107,7 @@ class W62W65GateTest(unittest.TestCase):
         # Shell wiring regression only. Never substitute synthetic output
         # for actual executed Qt rows on a hosted candidate.
         root=Path(__file__).resolve().parents[1]/"tools"
-        for lane in ("w62_w65","w66_w67","w68_w69","w70","w71","w72","w73","w74","w75"):
+        for lane in ("w62_w65","w66_w67","w68_w69","w70","w71","w72","w73","w74","w75","w76"):
             source=(root/f"pinned_qt_workbench_{lane}.sh").read_text()
             self.assertEqual(source.count('codes=("${PIPESTATUS[@]}")'),1,lane)
             self.assertEqual(source.count('row_rc="${codes[0]}"'),1,lane)

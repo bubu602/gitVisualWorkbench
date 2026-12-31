@@ -72,7 +72,7 @@ export GITDOCK_COMMON_SOURCE_CAPTURE="$out/visual" GITDOCK_SOURCE_CAPTURE_UNIQUE
 export QT_QPA_PLATFORM=offscreen HOME="$work/home" XDG_CACHE_HOME="$work/cache" XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config"
 set +e
 rc=0
-for row in 'pinnedFlow06DraftBackupAndExternalScope:sha1-skip' 'pinnedFlow06DraftBackupAndExternalScope:sha256-skip' 'pinnedFlow06DraftBackupAndExternalScope:sha1-abort' 'pinnedFlow06DraftBackupAndExternalScope:sha256-abort' 'pinnedFlow06DraftBackupAndExternalScope:sha1-occupied' 'pinnedFlow06DraftBackupAndExternalScope:sha256-occupied' 'ordinaryRebasePrivateActionActualDialog:sha1-skip' 'ordinaryRebasePrivateActionActualDialog:sha256-skip'; do
+for row in 'pinnedFlow06DraftBackupAndExternalScope:sha1-skip' 'pinnedFlow06DraftBackupAndExternalScope:sha256-skip' 'pinnedFlow06DraftBackupAndExternalScope:sha1-abort' 'pinnedFlow06DraftBackupAndExternalScope:sha256-abort' 'pinnedFlow06DraftBackupAndExternalScope:sha1-occupied' 'pinnedFlow06DraftBackupAndExternalScope:sha256-occupied' 'pinnedFlow06DraftBackupAndExternalScope:sha1-cancel' 'pinnedFlow06DraftBackupAndExternalScope:sha256-cancel' 'ordinaryRebasePrivateActionActualDialog:sha1-skip' 'ordinaryRebasePrivateActionActualDialog:sha256-skip'; do
   printf '\n=== actual pinned Qt row %s ===\n' "$row" | tee -a "$out/qt-flow06.log"
   QTEST_FUNCTION_TIMEOUT=480000 timeout 490 "$work/workspace_flow_test" "$row" -o -,txt 2>&1 | tee -a "$out/qt-flow06.log"
   row_rc=${PIPESTATUS[0]}
@@ -83,7 +83,7 @@ set -e
 # A skip or a zero-test false green is not a valid pinned source check.
 if (( rc == 0 )); then
   for format in sha1 sha256; do
-    for operation in skip abort occupied; do
+    for operation in skip abort occupied cancel; do
       row="pinnedFlow06DraftBackupAndExternalScope($format-$operation)"
       if ! grep -F "PASS   : WorkspaceFlowTest::$row" "$out/qt-flow06.log" >/dev/null; then rc=1; fi
       for name in GD-203-actual-paused-first-with-draft GD-208-actual-draft-backup-review GD-231-actual-draft-backup-task; do
@@ -92,6 +92,7 @@ if (( rc == 0 )); then
     done
     if ! test -s "$out/visual/GD-203-actual-next-after-external-skip--pinnedFlow06DraftBackupAndExternalScope--$format-skip.png"; then rc=1; fi
     if ! test -s "$out/visual/GD-208-actual-external-abort-with-verified-backup--pinnedFlow06DraftBackupAndExternalScope--$format-abort.png"; then rc=1; fi
+    if ! test -s "$out/visual/GD-208-actual-retained-backup-cancel--pinnedFlow06DraftBackupAndExternalScope--$format-cancel.png"; then rc=1; fi
     # Separate actual private one-step skip review. Not the source multi-step skip.
     if ! grep -F "PASS   : WorkspaceFlowTest::ordinaryRebasePrivateActionActualDialog($format-skip)" "$out/qt-flow06.log" >/dev/null; then rc=1; fi
     if ! test -s "$out/visual/GD-207-private-skip-review--ordinaryRebasePrivateActionActualDialog--$format-skip.png"; then rc=1; fi

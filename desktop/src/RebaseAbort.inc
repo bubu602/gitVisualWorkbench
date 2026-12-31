@@ -35,7 +35,20 @@ void MainWindow::showRebaseAbortReceipt(const gitdock::v1::RebaseAbortCaptureQue
 void MainWindow::showRebaseAbortReview(const gitdock::v1::RebaseAbortReviewQuery &q,const gitdock::v1::RebaseAbortReview &v){
     const auto &p=rebaseAbortReceipt_;const bool done=v.status()=="aborted_observed";
     if(!v.has_query()||v.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||p.receipt_id()!=q.receipt_id()||v.original_branch()!=p.original_branch()||v.original_oid()!=p.original_oid()||(!done&&v.status()!="not_aborted")||v.native_abort_verified()!=done||v.all_refs_unchanged()!=done||v.index_matches_original()!=done||v.tracked_worktree_matches_original()!=done||v.pre_untracked_retained()!=done||v.no_autostash_verified()!=done||(v.draft_backup_created()?(v.draft_backup_digest().size()!=32):!v.draft_backup_digest().empty())||v.write_allowed()||(done?(v.observed_restored_oid()!=p.original_oid()):(!v.observed_restored_oid().empty()||v.remaining_untracked_paths_size()!=0))){offline(tr("无法验证中止终态；不会报告成功"));return;}
-    if(!done){QMessageBox pending(QMessageBox::Information,tr("尚未证实中止"),tr("当前序列仍在活动，或实际尖端不等于原提交。没有中止成功结论。无写入。"),QMessageBox::Close,this);pending.setObjectName("rebaseAbortNotYet");pending.setTextFormat(Qt::PlainText);pending.exec();return;}
+    if(!done){
+        // This observation is not a terminal abort receipt. The typed native
+        // reader can independently reread the saved archive AND receipt even
+        // while the actual sequence is still active. Never infer source
+        // restoration, future durability, or permission to execute abort.
+        const QString digest=QString::fromLatin1(QByteArray(v.draft_backup_digest().data(),qsizetype(v.draft_backup_digest().size())).toHex());
+        const QString backup=v.draft_backup_created()
+            ?tr("本次已重新核验保留的备份及回执。备份 SHA-256：\n%1").arg(digest)
+            :tr("本次没有已核验的备份；旧记录不能作为成功证明。");
+        QMessageBox pending(QMessageBox::Information,tr("尚未证实中止"),tr("原分支：%1\n原尖端：%2\n当前序列仍在活动，或实际尖端不等于原提交。没有中止成功结论。无写入。\n%3\n放弃计划只关闭核对，不执行中止、不删除备份。").arg(qs(v.original_branch()),qs(v.original_oid()),backup),QMessageBox::Close,this);
+        pending.setObjectName("rebaseAbortNotYet");pending.setTextFormat(Qt::PlainText);
+        auto *cancel=pending.button(QMessageBox::Close);cancel->setText(tr("放弃中止计划，保留现场"));cancel->setObjectName("rebaseAbortKeepSource");pending.setDefaultButton(qobject_cast<QPushButton*>(cancel));
+        pending.exec();return;
+    }
     const auto gen=generation_;
     QDialog result(this);result.setObjectName("rebaseAbortResultDialog");result.resize(850,460);result.setWindowTitle(tr("实际外部中止 · 已核对"));auto *l=column(&result,16);
     l->addWidget(label(tr("实际外部中止 · 原始位置已核对"),"title"));

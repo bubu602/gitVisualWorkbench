@@ -158,9 +158,12 @@ for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("n
     SCOPED_FIXTURES[f"GD-170-masked-policy-{_variant}--legacyHttpPushWorkbenchActualSelectedPolicyAndPassiveAudit--sha1.png"]=(_scope,"legacy_http_push_masked_policy_page",_size)
     SCOPED_FIXTURES[f"GD-169-masked-policy-{_variant}--legacyHttpFetchWorkbenchActualSelectedPolicyAndFetchRoute--sha1.png"]=(_scope,"legacy_http_fetch_masked_policy_page",_size)
     SCOPED_FIXTURES[f"GD-172-masked-policy-{_variant}--httpsRemoteWorkbenchActualSelectedPolicyAndRefsRoute--sha1.png"]=(_scope,"https_remote_masked_policy_page",_size)
+    SCOPED_FIXTURES[f"GD-174-masked-policy-{_variant}--ftpsRemoteWorkbenchActualSelectedPolicyAndConfigRoute--sha1.png"]=(_scope,"ftps_remote_masked_policy_page",_size)
     SCOPED_FIXTURES[f"GD-087-stable-equivalent-{_variant}--patchStableWorkbenchActualEquivalentAndLateScope--sha1.png"]=(_scope,"stable_patch_equivalence_page",_size)
     SCOPED_FIXTURES[f"GD-083-fixed-mapped-{_variant}--mailmapWorkbenchActualFixedIdentityAndLateScope--sha1.png"]=(_scope,"mailmap_fixed_mapped_page",_size)
+    SCOPED_FIXTURES[f"GD-052-registered-selected-{_variant}--registeredWorktreeWorkbenchActualSelectedAndLateScope--sha1.png"]=(_scope,"registered_worktree_selected_page",_size)
     SCOPED_FIXTURES[f"GD-094-normalized-retained-comments-{_variant}--stripspaceWorkbenchActualRuleInputCancellation--sha1.png"]=(_scope,"stripspace_normalized_retained_comments_page",_size)
+    SCOPED_FIXTURES[f"GD-093-selected-trailers-{_variant}--trailerWorkbenchActualLateFileSelection--sha1.png"]=(_scope,"trailer_selected_ordered_page",_size)
 # GD080 actual immutable commit envelope metadata; no cryptographic verification.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-080-unverified-metadata-{_variant}--commitSignatureWorkbenchActualMetadataAndLateScope--sha1.png"]=(_scope,"commit_signature_unverified_page",_size)
