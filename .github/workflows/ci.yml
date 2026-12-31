@@ -147,6 +147,8 @@ jobs:
           test "$(git rev-parse --show-object-format)" = "${{ steps.object_format.outputs.format }}" || { echo "Checkout object format mismatch"; exit 1; }
           actual="$(git rev-parse HEAD)"
           test "$actual" = "$EXPECTED_COMMIT" || { echo "Checkout differs from event commit; refusing to test the wrong revision"; exit 1; }
+      - name: Preflight ordinary C++ definition signatures (syntactic check only)
+        run: python tools/workspace_signature_audit.py --self-test .
       - name: Native reference transaction primitives (independent diagnostic only)
         id: native_ref_probe
         if: github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')
@@ -1069,6 +1071,8 @@ jobs:
           test "$(git --no-replace-objects rev-parse --verify HEAD)" = "$EXPECTED_COMMIT"
           test -z "$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)"
           test -z "$(git ls-files --others --ignored --exclude-standard)"
+      - name: Preflight ordinary C++ definition signatures (syntactic check only)
+        run: python tools/workspace_signature_audit.py --self-test .
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: "1.101.0"
@@ -1405,7 +1409,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Independent W79 build and six bounded actual rows; preserve older lane ceilings.
     name: pinned source (W79 Linux)
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       PINNED_QT_FIXTURE_PLATFORM: ubuntu-24.04
@@ -1457,6 +1461,8 @@ jobs:
           test "$(git --no-replace-objects rev-parse --verify HEAD)" = "$EXPECTED_COMMIT"
           test -z "$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)"
           test -z "$(git ls-files --others --ignored --exclude-standard)"
+      - name: Preflight ordinary C++ definition signatures (syntactic check only)
+        run: python tools/workspace_signature_audit.py --self-test .
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: "1.101.0"
@@ -1527,6 +1533,31 @@ jobs:
             acceptance/pinned-qt-workbench-w79/manifest.json
             acceptance/pinned-qt-workbench-w79/qt-workbench-w79.log
             ${{ steps.pinned_qt_workbench_w79.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w79/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate W80 evidence parser (synthetic tests only)
+        id: w80_parser
+        if: ${{ !cancelled() && steps.w79_core_pin.outcome == 'success' && steps.w79_test_build.outcome == 'success' }}
+        run: PYTHONPATH=tests python -m unittest test_pinned_qt_w80_gate
+      - name: Isolated build-pinned native Qt W80 source fixtures
+        id: pinned_qt_workbench_w80
+        if: ${{ !cancelled() && steps.w79_core_pin.outcome == 'success' && steps.w79_test_build.outcome == 'success' && steps.w80_parser.outcome == 'success' }}
+        timeout-minutes: 24
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w79_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w79_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w79_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_workbench_w80.sh
+      - name: Upload pinned Qt W80 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_workbench_w80.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-workbench-w80-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-workbench-w80/manifest.json
+            acceptance/pinned-qt-workbench-w80/qt-workbench-w80.log
+            ${{ steps.pinned_qt_workbench_w80.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w80/visual/' || '' }}
           if-no-files-found: error
           retention-days: 30
   installed-preview:

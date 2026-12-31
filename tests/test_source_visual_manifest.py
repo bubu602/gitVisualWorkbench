@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import source_visual_manifest as v
 import v3_release_gate as g
+import workspace_signature_audit as signature_audit
 
 
 def png(width=480, height=260):
@@ -20,6 +21,17 @@ def png(width=480, height=260):
 
 
 class SourceVisualManifestTest(unittest.TestCase):
+    def test_fixture_and_mainwindow_ordinary_definition_signatures(self):
+        # Bounded lexical preflight only; native compilation remains mandatory.
+        signature_audit.self_test()
+        workspace, mainwindow = signature_audit.audit(g.ROOT)
+        self.assertGreaterEqual(len(workspace), 500)
+        self.assertGreaterEqual(len(mainwindow), 900)
+        for helper in ("gd091Input", "gd091Message", "gd091Patch"):
+            self.assertEqual(sum(d.signature[0] == helper for d in workspace), 1)
+        self.assertEqual(signature_audit.duplicate_signatures(workspace), [])
+        self.assertEqual(signature_audit.duplicate_signatures(mainwindow), [])
+
     def test_bind_real_id_but_never_promote_structural_unit_fixture(self):
         with tempfile.TemporaryDirectory() as name:
             d = Path(name)
@@ -617,6 +629,20 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-094-normalized-retained-comments-full-workbench--stripspaceWorkbenchActualRuleInputCancellation--sha256.png","workbench_wide","stripspace_normalized_retained_comments_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_stable_selected_patch_pair_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-087-selected-file-equivalent-{variant}--patchFileCompareWorkbenchActualEquivalentPair--sha1.png",kind,"stable_selected_patch_pair_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-087"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","script_locale_source_fallback_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-087-selected-file-equivalent-full-workbench--patchFileCompareWorkbenchActualEquivalentPair--sha256.png","workbench_wide","stable_selected_patch_pair_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_patch_stable_equivalence_workbench_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
@@ -699,6 +725,20 @@ class SourceVisualManifestTest(unittest.TestCase):
                     with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                     q.write_text(json.dumps(data))
             self.scope_fixture(d,"GD-130-selected-library-full-workbench--midxVerifyWorkbenchActualLibrarySwitchAndLateScope--sha256.png","workbench_wide","midx_selected_library_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_archive_stored_local_source_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-121-stored-local-source-{variant}--archiveSourceWorkbenchActualStoredAndLateScope--sha1.png",kind,"archive_stored_local_source_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-121"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","script_locale_source_fallback_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-121-stored-local-source-full-workbench--archiveSourceWorkbenchActualStoredAndLateScope--sha256.png","workbench_wide","archive_stored_local_source_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
     def test_commit_signature_unverified_workbench_scope(self):
@@ -797,6 +837,20 @@ class SourceVisualManifestTest(unittest.TestCase):
                     with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                     q.write_text(json.dumps(data))
             self.scope_fixture(d,"GD-193--checkoutStateWorkbenchActualCurrentOnly--sha1.png","workbench_wide","checkout_current_state_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_live_ignore_fresh_selected_path_exact_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,scope,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-033-selected-b-{variant}--liveIgnoreWorkbenchActualLatePathSelection--sha1.png",scope,"live_ignore_selected_current_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");coverage=out["source_capture_scope_coverage"];self.assertEqual(coverage["workbench_both_viewports"]["captured_page_ids"],["GD-033"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","lfs_pointer_selected_fresh_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-033-selected-a-full-workbench--liveIgnoreWorkbenchActualLatePathSelection--sha1.png","workbench_wide","live_ignore_selected_current_page",(1600,900),(1600,900))
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
     def test_lfs_pointer_fresh_selected_object_exact_workbench_scope(self):

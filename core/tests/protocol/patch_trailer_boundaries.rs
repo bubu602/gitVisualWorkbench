@@ -66,3 +66,25 @@ fn patch_trailer_gd093_native_body_colons_empty_and_duplicate_fields_both_format
         c.close_cleanly();assert_unchanged(&before,p);
     }
 }
+
+#[test]
+fn patch_gd087_selected_file_pair_native_stable_equivalence_both_formats(){
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let p=d.path();std::fs::write(p.join("focus.txt"),b"base\n").unwrap();git(p,&["add","--","focus.txt"]);git(p,&["commit","-qm","base"]);
+        let base=oid(p);std::fs::write(p.join("focus.txt"),b"native selected equivalent patch\n").unwrap();git(p,&["add","--","focus.txt"]);git(p,&["commit","-qm","first source"]);
+        let left=oid(p);let tree=String::from_utf8(git(p,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
+        let right=String::from_utf8(git(p,&["commit-tree",&tree,"-p",&base,"-m","second distinct source"])).unwrap().trim().to_owned();assert_ne!(left,right);
+        git(p,&["update-ref","refs/heads/selected-patch-right",&right]);
+        let a=git(p,&["format-patch","--stdout","--no-signature","--no-color","-1",&left]);let b=git(p,&["format-patch","--stdout","--no-signature","--no-color","-1",&right]);assert_ne!(a,b);
+        let selected=TempDir::new().unwrap();let files=[selected.path().join("left.patch"),selected.path().join("right.patch")];std::fs::write(&files[0],&a).unwrap();std::fs::write(&files[1],&b).unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);let mut stable=Vec::new();
+        for (file,expected,source) in [(files[0].as_path(),a.as_slice(),left.as_str()),(files[1].as_path(),b.as_slice(),right.as_str())]{
+            let actual=std::fs::read(file).unwrap();assert_eq!(actual,expected);let native=native_stdin(p,&["patch-id","--stable"],&actual);assert!(native.status.success());
+            let line=String::from_utf8(native.stdout.clone()).unwrap();let fields=line.trim_end().split(' ').collect::<Vec<_>>();assert_eq!(fields.len(),2);assert_eq!(fields[1],source);stable.push(fields[0].to_owned());
+            let Reply::PatchInput(v)=c.call(Action::PatchInput(PatchInputQuery{tree_id:repo.tree_id.clone(),mode:Mode::PatchIdInput as i32,input:actual,..Default::default()}))else{panic!("selected native patch input")};
+            assert_eq!(v.status,"ready");assert_eq!(v.preview_text.as_bytes(),native.stdout);assert_eq!(v.input_digest,format!("{:x}",Sha256::digest(expected)));assert!(!v.applicable&&v.rows.is_empty()&&v.files.is_empty()&&v.ephemeral_tree_oid.is_empty());
+            assert_eq!(std::fs::read(file).unwrap(),expected);assert_unchanged(&before,p);
+        }
+        assert_eq!(stable[0],stable[1]);c.close_cleanly();assert_unchanged(&before,p);
+    }
+}
