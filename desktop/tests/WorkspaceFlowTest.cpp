@@ -245,7 +245,16 @@ class WorkspaceFlowTest final : public QObject {
         if(rows->currentRow()!=3||!rows->item(3,1)->isSelected()||!full(rows->viewport()))return QStringLiteral("GD013 selected index row absent");
         for(int col=0;col<3;++col){
             const auto *cell=rows->item(3,col);const auto rect=rows->visualItemRect(cell),area=rect.adjusted(8,4,-8,-4);
-            if(!area.isValid()||!QRegion(rect).subtracted(rows->viewport()->visibleRegion()).isEmpty())return QStringLiteral("GD013 selected row clipped %1").arg(col);
+            const auto visible=rows->viewport()->visibleRegion();const auto missing=QRegion(rect).subtracted(visible);
+            if(!area.isValid()||!missing.isEmpty()){
+                auto box=[](const QRect &r){return QStringLiteral("%1,%2 %3x%4").arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height());};
+                auto *bar=rows->verticalScrollBar();
+                return QStringLiteral("GD013 selected row clipped %1 @%2x%3 rect=%4 area=%5 valid=%6 viewport=%7 visible=%8 missing=%9 rowHeight=%10 rowY=%11 scroll=%12[%13,%14] step=%15 cols=%16/%17/%18")
+                    .arg(col).arg(size.width()).arg(size.height()).arg(box(rect)).arg(box(area)).arg(area.isValid())
+                    .arg(box(rows->viewport()->rect())).arg(box(visible.boundingRect())).arg(box(missing.boundingRect()))
+                    .arg(rows->rowHeight(3)).arg(rows->rowViewportPosition(3)).arg(bar->value()).arg(bar->minimum()).arg(bar->maximum())
+                    .arg(bar->pageStep()).arg(rows->columnWidth(0)).arg(rows->columnWidth(1)).arg(rows->columnWidth(2));
+            }
             QTextLayout layout(cell->text(),rows->font());QTextOption option;option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);layout.setTextOption(option);layout.beginLayout();int covered=0,lines=0;bool fits=true;
             while(true){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(area.width());fits&=line.textStart()==covered&&line.naturalTextWidth()<=area.width()+0.01;covered+=line.textLength();++lines;}
             layout.endLayout();if(!fits||covered!=cell->text().size()||lines*rows->fontMetrics().lineSpacing()>area.height())return QStringLiteral("GD013 actual wrapped index path clipped %1 area=%2x%3 lines=%4").arg(col).arg(area.width()).arg(area.height()).arg(lines);
@@ -5246,10 +5255,32 @@ private slots:
         filter->clear();for(int i=0;i<rows->rowCount();++i)QVERIFY(!rows->isRowHidden(i));QCOMPARE(w.id_,afterA+1);
         rows->setCurrentCell(3,1,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);QVERIFY(copy->isEnabled());copy->click();QCOMPARE(QApplication::clipboard()->text(),rows->item(3,1)->text());
         auto *queryScroll=w.structurePanel_->findChild<QScrollArea*>("repositoryStructureQueryScroll");auto *sidebar=w.findChild<QScrollArea*>("sidebarScroll");QVERIFY(queryScroll&&sidebar);
-        for(const QSize size:{QSize(1600,900),QSize(1100,650)}){w.resize(size);QTRY_COMPARE_WITH_TIMEOUT(w.size(),size,5000);sidebar->ensureWidgetVisible(w.repoOverview_,0,6);queryScroll->ensureWidgetVisible(viewButton(),0,0);rows->scrollToItem(rows->item(3,1),QAbstractItemView::PositionAtCenter);
+        const auto settledId=w.id_,settledEpoch=w.structureEpoch_;
+        // Normal product selection and geometry reflow must reveal the exact
+        // selected result row. No fixture scrollToItem on the result viewport.
+        for(const QSize size:{QSize(1600,900),QSize(1100,650)}){w.resize(size);QTRY_COMPARE_WITH_TIMEOUT(w.size(),size,5000);sidebar->ensureWidgetVisible(w.repoOverview_,0,6);queryScroll->ensureWidgetVisible(viewButton(),0,0);
             QTRY_VERIFY2_WITH_TIMEOUT(repositoryStructureCaptureIssue(&w,size).isEmpty(),qPrintable(repositoryStructureCaptureIssue(&w,size)),6000);
+            QCOMPARE(w.id_,settledId);QCOMPARE(w.structureEpoch_,settledEpoch);
             if(format=="sha1")QVERIFY(captureCommonFixture(&w,size.width()==1600?"GD-013-selected-linked-full-workbench":"GD-013-selected-linked-narrow-workbench",size.width()==1600?CaptureSurface::RepositoryStructureWorkbenchWide:CaptureSurface::RepositoryStructureWorkbenchNarrow));
         }
+        // A settled resize/selection may reveal once; manual browsing does
+        // not trap the user at the selected index. A subsequent actual result
+        // row selection reveals normally without a new repository query.
+        QTest::qWait(50);auto *resultScroll=rows->verticalScrollBar();
+        if(resultScroll->maximum()>resultScroll->minimum()){
+            // Queue a normal result-row reveal, then choose an actual
+            // scrollbar action before its event turn. Internal layout/range
+            // signals must not resurrect the now-cancelled reveal intent.
+            rows->setCurrentCell(0,1,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+            rows->setCurrentCell(3,1,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+            resultScroll->triggerAction(QAbstractSlider::SliderToMinimum);
+            const int manualOffset=resultScroll->value();QCOMPARE(manualOffset,resultScroll->minimum());QTest::qWait(50);
+            QCOMPARE(resultScroll->value(),manualOffset);QCOMPARE(rows->currentRow(),3);QVERIFY(copy->isEnabled());
+        }
+        rows->setCurrentCell(0,1,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+        rows->setCurrentCell(3,1,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+        QTRY_VERIFY2_WITH_TIMEOUT(repositoryStructureCaptureIssue(&w,QSize(1100,650)).isEmpty(),qPrintable(repositoryStructureCaptureIssue(&w,QSize(1100,650))),6000);
+        QCOMPARE(w.id_,settledId);QCOMPARE(w.structureEpoch_,settledEpoch);
         // Retire the genuine current receipt while its modal event loop is
         // live. Its table must be cleared and the dialog closed synchronously
         // before any previously visible row can survive the selection change.

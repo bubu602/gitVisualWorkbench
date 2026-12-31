@@ -42,6 +42,7 @@
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QItemSelectionModel>
+#include <QPersistentModelIndex>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -361,12 +362,44 @@ public:
 // Measure the real table viewport after splitter/style/scrollbar layout, not
 // a fixed 170+130 pixel allocation that leaves the location column near zero.
 class StructureTableSizing final : public QObject {
-    QTableWidget *table_;bool pending_=false,dirty_=true;
-    void schedule(bool dirty=false){
-        dirty_=dirty_||dirty;if(pending_)return;pending_=true;
+    QTableWidget *table_;std::function<bool()> current_;
+    bool pending_=false,dirty_=true,wantReveal_=false,revealPending_=false,revealing_=false;
+    quint64 revealRevision_=0;int revealAttempts_=0;
+    QPersistentModelIndex selectedValue() const{
+        const int row=table_->currentRow();
+        auto *cell=row>=0?table_->item(row,1):nullptr;
+        if(!cell||table_->isRowHidden(row)||!cell->isSelected()||table_->selectedItems().isEmpty())return {};
+        return QPersistentModelIndex(table_->model()->index(row,1));
+    }
+    void cancelReveal(){wantReveal_=false;++revealRevision_;}
+    void schedule(bool dirty=false,bool newIntent=false){
+        dirty_=dirty_||dirty;
+        // Only an actual selection or outer table geometry/style event
+        // creates reveal intent. Layout-internal section/range/viewport
+        // changes can carry that intent, never recreate it after user scroll.
+        if(newIntent){wantReveal_=true;++revealRevision_;revealAttempts_=0;}
+        if(pending_)return;pending_=true;
         QTimer::singleShot(0,this,[this]{pending_=false;resize();});
     }
+    void reveal(const QPersistentModelIndex &chosen,quint64 revision){
+        if(!wantReveal_||revision!=revealRevision_||!current_()||!table_->isVisible()||!table_->isEnabled()||
+           !chosen.isValid()||chosen!=selectedValue())return;
+        auto *cell=table_->item(chosen.row(),chosen.column());
+        auto *viewport=table_->viewport();if(!cell||viewport->height()<=0)return;
+        const QScopedValueRollback<bool> programmatic(revealing_,true);
+        const int height=table_->rowHeight(chosen.row());
+        table_->scrollToItem(cell,height>viewport->height()?QAbstractItemView::PositionAtTop:QAbstractItemView::EnsureVisible);
+        // EnsureVisible may have used the pre-reflow item position. Correct
+        // only the actual residual vertical clipping after layout, and only
+        // when a complete row fits in the unchanged per-pixel viewport.
+        const auto rect=table_->visualItemRect(cell),bounds=viewport->rect();
+        if(!rect.isValid()||rect.height()>bounds.height()||table_->verticalScrollMode()!=QAbstractItemView::ScrollPerPixel||
+           revision!=revealRevision_||!current_()||chosen!=selectedValue())return;
+        const int delta=rect.top()<bounds.top()?rect.top()-bounds.top():rect.bottom()>bounds.bottom()?rect.bottom()-bounds.bottom():0;
+        if(delta){auto *bar=table_->verticalScrollBar();bar->setValue(std::clamp(bar->value()+delta,bar->minimum(),bar->maximum()));}
+    }
     void resize(){
+        if(!current_()||!table_->isVisible()){cancelReveal();return;}
         const int available=table_->viewport()->width();if(available<=0)return;
         const int item=std::clamp(available*27/100,92,172);
         const int state=std::clamp(available*21/100,76,128);
@@ -374,17 +407,42 @@ class StructureTableSizing final : public QObject {
         const bool changed=table_->columnWidth(0)!=item||table_->columnWidth(1)!=path||table_->columnWidth(2)!=state;
         if(changed){table_->setColumnWidth(0,item);table_->setColumnWidth(1,path);table_->setColumnWidth(2,state);}
         if(changed||dirty_){dirty_=false;table_->resizeRowsToContents();}
+        if(!wantReveal_||pending_||revealPending_)return;
+        // Row/scrollbar changes may schedule another layout pass. Let the
+        // newest pass own the reveal, then check the exact selected index
+        // again on the next turn; a retired panel or newer selection wins.
+        const auto chosen=selectedValue();const auto revision=revealRevision_;
+        if(!chosen.isValid()){cancelReveal();return;}
+        revealPending_=true;
+        QTimer::singleShot(0,this,[this,chosen,revision]{
+            revealPending_=false;
+            if(!wantReveal_)return;
+            if(pending_||revision!=revealRevision_||chosen!=selectedValue()){schedule();return;}
+            if(!current_()||!table_->isVisible()||!table_->isEnabled()){cancelReveal();return;}
+            if(++revealAttempts_>4){cancelReveal();return;}
+            reveal(chosen,revision);
+            // A reveal can itself trigger one real scrollbar/layout reflow.
+            // Carry the same bounded intent only while another pass is due.
+            if(revision==revealRevision_&&!pending_)wantReveal_=false;
+        });
     }
 public:
-    explicit StructureTableSizing(QTableWidget *table):QObject(table),table_(table){
+    StructureTableSizing(QTableWidget *table,std::function<bool()> current):QObject(table),table_(table),current_(std::move(current)){
         table_->viewport()->installEventFilter(this);table_->installEventFilter(this);
         connect(table_->model(),&QAbstractItemModel::dataChanged,this,[this]{schedule(true);});
-        schedule(true);
+        connect(table_,&QTableWidget::currentCellChanged,this,[this]{schedule(false,true);});
+        connect(table_,&QTableWidget::itemSelectionChanged,this,[this]{schedule(false,true);});
+        connect(table_->verticalHeader(),&QHeaderView::sectionResized,this,[this]{schedule();});
+        connect(table_->verticalScrollBar(),&QScrollBar::rangeChanged,this,[this]{schedule();});
+        connect(table_->verticalScrollBar(),&QScrollBar::sliderPressed,this,[this]{if(!revealing_)cancelReveal();});
+        connect(table_->verticalScrollBar(),&QAbstractSlider::actionTriggered,this,[this]{if(!revealing_)cancelReveal();});
+        schedule(true,true);
     }
 private:
     bool eventFilter(QObject *watched,QEvent *event) override {
-        if(event->type()==QEvent::Resize||event->type()==QEvent::Show)schedule();
-        else if(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange)schedule(true);
+        if(event->type()==QEvent::Resize||event->type()==QEvent::Show)schedule(false,watched==table_);
+        else if(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange)schedule(true,watched==table_);
+        else if((event->type()==QEvent::Wheel||event->type()==QEvent::Scroll)&&!revealing_)cancelReveal();
         return QObject::eventFilter(watched,event);
     }
 };
@@ -5990,7 +6048,7 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
     table->verticalHeader()->hide();table->verticalHeader()->setDefaultSectionSize(36);table->verticalHeader()->setMinimumSectionSize(30);
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Fixed);table->horizontalHeader()->setMinimumSectionSize(1);
     table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);table->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-    table->setItemDelegate(new StructureWrapDelegate(table,0));new StructureTableSizing(table);
+    table->setItemDelegate(new StructureWrapDelegate(table,0));new StructureTableSizing(table,[this,panel]{return panel==structurePanel_&&repositoryStructureCurrent();});
     const QStringList fields{"root","git_dir","common_dir","index_path","object_dir","object_format","ref_storage","worktree_type"};
     const QString known=tr("已观察");
     const QStringList states{r.selected_path_key().empty()?tr("当前"):tr("所选"),known,known,
