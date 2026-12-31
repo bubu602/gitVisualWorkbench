@@ -16,6 +16,10 @@ import v3_release_gate as gate
 SCOPED_FIXTURES = {
     "GD-197-passive-credential-diagnostic--internalAskpassDiagnosticActualCredentialConfigAndAudit--sha1.png":
         ("modal_dialog", "component_askpass_diagnostic_modal", None),
+    "GD-059-selected-existing-zip-collision--snapshotZipSelectedCollisionAndCancel--sha1.png":
+        ("modal_dialog", "snapshot_zip_selected_collision_modal", None),
+    "GD-059-selected-alternate-zip-no-publication--snapshotZipSelectedCollisionAndCancel--sha1.png":
+        ("modal_dialog", "snapshot_zip_alternate_no_publication_modal", None),
     "GD-205-private-stage-2-export--binaryStagePrivateExportActualBothSidesAndStale--sha1.png":
         ("modal_dialog", "binary_stage2_private_export_modal", None),
     "GD-205-private-stage-3-export--binaryStagePrivateExportActualBothSidesAndStale--sha1.png":
@@ -162,8 +166,10 @@ for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("n
     SCOPED_FIXTURES[f"GD-087-stable-equivalent-{_variant}--patchStableWorkbenchActualEquivalentAndLateScope--sha1.png"]=(_scope,"stable_patch_equivalence_page",_size)
     SCOPED_FIXTURES[f"GD-083-fixed-mapped-{_variant}--mailmapWorkbenchActualFixedIdentityAndLateScope--sha1.png"]=(_scope,"mailmap_fixed_mapped_page",_size)
     SCOPED_FIXTURES[f"GD-052-registered-selected-{_variant}--registeredWorktreeWorkbenchActualSelectedAndLateScope--sha1.png"]=(_scope,"registered_worktree_selected_page",_size)
+    SCOPED_FIXTURES[f"GD-195-selected-pointer-{_variant}--submoduleComponentWorkbenchActualSelectedAndPassiveAudit--sha1.png"]=(_scope,"submodule_component_selected_pointer_page",_size)
     SCOPED_FIXTURES[f"GD-094-normalized-retained-comments-{_variant}--stripspaceWorkbenchActualRuleInputCancellation--sha1.png"]=(_scope,"stripspace_normalized_retained_comments_page",_size)
     SCOPED_FIXTURES[f"GD-093-selected-trailers-{_variant}--trailerWorkbenchActualLateFileSelection--sha1.png"]=(_scope,"trailer_selected_ordered_page",_size)
+    SCOPED_FIXTURES[f"GD-105-private-collision-{_variant}--extractWorkbenchActualCollisionAlternate--sha1.png"]=(_scope,"extract_private_collision_preserved_page",_size)
 # GD080 actual immutable commit envelope metadata; no cryptographic verification.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-080-unverified-metadata-{_variant}--commitSignatureWorkbenchActualMetadataAndLateScope--sha1.png"]=(_scope,"commit_signature_unverified_page",_size)

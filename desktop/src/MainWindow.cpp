@@ -516,10 +516,12 @@ void MainWindow::buildUi() {
     auto *ownedUpstream=button(tr("自有本地跟踪核验"));ownedUpstream->setObjectName("ownedUpstreamEntry");side->addWidget(ownedUpstream);
     connect(ownedUpstream,&QPushButton::clicked,this,[this]{showOwnedUpstreamDialog(this,gitPath_,{},{});});
     repoOverview_=button(tr("仓库结构"));repoOverview_->setObjectName("repositoryStructure");side->addWidget(repoOverview_);connect(repoOverview_,&QPushButton::clicked,this,&MainWindow::showRepositoryOverview);
+    extractNav_=button(tr("提取临时文件"));extractNav_->setObjectName("extractWorkbenchNav");side->addWidget(extractNav_);connect(extractNav_,&QPushButton::clicked,this,&MainWindow::openExtractWorkbench);
     trailerNav_=button(tr("提交附加信息"));trailerNav_->setObjectName("trailerWorkbenchNav");side->addWidget(trailerNav_);connect(trailerNav_,&QPushButton::clicked,this,&MainWindow::openTrailerWorkbench);
     stripspaceNav_=button(tr("规范提交说明"));stripspaceNav_->setObjectName("stripspaceWorkbenchNav");side->addWidget(stripspaceNav_);connect(stripspaceNav_,&QPushButton::clicked,this,&MainWindow::openStripspaceWorkbench);
     patchStableNav_=button(tr("稳定补丁标识"));patchStableNav_->setObjectName("patchStableWorkbenchNav");side->addWidget(patchStableNav_);connect(patchStableNav_,&QPushButton::clicked,this,&MainWindow::openPatchStableWorkbench);
     registeredWorktreeNav_=button(tr("关联工作树核对"));registeredWorktreeNav_->setObjectName("registeredWorktreeWorkbenchNav");side->addWidget(registeredWorktreeNav_);connect(registeredWorktreeNav_,&QPushButton::clicked,this,&MainWindow::openRegisteredWorktreeWorkbench);
+    submoduleComponentNav_=button(tr("子模块处理诊断"));submoduleComponentNav_->setObjectName("submoduleComponentWorkbenchNav");side->addWidget(submoduleComponentNav_);connect(submoduleComponentNav_,&QPushButton::clicked,this,&MainWindow::openSubmoduleComponentWorkbench);
     mailmapPageNav_=button(tr("作者身份映射"));mailmapPageNav_->setObjectName("mailmapPageWorkbenchNav");side->addWidget(mailmapPageNav_);connect(mailmapPageNav_,&QPushButton::clicked,this,&MainWindow::openMailmapWorkbench);
     patchMailTools_=button(tr("本地补丁与邮件"));side->addWidget(patchMailTools_);connect(patchMailTools_,&QPushButton::clicked,this,&MainWindow::openPatchMailTools);
     auto *advanced=button(tr("高级参数编辑"));advanced->setObjectName("advancedLogButton");side->addWidget(advanced);connect(advanced,&QPushButton::clicked,this,[this]{prepareAdvancedLog();});
@@ -1585,8 +1587,10 @@ void MainWindow::buildUi() {
     buildPatchStableWorkbench();
     buildMailmapWorkbench();
     buildRegisteredWorktreeWorkbench();
+    buildSubmoduleComponentWorkbench();
     buildStripspaceWorkbench();
     buildTrailerWorkbench();
+    buildExtractWorkbench();
     buildScriptLocaleWorkbench();
     buildInitCompatWorkbench();
     buildLegacyHttpFetchWorkbench();
@@ -1638,11 +1642,13 @@ void MainWindow::buildUi() {
         else if(page==commitSignaturePage_){active=commitSignatureNav_;context=tr("提交签名元数据");}
         else if(page==streamTargetPage_){active=streamTargetNav_;context=tr("历史流目标预检");}
         else if(page==cvsExportPage_){active=cvsExportNav_;context=tr("CVS 导出预检");}
+        else if(page==extractPage_){active=extractNav_;context=tr("提取临时文件");}
         else if(page==trailerPage_){active=trailerNav_;context=tr("提交附加信息");}
         else if(page==stripspacePage_){active=stripspaceNav_;context=tr("规范提交说明");}
         else if(page==patchStablePage_){active=patchStableNav_;context=tr("稳定补丁标识");}
         else if(page==mailmapPagePage_){active=mailmapPageNav_;context=tr("作者身份映射");}
         else if(page==registeredWorktreePage_){active=registeredWorktreeNav_;context=tr("关联工作树核对");}
+        else if(page==submoduleComponentPage_){active=submoduleComponentNav_;context=tr("子模块处理诊断");}
         else if(page==bisectWorkbenchPage_){active=bisectWorkbenchNav_;context=tr("二分定位判定草稿");}
         else if(page==initCompatPage_){active=initCompatNav_;context=tr("初始化兼容入口");}
         else if(page==scriptLocalePage_){active=scriptLocaleNav_;context=tr("脚本语言环境");}
@@ -1679,7 +1685,7 @@ void MainWindow::buildUi() {
         else if(page==previewPage_)context=tr("文件预览");
         else if(page==recoveryPage_)context=tr("恢复现场");
         else if(page)context=page->accessibleName();
-        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,scriptLocaleNav_,legacyHttpPushNav_,legacyHttpFetchNav_,httpsRemoteNav_,ftpsRemoteNav_,cvsExportNav_,bisectWorkbenchNav_,patchStableNav_,mailmapPageNav_,registeredWorktreeNav_,stripspaceNav_,trailerNav_,streamTargetNav_,initCompatNav_}){
+        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,scriptLocaleNav_,legacyHttpPushNav_,legacyHttpFetchNav_,httpsRemoteNav_,ftpsRemoteNav_,cvsExportNav_,bisectWorkbenchNav_,patchStableNav_,mailmapPageNav_,registeredWorktreeNav_,submoduleComponentNav_,stripspaceNav_,trailerNav_,extractNav_,streamTargetNav_,initCompatNav_}){
             const bool selected=entry==active;
             if(entry->property("shellNavActive").isNull()||entry->property("shellNavActive").toBool()!=selected){
                 entry->setProperty("shellNavActive",selected);entry->style()->unpolish(entry);entry->style()->polish(entry);entry->update();
@@ -2565,6 +2571,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completeStreamTargetWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::CvsExportWorkbench){
         completeCvsExportWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::ExtractWorkbench){
+        completeExtractWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::TrailerWorkbench){
         completeTrailerWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::StripspaceWorkbench){
@@ -2575,6 +2583,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completeMailmapWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::RegisteredWorktreeCatalog||kind==Kind::RegisteredWorktreeWorkbench){
         completeRegisteredWorktreeWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::SubmoduleComponentCatalog||kind==Kind::SubmoduleComponentWorkbench){
+        completeSubmoduleComponentWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::BisectWorkbench){
         completeBisectWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::InitCompatWorkbench){
@@ -7174,8 +7184,10 @@ void MainWindow::updateControls() {
     updatePatchStableWorkbench();
     updateMailmapWorkbench();
     updateRegisteredWorktreeWorkbench();
+    updateSubmoduleComponentWorkbench();
     updateStripspaceWorkbench();
     updateTrailerWorkbench();
+    updateExtractWorkbench();
     updateScriptLocaleWorkbench();
     updateInitCompatWorkbench();
     updateLegacyHttpFetchWorkbench();
@@ -7916,8 +7928,10 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "PatchStableWorkbench.inc"
 #include "MailmapWorkbench.inc"
 #include "RegisteredWorktreeWorkbench.inc"
+#include "SubmoduleComponentWorkbench.inc"
 #include "StripspaceWorkbench.inc"
 #include "TrailerWorkbench.inc"
+#include "ExtractWorkbench.inc"
 #include "LegacyHttpPushWorkbench.inc"
 #include "LegacyHttpFetchWorkbench.inc"
 #include "HttpsRemoteWorkbench.inc"
@@ -8287,17 +8301,48 @@ void MainWindow::showLocalCollaboration(const gitdock::v1::CollaborationLocalRes
 }
 void MainWindow::prepareSnapshotExport(bool bundle,const QString &initialRevision){
     if(!hasRepo_||active_)return;leavePreview();pages_->setCurrentWidget(historyPage_);const auto tree=repo_.tree_id();const auto gen=generation_;QDialog d(this);
-    d.setWindowTitle(bundle?tr("离线仓库包"):tr("导出版本快照"));auto *l=column(&d);
+    d.setWindowTitle(bundle?tr("离线仓库包"):tr("导出版本快照"));d.setObjectName("snapshotExportForm");d.setProperty("snapshotExportTree",qs(tree));if(!bundle)d.resize(850,480);auto *l=column(&d);
     auto *revision=new QLineEdit(bundle?QStringLiteral("refs/heads/main"):initialRevision.isEmpty()?QStringLiteral("HEAD"):initialRevision);revision->setObjectName("snapshotExportRevision");l->addWidget(revision);
     auto *all=new QCheckBox(tr("所有直接引用"));all->setVisible(bundle);all->setChecked(bundle);l->addWidget(all);revision->setEnabled(!bundle);connect(all,&QCheckBox::toggled,revision,[revision](bool v){revision->setEnabled(!v);});
     auto *from=new QLineEdit;from->setObjectName("snapshotExportFrom");from->setPlaceholderText(tr("增量前置修订（仅单一完整引用）"));from->setVisible(bundle);from->setEnabled(!bundle);l->addWidget(from);connect(all,&QCheckBox::toggled,from,[from](bool v){from->setEnabled(!v);});
     auto *prefix=new QLineEdit("export/");prefix->setObjectName("snapshotExportPrefix");prefix->setVisible(!bundle);l->addWidget(prefix);
     auto *name=new QLineEdit(bundle?QStringLiteral("export.bundle"):QStringLiteral("export.zip"));name->setObjectName("snapshotExportName");l->addWidget(name);
+    // Optional GD059 observation only. The directory is never included in
+    // SnapshotExportQuery and never becomes a publication destination.
+    auto *target=new QLineEdit;target->setObjectName("snapshotExportTargetDirectory");target->setPlaceholderText(tr("可选：已选择的绝对目录（仅查看同名项）"));target->setVisible(!bundle);
+    auto *targetCheck=button(tr("检查同名项（只看元数据）"));targetCheck->setObjectName("snapshotExportTargetCheck");targetCheck->setVisible(!bundle);targetCheck->setEnabled(false);
+    auto *targetRow=new QHBoxLayout;targetRow->addWidget(target,1);targetRow->addWidget(targetCheck);l->addLayout(targetRow);
+    auto *targetStatus=label(tr("未选择目录，不检查外部路径。"),"info");targetStatus->setObjectName("snapshotExportTargetStatus");targetStatus->setTextFormat(Qt::PlainText);targetStatus->setWordWrap(true);targetStatus->setMinimumHeight(targetStatus->fontMetrics().lineSpacing()*3+16);targetStatus->setVisible(!bundle);l->addWidget(targetStatus);
     auto *confirm=new QCheckBox(tr("确认创建私有临时候选；不写用户路径、不覆盖文件、不包含本地额外文件"));confirm->setObjectName("snapshotExportConfirm");l->addWidget(confirm);
     l->addWidget(label(tr("实际原生 Git 输出，最多 4 MiB，独立回读校验。候选仅保留至关闭仓库。普通安装未开放向用户目录发布。")));
-    auto *run=button(tr("创建并校验私有候选"));run->setObjectName("snapshotExportRun");run->setEnabled(false);l->addWidget(run);connect(confirm,&QCheckBox::toggled,run,&QPushButton::setEnabled);for(auto *field:{revision,from,prefix,name})connect(field,&QLineEdit::textChanged,&d,[confirm]{confirm->setChecked(false);});connect(all,&QCheckBox::toggled,&d,[confirm]{confirm->setChecked(false);});connect(run,&QPushButton::clicked,&d,&QDialog::accept);
-    auto *cancel=button(tr("取消"));l->addWidget(cancel);connect(cancel,&QPushButton::clicked,&d,&QDialog::reject);cancel->setFocus();
-    if(d.exec()!=QDialog::Accepted||!confirm->isChecked()||!hasRepo_||active_||repo_.tree_id()!=tree||generation_!=gen||pages_->currentWidget()!=historyPage_)return;
+    auto *run=button(tr("创建并校验私有候选"));run->setObjectName("snapshotExportRun");run->setEnabled(false);l->addWidget(run);
+    // A selected destination is only a metadata review. It must be cleared
+    // before entering the separate private-only operation. In particular an
+    // apparent absence is not proof of writability or permission to publish.
+    auto update=[&]{const bool privateOnly=target->text().isEmpty();confirm->setEnabled(privateOnly);run->setEnabled(privateOnly&&confirm->isChecked());targetCheck->setEnabled(!bundle&&!privateOnly);};
+    auto retire=[&]{confirm->setChecked(false);targetStatus->setText(target->text().isEmpty()?tr("未选择目录，不检查外部路径。"):tr("选择已变更；需要明确重新检查同名项。清空目录才可单独创建私有候选。"));update();};
+    connect(confirm,&QCheckBox::toggled,&d,[&]{update();});for(auto *field:{revision,from,prefix,name,target})connect(field,&QLineEdit::textChanged,&d,[&]{retire();});connect(all,&QCheckBox::toggled,&d,[&]{retire();});
+    connect(targetCheck,&QPushButton::clicked,&d,[&]{
+        if(bundle||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
+        const auto directory=QDir::fromNativeSeparators(target->text()),file=name->text();
+        if(!QDir::isAbsolutePath(directory)||directory.startsWith("//")||directory.startsWith(':')||QDir::cleanPath(directory)!=directory||
+           !QRegularExpression("^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$").match(file).hasMatch()||file.contains("..")||!file.endsWith(".zip",Qt::CaseInsensitive)||QRegularExpression("^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:[.]|$)",QRegularExpression::CaseInsensitiveOption).match(file).hasMatch()){
+            targetStatus->setText(tr("目录或 ZIP 文件名不符合受限检查规则；未检查。"));return;
+        }
+        const QFileInfo parent(directory);const auto canonical=QDir::fromNativeSeparators(parent.canonicalFilePath());
+        if(canonical.isEmpty()||canonical!=directory||parent.isSymLink()||!parent.isDir()){
+            targetStatus->setText(tr("目录身份未确认；不检查同名项。"));return;
+        }
+        // No file content, enumeration, creation or deletion. Do not turn a
+        // failing metadata lookup into a claim of definite absence.
+        const QFileInfo entry(QDir(directory).filePath(file));
+        if(entry.isSymLink()||entry.exists()){
+            targetStatus->setText(tr("本次观察到同名项：%1。未读取内容、未覆盖。请改名、另选目录或取消。").arg(file));
+        }else targetStatus->setText(tr("本次未观察到同名项：%1；是否不存在及是否可写仍未核验。不可发布。").arg(file));
+    });
+    connect(run,&QPushButton::clicked,&d,&QDialog::accept);update();
+    auto *cancel=button(tr("取消"));cancel->setObjectName("snapshotExportCancel");l->addWidget(cancel);connect(cancel,&QPushButton::clicked,&d,&QDialog::reject);cancel->setDefault(true);cancel->setFocus();
+    if(d.exec()!=QDialog::Accepted||!confirm->isChecked()||!target->text().isEmpty()||!hasRepo_||active_||repo_.tree_id()!=tree||generation_!=gen||pages_->currentWidget()!=historyPage_)return;
     gitdock::v1::Request r;auto *q=r.mutable_snapshot_export();q->set_tree_id(tree);q->set_mode(bundle?"bundle":"zip");q->set_file_name(utf8(name->text()));q->set_confirm_private(true);
     if(bundle&&all->isChecked())q->set_all_refs(true);else{q->set_revision(utf8(revision->text()));if(bundle)q->set_from_revision(utf8(from->text()));}
     if(!bundle)q->set_prefix(utf8(prefix->text()));queue({Kind::SnapshotExport,std::move(r)});

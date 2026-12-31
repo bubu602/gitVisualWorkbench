@@ -547,6 +547,20 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-174-masked-policy-full-workbench--ftpsRemoteWorkbenchActualSelectedPolicyAndConfigRoute--sha256.png","workbench_wide","ftps_remote_masked_policy_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_extract_private_collision_preserved_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-105-private-collision-{variant}--extractWorkbenchActualCollisionAlternate--sha1.png",kind,"extract_private_collision_preserved_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-105"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","script_locale_source_fallback_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-105-private-collision-full-workbench--extractWorkbenchActualCollisionAlternate--sha256.png","workbench_wide","extract_private_collision_preserved_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_trailer_selected_ordered_workbench_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
@@ -615,6 +629,20 @@ class SourceVisualManifestTest(unittest.TestCase):
                     with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                     q.write_text(json.dumps(data))
             self.scope_fixture(d,"GD-052-registered-selected-full-workbench--registeredWorktreeWorkbenchActualSelectedAndLateScope--sha256.png","workbench_wide","registered_worktree_selected_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_submodule_component_selected_pointer_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-195-selected-pointer-{variant}--submoduleComponentWorkbenchActualSelectedAndPassiveAudit--sha1.png",kind,"submodule_component_selected_pointer_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-195"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","script_locale_source_fallback_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-195-selected-pointer-full-workbench--submoduleComponentWorkbenchActualSelectedAndPassiveAudit--sha256.png","workbench_wide","submodule_component_selected_pointer_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
     def test_commit_signature_unverified_workbench_scope(self):
@@ -713,6 +741,21 @@ class SourceVisualManifestTest(unittest.TestCase):
                     with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                     q.write_text(json.dumps(data))
             self.scope_fixture(d,"GD-193--checkoutStateWorkbenchActualCurrentOnly--sha1.png","workbench_wide","checkout_current_state_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_snapshot_zip_collision_and_alternate_modal_only(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,surface in (("selected-existing-zip-collision","snapshot_zip_selected_collision_modal"),("selected-alternate-zip-no-publication","snapshot_zip_alternate_no_publication_modal")):
+                fixtures.append(self.scope_fixture(d,f"GD-059-{variant}--snapshotZipSelectedCollisionAndCancel--sha1.png","modal_dialog",surface,(850,480),(850,480)))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");coverage=out["source_capture_scope_coverage"];self.assertEqual(coverage["modal_dialog"]["captured_page_ids"],["GD-059"]);self.assertEqual(coverage["workbench_both_viewports"]["captured_page_ids"],[]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                other="snapshot_zip_alternate_no_publication_modal" if data["surface"]=="snapshot_zip_selected_collision_modal" else "snapshot_zip_selected_collision_modal"
+                for field,value in (("scope","workbench_wide"),("surface",other),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-059-selected-existing-zip-collision--snapshotZipSelectedCollisionAndCancel--sha256.png","modal_dialog","snapshot_zip_selected_collision_modal")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
     def test_binary_conflict_private_stage_export_modal_only(self):

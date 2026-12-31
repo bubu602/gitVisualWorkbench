@@ -3,13 +3,17 @@
 void MainWindow::buildTrailerWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("提交附加信息"),QStringLiteral("interpret-trailers --parse · read only"));trailerPage_=f.page;f.page->setObjectName("trailerWorkbench");
     f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);for(auto *p:{f.conditions,f.results}){p->setContentsMargins(6,6,6,6);p->setSpacing(4);}
-    f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({400,450});auto font=QFontDatabase::systemFont(QFontDatabase::FixedFont);font.setPixelSize(13);
-    f.conditions->addWidget(label(tr("选中的输入文件（只读）"),"section"));
-    auto *fileRow=new QHBoxLayout;fileRow->setSpacing(4);trailerFile_=new QLineEdit;trailerFile_->setObjectName("trailerFile");trailerFile_->setAccessibleName(tr("选中文件名称"));trailerFile_->setReadOnly(true);trailerFile_->setMinimumWidth(0);fileRow->addWidget(trailerFile_,1);
-    trailerChoose_=button(tr("选择文件"));trailerChoose_->setObjectName("trailerChoose");fileRow->addWidget(trailerChoose_);f.conditions->addLayout(fileRow);
+    // Keep the selected identity and digest across the whole document width.
+    // The original two narrow padded fields consumed/clipped the input pane
+    // at 1100x650. Both panes now retain usable height without repositioning
+    // any scroll bars or altering the independently retained raw bytes.
+    f.page->setStyleSheet(QStringLiteral("QWidget#trailerWorkbench QLabel#section {font-size:15px;} QWidget#trailerWorkbench QLabel#info, QWidget#trailerWorkbench QLabel#trailerDigest, QWidget#trailerWorkbench QLabel#trailerStatus, QWidget#trailerWorkbench QLabel#trailerSummary {padding:3px 4px;} QWidget#trailerWorkbench QLabel[commandPreview=\"true\"] {padding:3px 6px;} QWidget#trailerWorkbench QPushButton {padding:4px 8px;} QWidget#trailerWorkbench QLineEdit {padding:3px 6px;} QWidget#trailerWorkbench QHeaderView::section {padding:3px 4px;} QWidget#trailerWorkbench QTableView::item {padding:2px;}"));
+    f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({400,450});auto font=QFontDatabase::systemFont(QFontDatabase::FixedFont);font.setPixelSize(12);
+    auto *fileRow=new QHBoxLayout;fileRow->setSpacing(4);fileRow->addWidget(label(tr("选中的输入文件（只读）"),"section"));trailerFile_=new QLineEdit;trailerFile_->setObjectName("trailerFile");trailerFile_->setAccessibleName(tr("选中文件名称"));trailerFile_->setReadOnly(true);trailerFile_->setMinimumWidth(0);fileRow->addWidget(trailerFile_,1);
+    trailerChoose_=button(tr("选择文件"));trailerChoose_->setObjectName("trailerChoose");fileRow->addWidget(trailerChoose_);f.outer->insertLayout(f.outer->indexOf(f.split),fileRow);
     f.conditions->addWidget(label(tr("规则：查看附加项（Git 原生解析，展开续行），不会保存到源文件。"),"info"));
-    trailerDigest_=label(tr("尚未选择文件。"),"info");trailerDigest_->setObjectName("trailerDigest");trailerDigest_->setWordWrap(true);f.conditions->addWidget(trailerDigest_);
-    trailerInput_=new QPlainTextEdit;trailerInput_->setObjectName("trailerInput");trailerInput_->setAccessibleName(tr("选中文件文本预览（原始字节独立保留）"));trailerInput_->setReadOnly(true);trailerInput_->setFont(font);trailerInput_->setMinimumSize(0,0);f.conditions->addWidget(trailerInput_,1);
+    trailerDigest_=label(tr("尚未选择文件。"),"info");trailerDigest_->setObjectName("trailerDigest");trailerDigest_->setWordWrap(true);trailerDigest_->setFont(font);trailerDigest_->setMinimumHeight(trailerDigest_->fontMetrics().lineSpacing()*2+14);f.outer->insertWidget(f.outer->indexOf(f.split),trailerDigest_);
+    trailerInput_=new QPlainTextEdit;trailerInput_->setObjectName("trailerInput");trailerInput_->setAccessibleName(tr("选中文件文本预览（原始字节独立保留）"));trailerInput_->setReadOnly(true);trailerInput_->setFont(font);trailerInput_->setWordWrapMode(QTextOption::WrapAnywhere);trailerInput_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Expanding);trailerInput_->setMinimumSize(0,trailerInput_->fontMetrics().lineSpacing()*7+18);f.conditions->addWidget(trailerInput_,1);
     trailerStatus_=label(tr("请选择文件并解析。"),"info");trailerStatus_->setObjectName("trailerStatus");trailerStatus_->setWordWrap(true);f.conditions->addWidget(trailerStatus_);
     f.results->addWidget(label(tr("实际附加项（保留重复字段和顺序）"),"section"));trailerSummary_=label(tr("尚未取得当前选择的结果。"),"info");trailerSummary_->setObjectName("trailerSummary");trailerSummary_->setWordWrap(true);f.results->addWidget(trailerSummary_);
     trailerRows_=new QTableWidget(0,3);trailerRows_->setObjectName("trailerRows");trailerRows_->setHorizontalHeaderLabels({tr("字段"),tr("值"),tr("解析顺序")});trailerRows_->setFont(font);trailerRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);trailerRows_->setSelectionMode(QAbstractItemView::NoSelection);trailerRows_->verticalHeader()->hide();trailerRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);trailerRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);trailerRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);trailerRows_->horizontalHeader()->setStretchLastSection(true);trailerRows_->setWordWrap(false);trailerRows_->setTextElideMode(Qt::ElideNone);f.results->addWidget(trailerRows_,1);
@@ -42,7 +46,7 @@ void MainWindow::selectTrailerWorkbench(){
     trailerSelectedPath_=path;trailerCanonical_=observed->canonical;trailerIdentity_=observed->identity;trailerBytes_=observed->bytes;trailerFile_->setText(QFileInfo(trailerCanonical_).fileName());trailerFile_->setToolTip(QStringLiteral("<qt>")+trailerCanonical_.toHtmlEscaped()+QStringLiteral("</qt>"));trailerFile_->setAccessibleDescription(trailerCanonical_);
     const auto text=QString::fromUtf8(trailerBytes_);trailerInput_->setPlainText(text.toUtf8()==trailerBytes_&&!trailerBytes_.contains('\0')?text:tr("原始字节不适合文本预览；保留完整所选字节。"));
     const auto digest=QString::fromLatin1(QCryptographicHash::hash(trailerBytes_,QCryptographicHash::Sha256).toHex());
-    trailerDigest_->setText(tr("输入 %1 字节 · SHA-256：\n%2\n%3").arg(trailerBytes_.size()).arg(digest.left(32),digest.mid(32)));trailerDigest_->setAccessibleDescription(digest);
+    trailerDigest_->setText(tr("输入 %1 字节 · SHA-256：\n%2").arg(trailerBytes_.size()).arg(digest));trailerDigest_->setAccessibleDescription(digest);
     trailerStatus_->setText(tr("已选择文件；请明确解析。"));updateTrailerWorkbench();
 }
 std::optional<gitdock::v1::PatchInputQuery> MainWindow::trailerQuery() const{

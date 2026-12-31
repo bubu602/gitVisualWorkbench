@@ -41,9 +41,21 @@ void MainWindow::showRebaseAbortReview(const gitdock::v1::RebaseAbortReviewQuery
         // while the actual sequence is still active. Never infer source
         // restoration, future durability, or permission to execute abort.
         const QString digest=QString::fromLatin1(QByteArray(v.draft_backup_digest().data(),qsizetype(v.draft_backup_digest().size())).toHex());
-        const QString backup=v.draft_backup_created()
-            ?tr("本次已重新核验保留的备份及回执。备份 SHA-256：\n%1").arg(digest)
-            :tr("本次没有已核验的备份；旧记录不能作为成功证明。");
+        if(v.draft_backup_created()){
+            // A native compact QMessageBox is insufficient for a selected
+            // receipt with two full identities and cancellation explanation.
+            // Use the same real review result in an explicitly sized, passive
+            // dialog; never provide an abort/accept/replay action.
+            QDialog retained(this);retained.setObjectName("rebaseAbortRetainedBackupDialog");retained.setWindowTitle(tr("尚未证实中止"));retained.setMinimumSize(720,400);retained.resize(850,460);
+            auto *layout=column(&retained,16);layout->addWidget(label(tr("本次已重新核验保留的备份及回执"),"title"));
+            auto *status=label(tr("当前序列仍在活动，或实际尖端不等于原提交。没有中止成功结论。无写入。"),"info");status->setObjectName("rebaseAbortRetainedStatus");layout->addWidget(status);
+            auto *proof=new QPlainTextEdit(tr("原分支：%1\n原尖端：%2\n备份 SHA-256：\n%3").arg(qs(v.original_branch()),qs(v.original_oid()),digest));
+            proof->setObjectName("rebaseAbortRetainedProof");proof->setAccessibleName(tr("已重新核验的原位置及备份完整摘要"));proof->setReadOnly(true);proof->setWordWrapMode(QTextOption::WrapAnywhere);proof->setMinimumHeight(140);layout->addWidget(proof,1);
+            auto *notice=label(tr("本次核对不代表未来备份持久性。放弃计划只关闭核对，不执行中止、不删除备份。"),"info");notice->setObjectName("rebaseAbortRetainedNotice");layout->addWidget(notice);
+            auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&retained);auto *keep=buttons->button(QDialogButtonBox::Close);keep->setText(tr("放弃中止计划，保留现场"));keep->setObjectName("rebaseAbortKeepSource");keep->setDefault(true);keep->setFocus();connect(buttons,&QDialogButtonBox::rejected,&retained,&QDialog::reject);layout->addWidget(buttons);
+            retained.exec();return;
+        }
+        const QString backup=tr("本次没有已核验的备份；旧记录不能作为成功证明。");
         QMessageBox pending(QMessageBox::Information,tr("尚未证实中止"),tr("原分支：%1\n原尖端：%2\n当前序列仍在活动，或实际尖端不等于原提交。没有中止成功结论。无写入。\n%3\n放弃计划只关闭核对，不执行中止、不删除备份。").arg(qs(v.original_branch()),qs(v.original_oid()),backup),QMessageBox::Close,this);
         pending.setObjectName("rebaseAbortNotYet");pending.setTextFormat(Qt::PlainText);
         auto *cancel=pending.button(QMessageBox::Close);cancel->setText(tr("放弃中止计划，保留现场"));cancel->setObjectName("rebaseAbortKeepSource");pending.setDefaultButton(qobject_cast<QPushButton*>(cancel));

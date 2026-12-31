@@ -204,3 +204,28 @@ fn private_tree_index_and_object_pair_diffs_actual_protocol_both_formats(){
         assert_eq!(v.status,"ok");assert_eq!(v.rows.len(),1);assert_eq!(before,snapshot(p));
     }
 }
+
+#[test]
+fn private_extract_gd105_collision_retains_edited_existing_same_name_both_formats(){
+    use gitdock_core::pb::PrivateExportQuery;
+    use sha2::Digest;
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();let contents=b"fixed blob\n";
+        std::fs::write(dir.join("blob.bin"),contents).unwrap();git(dir,&["add","blob.bin"]);git(dir,&["commit","-qm","fixed blob"]);
+        let blob=git_id(dir,&["rev-parse","HEAD:blob.bin"]);std::fs::write(dir.join("blob.bin"),b"dirty live untouched").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};let before=snapshot(dir);
+        let q=PrivateExportQuery{tree_id:repo.tree_id.clone(),mode:"blob".into(),blob_oid:blob.clone(),confirm_private:true,..Default::default()};
+        let Reply::PrivateExport(first)=c.call(Action::PrivateExport(q.clone()))else{panic!("first copy")};
+        assert!(first.private_output_verified&&first.status=="private_exported");let old=PathBuf::from(first.output_path);
+        assert_eq!(old.file_name().unwrap(),"blob.bin");assert_eq!(std::fs::read(&old).unwrap(),contents);
+        // Only this disposable, application-created copy is edited by the
+        // test, not the source. A same-name existing output is deliberately
+        // different, so overwriting it cannot be hidden by equal bytes.
+        std::fs::write(&old,b"prior private copy sentinel").unwrap();
+        let Reply::PrivateExport(second)=c.call(Action::PrivateExport(q))else{panic!("independent alternate copy")};
+        assert!(second.private_output_verified&&second.status=="private_exported");let path=PathBuf::from(second.output_path);
+        assert_ne!(old,path);assert_eq!(path.file_name().unwrap(),"blob.bin");assert_eq!(std::fs::read(&old).unwrap(),b"prior private copy sentinel");assert_eq!(std::fs::read(&path).unwrap(),contents);
+        assert_eq!(second.rows[0].oid,blob);assert_eq!(second.rows[0].sha256,format!("{:x}",sha2::Sha256::digest(contents)));assert_eq!(snapshot(dir),before);
+        c.close_cleanly();assert!(!old.exists()&&!path.exists());
+    }
+}
