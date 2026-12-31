@@ -629,6 +629,20 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-094-normalized-retained-comments-full-workbench--stripspaceWorkbenchActualRuleInputCancellation--sha256.png","workbench_wide","stripspace_normalized_retained_comments_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_hook_review_selected_fresh_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-167-selected-hook-fresh-{variant}--hookReviewWorkbenchActualSelectedConsentAndLateScope--sha1.png",kind,"hook_review_selected_fresh_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-167"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","script_locale_source_fallback_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-167-selected-hook-fresh-full-workbench--hookReviewWorkbenchActualSelectedConsentAndLateScope--sha256.png","workbench_wide","hook_review_selected_fresh_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_stable_selected_patch_pair_workbench_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]
@@ -725,6 +739,20 @@ class SourceVisualManifestTest(unittest.TestCase):
                     with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                     q.write_text(json.dumps(data))
             self.scope_fixture(d,"GD-130-selected-library-full-workbench--midxVerifyWorkbenchActualLibrarySwitchAndLateScope--sha256.png","workbench_wide","midx_selected_library_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_write_occupancy_current_absent_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,kind,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-233-fresh-absent-{variant}--writeOccupancyWorkbenchActualRepositorySwitchAndLateScope--sha1.png",kind,"write_occupancy_current_absent_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-233"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","script_locale_source_fallback_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-233-fresh-absent-full-workbench--writeOccupancyWorkbenchActualRepositorySwitchAndLateScope--sha256.png","workbench_wide","write_occupancy_current_absent_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
     def test_archive_stored_local_source_scope(self):
@@ -851,6 +879,20 @@ class SourceVisualManifestTest(unittest.TestCase):
                     with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                     q.write_text(json.dumps(data))
             self.scope_fixture(d,"GD-033-selected-a-full-workbench--liveIgnoreWorkbenchActualLatePathSelection--sha1.png","workbench_wide","live_ignore_selected_current_page",(1600,900),(1600,900))
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
+    def test_tag_management_fresh_selected_tag_exact_workbench_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,scope,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-039-selected-b-{variant}--tagManagementActualLateSelectedTag--sha1.png",scope,"tag_management_selected_fresh_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure");coverage=out["source_capture_scope_coverage"];self.assertEqual(coverage["workbench_both_viewports"]["captured_page_ids"],["GD-039"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","lfs_pointer_selected_fresh_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-039-selected-a-full-workbench--tagManagementActualLateSelectedTag--sha1.png","workbench_wide","tag_management_selected_fresh_page",(1600,900),(1600,900))
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
     def test_lfs_pointer_fresh_selected_object_exact_workbench_scope(self):

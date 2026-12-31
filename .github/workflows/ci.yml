@@ -1560,6 +1560,31 @@ jobs:
             ${{ steps.pinned_qt_workbench_w80.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w80/visual/' || '' }}
           if-no-files-found: error
           retention-days: 30
+      - name: Validate W81 evidence parser (synthetic tests only)
+        id: w81_parser
+        if: ${{ !cancelled() && steps.w79_core_pin.outcome == 'success' && steps.w79_test_build.outcome == 'success' }}
+        run: PYTHONPATH=tests python -m unittest test_pinned_qt_w81_gate
+      - name: Isolated build-pinned native Qt W81 source fixtures
+        id: pinned_qt_workbench_w81
+        if: ${{ !cancelled() && steps.w79_core_pin.outcome == 'success' && steps.w79_test_build.outcome == 'success' && steps.w81_parser.outcome == 'success' }}
+        timeout-minutes: 24
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w79_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w79_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w79_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_workbench_w81.sh
+      - name: Upload pinned Qt W81 source fixture evidence (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_workbench_w81.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-workbench-w81-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-workbench-w81/manifest.json
+            acceptance/pinned-qt-workbench-w81/qt-workbench-w81.log
+            ${{ steps.pinned_qt_workbench_w81.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w81/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
   installed-preview:
     needs: test
     # Even if one package fails, verify the available packages on the other platforms.
