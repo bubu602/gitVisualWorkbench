@@ -685,6 +685,21 @@ class SourceVisualManifestTest(unittest.TestCase):
             self.scope_fixture(d,"GD-083-fixed-mapped-full-workbench--mailmapWorkbenchActualFixedIdentityAndLateScope--sha256.png","workbench_wide","mailmap_fixed_mapped_page")
             with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
 
+    def test_repository_structure_selected_linked_scope(self):
+        with tempfile.TemporaryDirectory() as name:
+            d=Path(name);fixtures=[]
+            for variant,scope,dims in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
+                fixtures.append(self.scope_fixture(d,f"GD-013-selected-linked-{variant}--repositoryStructureWorkbenchActualSelectedAndLateScope--sha1.png",scope,"repository_structure_selected_linked_page",dims,dims))
+            out=v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+            self.assertEqual(out["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],["GD-013"]);self.assertFalse(out["release_eligible"])
+            for p,q,data in fixtures:
+                for field,value in (("scope","modal_dialog"),("surface","registered_worktree_selected_page"),("logical_width",900),("candidate","f"*64)):
+                    q.write_text(json.dumps(dict(data,**{field:value})))
+                    with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+                    q.write_text(json.dumps(data))
+            self.scope_fixture(d,"GD-013-selected-linked-full-workbench--repositoryStructureWorkbenchActualSelectedAndLateScope--sha256.png","workbench_wide","repository_structure_selected_linked_page")
+            with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
+
     def test_registered_worktree_selected_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]

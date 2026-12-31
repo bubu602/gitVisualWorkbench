@@ -1735,8 +1735,48 @@ message MaintenanceIndexDiagnostic {
   repeated MaintenanceIndexLayer layers = 5; uint32 pack_count = 6;
 }
 // GD-013: fixed metadata only; linked registration requires explicit trust.
-message RepositoryStructureQuery { string tree_id = 1; bool include_worktrees = 2; bytes selected_path_key = 3; bool trust_selected = 4; }
-message RepositoryStructure { string tree_id = 1; string observed_tree_id = 2; string root = 3; string git_dir = 4; string common_dir = 5; string index_path = 6; string object_dir = 7; string object_format = 8; string ref_storage = 9; bool bare = 10; bool linked = 11; bytes selected_path_key = 12; WorktreeList associated = 13; }
+message RepositoryStructureQuery { string tree_id = 1; bool include_worktrees = 2; bytes selected_path_key = 3; bool trust_selected = 4; bool capture_probe_receipt = 5; }
+message RepositoryStructure { string tree_id = 1; string observed_tree_id = 2; string root = 3; string git_dir = 4; string common_dir = 5; string index_path = 6; string object_dir = 7; string object_format = 8; string ref_storage = 9; bool bare = 10; bool linked = 11; bytes selected_path_key = 12; WorktreeList associated = 13; RepositoryStructureProbeReceipt probe_receipt = 14; }
+// Opt-in observations of the same eight fixed field probes in the existing
+// two verification passes. No paths, stderr, arbitrary argv, or session log.
+enum StructureProbeKind {
+  STRUCTURE_PROBE_KIND_UNSPECIFIED = 0;
+  STRUCTURE_PROBE_KIND_COMMON = 1; STRUCTURE_PROBE_KIND_GIT_DIR = 2;
+  STRUCTURE_PROBE_KIND_BARE = 3; STRUCTURE_PROBE_KIND_ROOT = 4;
+  STRUCTURE_PROBE_KIND_OBJECT_FORMAT = 5; STRUCTURE_PROBE_KIND_INDEX = 6;
+  STRUCTURE_PROBE_KIND_OBJECTS = 7; STRUCTURE_PROBE_KIND_REF_FORMAT = 8;
+}
+enum StructureProbePass {
+  STRUCTURE_PROBE_PASS_UNSPECIFIED = 0;
+  STRUCTURE_PROBE_PASS_INITIAL = 1; STRUCTURE_PROBE_PASS_RECHECK = 2;
+}
+enum StructureProbeExecution {
+  STRUCTURE_PROBE_EXECUTION_UNSPECIFIED = 0;
+  STRUCTURE_PROBE_EXECUTION_EXITED = 1; STRUCTURE_PROBE_EXECUTION_NO_EXIT_CODE = 2;
+  STRUCTURE_PROBE_EXECUTION_NOT_RUN = 3;
+}
+enum StructureProbeValue {
+  STRUCTURE_PROBE_VALUE_UNSPECIFIED = 0;
+  STRUCTURE_PROBE_VALUE_VALIDATED = 1;
+  STRUCTURE_PROBE_VALUE_UNKNOWN_NATIVE_EXIT = 2;
+  STRUCTURE_PROBE_VALUE_UNKNOWN_UNVERIFIED = 3;
+  STRUCTURE_PROBE_VALUE_DERIVED_BARE_ROOT = 4;
+  STRUCTURE_PROBE_VALUE_NOT_APPLICABLE = 5;
+}
+enum StructureProbeOutput {
+  STRUCTURE_PROBE_OUTPUT_UNSPECIFIED = 0;
+  STRUCTURE_PROBE_OUTPUT_LITERAL = 1; STRUCTURE_PROBE_OUTPUT_PATH_WITHHELD = 2;
+  STRUCTURE_PROBE_OUTPUT_UNAVAILABLE = 3; STRUCTURE_PROBE_OUTPUT_NOT_RUN = 4;
+}
+message RepositoryStructureProbe {
+  StructureProbeKind kind = 1; StructureProbePass pass = 2;
+  StructureProbeExecution execution = 3; bool has_exit_code = 4; sint32 exit_code = 5;
+  StructureProbeValue value = 6; StructureProbeOutput output = 7;
+  bytes literal_stdout = 8; // exact observed safe literal including optional LF; maximum 16 bytes
+}
+message RepositoryStructureProbeReceipt {
+  uint32 version = 1; repeated RepositoryStructureProbe observations = 2;
+}
 
 message MaintenanceIntegrityQuery { string tree_id = 1; bool ignore_reflogs = 2; bool reachability = 3; }
 enum MaintenanceIntegrityKind {

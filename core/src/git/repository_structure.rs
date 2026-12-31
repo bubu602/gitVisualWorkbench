@@ -2,7 +2,10 @@
 //! must be selected by exact registered raw key and separately trusted; never
 //! open every returned registration or alter the current repository context.
 use super::*;
-use crate::pb::{RepositoryStructure,RepositoryStructureQuery,WorktreeListQuery,WorktreeList};
+use crate::pb::{RepositoryStructure,RepositoryStructureQuery,WorktreeListQuery,WorktreeList,
+    RepositoryStructureProbe,RepositoryStructureProbeReceipt,StructureProbeKind as Kind,
+    StructureProbePass as Pass,StructureProbeExecution as Execution,StructureProbeValue as Value,
+    StructureProbeOutput as Output};
 
 fn stale_structure()->Failure{failure(ErrorCode::StaleContext,"仓库结构或工作树注册已变化；请重新查询")}
 fn ref_format(raw:&[u8])->String{
@@ -11,27 +14,110 @@ fn ref_format(raw:&[u8])->String{
 fn path_field(raw:&[u8])->String{
     line(raw).ok().filter(|s|s.len()<=8192&&!s.contains('\0')&&Path::new(s).is_absolute()).unwrap_or_default()
 }
+const RECEIPT_ROWS: usize = 16;
+const RECEIPT_LIMIT: usize = 2048;
+
+fn probe_args(kind:Kind)->Result<&'static [&'static str]>{
+    Ok(match kind{
+        Kind::Common=>&["rev-parse","--path-format=absolute","--git-common-dir"],
+        Kind::GitDir=>&["rev-parse","--absolute-git-dir"],
+        Kind::Bare=>&["rev-parse","--is-bare-repository"],
+        Kind::Root=>&["rev-parse","--show-toplevel"],
+        Kind::ObjectFormat=>&["rev-parse","--show-object-format"],
+        Kind::Index=>&["rev-parse","--path-format=absolute","--git-path","index"],
+        Kind::Objects=>&["rev-parse","--path-format=absolute","--git-path","objects"],
+        Kind::RefFormat=>&["rev-parse","--show-ref-format"],
+        Kind::Unspecified=>return Err(invalid()),
+    })
+}
+fn safe_literal(kind:Kind,raw:&[u8])->bool{
+    raw.len()<=16 && match kind{
+        Kind::Bare=>matches!(raw,b"true"|b"true\n"|b"false"|b"false\n"),
+        Kind::ObjectFormat=>matches!(raw,b"sha1"|b"sha1\n"|b"sha256"|b"sha256\n"),
+        Kind::RefFormat=>matches!(raw,b"files"|b"files\n"|b"reftable"|b"reftable\n"),
+        _=>false,
+    }
+}
+fn path_probe(kind:Kind)->bool{
+    matches!(kind,Kind::Common|Kind::GitDir|Kind::Root|Kind::Index|Kind::Objects)
+}
+
+// Raw bytes live only long enough to run the original parser and form a
+// bounded safe receipt row. Never expose raw paths or stderr, even for success.
+struct NativeProbe{kind:Kind,pass:Pass,code:Option<i32>,stdout:Vec<u8>}
+impl NativeProbe{
+    fn required(&self)->Result<&[u8]>{self.optional().ok_or_else(failed)}
+    fn optional(&self)->Option<&[u8]>{(self.code==Some(0)).then_some(self.stdout.as_slice())}
+    fn record(self,rows:&mut Option<Vec<RepositoryStructureProbe>>,validated:bool){
+        let Some(rows)=rows.as_mut() else{return};
+        let value=if self.code!=Some(0){Value::UnknownNativeExit}
+            else if validated{Value::Validated}else{Value::UnknownUnverified};
+        let literal=value==Value::Validated&&safe_literal(self.kind,&self.stdout);
+        let output=if path_probe(self.kind){Output::PathWithheld}
+            else if literal{Output::Literal}else{Output::Unavailable};
+        rows.push(RepositoryStructureProbe{
+            kind:self.kind as i32,pass:self.pass as i32,
+            execution:if self.code.is_some(){Execution::Exited as i32}else{Execution::NoExitCode as i32},
+            has_exit_code:self.code.is_some(),exit_code:self.code.unwrap_or_default(),
+            value:value as i32,output:output as i32,
+            literal_stdout:if literal{self.stdout}else{Vec::new()},
+        });
+    }
+}
+fn not_run(rows:&mut Option<Vec<RepositoryStructureProbe>>,kind:Kind,pass:Pass,value:Value){
+    if let Some(rows)=rows{
+        rows.push(RepositoryStructureProbe{kind:kind as i32,pass:pass as i32,
+            execution:Execution::NotRun as i32,has_exit_code:false,exit_code:0,
+            value:value as i32,output:Output::NotRun as i32,literal_stdout:Vec::new()});
+    }
+}
 impl Git{
-    async fn observed_structure(&self,ctx:&Context,cancel:&Cancel)->Result<RepositoryStructure>{
+    async fn structure_probe(&self,ctx:&Context,kind:Kind,pass:Pass,cancel:&Cancel)->Result<NativeProbe>{
+        // Same runner, argv/cwd, bounds and cancellation as query/optional;
+        // keep only the existing actual exit status instead of discarding it.
+        let args=probe_args(kind)?.iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        let (code,stdout)=self.run_status(Some(&ctx.cwd),&args,cancel.clone()).await?;
+        Ok(NativeProbe{kind,pass,code,stdout})
+    }
+    async fn observed_structure(&self,ctx:&Context,cancel:&Cancel,pass:Pass,
+        rows:&mut Option<Vec<RepositoryStructureProbe>>)->Result<RepositoryStructure>{
         Box::pin(self.check_context(ctx,&ctx.repo.tree_id,cancel)).await?;
-        let common=canonical_path(&Box::pin(self.query(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-common-dir"],cancel)).await?)?;
-        let git_dir=canonical_path(&Box::pin(self.query(&ctx.cwd,&["rev-parse","--absolute-git-dir"],cancel)).await?)?;
-        let bare=boolean(&Box::pin(self.query(&ctx.cwd,&["rev-parse","--is-bare-repository"],cancel)).await?)?;
-        let root=if bare{git_dir.clone()}else{canonical_path(&Box::pin(self.query(&ctx.cwd,&["rev-parse","--show-toplevel"],cancel)).await?)?};
+        let p=Box::pin(self.structure_probe(ctx,Kind::Common,pass,cancel)).await?;
+        let common=canonical_path(p.required()?)?;p.record(rows,true);
+        let p=Box::pin(self.structure_probe(ctx,Kind::GitDir,pass,cancel)).await?;
+        let git_dir=canonical_path(p.required()?)?;p.record(rows,true);
+        let p=Box::pin(self.structure_probe(ctx,Kind::Bare,pass,cancel)).await?;
+        let bare=boolean(p.required()?)?;p.record(rows,true);
+        let root=if bare{
+            not_run(rows,Kind::Root,pass,Value::DerivedBareRoot);git_dir.clone()
+        }else{
+            let p=Box::pin(self.structure_probe(ctx,Kind::Root,pass,cancel)).await?;
+            let root=canonical_path(p.required()?)?;p.record(rows,true);root
+        };
         if path_string(&common)?!=ctx.repo.common_dir||path_string(&git_dir)?!=ctx.repo.git_dir||
             path_string(&root)?!=ctx.repo.root||bare!=ctx.repo.bare{return Err(stale_structure());}
-        let object_format=line(&Box::pin(self.query(&ctx.cwd,&["rev-parse","--show-object-format"],cancel)).await?)?;
+        let p=Box::pin(self.structure_probe(ctx,Kind::ObjectFormat,pass,cancel)).await?;
+        let object_format=line(p.required()?)?;
         if object_format!=ctx.repo.object_format{return Err(stale_structure());}
-        // These Git-resolved paths need not exist yet (especially unborn index).
-        // Failed/unsupported probes remain unknown instead of guessed paths.
-        let index_path=if bare{String::new()}else{Box::pin(self.optional(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","index"],cancel)).await?.map_or(String::new(),|v|path_field(&v))};
-        let object_dir=Box::pin(self.optional(&ctx.cwd,&["rev-parse","--path-format=absolute","--git-path","objects"],cancel)).await?.and_then(|v|canonical_path(&v).ok()).and_then(|v|path_string(&v).ok()).unwrap_or_default();
-        let ref_storage=Box::pin(self.optional(&ctx.cwd,&["rev-parse","--show-ref-format"],cancel)).await?.map_or(String::new(),|v|ref_format(&v));
+        p.record(rows,true);
+        // Failed/unsupported/unrepresentable optional probes remain unknown,
+        // with no guess about why a native executable rejected the option.
+        let index_path=if bare{
+            not_run(rows,Kind::Index,pass,Value::NotApplicable);String::new()
+        }else{
+            let p=Box::pin(self.structure_probe(ctx,Kind::Index,pass,cancel)).await?;
+            let path=p.optional().map_or(String::new(),path_field);p.record(rows,!path.is_empty());path
+        };
+        let p=Box::pin(self.structure_probe(ctx,Kind::Objects,pass,cancel)).await?;
+        let object_dir=p.optional().and_then(|v|canonical_path(v).ok()).and_then(|v|path_string(&v).ok()).unwrap_or_default();
+        p.record(rows,!object_dir.is_empty());
+        let p=Box::pin(self.structure_probe(ctx,Kind::RefFormat,pass,cancel)).await?;
+        let ref_storage=p.optional().map_or(String::new(),ref_format);p.record(rows,!ref_storage.is_empty());
         Box::pin(self.check_context(ctx,&ctx.repo.tree_id,cancel)).await?;
         Ok(RepositoryStructure{tree_id:ctx.repo.tree_id.clone(),observed_tree_id:ctx.repo.tree_id.clone(),
             root:ctx.repo.root.clone(),git_dir:ctx.repo.git_dir.clone(),common_dir:ctx.repo.common_dir.clone(),
             index_path,object_dir,object_format,ref_storage,bare,linked:ctx.repo.git_dir!=ctx.repo.common_dir,
-            selected_path_key:Vec::new(),associated:None})
+            selected_path_key:Vec::new(),associated:None,probe_receipt:None})
     }
 
     // Keep the composed call state heap allocated: real dispatcher worker threads
@@ -60,15 +146,25 @@ impl Git{
             Some(linked)
         };
         let target=selected.as_ref().unwrap_or(ctx);
-        let mut result=Box::pin(self.observed_structure(target,&cancel)).await?;
-        // Re-read all observed fixed fields to reject drift across subprocesses.
-        if result!=Box::pin(self.observed_structure(target,&cancel)).await?{return Err(stale_structure());}
+        let mut observations=q.capture_probe_receipt.then(||Vec::with_capacity(RECEIPT_ROWS));
+        let mut result=Box::pin(self.observed_structure(target,&cancel,Pass::Initial,&mut observations)).await?;
+        // Re-read the fixed semantic fields exactly as before; retain both passes'
+        // actual statuses independently. Distinct optional failure modes may both
+        // mean Unknown, not identical literal evidence.
+        if result!=Box::pin(self.observed_structure(target,&cancel,Pass::Recheck,&mut observations)).await?{return Err(stale_structure());}
         Box::pin(self.check_context(ctx,&q.tree_id,&cancel)).await?;
         if let Some(first)=&registrations{
             let second:WorktreeList=Box::pin(self.worktree_list(ctx,&WorktreeListQuery{tree_id:q.tree_id.clone()},cancel.clone())).await?;
             if first!=&second{return Err(stale_structure());}
         }
         result.tree_id=q.tree_id.clone();result.selected_path_key=q.selected_path_key.clone();result.associated=registrations;
+        // Publish only after all original authority/readback checks. A failure,
+        // cancellation or stale result never carries locally accumulated evidence.
+        if let Some(observations)=observations{
+            let receipt=RepositoryStructureProbeReceipt{version:1,observations};
+            if receipt.observations.len()!=RECEIPT_ROWS||receipt.encoded_len()>RECEIPT_LIMIT{return Err(limited());}
+            result.probe_receipt=Some(receipt);
+        }
         Ok(result)
     }
 }
@@ -84,6 +180,43 @@ mod tests{
         }
         assert_eq!(ref_format(b"files\n"),"files");assert_eq!(ref_format(b"reftable\n"),"reftable");
         assert!(path_field(b"index\n").is_empty());
+    }
+    #[test]
+    fn native_probe_receipt_withholds_paths_and_unverified_output(){
+        let mut rows=Some(Vec::new());
+        let capture=|rows:&mut Option<Vec<RepositoryStructureProbe>>,kind,code,raw:&[u8],validated|{
+            NativeProbe{kind,pass:Pass::Initial,code,stdout:raw.to_vec()}.record(rows,validated)
+        };
+        // These are sanitizer inputs, not native subprocess evidence.
+        for raw in [b"/fixture/token=a-secret\n".as_slice(),b"/fixture/\xff",b"/fixture/\0",b"/fixture/\nnew-line"]{
+            capture(&mut rows,Kind::Objects,Some(0),raw,true);
+        }
+        for raw in [b"files\n".as_slice(),b"files",b"reftable\n",b"reftable"]{
+            capture(&mut rows,Kind::RefFormat,Some(0),raw,true);
+            assert_eq!(rows.as_ref().unwrap().last().unwrap().literal_stdout,raw);
+        }
+        for raw in [b"--show-ref-format\n".as_slice(),b"files\r\n",b"files\nsecret",b"files\x00"]{
+            capture(&mut rows,Kind::RefFormat,Some(0),raw,false);
+        }
+        capture(&mut rows,Kind::RefFormat,Some(17),b"files\n",false);
+        capture(&mut rows,Kind::RefFormat,None,b"files\n",false);
+        capture(&mut rows,Kind::RefFormat,Some(0),b"files\n",false);
+        not_run(&mut rows,Kind::Root,Pass::Initial,Value::DerivedBareRoot);
+        not_run(&mut rows,Kind::Index,Pass::Initial,Value::NotApplicable);
+        let rows=rows.unwrap();
+        for v in &rows[..4]{assert_eq!(v.output,Output::PathWithheld as i32);assert!(v.literal_stdout.is_empty());}
+        for v in &rows[8..]{assert!(v.literal_stdout.is_empty());}
+        assert_eq!(rows[12].value,Value::UnknownNativeExit as i32);
+        assert!(rows[12].has_exit_code);assert_eq!(rows[12].exit_code,17);
+        assert_eq!(rows[13].execution,Execution::NoExitCode as i32);
+        assert!(!rows[13].has_exit_code);
+        assert_eq!(rows[14].value,Value::UnknownUnverified as i32);
+        assert_eq!(rows[15].value,Value::DerivedBareRoot as i32);
+        assert_eq!(rows[16].value,Value::NotApplicable as i32);
+        assert!(rows[15..].iter().all(|v|v.execution==Execution::NotRun as i32&&!v.has_exit_code));
+        let mut disabled=None;
+        capture(&mut disabled,Kind::RefFormat,Some(0),b"files\n",true);
+        assert!(disabled.is_none());
     }
     #[tokio::test]
     async fn linked_structure_has_independent_index_and_shared_object_directory(){
@@ -109,7 +242,7 @@ mod tests{
         let ctx=g.open(main.to_str().unwrap(),true,c.clone()).await.unwrap();
         let bytes=fs::read(main.join(".git/index")).unwrap();
         let before=ctx.repo.clone();
-        let mut q=RepositoryStructureQuery{tree_id:ctx.repo.tree_id.clone(),include_worktrees:true,selected_path_key:Vec::new(),trust_selected:false};
+        let mut q=RepositoryStructureQuery{tree_id:ctx.repo.tree_id.clone(),include_worktrees:true,selected_path_key:Vec::new(),trust_selected:false,capture_probe_receipt:false};
         let a=g.repository_structure(&ctx,&q,c.clone()).await.unwrap();
         assert!(!a.linked&&!a.bare&&!a.index_path.is_empty()&&!a.object_dir.is_empty());
         let rows=a.associated.as_ref().unwrap();assert_eq!(rows.total,2);

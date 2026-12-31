@@ -80,6 +80,8 @@ mod flow11_merge_revert;
 mod flow08_review;
 #[path = "protocol/linked_stage_flow.rs"]
 mod linked_stage_flow;
+#[path = "protocol/repository_structure_receipt.rs"]
+mod repository_structure_receipt;
 #[path = "protocol/ordinary_unstage_lines.rs"]
 mod ordinary_unstage_lines;
 #[path = "protocol/ordinary_unstage.rs"]
@@ -2211,7 +2213,7 @@ fn repository_structure_real_dispatch_keeps_worker_alive_and_context_unchanged()
         git(d.path(),&["worktree","add","-qb","structure-linked",linked.path().to_str().unwrap(),"HEAD"]);
         let before=snapshot(d.path());let linked_before=snapshot(linked.path());
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(d.path(),true)else{panic!("open")};
-        let mut q=RepositoryStructureQuery{tree_id:repo.tree_id.clone(),include_worktrees:true,selected_path_key:Vec::new(),trust_selected:false};
+        let mut q=RepositoryStructureQuery{tree_id:repo.tree_id.clone(),include_worktrees:true,selected_path_key:Vec::new(),trust_selected:false,capture_probe_receipt:false};
         let Reply::RepositoryStructure(first)=c.call(Action::RepositoryStructure(q.clone()))else{panic!("structure")};
         let rows=first.associated.as_ref().unwrap();q.selected_path_key=rows.entries.iter().find(|e|e.branch=="refs/heads/structure-linked").unwrap().path_key.clone();
         q.trust_selected=true;

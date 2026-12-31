@@ -201,7 +201,7 @@ class WorkspaceFlowTest final : public QObject {
         QTextCursor cursor(full->document());for(int pos=0;pos<=oid.size();++pos){cursor.setPosition(pos);const auto rect=full->cursorRect(cursor);if(!rect.isValid()||!full->viewport()->rect().contains(rect)||!QRegion(rect).subtracted(full->viewport()->visibleRegion()).isEmpty())return false;}
         return true;
     }
-    enum class CaptureSurface { Unknown, ObjectWorkbenchWide, ObjectWorkbenchNarrow, ObjectInspectorModal, BranchWorkbenchWide, BranchWorkbenchNarrow, CommitFilesWorkbenchWide, CommitFilesWorkbenchNarrow, BatchWorkbenchWide, BatchWorkbenchNarrow, FetchWorkbenchWide, FetchWorkbenchNarrow, HistoryComparisonWorkbenchWide, HistoryComparisonWorkbenchNarrow, PushWorkbenchWide, PushWorkbenchNarrow, LineAttributionWorkbenchWide, LineAttributionWorkbenchNarrow, StoragePrivateWorkbenchWide, StoragePrivateWorkbenchNarrow, MaintenanceWorkbenchWide, MaintenanceWorkbenchNarrow, AttributesWorkbenchWide, AttributesWorkbenchNarrow, AuthClientWorkbenchWide, AuthClientWorkbenchNarrow, WebWorkbenchWide, WebWorkbenchNarrow , IdentityWorkbenchWide, IdentityWorkbenchNarrow, ReferenceWorkbenchWide, ReferenceWorkbenchNarrow, ReportWorkbenchWide, ReportWorkbenchNarrow, SymbolicWorkbenchWide, SymbolicWorkbenchNarrow, ReplacementWorkbenchWide, ReplacementWorkbenchNarrow, LocalPreviewWorkbenchWide, LocalPreviewWorkbenchNarrow, RefUpdateWorkbenchWide, RefUpdateWorkbenchNarrow, RevisionRangeWorkbenchWide, RevisionRangeWorkbenchNarrow, RemoteConfigWorkbenchWide, RemoteConfigWorkbenchNarrow, RewriteWorkbenchWide, RewriteWorkbenchNarrow, RevisionResolveWorkbenchWide, RevisionResolveWorkbenchNarrow, FetchReviewWorkbenchWide, FetchReviewWorkbenchNarrow, RevisionFormatWorkbenchWide, RevisionFormatWorkbenchNarrow, PullReviewWorkbenchWide, PullReviewWorkbenchNarrow, UrlWorkbenchWide, UrlWorkbenchNarrow, LiveRefsWorkbenchWide, LiveRefsWorkbenchNarrow, LiveRefsSwitchWide, LiveRefsSwitchNarrow, UnbornReopenWorkbenchWide, UnbornReopenWorkbenchNarrow, DaemonWorkbenchWide, DaemonWorkbenchNarrow, CvsWorkbenchWide, CvsWorkbenchNarrow, GitkWorkbenchWide, GitkWorkbenchNarrow, ArchWorkbenchWide, ArchWorkbenchNarrow, ComponentAskpassDiagnosticModal, CheckoutStateWorkbenchWide, CheckoutStateWorkbenchNarrow, BinaryStageExportModal, SnapshotZipCollisionModal, ContributorWorkbenchWide, ContributorWorkbenchNarrow, IntegrityWorkbenchWide, IntegrityWorkbenchNarrow, TreeCompareWorkbenchWide, TreeCompareWorkbenchNarrow, PackIndexWorkbenchWide, PackIndexWorkbenchNarrow, ScriptLocaleWorkbenchWide, ScriptLocaleWorkbenchNarrow, LegacyHttpPushWorkbenchWide, LegacyHttpPushWorkbenchNarrow, CommitSignatureWorkbenchWide, CommitSignatureWorkbenchNarrow, CvsExportWorkbenchWide, CvsExportWorkbenchNarrow, BisectWorkbenchWide, BisectWorkbenchNarrow, LegacyHttpFetchWorkbenchWide, LegacyHttpFetchWorkbenchNarrow, PatchStableWorkbenchWide, PatchStableWorkbenchNarrow, PatchFileCompareWorkbenchWide, PatchFileCompareWorkbenchNarrow, HookReviewWorkbenchWide, HookReviewWorkbenchNarrow, StreamTargetWorkbenchWide, StreamTargetWorkbenchNarrow, MailmapWorkbenchWide, MailmapWorkbenchNarrow, HttpsRemoteWorkbenchWide, HttpsRemoteWorkbenchNarrow, InitCompatWorkbenchWide, InitCompatWorkbenchNarrow, StripspaceWorkbenchWide, StripspaceWorkbenchNarrow, RegisteredWorktreeWorkbenchWide, RegisteredWorktreeWorkbenchNarrow, GraphVerifyWorkbenchWide, GraphVerifyWorkbenchNarrow, MidxVerifyWorkbenchWide, MidxVerifyWorkbenchNarrow, WriteOccupancyWorkbenchWide, WriteOccupancyWorkbenchNarrow, ArchiveSourceWorkbenchWide, ArchiveSourceWorkbenchNarrow, SubmoduleComponentWorkbenchWide, SubmoduleComponentWorkbenchNarrow, ArchiveWriterWorkbenchWide, ArchiveWriterWorkbenchNarrow, GraphicalPromptWorkbenchWide, GraphicalPromptWorkbenchNarrow, TrailerWorkbenchWide, TrailerWorkbenchNarrow, MailParseWorkbenchWide, MailParseWorkbenchNarrow, ExtractWorkbenchWide, ExtractWorkbenchNarrow, IndexExportWorkbenchWide, IndexExportWorkbenchNarrow, MissingObjectsWorkbenchWide, MissingObjectsWorkbenchNarrow, TagManagementWorkbenchWide, TagManagementWorkbenchNarrow, LfsPointerWorkbenchWide, LfsPointerWorkbenchNarrow, LiveIgnoreWorkbenchWide, LiveIgnoreWorkbenchNarrow, FtpsRemoteWorkbenchWide, FtpsRemoteWorkbenchNarrow };
+    enum class CaptureSurface { Unknown, ObjectWorkbenchWide, ObjectWorkbenchNarrow, ObjectInspectorModal, BranchWorkbenchWide, BranchWorkbenchNarrow, CommitFilesWorkbenchWide, CommitFilesWorkbenchNarrow, BatchWorkbenchWide, BatchWorkbenchNarrow, FetchWorkbenchWide, FetchWorkbenchNarrow, HistoryComparisonWorkbenchWide, HistoryComparisonWorkbenchNarrow, PushWorkbenchWide, PushWorkbenchNarrow, LineAttributionWorkbenchWide, LineAttributionWorkbenchNarrow, StoragePrivateWorkbenchWide, StoragePrivateWorkbenchNarrow, MaintenanceWorkbenchWide, MaintenanceWorkbenchNarrow, AttributesWorkbenchWide, AttributesWorkbenchNarrow, AuthClientWorkbenchWide, AuthClientWorkbenchNarrow, WebWorkbenchWide, WebWorkbenchNarrow , IdentityWorkbenchWide, IdentityWorkbenchNarrow, ReferenceWorkbenchWide, ReferenceWorkbenchNarrow, ReportWorkbenchWide, ReportWorkbenchNarrow, SymbolicWorkbenchWide, SymbolicWorkbenchNarrow, ReplacementWorkbenchWide, ReplacementWorkbenchNarrow, LocalPreviewWorkbenchWide, LocalPreviewWorkbenchNarrow, RefUpdateWorkbenchWide, RefUpdateWorkbenchNarrow, RevisionRangeWorkbenchWide, RevisionRangeWorkbenchNarrow, RemoteConfigWorkbenchWide, RemoteConfigWorkbenchNarrow, RewriteWorkbenchWide, RewriteWorkbenchNarrow, RevisionResolveWorkbenchWide, RevisionResolveWorkbenchNarrow, FetchReviewWorkbenchWide, FetchReviewWorkbenchNarrow, RevisionFormatWorkbenchWide, RevisionFormatWorkbenchNarrow, PullReviewWorkbenchWide, PullReviewWorkbenchNarrow, UrlWorkbenchWide, UrlWorkbenchNarrow, LiveRefsWorkbenchWide, LiveRefsWorkbenchNarrow, LiveRefsSwitchWide, LiveRefsSwitchNarrow, UnbornReopenWorkbenchWide, UnbornReopenWorkbenchNarrow, DaemonWorkbenchWide, DaemonWorkbenchNarrow, CvsWorkbenchWide, CvsWorkbenchNarrow, GitkWorkbenchWide, GitkWorkbenchNarrow, ArchWorkbenchWide, ArchWorkbenchNarrow, ComponentAskpassDiagnosticModal, CheckoutStateWorkbenchWide, CheckoutStateWorkbenchNarrow, BinaryStageExportModal, SnapshotZipCollisionModal, ContributorWorkbenchWide, ContributorWorkbenchNarrow, IntegrityWorkbenchWide, IntegrityWorkbenchNarrow, TreeCompareWorkbenchWide, TreeCompareWorkbenchNarrow, PackIndexWorkbenchWide, PackIndexWorkbenchNarrow, ScriptLocaleWorkbenchWide, ScriptLocaleWorkbenchNarrow, LegacyHttpPushWorkbenchWide, LegacyHttpPushWorkbenchNarrow, CommitSignatureWorkbenchWide, CommitSignatureWorkbenchNarrow, CvsExportWorkbenchWide, CvsExportWorkbenchNarrow, BisectWorkbenchWide, BisectWorkbenchNarrow, LegacyHttpFetchWorkbenchWide, LegacyHttpFetchWorkbenchNarrow, PatchStableWorkbenchWide, PatchStableWorkbenchNarrow, PatchFileCompareWorkbenchWide, PatchFileCompareWorkbenchNarrow, HookReviewWorkbenchWide, HookReviewWorkbenchNarrow, StreamTargetWorkbenchWide, StreamTargetWorkbenchNarrow, MailmapWorkbenchWide, MailmapWorkbenchNarrow, HttpsRemoteWorkbenchWide, HttpsRemoteWorkbenchNarrow, InitCompatWorkbenchWide, InitCompatWorkbenchNarrow, StripspaceWorkbenchWide, StripspaceWorkbenchNarrow, RepositoryStructureWorkbenchWide, RepositoryStructureWorkbenchNarrow, RegisteredWorktreeWorkbenchWide, RegisteredWorktreeWorkbenchNarrow, GraphVerifyWorkbenchWide, GraphVerifyWorkbenchNarrow, MidxVerifyWorkbenchWide, MidxVerifyWorkbenchNarrow, WriteOccupancyWorkbenchWide, WriteOccupancyWorkbenchNarrow, ArchiveSourceWorkbenchWide, ArchiveSourceWorkbenchNarrow, SubmoduleComponentWorkbenchWide, SubmoduleComponentWorkbenchNarrow, ArchiveWriterWorkbenchWide, ArchiveWriterWorkbenchNarrow, GraphicalPromptWorkbenchWide, GraphicalPromptWorkbenchNarrow, TrailerWorkbenchWide, TrailerWorkbenchNarrow, MailParseWorkbenchWide, MailParseWorkbenchNarrow, ExtractWorkbenchWide, ExtractWorkbenchNarrow, IndexExportWorkbenchWide, IndexExportWorkbenchNarrow, MissingObjectsWorkbenchWide, MissingObjectsWorkbenchNarrow, TagManagementWorkbenchWide, TagManagementWorkbenchNarrow, LfsPointerWorkbenchWide, LfsPointerWorkbenchNarrow, LiveIgnoreWorkbenchWide, LiveIgnoreWorkbenchNarrow, FtpsRemoteWorkbenchWide, FtpsRemoteWorkbenchNarrow };
     // Observe the existing real responsive layout. The production nav reveal
     // and toolbar reflow are queued after viewport/range changes; tests must
     // let those settle before one capture, never scroll or retry a failed PNG.
@@ -218,6 +218,44 @@ class WorkspaceFlowTest final : public QObject {
         int i=0;for(auto *button:buttons){if(!button||!button->isVisible()||button->visibleRegion().boundingRect().size()!=button->size())return QStringLiteral("action %1 visible=%2 region=%3 actual=%4").arg(i).arg(button&&button->isVisible()).arg(button?rectText(button->visibleRegion().boundingRect()):QStringLiteral("missing"),button?rectText(button->rect()):QStringLiteral("missing"));++i;}
         for(const auto *key:{"toolbar","sidebarNavigation","statusBar"}){auto *c=w->findChild<QWidget*>(key);if(!c||!c->isVisible()||c->visibleRegion().isEmpty())return QStringLiteral("shell %1 visible=%2 region=%3").arg(QString::fromLatin1(key)).arg(c&&c->isVisible()).arg(c?rectText(c->visibleRegion().boundingRect()):QStringLiteral("missing"));}
         return {};
+    }
+    static QString repositoryStructureCaptureIssue(MainWindow *w,const QSize &size){
+        if(!w||!w->isWindow()||!w->isVisible()||w->size()!=size||!w->repositoryStructureCurrent()||!w->structurePanel_||!w->structurePanel_->isVisible()||QApplication::activeModalWidget())
+            return QStringLiteral("GD013 current real workbench/receipt/size");
+        const auto &q=*w->structureSubmitted_;const auto &v=*w->structureResult_;
+        if(!q.capture_probe_receipt()||!w->validRepositoryStructureProbeReceipt(v)||!q.trust_selected()||!q.include_worktrees()||q.selected_path_key().empty()||q.selected_path_key()!=w->structureIntentKey_.toStdString()||
+           v.tree_id()!=w->repo_.tree_id()||v.selected_path_key()!=q.selected_path_key()||!v.linked()||!v.has_associated()||v.common_dir()!=w->repo_.common_dir()||v.index_path().empty()||v.object_dir().empty()||
+           (v.ref_storage()!="files"&&v.ref_storage()!="reftable"))return QStringLiteral("GD013 exact linked read scope");
+        auto *panel=w->structurePanel_;auto *rows=panel->findChild<QTableWidget*>("repositoryStructureRows");auto *registered=panel->findChild<QTableWidget*>("repositoryStructureWorktrees");auto *split=panel->findChild<QSplitter*>("repositoryStructureSplit");
+        auto *filter=panel->findChild<QLineEdit*>("repositoryStructureFilter");auto *include=panel->findChild<QCheckBox*>("repositoryStructureInclude");auto *raw=panel->findChild<QCheckBox*>("repositoryStructureRaw");
+        auto *selection=panel->findChild<QPlainTextEdit*>("repositoryStructureSelection");auto *scope=panel->findChild<QLabel*>("repositoryStructureObservedRoot");
+        auto *view=panel->findChild<QPushButton*>("repositoryStructureSelect");auto *refresh=panel->findChild<QPushButton*>("repositoryStructureRefresh");auto *copy=panel->findChild<QPushButton*>("repositoryStructureCopy");auto *rawOutput=panel->findChild<QPushButton*>("repositoryStructureProbeReceipt");
+        if(!rows||!registered||!split||!filter||!include||!raw||!selection||!scope||!view||!refresh||!copy||!rawOutput||rows->rowCount()!=8||rows->columnCount()!=3||
+           !filter->text().isEmpty()||!include->isChecked()||!include->isEnabled()||raw->isChecked()||!raw->isEnabled()||!selection->isReadOnly()||selection->toPlainText()!=QString::fromUtf8(w->structureIntentKey_)||
+           selection->toolTip()!=QStringLiteral("<qt>%1</qt>").arg(selection->toPlainText().toHtmlEscaped())||selection->accessibleDescription()!=selection->toPlainText()||
+           scope->accessibleDescription()!=QString::fromStdString(v.root())||!view->isEnabled()||!refresh->isEnabled()||!copy->isEnabled()||!rawOutput->isEnabled()||
+           split->sizes().size()!=2||split->sizes().at(1)<=split->sizes().at(0)||rows->horizontalScrollBar()->maximum()!=0)return QStringLiteral("GD013 real selected query/controls/proportions");
+        const int picked=registered->currentRow();if(picked<0||!registered->item(picked,0)||registered->item(picked,0)->data(Qt::UserRole).toByteArray()!=w->structureIntentKey_||!registered->item(picked,0)->isSelected())return QStringLiteral("GD013 exact retained registered row");
+        const QStringList values{QString::fromStdString(v.root()),QString::fromStdString(v.git_dir()),QString::fromStdString(v.common_dir()),QString::fromStdString(v.index_path()),QString::fromStdString(v.object_dir()),QString::fromStdString(v.object_format()),QString::fromStdString(v.ref_storage()),QStringLiteral("关联工作树")};
+        for(int i=0;i<values.size();++i){auto *cell=rows->item(i,1);if(!cell||cell->text()!=values.at(i)||cell->toolTip()!=QStringLiteral("<qt>%1</qt>").arg(cell->text().toHtmlEscaped())||rows->isRowHidden(i))return QStringLiteral("GD013 exact complete structure row %1").arg(i);}
+        auto full=[](QWidget *x){return x&&x->isVisible()&&QRegion(x->rect()).subtracted(x->visibleRegion()).isEmpty();};
+        // Selected result row is explicitly in the actual viewport; the
+        // complete long path must be painted across real wrapped lines, not
+        // an elided model value. Remaining rows are independently scrollable.
+        if(rows->currentRow()!=3||!rows->item(3,1)->isSelected()||!full(rows->viewport()))return QStringLiteral("GD013 selected index row absent");
+        for(int col=0;col<3;++col){
+            const auto *cell=rows->item(3,col);const auto rect=rows->visualItemRect(cell),area=rect.adjusted(8,4,-8,-4);
+            if(!area.isValid()||!QRegion(rect).subtracted(rows->viewport()->visibleRegion()).isEmpty())return QStringLiteral("GD013 selected row clipped %1").arg(col);
+            QTextLayout layout(cell->text(),rows->font());QTextOption option;option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);layout.setTextOption(option);layout.beginLayout();int covered=0,lines=0;bool fits=true;
+            while(true){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(area.width());fits&=line.textStart()==covered&&line.naturalTextWidth()<=area.width()+0.01;covered+=line.textLength();++lines;}
+            layout.endLayout();if(!fits||covered!=cell->text().size()||lines*rows->fontMetrics().lineSpacing()>area.height())return QStringLiteral("GD013 actual wrapped index path clipped %1 area=%2x%3 lines=%4").arg(col).arg(area.width()).arg(area.height()).arg(lines);
+        }
+        if(!full(filter)||!full(include)||!full(raw)||!full(view)||!full(refresh)||!full(copy)||!full(rawOutput))return QStringLiteral("GD013 whole visible query/action controls clipped");
+        auto *title=w->structurePage_->findChild<QLabel*>("title");auto *cap=w->structurePage_->findChild<QLabel*>("repositoryStructureCapability");auto *safe=w->structurePage_->findChild<QLabel*>("repositoryStructureReadOnly");
+        const QList<QLabel*> badges{title,cap,safe};const QStringList badgeText{QStringLiteral("仓库结构"),QStringLiteral("git repo"),QStringLiteral("只读预览")};
+        for(int i=0;i<badges.size();++i){auto *badge=badges.at(i);if(!full(badge)||badge->text()!=badgeText.at(i)||badge->wordWrap()||badge->fontMetrics().horizontalAdvance(badge->text())>badge->contentsRect().width()||badge->fontMetrics().height()>badge->contentsRect().height()||badge->sizeHint().width()>badge->width()||badge->sizeHint().height()>badge->height())return QStringLiteral("GD013 title/capability/read-only badge clipped %1").arg(i);}
+        auto *command=panel->findChild<QLabel*>("repositoryStructureCommand");if(!full(command)||command->text()!=QStringLiteral("git rev-parse --absolute-git-dir / --git-common-dir / --git-path")||!command->wordWrap()||command->heightForWidth(command->width())<=0||command->heightForWidth(command->width())>command->height())return QStringLiteral("GD013 fixed command preview clipped");
+        return remoteScopeGeometryIssue(w,w->repoOverview_,rows,{view,refresh,copy,rawOutput});
     }
     static QString registeredWorktreeCaptureIssue(MainWindow *w,const QSize &size){
         if(!w||!w->isWindow()||!w->isVisible()||w->size()!=size||!w->registeredWorktreeCurrent()||w->status_->text()!=w->registeredWorktreeStatus_->text()||!w->registeredWorktreePage_->isVisible())return QStringLiteral("GD052 actual current scope/size/status");
@@ -1777,6 +1815,11 @@ class WorkspaceFlowTest final : public QObject {
             if(!w||w->repo_.object_format()!="sha1"||QString::fromLatin1(QTest::currentDataTag()?QTest::currentDataTag():"")!="sha1"||QString::fromLatin1(QTest::currentTestFunction())!="initCompatWorkbenchActualCatalogAndPassiveHandoff"||name!=(wide?"GD-188-path-handoff-full-workbench":"GD-188-path-handoff-narrow-workbench")||!initCompatCaptureIssue(w,wide?QSize(1600,900):QSize(1100,650)).isEmpty())return false;
             const auto &v=*w->initCompatResult_;auto *rows=w->initCompatRows_;const auto catalog=v.catalog_state();const auto expectedCatalog=catalog=="builtin_listed"?QStringLiteral("内建目录列出 init-db"):catalog=="catalog_listed"?QStringLiteral("命令目录列出 init-db"):catalog=="probe_failed"?QStringLiteral("目录检测失败"):QStringLiteral("目录未列出（不代表不存在）");if(v.screen()!=188||!v.context_verified()||v.tree_id()!=w->repo_.tree_id()||!rows->item(0,1)||rows->item(0,1)->text()!=expectedCatalog||!rows->item(1,1)||rows->item(1,1)->text()!=QStringLiteral("已打开工作树")||!rows->item(2,1)||rows->item(2,1)->text()!="main"||!rows->item(3,1)||rows->item(3,1)->text()!=QStringLiteral("仅路径；不创建仓库")||!w->initCompatStatus_->text().contains(QStringLiteral("不重复初始化")))return false;
             scope=wide?"workbench_wide":"workbench_narrow";surfaceId="init_compat_path_handoff_page";
+        }else if(surface==CaptureSurface::RepositoryStructureWorkbenchWide||surface==CaptureSurface::RepositoryStructureWorkbenchNarrow){
+            auto *w=qobject_cast<MainWindow*>(dialog);const bool wide=surface==CaptureSurface::RepositoryStructureWorkbenchWide;
+            if(!w||w->repo_.object_format()!="sha1"||QString::fromLatin1(QTest::currentDataTag()?QTest::currentDataTag():"")!="sha1"||QString::fromLatin1(QTest::currentTestFunction())!="repositoryStructureWorkbenchActualSelectedAndLateScope"||name!=(wide?"GD-013-selected-linked-full-workbench":"GD-013-selected-linked-narrow-workbench"))return false;
+            const auto issue=repositoryStructureCaptureIssue(w,wide?QSize(1600,900):QSize(1100,650));if(!issue.isEmpty()){qWarning().noquote()<<"GD013 source capture rejected"<<issue;return false;}
+            scope=wide?"workbench_wide":"workbench_narrow";surfaceId="repository_structure_selected_linked_page";
         }else if(surface==CaptureSurface::RegisteredWorktreeWorkbenchWide||surface==CaptureSurface::RegisteredWorktreeWorkbenchNarrow){
             auto *w=qobject_cast<MainWindow*>(dialog);const bool wide=surface==CaptureSurface::RegisteredWorktreeWorkbenchWide;
             if(!w||w->repo_.object_format()!="sha1"||QString::fromLatin1(QTest::currentDataTag()?QTest::currentDataTag():"")!="sha1"||QString::fromLatin1(QTest::currentTestFunction())!="registeredWorktreeWorkbenchActualSelectedAndLateScope"||name!=(wide?"GD-052-registered-selected-full-workbench":"GD-052-registered-selected-narrow-workbench"))return false;
@@ -5032,7 +5075,7 @@ private slots:
         auto *visibleRefresh=window.structurePanel_->findChild<QPushButton*>("repositoryStructureRefresh");QVERIFY(visibleRefresh&&visibleRefresh->isVisible());
         QTRY_VERIFY(window.structurePage_->rect().contains(visibleRefresh->mapTo(window.structurePage_,visibleRefresh->rect().topLeft()))&&window.structurePage_->rect().contains(visibleRefresh->mapTo(window.structurePage_,visibleRefresh->rect().bottomRight())));
         const auto narrowWidth=table->columnWidth(1);
-        const auto linkedIndex=table->item(3,1)->text();QCOMPARE(table->item(3,1)->toolTip(),linkedIndex);
+        const auto linkedIndex=table->item(3,1)->text();QCOMPARE(table->item(3,1)->toolTip(),QStringLiteral("<qt>%1</qt>").arg(linkedIndex.toHtmlEscaped()));
         if(table->fontMetrics().horizontalAdvance(linkedIndex)>narrowWidth-18)
             QTRY_VERIFY(table->rowHeight(3)>=2*table->fontMetrics().lineSpacing()+12);
         auto *copy=window.structurePanel_->findChild<QPushButton*>("repositoryStructureCopy");QVERIFY(copy);
@@ -5049,6 +5092,179 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);QVERIFY(window.hasRepo_);QVERIFY(!window.structurePanel_);
         QCOMPARE(window.repo_.tree_id(),tree);QCOMPARE(window.pages_->currentWidget(),window.recentPage_);
         QVERIFY(recentNav->property("shellNavActive").toBool()&&!window.repoOverview_->property("shellNavActive").toBool()&&!window.historyNav_->property("shellNavActive").toBool());QCOMPARE(context->text(),QStringLiteral("最近仓库"));
+    }
+
+    void repositoryStructureWorkbenchActualSelectedAndLateScope_data(){QTest::addColumn<QString>("format");QTest::newRow("sha1")<<QStringLiteral("sha1");QTest::newRow("sha256")<<QStringLiteral("sha256");}
+    void repositoryStructureWorkbenchActualSelectedAndLateScope(){
+        using namespace gitdock::v1;QFETCH(QString,format);const int width=format=="sha256"?64:40;
+        auto native=[&](const QString &dir,const QStringList &args)->std::optional<QByteArray>{QProcess p;p.setProcessEnvironment(fixtureGitEnvironment());p.setWorkingDirectory(dir);
+            p.start(git_,QStringList{"-c","core.autocrlf=false","-c","commit.gpgsign=false","-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","maintenance.auto=false","-c","gc.auto=0"}+args);
+            if(!p.waitForStarted(15000))return {};p.closeWriteChannel();if(!fixtureNativeSucceeded(p))return {};return p.readAllStandardOutput();};
+        auto line=[&](const QString &dir,const QStringList &args){const auto v=native(dir,args);return v?QString::fromUtf8(v->trimmed()):QString();};
+        auto samePath=[](const QString &x,const QString &y){const auto a=QFileInfo(x).canonicalFilePath(),b=QFileInfo(y).canonicalFilePath();return !a.isEmpty()&&!b.isEmpty()&&a==b;};
+        const auto head=line(root_,{"rev-parse","HEAD"});QVERIFY(fixtureFullOid(head.toLatin1(),width));
+        QTemporaryDir linked;QVERIFY(linked.isValid());const auto home=QFileInfo(linked.path()).canonicalFilePath();QVERIFY(!home.isEmpty());
+        const auto a=QDir(home).filePath("selected A worktree"),b=QDir(home).filePath("selected B & worktree");QVERIFY(!QFileInfo::exists(a)&&!QFileInfo::exists(b));
+        QVERIFY(native(root_,{"worktree","add","-qb","gd013-a",a,head}));QVERIFY(native(root_,{"worktree","add","-qb","gd013-b",b,head}));
+        for(const auto &dir:{a,b}){QFile f(QDir(dir).filePath("selected dirty.txt"));const QByteArray staged="staged independently\n",dirty="retained worktree edit\n";
+            QVERIFY(f.open(QIODevice::WriteOnly|QIODevice::NewOnly));QCOMPARE(f.write(staged),qint64(staged.size()));f.close();QVERIFY(native(dir,{"add","--","selected dirty.txt"}));QVERIFY(f.open(QIODevice::WriteOnly|QIODevice::Truncate));QCOMPARE(f.write(dirty),qint64(dirty.size()));f.close();}
+        const auto common=line(root_,{"rev-parse","--path-format=absolute","--git-common-dir"}),objects=line(root_,{"rev-parse","--path-format=absolute","--git-path","objects"}),sourceIndex=line(root_,{"rev-parse","--path-format=absolute","--git-path","index"}),refStorage=line(root_,{"rev-parse","--show-ref-format"});
+        const auto aGit=line(a,{"rev-parse","--absolute-git-dir"}),bGit=line(b,{"rev-parse","--absolute-git-dir"}),aIndex=line(a,{"rev-parse","--path-format=absolute","--git-path","index"}),bIndex=line(b,{"rev-parse","--path-format=absolute","--git-path","index"});
+        QVERIFY(!aGit.isEmpty()&&!bGit.isEmpty()&&!aIndex.isEmpty()&&!bIndex.isEmpty()&&!samePath(aGit,bGit)&&!samePath(aIndex,bIndex)&&!samePath(sourceIndex,aIndex)&&!samePath(sourceIndex,bIndex));
+        QVERIFY(samePath(line(a,{"rev-parse","--path-format=absolute","--git-common-dir"}),common)&&samePath(line(b,{"rev-parse","--path-format=absolute","--git-common-dir"}),common)&&samePath(line(a,{"rev-parse","--path-format=absolute","--git-path","objects"}),objects)&&samePath(line(b,{"rev-parse","--path-format=absolute","--git-path","objects"}),objects));
+        QVERIFY((refStorage=="files"||refStorage=="reftable")&&line(a,{"rev-parse","--show-ref-format"})==refStorage&&line(b,{"rev-parse","--show-ref-format"})==refStorage);
+        auto aBranch=line(a,{"symbolic-ref","HEAD"}),bBranch=line(b,{"symbolic-ref","HEAD"});QCOMPARE(aBranch,QStringLiteral("refs/heads/gd013-a"));QCOMPARE(bBranch,QStringLiteral("refs/heads/gd013-b"));
+        const auto raw=native(root_,{"worktree","list","--porcelain","-z"});QVERIFY(raw&&!raw->isEmpty());QByteArray rawA,rawB;QList<QByteArray> record;
+        for(const auto &item:raw->split('\0')){if(!item.isEmpty()){record.append(item);continue;}if(record.isEmpty())continue;
+            if(record.first().startsWith("worktree ")){const auto key=record.first().mid(9);if(samePath(QString::fromUtf8(key),a)){QVERIFY(rawA.isEmpty()&&record.contains("branch "+aBranch.toUtf8()));rawA=key;}if(samePath(QString::fromUtf8(key),b)){QVERIFY(rawB.isEmpty()&&record.contains("branch "+bBranch.toUtf8()));rawB=key;}}record.clear();}
+        QVERIFY(!rawA.isEmpty()&&!rawB.isEmpty()&&rawA!=rawB);
+        auto seal=[](const QString &dir){QMap<QString,QByteArray> out;QDirIterator it(dir,QDir::Files|QDir::Hidden|QDir::System,QDirIterator::Subdirectories);
+            while(it.hasNext()){const auto path=it.next();QFile f(path);if(QFileInfo(path).isSymLink()||!f.open(QIODevice::ReadOnly))return QMap<QString,QByteArray>{};out.insert(QDir(dir).relativeFilePath(path),f.readAll());}return out;};
+
+        // Separate native oracle: safe stdout bytes (not reconstructed from
+        // typed fields). The path probes remain intentionally withheld.
+        QMap<QString,QList<QByteArray>> literals;
+        for(const auto &dir:{root_,a,b}){
+            const auto bare=native(dir,{"rev-parse","--is-bare-repository"}),fmt=native(dir,{"rev-parse","--show-object-format"}),ref=native(dir,{"rev-parse","--show-ref-format"});
+            auto literal=[](const QByteArray &bytes,const QByteArray &value){return bytes==value||bytes==value+"\n";};
+            QVERIFY(bare&&fmt&&ref&&literal(*bare,"false")&&literal(*fmt,format.toUtf8())&&literal(*ref,refStorage.toUtf8()));
+            literals.insert(dir,{*bare,*fmt,*ref});
+        }
+        auto authenticProbe=[&](const RepositoryStructure &v,const QString &dir){
+            if(!MainWindow::validRepositoryStructureProbeReceipt(v)||v.bare()||!literals.contains(dir))return false;
+            const auto expected=literals.value(dir);
+            for(int i=0;i<16;++i){
+                const auto &row=v.probe_receipt().observations(i);
+                if(row.execution()!=STRUCTURE_PROBE_EXECUTION_EXITED||!row.has_exit_code()||row.exit_code()!=0||row.value()!=STRUCTURE_PROBE_VALUE_VALIDATED)return false;
+                const int col=i%8;
+                if(col==2||col==4||col==7){
+                    const auto bytes=expected.at(col==2?0:col==4?1:2);
+                    if(row.output()!=STRUCTURE_PROBE_OUTPUT_LITERAL||row.literal_stdout()!=bytes.toStdString())return false;
+                }else if(row.output()!=STRUCTURE_PROBE_OUTPUT_PATH_WITHHELD||!row.literal_stdout().empty())return false;
+            }
+            return true;
+        };
+        const auto before=seal(root_),beforeA=seal(a),beforeB=seal(b);QVERIFY(!before.isEmpty()&&!beforeA.isEmpty()&&!beforeB.isEmpty());
+        MainWindow w;w.resize(1600,900);w.show();w.activateWindow();w.gitPath_=git_;w.pendingOpen_=root_;w.core_.start();QTRY_VERIFY_WITH_TIMEOUT(w.hasRepo_&&!w.active_&&!w.pending_,30000);
+        QCOMPARE(w.repo_.object_format(),format.toStdString());const auto tree=w.repo_.tree_id(),repo=w.repo_.repo_id(),openedHead=w.repo_.head_oid();
+        auto registration=[&]()->QTableWidget*{return w.structurePanel_?w.structurePanel_->findChild<QTableWidget*>("repositoryStructureWorktrees"):nullptr;};
+        auto resultRows=[&]()->QTableWidget*{return w.structurePanel_?w.structurePanel_->findChild<QTableWidget*>("repositoryStructureRows"):nullptr;};
+        auto choose=[&](const QByteArray &key){auto *rows=registration();if(!rows)return false;for(int i=0;i<rows->rowCount();++i){auto *item=rows->item(i,0);if(item&&item->data(Qt::UserRole).toByteArray()==key){
+            rows->setCurrentCell(i,0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);rows->selectRow(i);return w.structureIntentKey_==key;} }return false;};
+        auto authenticSelected=[&](const RepositoryStructure &v,const QByteArray &key,const QString &rootPath,const QString &gitDir,const QString &index){
+            return v.tree_id()==tree&&v.selected_path_key()==key.toStdString()&&v.linked()&&v.has_associated()&&samePath(QString::fromStdString(v.root()),rootPath)&&samePath(QString::fromStdString(v.git_dir()),gitDir)&&samePath(QString::fromStdString(v.index_path()),index)&&samePath(QString::fromStdString(v.object_dir()),objects)&&samePath(QString::fromStdString(v.common_dir()),common)&&v.observed_tree_id()==v.git_dir()&&v.object_format()==format.toStdString()&&v.ref_storage()==refStorage.toStdString();};
+        auto viewButton=[&]{return w.structurePanel_?w.structurePanel_->findChild<QPushButton*>("repositoryStructureSelect"):nullptr;};
+        bool authentic=true,armed=true,retired=false,oldCallbacksBlocked=false;int catalog=0,replies=0,failures=0;RepositoryStructure fresh;
+        QVERIFY(disconnect(&w.core_,&CoreClient::response,&w,&MainWindow::result));
+        connect(&w.core_,&CoreClient::response,&w,[&](const Response &r){
+            if(w.active_&&w.active_->kind==MainWindow::Kind::RepositoryStructure&&r.request_id()==w.active_->request.request_id()){
+                const auto q=w.active_->request.repository_structure();authentic&=r.generation()==w.active_->request.generation()&&r.generation()==w.generation_&&q.tree_id()==tree&&q.include_worktrees()&&q.capture_probe_receipt();
+                if(r.has_repository_structure()){
+                    const auto &v=r.repository_structure();
+                    if(q.selected_path_key().empty()){++catalog;authentic&=!q.trust_selected()&&v.tree_id()==tree&&v.has_associated()&&v.associated().entries_size()==3&&authenticProbe(v,root_);}
+                    else if(armed){armed=false;++replies;authentic&=q.trust_selected()&&q.selected_path_key()==rawA.toStdString()&&authenticSelected(v,rawA,a,aGit,aIndex)&&authenticProbe(v,a);
+                        const auto gen=w.generation_,epoch=w.structureEpoch_,id=w.id_;auto *panel=w.structurePanel_;
+                        auto *copy=panel->findChild<QPushButton*>("repositoryStructureCopy");auto *selector=viewButton();auto *probe=panel->findChild<QPushButton*>("repositoryStructureProbeReceipt");
+                        authentic&=w.structurePending_&&panel->isVisible()&&registration()->isEnabled()&&resultRows()->rowCount()==0&&copy&&!copy->isEnabled()&&selector&&!selector->isEnabled()&&probe&&!probe->isEnabled()&&!w.structureProbeDialog_;
+                        const bool first=choose(rawB),second=choose(rawA);
+                        retired=first&&second&&w.structurePanel_==panel&&w.structureIntentKey_==rawA&&w.generation_>gen&&w.structureEpoch_>epoch&&w.id_==id+1&&w.cancelSent_&&
+                            !w.structurePending_&&!w.structureSubmitted_&&!w.structureResult_&&!w.repositoryStructureCurrent()&&registration()->isEnabled()&&resultRows()->rowCount()==0&&!copy->isEnabled()&&!selector->isEnabled()&&probe&&!probe->isEnabled()&&!w.structureProbeDialog_&&!w.pending_;
+                    }else{
+                        ++replies;authentic&=q.trust_selected()&&q.selected_path_key()==rawB.toStdString()&&authenticSelected(v,rawB,b,bGit,bIndex)&&authenticProbe(v,b);fresh=v;
+                        // Old callbacks can be queued while the new authentic
+                        // result installs a new panel; exercise those signals
+                        // before the retired old panel's deleteLater drains.
+                        QPointer<QWidget> old(w.structurePanel_);auto *oldRows=old?old->findChild<QTableWidget*>("repositoryStructureRows"):nullptr;
+                        auto *oldRaw=old?old->findChild<QCheckBox*>("repositoryStructureRaw"):nullptr;auto *oldFilter=old?old->findChild<QLineEdit*>("repositoryStructureFilter"):nullptr;
+                        auto *oldCopy=old?old->findChild<QPushButton*>("repositoryStructureCopy"):nullptr;auto *oldRegistrationCopy=old?old->findChild<QAction*>("repositoryStructureCopyRegistration"):nullptr;
+                        auto *oldProbe=old?old->findChild<QPushButton*>("repositoryStructureProbeReceipt"):nullptr;
+                        if(!oldRows||!oldRaw||!oldFilter||!oldCopy||!oldRegistrationCopy||!oldProbe)authentic=false;
+                        const auto sentinel=QStringLiteral("gd013 retired callback clipboard sentinel");QApplication::clipboard()->setText(sentinel);
+                        w.result(r);
+                        if(old&&oldRows&&oldRaw&&oldFilter&&oldCopy&&oldRegistrationCopy&&oldProbe&&old.data()!=w.structurePanel_&&w.repositoryStructureCurrent()){
+                            oldRaw->setChecked(true);oldFilter->setText("index");
+                            const bool click=QMetaObject::invokeMethod(oldCopy,"clicked",Qt::DirectConnection,Q_ARG(bool,false));
+                            const bool registrationClick=QMetaObject::invokeMethod(oldRegistrationCopy,"triggered",Qt::DirectConnection,Q_ARG(bool,false));
+                            bool unexpectedModal=false;QTimer escape;escape.setSingleShot(true);connect(&escape,&QTimer::timeout,&w,[&]{unexpectedModal=true;unwindFixtureModals();});escape.start(500);
+                            const bool probeClick=QMetaObject::invokeMethod(oldProbe,"clicked",Qt::DirectConnection,Q_ARG(bool,false));escape.stop();
+                            oldCallbacksBlocked=click&&registrationClick&&probeClick&&!unexpectedModal&&!w.structureProbeDialog_&&!QApplication::activeModalWidget()&&oldRows->rowCount()==0&&QApplication::clipboard()->text()==sentinel&&w.repositoryStructureCurrent()&&resultRows()->rowCount()==8;
+                        }return;
+                    }
+                }else if(r.has_failure())++failures;else authentic=false;
+            }w.result(r);
+        });
+        w.repoOverview_->click();QTRY_VERIFY_WITH_TIMEOUT(w.repositoryStructureCurrent(),30000);QVERIFY(authentic&&catalog==1&&replies==0&&failures==0&&resultRows()->rowCount()==8);
+        const auto ask=[&](const QByteArray &selected,bool accept){
+            auto *view=viewButton();if(!view||!view->isEnabled())return false;
+            bool answered=false,valid=true;QTimer timer;timer.setInterval(10);QElapsedTimer elapsed;elapsed.start();
+            connect(&timer,&QTimer::timeout,&w,[&]{if(elapsed.elapsed()>5000){valid=false;unwindFixtureModals();return;}if(answered)return;auto *d=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());if(!d)return;
+                if(d->defaultButton()!=d->button(QMessageBox::Cancel)||!d->text().contains(QString::fromUtf8(selected))||!d->text().contains(QStringLiteral("不会切换当前工作树或执行写入"))){valid=false;d->reject();return;}
+                auto *button=d->button(accept?QMessageBox::Yes:QMessageBox::Cancel);answered=button&&postModal(button,"click");if(!answered){valid=false;d->reject();}
+            });timer.start();view->click();timer.stop();return answered&&valid&&!QApplication::activeModalWidget();
+        };
+        const auto initial=w.id_;QVERIFY(choose(rawA));QVERIFY(!w.repositoryStructureCurrent()&&!w.active_&&w.id_==initial&&resultRows()->rowCount()==0&&viewButton()->isEnabled());
+        QVERIFY(ask(rawA,true));QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&!w.pending_,30000);
+        QVERIFY(authentic&&retired&&!armed&&catalog==1&&replies==1&&failures==0&&!w.repositoryStructureCurrent()&&w.structureIntentKey_==rawA&&resultRows()->rowCount()==0&&viewButton()->isEnabled());
+        QCOMPARE(seal(root_),before);QCOMPARE(seal(a),beforeA);QCOMPARE(seal(b),beforeB);
+        const auto afterA=w.id_;QVERIFY(choose(rawB));QVERIFY(w.id_==afterA&&!w.active_&&!w.pending_&&!w.repositoryStructureCurrent()&&viewButton()->isEnabled());
+        QVERIFY(ask(rawB,false));QVERIFY(w.id_==afterA&&!w.active_&&!w.pending_&&resultRows()->rowCount()==0&&viewButton()->isEnabled());
+        QVERIFY(ask(rawB,true));QTRY_VERIFY_WITH_TIMEOUT(w.repositoryStructureCurrent(),30000);
+        QVERIFY(authentic&&oldCallbacksBlocked&&catalog==1&&replies==2&&failures==0&&w.id_==afterA+1&&w.repo_.tree_id()==tree&&w.repo_.repo_id()==repo&&w.repo_.head_oid()==openedHead);
+        QVERIFY(w.structureSubmitted_->capture_probe_receipt()&&w.structureResult_->has_probe_receipt());
+        QCOMPARE(w.structureResult_->probe_receipt().SerializeAsString(),fresh.probe_receipt().SerializeAsString());
+        // Structural rejection checks use private copies of the authentic
+        // response only; never inject a forged response into the product.
+        auto absent=fresh;absent.clear_probe_receipt();QVERIFY(!MainWindow::validRepositoryStructureProbeReceipt(absent));
+        auto malformed=fresh;malformed.mutable_probe_receipt()->set_version(2);QVERIFY(!MainWindow::validRepositoryStructureProbeReceipt(malformed));
+        malformed=fresh;malformed.mutable_probe_receipt()->mutable_observations(0)->set_literal_stdout("/not-disclosable");QVERIFY(!MainWindow::validRepositoryStructureProbeReceipt(malformed));
+        malformed=fresh;malformed.mutable_probe_receipt()->mutable_observations(2)->set_literal_stdout("false\nextra");QVERIFY(!MainWindow::validRepositoryStructureProbeReceipt(malformed));
+        malformed=fresh;malformed.mutable_probe_receipt()->mutable_observations(7)->set_exit_code(23);QVERIFY(!MainWindow::validRepositoryStructureProbeReceipt(malformed));
+        for(const int n:{2,4,7,10,12,15}){malformed=fresh;auto *row=malformed.mutable_probe_receipt()->mutable_observations(n);
+            row->set_output(STRUCTURE_PROBE_OUTPUT_UNAVAILABLE);row->clear_literal_stdout();QVERIFY(!MainWindow::validRepositoryStructureProbeReceipt(malformed));}
+        malformed=fresh;malformed.mutable_probe_receipt()->mutable_observations(9)->set_pass(STRUCTURE_PROBE_PASS_INITIAL);QVERIFY(!MainWindow::validRepositoryStructureProbeReceipt(malformed));
+        malformed=fresh;malformed.mutable_probe_receipt()->mutable_observations()->RemoveLast();QVERIFY(!MainWindow::validRepositoryStructureProbeReceipt(malformed));
+        auto *probeButton=w.structurePanel_->findChild<QPushButton*>("repositoryStructureProbeReceipt");QVERIFY(probeButton&&probeButton->isEnabled()&&probeButton->text()==QStringLiteral("脱敏回执"));
+        bool displayed=false,verifiedDisplay=false;const auto disclosureId=w.id_,disclosureEpoch=w.structureEpoch_;QTimer inspect;inspect.setInterval(10);QElapsedTimer limit;limit.start();
+        connect(&inspect,&QTimer::timeout,&w,[&]{
+            if(limit.elapsed()>5000){unwindFixtureModals();return;}
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            if(dialog->objectName()!="repositoryStructureProbeDialog"){dialog->reject();return;}displayed=true;
+            auto *table=dialog->findChild<QTableWidget*>("repositoryStructureProbeRows");auto *status=dialog->findChild<QLabel*>("repositoryStructureProbeStatus");
+            verifiedDisplay=table&&status&&status->text().contains(QStringLiteral("不是原始输出"))&&table->rowCount()==16&&table->columnCount()==6&&table->editTriggers()==QAbstractItemView::NoEditTriggers&&table->selectionMode()==QAbstractItemView::NoSelection;
+            if(verifiedDisplay)for(int i=0;i<16;++i){
+                const auto &row=fresh.probe_receipt().observations(i);auto *execution=table->item(i,2);auto *code=table->item(i,3);auto *value=table->item(i,4);auto *output=table->item(i,5);
+                QString expectedOutput=row.output()==STRUCTURE_PROBE_OUTPUT_PATH_WITHHELD?QStringLiteral("PATH_WITHHELD"):row.output()==STRUCTURE_PROBE_OUTPUT_LITERAL?QStringLiteral("LITERAL: ")+QString::fromStdString(row.literal_stdout()).replace("\n","\\n"):QStringLiteral("UNAVAILABLE");
+                verifiedDisplay&=execution&&execution->text()=="EXITED"&&code&&code->text()=="0"&&value&&value->text()=="VALIDATED"&&output&&output->text()==expectedOutput;
+            }
+            dialog->reject();
+        });inspect.start();probeButton->click();inspect.stop();
+        QVERIFY(displayed&&verifiedDisplay&&!w.structureProbeDialog_&&!QApplication::activeModalWidget()&&w.repositoryStructureCurrent());
+        QCOMPARE(w.id_,disclosureId);QCOMPARE(w.structureEpoch_,disclosureEpoch);
+        auto *rows=resultRows();QVERIFY(rows&&rows->rowCount()==8);QCOMPARE(rows->item(3,1)->text(),QString::fromStdString(fresh.index_path()));QCOMPARE(rows->item(4,1)->text(),QString::fromStdString(fresh.object_dir()));QCOMPARE(rows->item(6,1)->text(),refStorage);
+        auto *filter=w.structurePanel_->findChild<QLineEdit*>("repositoryStructureFilter");auto *copy=w.structurePanel_->findChild<QPushButton*>("repositoryStructureCopy");QVERIFY(filter&&copy);
+        rows->setCurrentCell(0,1,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);QVERIFY(copy->isEnabled());filter->setText(QStringLiteral("索引路径"));QVERIFY(!copy->isEnabled()&&!rows->isRowHidden(3)&&rows->isRowHidden(0));
+        filter->clear();for(int i=0;i<rows->rowCount();++i)QVERIFY(!rows->isRowHidden(i));QCOMPARE(w.id_,afterA+1);
+        rows->setCurrentCell(3,1,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);QVERIFY(copy->isEnabled());copy->click();QCOMPARE(QApplication::clipboard()->text(),rows->item(3,1)->text());
+        auto *queryScroll=w.structurePanel_->findChild<QScrollArea*>("repositoryStructureQueryScroll");auto *sidebar=w.findChild<QScrollArea*>("sidebarScroll");QVERIFY(queryScroll&&sidebar);
+        for(const QSize size:{QSize(1600,900),QSize(1100,650)}){w.resize(size);QTRY_COMPARE_WITH_TIMEOUT(w.size(),size,5000);sidebar->ensureWidgetVisible(w.repoOverview_,0,6);queryScroll->ensureWidgetVisible(viewButton(),0,0);rows->scrollToItem(rows->item(3,1),QAbstractItemView::PositionAtCenter);
+            QTRY_VERIFY2_WITH_TIMEOUT(repositoryStructureCaptureIssue(&w,size).isEmpty(),qPrintable(repositoryStructureCaptureIssue(&w,size)),6000);
+            if(format=="sha1")QVERIFY(captureCommonFixture(&w,size.width()==1600?"GD-013-selected-linked-full-workbench":"GD-013-selected-linked-narrow-workbench",size.width()==1600?CaptureSurface::RepositoryStructureWorkbenchWide:CaptureSurface::RepositoryStructureWorkbenchNarrow));
+        }
+        // Retire the genuine current receipt while its modal event loop is
+        // live. Its table must be cleared and the dialog closed synchronously
+        // before any previously visible row can survive the selection change.
+        bool dialogRetired=false;const auto beforeRetireId=w.id_;QTimer retire;retire.setInterval(10);QElapsedTimer retireLimit;retireLimit.start();
+        connect(&retire,&QTimer::timeout,&w,[&]{
+            if(retireLimit.elapsed()>5000){unwindFixtureModals();return;}
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto *table=dialog->findChild<QTableWidget*>("repositoryStructureProbeRows");
+            if(dialog->objectName()!="repositoryStructureProbeDialog"||!table||table->rowCount()!=16){dialog->reject();return;}
+            const bool chosen=choose(rawA);
+            dialogRetired=chosen&&!w.structureProbeDialog_&&table->rowCount()==0&&!w.repositoryStructureCurrent()&&!w.structureResult_&&!probeButton->isEnabled()&&w.id_==beforeRetireId;
+            if(!dialogRetired)dialog->reject();
+        });retire.start();probeButton->click();retire.stop();
+        QVERIFY(dialogRetired&&!QApplication::activeModalWidget()&&!w.active_&&!w.pending_&&w.structureIntentKey_==rawA);
+        QCOMPARE(seal(root_),before);QCOMPARE(seal(a),beforeA);QCOMPARE(seal(b),beforeB);
     }
 
     void recentRelocationIsExplicitAndRemovalNeverDeletesFiles(){

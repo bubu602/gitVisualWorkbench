@@ -14,6 +14,10 @@ import v3_release_gate as gate
 # canonical GD label or a screenshot's dimensions. Only known audited source
 # fixtures can supply this schema. New call sites require a deliberate entry.
 SCOPED_FIXTURES = {
+    "GD-013-selected-linked-full-workbench--repositoryStructureWorkbenchActualSelectedAndLateScope--sha1.png":
+        ("workbench_wide", "repository_structure_selected_linked_page", (1600,900)),
+    "GD-013-selected-linked-narrow-workbench--repositoryStructureWorkbenchActualSelectedAndLateScope--sha1.png":
+        ("workbench_narrow", "repository_structure_selected_linked_page", (1100,650)),
     "GD-039-selected-b-full-workbench--tagManagementActualLateSelectedTag--sha1.png":
         ("workbench_wide", "tag_management_selected_fresh_page", (1600,900)),
     "GD-039-selected-b-narrow-workbench--tagManagementActualLateSelectedTag--sha1.png":
