@@ -1,5 +1,51 @@
 // GD099-C: selected single ordinary root index member, same-name retained
 // private copy and alternate. Never accept caller output directories or overwrite.
+#include <QTextBlock>
+namespace {
+// The native receipt contains five exact fields with CJK labels and Latin
+// hashes. A nominal fixed-font lineSpacing does not account for the actual
+// CJK fallback line heights (the fifth cursor clipped even at 1600x900).
+// Fit the real, unchanged document at its current width; no elision, font
+// reduction, forced cursor/scroll position or dependence on test dimensions.
+class IndexExportReceiptEdit final : public QPlainTextEdit {
+    bool scheduled_=false;
+    void scheduleHeight(){
+        if(scheduled_)return;scheduled_=true;
+        QTimer::singleShot(0,this,[this]{scheduled_=false;fitHeight();});
+    }
+    void fitHeight(){
+        // Ignore transient pre-layout widths; the real document lane is
+        // much wider at the application minimum. At any exceptionally
+        // small viewport the editor still offers ordinary scrolling.
+        if(!isVisible()||viewport()->width()<160)return;
+        const auto margin=document()->documentMargin();
+        const qreal width=std::max(qreal(1),qreal(viewport()->width())-2*margin);
+        qreal actual=0,measured=0;
+        // Measure each real block via the editor itself. The independent
+        // QTextLayout also accounts for lazily laid-out offscreen blocks and
+        // the effective document font and wrapping at the actual width.
+        for(auto block=document()->begin();block.isValid();block=block.next()){
+            actual+=blockBoundingRect(block).height();
+            QTextLayout layout(block.text(),document()->defaultFont());
+            auto option=document()->defaultTextOption();option.setWrapMode(QTextOption::WrapAnywhere);layout.setTextOption(option);
+            layout.beginLayout();bool seen=false;
+            for(;;){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(width);measured+=line.height();seen=true;}
+            layout.endLayout();if(!seen)measured+=fontMetrics().lineSpacing();
+        }
+        const int content=std::max(5*fontMetrics().lineSpacing(),int(std::max(actual,measured)+0.999));
+        const int desired=content+2*int(margin+0.999)+2*frameWidth()+10;
+        if(minimumHeight()!=desired||maximumHeight()!=desired)setFixedHeight(desired);
+    }
+protected:
+    void resizeEvent(QResizeEvent *event)override{QPlainTextEdit::resizeEvent(event);scheduleHeight();}
+    void showEvent(QShowEvent *event)override{QPlainTextEdit::showEvent(event);scheduleHeight();}
+    void changeEvent(QEvent *event)override{QPlainTextEdit::changeEvent(event);if(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange)scheduleHeight();}
+public:
+    explicit IndexExportReceiptEdit(QWidget *parent=nullptr):QPlainTextEdit(parent){
+        connect(this,&QPlainTextEdit::textChanged,this,[this]{scheduleHeight();});
+    }
+};
+}
 void MainWindow::buildIndexExportWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("导出索引文件"),QStringLiteral("private index · no overwrite"),true);indexExportPage_=f.page;f.page->setObjectName("indexExportWorkbench");
     f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);for(auto *p:{f.conditions,f.results}){p->setContentsMargins(6,6,6,6);p->setSpacing(4);}
@@ -20,7 +66,7 @@ void MainWindow::buildIndexExportWorkbench(){
     auto pathEditor=[font](const char *name,const QString &accessible){
         auto *editor=new QPlainTextEdit;editor->setObjectName(name);editor->setAccessibleName(accessible);editor->setReadOnly(true);editor->setFont(font);editor->setWordWrapMode(QTextOption::WrapAnywhere);editor->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Expanding);editor->setMinimumSize(0,editor->fontMetrics().lineSpacing()*3+18);return editor;
     };
-    indexExportEvidence_=pathEditor("indexExportEvidence",tr("索引快照、索引身份、暂存对象与输出摘要"));indexExportEvidence_->setFixedHeight(indexExportEvidence_->fontMetrics().lineSpacing()*5+18);f.outer->insertWidget(f.outer->indexOf(f.split),indexExportEvidence_);
+    indexExportEvidence_=new IndexExportReceiptEdit;indexExportEvidence_->setObjectName("indexExportEvidence");indexExportEvidence_->setAccessibleName(tr("索引快照、索引身份、暂存对象与输出摘要"));indexExportEvidence_->setReadOnly(true);indexExportEvidence_->setFont(font);indexExportEvidence_->setWordWrapMode(QTextOption::WrapAnywhere);indexExportEvidence_->setMinimumWidth(0);indexExportEvidence_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);indexExportEvidence_->setFixedHeight(indexExportEvidence_->fontMetrics().lineSpacing()*5+18);f.outer->insertWidget(f.outer->indexOf(f.split),indexExportEvidence_);
     auto *prior=label(tr("原有同名索引副本（保留）"),"section");prior->setObjectName("indexExportPriorHeading");f.conditions->addWidget(prior);indexExportPrior_=pathEditor("indexExportPrior",tr("保留的原私有副本路径"));f.conditions->addWidget(indexExportPrior_,1);
     auto *fresh=label(tr("实际独立索引副本"),"section");fresh->setObjectName("indexExportOutputHeading");f.results->addWidget(fresh);indexExportOutput_=pathEditor("indexExportOutput",tr("已核验的新私有副本完整位置"));f.results->addWidget(indexExportOutput_,1);
     indexExportSummary_=label(tr("尚未导出。"),"info");indexExportSummary_->setObjectName("indexExportSummary");f.outer->insertWidget(f.outer->indexOf(f.split)+1,indexExportSummary_);

@@ -286,11 +286,12 @@ if(BUILD_TESTING)
     endif()
     # Every discovered Qt test appears in exactly one shard. Preserve each
     # test's own assertions/watchdogs while avoiding monolithic suite timeout.
-    # Windows native process startup and per-fixture filesystem work are slower:
-    # keep the same per-shard 160s watchdog and 180s CTest bound, but distribute
-    # every discovered test once over smaller serial groups on that platform.
+    # Windows and macOS native process startup and per-fixture filesystem
+    # work are slower: keep the same per-shard 160s watchdog and 180s CTest
+    # bound, but distribute every discovered test once over smaller serial
+    # groups on those platforms. Linux retains its existing partition.
     set(workspace_flow_shard_count 12)
-    if(WIN32)
+    if(WIN32 OR APPLE)
         set(workspace_flow_shard_count 24)
     endif()
     math(EXPR workspace_flow_last_shard "${workspace_flow_shard_count} - 1")

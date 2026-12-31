@@ -19,25 +19,107 @@ QString lfsPointerAttribute(const std::string &state){
 }
 bool lfsPointerHex(const std::string &hash){return hash.size()==64&&hash.find_first_not_of("0123456789abcdef")==std::string::npos;}
 void fitLfsPointerRows(QTableWidget *rows){
-    if(!rows)return;rows->resizeRowsToContents();
-    for(int i=0;i<rows->rowCount();++i){const int base=std::max(28,rows->rowHeight(i));rows->setRowHeight(i,base);int extra=0;
-        for(int j=0;j<rows->columnCount();++j){const auto *cell=rows->item(i,j);if(!cell)continue;const auto rect=rows->visualItemRect(cell);if(!rect.isValid())continue;QStyleOptionViewItem opt;opt.initFrom(rows);opt.rect=rect;opt.widget=rows;opt.font=rows->font();opt.fontMetrics=rows->fontMetrics();opt.index=rows->model()->index(i,j);opt.text=cell->text();opt.features=QStyleOptionViewItem::HasDisplay|QStyleOptionViewItem::WrapText;opt.textElideMode=Qt::ElideNone;const auto area=rows->style()->subElementRect(QStyle::SE_ItemViewItemText,&opt,rows);if(area.width()<=0)continue;
-            QTextLayout layout(opt.text,opt.font);QTextOption option;option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);layout.setTextOption(option);layout.beginLayout();qreal height=0;while(true){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(area.width());height+=line.height();}layout.endLayout();extra=std::max(extra,int(height)+2-area.height());}
-        if(extra>0)rows->setRowHeight(i,base+extra);
+    if(!rows||!rows->viewport()||rows->columnCount()!=3)return;
+    auto *header=rows->horizontalHeader();auto *vertical=rows->verticalHeader();
+    const int base=std::max(28,rows->fontMetrics().height()+8);
+    const int minimumRow=std::max(1,rows->fontMetrics().height()+4);
+    if(vertical->minimumSectionSize()!=minimumRow)vertical->setMinimumSectionSize(minimumRow);
+    if(vertical->defaultSectionSize()!=base)vertical->setDefaultSectionSize(base);
+    // Measure the platform's real header/item text areas. Keep the short
+    // size column compact and give exact names plus local status the
+    // remaining viewport, rather than stretching both blindly.
+    int minimum[3]{},wanted[3]{};
+    for(int j=0;j<3;++j){
+        const auto *title=rows->horizontalHeaderItem(j);if(!title)return;
+        QStyleOptionHeader h;h.initFrom(header);h.orientation=Qt::Horizontal;h.section=j;h.rect=QRect(0,0,256,std::max(1,header->sizeHint().height()));h.text=title->text();h.textAlignment=header->defaultAlignment();h.position=j==0?QStyleOptionHeader::Beginning:j==2?QStyleOptionHeader::End:QStyleOptionHeader::Middle;
+        const auto labelArea=header->style()->subElementRect(QStyle::SE_HeaderLabel,&h,header);
+        const int headerPadding=labelArea.isValid()?std::max(8,h.rect.width()-labelArea.width()):12;
+        minimum[j]=header->fontMetrics().horizontalAdvance(h.text)+headerPadding+2;wanted[j]=minimum[j];
+        for(int i=0;i<rows->rowCount();++i){
+            const auto *cell=rows->item(i,j);if(!cell)continue;QStyleOptionViewItem opt;opt.initFrom(rows);opt.rect=QRect(0,0,256,base);opt.widget=rows;opt.font=rows->font();opt.fontMetrics=rows->fontMetrics();opt.index=rows->model()->index(i,j);opt.text=cell->text();opt.features=QStyleOptionViewItem::HasDisplay|QStyleOptionViewItem::WrapText;opt.textElideMode=Qt::ElideNone;
+            const auto area=rows->style()->subElementRect(QStyle::SE_ItemViewItemText,&opt,rows);const int padding=area.isValid()?std::max(4,opt.rect.width()-area.width()):8;
+            wanted[j]=std::max(wanted[j],opt.fontMetrics.horizontalAdvance(opt.text)+padding+4);
+        }
+    }
+    const int available=rows->viewport()->width();
+    if(available>0){
+        int widths[3]{minimum[0],minimum[1],minimum[2]};
+        if(available>=minimum[0]+minimum[1]+minimum[2]){
+            widths[1]=std::min(wanted[1],std::max(minimum[1],available/3));
+            widths[1]=std::min(widths[1],available-minimum[0]-minimum[2]);
+            const int remaining=available-widths[1];
+            if(wanted[0]+wanted[2]<=remaining)widths[0]=wanted[0]+(remaining-wanted[0]-wanted[2])/2;
+            else{
+                // Long paths may wrap, but cannot monopolize the status
+                // column. A very small viewport remains honestly scrollable.
+                const int pathCeiling=std::max(minimum[0],std::min(remaining-minimum[2],remaining/2));
+                widths[0]=std::max(minimum[0],std::min(wanted[0],pathCeiling));
+            }
+            widths[2]=remaining-widths[0];
+        }
+        for(int j=0;j<3;++j)if(rows->columnWidth(j)!=widths[j])rows->setColumnWidth(j,widths[j]);
+    }
+    // Recompute from a readable font-derived base each time, not the native
+    // resizeRowsToContents estimate (which can keep needless tall rows on
+    // some styles). Each cell's actual styled word-wrapped area must fit.
+    for(int i=0;i<rows->rowCount();++i){
+        int extra=0;
+        for(int j=0;j<3;++j){
+            const auto *cell=rows->item(i,j);if(!cell)continue;auto rect=rows->visualItemRect(cell);if(!rect.isValid())rect=QRect(0,0,1,1);
+            rect.setWidth(std::max(1,rows->columnWidth(j)-(rows->showGrid()?1:0)));rect.setHeight(std::max(1,base-(rows->showGrid()?1:0)));
+            QStyleOptionViewItem opt;opt.initFrom(rows);opt.rect=rect;opt.widget=rows;opt.font=rows->font();opt.fontMetrics=rows->fontMetrics();opt.index=rows->model()->index(i,j);opt.text=cell->text();opt.features=QStyleOptionViewItem::HasDisplay|QStyleOptionViewItem::WrapText;opt.textElideMode=Qt::ElideNone;
+            const auto area=rows->style()->subElementRect(QStyle::SE_ItemViewItemText,&opt,rows);if(area.width()<=0)continue;
+            QTextLayout layout(opt.text,opt.font);QTextOption option;option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);layout.setTextOption(option);layout.beginLayout();qreal height=0;
+            while(true){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(area.width());height+=line.height();}
+            layout.endLayout();extra=std::max(extra,int(height)+2-area.height());
+        }
+        if(rows->rowHeight(i)!=base+extra)rows->setRowHeight(i,base+extra);
     }
 }
+class LfsPointerRowsGeometry final : public QObject {
+    QTableWidget *rows_;bool queued_=false;
+    void schedule(){
+        if(queued_)return;queued_=true;
+        QTimer::singleShot(0,this,[this]{queued_=false;fitLfsPointerRows(rows_);});
+    }
+    bool eventFilter(QObject *watched,QEvent *event) override{
+        if(event->type()==QEvent::Resize||event->type()==QEvent::Show||event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange)schedule();
+        return QObject::eventFilter(watched,event);
+    }
+public:
+    explicit LfsPointerRowsGeometry(QTableWidget *rows):QObject(rows),rows_(rows){
+        rows_->installEventFilter(this);rows_->viewport()->installEventFilter(this);
+        connect(rows_->horizontalHeader(),&QHeaderView::sectionResized,this,[this](int,int,int){schedule();});
+        schedule();
+    }
+};
 }
 void MainWindow::buildLfsPointerWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("大文件管理 · 所选对象"),QStringLiteral("fixed Git pointer · local metadata"));lfsPointerPage_=f.page;f.page->setObjectName("lfsPointerWorkbench");
     f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,6,6,6);pane->setSpacing(4);}
-    f.page->setStyleSheet(QStringLiteral("QWidget#lfsPointerWorkbench QLabel#section {font-size:15px;} QWidget#lfsPointerWorkbench QLabel#info {padding:3px 4px;} QWidget#lfsPointerWorkbench QPushButton {padding:4px 8px;}"));
-    f.split->setStretchFactor(0,3);f.split->setStretchFactor(1,2);f.split->setSizes({510,390});
+    f.page->setStyleSheet(QStringLiteral("QWidget#lfsPointerWorkbench QLabel#section {font-size:15px;} QWidget#lfsPointerWorkbench QLabel#info {padding:3px 4px;} QWidget#lfsPointerWorkbench QPushButton {padding:4px 8px;} QWidget#lfsPointerWorkbench QLabel[commandPreview=\"true\"] {padding:4px 8px;} QWidget#lfsPointerWorkbench QHeaderView::section {padding:3px 4px;} QWidget#lfsPointerWorkbench QTableView::item {padding:2px 4px;}"));
+    // Both actual LFS panes already own scrollable content (candidate table
+    // and proof editor). A second enclosing QScrollArea can retain a larger
+    // pane size after the window shrinks, clipping the editor itself. Give
+    // the real scroll controls their directly allocated splitter viewports.
+    for(int i=0;i<2;++i) {
+        auto *wrapper=qobject_cast<QScrollArea*>(f.split->widget(i));
+        if(!wrapper)continue;
+        auto *pane=wrapper->takeWidget();if(!pane)continue;
+        pane->setMinimumWidth(180);pane->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
+        auto *retired=f.split->replaceWidget(i,pane);if(retired)retired->deleteLater();
+    }
+    f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({500,500});
     auto *selection=new QHBoxLayout;selection->addWidget(label(tr("固定提交"),"section"));lfsPointerOid_=new QLineEdit;lfsPointerOid_->setReadOnly(true);lfsPointerOid_->setObjectName("lfsPointerOid");lfsPointerOid_->setAccessibleName(tr("完整固定提交对象 ID"));lfsPointerOid_->setMinimumWidth(0);lfsPointerOid_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);auto font=QFontDatabase::systemFont(QFontDatabase::FixedFont);font.setPixelSize(12);lfsPointerOid_->setFont(font);selection->addWidget(lfsPointerOid_,1);f.outer->insertLayout(f.outer->indexOf(f.split),selection);
     f.conditions->addWidget(label(tr("已提交普通文件候选"),"section"));lfsCatalogScope_=label(tr("尚未读取根目录。"),"info");lfsCatalogScope_->setObjectName("lfsCatalogScope");f.conditions->addWidget(lfsCatalogScope_);
-    lfsPointerRows_=new QTableWidget(0,3);lfsPointerRows_->setObjectName("lfsPointerRows");lfsPointerRows_->setHorizontalHeaderLabels({tr("精确路径"),tr("指针大小"),tr("本地状态")});lfsPointerRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);lfsPointerRows_->setSelectionBehavior(QAbstractItemView::SelectRows);lfsPointerRows_->setSelectionMode(QAbstractItemView::SingleSelection);lfsPointerRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);lfsPointerRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);lfsPointerRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);lfsPointerRows_->verticalHeader()->hide();lfsPointerRows_->setWordWrap(true);lfsPointerRows_->setTextElideMode(Qt::ElideNone);f.conditions->addWidget(lfsPointerRows_,1);
-    connect(lfsPointerRows_->horizontalHeader(),&QHeaderView::sectionResized,lfsPointerRows_,[rows=lfsPointerRows_](int,int,int){QTimer::singleShot(0,rows,[rows]{fitLfsPointerRows(rows);});});
-    f.results->addWidget(label(tr("当前所选文件 · 指针详情"),"section"));auto *policy=label(tr("只读取固定提交中的指针和属性、本机命令目录及本地对象大小元数据；不运行 LFS，不下载，不读负载。"),"info");policy->setObjectName("lfsPointerPolicy");f.results->addWidget(policy);
-    lfsPointerProof_=new QPlainTextEdit;lfsPointerProof_->setObjectName("lfsPointerProof");lfsPointerProof_->setAccessibleName(tr("实际所选对象完整标识及指针记录"));lfsPointerProof_->setReadOnly(true);lfsPointerProof_->setFont(font);lfsPointerProof_->setWordWrapMode(QTextOption::WrapAnywhere);lfsPointerProof_->setMinimumSize(0,100);f.results->addWidget(lfsPointerProof_,1);
+    lfsPointerRows_=new QTableWidget(0,3);lfsPointerRows_->setObjectName("lfsPointerRows");lfsPointerRows_->setHorizontalHeaderLabels({tr("精确路径"),tr("指针大小"),tr("本地状态")});lfsPointerRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);lfsPointerRows_->setSelectionBehavior(QAbstractItemView::SelectRows);lfsPointerRows_->setSelectionMode(QAbstractItemView::SingleSelection);lfsPointerRows_->horizontalHeader()->setSectionResizeMode(QHeaderView::Fixed);lfsPointerRows_->horizontalHeader()->setStretchLastSection(false);lfsPointerRows_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);lfsPointerRows_->verticalHeader()->hide();lfsPointerRows_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);lfsPointerRows_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);lfsPointerRows_->setWordWrap(true);lfsPointerRows_->setTextElideMode(Qt::ElideNone);f.conditions->addWidget(lfsPointerRows_,1);
+    new LfsPointerRowsGeometry(lfsPointerRows_);
+    // The unchanged disclosure applies to the entire operation. Keep it on
+    // the full document width, instead of spending several wrapped rows of
+    // the narrower proof viewport on policy text.
+    auto *policy=label(tr("只读取固定提交中的指针和属性、本机命令目录及本地对象大小元数据；不运行 LFS，不下载，不读负载。"),"info");policy->setObjectName("lfsPointerPolicy");f.outer->insertWidget(f.outer->indexOf(f.split),policy);
+    f.results->addWidget(label(tr("当前所选文件 · 指针详情"),"section"));
+    lfsPointerProof_=new QPlainTextEdit;lfsPointerProof_->setObjectName("lfsPointerProof");lfsPointerProof_->setAccessibleName(tr("实际所选对象完整标识及指针记录"));lfsPointerProof_->setReadOnly(true);lfsPointerProof_->setFont(font);lfsPointerProof_->setWordWrapMode(QTextOption::WrapAnywhere);lfsPointerProof_->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);lfsPointerProof_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);lfsPointerProof_->setMinimumSize(0,100);f.results->addWidget(lfsPointerProof_,1);
     lfsPointerStatus_=label(tr("请选择并读取实际对象。"),"info");lfsPointerStatus_->setObjectName("lfsPointerStatus");f.resultActions->addWidget(lfsPointerStatus_,1);
     lfsPointerDownload_=button(tr("下载（未开放）"));lfsPointerDownload_->setObjectName("lfsPointerDownloadBlocked");lfsPointerDownload_->setEnabled(false);f.resultActions->addWidget(lfsPointerDownload_);
     auto *command=commandPreviewLabel(tr("固定对象 · 仅本地只读"),"lfsPointerCommand");command->setWordWrap(false);auto *scroll=commandPreviewPane(command,"lfsPointerCommandScroll");f.actions->addWidget(scroll,1);scroll->ensurePolished();command->ensurePolished();scroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);scroll->setFixedHeight(std::max(command->minimumHeight(),command->sizeHint().height())+scroll->horizontalScrollBar()->sizeHint().height()+2);
