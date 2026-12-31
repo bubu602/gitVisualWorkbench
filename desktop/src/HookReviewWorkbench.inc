@@ -39,7 +39,22 @@ void MainWindow::buildHookReviewWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("钩子管理"),QStringLiteral("standard hooks · read only"),true);hookReviewPage_=f.page;f.page->setObjectName("hookReviewWorkbench");
     f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);for(auto *p:{f.conditions,f.results}){p->setContentsMargins(6,6,6,6);p->setSpacing(4);}
     f.page->setStyleSheet(QStringLiteral("QWidget#hookReviewWorkbench QLabel#section {font-size:15px;} QWidget#hookReviewWorkbench QLabel#info, QWidget#hookReviewWorkbench QLabel#hookReviewState, QWidget#hookReviewWorkbench QLabel#hookReviewStatus, QWidget#hookReviewWorkbench QLabel#hookReviewScope {padding:3px 4px;} QWidget#hookReviewWorkbench QLabel[commandPreview=\"true\"] {padding:3px 6px;} QWidget#hookReviewWorkbench QPushButton {padding:4px 8px;} QWidget#hookReviewWorkbench QHeaderView::section {padding:3px 4px;} QWidget#hookReviewWorkbench QTableView::item {padding:2px;}"));
-    for(auto *heading:f.heading->findChildren<QLabel*>()){heading->setWordWrap(false);heading->setSizePolicy(QSizePolicy::Maximum,QSizePolicy::Fixed);}
+    // These are three fixed, short heading labels followed by a stretch.
+    // Do not cap them at the style's preferred hint: native font fallback
+    // can need a larger line box or advance than that hint (notably macOS).
+    // Reserve the polished text metrics plus the actual style/margin insets,
+    // without changing fonts, wrapping, badge wording or padding.
+    for(auto *heading:f.heading->findChildren<QLabel*>()){
+        heading->setWordWrap(false);heading->setSizePolicy(QSizePolicy::Minimum,QSizePolicy::Fixed);
+        heading->ensurePolished();
+        const auto metrics=heading->fontMetrics();const auto ink=metrics.boundingRect(heading->text());
+        const auto insets=heading->size()-heading->contentsRect().size();
+        const int margin=2*heading->margin();
+        const QSize measured(std::max(metrics.horizontalAdvance(heading->text()),ink.width())+std::max(0,insets.width())+margin+4,
+                             std::max(metrics.height(),ink.height())+std::max(0,insets.height())+margin+2);
+        heading->setMinimumSize(heading->sizeHint().expandedTo(measured));
+    }
+    f.heading->layout()->invalidate();f.heading->updateGeometry();
     // The actual catalog and text already scroll independently. Avoid a
     // nested parent scroll area hiding the selected receipt or actions.
     for(int i=0;i<2;++i)if(auto *outer=qobject_cast<QScrollArea*>(f.split->widget(i))){auto *pane=outer->takeWidget();auto *old=f.split->replaceWidget(i,pane);delete old;}
