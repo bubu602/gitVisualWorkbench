@@ -5367,7 +5367,61 @@ private slots:
         auto rows=[&]()->QTableWidget*{return w.structurePanel_?w.structurePanel_->findChild<QTableWidget*>("repositoryStructureWorktrees"):nullptr;};auto more=[&]()->QPushButton*{return w.structurePanel_?w.structurePanel_->findChild<QPushButton*>("repositoryStructureMore"):nullptr;};auto view=[&]()->QPushButton*{return w.structurePanel_?w.structurePanel_->findChild<QPushButton*>("repositoryStructureSelect"):nullptr;};
         auto choose=[&](const QByteArray &key){auto *table=rows();if(!table)return false;for(int i=0;i<table->rowCount();++i)if(table->item(i,0)&&table->item(i,0)->data(Qt::UserRole).toByteArray()==key){table->setCurrentCell(i,0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);return w.structureIntentKey_==key;}return false;};
         auto exactRows=[&](int loaded){auto *table=rows();if(!table||table->rowCount()!=loaded||!w.structureCatalog_||w.structureCatalog_->entries_size()!=loaded||w.structureCatalog_->total()!=quint32(keys.size()))return false;for(int i=0;i<loaded;++i)if(!table->item(i,0)||table->item(i,0)->data(Qt::UserRole).toByteArray()!=keys[i]||w.structureCatalog_->entries(i).path_key()!=keys[i].toStdString())return false;return true;};
-        w.repoOverview_->click();QTRY_VERIFY_WITH_TIMEOUT(w.repositoryStructureCurrent(),30000);QVERIFY(exactRows(200)&&w.structureSubmitted_->capture_associated_catalog()&&w.structureCatalog_->catalog_snapshot().size()==32&&more()&&more()->isEnabled()&&more()->isVisible());auto snapshot=w.structureCatalog_->catalog_snapshot();
+        const auto firstId=w.id_,firstGeneration=w.generation_,firstEpoch=w.structureEpoch_;
+        w.repoOverview_->click();QTRY_VERIFY_WITH_TIMEOUT(w.repositoryStructureCurrent(),30000);
+        // A genuine applied native receipt is synchronous; the newly added
+        // QWidget's layout-managed show event is queued. Diagnose each native
+        // and UI-model condition immediately rather than waiting for data.
+        auto *initialRows=rows();auto *initialMore=more();
+        qInfo().nospace()<<"GD013 initial catalog rows="<<(initialRows?initialRows->rowCount():-1)
+            <<" entries="<<(w.structureCatalog_?w.structureCatalog_->entries_size():-1)
+            <<" total="<<(w.structureCatalog_?qint64(w.structureCatalog_->total()):-1)
+            <<" tokenBytes="<<(w.structureCatalog_?qint64(w.structureCatalog_->catalog_snapshot().size()):-1)
+            <<" nativeAssociated="<<(w.structureResult_&&w.structureResult_->has_associated())
+            <<" capture="<<(w.structureSubmitted_&&w.structureSubmitted_->capture_associated_catalog())
+            <<" stale="<<w.structureCatalogStale_<<" catalogGeneration="<<w.structureCatalogGeneration_<<" generation="<<w.generation_
+            <<" truncated="<<(w.structureCatalog_&&w.structureCatalog_->truncated())<<" pagePending="<<bool(w.structureCatalogSubmitted_)
+            <<" panelVisible="<<(w.structurePanel_&&w.structurePanel_->isVisible())
+            <<" morePresent="<<bool(initialMore)<<" moreEnabled="<<(initialMore&&initialMore->isEnabled())
+            <<" moreHidden="<<(initialMore&&initialMore->isHidden())<<" moreVisible="<<(initialMore&&initialMore->isVisible());
+        QCOMPARE(w.id_,firstId+1);QCOMPARE(w.generation_,firstGeneration+1);
+        QCOMPARE(w.structureRequest_,w.id_);QCOMPARE(w.structureGeneration_,w.generation_);
+        QVERIFY(w.structureEpoch_>firstEpoch);QCOMPARE(w.structureSubmittedEpoch_,w.structureEpoch_);
+        QVERIFY(w.structureSubmitted_);const auto &submitted=*w.structureSubmitted_;
+        QVERIFY2(submitted.tree_id()==tree,"GD013 initial submitted tree identity differs");QVERIFY(submitted.include_worktrees());
+        QVERIFY(submitted.capture_associated_catalog());QVERIFY(submitted.selected_path_key().empty());
+        QVERIFY(!submitted.trust_selected());QVERIFY(submitted.associated_catalog_snapshot().empty());
+        QVERIFY(w.structureResult_);QVERIFY(w.structureResult_->has_associated());const auto &nativeFirst=w.structureResult_->associated();
+        QVERIFY2(nativeFirst.tree_id()==tree,"GD013 first native catalog tree identity differs");QCOMPARE(nativeFirst.entries_size(),200);
+        QCOMPARE(nativeFirst.total(),quint32(keys.size()));QCOMPARE(nativeFirst.page_offset(),quint32(0));
+        QVERIFY(nativeFirst.truncated());QCOMPARE(nativeFirst.catalog_snapshot().size(),size_t(32));
+        QVERIFY(w.structureCatalog_);QVERIFY(w.repositoryStructureCatalogCurrent());
+        QVERIFY(w.structureCatalog_->SerializeAsString()==nativeFirst.SerializeAsString());
+        QVERIFY(initialRows);QCOMPARE(initialRows->rowCount(),200);
+        // Report the index of a genuine disagreement without logging raw paths.
+        for(int i=0;i<200;++i){
+            QVERIFY2(initialRows->item(i,0),qPrintable(QStringLiteral("GD013 missing catalog cell %1").arg(i)));
+            QVERIFY2(initialRows->item(i,0)->data(Qt::UserRole).toByteArray()==keys[i],qPrintable(QStringLiteral("GD013 UI native-key mismatch at row %1").arg(i)));
+            QVERIFY2(nativeFirst.entries(i).path_key()==keys[i].toStdString(),qPrintable(QStringLiteral("GD013 receipt native-key mismatch at row %1").arg(i)));
+        }
+        QVERIFY(exactRows(200));QVERIFY(initialMore);QVERIFY(initialMore->isEnabled());QVERIFY(!initialMore->isHidden());
+        auto snapshot=w.structureCatalog_->catalog_snapshot();
+        const auto appliedQuery=submitted.SerializeAsString(),appliedCatalog=nativeFirst.SerializeAsString();
+        const auto firstAppliedEpoch=w.structureEpoch_,firstAppliedId=w.id_,firstAppliedGeneration=w.generation_;
+        const QPointer<QWidget> firstPanel=w.structurePanel_;const QPointer<QTableWidget> firstRows=initialRows;const QPointer<QPushButton> firstMore=initialMore;
+        const auto sameFirstCatalog=[&]{
+            return firstPanel&&firstRows&&firstMore&&w.structurePanel_==firstPanel.data()&&rows()==firstRows.data()&&more()==firstMore.data()&&
+                w.id_==firstAppliedId&&w.generation_==firstAppliedGeneration&&w.structureEpoch_==firstAppliedEpoch&&
+                w.structureRequest_==firstAppliedId&&w.structureGeneration_==firstAppliedGeneration&&w.structureSubmittedEpoch_==firstAppliedEpoch&&
+                w.repositoryStructureCurrent()&&w.repositoryStructureCatalogCurrent()&&w.structureSubmitted_->SerializeAsString()==appliedQuery&&
+                w.structureResult_->has_associated()&&w.structureResult_->associated().SerializeAsString()==appliedCatalog&&
+                w.structureCatalog_->SerializeAsString()==appliedCatalog&&w.structureCatalog_->catalog_snapshot()==snapshot&&
+                firstMore->isEnabled()&&!firstMore->isHidden();
+        };
+        QVERIFY(sameFirstCatalog());QElapsedTimer visibleWait;visibleWait.start();
+        QTRY_VERIFY2_WITH_TIMEOUT(sameFirstCatalog()&&firstMore->isVisible(),"GD013 same applied catalog More did not become naturally visible",6000);
+        qInfo().nospace()<<"GD013 initial More visible after "<<visibleWait.elapsed()<<"ms of natural layout settling";
+        QVERIFY(sameFirstCatalog());QVERIFY(exactRows(200));QVERIFY(firstMore->isVisible());
         // Real returned continuation, then actual selection A->B->A before
         // main application of that old page. It must not append or reuse the
         // canceled request; next read is a new explicit More action.
