@@ -24,9 +24,24 @@ MainWindow::PassiveComponentPage &MainWindow::passiveComponent(unsigned screen){
 void MainWindow::buildPassiveComponentWorkbench(unsigned screen){
     if(screen!=194&&screen!=198)return;auto &p=passiveComponent(screen);const bool archive=screen==194;
     const QString prefix=archive?"archiveWriter":"graphicalPrompt";
-    auto f=makeReadOnlyQueryFrame(pages_,archive?tr("归档写入任务"):tr("图形确认提示"),tr("固定组件目录 · 不执行"));p.page=f.page;f.page->setObjectName(prefix+"Workbench");
+    auto f=makeReadOnlyQueryFrame(pages_,archive?tr("归档写入任务"):tr("图形确认提示"),tr("固定组件目录 · 不执行"),true);p.page=f.page;f.page->setObjectName(prefix+"Workbench");
     f.outer->setContentsMargins(8,6,8,6);f.outer->setSpacing(3);for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,4,6,4);pane->setSpacing(4);}f.resultActions->setSpacing(4);f.actions->setSpacing(4);f.split->setSizes({420,480});f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);
     f.page->setStyleSheet(QStringLiteral("QLabel#section {font-size:15px;} QLabel#info {padding:3px 4px;} QPushButton {padding:4px 8px;} QHeaderView::section {padding:3px 4px;} QTableView::item {padding:2px;} QLabel[commandPreview=\"true\"] {padding:3px 6px;}"));
+    // These fixed title/capability/read-only labels are outside the scrollable
+    // panes. As in the independently verified hook-review heading, reserve
+    // polished native glyph and line metrics, not just the preferred style hint.
+    // Keep the existing fonts, wording and padding on both passive pages.
+    for(auto *heading:f.heading->findChildren<QLabel*>()){
+        heading->setWordWrap(false);heading->setSizePolicy(QSizePolicy::Minimum,QSizePolicy::Fixed);
+        heading->ensurePolished();
+        const auto metrics=heading->fontMetrics();const auto ink=metrics.boundingRect(heading->text());
+        const auto insets=heading->size()-heading->contentsRect().size();
+        const int margin=2*heading->margin();
+        const QSize measured(std::max(metrics.horizontalAdvance(heading->text()),ink.width())+std::max(0,insets.width())+margin+4,
+                             std::max(metrics.height(),ink.height())+std::max(0,insets.height())+margin+2);
+        heading->setMinimumSize(heading->sizeHint().expandedTo(measured));
+    }
+    f.heading->layout()->invalidate();f.heading->updateGeometry();
     f.conditions->addWidget(label(tr("选定固定组件"),"section"));p.identity=label(passiveIdentity(screen)+"\n"+passiveName(screen),"info");p.identity->setObjectName(prefix+"Identity");p.identity->setTextFormat(Qt::PlainText);p.identity->setWordWrap(true);f.conditions->addWidget(p.identity);
     p.limits=label(passiveLimits(screen),"info");p.limits->setObjectName(prefix+"Limits");p.limits->setTextFormat(Qt::PlainText);p.limits->setWordWrap(true);f.conditions->addWidget(p.limits);f.conditions->addStretch();
     f.results->addWidget(label(archive?tr("实际目录 / 会话观察"):tr("实际目录 / 确认观察"),"section"));
