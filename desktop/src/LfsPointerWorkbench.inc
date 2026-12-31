@@ -96,7 +96,14 @@ public:
 }
 void MainWindow::buildLfsPointerWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("大文件管理 · 所选对象"),QStringLiteral("fixed Git pointer · local metadata"));lfsPointerPage_=f.page;f.page->setObjectName("lfsPointerWorkbench");
-    f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,6,6,6);pane->setSpacing(4);}
+    f.outer->setContentsMargins(8,6,8,6);f.outer->setSpacing(3);for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,4,6,4);pane->setSpacing(3);}
+    // The fixed capability is a short badge, not a paragraph. Keep the
+    // whole capability on one line; the heading already has a trailing
+    // stretch and can allocate its full natural width.
+    for(auto *badge:f.page->findChildren<QLabel*>())if(badge->property("queryCapability").toBool()){
+        badge->setObjectName("lfsPointerCapability");badge->setWordWrap(false);
+        badge->setSizePolicy(QSizePolicy::Minimum,QSizePolicy::Fixed);
+    }
     f.page->setStyleSheet(QStringLiteral("QWidget#lfsPointerWorkbench QLabel#section {font-size:15px;} QWidget#lfsPointerWorkbench QLabel#info {padding:3px 4px;} QWidget#lfsPointerWorkbench QPushButton {padding:4px 8px;} QWidget#lfsPointerWorkbench QLabel[commandPreview=\"true\"] {padding:4px 8px;} QWidget#lfsPointerWorkbench QHeaderView::section {padding:3px 4px;} QWidget#lfsPointerWorkbench QTableView::item {padding:2px 4px;}"));
     // Both actual LFS panes already own scrollable content (candidate table
     // and proof editor). A second enclosing QScrollArea can retain a larger
@@ -111,7 +118,10 @@ void MainWindow::buildLfsPointerWorkbench(){
     }
     f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,1);f.split->setSizes({500,500});
     auto *selection=new QHBoxLayout;selection->addWidget(label(tr("固定提交"),"section"));lfsPointerOid_=new QLineEdit;lfsPointerOid_->setReadOnly(true);lfsPointerOid_->setObjectName("lfsPointerOid");lfsPointerOid_->setAccessibleName(tr("完整固定提交对象 ID"));lfsPointerOid_->setMinimumWidth(0);lfsPointerOid_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);auto font=QFontDatabase::systemFont(QFontDatabase::FixedFont);font.setPixelSize(12);lfsPointerOid_->setFont(font);selection->addWidget(lfsPointerOid_,1);f.outer->insertLayout(f.outer->indexOf(f.split),selection);
-    f.conditions->addWidget(label(tr("已提交普通文件候选"),"section"));lfsCatalogScope_=label(tr("尚未读取根目录。"),"info");lfsCatalogScope_->setObjectName("lfsCatalogScope");f.conditions->addWidget(lfsCatalogScope_);
+    // One truthful scope heading directly above the real candidate table.
+    // Avoid using a second row for the same candidate title; keep the actual
+    // root coverage, exact-selectable count and non-LFS-catalog limitation.
+    lfsCatalogScope_=label(tr("已提交普通文件候选 · 尚未读取根目录。"),"section");lfsCatalogScope_->setObjectName("lfsCatalogScope");f.conditions->addWidget(lfsCatalogScope_);
     lfsPointerRows_=new QTableWidget(0,3);lfsPointerRows_->setObjectName("lfsPointerRows");lfsPointerRows_->setHorizontalHeaderLabels({tr("精确路径"),tr("指针大小"),tr("本地状态")});lfsPointerRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);lfsPointerRows_->setSelectionBehavior(QAbstractItemView::SelectRows);lfsPointerRows_->setSelectionMode(QAbstractItemView::SingleSelection);lfsPointerRows_->horizontalHeader()->setSectionResizeMode(QHeaderView::Fixed);lfsPointerRows_->horizontalHeader()->setStretchLastSection(false);lfsPointerRows_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);lfsPointerRows_->verticalHeader()->hide();lfsPointerRows_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);lfsPointerRows_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);lfsPointerRows_->setWordWrap(true);lfsPointerRows_->setTextElideMode(Qt::ElideNone);f.conditions->addWidget(lfsPointerRows_,1);
     new LfsPointerRowsGeometry(lfsPointerRows_);
     // The unchanged disclosure applies to the entire operation. Keep it on
@@ -122,7 +132,10 @@ void MainWindow::buildLfsPointerWorkbench(){
     lfsPointerProof_=new QPlainTextEdit;lfsPointerProof_->setObjectName("lfsPointerProof");lfsPointerProof_->setAccessibleName(tr("实际所选对象完整标识及指针记录"));lfsPointerProof_->setReadOnly(true);lfsPointerProof_->setFont(font);lfsPointerProof_->setWordWrapMode(QTextOption::WrapAnywhere);lfsPointerProof_->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);lfsPointerProof_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);lfsPointerProof_->setMinimumSize(0,100);f.results->addWidget(lfsPointerProof_,1);
     lfsPointerStatus_=label(tr("请选择并读取实际对象。"),"info");lfsPointerStatus_->setObjectName("lfsPointerStatus");f.resultActions->addWidget(lfsPointerStatus_,1);
     lfsPointerDownload_=button(tr("下载（未开放）"));lfsPointerDownload_->setObjectName("lfsPointerDownloadBlocked");lfsPointerDownload_->setEnabled(false);f.resultActions->addWidget(lfsPointerDownload_);
-    auto *command=commandPreviewLabel(tr("固定对象 · 仅本地只读"),"lfsPointerCommand");command->setWordWrap(false);auto *scroll=commandPreviewPane(command,"lfsPointerCommandScroll");f.actions->addWidget(scroll,1);scroll->ensurePolished();command->ensurePolished();scroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);scroll->setFixedHeight(std::max(command->minimumHeight(),command->sizeHint().height())+scroll->horizontalScrollBar()->sizeHint().height()+2);
+    // The static command scope fits directly alongside the buttons. Unlike
+    // an arbitrary command token, it can wrap on smaller windows without
+    // loss; reserve no permanently empty scrollbar row.
+    auto *command=commandPreviewLabel(tr("固定对象 · 仅本地只读"),"lfsPointerCommand");command->setWordWrap(true);auto commandPolicy=command->sizePolicy();commandPolicy.setHorizontalPolicy(QSizePolicy::Expanding);commandPolicy.setVerticalPolicy(QSizePolicy::Preferred);command->setSizePolicy(commandPolicy);f.actions->addWidget(command,1);
     lfsPointerClose_=button(tr("取消 / 返回"));lfsPointerClose_->setObjectName("lfsPointerClose");f.actions->addWidget(lfsPointerClose_);
     lfsPointerStop_=button(tr("停止查询"));lfsPointerStop_->setObjectName("lfsPointerStop");f.actions->addWidget(lfsPointerStop_);
     lfsCatalogRun_=button(tr("读取根目录"));lfsCatalogRun_->setObjectName("lfsCatalogRun");f.actions->addWidget(lfsCatalogRun_);
@@ -156,7 +169,7 @@ std::optional<gitdock::v1::CollaborationLocalQuery> MainWindow::lfsPointerQuery(
 void MainWindow::retireLfsPointerWorkbench(bool clearCatalog){
     if(!lfsPointerPage_)return;const bool own=lfsPointerPending_&&active_&&!pending_&&(active_->kind==Kind::LfsCatalogWorkbench||active_->kind==Kind::LfsPointerWorkbench)&&active_->request.request_id()==lfsPointerRequest_&&active_->request.generation()==lfsPointerGeneration_&&generation_==lfsPointerGeneration_;
     ++lfsPointerEpoch_;lfsPointerPending_=false;lfsPointerSubmitted_.reset();lfsPointerResult_.reset();lfsPointerRequest_=lfsPointerGeneration_=lfsPointerSubmittedEpoch_=0;lfsPointerProof_->clear();lfsPointerStatus_->setText(tr("旧所选对象观察已失效；请明确读取。未下载。"));
-    QSignalBlocker block(lfsPointerRows_);if(clearCatalog){lfsCatalog_.reset();lfsPointerRows_->setRowCount(0);lfsCatalogScope_->setText(tr("尚未读取根目录。"));}
+    QSignalBlocker block(lfsPointerRows_);if(clearCatalog){lfsCatalog_.reset();lfsPointerRows_->setRowCount(0);lfsCatalogScope_->setText(tr("已提交普通文件候选 · 尚未读取根目录。"));}
     else for(int i=0;i<lfsPointerRows_->rowCount();++i){lfsPointerRows_->item(i,1)->setText(tr("未知"));lfsPointerRows_->item(i,2)->setText(tr("未读取"));}
     fitLfsPointerRows(lfsPointerRows_);if(own){++generation_;cancelActive();}
 }
@@ -191,7 +204,7 @@ void MainWindow::completeLfsPointerWorkbench(const Job &job,const gitdock::v1::R
             if(e.mode()!=0100644&&e.mode()!=0100755)continue;const auto raw=QByteArray::fromStdString(e.path_key());const auto display=qs(e.display_path());if(display.toUtf8()!=raw||display.contains(QChar::Null)||std::any_of(display.begin(),display.end(),[](QChar c){return c.category()==QChar::Other_Control||c.category()==QChar::Other_Format;}))continue;
             const int i=lfsPointerRows_->rowCount();lfsPointerRows_->insertRow(i);auto *path=new QTableWidgetItem(display);path->setData(Qt::UserRole,raw);path->setData(Qt::UserRole+1,qs(e.oid()));path->setData(Qt::AccessibleTextRole,display);path->setToolTip(QStringLiteral("<qt>")+display.toHtmlEscaped()+QStringLiteral("</qt>"));lfsPointerRows_->setItem(i,0,path);lfsPointerRows_->setItem(i,1,new QTableWidgetItem(tr("未知")));lfsPointerRows_->setItem(i,2,new QTableWidgetItem(tr("未读取")));
         }
-        lfsPointerRows_->clearSelection();lfsPointerRows_->setCurrentCell(-1,-1);fitLfsPointerRows(lfsPointerRows_);lfsCatalogScope_->setText(tr("根目录前 %1 / %2 项；%3 个可精确选择普通文件候选（不是 LFS 全集）。").arg(v.entries_size()).arg(v.total()).arg(lfsPointerRows_->rowCount()));lfsPointerStatus_->setText(tr("请选择文件并明确查看详情。未下载。"));updateLfsPointerWorkbench();return;
+        lfsPointerRows_->clearSelection();lfsPointerRows_->setCurrentCell(-1,-1);fitLfsPointerRows(lfsPointerRows_);lfsCatalogScope_->setText(tr("已提交普通文件候选 · 根目录前 %1 / %2 项；%3 个可精确选择（不是 LFS 全集）。").arg(v.entries_size()).arg(v.total()).arg(lfsPointerRows_->rowCount()));lfsPointerStatus_->setText(tr("请选择文件并明确查看详情。未下载。"));updateLfsPointerWorkbench();return;
     }
     const auto q=lfsPointerQuery();if(!q||!lfsPointerSubmitted_||!job.request.has_collaboration_local()||job.request.collaboration_local().SerializeAsString()!=q->SerializeAsString()||q->SerializeAsString()!=lfsPointerSubmitted_->SerializeAsString()||!r.has_collaboration_local()){refuse(tr("未取得当前所选对象的核验结果。"));return;}
     const auto &v=r.collaboration_local();const int row=lfsPointerRows_->currentRow();const auto *item=lfsPointerRows_->item(row,0);const auto blob=item->data(Qt::UserRole+1).toString();const bool pointer=v.status()=="pointer";const auto attr=lfsPointerAttribute(v.committed_filter()),local=lfsPointerState(v.local_object_state());
