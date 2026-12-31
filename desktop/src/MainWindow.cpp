@@ -516,6 +516,7 @@ void MainWindow::buildUi() {
     auto *ownedUpstream=button(tr("自有本地跟踪核验"));ownedUpstream->setObjectName("ownedUpstreamEntry");side->addWidget(ownedUpstream);
     connect(ownedUpstream,&QPushButton::clicked,this,[this]{showOwnedUpstreamDialog(this,gitPath_,{},{});});
     repoOverview_=button(tr("仓库结构"));repoOverview_->setObjectName("repositoryStructure");side->addWidget(repoOverview_);connect(repoOverview_,&QPushButton::clicked,this,&MainWindow::showRepositoryOverview);
+    indexExportNav_=button(tr("导出索引文件 · 独立副本"));indexExportNav_->setObjectName("indexExportWorkbenchNav");side->addWidget(indexExportNav_);connect(indexExportNav_,&QPushButton::clicked,this,&MainWindow::openIndexExportWorkbench);
     extractNav_=button(tr("提取临时文件"));extractNav_->setObjectName("extractWorkbenchNav");side->addWidget(extractNav_);connect(extractNav_,&QPushButton::clicked,this,&MainWindow::openExtractWorkbench);
     mailParseNav_=button(tr("解析单封邮件"));mailParseNav_->setObjectName("mailParseWorkbenchNav");side->addWidget(mailParseNav_);connect(mailParseNav_,&QPushButton::clicked,this,&MainWindow::openMailParseWorkbench);
     trailerNav_=button(tr("提交附加信息"));trailerNav_->setObjectName("trailerWorkbenchNav");side->addWidget(trailerNav_);connect(trailerNav_,&QPushButton::clicked,this,&MainWindow::openTrailerWorkbench);
@@ -523,6 +524,7 @@ void MainWindow::buildUi() {
     patchStableNav_=button(tr("稳定补丁标识"));patchStableNav_->setObjectName("patchStableWorkbenchNav");side->addWidget(patchStableNav_);connect(patchStableNav_,&QPushButton::clicked,this,&MainWindow::openPatchStableWorkbench);
     registeredWorktreeNav_=button(tr("关联工作树核对"));registeredWorktreeNav_->setObjectName("registeredWorktreeWorkbenchNav");side->addWidget(registeredWorktreeNav_);connect(registeredWorktreeNav_,&QPushButton::clicked,this,&MainWindow::openRegisteredWorktreeWorkbench);
     graphVerifyNav_=button(tr("提交图索引验证"));graphVerifyNav_->setObjectName("graphVerifyWorkbenchNav");side->addWidget(graphVerifyNav_);connect(graphVerifyNav_,&QPushButton::clicked,this,&MainWindow::openGraphVerifyWorkbench);
+    midxVerifyNav_=button(tr("多包索引验证"));midxVerifyNav_->setObjectName("midxVerifyWorkbenchNav");side->addWidget(midxVerifyNav_);connect(midxVerifyNav_,&QPushButton::clicked,this,&MainWindow::openMidxVerifyWorkbench);
     submoduleComponentNav_=button(tr("子模块处理诊断"));submoduleComponentNav_->setObjectName("submoduleComponentWorkbenchNav");side->addWidget(submoduleComponentNav_);connect(submoduleComponentNav_,&QPushButton::clicked,this,&MainWindow::openSubmoduleComponentWorkbench);
     mailmapPageNav_=button(tr("作者身份映射"));mailmapPageNav_->setObjectName("mailmapPageWorkbenchNav");side->addWidget(mailmapPageNav_);connect(mailmapPageNav_,&QPushButton::clicked,this,&MainWindow::openMailmapWorkbench);
     patchMailTools_=button(tr("本地补丁与邮件"));side->addWidget(patchMailTools_);connect(patchMailTools_,&QPushButton::clicked,this,&MainWindow::openPatchMailTools);
@@ -584,6 +586,7 @@ void MainWindow::buildUi() {
     storageUnpack_=button(tr("解包对象（仅预检）"));storageUnpack_->setObjectName("storageUnpackButton");side->addWidget(storageUnpack_);connect(storageUnpack_,&QPushButton::clicked,this,[this]{prepareStorageInput(true);});
     storageStream_=button(tr("导出历史流（本地）"));storageStream_->setObjectName("storageStreamButton");side->addWidget(storageStream_);connect(storageStream_,&QPushButton::clicked,this,&MainWindow::prepareStorageStream);
     storageStreamImport_=button(tr("导入历史流（仅预检）"));storageStreamImport_->setObjectName("storageStreamImportButton");side->addWidget(storageStreamImport_);connect(storageStreamImport_,&QPushButton::clicked,this,&MainWindow::prepareStorageStreamImport);
+    lfsPointerNav_=button(tr("大文件 · 所选对象"));lfsPointerNav_->setObjectName("lfsPointerWorkbenchNav");side->addWidget(lfsPointerNav_);connect(lfsPointerNav_,&QPushButton::clicked,this,&MainWindow::openLfsPointerWorkbench);
     missingObjectsNav_=button(tr("缺失对象 · 本地扫描"));missingObjectsNav_->setObjectName("missingObjectsWorkbenchNav");side->addWidget(missingObjectsNav_);connect(missingObjectsNav_,&QPushButton::clicked,this,&MainWindow::openMissingObjectsWorkbench);
     streamTargetNav_=button(tr("历史流 · 所选目标预检"));streamTargetNav_->setObjectName("streamTargetWorkbenchNav");side->addWidget(streamTargetNav_);connect(streamTargetNav_,&QPushButton::clicked,this,&MainWindow::openStreamTargetWorkbench);
     storageStatic_=button(tr("静态服务元数据（模拟）"));storageStatic_->setObjectName("storageStaticButton");side->addWidget(storageStatic_);
@@ -1587,16 +1590,19 @@ void MainWindow::buildUi() {
     buildCvsExportWorkbench();
     buildStreamTargetWorkbench();
     buildMissingObjectsWorkbench();
+    buildLfsPointerWorkbench();
     buildBisectWorkbench();
     buildPatchStableWorkbench();
     buildMailmapWorkbench();
     buildRegisteredWorktreeWorkbench();
     buildGraphVerifyWorkbench();
+    buildMidxVerifyWorkbench();
     buildSubmoduleComponentWorkbench();
     buildStripspaceWorkbench();
     buildTrailerWorkbench();
     buildMailParseWorkbench();
     buildExtractWorkbench();
+    buildIndexExportWorkbench();
     buildScriptLocaleWorkbench();
     buildInitCompatWorkbench();
     buildLegacyHttpFetchWorkbench();
@@ -1646,9 +1652,11 @@ void MainWindow::buildUi() {
         else if(page==archWorkbench_){active=archWorkbenchNav_;context=tr("GNU Arch 依赖预检");}
         else if(page==checkoutStatePage_){active=checkoutStateNav_;context=tr("当前检出状态核对");}
         else if(page==commitSignaturePage_){active=commitSignatureNav_;context=tr("提交签名元数据");}
+        else if(page==lfsPointerPage_){active=lfsPointerNav_;context=tr("大文件所选对象");}
         else if(page==missingObjectsPage_){active=missingObjectsNav_;context=tr("缺失对象本地扫描");}
         else if(page==streamTargetPage_){active=streamTargetNav_;context=tr("历史流目标预检");}
         else if(page==cvsExportPage_){active=cvsExportNav_;context=tr("CVS 导出预检");}
+        else if(page==indexExportPage_){active=indexExportNav_;context=tr("导出索引文件");}
         else if(page==extractPage_){active=extractNav_;context=tr("提取临时文件");}
         else if(page==mailParsePage_){active=mailParseNav_;context=tr("解析单封邮件");}
         else if(page==trailerPage_){active=trailerNav_;context=tr("提交附加信息");}
@@ -1657,6 +1665,7 @@ void MainWindow::buildUi() {
         else if(page==mailmapPagePage_){active=mailmapPageNav_;context=tr("作者身份映射");}
         else if(page==registeredWorktreePage_){active=registeredWorktreeNav_;context=tr("关联工作树核对");}
         else if(page==graphVerifyPage_){active=graphVerifyNav_;context=tr("提交图索引验证");}
+        else if(page==midxVerifyPage_){active=midxVerifyNav_;context=tr("多包索引验证");}
         else if(page==submoduleComponentPage_){active=submoduleComponentNav_;context=tr("子模块处理诊断");}
         else if(page==bisectWorkbenchPage_){active=bisectWorkbenchNav_;context=tr("二分定位判定草稿");}
         else if(page==initCompatPage_){active=initCompatNav_;context=tr("初始化兼容入口");}
@@ -1694,7 +1703,7 @@ void MainWindow::buildUi() {
         else if(page==previewPage_)context=tr("文件预览");
         else if(page==recoveryPage_)context=tr("恢复现场");
         else if(page)context=page->accessibleName();
-        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,scriptLocaleNav_,legacyHttpPushNav_,legacyHttpFetchNav_,httpsRemoteNav_,ftpsRemoteNav_,cvsExportNav_,bisectWorkbenchNav_,patchStableNav_,mailmapPageNav_,registeredWorktreeNav_,graphVerifyNav_,submoduleComponentNav_,stripspaceNav_,trailerNav_,mailParseNav_,extractNav_,streamTargetNav_,missingObjectsNav_,initCompatNav_}){
+        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,scriptLocaleNav_,legacyHttpPushNav_,legacyHttpFetchNav_,httpsRemoteNav_,ftpsRemoteNav_,cvsExportNav_,bisectWorkbenchNav_,patchStableNav_,mailmapPageNav_,registeredWorktreeNav_,graphVerifyNav_,midxVerifyNav_,submoduleComponentNav_,stripspaceNav_,trailerNav_,mailParseNav_,extractNav_,indexExportNav_,streamTargetNav_,missingObjectsNav_,lfsPointerNav_,initCompatNav_}){
             const bool selected=entry==active;
             if(entry->property("shellNavActive").isNull()||entry->property("shellNavActive").toBool()!=selected){
                 entry->setProperty("shellNavActive",selected);entry->style()->unpolish(entry);entry->style()->polish(entry);entry->update();
@@ -2576,12 +2585,16 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completePackIndexWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::CommitSignatureWorkbench){
         completeCommitSignatureWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::LfsCatalogWorkbench||kind==Kind::LfsPointerWorkbench){
+        completeLfsPointerWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::MissingObjectsWorkbench){
         completeMissingObjectsWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::StreamTargetWorkbench){
         completeStreamTargetWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::CvsExportWorkbench){
         completeCvsExportWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::IndexExportWorkbench){
+        completeIndexExportWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::ExtractWorkbench){
         completeExtractWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::MailParseWorkbench){
@@ -2598,6 +2611,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completeRegisteredWorktreeWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::GraphVerifyWorkbench){
         completeGraphVerifyWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::MidxVerifyWorkbench){
+        completeMidxVerifyWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::SubmoduleComponentCatalog||kind==Kind::SubmoduleComponentWorkbench){
         completeSubmoduleComponentWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::BisectWorkbench){
@@ -7196,16 +7211,19 @@ void MainWindow::updateControls() {
     updateCvsExportWorkbench();
     updateStreamTargetWorkbench();
     updateMissingObjectsWorkbench();
+    updateLfsPointerWorkbench();
     updateBisectWorkbench();
     updatePatchStableWorkbench();
     updateMailmapWorkbench();
     updateRegisteredWorktreeWorkbench();
     updateGraphVerifyWorkbench();
+    updateMidxVerifyWorkbench();
     updateSubmoduleComponentWorkbench();
     updateStripspaceWorkbench();
     updateTrailerWorkbench();
     updateMailParseWorkbench();
     updateExtractWorkbench();
+    updateIndexExportWorkbench();
     updateScriptLocaleWorkbench();
     updateInitCompatWorkbench();
     updateLegacyHttpFetchWorkbench();
@@ -7947,10 +7965,12 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "MailmapWorkbench.inc"
 #include "RegisteredWorktreeWorkbench.inc"
 #include "GraphVerifyWorkbench.inc"
+#include "MidxVerifyWorkbench.inc"
 #include "SubmoduleComponentWorkbench.inc"
 #include "StripspaceWorkbench.inc"
 #include "TrailerWorkbench.inc"
 #include "ExtractWorkbench.inc"
+#include "IndexExportWorkbench.inc"
 #include "LegacyHttpPushWorkbench.inc"
 #include "LegacyHttpFetchWorkbench.inc"
 #include "HttpsRemoteWorkbench.inc"
@@ -7991,6 +8011,7 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "CvsExportWorkbench.inc"
 #include "StreamTargetWorkbench.inc"
 #include "MissingObjectsWorkbench.inc"
+#include "LfsPointerWorkbench.inc"
 namespace {
 // Diagnostic page identities from V3, in source order. These strings label
 // controls/relationships; their values are never passed to a command runner.

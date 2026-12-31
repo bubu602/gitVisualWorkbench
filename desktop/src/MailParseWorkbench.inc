@@ -10,11 +10,15 @@ void MainWindow::buildMailParseWorkbench(){
     auto proof=[font](const char *name,int lines){auto *e=new QPlainTextEdit;e->setObjectName(name);e->setReadOnly(true);e->setFont(font);e->setWordWrapMode(QTextOption::WrapAnywhere);e->setMinimumWidth(0);e->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Expanding);e->setMinimumHeight(e->fontMetrics().lineSpacing()*lines+18);return e;};
     mailParseDigest_=proof("mailParseDigest",2);mailParseDigest_->setAccessibleName(tr("原始邮件完整 SHA-256"));mailParseDigest_->setFixedHeight(mailParseDigest_->minimumHeight());f.outer->insertWidget(f.outer->indexOf(f.split),mailParseDigest_);
     f.conditions->addWidget(label(tr("目标目录 · 只读预检"),"section"));mailParseTarget_=proof("mailParseTarget",3);mailParseTarget_->setAccessibleName(tr("观察到的实际目标目录"));f.conditions->addWidget(mailParseTarget_,1);
-    mailParseDestination_=button(tr("选择另存目录"));mailParseDestination_->setObjectName("mailParseDestination");f.conditions->addWidget(mailParseDestination_);
-    mailParseStatus_=label(tr("请选择原始邮件。"),"info");mailParseStatus_->setObjectName("mailParseStatus");f.conditions->addWidget(mailParseStatus_);
+    mailParseDestination_=button(tr("选择另存目录"));mailParseDestination_->setObjectName("mailParseDestination");
+    mailParseStatus_=label(tr("请选择原始邮件。"),"info");mailParseStatus_->setObjectName("mailParseStatus");mailParseStatus_->setWordWrap(true);
+    // The actual long collision status previously trailed the expanding
+    // path editor in the narrow scroll pane. Keep the same status and
+    // directory action together in the full-document result footer.
+    f.resultActions->addWidget(mailParseStatus_,1);f.resultActions->addWidget(mailParseDestination_);
     f.results->addWidget(label(tr("实际原生提取候选"),"section"));mailParseAuthor_=label({},"info");mailParseAuthor_->setObjectName("mailParseAuthor");f.results->addWidget(mailParseAuthor_);
+    mailParseSummary_=label(tr("尚未取得当前候选。"),"info");mailParseSummary_->setObjectName("mailParseSummary");mailParseSummary_->setWordWrap(true);f.results->addWidget(mailParseSummary_);
     mailParseRows_=new QTableWidget(0,3);mailParseRows_->setObjectName("mailParseRows");mailParseRows_->setHorizontalHeaderLabels({tr("文件"),tr("字节"),tr("目标状态")});mailParseRows_->setFont(font);mailParseRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);mailParseRows_->setSelectionMode(QAbstractItemView::NoSelection);mailParseRows_->verticalHeader()->hide();for(int i=0;i<3;++i)mailParseRows_->horizontalHeader()->setSectionResizeMode(i,QHeaderView::ResizeToContents);mailParseRows_->horizontalHeader()->setStretchLastSection(true);mailParseRows_->setWordWrap(false);mailParseRows_->setTextElideMode(Qt::ElideNone);f.results->addWidget(mailParseRows_,1);
-    mailParseSummary_=label(tr("尚未取得当前候选。"),"info");mailParseSummary_->setObjectName("mailParseSummary");f.results->addWidget(mailParseSummary_);
     auto *command=commandPreviewLabel(tr("只读预检 · 不写入目录 · 不应用、不发送"),"mailParseCommand");command->setWordWrap(false);auto *scroll=commandPreviewPane(command,"mailParseCommandScroll");f.actions->addWidget(scroll,1);scroll->ensurePolished();command->ensurePolished();scroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);scroll->setFixedHeight(std::max(command->minimumHeight(),command->sizeHint().height())+scroll->horizontalScrollBar()->sizeHint().height()+2);
     mailParseClose_=button(tr("取消 / 返回历史"));mailParseClose_->setObjectName("mailParseClose");f.actions->addWidget(mailParseClose_);mailParseRun_=button(tr("解析邮件"),true);mailParseRun_->setObjectName("mailParseRun");f.actions->addWidget(mailParseRun_);pages_->addWidget(f.page);
     if(auto *side=findChild<QScrollArea*>("sidebarScroll"))new ObjectQueryNavReveal(side,mailParseNav_,pages_,f.page);

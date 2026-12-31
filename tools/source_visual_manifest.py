@@ -14,6 +14,10 @@ import v3_release_gate as gate
 # canonical GD label or a screenshot's dimensions. Only known audited source
 # fixtures can supply this schema. New call sites require a deliberate entry.
 SCOPED_FIXTURES = {
+    "GD-057-selected-b-full-workbench--lfsPointerActualLateSelectedObject--sha1.png":
+        ("workbench_wide", "lfs_pointer_selected_fresh_page", (1600,900)),
+    "GD-057-selected-b-narrow-workbench--lfsPointerActualLateSelectedObject--sha1.png":
+        ("workbench_narrow", "lfs_pointer_selected_fresh_page", (1100,650)),
     "GD-056-remaining-local-full-workbench--missingObjectsActualLocalRescanAndLateSelection--sha1.png":
         ("workbench_wide", "missing_objects_local_rescan_page", (1600,900)),
     "GD-056-remaining-local-narrow-workbench--missingObjectsActualLocalRescanAndLateSelection--sha1.png":
@@ -171,10 +175,12 @@ for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("n
     SCOPED_FIXTURES[f"GD-083-fixed-mapped-{_variant}--mailmapWorkbenchActualFixedIdentityAndLateScope--sha1.png"]=(_scope,"mailmap_fixed_mapped_page",_size)
     SCOPED_FIXTURES[f"GD-052-registered-selected-{_variant}--registeredWorktreeWorkbenchActualSelectedAndLateScope--sha1.png"]=(_scope,"registered_worktree_selected_page",_size)
     SCOPED_FIXTURES[f"GD-129-top-verified-{_variant}--graphVerifyWorkbenchActualMissingTopAndLateScope--sha1.png"]=(_scope,"graph_top_verified_page",_size)
+    SCOPED_FIXTURES[f"GD-130-selected-library-{_variant}--midxVerifyWorkbenchActualLibrarySwitchAndLateScope--sha1.png"]=(_scope,"midx_selected_library_page",_size)
     SCOPED_FIXTURES[f"GD-195-selected-pointer-{_variant}--submoduleComponentWorkbenchActualSelectedAndPassiveAudit--sha1.png"]=(_scope,"submodule_component_selected_pointer_page",_size)
     SCOPED_FIXTURES[f"GD-094-normalized-retained-comments-{_variant}--stripspaceWorkbenchActualRuleInputCancellation--sha1.png"]=(_scope,"stripspace_normalized_retained_comments_page",_size)
     SCOPED_FIXTURES[f"GD-091-selected-collision-{_variant}--mailParseWorkbenchActualCollisionPreflight--sha1.png"]=(_scope,"mail_parse_collision_preflight_page",_size)
     SCOPED_FIXTURES[f"GD-093-selected-trailers-{_variant}--trailerWorkbenchActualLateFileSelection--sha1.png"]=(_scope,"trailer_selected_ordered_page",_size)
+    SCOPED_FIXTURES[f"GD-099-private-index-collision-{_variant}--indexExportWorkbenchActualPinnedCollision--sha1.png"]=(_scope,"index_export_pinned_collision_page",_size)
     SCOPED_FIXTURES[f"GD-105-private-collision-{_variant}--extractWorkbenchActualCollisionAlternate--sha1.png"]=(_scope,"extract_private_collision_preserved_page",_size)
 # GD080 actual immutable commit envelope metadata; no cryptographic verification.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):

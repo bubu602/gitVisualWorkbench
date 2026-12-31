@@ -229,3 +229,36 @@ fn private_extract_gd105_collision_retains_edited_existing_same_name_both_format
         c.close_cleanly();assert!(!old.exists()&&!path.exists());
     }
 }
+
+#[test]
+fn private_index_gd099_same_name_pinned_alternate_and_stale_refusal_both_formats(){
+    use gitdock_core::pb::PrivateExportQuery;
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();std::fs::write(dir.join("focus.txt"),b"committed\n").unwrap();
+        git(dir,&["add","--","focus.txt"]);git(dir,&["commit","-qm","base"]);
+        std::fs::write(dir.join("focus.txt"),b"exact staged\n").unwrap();git(dir,&["add","--","focus.txt"]);
+        let staged=git_id(dir,&["rev-parse",":focus.txt"]);std::fs::write(dir.join("focus.txt"),b"distinct worktree\n").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let first=PrivateExportQuery{tree_id:repo.tree_id.clone(),mode:"index".into(),confirm_private:true,paths:vec![b"focus.txt".to_vec()],..Default::default()};
+        let before=snapshot(dir);let Reply::PrivateExport(v)=c.call(Action::PrivateExport(first.clone()))else{panic!("first private index export")};
+        assert!(v.private_only&&v.private_output_verified);assert_eq!(v.status,"private_exported");assert_eq!(v.selection.as_ref(),Some(&first));
+        assert_eq!(v.rows.len(),1);assert_eq!(v.rows[0].path_key,b"focus.txt");assert_eq!(v.rows[0].oid,staged);assert_eq!(v.snapshot_id.len(),64);assert_eq!(v.index_identity.len(),64);
+        let old_root=PathBuf::from(&v.output_path);let old=old_root.join("focus.txt");assert_eq!(std::fs::read(&old).unwrap(),b"exact staged\n");
+        // An edited disposable copy distinguishes preservation from an
+        // accidental overwrite with the original staged bytes.
+        std::fs::write(&old,b"prior private sentinel").unwrap();
+        let second=PrivateExportQuery{expected_snapshot:v.snapshot_id.clone(),expected_index_identity:v.index_identity.clone(),..first};
+        let Reply::PrivateExport(fresh)=c.call(Action::PrivateExport(second.clone()))else{panic!("same snapshot alternate")};
+        assert_eq!(fresh.selection.as_ref(),Some(&second));assert!(fresh.private_only&&fresh.private_output_verified);
+        assert_eq!(fresh.snapshot_id,v.snapshot_id);assert_eq!(fresh.index_identity,v.index_identity);assert_eq!(fresh.rows,v.rows);
+        let new_root=PathBuf::from(&fresh.output_path);let new=new_root.join("focus.txt");assert_ne!(old_root,new_root);
+        assert_eq!(std::fs::read(&old).unwrap(),b"prior private sentinel");assert_eq!(std::fs::read(&new).unwrap(),b"exact staged\n");assert_eq!(snapshot(dir),before);
+        // The fixture alone advances the physical index. Exact previous
+        // snapshot and identity can no longer authorize another private copy.
+        std::fs::write(dir.join("focus.txt"),b"changed index\n").unwrap();git(dir,&["add","--","focus.txt"]);std::fs::write(dir.join("focus.txt"),b"changed live\n").unwrap();
+        let changed=snapshot(dir);assert_ne!(before,changed);
+        assert!(matches!(c.call(Action::PrivateExport(second)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_eq!(snapshot(dir),changed);assert_eq!(std::fs::read(&old).unwrap(),b"prior private sentinel");assert_eq!(std::fs::read(&new).unwrap(),b"exact staged\n");
+        c.close_cleanly();assert!(!old_root.exists()&&!new_root.exists());
+    }
+}
