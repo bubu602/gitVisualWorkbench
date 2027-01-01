@@ -27,10 +27,10 @@ fn file_identity(m:&cap_std::fs::Metadata)->(u64,u64,u64){
 fn bound_changed()->pb::Failure{failure(pb::ErrorCode::StaleContext,"已选备份物理身份或清单变化，请重新选择")}
 fn bound_identity(file:&std::fs::File)->Result<Vec<u8>>{
     #[cfg(unix)]{
-        use std::os::unix::fs::MetadataExt;
-        let m=file.metadata().map_err(|_|bound_changed())?;
-        if !m.is_file()||m.nlink()!=1||m.ino()==0||m.len()==0||m.len()>300*1024*1024{return Err(bound_changed());}
-        Ok(format!("{}:{}:{}:{}:{}:{}:{}:{}:",m.dev(),m.ino(),m.len(),m.mode(),m.mtime() as u64,m.mtime_nsec() as u64,m.ctime() as u64,m.ctime_nsec() as u64).into_bytes())
+        use std::os::unix::fs::MetadataExt as StdExt;
+        let m:std::fs::Metadata=file.metadata().map_err(|_|bound_changed())?;
+        if !m.is_file()||StdExt::nlink(&m)!=1||StdExt::ino(&m)==0||m.len()==0||m.len()>300*1024*1024{return Err(bound_changed());}
+        Ok(format!("{}:{}:{}:{}:{}:{}:{}:{}:",StdExt::dev(&m),StdExt::ino(&m),m.len(),StdExt::mode(&m),StdExt::mtime(&m) as u64,StdExt::mtime_nsec(&m) as u64,StdExt::ctime(&m) as u64,StdExt::ctime_nsec(&m) as u64).into_bytes())
     }
     #[cfg(windows)]{
         use std::os::windows::io::AsRawHandle;
@@ -56,10 +56,10 @@ struct BoundParent{dir:Dir,_held:Vec<Dir>}
 fn append_parent(dir:&Dir,chain:&mut Vec<u8>)->Result<()>{
     let file=dir.try_clone().map_err(|_|bound_changed())?.into_std_file();
     #[cfg(unix)]{
-        use std::os::unix::fs::MetadataExt;
-        let m=file.metadata().map_err(|_|bound_changed())?;
-        if !m.is_dir()||m.ino()==0{return Err(bound_changed());}
-        chain.extend(format!("{}:{}:{}:",m.dev(),m.ino(),m.mode()).bytes());Ok(())
+        use std::os::unix::fs::MetadataExt as StdExt;
+        let m:std::fs::Metadata=file.metadata().map_err(|_|bound_changed())?;
+        if !m.is_dir()||StdExt::ino(&m)==0{return Err(bound_changed());}
+        chain.extend(format!("{}:{}:{}:",StdExt::dev(&m),StdExt::ino(&m),StdExt::mode(&m)).bytes());Ok(())
     }
     #[cfg(windows)]{
         use std::os::windows::io::AsRawHandle;

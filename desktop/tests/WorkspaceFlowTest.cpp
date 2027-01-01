@@ -21088,7 +21088,8 @@ private slots:
             if(phase==0||phase==3){
                 auto *f=qobject_cast<QFileDialog*>(d);const int which=phase==0?0:1;
                 if(!f){fail("expected actual archive chooser");return;}
-                if(!chooser.drive(f,paths[which],false,&w,[&]{++phase;},[&]{fail("actual archive selection changed");}))fail(chooser.diagnostic());return;
+                if(!chooser.drive(f,paths[which],false,&w,[&]{++phase;},[fail]{fail("actual archive selection changed");}))
+                    fail(QStringLiteral("actual archive chooser refused exact file: inputAttempts=%1 acceptAttempts=%2 submitted=%3").arg(chooser.attempts).arg(chooser.acceptAttempts).arg(chooser.submitted));return;
             }
             if(phase==1||phase==4){
                 auto *m=qobject_cast<QMessageBox*>(d);const int which=phase==1?0:1;
