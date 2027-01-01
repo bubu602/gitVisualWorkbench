@@ -1,4 +1,5 @@
 use super::*;
+use super::internal_components::{context_location,verify_head,direct_cache_scope};
 use crate::pb::{ConnectionSecurityQuery,ConnectionSecurity,CredentialHelperObservation,HookObservation,LocalConfigQuery};
 use crate::worktree_capture::{open_root,same_volume_directory,same_volume_regular_file};
 use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt,MetadataExt as CapMetadataExt};
@@ -81,15 +82,61 @@ fn hooks(git_dir:&Path,selected:&str,read:bool,cancel:&Cancel)->Result<Hooks>{
     Ok(result)
 }
 impl Git{
+    // Only the explicitly returned GD196 scope needs the opened HEAD
+    // revision in addition to the raw symbolic HEAD name. Reuse the
+    // existing bounded no-follow files snapshot/parser and the private
+    // fixed object view; never run a Git command in source cwd/config.
+    async fn selected_cache_head(&self,ctx:&Context,tree:&str,c:&Cancel)->Result<Vec<u8>>{
+        let stale=||failure(ErrorCode::StaleContext,"HEAD 已变化，请重新打开");
+        context_location(ctx,tree)?;
+        let(root,objects)=super::commit_note::paths(ctx,tree)?;
+        if !ctx.repo.head_oid.is_empty(){
+            super::commit_note::strict_oid(ctx.repo.head_oid.as_bytes(),ctx.oid_len).map_err(|_|stale())?;
+            let view=self.fixed_object_view(ctx,&objects,c).await?;
+            let args=["cat-file".to_owned(),"-t".to_owned(),ctx.repo.head_oid.clone()];
+            let(code,raw)=self.run_child(self.command(Some(view.path()),&args),None,c.clone(),Duration::from_secs(12),true,None,128).await?;
+            if code!=Some(0)||raw!=b"commit\n"{return Err(stale());}
+        }
+        let snapshot=super::ref_diagnostics::capture(&root,c)?;
+        let head=snapshot.get("HEAD").ok_or_else(stale)?;verify_head(ctx,head)?;
+        let refs=super::ref_diagnostics::refs(&snapshot,ctx.oid_len)?;
+        if ctx.head_ref_raw.is_empty(){
+            if ctx.repo.head_oid.is_empty(){return Err(stale());}
+            let value=super::commit_note::strict_oid(head.strip_suffix(b"\n").unwrap_or(head),ctx.oid_len).map_err(|_|stale())?;
+            if value!=ctx.repo.head_oid{return Err(stale());}
+        }else{
+            if !ctx.head_ref_raw.starts_with("refs/heads/")||refs.keys().any(|n|n!=&ctx.head_ref_raw&&n.to_lowercase()==ctx.head_ref_raw.to_lowercase()){return Err(stale());}
+            match refs.get(&ctx.head_ref_raw){
+                Some(r)if r.state=="direct"&&!r.oid.is_empty()&&r.oid==ctx.repo.head_oid=>(),
+                None if ctx.repo.head_oid.is_empty()=>(),
+                _=>return Err(stale()),
+            }
+        }
+        context_location(ctx,tree)?;
+        if *c.borrow(){return Err(canceled());}
+        Ok(head.clone())
+    }
     pub async fn connection_security(&self,ctx:&Context,q:&ConnectionSecurityQuery,cancel:Cancel)->Result<ConnectionSecurity>{
         if !(1..=4).contains(&q.kind)||q.cache_draft_seconds>604800||(q.kind!=2&&q.cache_draft_seconds!=0)||
             (q.kind!=3&&(!q.hook_name.is_empty()||q.explicitly_read_hook))||
             (!q.hook_name.is_empty()&&!HOOKS.contains(&q.hook_name.as_str()))||
-            (q.explicitly_read_hook&&q.hook_name.is_empty()){return Err(invalid())}
+            (q.explicitly_read_hook&&q.hook_name.is_empty())||
+            (q.verify_component_cache_scope&&(q.kind!=2||q.cache_draft_seconds==0)){return Err(invalid())}
+        let initial_head=if q.verify_component_cache_scope{
+            Some(Box::pin(self.selected_cache_head(ctx,&q.tree_id,&cancel)).await?)
+        }else{None};
         let local=LocalConfigQuery{tree_id:q.tree_id.clone()};
         let raw=Box::pin(self.direct_config_records(ctx,&local,&cancel)).await?;
         let mut out=ConnectionSecurity{tree_id:q.tree_id.clone(),kind:q.kind,effective_unknown:true,cache_draft_seconds:q.cache_draft_seconds,..Default::default()};
-        for (k,v) in super::config_overview::records(&raw)?{
+        let rows=super::config_overview::records(&raw)?;
+        if q.verify_component_cache_scope{
+            // No sources outside the already supported files metadata
+            // namespace are interpreted, even if a config hint changed.
+            let backends=rows.iter().filter(|(k,_)|*k==b"extensions.refstorage".as_slice()).map(|(_,v)|*v).collect::<Vec<_>>();
+            if !backends.is_empty()&&(backends.len()!=1||backends[0]!=b"files"){return Err(unsupported());}
+            out.component_cache_scope=Some(direct_cache_scope(&rows));
+        }
+        for (k,v) in rows{
             if include(k){out.includes+=1}
             if k==b"credential.helper"||k.starts_with(b"credential.")&&k.ends_with(b".helper"){
                 out.helpers.push(helper(v,k!=b"credential.helper"));
@@ -118,6 +165,7 @@ impl Git{
             }
         }
         if Box::pin(self.direct_config_records(ctx,&local,&cancel)).await?!=raw{return Err(failure(ErrorCode::StaleContext,"直接仓库配置已变化，请重新检测"))}
+        if let Some(head)=initial_head{if Box::pin(self.selected_cache_head(ctx,&q.tree_id,&cancel)).await?!=head{return Err(failure(ErrorCode::StaleContext,"HEAD 已变化，请重新打开"));}}
         if *cancel.borrow(){return Err(canceled())}
         Ok(out)
     }

@@ -1,7 +1,7 @@
 //! GD188–201: describe a fixed catalog entry, never run the named helper.
 use super::*;
 use super::{commit_note::{sensitive_note,read_plain},config_overview::records};
-use crate::pb::{ComponentDiagnosticQuery,ComponentDiagnosticResult,LocalConfigQuery};
+use crate::pb::{ComponentCacheScope,ComponentDiagnosticQuery,ComponentDiagnosticResult,LocalConfigQuery};
 
 const COMPONENTS:[&str;14]=["init-db","fsck-objects","pickaxe","stage","fsmonitor--daemon","checkout--worker",
     "upload-archive--writer","submodule--helper","credential-cache--daemon","gui--askpass","gui--askyesno",
@@ -32,7 +32,7 @@ fn expand(template:&str,branch:Option<&str>)->Result<(String,bool)>{
     Ok((output,missing))
 }
 
-fn context_head(ctx:&Context)->Result<Vec<u8>>{
+pub(super) fn context_head(ctx:&Context)->Result<Vec<u8>>{
     use cap_fs_ext::DirExt;
     use cap_std::{ambient_authority,fs::Dir};
     let root=Path::new(&ctx.repo.git_dir);
@@ -40,14 +40,14 @@ fn context_head(ctx:&Context)->Result<Vec<u8>>{
     let dir=parent.open_dir_nofollow(root.file_name().ok_or_else(unsupported)?).map_err(|_|unsupported())?;
     read_plain(&dir,"HEAD",4096)?.ok_or_else(||failure(ErrorCode::StaleContext,"HEAD 不可读取，请重新打开"))
 }
-fn verify_head(ctx:&Context,head:&[u8])->Result<()>{
+pub(super) fn verify_head(ctx:&Context,head:&[u8])->Result<()>{
     let actual=head.strip_suffix(b"\n").unwrap_or(head);
     let consistent=if ctx.head_ref_raw.is_empty(){actual==ctx.repo.head_oid.as_bytes()}
         else{actual.strip_prefix(b"ref: ")==Some(ctx.head_ref_raw.as_bytes())};
     if !consistent{return Err(failure(ErrorCode::StaleContext,"HEAD 已变化，请重新打开"));}
     Ok(())
 }
-fn context_location(ctx:&Context,tree:&str)->Result<()>{
+pub(super) fn context_location(ctx:&Context,tree:&str)->Result<()>{
     let stale=||failure(ErrorCode::StaleContext,"仓库路径已失效，请重新定位");
     if tree!=ctx.repo.tree_id||ctx.opened_identity!=Some(preview_context_identity(ctx)?){return Err(stale());}
     for dir in [&ctx.repo.root,&ctx.repo.git_dir,&ctx.repo.common_dir]{
@@ -55,6 +55,23 @@ fn context_location(ctx:&Context,tree:&str)->Result<()>{
         if p.canonicalize().map_err(|_|stale())?!=p||!std::fs::symlink_metadata(p).map_err(|_|stale())?.file_type().is_dir(){return Err(stale());}
     }
     Ok(())
+}
+
+// Same exact bounded direct cache classification for the GD196 observation
+// and an explicitly selected fresh return. No includes, process inspection,
+// effective configuration or helper invocation.
+pub(super) fn direct_cache_scope(rows:&[(&[u8],&[u8])])->ComponentCacheScope{
+    let mut out=ComponentCacheScope::default();
+    let values=rows.iter().filter(|(key,_)|*key==b"credential.helper".as_slice()).map(|(_,val)|*val).collect::<Vec<_>>();
+    let includes=rows.iter().any(|(key,_)|*key==b"include.path"||key.starts_with(b"includeif.")||*key==b"extensions.worktreeconfig");
+    out.config_state=if includes{"effective_unobserved"}else if values.is_empty(){"local_missing"}else if values.len()!=1{"local_multiple"}else{
+        let value=values[0];
+        if value==b"cache"{out.timeout_seconds=900;out.timeout_known=true;"local_cache_default"}
+        else if let Some(n)=value.strip_prefix(b"cache --timeout=").and_then(|b|std::str::from_utf8(b).ok()).filter(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit())).and_then(|s|s.parse::<u32>().ok()){
+            out.timeout_seconds=n;out.timeout_known=true;"local_cache_timeout"
+        }else{"local_custom_hidden"}
+    }.into();
+    out
 }
 
 impl Git{
@@ -92,17 +109,15 @@ impl Git{
                 match Box::pin(self.direct_config_records(c,&LocalConfigQuery{tree_id:q.tree_id.clone()},&cancel)).await{
                     Ok(raw)=>{
                         let rows=records(&raw)?;
-                        let values=rows.iter().filter(|(key,_)|*key==if q.screen==192{b"core.fsmonitor".as_slice()}else{b"credential.helper".as_slice()}).map(|(_,val)|*val).collect::<Vec<_>>();
-                        let includes=rows.iter().any(|(key,_)|*key==b"include.path"||key.starts_with(b"includeif.")||*key==b"extensions.worktreeconfig");
-                        v.config_state=if includes{"effective_unobserved"}else if values.is_empty(){"local_missing"}else if values.len()!=1{"local_multiple"}else if q.screen==192{
-                            match values[0].to_ascii_lowercase().as_slice(){b"true"|b"yes"|b"on"|b"1"=> "local_enabled",b"false"|b"no"|b"off"|b"0"=> "local_disabled",_=>"local_custom_hidden"}
+                        if q.screen==196{
+                            let scope=direct_cache_scope(&rows);v.config_state=scope.config_state;v.cache_timeout_seconds=scope.timeout_seconds;v.cache_timeout_known=scope.timeout_known;
                         }else{
-                            let value=values[0];
-                            if value==b"cache"{v.cache_timeout_seconds=900;v.cache_timeout_known=true;"local_cache_default"}
-                            else if let Some(n)=value.strip_prefix(b"cache --timeout=").and_then(|b|std::str::from_utf8(b).ok()).filter(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit())).and_then(|s|s.parse::<u32>().ok()){
-                                v.cache_timeout_seconds=n;v.cache_timeout_known=true;"local_cache_timeout"
-                            }else{"local_custom_hidden"}
-                        }.into();
+                            let values=rows.iter().filter(|(key,_)|*key==b"core.fsmonitor".as_slice()).map(|(_,val)|*val).collect::<Vec<_>>();
+                            let includes=rows.iter().any(|(key,_)|*key==b"include.path"||key.starts_with(b"includeif.")||*key==b"extensions.worktreeconfig");
+                            v.config_state=if includes{"effective_unobserved"}else if values.is_empty(){"local_missing"}else if values.len()!=1{"local_multiple"}else{
+                                match values[0].to_ascii_lowercase().as_slice(){b"true"|b"yes"|b"on"|b"1"=> "local_enabled",b"false"|b"no"|b"off"|b"0"=> "local_disabled",_=>"local_custom_hidden"}
+                            }.into();
+                        }
                     }
                     Err(e)if e.code==ErrorCode::Canceled as i32=>return Err(e),
                     Err(_)=>v.config_state="unavailable".into()

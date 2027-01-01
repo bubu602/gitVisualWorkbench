@@ -48,7 +48,8 @@ private:
     enum class MergeDraftMode { Commit, Squash, FastForward };
     struct LegacyLineDiagnosticSelection { QPointer<QWidget> page; QString commit; QByteArray path; quint64 epoch=0; };
     struct BinaryStageExportScope { gitdock::v1::BinaryConflictPreview observation; unsigned stage=0; quint64 navigation=0; QPointer<QWidget> page; std::optional<gitdock::v1::PrivateExportResult> privateOutput; };
-    struct Job { Kind kind; gitdock::v1::Request request; bool auditedHookPresence=false; MergeDraftMode mergeDraftMode=MergeDraftMode::Commit; std::optional<gitdock::v1::PreviewObjectScope> externalDiffScope; std::optional<QString> mergeMessageCandidate; bool storageWorkbench=false; bool maintenanceWorkbench=false; bool webWorkbench=false; bool maintenanceReportWorkbench=false; bool replacementWorkbench=false; bool localPreviewWorkbench=false; bool remoteConfigWorkbench=false; bool rewriteWorkbench=false; bool fetchReviewWorkbench=false; bool pullReviewWorkbench=false; bool liveRefsWorkbench=false; QString patchApplySelectedPath,patchApplyCanonical; QByteArray patchApplyFileIdentity; bool cvsWorkbench=false; QString storageArchiveDetail,storageArchiveScope,storageArchiveRevision; bool componentCredentialSettings=false; std::optional<BinaryStageExportScope> binaryStageExport; std::optional<LegacyLineDiagnosticSelection> legacyLineDiagnosticSelection; bool contributorWorkbench=false; bool treeCompareWorkbench=false; bool versionWorkbench=false; quint64 contributorWorkbenchEpoch=0; quint64 treeCompareWorkbenchEpoch=0; quint64 versionWorkbenchEpoch=0; std::optional<quint64> maintenancePruneNavigation; };
+    struct ComponentCacheReturn { gitdock::v1::Repository source; QPointer<QWidget> sourcePage; quint64 request=0,generation=0; unsigned seconds=0; std::string layer; };
+    struct Job { Kind kind; gitdock::v1::Request request; bool auditedHookPresence=false; MergeDraftMode mergeDraftMode=MergeDraftMode::Commit; std::optional<gitdock::v1::PreviewObjectScope> externalDiffScope; std::optional<QString> mergeMessageCandidate; bool storageWorkbench=false; bool maintenanceWorkbench=false; bool webWorkbench=false; bool maintenanceReportWorkbench=false; bool replacementWorkbench=false; bool localPreviewWorkbench=false; bool remoteConfigWorkbench=false; bool rewriteWorkbench=false; bool fetchReviewWorkbench=false; bool pullReviewWorkbench=false; bool liveRefsWorkbench=false; QString patchApplySelectedPath,patchApplyCanonical; QByteArray patchApplyFileIdentity; bool cvsWorkbench=false; QString storageArchiveDetail,storageArchiveScope,storageArchiveRevision; bool componentCredentialSettings=false; std::optional<BinaryStageExportScope> binaryStageExport; std::optional<LegacyLineDiagnosticSelection> legacyLineDiagnosticSelection; bool contributorWorkbench=false; bool treeCompareWorkbench=false; bool versionWorkbench=false; quint64 contributorWorkbenchEpoch=0; quint64 treeCompareWorkbenchEpoch=0; quint64 versionWorkbenchEpoch=0; std::optional<quint64> maintenancePruneNavigation; std::optional<ComponentCacheReturn> componentCacheReturn; };
     void openRevisionQueryInput(Kind kind);
     bool completeRevisionQueryInput(const Job &,bool canceled,const QString &failure={});
     QDialog *revisionQueryInput_=nullptr;
@@ -65,11 +66,12 @@ private:
     void showSelectedAuthObservation(const gitdock::v1::SelectedAuthObservation &,const gitdock::v1::SelectedAuthRun &);
     QPushButton *privateAuth_=nullptr;
     void openConnectionSecurity();
-    void openConnectionSecurityForm(bool credentialsOnly);
+    void openConnectionSecurityForm(bool credentialsOnly,const std::optional<ComponentCacheReturn> &cacheReturn=std::nullopt);
+    bool componentCacheSourceCurrent(const ComponentCacheReturn &) const;
     void openTransportSecurity();
     void showTransportSecurity(const gitdock::v1::TransportSecurity &);
     QPushButton *transportSecurity_=nullptr;
-    void showConnectionSecurity(const gitdock::v1::ConnectionSecurity &);
+    void showConnectionSecurity(const gitdock::v1::ConnectionSecurity &,const std::optional<ComponentCacheReturn> &cacheReturn=std::nullopt);
     QPushButton *connectionSecurity_=nullptr;
     void openConfigDraft();
     void showConfigDraft(const gitdock::v1::ConfigDraftPreview &preview,const gitdock::v1::ConfigDraftQuery &query);
@@ -251,6 +253,14 @@ private:
     bool liveRefsPageUpdating_=false,liveRefsPagePending_=false;
     std::optional<gitdock::v1::LiveRemotePlan> liveRefsPagePlan_;
     std::optional<gitdock::v1::LiveRemoteObservation> liveRefsPageResult_;
+    // Historical display only: never retain returned read/fetch capabilities.
+    struct LiveRefsHistorical {
+        std::string tree,repo,root,head,remote,workspace,oid,format;
+        quint64 request=0,generation=0;
+        QString completedUtc;
+        bool empty=false;
+    };
+    std::optional<LiveRefsHistorical> liveRefsPageHistorical_;
     void buildCvsWorkbench();
     void openCvsWorkbench();
     void clearCvsWorkbench();

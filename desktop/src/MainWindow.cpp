@@ -3061,8 +3061,10 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         if(!responseMatched&&(kind==Kind::ConnectionSecurity&&r.has_connection_security()&&hasRepo_&&
                   r.connection_security().tree_id()==repo_.tree_id()&&
                   r.connection_security().tree_id()==finished.request.connection_security().tree_id()&&
-                  r.connection_security().kind()==finished.request.connection_security().kind())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_&&(!finished.componentCredentialSettings||!cancellationRequested))showConnectionSecurity(r.connection_security());
+                  r.connection_security().kind()==finished.request.connection_security().kind()&&
+                  r.connection_security().cache_draft_seconds()==finished.request.connection_security().cache_draft_seconds()&&
+                  r.connection_security().has_component_cache_scope()==finished.request.connection_security().verify_component_cache_scope())){responseMatched=true;
+            if(pages_->currentWidget()==historyPage_&&(!cancellationRequested||(!finished.componentCredentialSettings&&r.connection_security().kind()>2)))showConnectionSecurity(r.connection_security(),finished.componentCacheReturn);
         }
         if(!responseMatched&&(kind==Kind::UnbornUnstagePreview&&r.has_unborn_unstage_preview())){responseMatched=true;
             if(!unbornStageRemoving_)return;gitdock::v1::UnbornStagePreviewQuery q;*q.mutable_selection()=finished.request.unborn_unstage_preview().selection();q.set_explicitly_read_new_file(finished.request.unborn_unstage_preview().explicitly_read_staged_and_live());showUnbornStagePreview(r.unborn_unstage_preview(),q,r.request_id());
@@ -3916,7 +3918,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             const auto &v=r.component_diagnostic();
             if(v.screen()==190&&(cancellationRequested||!finished.legacyLineDiagnosticSelection||!legacyLineDiagnosticSelectionCurrent(*finished.legacyLineDiagnosticSelection)))
                 setStatus(tr("旧版行追溯的原诊断选择已失效；不打开新文件或其他任务，请重新选择。"));
-            else if(((v.screen()!=197&&v.screen()!=193)||!cancellationRequested)&&componentSourcePage_==pages_->currentWidget()&&v.context_verified()==hasRepo_&&v.tree_id()==(hasRepo_?repo_.tree_id():std::string()))showInternalComponent(v,finished);
+            else if(((v.screen()!=197&&v.screen()!=193&&v.screen()!=196)||!cancellationRequested)&&componentSourcePage_==pages_->currentWidget()&&v.context_verified()==hasRepo_&&v.tree_id()==(hasRepo_?repo_.tree_id():std::string()))showInternalComponent(v,finished);
         }
         if(!responseMatched&&(kind==Kind::ObjectPairDiff&&r.has_object_pair_diff()&&r.object_pair_diff().tree_id()==repo_.tree_id()&&r.object_pair_diff().tree_id()==finished.request.object_pair_diff().tree_id())){responseMatched=true;
             if(pages_->currentWidget()==historyPage_){
@@ -8652,7 +8654,7 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
         if(s=="local_cache_timeout"||s=="local_cache_default")return tr("直接仓库 cache 帮手配置");
         return tr("未观察");
     };
-    QByteArray path;QString selectedOid;
+    QByteArray path;QString selectedOid;std::optional<ComponentCacheReturn> cacheReturn;
     switch(v.screen()){
     case 188:
         row(tr("目标目录"),repo?visiblePath(qs(repo_.root())):tr("无已选目标"),repo?tr("已打开仓库"):tr("未检测"));
@@ -8692,7 +8694,14 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
     case 196:
         row(tr("配置层级"),localSetting(),tr("直接仓库，其他层级未读"));
         row(tr("配置时长"),v.cache_timeout_known()?tr("%1 秒").arg(v.cache_timeout_seconds()):tr("未确认"),v.cache_timeout_known()?tr("直接配置"):tr("未知"));
-        row(tr("进程"),tr("未访问缓存或内容"),tr("未知"));actionText=tr("返回缓存设置");enabled=repo;action=9;break;
+        row(tr("进程"),tr("未访问缓存或内容"),tr("未知"));actionText=tr("返回缓存设置");enabled=repo;action=9;
+        if(repo&&v.cache_timeout_known()&&origin.request.request_id()==id_&&origin.request.generation()==generation&&
+           origin.request.has_component_diagnostic()&&origin.request.component_diagnostic().screen()==196&&
+           origin.request.component_diagnostic().tree_id()==tree&&componentSourcePage_==page){
+            ComponentCacheReturn ret{repo_,page,origin.request.request_id(),origin.request.generation(),v.cache_timeout_seconds(),v.config_state()};
+            if(componentCacheSourceCurrent(ret))cacheReturn=std::move(ret);
+        }
+        break;
     case 197:
         row(tr("认证请求"),unknown,tr("未检测"));row(tr("请求主机及输入"),tr("未读取，凭据不显示、不保存"),tr("隐藏"));
         row(tr("请求取消 / 过期"),tr("无活动父请求；未发送答复，也没有可取消的认证等待"),tr("未知"));
@@ -8818,10 +8827,13 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
     case 10:if(repo)openConnectionSecurityForm(true);break;
     case 11:openCheckoutStateWorkbench();break;
     case 9:{
+        if(cacheReturn){openConnectionSecurityForm(false,cacheReturn);break;}
+        // No verified bounded single direct cache setting: keep the
+        // legacy honest diagnostic only, with no inferred process state.
         QDialog settings(this);settings.setWindowTitle(tr("凭据缓存设置 · 只读"));auto *l=column(&settings);
         auto *scope=label(tr("配置层级：%1；仅直接仓库配置。").arg(localSetting()));scope->setObjectName("componentCacheScope");l->addWidget(scope);
         auto *timeout=label(v.cache_timeout_known()?tr("配置时长：%1 秒").arg(v.cache_timeout_seconds()):tr("配置时长：未知"));timeout->setObjectName("componentCacheTimeout");l->addWidget(timeout);
-        auto *status=label(tr("缓存会话状态：未知。未访问进程、凭据或缓存内容；未清除任何缓存。"));status->setObjectName("componentCacheStatus");l->addWidget(status);
+        auto *status=label(tr("缓存会话状态：未知。未访问进程、凭据或缓存内容；未清除任何缓存。此观察无法绑定为可编辑的单一直接缓存设置。"));status->setObjectName("componentCacheStatus");l->addWidget(status);
         auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&settings,&QDialog::reject);settings.exec();break;}
     }
 }

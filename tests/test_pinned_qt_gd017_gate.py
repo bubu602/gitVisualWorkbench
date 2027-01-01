@@ -164,7 +164,8 @@ class Gd017CMakeSynthetic(unittest.TestCase):
 
     def test_old_cohorts_exact_with_catalog_and_both_new_exclusions(self):
         old=[f"slot{i}" for i in range(80)]
-        old_catalog=old[:20]+[CATALOG]+old[20:]
+        from pinned_qt_credential_settings_gate import CASES as credential_cases
+        old_catalog=old[:20]+[CATALOG,*credential_cases]+old[20:]
         new=old_catalog[:13]+[u.CASES["workbench"]]+old_catalog[13:57]+[u.CASES["viewer"]]+old_catalog[57:]
         for count in (12,24):
             for index in range(count):

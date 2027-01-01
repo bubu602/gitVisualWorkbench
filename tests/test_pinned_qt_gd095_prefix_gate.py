@@ -125,15 +125,17 @@ class CMakePrefixSelectorSynthetic(unittest.TestCase):
 
     def test_all_prior_discovered_shards_keep_members_and_order(self):
         old=[f"oldSlot{i}" for i in range(63)]
+        from pinned_qt_credential_settings_gate import CASES as credential_cases
         ci102=old[:17]+[u.OTHER_CASE]+old[17:]
-        new=ci102[:41]+[u.CASE]+ci102[41:]
+        without_prefix=ci102[:7]+[credential_cases[0]]+ci102[7:] + [credential_cases[1]]
+        new=without_prefix[:41]+[u.CASE]+without_prefix[41:]
         for count in (12,24):
             seen=[]
             for i in range(count):
                 rc,selected,raw=self.run_wrapper(new,f"-DSHARD_COUNT={count}",f"-DSHARD_INDEX={i}","-DREQUIRE_PREFIX_DISCOVERY=ON")
                 self.assertEqual(rc,0,raw);self.assertEqual(selected,old[i::count]);seen.extend(selected)
             self.assertCountEqual(seen,old)
-        for invalid in (ci102,new+[u.CASE],new+[u.OTHER_CASE],new+[old[0]]):
+        for invalid in (without_prefix,new+[u.CASE],new+[u.OTHER_CASE],new+[old[0]]):
             rc,selected,_=self.run_wrapper(invalid,"-DSHARD_COUNT=12","-DSHARD_INDEX=1","-DREQUIRE_PREFIX_DISCOVERY=ON")
             self.assertNotEqual(rc,0);self.assertIsNone(selected)
 

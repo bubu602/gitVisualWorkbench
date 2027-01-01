@@ -8,12 +8,15 @@
 #include <QLineEdit>
 #include <QRegularExpression>
 #include <QHeaderView>
+#include <QItemSelectionModel>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QTextEdit>
+#include <QTimer>
+#include <memory>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 namespace{
@@ -26,14 +29,31 @@ bool directRemoteName(const QString &name){
 
 }
 void MainWindow::openConnectionSecurity(){openConnectionSecurityForm(false);}
-void MainWindow::openConnectionSecurityForm(bool credentialsOnly){
+bool MainWindow::componentCacheSourceCurrent(const ComponentCacheReturn &ret) const{
+    const auto &source=ret.source;
+    return hasRepo_&&handshaken_&&core_.ready()&&!active_&&!pending_&&ret.sourcePage&&
+        ret.request&&ret.seconds>0&&ret.seconds<=604800&&(ret.layer=="local_cache_timeout"||(ret.layer=="local_cache_default"&&ret.seconds==900))&&
+        !source.tree_id().empty()&&repo_.repo_id()==source.repo_id()&&repo_.tree_id()==source.tree_id()&&
+        repo_.root()==source.root()&&repo_.git_dir()==source.git_dir()&&repo_.common_dir()==source.common_dir()&&
+        repo_.object_format()==source.object_format()&&repo_.head_oid()==source.head_oid()&&repo_.head_ref()==source.head_ref();
+}
+void MainWindow::openConnectionSecurityForm(bool credentialsOnly,const std::optional<ComponentCacheReturn> &cacheReturn){
     if(!hasRepo_||active_)return;
+    if(cacheReturn&&(credentialsOnly||!componentCacheSourceCurrent(*cacheReturn)||generation_!=cacheReturn->generation||
+        id_!=cacheReturn->request||pages_->currentWidget()!=cacheReturn->sourcePage.data())){setStatus(tr("原缓存诊断已失效；请重新观察。"));return;}
     leavePreview();pages_->setCurrentWidget(historyPage_);
     const auto bound=repo_.tree_id();const auto gen=generation_;
     QDialog d(this);d.setWindowTitle(tr("身份与连接 · 安全观察"));d.resize(720,425);
     auto *l=new QVBoxLayout(&d);l->addWidget(text(tr("仅直接本仓库配置。全局、系统和实际生效来源未验证；不读取凭据文件、不运行助手或脚本、不启动浏览器。")));
     auto *mode=new QComboBox;mode->setObjectName("connectionSecurityMode");
-    mode->addItem(tr("GD-164 / 166 凭据助手和明文风险"));if(!credentialsOnly)mode->addItems({tr("GD-165 缓存策略预览"),tr("GD-167 标准钩子"),tr("GD-168 浏览器诊断")});l->addWidget(mode);
+    if(cacheReturn){
+        d.setObjectName("componentCacheSettingsForm");d.setWindowTitle(tr("GD-196 · 返回实际缓存设置"));
+        mode->addItem(tr("GD-165 缓存策略预览"));mode->setEnabled(false);
+        auto *scope=text(tr("配置层级：直接仓库配置（原 GD-196 观察）；其他层级和实际生效未知。"));scope->setObjectName("componentCacheScope");l->addWidget(scope);
+        auto *timeout=text(tr("配置时长：%1 秒（原 GD-196 观察，须重新核对）。").arg(cacheReturn->seconds));timeout->setObjectName("componentCacheTimeout");l->addWidget(timeout);
+        auto *status=text(tr("缓存会话状态：未知。未访问进程、凭据或缓存内容；未清除任何缓存。须明确重新观察直接配置，才能编辑只读草稿。"));status->setObjectName("componentCacheStatus");l->addWidget(status);
+    }else{mode->addItem(tr("GD-164 / 166 凭据助手和明文风险"));if(!credentialsOnly)mode->addItems({tr("GD-165 缓存策略预览"),tr("GD-167 标准钩子"),tr("GD-168 浏览器诊断")});}
+    l->addWidget(mode);
     if(credentialsOnly){d.setObjectName("componentCredentialSettings");l->addWidget(text(tr("GD-197：独立查看当前仓库的直接凭据助手配置。不属于活动认证请求；不读取凭据、不启动图形提示、不向原任务返回同意。")));}
     auto *unit=new QComboBox;unit->addItems({tr("分钟"),tr("秒")});
     auto *period=new QSpinBox;period->setRange(1,10080);period->setValue(15);period->setObjectName("credentialCachePeriod");
@@ -46,25 +66,123 @@ void MainWindow::openConnectionSecurityForm(bool credentialsOnly){
     auto update=[&]{cache->setVisible(mode->currentIndex()==1);hookBox->setVisible(mode->currentIndex()==2);read->setChecked(false);};connect(mode,&QComboBox::currentIndexChanged,&d,update);update();
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *go=buttons->addButton(tr("观察 / 预览（只读）"),QDialogButtonBox::AcceptRole);go->setObjectName("connectionSecurityCheck");l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=bound||pages_->currentWidget()!=historyPage_)return;
-    gitdock::v1::Request req;auto *v=req.mutable_connection_security();v->set_tree_id(bound);v->set_kind(mode->currentIndex()+1);
-    if(mode->currentIndex()==1)v->set_cache_draft_seconds(static_cast<uint32_t>(period->value())*(unit->currentIndex()==0?60u:1u));
+    if(cacheReturn&&(!componentCacheSourceCurrent(*cacheReturn)||generation_!=cacheReturn->generation||id_!=cacheReturn->request)){setStatus(tr("原缓存诊断已失效；请重新观察。"));return;}
+    gitdock::v1::Request req;auto *v=req.mutable_connection_security();v->set_tree_id(bound);v->set_kind(cacheReturn?2:mode->currentIndex()+1);
+    if(cacheReturn){v->set_cache_draft_seconds(cacheReturn->seconds);v->set_verify_component_cache_scope(true);}
+    else if(mode->currentIndex()==1)v->set_cache_draft_seconds(static_cast<uint32_t>(period->value())*(unit->currentIndex()==0?60u:1u));
     if(mode->currentIndex()==2){v->set_hook_name(hook->currentText().toStdString());v->set_explicitly_read_hook(read->isChecked());}
     if(credentialsOnly&&v->kind()!=1)return;
-    Job job{Kind::ConnectionSecurity,std::move(req)};job.componentCredentialSettings=credentialsOnly;queue(std::move(job));
+    Job job{Kind::ConnectionSecurity,std::move(req)};job.componentCredentialSettings=credentialsOnly;job.componentCacheReturn=cacheReturn;queue(std::move(job));
 }
-void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v){
+void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v,const std::optional<ComponentCacheReturn> &cacheReturn){
     if(v.kind()<1||v.kind()>4||v.write_allowed()||!v.effective_unknown())return;
-    const auto gen=generation_;
+    if(cacheReturn){
+        // The old diagnostic is only an observation of one direct setting.
+        // A separate fresh direct read must reproduce that bounded redacted
+        // row and layer; never infer a live cache process or other layers.
+        int direct=0;bool matches=false;
+        for(const auto &h:v.helpers())if(!h.scoped()){++direct;matches=h.kind()=="cache"&&!h.plaintext_risk()&&h.timeout_known()&&h.timeout_seconds()==cacheReturn->seconds;}
+        if(!componentCacheSourceCurrent(*cacheReturn)||generation_!=cacheReturn->generation+1||id_!=cacheReturn->request+1||
+            pages_->currentWidget()!=historyPage_||v.kind()!=2||v.tree_id()!=cacheReturn->source.tree_id()||
+            v.cache_draft_seconds()!=cacheReturn->seconds||!v.has_component_cache_scope()||
+            v.component_cache_scope().config_state()!=cacheReturn->layer||!v.component_cache_scope().timeout_known()||
+            v.component_cache_scope().timeout_seconds()!=cacheReturn->seconds||v.includes()!=0||direct!=1||!matches){
+            setStatus(tr("缓存设置与原 GD-196 直接观察不再一致；未进入草稿，请重新诊断。"));return;
+        }
+    }
+    const auto gen=generation_,request=id_;
+    const auto source=repo_;
+    const auto currentScope=[&]{return hasRepo_&&!active_&&!pending_&&generation_==gen&&id_==request&&
+        repo_.repo_id()==source.repo_id()&&repo_.tree_id()==source.tree_id()&&repo_.tree_id()==v.tree_id()&&
+        repo_.root()==source.root()&&repo_.git_dir()==source.git_dir()&&repo_.common_dir()==source.common_dir()&&
+        repo_.object_format()==source.object_format()&&repo_.head_oid()==source.head_oid()&&repo_.head_ref()==source.head_ref()&&
+        pages_->currentWidget()==historyPage_;};
     QDialog d(this);d.resize(920,560);
     d.setWindowTitle(v.kind()==1?tr("凭据助手（本地直接配置）"):v.kind()==2?tr("凭据缓存策略预览"):v.kind()==3?tr("标准钩子审查（不执行）"):tr("浏览器诊断"));
     auto *l=new QVBoxLayout(&d);l->addWidget(text(tr("作用域：当前仓库直接配置；有效环境未知。include 记录 %1。未授予写入或启动授权。").arg(v.includes())));
+    if(cacheReturn){
+        d.setObjectName("componentCacheSettingsResult");
+        auto *sourceNote=text(tr("已重新核对原 GD-196 直接配置：%1 秒；仅观察直接配置，缓存会话未知。请明确选择所观察的直接 cache 行。").arg(cacheReturn->seconds));sourceNote->setObjectName("componentCacheVerifiedSource");l->addWidget(sourceNote);
+    }
     if(v.kind()==1||v.kind()==2){
         auto *table=new QTableWidget(v.helpers_size(),4,&d);table->setObjectName("securityHelpers");table->setHorizontalHeaderLabels({tr("顺序"),tr("类型"),tr("范围"),tr("风险 / 已观察超时")});table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);
         bool store=false;int i=0;for(auto &h:v.helpers()){store|=h.plaintext_risk();table->setItem(i,0,new QTableWidgetItem(QString::number(i+1)));table->setItem(i,1,new QTableWidgetItem(cs(h.kind())));table->setItem(i,2,new QTableWidgetItem(h.scoped()?tr("限定范围（已隐藏）"):tr("直接本仓库")));table->setItem(i,3,new QTableWidgetItem(h.plaintext_risk()?tr("明文存储风险"):h.timeout_known()?tr("%1 秒").arg(h.timeout_seconds()):tr("未确认")));++i;}
         l->addWidget(table);l->addWidget(text(v.capability_list_observed()?(v.cache_builtin()?tr("已检测到内建缓存助手；运行状态未验证。"):tr("未检测到内建缓存助手；可选择系统助手，不自动降级。")):tr("缓存助手能力未知。")));
-        if(v.kind()==2)l->addWidget(text(tr("拟定缓存期限：%1 秒。未保存、未清除共享缓存。").arg(v.cache_draft_seconds())));
-        auto *risk=new QPushButton(tr("GD-166 明文存储风险"));risk->setObjectName("credentialPlaintextRisk");l->addWidget(risk);connect(risk,&QPushButton::clicked,&d,[&d,store]{QMessageBox box(QMessageBox::Warning,tr("明文存储风险"),store?tr("直接配置中发现明文存储助手。未读取凭据文件或验证实际生效状态；请选择其它助手。"):tr("直接配置未观察到明文助手；有效配置未知。保持原选择，不启用明文保存。"),QMessageBox::Close,&d);box.setObjectName("credentialPlaintextRiskNotice");box.setTextFormat(Qt::PlainText);box.exec();});
+        if(v.kind()==2)l->addWidget(text(tr("只读查询携带的拟定缓存期限：%1 秒（不是当前观察值）。未保存、未清除共享缓存。").arg(v.cache_draft_seconds())));
+        auto *risk=new QPushButton(tr("GD-166 明文存储风险"));risk->setObjectName("credentialPlaintextRisk");l->addWidget(risk);
+        auto *choice=text(QString());choice->setObjectName("credentialAlternateHelperState");choice->hide();l->addWidget(choice);
+        // Only real, redacted, already-observed direct rows are presented, not
+        // guesses about available helpers. Selecting a row never enables it.
+        const auto selectedRow=[table]{const int row=table->currentRow();return row>=0&&table->selectionModel()->isRowSelected(row,QModelIndex())?row:-1;};
+        auto alternateOrigin=std::make_shared<int>(-1);
+        auto alternateActive=std::make_shared<bool>(false);
+        const auto alternateRow=[&](int row){if(row<0||row>=v.helpers_size())return false;const auto &h=v.helpers(row);
+            return !h.scoped()&&!h.plaintext_risk()&&(h.kind()=="cache"||h.kind()=="manager"||h.kind()=="osxkeychain"||h.kind()=="libsecret"||h.kind()=="wincred");};
+        const auto updateChoice=[&,choice,selectedRow,alternateOrigin,alternateActive,alternateRow]{
+            if(!*alternateActive)return;
+            if(!currentScope()){d.reject();return;}
+            const int row=selectedRow();
+            if(row!=*alternateOrigin&&alternateRow(row))choice->setText(tr("已选择查看第 %1 行其它直接助手：%2。未切换、未保存，运行能力未知。").arg(row+1).arg(cs(v.helpers(row).kind())));
+            else choice->setText(tr("返回凭据设置：请选择另一条直接、非明文助手配置行用于查看。没有自动选择、切换或保存；没有合适行时保持当前配置。"));
+        };
+        connect(table,&QTableWidget::currentCellChanged,&d,[updateChoice](int,int,int,int){updateChoice();});
+        connect(table,&QTableWidget::itemSelectionChanged,&d,updateChoice);
+        auto *alternateGuard=new QTimer(&d);alternateGuard->setInterval(100);
+        connect(alternateGuard,&QTimer::timeout,&d,[&,alternateActive]{if(*alternateActive&&!currentScope())d.reject();});alternateGuard->start();
+        connect(risk,&QPushButton::clicked,&d,[&,store,choice,table,selectedRow,alternateOrigin,alternateActive,updateChoice]{
+            if(!currentScope())return;
+            const int row=selectedRow();
+            QMessageBox box(QMessageBox::Warning,tr("明文存储风险"),store?tr("直接配置中发现明文存储助手。未读取凭据文件或验证实际生效状态；请选择其它助手。"):tr("直接配置未观察到明文助手；有效配置未知。保持原选择，不启用明文保存。"),QMessageBox::Close,&d);
+            box.setObjectName("credentialPlaintextRiskNotice");box.setTextFormat(Qt::PlainText);
+            auto *close=qobject_cast<QPushButton*>(box.button(QMessageBox::Close));box.setDefaultButton(close);box.setEscapeButton(close);
+            QPushButton *other=nullptr;
+            if(store){other=box.addButton(tr("选择其它助手"),QMessageBox::ActionRole);other->setObjectName("credentialChooseOtherHelper");}
+            box.exec();
+            if(!currentScope()){d.reject();return;}
+            if(other&&box.clickedButton()==other&&selectedRow()==row){
+                *alternateOrigin=row;*alternateActive=true;choice->show();updateChoice();table->setFocus();
+            }
+            // Closing the warning (including Escape) intentionally retains
+            // the exact selected row and does not grant any authority.
+        });
         auto *save=new QPushButton(tr("保存助手或缓存策略（待独立写入授权）"));save->setEnabled(false);l->addWidget(save);
+        if(v.kind()==2){
+            auto *edit=new QPushButton(tr("编辑所选缓存期限草稿（仅本地预览）"));edit->setObjectName("credentialCacheEditDraft");l->addWidget(edit);
+            auto *panel=new QWidget(&d);panel->setObjectName("credentialCacheDraftPanel");auto *pl=new QVBoxLayout(panel);
+            auto *observed=text(QString());observed->setObjectName("credentialCacheObservedValue");pl->addWidget(observed);
+            auto *scope=new QComboBox;scope->setObjectName("credentialCacheDraftScope");scope->addItems({tr("明确选择作用域"),tr("当前仓库直接配置（仅草稿）")});pl->addWidget(scope);
+            auto *period=new QSpinBox;period->setObjectName("credentialCacheDraftSeconds");period->setRange(1,604800);period->setSuffix(tr(" 秒"));period->setEnabled(false);pl->addWidget(period);
+            auto *cancel=new QPushButton(tr("取消编辑"));cancel->setObjectName("credentialCacheCancelDraft");pl->addWidget(cancel);
+            auto *status=text(QString());status->setObjectName("credentialCacheDraftStatus");status->hide();l->addWidget(status);l->addWidget(panel);panel->hide();
+            auto draftRow=std::make_shared<int>(-1);
+            const auto canEdit=[&](int row){if(!currentScope()||row<0||row>=v.helpers_size())return false;const auto &h=v.helpers(row);
+                return !h.scoped()&&h.kind()=="cache"&&h.timeout_known()&&h.timeout_seconds()>0&&h.timeout_seconds()<=604800&&(!cacheReturn||h.timeout_seconds()==cacheReturn->seconds);};
+            const auto updateEdit=[edit,panel,selectedRow,canEdit]{edit->setEnabled(panel->isHidden()&&canEdit(selectedRow()));};
+            connect(table,&QTableWidget::currentCellChanged,&d,[updateEdit](int,int,int,int){updateEdit();});
+            connect(table,&QTableWidget::itemSelectionChanged,&d,updateEdit);
+            connect(edit,&QPushButton::clicked,&d,[&,panel,scope,period,observed,status,edit,table,risk,selectedRow,draftRow,canEdit]{
+                const int row=selectedRow();if(!canEdit(row)||!panel->isHidden())return;
+                *draftRow=row;observed->setText(tr("第 %1 行原观察值：%2 秒；直接本仓库配置。全局及实际生效未知。").arg(row+1).arg(v.helpers(row).timeout_seconds()));
+                scope->setCurrentIndex(0);period->setValue(int(v.helpers(row).timeout_seconds()));period->setEnabled(false);status->hide();panel->show();
+                table->setEnabled(false);risk->setEnabled(false);edit->setEnabled(false);scope->setFocus();
+            });
+            connect(scope,&QComboBox::currentIndexChanged,&d,[&,period,scope,panel,selectedRow,draftRow,canEdit](int index){
+                if(panel->isHidden())return;
+                if(!canEdit(*draftRow)||selectedRow()!=*draftRow){d.reject();return;}
+                period->setEnabled(index==1&&scope->currentIndex()==1);
+            });
+            connect(cancel,&QPushButton::clicked,&d,[&,panel,scope,period,status,table,risk,selectedRow,draftRow,canEdit,updateEdit]{
+                const int row=*draftRow;if(!canEdit(row)||selectedRow()!=row){d.reject();return;}
+                scope->setCurrentIndex(0);period->setValue(int(v.helpers(row).timeout_seconds()));period->setEnabled(false);*draftRow=-1;panel->hide();
+                table->setEnabled(true);risk->setEnabled(true);status->setText(tr("草稿已丢弃。第 %1 行观察值仍为 %2 秒；未保存本仓库或全局配置，未清除缓存。").arg(row+1).arg(v.helpers(row).timeout_seconds()));status->show();updateEdit();
+            });
+            // A pending source change closes this draft rather than rebinding
+            // its selected row to another result, even without user actions.
+            auto *guard=new QTimer(&d);guard->setInterval(100);
+            connect(guard,&QTimer::timeout,&d,[&,panel,selectedRow,draftRow,canEdit]{if(!panel->isHidden()&&(!canEdit(*draftRow)||selectedRow()!=*draftRow))d.reject();});guard->start();
+            updateEdit();
+        }
     }else if(v.kind()==3){
         l->addWidget(text(tr("标准位置仅在没有直接自定义路径或 include 时观察；全局钩子路径仍未知。自定义路径记录：%1。").arg(v.custom_hooks_path_count())));
         auto *table=new QTableWidget(v.hooks_size(),4,&d);table->setObjectName("securityHookRows");table->setHorizontalHeaderLabels({tr("钩子"),tr("状态"),tr("字节"),tr("可执行位")});table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);table->setEditTriggers(QAbstractItemView::NoEditTriggers);int i=0;
@@ -82,6 +200,7 @@ void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v
         auto *back=new QPushButton(tr("返回浏览器帮助主题"));back->setObjectName("browserDiagnosticHelp");l->addWidget(back);connect(back,&QPushButton::clicked,&d,&QDialog::accept);
     }
     auto *close=new QPushButton(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
+    if(cacheReturn){if(auto *rows=d.findChild<QTableWidget*>("securityHelpers")){rows->clearSelection();rows->setCurrentItem(nullptr);}close->setDefault(true);close->setFocus();}
     if(d.exec()==QDialog::Accepted&&v.kind()==4&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_)showCommandCenter(true,QStringLiteral("GD-168"));
 }
 

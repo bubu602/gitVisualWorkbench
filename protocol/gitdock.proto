@@ -2366,7 +2366,8 @@ message OwnedChangeStatus {
 message OwnedChangeEdit { StageEdit id = 1; uint32 source_line = 2; string display_text = 3; bool masked = 4; }
 // Direct local settings and explicitly selected fixed standard hook metadata. No
 // credential files, helper execution, external URL launching or write permit.
-message ConnectionSecurityQuery { string tree_id = 1; uint32 kind = 2; uint32 cache_draft_seconds = 3; string hook_name = 4; bool explicitly_read_hook = 5; }
+message ConnectionSecurityQuery { string tree_id = 1; uint32 kind = 2; uint32 cache_draft_seconds = 3; string hook_name = 4; bool explicitly_read_hook = 5; bool verify_component_cache_scope = 6; }
+message ComponentCacheScope { string config_state = 1; uint32 timeout_seconds = 2; bool timeout_known = 3; }
 message CredentialHelperObservation { string kind = 1; bool scoped = 2; bool plaintext_risk = 3; bool timeout_known = 4; uint32 timeout_seconds = 5; }
 message HookObservation { string name = 1; string state = 2; uint64 bytes = 3; bool executable_known = 4; bool executable = 5; }
 message ConnectionSecurity {
@@ -2376,6 +2377,7 @@ message ConnectionSecurity {
   repeated HookObservation hooks = 12; string selected_hook_state = 13; repeated string script_lines = 14;
   uint32 browser_config_count = 15; uint32 custom_browser_count = 16; string browser_choice = 17;
   bool write_allowed = 18; bool capability_list_observed = 19;
+  ComponentCacheScope component_cache_scope = 20; // Explicit GD196 direct observation only.
 }
 enum MergeStrategyMode { MERGE_STRATEGY_UNSPECIFIED = 0; MERGE_STRATEGY_ORT = 1; MERGE_STRATEGY_KEEP_TARGET_TREE = 2; MERGE_STRATEGY_ORDERED_TWO_HEAD = 3; MERGE_STRATEGY_SUBTREE_EXPLICIT = 4; MERGE_STRATEGY_RECURSIVE_COMPATIBILITY = 5; }
 message MergeStrategyQuery { string tree_id = 1; string target_oid = 2; repeated string source_oids = 3; MergeStrategyMode mode = 4; string subtree_prefix = 5; }

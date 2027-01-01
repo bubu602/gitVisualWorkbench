@@ -349,6 +349,18 @@ if(BUILD_TESTING)
             set_tests_properties(workspace_flow_gd017_${lane}_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
         endforeach()
     endforeach()
+    # The two new credential behavior slots are excluded from old modulo only,
+    # and receive four real isolated data rows at the same 160s/180s ceilings.
+    foreach(case IN ITEMS credentialSelectedDraftCancelAndAlternateHelperActual componentCacheReturnActualSelectedSettingsAndAudit)
+        foreach(format IN ITEMS sha1 sha256)
+            add_test(NAME workspace_flow_credential_${case}_${format} COMMAND "${CMAKE_COMMAND}"
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+                "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_credential_${case}_${format}.txt"
+                "-DCREDENTIAL_CASE=${case}" "-DCREDENTIAL_FORMAT=${format}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunCredentialSettings.cmake")
+            set_tests_properties(workspace_flow_credential_${case}_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+        endforeach()
+    endforeach()
     set_tests_properties(history_model workspace task_audit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 endif()

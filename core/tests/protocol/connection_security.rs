@@ -24,7 +24,7 @@ fn connection_security_uses_real_config_and_explicit_hook_without_execution(){
         }
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
         let query=|kind,cache_draft_seconds,hook_name:&str,explicitly_read_hook|Action::ConnectionSecurity(ConnectionSecurityQuery{
-            tree_id:repo.tree_id.clone(),kind,cache_draft_seconds,hook_name:hook_name.into(),explicitly_read_hook});
+            tree_id:repo.tree_id.clone(),kind,cache_draft_seconds,hook_name:hook_name.into(),explicitly_read_hook,verify_component_cache_scope:false});
         let before=snapshot(p);
         let Reply::ConnectionSecurity(v)=c.call(query(1,0,"",false))else{panic!("security")};
         assert!(v.effective_unknown&&!v.write_allowed&&v.capability_list_observed);
@@ -43,6 +43,104 @@ fn connection_security_uses_real_config_and_explicit_hook_without_execution(){
         let before=snapshot(p);let Reply::ConnectionSecurity(v)=c.call(query(3,0,"pre-commit",true))else{panic!("masked")};assert_redacted(&v);assert_eq!(v.selected_hook_state,"withheld_sensitive");assert!(v.script_lines.is_empty());assert_unchanged(&before,p);
         git(p,&["config","core.hooksPath",&format!("{SECURITY_MARKER}-hooks-path")]);
         let before=snapshot(p);let Reply::ConnectionSecurity(v)=c.call(query(3,0,"pre-commit",true))else{panic!("custom")};assert_redacted(&v);assert_eq!(v.selected_hook_state,"effective_path_unknown");assert!(v.hooks.is_empty()&&v.script_lines.is_empty());assert_unchanged(&before,p);
+    }
+}
+
+
+#[test]
+fn gd196_selected_cache_scope_native_identity_and_layer_both_formats(){
+    use gitdock_core::pb::ComponentDiagnosticQuery;
+    const MARKER:&str="gd196-synthetic-no-credential";
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let p=d.path();
+        git(p,&["commit","--allow-empty","-qm","base"]);
+        git(p,&["config","credential.helper","cache --timeout=731"]);
+        git(p,&["config",&format!("credential.https://{MARKER}.example.invalid.helper"),"cache --timeout=123"]);
+        std::fs::write(p.join(MARKER),b"synthetic file, not a credential").unwrap();
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
+        let diagnostic=||Action::ComponentDiagnostic(ComponentDiagnosticQuery{screen:196,tree_id:repo.tree_id.clone(),message_template:String::new()});
+        let query=|kind,seconds,verify|Action::ConnectionSecurity(ConnectionSecurityQuery{tree_id:repo.tree_id.clone(),kind,cache_draft_seconds:seconds,verify_component_cache_scope:verify,..Default::default()});
+        let same_scope=|v:&gitdock_core::pb::ConnectionSecurity,d:&gitdock_core::pb::ComponentDiagnosticResult|{
+            let scope=v.component_cache_scope.as_ref().expect("explicit proof");
+            assert_eq!(scope.config_state,d.config_state);
+            assert_eq!(scope.timeout_known,d.cache_timeout_known);
+            assert_eq!(scope.timeout_seconds,d.cache_timeout_seconds);
+            assert!(v.effective_unknown&&!v.write_allowed);
+            assert!(!v.encode_to_vec().windows(MARKER.len()).any(|b|b==MARKER.as_bytes()));
+        };
+        let before=snapshot(p);
+        let Reply::ComponentDiagnostic(first)=c.call(diagnostic())else{panic!("diagnostic")};
+        assert!(first.context_verified&&first.cache_timeout_known);assert_eq!(first.config_state,"local_cache_timeout");assert_eq!(first.cache_timeout_seconds,731);
+        let Reply::ConnectionSecurity(fresh)=c.call(query(2,731,true))else{panic!("selected cache proof")};same_scope(&fresh,&first);
+        assert_eq!(fresh.helpers.len(),2);assert_eq!(fresh.helpers[0].timeout_seconds,731);assert!(!fresh.helpers[0].scoped&&fresh.helpers[1].scoped);
+        let Reply::ConnectionSecurity(legacy)=c.call(query(2,731,false))else{panic!("legacy cache")};assert!(legacy.component_cache_scope.is_none());assert_eq!(legacy.helpers,fresh.helpers);
+        assert!(matches!(c.call(query(1,0,true)),Reply::Failure(_)));assert!(matches!(c.call(query(2,0,true)),Reply::Failure(_)));assert_unchanged(&before,p);
+        // A real layer hint appears while the literal direct timeout stays
+        // identical. Legacy includes count remains zero; selected proof must
+        // instead match the real GD196 unknown classification.
+        git(p,&["config","extensions.worktreeConfig","true"]);let changed=snapshot(p);
+        let Reply::ConnectionSecurity(extension)=c.call(query(2,731,true))else{panic!("extension proof")};
+        let Reply::ComponentDiagnostic(extension_diag)=c.call(diagnostic())else{panic!("extension diagnostic")};same_scope(&extension,&extension_diag);
+        assert_eq!(extension.includes,0);assert_eq!(extension.helpers[0].timeout_seconds,731);
+        assert_eq!(extension.component_cache_scope.as_ref().unwrap().config_state,"effective_unobserved");assert!(!extension.component_cache_scope.as_ref().unwrap().timeout_known);assert_unchanged(&changed,p);
+        git(p,&["config","--unset","extensions.worktreeConfig"]);
+        // A conditional include subsection alone is a conservative ambiguity
+        // even without a path. There is no external file to follow.
+        git(p,&["config","includeIf.gitdir:fixture-only.unused","ignored"]);let changed=snapshot(p);
+        let Reply::ConnectionSecurity(conditional)=c.call(query(2,731,true))else{panic!("conditional proof")};
+        let Reply::ComponentDiagnostic(conditional_diag)=c.call(diagnostic())else{panic!("conditional diagnostic")};same_scope(&conditional,&conditional_diag);
+        assert_eq!(conditional.includes,0);assert_eq!(conditional.component_cache_scope.as_ref().unwrap().config_state,"effective_unobserved");assert_unchanged(&changed,p);
+        git(p,&["config","--unset","includeIf.gitdir:fixture-only.unused"]);
+        // Default and explicit 900 have identical normalized helper metadata
+        // but distinct actual direct configuration states.
+        git(p,&["config","credential.helper","cache"]);let changed=snapshot(p);
+        let Reply::ComponentDiagnostic(default_diag)=c.call(diagnostic())else{panic!("default diagnostic")};
+        let Reply::ConnectionSecurity(default_read)=c.call(query(2,900,true))else{panic!("default proof")};same_scope(&default_read,&default_diag);assert_eq!(default_diag.config_state,"local_cache_default");assert_eq!(default_diag.cache_timeout_seconds,900);assert_unchanged(&changed,p);
+        git(p,&["config","credential.helper","cache --timeout=900"]);let changed=snapshot(p);
+        let Reply::ConnectionSecurity(explicit_read)=c.call(query(2,900,true))else{panic!("explicit proof")};
+        assert_eq!(explicit_read.helpers,default_read.helpers);assert_eq!(explicit_read.component_cache_scope.as_ref().unwrap().config_state,"local_cache_timeout");assert_unchanged(&changed,p);
+        git(p,&["config","credential.helper","cache --timeout=997"]);let changed=snapshot(p);
+        let Reply::ConnectionSecurity(drift)=c.call(query(2,900,true))else{panic!("changed timeout proof")};assert_eq!(drift.component_cache_scope.as_ref().unwrap().timeout_seconds,997);assert_unchanged(&changed,p);
+        git(p,&["config","credential.helper","cache --timeout=731"]);
+        // Packed direct references are a supported exact source. An actual
+        // same-symbolic-ref tip advance leaves HEAD bytes untouched but must
+        // invalidate the opened full OID. This is a generated test repo only.
+        git(p,&["pack-refs","--all"]);let packed=snapshot(p);
+        let Reply::ConnectionSecurity(packed_read)=c.call(query(2,731,true))else{panic!("packed attached HEAD proof")};
+        assert_eq!(packed_read.component_cache_scope.as_ref().unwrap().timeout_seconds,731);assert_unchanged(&packed,p);
+        let head_file=std::fs::read(p.join(".git/HEAD")).unwrap();
+        let tree=String::from_utf8(git(p,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
+        let new_tip=String::from_utf8(git(p,&["commit-tree",&tree,"-p",&repo.head_oid,"-m","fixture tip advance"])).unwrap().trim().to_owned();assert_ne!(new_tip,repo.head_oid);
+        git(p,&["update-ref","refs/heads/main",&new_tip,&repo.head_oid]);assert_eq!(std::fs::read(p.join(".git/HEAD")).unwrap(),head_file);let changed=snapshot(p);
+        assert!(matches!(c.call(query(2,731,true)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&changed,p);
+        git(p,&["update-ref","refs/heads/main",&repo.head_oid,&new_tip]);
+        git(p,&["symbolic-ref","HEAD","refs/heads/fixture-other"]);let changed=snapshot(p);
+        assert!(matches!(c.call(query(2,731,true)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&changed,p);
+        git(p,&["symbolic-ref","HEAD","refs/heads/main"]);
+        // Replace the actual repository directory at the exact same canonical
+        // path with another generated repository whose direct cache timeout is
+        // identical. Path and normalized metadata alone cannot prove identity.
+        let other=workspace_fixture(fmt);git(other.path(),&["commit","--allow-empty","-qm","replacement"]);git(other.path(),&["config","credential.helper","cache --timeout=731"]);
+        let parked=TempDir::new().unwrap();let original_git=parked.path().join("original-git");
+        std::fs::rename(p.join(".git"),&original_git).unwrap();std::fs::rename(other.path().join(".git"),p.join(".git")).unwrap();
+        let replaced=snapshot(p);let original=snapshot(&original_git);
+        assert!(matches!(c.call(query(2,731,true)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&replaced,p);assert_unchanged(&original,&original_git);
+        std::fs::rename(p.join(".git"),other.path().join(".git")).unwrap();std::fs::rename(&original_git,p.join(".git")).unwrap();
+        let restored=snapshot(p);let Reply::ConnectionSecurity(back)=c.call(query(2,731,true))else{panic!("restored actual repository identity")};assert_eq!(back.component_cache_scope.as_ref().unwrap().timeout_seconds,731);assert_unchanged(&restored,p);
+        c.close_cleanly();
+        // Separate genuinely detached and unborn generated repositories:
+        // no ambient ref resolution and no object fallback for an unborn HEAD.
+        for detached in [true,false]{
+            let fixture=workspace_fixture(fmt);let path=fixture.path();
+            if detached{git(path,&["commit","--allow-empty","-qm","detached fixture"]);git(path,&["checkout","--detach","HEAD"]);}
+            git(path,&["config","credential.helper","cache --timeout=731"]);
+            let mut selected=Client::new();selected.hello();let Reply::Repository(opened)=selected.open(path,true)else{panic!("detached or unborn open")};
+            assert_eq!(opened.head_ref.is_empty(),detached);assert_eq!(opened.head_oid.is_empty(),!detached);
+            let before=snapshot(path);
+            let Reply::ComponentDiagnostic(d)=selected.call(Action::ComponentDiagnostic(ComponentDiagnosticQuery{screen:196,tree_id:opened.tree_id.clone(),message_template:String::new()}))else{panic!("detached or unborn diagnostic")};
+            let Reply::ConnectionSecurity(v)=selected.call(Action::ConnectionSecurity(ConnectionSecurityQuery{tree_id:opened.tree_id.clone(),kind:2,cache_draft_seconds:731,verify_component_cache_scope:true,..Default::default()}))else{panic!("detached or unborn selected proof")};
+            same_scope(&v,&d);assert_eq!(d.detached,detached);assert_eq!(d.unborn,!detached);assert_eq!(v.component_cache_scope.as_ref().unwrap().timeout_seconds,731);assert_unchanged(&before,path);selected.close_cleanly();
+        }
     }
 }
 

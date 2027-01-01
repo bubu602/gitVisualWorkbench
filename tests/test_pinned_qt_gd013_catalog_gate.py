@@ -143,15 +143,18 @@ class CMakeSelectorSynthetic(unittest.TestCase):
 
     def test_all_old_shards_stay_exact_after_one_exclusion(self):
         old=[f"oldSlot{i}" for i in range(63)]
+        from pinned_qt_gd095_prefix_gate import CASE as prefix_case
+        from pinned_qt_credential_settings_gate import CASES as credential_cases
+        excluded=[prefix_case,*credential_cases]
         for count in (12,24):
-            new=old[:17]+[u.CASE]+old[17:]
+            new=old[:17]+[u.CASE,*excluded]+old[17:]
             observed=[]
             for i in range(count):
                 rc,selected,raw=self.run_wrapper(new,f"-DSHARD_COUNT={count}",f"-DSHARD_INDEX={i}")
                 self.assertEqual(rc,0,raw);self.assertEqual(selected,old[i::count])
                 observed.extend(selected)
             self.assertCountEqual(observed,old)
-        for invalid in (old,old+[u.CASE,u.CASE],old+[u.CASE,old[0]]):
+        for invalid in (old+excluded,old+excluded+[u.CASE,u.CASE],old+excluded+[u.CASE,old[0]]):
             rc,selected,_=self.run_wrapper(invalid,"-DSHARD_COUNT=12","-DSHARD_INDEX=1")
             self.assertNotEqual(rc,0);self.assertIsNone(selected)
 

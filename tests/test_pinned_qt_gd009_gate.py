@@ -147,7 +147,8 @@ class Gd009CMakeSelectorSynthetic(unittest.TestCase):
 
     def test_all_old_shards_stay_exact_after_one_exclusion(self):
         old=[f"oldSlot{i}" for i in range(63)]
-        prior=old[:9]+[CATALOG]+old[9:]
+        from pinned_qt_credential_settings_gate import CASES as credential_cases
+        prior=old[:9]+[CATALOG,*credential_cases]+old[9:]
         for count in (12,24):
             new=prior[:17]+[u.CASE]+prior[17:]
             observed=[]
@@ -165,9 +166,10 @@ class Gd009CMakeSelectorSynthetic(unittest.TestCase):
         prefix="objectPrefixPageActualExplicitSelectionAndLateScope"
         gd017=("gitHelpWorkbenchActualSelectedNativeAndLateScope",
                "gitHelpWorkbenchActualIsolatedViewerMetadataAndLateScope")
-        dedicated=(CATALOG,prefix,u.CASE,*gd017)
+        from pinned_qt_credential_settings_gate import CASES as credential_cases
+        dedicated=(CATALOG,prefix,u.CASE,*gd017,*credential_cases)
         ordinary=[f"oldSlot{i}" for i in range(91)]
-        names=ordinary[:7]+[gd017[0]]+ordinary[7:19]+[CATALOG]+ordinary[19:38]+[prefix]+ordinary[38:54]+[u.CASE]+ordinary[54:72]+[gd017[1]]+ordinary[72:]
+        names=ordinary[:7]+[gd017[0],credential_cases[0]]+ordinary[7:19]+[CATALOG]+ordinary[19:38]+[prefix]+ordinary[38:54]+[u.CASE]+ordinary[54:72]+[gd017[1],credential_cases[1]]+ordinary[72:]
         self.assertCountEqual(names,ordinary+list(dedicated))
         flags=("-DREQUIRE_PREFIX_DISCOVERY=ON","-DEXCLUDE_GD009=ON","-DEXCLUDE_GD017=ON")
         for count in (12,24):
