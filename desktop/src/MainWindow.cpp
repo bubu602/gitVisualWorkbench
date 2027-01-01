@@ -8,6 +8,7 @@
 #include <QTextEdit>
 #include <QPlainTextEdit>
 #include "MainWindow.h"
+#include "GitHelpWorkbench.h"
 #include "OwnedFirstDialog.h"
 #include "OwnedRemoteDialog.h"
 #include "OwnedPolicyDialog.h"
@@ -589,7 +590,7 @@ void MainWindow::buildUi() {
     auto *primaryHeading=label(tr("常用导航"),"section");side->addWidget(primaryHeading);
     auto *recentNav = button(tr("▱  最近仓库"));recentNav->setObjectName("recentRepositoryNav");side->addWidget(recentNav);
     auto *repositoryHeading=label(tr("仓库与安全"),"section");side->addWidget(repositoryHeading);
-    auto *gitHelp=button(tr("Git 帮助"));gitHelp->setObjectName("gitHelp");side->addWidget(gitHelp);connect(gitHelp,&QPushButton::clicked,this,[this]{showCommandCenter(true);});
+    auto *gitHelp=button(tr("Git 帮助"));gitHelp->setObjectName("gitHelp");side->addWidget(gitHelp);connect(gitHelp,&QPushButton::clicked,this,&MainWindow::openGitHelpWorkbench);
     configDraft_=button(tr("本地配置编辑草稿"));side->addWidget(configDraft_);connect(configDraft_,&QPushButton::clicked,this,&MainWindow::openConfigDraft);
     maintenanceConfig_=button(tr("大型仓库维护诊断"));side->addWidget(maintenanceConfig_);
     connect(maintenanceConfig_,&QPushButton::clicked,this,[this]{
@@ -1456,6 +1457,8 @@ void MainWindow::buildUi() {
     lastModified_=button(tr("最近修改时间"));dr->addWidget(lastModified_);connect(lastModified_,&QPushButton::clicked,this,&MainWindow::queryLastModified);
     commitTree_=button(tr("浏览此提交的文件树"));dr->addWidget(commitTree_);
     connect(commitTree_,&QPushButton::clicked,this,[this]{requestCommitTree();});
+    fixedTreeWorkbenchEntry_=button(tr("固定提交文件树 · 工作台"));fixedTreeWorkbenchEntry_->setObjectName("fixedTreeWorkbenchEntry");dr->addWidget(fixedTreeWorkbenchEntry_);
+    connect(fixedTreeWorkbenchEntry_,&QPushButton::clicked,this,&MainWindow::openFixedTreeWorkbench);
     cherryPickPreview_=button(tr("拣选提交模拟（只读）"));dr->addWidget(cherryPickPreview_);
     revertPreview_=button(tr("还原提交模拟（只读）"));dr->addWidget(revertPreview_);
     auto *orderedCherry=button(tr("拣选两项 · 私有顺序预演"));orderedCherry->setObjectName("orderedCherryPairOpen");orderedCherry->setEnabled(false);dr->addWidget(orderedCherry);
@@ -1766,6 +1769,7 @@ void MainWindow::buildUi() {
     buildWriteOccupancyWorkbench();
     buildArchiveSourceWorkbench();
     buildSubmoduleComponentWorkbench();
+    buildFixedTreeWorkbench();
     buildStripspaceWorkbench();
     buildTrailerWorkbench();
     buildMailParseWorkbench();
@@ -1800,9 +1804,12 @@ void MainWindow::buildUi() {
     buildStoragePackPage();
     buildAuthDiagnosticPage();
     buildUnbornGuidePage();
-    const auto syncNavigation=[this,recentNav,pageContext]{
+    gitHelpWorkbench_=new GitHelpWorkbench(this);pages_->addWidget(gitHelpWorkbench_);
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{gitHelpWorkbench_->sync();});
+    const auto syncNavigation=[this,recentNav,gitHelp,pageContext]{
         const auto *page=pages_->currentWidget();QPushButton *active=nullptr;QString context;
         if(page==recentPage_){active=recentNav;context=tr("最近仓库");}
+        else if(page==gitHelpWorkbench_){active=gitHelp;context=tr("Git 帮助");}
         else if(page==fetchDiagnosticPage_){active=fetchDiagnosticNav_;context=tr("接收 / 服务端记录");}
         else if(page==spaceWorkbench_.page){active=spaceWorkbench_.nav;context=tr("对象空间统计");}
         else if(page==privacyWorkbench_.page){active=privacyWorkbench_.nav;context=tr("统计诊断包 / 隐私");}
@@ -1831,6 +1838,7 @@ void MainWindow::buildUi() {
         else if(page==extractPage_){active=extractNav_;context=tr("提取临时文件");}
         else if(page==mailParsePage_){active=mailParseNav_;context=tr("解析单封邮件");}
         else if(page==trailerPage_){active=trailerNav_;context=tr("提交附加信息");}
+        else if(page==fixedTreeWorkbenchPage_){active=historyNav_;context=tr("固定提交文件树");}
         else if(page==stripspacePage_){active=stripspaceNav_;context=tr("规范提交说明");}
         else if(page==hookReviewPage_){active=hookReviewNav_;context=tr("钩子管理");}
         else if(page==patchFileComparePage_){active=patchFileCompareNav_;context=tr("稳定补丁 · 文件比较");}
@@ -1880,7 +1888,7 @@ void MainWindow::buildUi() {
         else if(page==previewPage_)context=tr("文件预览");
         else if(page==recoveryPage_)context=tr("恢复现场");
         else if(page)context=page->accessibleName();
-        for(auto *entry:{recentNav,historyNav_,repoOverview_,workspaceNav_,hookReviewNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,archiveWriter_.nav,graphicalPrompt_.nav,scriptLocaleNav_,legacyHttpPushNav_,legacyHttpFetchNav_,httpsRemoteNav_,ftpsRemoteNav_,cvsExportNav_,bisectWorkbenchNav_,patchStableNav_,patchFileCompareNav_,mailmapPageNav_,registeredWorktreeNav_,graphVerifyNav_,midxVerifyNav_,writeOccupancyNav_,archiveSourceNav_,submoduleComponentNav_,stripspaceNav_,trailerNav_,mailParseNav_,extractNav_,indexExportNav_,streamTargetNav_,missingObjectsNav_,tagManagementNav_,lfsPointerNav_,liveIgnoreWorkbenchNav_,initCompatNav_}){
+        for(auto *entry:{recentNav,gitHelp,historyNav_,repoOverview_,workspaceNav_,hookReviewNav_,objectQueryNav_,historyComparisonNav_,contributorWorkbenchNav_,treeCompareWorkbenchNav_,versionWorkbenchNav_,lineAttributionNav_,batchPageNav_,fetchDiagnosticNav_,pushDiagnosticNav_,branchManagementNav_,storagePackPageNav_,maintenanceWorkbenchNav_,integrityWorkbenchNav_,packIndexNav_,attributesPageNav_,authDiagnosticNav_,webWorkbenchNav_,identityPageNav_,referenceWorkbenchNav_,spaceWorkbench_.nav,privacyWorkbench_.nav,symbolicWorkbenchNav_,replacementPageNav_,localPreviewNav_,refUpdateWorkbenchNav_,revisionRangeWorkbenchNav_, remoteConfigPageNav_, rewriteWorkbenchNav_,revisionResolveWorkbenchNav_, fetchReviewPageNav_,revisionFormatWorkbenchNav_,pullReviewPageNav_,urlWorkbenchNav_, liveRefsPageNav_,daemonWorkbenchNav_, cvsWorkbenchNav_,gitkWorkbenchNav_, archWorkbenchNav_,checkoutStateNav_,commitSignatureNav_,archiveWriter_.nav,graphicalPrompt_.nav,scriptLocaleNav_,legacyHttpPushNav_,legacyHttpFetchNav_,httpsRemoteNav_,ftpsRemoteNav_,cvsExportNav_,bisectWorkbenchNav_,patchStableNav_,patchFileCompareNav_,mailmapPageNav_,registeredWorktreeNav_,graphVerifyNav_,midxVerifyNav_,writeOccupancyNav_,archiveSourceNav_,submoduleComponentNav_,stripspaceNav_,trailerNav_,mailParseNav_,extractNav_,indexExportNav_,streamTargetNav_,missingObjectsNav_,tagManagementNav_,lfsPointerNav_,liveIgnoreWorkbenchNav_,initCompatNav_}){
             const bool selected=entry==active;
             if(entry->property("shellNavActive").isNull()||entry->property("shellNavActive").toBool()!=selected){
                 entry->setProperty("shellNavActive",selected);entry->style()->unpolish(entry);entry->style()->polish(entry);entry->update();
@@ -2783,6 +2791,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completeMailParseWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::TrailerWorkbench){
         completeTrailerWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::FixedTreeWorkbench){
+        completeFixedTreeWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::StripspaceWorkbench){
         completeStripspaceWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::HookReviewWorkbench){
@@ -7698,6 +7708,7 @@ void MainWindow::showCommitBlame(const gitdock::v1::CommitBlame &blame){
 }
 void MainWindow::setStatus(const QString &text) {status_->setText(text);}
 void MainWindow::updateControls() {
+    if(gitHelpWorkbench_)gitHelpWorkbench_->sync();
     const auto *selectedItem=branches_?branches_->currentItem():nullptr;
     const bool selectedVerified=hasRepo_&&selectedItem&&branchSelection_.has_selection()&&branchSelection_.source_unchanged()&&branchSelection_.selection().tree_id()==repo_.tree_id()&&branchSelection_.selection().expected_head_oid()==repo_.head_oid()&&qs(branchSelection_.selection().selected_ref())==selectedItem->data(Qt::UserRole+1).toString()&&qs(branchSelection_.selection().expected_tip_oid())==selectedItem->data(Qt::UserRole).toString();
     if(branchSelectionOpen_){bool can=false;if(selectedVerified&&!active_)for(const auto &w:branchSelection_.occupied_worktrees())can|=!w.current_path()&&!w.bare()&&!w.locked()&&!w.prunable();branchSelectionOpen_->setEnabled(can);}
@@ -7744,6 +7755,7 @@ void MainWindow::updateControls() {
     updateWriteOccupancyWorkbench();
     updateArchiveSourceWorkbench();
     updateSubmoduleComponentWorkbench();
+    updateFixedTreeWorkbench();
     updateStripspaceWorkbench();
     updateTrailerWorkbench();
     updateMailParseWorkbench();
@@ -8498,6 +8510,7 @@ void MainWindow::showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight 
 #include "WriteOccupancyWorkbench.inc"
 #include "ArchiveSourceWorkbench.inc"
 #include "SubmoduleComponentWorkbench.inc"
+#include "FixedTreeWorkbench.inc"
 #include "StripspaceWorkbench.inc"
 #include "TrailerWorkbench.inc"
 #include "ExtractWorkbench.inc"

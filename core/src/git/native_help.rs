@@ -1,5 +1,6 @@
 //! Native concise usage only. Never run git help/man/browser, an alias,
 //! arbitrary command/revision/options, or anything in a source repository.
+mod manual_viewer;
 use super::*;
 use crate::pb::{NativeHelpQuery,NativeHelpResult,NativeHelpState};
 
@@ -50,7 +51,10 @@ impl Git{
         let mut seen=HashSet::new();
         if listed.is_empty()||!listed.lines().all(|name|!name.is_empty()&&name.len()<=80&&name.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-')&&seen.insert(name)){return Err(failed());}
         let mut out=NativeHelpResult{topic:q.topic.clone(),git_version:self.version.clone(),state:NativeHelpState::NativeHelpNotListed as i32,..Default::default()};
-        if !seen.contains(q.topic.as_str()){return Ok(out);}
+        if !seen.contains(q.topic.as_str()){
+            if q.capture_manual_viewer_capability{out.manual_viewer_observation=Some(manual_viewer::not_listed());}
+            return Ok(out);
+        }
         out.builtin_listed=true;out.state=NativeHelpState::NativeHelpUsageUnavailable as i32;
         let args=[q.topic.clone(),"-h".into()];
         let (code,stdout,stderr)=self.run_child_diagnostic(isolated(&args),None,cancel.clone(),Duration::from_secs(8),true,None,32*1024,true).await?;
@@ -66,6 +70,10 @@ impl Git{
             Err(reason)=>out.unavailable_reason=reason.into(),
         }
         if absent.exists(){return Err(failed());}
+        if q.capture_manual_viewer_capability{
+            out.manual_viewer_observation=Some(self.observe_manual_viewer(&isolated,&config,&absent,cancel.clone()).await?);
+            if absent.exists(){return Err(failed());}
+        }
         if *cancel.borrow(){return Err(canceled());}
         Ok(out)
     }

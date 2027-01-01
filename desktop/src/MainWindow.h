@@ -5,6 +5,7 @@
 #include <QString>
 #include <QStringList>
 #include <QList>
+#include <QVector>
 #include <optional>
 #include <functional>
 #include "CoreClient.h"
@@ -28,6 +29,7 @@ class QTableView;
 class QTableWidget;
 class QStackedWidget;
 class QWidget;
+class GitHelpWorkbench;
 
 class MainWindow final : public QMainWindow {
     Q_OBJECT
@@ -35,13 +37,14 @@ public:
     MainWindow();
 private:
     friend class WorkspaceFlowTest;
+    friend class GitHelpWorkbench;
 #ifdef GITDOCK_ACCEPTANCE_SMOKE
     friend int runAcceptanceSmoke(QApplication &, MainWindow &);
     friend int runV3RepositoryEvidenceProbe(QApplication &, MainWindow &, const QString &, const QString &, const QString &);
     friend int runV3PrivateStageEvidenceProbe(QApplication &, MainWindow &, const QString &, const QString &);
 #endif
     enum class Kind { TagManagementCatalog, TagManagementRead, PreviewOldObjectMetadata, PreviewNewObjectMetadata, CommitTreeFileOpenScope, TagSignatureReview, CommitLineScope, OrdinaryReceiverImportPrepare, OrdinaryReceiverImportConfirm, OrdinaryReceiverImportRecheck, OrdinaryLocalPublishPrepare, OrdinaryLocalPublishConfirm, OrdinaryLocalPublishRecheck, SelectedLiveHashPrepare, SelectedLiveHashRead, MigrationTargetReview, OrdinaryManualConflictBackup, OrdinaryManualConflictConfirm, OrdinaryManualConflictReview, OrdinaryManualConflictStatus, UnbornUnstageBackup, UnbornUnstageConfirm, UnbornUnstagePreview, UnbornUnstageReview, UnbornUnstageStatus, OrdinaryAssociationPrepare, OrdinaryAssociationRead, OrdinaryUpstreamPrepare, OrdinaryUpstreamRead, UnbornSharedRuleReview, UnbornStagePreview, UnbornStageReview, UnbornStageBackup, UnbornStageConfirm, UnbornStageStatus, RebaseAbortDraftBackup, RebaseAbortCapture, RebaseAbortReview, SelectedAuthPrepare, SelectedAuthRun, RebaseStagedContinue, OrdinaryRebaseAction, RebaseCompletionCapture, RebaseCompletionReview, ResetReadbackPrepare, ResetReadback, TextConflict, BinaryConflict, BinaryStageExportVerify, BinaryStageExportCopy, BinaryStageExportAfter, OrdinaryConflictIndexReview, OrdinaryConflictIndexBackup, OrdinaryConflictIndexConfirm, OrdinaryConflictIndexStatus, OrdinaryIgnoreCreatePrepare, OrdinaryIgnoreCreateConfirm, OrdinaryTwoLayerPrepare, OrdinaryTwoLayerRead, Flow10StashChoices, Flow10StashPreview, MaintenanceRegistration, OrdinarySameTipSwitchBackup, OrdinaryTagDetachPrepare, OrdinaryTagDetachConfirm, OrdinarySameTipSwitchPrepare, OrdinarySameTipSwitchConfirm, Flow08Review, OrdinaryMoveReview, OrdinaryMoveBackup, OrdinaryMoveRecheck, OrdinaryMoveConflictRead, OrdinaryFileDeleteReview, OrdinaryFileDeleteBackup, OrdinaryFileDeleteRecheck, OrdinaryFileDeleteCancel, OrdinaryDetachedBackup, OrdinaryDetachedPrepare, OrdinaryDetachedConfirm, LinkedStagePreview, LinkedStageGuard, OrdinaryDeleteBackup, OrdinaryDeletePrepare, OrdinaryDeleteConfirm, OrdinaryUnstageLinesPreview, OrdinaryUnstageLinesBuild, OrdinaryUnstageLinesBackup, OrdinaryUnstageLinesConfirm, OrdinaryUnstageLinesStatus, OrdinaryCleanReview, OrdinaryCleanBackup, OrdinaryCleanRecheck, OrdinaryCleanCancel, OrdinaryRenameBackup, OrdinaryRenamePrepare, OrdinaryRenameConfirm, OrdinaryStagePublicationReview, OrdinaryStagePublicationBackup, OrdinaryStagePublicationConfirm, OrdinaryStagePublicationStatus, OrdinaryUnstageReview, OrdinaryUnstageBackup, OrdinaryUnstageConfirm, OrdinaryUnstageStatus, OrdinaryRestoreReview, OrdinaryRestoreBackup, OrdinaryRestoreConfirm, OrdinaryRestoreStatus, OrdinaryBranchPrepare, OrdinaryBranchConfirm, OrdinaryLightweightTagPrepare, OrdinaryLightweightTagConfirm, OrdinaryAnnotatedTagPrepare, OrdinaryAnnotatedTagConfirm, OrdinaryHistoricalBranchPrepare, OrdinaryHistoricalBranchConfirm, OrdinaryNotePrepare, OrdinaryNoteConfirm, ControlledImportPrepare, ControlledImportConfirm, ControlledImportRecheck, OrdinaryTrackingPrepare, OrdinaryTrackingConfirm, OrdinaryTrackingRecheck, OrdinaryUntrackReview, OrdinaryUntrackBackup, OrdinaryUntrackConfirm, OrdinaryUntrackStatus, LiveFetchPublishPrepare, LiveFetchPublishConfirm, LiveFetchPublishRecheck, DurableRestoreTarget, OrdinaryStagePreview, OrdinaryStageBuild, NativeHistorySplit, NativeReplay, LiveFetchPreview, LiveRemotePrepare, LiveRemoteRead, RawWorktreePrepare, RawWorktreeRead, DurableBackupExport, DurableBackupRestore, OrdinaryFileKeys, OrdinaryFilePlan, OrdinaryFileRecheck, OrdinaryStashChoices, PrivateAuth, HistoryEditPreview, ReplayBasePreview, ReplayRangePreview, PrivateClone, AdvancedLog, IgnoreEditorOpen, IgnoreEditorPreview, IgnoreEditorSave, IgnoreEditorAdvance, UndoPreflight, UndoBackup, TransportSecurity, ResetRehearsal, BranchProtection, FileOperationPlan, FileOperationRead, FileOperationBackup, FileOperationExecute, FileOperationCleanRecheck, CommitIgnore, LiveIgnore, LiveIgnoreWorkbench, CollaborationLocal, MissingObjectsWorkbench, LfsCatalogWorkbench, LfsPointerWorkbench, SnapshotExport, WorktreeAddReview, OpenRelatedWorktree, RecoveryLive, RecoveryLabStart, RecoveryLabQuery, RecoveryLabResolve, RecoveryLabBackup, RecoveryLabAction, RecoveryLabOutcome, ComponentDiagnostic, PassiveComponentWorkbench, CheckoutStateWorkbench, MergeStrategy, ConnectionSecurity, MigrationBridge, ArchWorkbench, MigrationQuilt, MigrationCvs, MigrationTool, GitkWorkbenchCapability, GitkWorkbenchFileHistory, MigrationWeb, IndexConflict, Mailmap, IndexObject, PrivateExport, TreeConstruct, CommitConstruct, TreeIndexDiff, ObjectPairDiff, StorageStream, StorageStreamPublish, StorageStreamImport, SelectedStreamTarget, StorageStaticInfo, StorageStaticExport, StorageCapability, DaemonWorkbench, StoragePack, StoragePackPublish, StorageIndex, StorageUnpack, SelectedPackUnpack, PatchExport, PatchInput, MaintenanceTask, EnrollmentPreflight, MaintenanceDiagnosticArchive, MaintenanceIssueDraft, RevisionFormat, RevisionFormatWorkbench, IdentityVariable, IdentityVariablePage, IdentityLocalDraftRead, TextPresentation, UrlWorkbench, ArchiveOrigin, MaintenanceExpiry, RemoteEndpointDraft, ThreeWayFile, MergeMessage, StageCandidate, MaintenanceGcPlan, MaintenanceRedundant, RemoteReview, RefUpdateReview, RefUpdateWorkbench, SymbolicQuery, SymbolicQueryPage, RevisionRange, RevisionRangeWorkbench, RevisionResolve, RevisionResolveWorkbench, MaintenanceRepackPreview, MaintenancePackRefsPreview, MaintenanceIntegrity, IntegrityWorkbench, RefStorage, RefLookup, RefLookupPage, RepositoryStructure, RepositoryStructureCatalogPage, MaintenanceGraph, MaintenanceMidx, ConfigDraft, BackupInspect, BackupRestorePrecheck, WriteOccupancy, MaintenancePrunePacked, CherryReview, ObjectInspect, ObjectPrefix, IndexInspect, MaintenanceConfig, MaintenanceIndex, PackIndexCatalog, PackIndexRead, InitPreflight, MaintenanceSpace, MaintenancePack, FileHash, RefNameCheck, HistoricalChanges, LastModified, Replacements, ReplacementPrivate, CommitNote, ExistingNoteCompare, TrackingDraft, CommitAncestors, PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, AliasConfig, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchSelection, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectBoundaryReview, BisectDraft, CommitAttributes, LiveAttributes, LiveAttributesPage, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
-                      RefreshInventory, Tracked, WorktreePreview, WorktreeStatus, ExternalDiffConfig, ScriptLocaleWorkbench, LegacyHttpPushWorkbench, CommitSignatureWorkbench, CvsExportWorkbench, BisectWorkbench, LegacyHttpFetchWorkbench, PatchStableWorkbench, PatchFileCompareWorkbench, HookReviewWorkbench, MailmapWorkbench, StreamTargetWorkbench, HttpsRemoteWorkbench, InitCompatWorkbench, StripspaceWorkbench, RegisteredWorktreeCatalog, RegisteredWorktreeWorkbench, GraphVerifyWorkbench, MidxVerifyWorkbench, WriteOccupancyWorkbench, ArchiveSourceWorkbench, SubmoduleComponentCatalog, SubmoduleComponentWorkbench, TrailerWorkbench, MailParseWorkbench, FtpsRemoteWorkbench, ExtractWorkbench, IndexExportWorkbench };
+                      RefreshInventory, Tracked, WorktreePreview, WorktreeStatus, ExternalDiffConfig, ScriptLocaleWorkbench, LegacyHttpPushWorkbench, CommitSignatureWorkbench, CvsExportWorkbench, BisectWorkbench, LegacyHttpFetchWorkbench, PatchStableWorkbench, PatchFileCompareWorkbench, HookReviewWorkbench, MailmapWorkbench, StreamTargetWorkbench, HttpsRemoteWorkbench, InitCompatWorkbench, StripspaceWorkbench, RegisteredWorktreeCatalog, RegisteredWorktreeWorkbench, GraphVerifyWorkbench, MidxVerifyWorkbench, WriteOccupancyWorkbench, ArchiveSourceWorkbench, SubmoduleComponentCatalog, SubmoduleComponentWorkbench, TrailerWorkbench, MailParseWorkbench, FtpsRemoteWorkbench, ExtractWorkbench, IndexExportWorkbench, FixedTreeWorkbench };
     enum class MergeDraftMode { Commit, Squash, FastForward };
     struct LegacyLineDiagnosticSelection { QPointer<QWidget> page; QString commit; QByteArray path; quint64 epoch=0; };
     struct BinaryStageExportScope { gitdock::v1::BinaryConflictPreview observation; unsigned stage=0; quint64 navigation=0; QPointer<QWidget> page; std::optional<gitdock::v1::PrivateExportResult> privateOutput; };
@@ -81,7 +84,11 @@ private:
     QPushButton *batchPageNav_=nullptr;
 
     QPushButton *maintenanceConfig_=nullptr,*batchCheck_=nullptr;
+    struct CommandCenterEntry { QString topic,title,keywords,summary; QPushButton *target; bool guide=false; };
+    QVector<CommandCenterEntry> commandCenterEntries() const;
     void showCommandCenter(bool helpMode=false,const QString &initialTopic={});
+    GitHelpWorkbench *gitHelpWorkbench_=nullptr;
+    void openGitHelpWorkbench();
     void loadRecents();
     void saveRecent(const QString &path);
     void chooseDirectory();
@@ -884,6 +891,32 @@ private:
     std::string trailerTree_,trailerRepo_,trailerHead_;
     std::optional<gitdock::v1::PatchInputQuery> trailerSubmitted_;
     std::optional<gitdock::v1::PatchInputResult> trailerResult_;
+    void buildFixedTreeWorkbench();
+    void openFixedTreeWorkbench();
+    bool fixedTreeScope() const;
+    std::string fixedTreeVersion() const;
+    bool fixedTreeOwned() const;
+    bool fixedTreeDraining() const;
+    bool fixedTreePageCurrent() const;
+    const gitdock::v1::CommitTreeEntry *fixedTreeSelected() const;
+    void retireFixedTreeWorkbench(bool discard=false);
+    void updateFixedTreeWorkbench();
+    void submitFixedTreePage(const gitdock::v1::CommitTreeQuery &);
+    void submitFixedTreeFile();
+    void completeFixedTreeWorkbench(const Job &,const gitdock::v1::Response &,bool);
+    QWidget *fixedTreeWorkbenchPage_=nullptr;
+    QPushButton *fixedTreeWorkbenchEntry_=nullptr,*fixedTreeRun_=nullptr,*fixedTreeParent_=nullptr,*fixedTreePrev_=nullptr,*fixedTreeNext_=nullptr,*fixedTreeOpen_=nullptr,*fixedTreeCopy_=nullptr,*fixedTreeClose_=nullptr;
+    QComboBox *fixedTreeVersion_=nullptr;
+    QTableWidget *fixedTreeRows_=nullptr;
+    QLabel *fixedTreeStatus_=nullptr,*fixedTreeSummary_=nullptr;
+    QPlainTextEdit *fixedTreeDetail_=nullptr;
+    std::string fixedTreeRepo_,fixedTreeTree_,fixedTreeHead_,fixedTreeFormat_;
+    QStringList fixedTreeVersions_;
+    QList<gitdock::v1::CommitTreeQuery> fixedTreeParents_;
+    quint64 fixedTreeEpoch_=0,fixedTreeSubmittedEpoch_=0,fixedTreePageGeneration_=0;
+    std::optional<gitdock::v1::Request> fixedTreeSubmitted_,fixedTreeDrain_;
+    std::optional<gitdock::v1::CommitTreePage> fixedTreeResult_;
+    std::optional<gitdock::v1::CommitLineScope> fixedTreeFile_;
     void buildStripspaceWorkbench();
     void openStripspaceWorkbench();
     void invalidateStripspaceWorkbench();

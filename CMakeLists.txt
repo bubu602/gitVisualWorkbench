@@ -64,6 +64,7 @@ add_library(gitdock_ui STATIC
     desktop/src/ConnectionSecurity.cpp
     desktop/src/StartupDiagnostics.cpp
     desktop/src/CommandCenter.cpp
+    desktop/src/GitHelpWorkbench.cpp desktop/src/GitHelpWorkbench.h
     desktop/src/MainWindow.cpp desktop/src/MainWindow.h)
 # This translation unit is the native application orchestration/UI shell,
 # not the history/diff models or Rust performance-critical core. Its large
@@ -299,7 +300,7 @@ if(BUILD_TESTING)
         add_test(NAME workspace_flow_${shard} COMMAND "${CMAKE_COMMAND}"
             "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
             "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_${shard}.txt"
-            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON"
+            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON" "-DEXCLUDE_GD009=ON" "-DEXCLUDE_GD017=ON"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
         set_tests_properties(workspace_flow_${shard} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
@@ -326,6 +327,27 @@ if(BUILD_TESTING)
             "-DDEDICATED_PREFIX_FORMAT=${format}" "-DREQUIRE_TEST_LOG=ON"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
         set_tests_properties(workspace_flow_prefix_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # The new actual fixed-commit selection row runs separately; no historical
+    # ordinary shard membership/order changes and no duplicate ordinary credit.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd009_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd009_${format}.txt"
+            "-DGD009_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd009.cmake")
+        set_tests_properties(workspace_flow_gd009_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # Exact new GD017 rows are separate, never alter historical modulo cohorts.
+    foreach(lane IN ITEMS workbench viewer)
+        foreach(format IN ITEMS sha1 sha256)
+            add_test(NAME workspace_flow_gd017_${lane}_${format} COMMAND "${CMAKE_COMMAND}"
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+                "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd017_${lane}_${format}.txt"
+                "-DGD017_LANE=${lane}" "-DGD017_FORMAT=${format}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd017.cmake")
+            set_tests_properties(workspace_flow_gd017_${lane}_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+        endforeach()
     endforeach()
     set_tests_properties(history_model workspace task_audit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 

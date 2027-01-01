@@ -37,7 +37,7 @@ void MainWindow::buildBisectWorkbench(){
         "QWidget#bisectWorkbench QLabel#info {padding:3px 4px;}"
         "QWidget#bisectWorkbench QLabel[commandPreview=\"true\"] {padding:3px 6px;}"
         "QWidget#bisectWorkbench QPushButton {padding:4px 8px;}"
-        "QWidget#bisectWorkbench QLineEdit {padding:3px 6px;}"
+        "QWidget#bisectWorkbench QLineEdit {padding:3px 2px;}"
         "QWidget#bisectWorkbench QHeaderView::section {padding:3px 4px;}"
         "QWidget#bisectWorkbench QTableView::item {padding:2px;}"));
     f.conditions->addWidget(label(tr("已知正常 / 异常的完整提交"),"section"));bisectWorkbenchGood_=new QLineEdit;bisectWorkbenchGood_->setObjectName("bisectWorkbenchGood");bisectWorkbenchGood_->setPlaceholderText(tr("正常提交"));bisectWorkbenchGood_->setMaxLength(128);f.conditions->addWidget(bisectWorkbenchGood_);bisectWorkbenchBad_=new QLineEdit;bisectWorkbenchBad_->setObjectName("bisectWorkbenchBad");bisectWorkbenchBad_->setPlaceholderText(tr("异常提交"));bisectWorkbenchBad_->setMaxLength(128);f.conditions->addWidget(bisectWorkbenchBad_);

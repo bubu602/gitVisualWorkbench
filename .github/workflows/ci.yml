@@ -227,6 +227,16 @@ jobs:
           set -euo pipefail
           git --version
           cargo test --locked --manifest-path core/Cargo.toml --all-targets
+          # Exact non-Linux native viewer result must be honest Unknown;
+          # retain the ordinary all-targets execution on every platform.
+          if [[ "$RUNNER_OS" != Linux ]]; then
+            case_name=native_manual_viewer::selected_manual_viewer_other_platform_unknown_without_execution
+            log="$(mktemp "$RUNNER_TEMP/gitdock-native-viewer-unknown.XXXXXX")"
+            cargo test --locked --manifest-path core/Cargo.toml --test protocol "$case_name" -- --exact 2>&1 | tee "$log"
+            grep -Fqx "test $case_name ... ok" "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
+            rm -f -- "$log"
+          fi
           python tests/verify_task_ledger.py
           python tests/verify_backup_restore.py
           python tests/verify_staged_isolation.py
@@ -468,6 +478,17 @@ jobs:
           run_native_exact object_diagnostics::object_prefix_real_ambiguous_unique_missing_capped_ref_isolation_both_formats --test protocol
           run_native_exact git::object_inspect::prefix_tests::prefix_decoder_rejects_unbound_or_incomplete_rows_and_discards_partial_cap --lib
           run_native_exact object_diagnostics::inspector_commit_tree_blob_tag_navigation_real_protocol_both_formats --test protocol
+          # Exact named GD009 fixed-tree and selected object metadata proof.
+          # These repeats do not add ordinary acceptance coverage.
+          run_native_exact pinned_commit_tree_paginates_navigates_and_never_follows_links_or_live_files --test protocol
+          run_native_exact commit_tree_gd009_selected_missing_directory_is_not_empty_both_formats --test protocol
+          run_native_exact commit_line_scope::commit_line_scope_gd061_gd062_actual_binary_empty_range_and_missing_object_both_formats --test protocol
+          # GD017 actual legacy concise help and isolated candidate metadata.
+          # Exact named repeats are proof, never extra ordinary coverage.
+          run_native_exact selected_native_builtin_help_no_repository_or_alias_execution_both_formats --test protocol
+          run_native_exact git::native_help::tests::concise_usage_requires_exact_topic_and_rejects_diagnostics --lib
+          run_native_exact native_manual_viewer::linux::selected_default_manual_viewer_actual_isolated_lookup_no_execution_both_formats --test protocol
+          run_native_exact git::native_help::manual_viewer::linux::tests::malformed_scope_is_never_a_missing_viewer --lib
           if (( failures != 0 )); then
             echo "::error::Pinned native groups failed: $failures"
             exit 1
@@ -1600,6 +1621,88 @@ jobs:
             acceptance/pinned-qt-gd095-prefix/qt-sha1.log.functions
             acceptance/pinned-qt-gd095-prefix/qt-sha256.log
             acceptance/pinned-qt-gd095-prefix/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD009 dedicated evidence parsers (synthetic tests only)
+        id: gd009_parser
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd009_gate
+      - name: Isolated build-pinned GD009 fixed-commit selection behavior rows
+        id: pinned_qt_gd009
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' && steps.gd009_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.gd013_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.gd013_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.gd013_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd009.sh
+      - name: Upload exact pinned GD009 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd009.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd009-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd009/manifest.json
+            acceptance/pinned-qt-gd009/qt-sha1.log
+            acceptance/pinned-qt-gd009/qt-sha1.log.functions
+            acceptance/pinned-qt-gd009/qt-sha256.log
+            acceptance/pinned-qt-gd009/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD017 dedicated evidence parsers (synthetic tests only)
+        id: gd017_parser
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd017_gate
+      - name: Isolated build-pinned GD017 actual source workbench scopes
+        id: pinned_qt_gd017_workbench
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' && steps.gd017_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.gd013_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.gd013_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.gd013_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd017.sh workbench
+      - name: Upload exact GD017 actual source workbench scopes (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd017_workbench.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd017-workbench-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd017-workbench/manifest.json
+            acceptance/pinned-qt-gd017-workbench/qt-sha1.log
+            acceptance/pinned-qt-gd017-workbench/qt-sha1.log.functions
+            acceptance/pinned-qt-gd017-workbench/qt-sha256.log
+            acceptance/pinned-qt-gd017-workbench/qt-sha256.log.functions
+            ${{ steps.pinned_qt_gd017_workbench.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-gd017-workbench/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Isolated build-pinned GD017 isolated candidate behavior only
+        id: pinned_qt_gd017_viewer
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' && steps.gd017_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.gd013_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.gd013_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.gd013_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd017.sh viewer
+      - name: Upload exact GD017 isolated candidate behavior only (not installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd017_viewer.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd017-viewer-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd017-viewer/manifest.json
+            acceptance/pinned-qt-gd017-viewer/qt-sha1.log
+            acceptance/pinned-qt-gd017-viewer/qt-sha1.log.functions
+            acceptance/pinned-qt-gd017-viewer/qt-sha256.log
+            acceptance/pinned-qt-gd017-viewer/qt-sha256.log.functions
           if-no-files-found: error
           retention-days: 30
   w79-source-linux:

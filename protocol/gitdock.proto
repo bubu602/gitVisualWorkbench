@@ -1643,9 +1643,30 @@ message FirstCommitTask {
 
 // Fixed executable-only diagnostics; no repository, external program or free argv.
 // A no-repository, explicit installed builtin concise-usage observation.
-message NativeHelpQuery { string topic=1; bool explicitly_read_builtin_usage=2; }
+message NativeHelpQuery { string topic=1; bool explicitly_read_builtin_usage=2; bool capture_manual_viewer_capability=3; }
 enum NativeHelpState { NATIVE_HELP_UNSPECIFIED=0; NATIVE_HELP_BUILTIN_USAGE_OBSERVED=1; NATIVE_HELP_NOT_LISTED=2; NATIVE_HELP_USAGE_UNAVAILABLE=3; }
-message NativeHelpResult { string topic=1; string git_version=2; NativeHelpState state=3; string usage=4; bool builtin_listed=5; bool viewer_invoked=6; bool full_manual_verified=7; string unavailable_reason=8; bool exit_status_observed=9; int32 exit_status=10; uint32 stdout_bytes=11; uint32 stderr_bytes=12; }
+message NativeHelpResult { string topic=1; string git_version=2; NativeHelpState state=3; string usage=4; bool builtin_listed=5; bool viewer_invoked=6; bool full_manual_verified=7; string unavailable_reason=8; bool exit_status_observed=9; int32 exit_status=10; uint32 stdout_bytes=11; uint32 stderr_bytes=12; NativeManualViewerObservation manual_viewer_observation=13; }
+// Optional metadata-only observation of the isolated explicit MAN-format
+// default launcher search. Never an assertion about user's configured
+// viewers, installed manuals, executable behavior or successful launch.
+enum NativeManualViewerState { NATIVE_MANUAL_VIEWER_UNSPECIFIED=0; NATIVE_MANUAL_VIEWER_ABSENT_OBSERVED=1; NATIVE_MANUAL_VIEWER_EXECUTABLE_CANDIDATE_OBSERVED=2; NATIVE_MANUAL_VIEWER_UNKNOWN=3; }
+enum NativeManualViewerScope { NATIVE_MANUAL_SCOPE_UNSPECIFIED=0; NATIVE_MANUAL_SCOPE_ISOLATED_LINUX_DEFAULT_MAN_LOOKUP=1; }
+enum NativeManualViewerReason {
+  NATIVE_MANUAL_REASON_UNSPECIFIED=0; NATIVE_MANUAL_REASON_ALL_ENTRIES_ABSENT=1; NATIVE_MANUAL_REASON_EXECUTABLE_CANDIDATE=2;
+  NATIVE_MANUAL_REASON_UNSUPPORTED_PLATFORM=3; NATIVE_MANUAL_REASON_TOPIC_NOT_LISTED=4; NATIVE_MANUAL_REASON_PATH_UNAVAILABLE_OR_MALFORMED=5;
+  NATIVE_MANUAL_REASON_EXEC_PATH_UNVERIFIED=6; NATIVE_MANUAL_REASON_GIT_IDENTITY_UNVERIFIED=7; NATIVE_MANUAL_REASON_AMBIENT_VIEWER_OVERRIDE_EXCLUDED=8;
+  NATIVE_MANUAL_REASON_DIRECTORY_UNVERIFIED=9; NATIVE_MANUAL_REASON_CANDIDATE_AMBIGUOUS=10; NATIVE_MANUAL_REASON_CANDIDATE_ACCESS_UNVERIFIED=11;
+  NATIVE_MANUAL_REASON_OBSERVATION_CHANGED=12; NATIVE_MANUAL_REASON_BUDGET_EXCEEDED=13; NATIVE_MANUAL_REASON_ISOLATION_UNVERIFIED=14;
+}
+message NativeManualViewerObservation {
+  NativeManualViewerState state=1; NativeManualViewerScope scope=2; NativeManualViewerReason reason=3;
+  // Local observed executable bytes, not signature or attestation. Scope
+  // digest binds ordered isolated PATH + actual Git exec path + metadata,
+  // without exporting path strings. Present only for repeated evidence.
+  bytes selected_git_sha256=4; bytes lookup_scope_sha256=5; uint32 search_directories_checked=6;
+  bool configured_viewers_excluded=7; bool viewer_execution_attempted=8; bool entire_lookup_observed=9;
+}
+
 message EnvironmentQuery { bool build_options = 1; }
 message EnvironmentCapability { string command = 1; string state = 2; string entry = 3; }
 message EnvironmentResult { string git_version = 1; repeated EnvironmentCapability capabilities = 2; string redacted_build_output = 3; bool build_options_observed = 4; }

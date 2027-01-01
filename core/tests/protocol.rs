@@ -2969,7 +2969,7 @@ fn selected_native_builtin_help_no_repository_or_alias_execution_both_formats(){
         let d=workspace_fixture(format);let dir=d.path();
         git(dir,&["commit","--allow-empty","-qm","base"]);git(dir,&["config","alias.hiddenhelp","!echo forbidden > native-help-ran"]);
         let before=snapshot(dir);
-        let q=|topic:&str,explicit|Action::NativeHelp(NativeHelpQuery{topic:topic.into(),explicitly_read_builtin_usage:explicit});
+        let q=|topic:&str,explicit|Action::NativeHelp(NativeHelpQuery{topic:topic.into(),explicitly_read_builtin_usage:explicit,..Default::default()});
         let mut context=Client::new();context.hello();let Reply::Repository(_)=context.open(dir,true)else{panic!("actual source open")};
         assert!(matches!(context.call(q("restore",true)),Reply::Failure(_)));context.close_cleanly();
         let mut c=Client::new();c.hello();
@@ -3014,6 +3014,8 @@ fn selected_native_builtin_help_no_repository_or_alias_execution_both_formats(){
         assert_unchanged(&before,dir);assert!(!dir.join("native-help-ran").exists());c.close_cleanly();
     }
 }
+#[path = "protocol/native_manual_viewer.rs"]
+mod native_manual_viewer;
 #[path = "protocol/index_mode_boundaries.rs"]
 mod index_mode_boundaries;
 

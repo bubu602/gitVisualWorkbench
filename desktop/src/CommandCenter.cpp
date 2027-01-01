@@ -18,9 +18,8 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
-void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
-    struct Entry { QString topic,title,keywords,summary; QPushButton *target; bool guide=false; };
-    const QVector<Entry> entries={
+QVector<MainWindow::CommandCenterEntry> MainWindow::commandCenterEntries() const {
+    return {
         {"log",tr("提交历史"),"GD-001 GD-060 history 历史 查看提交",tr("查看本地对象和提交历史，不切换分支。"),historyNav_},
         {"log",tr("搜索提交说明"),"search message 搜索 查找",tr("按提交说明检索现有历史范围。"),messageSearch_},
         {"log",tr("高级参数编辑（固定只读日志）"),"GD-234 FLOW-12 log 参数 高级",tr("打开已有逐行参数表，保持路径空格；只运行受限日志语法，未知参数不执行。"),findChild<QPushButton*>("advancedLogButton")},
@@ -71,6 +70,10 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
         {"credential",tr("身份与连接安全诊断"),"GD-164 GD-165 GD-166 GD-167 credential hook 凭据 钩子",tr("仅观测直接配置、受选标准钩子和已知本机能力，不执行助手。"),connectionSecurity_},
         {"gitrevisions",tr("修订范围指南"),"revision restore 版本 范围",tr("Git 修订名可能歧义；图形入口使用已验证的完整对象 ID。"),nullptr,true},
     };
+}
+void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
+    using Entry=CommandCenterEntry;
+    const auto entries=commandCenterEntries();
     const QPointer<QWidget> source=pages_->currentWidget(), focus=QApplication::focusWidget();
     const auto generation=generation_; const auto tree=repo_.tree_id(); const auto oid=detailOid_;
     const auto snapshot=stagedList_.snapshot_id();
