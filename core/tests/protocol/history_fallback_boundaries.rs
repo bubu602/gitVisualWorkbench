@@ -66,7 +66,7 @@ fn history_fallback_gd066_no_reachable_tag_native_abbreviation_both_formats() {
 #[cfg(unix)]
 #[test]
 fn history_fallback_gd070_unavailable_whatchanged_actual_log_and_diff_tree_both_formats() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
     for fmt in ["sha1", "sha256"] {
         let d = workspace_fixture(fmt);
@@ -93,13 +93,34 @@ fn history_fallback_gd070_unavailable_whatchanged_actual_log_and_diff_tree_both_
         let actual_git = shell_quote(executable().to_str().unwrap());
         let body = format!(
             "#!/bin/sh\nfor a do\n case \"$a\" in\n whatchanged) printf '%s\\n' whatchanged >> {trace_arg}; exit 127;;\n log|diff-tree|--no-merges|--name-status|--max-count=3) printf '%s\\n' \"$a\" >> {trace_arg};;\n esac\ndone\nexec {actual_git} \"$@\"\n");
-        std::fs::write(&wrapper, body).unwrap();
+        // Do not create a writable executable descriptor in the parallel
+        // Rust test process. A sibling fork can otherwise inherit it until
+        // exec (despite close-on-exec), transiently preventing this launch.
+        // The isolated writer exits before any direct/provider execution;
+        // only its child ever opens the wrapper for writing. No retry.
+        let wrote = Command::new("/bin/sh").args(["-c",
+            "umask 077; set -C; printf '%s' \"$2\" > \"$1\"", "fixture-wrapper-writer"])
+            .arg(&wrapper).arg(&body).status().unwrap();
+        assert!(wrote.success(), "isolated fixture wrapper writer: {wrote}");
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let original = std::fs::symlink_metadata(&wrapper).unwrap();
+        assert!(original.file_type().is_file());
+        let identity = (original.dev(), original.ino(), original.mode());
+        let assert_wrapper = || {
+            let observed = std::fs::symlink_metadata(&wrapper).unwrap();
+            assert!(observed.file_type().is_file());
+            assert_eq!((observed.dev(), observed.ino(), observed.mode()), identity);
+            assert_eq!(observed.mode() & 0o7777, 0o700);
+            assert_eq!(std::fs::read(&wrapper).unwrap(), body.as_bytes());
+        };
+        assert_wrapper();
+        assert!(!trace.exists());
         // Actual provider refuses the old command; then observe a fresh
         // trace for the real protocol run. Nothing is written into source.
         let denied = Command::new(&wrapper).current_dir(p).args(["whatchanged", "-1", "HEAD"]).status().unwrap();
         assert_eq!(denied.code(), Some(127));
         assert_eq!(std::fs::read_to_string(&trace).unwrap(), "whatchanged\n");
+        assert_wrapper();
         std::fs::write(&trace, b"").unwrap();
         let before = snapshot(p);
         let mut c = Client::new();
@@ -117,5 +138,6 @@ fn history_fallback_gd070_unavailable_whatchanged_actual_log_and_diff_tree_both_
         assert!(calls.contains(&"log")&&calls.contains(&"--no-merges")&&calls.contains(&"--max-count=3")&&calls.contains(&"diff-tree")&&calls.contains(&"--name-status"));
         assert!(!calls.contains(&"whatchanged"));
         assert_unchanged(&before,p);c.close_cleanly();assert_unchanged(&before,p);
+        assert_wrapper();
     }
 }
