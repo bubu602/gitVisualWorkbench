@@ -359,9 +359,10 @@ void maintenanceIdentityTable(QTableWidget *table,bool refs){
         }
     new MaintenanceIdentitySizing(table,refs);
 }
-QPushButton *maintenanceIdentityCopy(QTableWidget *table,int column,const QString &title,const char *name){
+QPushButton *maintenanceIdentityCopy(QTableWidget *table,int column,const QString &title,const char *name,const std::function<bool()> &scope={}){
     auto *copy=button(title);copy->setObjectName(name);copy->setEnabled(false);
-    const auto selected=[table,column]() -> QTableWidgetItem* {
+    const auto selected=[table,column,scope]() -> QTableWidgetItem* {
+        if(scope&&!scope())return nullptr;
         const int row=table->currentRow();
         if(row<0||table->isRowHidden(row))return nullptr;
         auto *cell=table->item(row,column);
@@ -378,10 +379,20 @@ QPushButton *maintenanceIdentityCopy(QTableWidget *table,int column,const QStrin
 }
 
 // GD-124: bounded scope and typed problem rows. Never label overall repo healthy.
-void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrity &data,qint64 historicalTime){
+void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrity &data,qint64 historicalTime,const QByteArray &retainedIdentity){
+    const auto generation=generation_;auto *sourcePage=pages_->currentWidget();
+    const auto historicalScope=[&]{
+        const auto *record=componentIntegrityReport(retainedIdentity);
+        return historicalTime>0&&record&&record->observed==historicalTime&&record->data.SerializeAsString()==data.SerializeAsString()&&generation_==generation&&pages_->currentWidget()==sourcePage;
+    };
+    if(historicalTime>0&&!historicalScope())return;
     QDialog dialog(this);dialog.setWindowTitle(tr("仓库完整性（限定范围、只读）"));dialog.resize(960,550);
     auto *outer=column(&dialog,14);outer->setSpacing(8);outer->addWidget(label(tr("维护与诊断 / GD-124"),"section"));
-    if(historicalTime>0){auto *historical=label(tr("历史报告：%1（UTC）；仅原观察结果，不代表当前仓库。").arg(QDateTime::fromMSecsSinceEpoch(historicalTime,Qt::UTC).toString(Qt::ISODate)));historical->setObjectName("componentHistoricalIntegrity");outer->addWidget(historical);}
+    if(historicalTime>0){
+        const auto *record=componentIntegrityReport(retainedIdentity);if(!record)return;
+        auto *historical=label(tr("历史报告：%1（UTC）；仅原观察结果，不代表当前仓库。").arg(QDateTime::fromMSecsSinceEpoch(historicalTime,Qt::UTC).toString(Qt::ISODateWithMs)));historical->setObjectName("componentHistoricalIntegrity");historical->setTextFormat(Qt::PlainText);outer->addWidget(historical);
+        auto *bound=label(tr("原仓库：%1 · 原请求 #%2 · %3").arg(visiblePath(qs(repo_.root()))).arg(record->request).arg(QString::fromLatin1(record->resultDigest.toHex())));bound->setObjectName("componentHistoricalIntegrityIdentity");bound->setTextFormat(Qt::PlainText);bound->setWordWrap(true);outer->addWidget(bound);
+    }
     auto *body=new QHBoxLayout;outer->addLayout(body,1);auto *left=new QWidget;left->setMinimumWidth(220);left->setMaximumWidth(280);body->addWidget(left,2);auto *l=column(left,8);l->setSpacing(8);
     l->addWidget(label(tr("检查范围")));l->addWidget(label(tr("当前直接对象库及已安全捕获的引用、暂存索引")));
     l->addWidget(label(tr("报告级别")));l->addWidget(label(tr("限定范围完整检查：不代表全部仓库健康")));
@@ -410,16 +421,29 @@ void MainWindow::showMaintenanceIntegrity(const gitdock::v1::MaintenanceIntegrit
         rows->setItem(i,0,new QTableWidgetItem(type(o.kind())));
         rows->setItem(i,1,new QTableWidgetItem(qs(o.object_type())));rows->setItem(i,2,new QTableWidgetItem(qs(o.oid())));}
     maintenanceIdentityTable(rows,false);
-    auto refilter=[&](bool commitsOnly){rows->clearSelection();int k=filter->currentData().toInt();for(int i=0;i<data.rows_size();++i){const auto &o=data.rows(i);bool keep=k==0||o.kind()==k||(k==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_WARNING&&o.kind()==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_OTHER);
+    auto refilter=[&](bool commitsOnly){if(historicalTime>0&&!historicalScope())return;rows->clearSelection();int k=filter->currentData().toInt();for(int i=0;i<data.rows_size();++i){const auto &o=data.rows(i);bool keep=k==0||o.kind()==k||(k==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_WARNING&&o.kind()==gitdock::v1::MAINTENANCE_INTEGRITY_KIND_OTHER);
         rows->setRowHidden(i,!keep||(commitsOnly&&o.object_type()!="commit"));}rows->resizeRowsToContents();};
     connect(filter,&QComboBox::currentIndexChanged,&dialog,[&](int){refilter(false);});
     auto *tools=new QHBoxLayout;r->addLayout(tools);
     auto *dangling=button(tr("查看悬空提交"));tools->addWidget(dangling);connect(dangling,&QPushButton::clicked,&dialog,[&]{filter->setCurrentIndex(1);refilter(true);});
-    auto *copy=maintenanceIdentityCopy(rows,2,tr("复制完整对象标识"),"maintenanceIntegrityCopyOid");tools->addWidget(copy);
+    auto *copy=maintenanceIdentityCopy(rows,2,tr("复制完整对象标识"),"maintenanceIntegrityCopyOid",[&]{
+        if(historicalTime==0)return true;
+        const int row=rows->currentRow();return historicalScope()&&row>=0&&row<data.rows_size()&&rows->item(row,2)&&rows->item(row,2)->text()==qs(data.rows(row).oid());
+    });tools->addWidget(copy);
     auto *raw=button(tr("已脱敏诊断输出"));r->addWidget(raw);auto *text=new QTextEdit;text->hide();text->setReadOnly(true);r->addWidget(text,1);
-    connect(raw,&QPushButton::clicked,&dialog,[&]{QStringList lines;for(const auto &o:data.rows())lines<<type(o.kind())+" "+qs(o.object_type())+" "+qs(o.oid());text->setPlainText(lines.join("\n"));text->setVisible(!text->isVisible());});
+    connect(raw,&QPushButton::clicked,&dialog,[&]{if(historicalTime>0&&!historicalScope())return;QStringList lines;for(const auto &o:data.rows())lines<<type(o.kind())+" "+qs(o.object_type())+" "+qs(o.oid());text->setPlainText(lines.join("\n"));text->setVisible(!text->isVisible());});
     auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *refresh=button(tr("重新检查"));actions->addWidget(close);actions->addWidget(refresh);refresh->setEnabled(historicalTime==0);refresh->setVisible(historicalTime==0);
     connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(refresh,&QPushButton::clicked,&dialog,&QDialog::accept);
+    QTimer historicalWatch;QPushButton *historicalLog=nullptr;
+    auto selectedAudit=[&]()->std::optional<TaskAudit::Record>{
+        if(!historicalScope())return {};
+        const auto *record=componentIntegrityReport(retainedIdentity);return record?componentIntegrityAudit(*record):std::nullopt;
+    };
+    if(historicalTime>0){
+        historicalLog=button(tr("原报告操作记录（只读）"));historicalLog->setObjectName("componentHistoricalIntegrityLog");actions->addWidget(historicalLog);historicalLog->setEnabled(selectedAudit().has_value());
+        connect(historicalLog,&QPushButton::clicked,&dialog,[&]{const auto record=selectedAudit();if(!record)return;core_.taskAudit().showDialog(this,{}, {},&*record,[&]{const auto current=selectedAudit();return current&&current->id==record->id;});});
+        historicalWatch.setInterval(250);connect(&historicalWatch,&QTimer::timeout,&dialog,[&]{if(!historicalScope()){dialog.reject();return;}historicalLog->setEnabled(selectedAudit().has_value());});historicalWatch.start();
+    }
     if(dialog.exec()==QDialog::Accepted&&historicalTime==0&&hasRepo_&&!active_&&repo_.tree_id()==data.tree_id()&&pages_->currentWidget()==historyPage_){
         gitdock::v1::Request q;auto *v=q.mutable_maintenance_integrity();v->set_tree_id(data.tree_id());v->set_reachability(reach->isChecked());v->set_ignore_reflogs(ignore->isChecked());queue({Kind::MaintenanceIntegrity,std::move(q)});
     }

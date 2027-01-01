@@ -144,6 +144,6 @@ void MainWindow::completeIntegrityWorkbench(const Job &job,const gitdock::v1::Re
         {tr("缺失/其他"),QString::number(missing)+QStringLiteral(" / ")+QString::number(other),missing||other?tr("需核对"):v.complete()?tr("未报告"):tr("未确认完整")}
     };
     integrityFacts_->setRowCount(facts.size());for(int i=0;i<facts.size();++i)for(int j=0;j<3;++j){auto *cell=new QTableWidgetItem(facts[i][j]);cell->setData(Qt::AccessibleTextRole,facts[i][j]);cell->setToolTip("<qt>"+facts[i][j].toHtmlEscaped()+"</qt>");integrityFacts_->setItem(i,j,cell);}
-    componentIntegrityReports_.append(ComponentIntegrityReport{r.request_id(),QDateTime::currentMSecsSinceEpoch(),v});if(componentIntegrityReports_.size()>8)componentIntegrityReports_.removeFirst();
+    retainComponentIntegrityReport(job,r,integritySubmittedEpoch_);
     filterIntegrityWorkbench();
 }

@@ -1,7 +1,32 @@
 void MainWindow::openOrdinaryDetachedPreserve(){
-    if(!hasRepo_||active_||!repo_.head_ref().empty()||repo_.head_oid().empty()||repo_.bare()||repo_.shallow()||!repo_.sequence().empty()||repo_.branches_truncated()||repo_.branches_size()>1||(repo_.branches_size()==1&&(repo_.branches(0).name()!="refs/heads/main"||repo_.branches(0).oid()==repo_.head_oid())))return;
+    openOrdinaryDetachedPreserveReview({},0,false);
+}
+void MainWindow::openOrdinaryDetachedPreserveReview(const QString &departureTarget,quint32 uncontained,bool truncated){
+    if(!hasRepo_||active_||!repo_.head_ref().empty()||repo_.head_oid().empty())return;
+    const bool departure=!departureTarget.isEmpty();
+    if(departure&&(!uncontained||uncontained>501||truncated!=(uncontained==501)))return;
+    auto observation=[&](QDialog &dialog){
+        auto *out=label(tr("原分离尖端：%1\n原检出目标：%2\n未归属本地分支提交：%3%4\n只读观察；取消保持原位，不继续原检出请求。")
+            .arg(qs(repo_.head_oid()),departureTarget).arg(truncated?tr("至少 "):QString()).arg(uncontained),"info");
+        out->setObjectName("ordinaryDetachedDepartureObservation");out->setTextFormat(Qt::PlainText);out->setWordWrap(true);out->setParent(&dialog);return out;
+    };
+    bool eligible=false;
+#ifdef Q_OS_LINUX
+    eligible=!repo_.bare()&&!repo_.shallow()&&repo_.sequence().empty()&&!repo_.branches_truncated()&&repo_.branches_size()<=1&&
+        (repo_.branches_size()==0||(repo_.branches(0).name()=="refs/heads/main"&&repo_.branches(0).oid()!=repo_.head_oid()))&&!truncated;
+#endif
+    if(!eligible){
+        if(!departure)return;
+        // GD215 must still protect an observed detached tip when the narrow
+        // existing backup/attach workflow is unsupported. No new authority.
+        QDialog d(this);d.setObjectName("ordinaryDetachedPreserveDialog");d.resize(760,380);d.setWindowTitle(tr("保留分离提交 · GD-215"));
+        auto *l=column(&d,16);l->addWidget(observation(d));
+        l->addWidget(label(tr("当前平台、引用范围或提交数不符合现有受限备份与附接流程；没有执行入口。保持分离状态并另行保留。"),"info"));
+        auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);b->button(QDialogButtonBox::Cancel)->setDefault(true);
+        connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);d.exec();return;
+    }
     const auto tree=repo_.tree_id(),oid=repo_.head_oid(),main=repo_.branches_size()==1?repo_.branches(0).oid():std::string{};const auto gen=generation_;auto current=[&]{return hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==tree&&repo_.head_oid()==oid&&repo_.head_ref().empty();};
-    QDialog d(this);d.resize(1040,550);d.setWindowTitle(tr("保留分离状态的提交 · 创建并附接"));auto *l=column(&d,16);l->addWidget(label(tr("当前分离 HEAD · 保留完整尖端"),"title"));auto *split=new QSplitter(Qt::Horizontal);auto *scope=new QWidget;auto *sl=column(scope,12);sl->addWidget(label(tr("实际分离提交：%1\n已有 main：%2").arg(qs(oid),main.empty()?tr("不存在"):qs(main)),"info"));sl->addWidget(label(tr("实际未归属提交数将在私有对象库核验祖先及历史后显示；不猜测。仅 Linux 可信 Git、无已有 reflog、无临时变基/二分或关联工作树。"),"info"));auto *leave=new QCheckBox(tr("直接离开分离状态（不开放）"));leave->setObjectName("ordinaryDetachedLeaveBlocked");leave->setEnabled(false);sl->addWidget(leave);auto *remote=new QCheckBox(tr("发布到远程（禁止）"));remote->setObjectName("ordinaryDetachedRemoteBlocked");remote->setEnabled(false);sl->addWidget(remote);sl->addWidget(label(tr("附接只在同一完整对象上原子创建新引用与附接 HEAD；没有 checkout 内容变化、索引或对象改写。不继续任何原切换请求。"),"info"));sl->addStretch();split->addWidget(scope);
+    QDialog d(this);d.setObjectName("ordinaryDetachedPreserveDialog");d.resize(1040,550);d.setWindowTitle(tr("保留分离状态的提交 · 创建并附接"));auto *l=column(&d,16);l->addWidget(label(tr("当前分离 HEAD · 保留完整尖端"),"title"));if(departure)l->addWidget(observation(d));auto *split=new QSplitter(Qt::Horizontal);auto *scope=new QWidget;auto *sl=column(scope,12);sl->addWidget(label(tr("实际分离提交：%1\n已有 main：%2").arg(qs(oid),main.empty()?tr("不存在"):qs(main)),"info"));sl->addWidget(label(tr("实际未归属提交数将在私有对象库核验祖先及历史后显示；不猜测。仅 Linux 可信 Git、无已有 reflog、无临时变基/二分或关联工作树。"),"info"));auto *leave=new QCheckBox(tr("直接离开分离状态（不开放）"));leave->setObjectName("ordinaryDetachedLeaveBlocked");leave->setEnabled(false);sl->addWidget(leave);auto *remote=new QCheckBox(tr("发布到远程（禁止）"));remote->setObjectName("ordinaryDetachedRemoteBlocked");remote->setEnabled(false);sl->addWidget(remote);sl->addWidget(label(tr("附接只在同一完整对象上原子创建新引用与附接 HEAD；没有 checkout 内容变化、索引或对象改写。不继续任何原切换请求。"),"info"));sl->addStretch();split->addWidget(scope);
     auto *proof=new QWidget;auto *pl=column(proof,10);pl->addWidget(label(tr("保留分支与恢复证据"),"section"));auto *form=new QFormLayout;auto *name=new QLineEdit;name->setObjectName("ordinaryDetachedName");name->setPlaceholderText(tr("新的本地叶名称"));form->addRow(tr("新分支"),name);
     auto fileRow=[&](const QString &title,const char *object,bool output){auto *w=new QWidget;auto *row=new QHBoxLayout(w);row->setContentsMargins(0,0,0,0);auto *path=new QLineEdit;path->setReadOnly(true);path->setObjectName(object);auto *pick=new QPushButton(output?tr("选择新文件"):tr("选择已有 GDA"));row->addWidget(path,1);row->addWidget(pick);form->addRow(title,w);connect(pick,&QPushButton::clicked,&d,[&,path,output]{auto f=output?QFileDialog::getSaveFileName(&d,tr("新完整分离备份（绝不覆盖）"),QStringLiteral("detached-restore.gda"),tr("GitDock 备份 (*.gda)"),nullptr,QFileDialog::DontConfirmOverwrite):QFileDialog::getOpenFileName(&d,tr("选择已有分离状态 GDA"),{},tr("GitDock 备份 (*.gda)"));if(!f.isEmpty()){if(output&&(QFileInfo(f).exists()||QFileInfo(f).isSymLink())){QMessageBox::warning(&d,tr("目标已占用"),tr("不会覆盖。"));return;}path->setText(f);}});return path;};
     auto *seed=fileRow(tr("已核验分离种子 GDA"),"ordinaryDetachedSeed",false);auto *manifest=new QLineEdit;manifest->setObjectName("ordinaryDetachedManifest");form->addRow(tr("种子清单 SHA-256"),manifest);auto *sha=new QLineEdit;sha->setObjectName("ordinaryDetachedArchive");form->addRow(tr("种子归档 SHA-256"),sha);auto *dest=fileRow(tr("新完整分离 GDA"),"ordinaryDetachedDestination",true);pl->addLayout(form);pl->addWidget(label(tr("备份实际包含分离尖端与所有受限现存引用。独立恢复后选择空 0700 私有目录，再进行单独原子附接确认。"),"info"));pl->addStretch();split->addWidget(proof);split->setSizes({420,600});split->setStretchFactor(1,1);l->addWidget(split,1);

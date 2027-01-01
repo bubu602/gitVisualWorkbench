@@ -261,6 +261,7 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
     if(find(q.request_id())){
         switch(q.action_case()){
         case R::kPatchInput:{const auto &v=q.patch_input();if(v.mode()==gitdock::v1::PATCH_MAIL_PARSE){const auto raw=QCryptographicHash::hash(QByteArray::fromStdString(v.input()),QCryptographicHash::Sha256).toHex().toStdString();sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+raw));}break;}
+        case R::kMaintenanceIntegrity:sameTipQueryDigest_.insert(q.request_id(),scope(q.maintenance_integrity().SerializeAsString()));break;
         case R::kMaintenancePack:{const auto &v=q.maintenance_pack();if(validBornOid(v.pack_id()))sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.pack_id()));break;}
         case R::kMaintenanceIndex:{const auto &v=q.maintenance_index();if(validBornOid(v.pack_id()))sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.pack_id()));break;}
         case R::kStoragePack:sameTipQueryDigest_.insert(q.request_id(),scope(q.storage_pack().SerializeAsString()));break;
@@ -466,6 +467,25 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                 const auto &v=q.storage_static_info();
                 if(sameTree(v.tree_id())&&v.verified()&&v.independent_ref_catalog_verified()&&v.source_snapshot_rechecked()&&v.peeled_refs()<=v.direct_refs()&&
                    digest(QString::fromStdString(v.info_refs_sha256()))&&digest(QString::fromStdString(v.info_packs_sha256())))r->state=Completed;
+            }break;
+        case R::kMaintenanceIntegrity:
+            if(q.has_maintenance_integrity()&&!sameTipDigest.isEmpty()){
+                using namespace gitdock::v1;const auto &v=q.maintenance_integrity();MaintenanceIntegrityQuery selected;
+                selected.set_tree_id(v.tree_id());selected.set_reachability(v.reachability());selected.set_ignore_reflogs(v.ignore_reflogs());
+                bool valid=sameTree(v.tree_id())&&scope(selected.SerializeAsString())==sameTipDigest&&v.root_count()<=4096&&v.rows_size()<=4000&&v.ByteSizeLong()<=2*1024*1024;
+                QSet<QString> seen;size_t width=0;bool problem=false;
+                for(const auto &row:v.rows()){
+                    const int k=row.kind();const bool object=k==MAINTENANCE_INTEGRITY_KIND_DANGLING||k==MAINTENANCE_INTEGRITY_KIND_UNREACHABLE||k==MAINTENANCE_INTEGRITY_KIND_MISSING;
+                    const bool typed=row.object_type()=="commit"||row.object_type()=="tree"||row.object_type()=="blob"||row.object_type()=="tag";
+                    const bool oid=validBornOid(row.oid())&&row.oid().find_first_not_of('0')!=std::string::npos;
+                    if(oid){if(width&&width!=row.oid().size())valid=false;width=row.oid().size();}
+                    const auto key=QString::number(k)+"|"+QString::fromStdString(row.oid())+"|"+QString::fromStdString(row.object_type());
+                    valid&=k>=MAINTENANCE_INTEGRITY_KIND_DANGLING&&k<=MAINTENANCE_INTEGRITY_KIND_OTHER&&!seen.contains(key)&&(object?(typed&&oid):(row.object_type().empty()&&(row.oid().empty()||oid)))&&
+                        (v.reachability()||(k!=MAINTENANCE_INTEGRITY_KIND_DANGLING&&k!=MAINTENANCE_INTEGRITY_KIND_UNREACHABLE));
+                    problem|=k>=MAINTENANCE_INTEGRITY_KIND_MISSING;seen.insert(key);
+                }
+                // Completed means a typed bounded query receipt, not health.
+                if(valid&&!(v.complete()&&problem)&&!(!v.complete()&&v.rows_size()==0))r->state=Completed;
             }break;
         case R::kMaintenanceRepackPreview:
             if(q.has_maintenance_repack_preview()){
@@ -1045,6 +1065,7 @@ QString TaskAudit::actionName(int n){
         case R::kOrdinaryTwoLayer:return tr("所选文件两层原始差异复核");
         case R::kMergeConflict:return tr("三方历史对象只读复核（非业务任务）");case R::kBinaryConflict:return tr("真实冲突整份版本私有复核");case R::kTextConflict:return tr("真实文本冲突私有复核");
         case R::kMaintenancePack:return tr("选定对象包联合只读校验");case R::kMaintenanceIndex:return tr("选定包索引只读校验");case R::kMaintenanceRedundant:return tr("旧组件能力探测（非业务任务）");case R::kMaintenanceTask:return tr("维护任务独立副本模拟");case R::kMaintenanceGcPlan:return tr("垃圾回收只读预检");
+        case R::kMaintenanceIntegrity:return tr("仓库完整性限定范围只读校验");
         case R::kMaintenanceSpace:return tr("对象空间只读统计");case R::kMaintenanceExpiry:return tr("不可达对象候选预演");case R::kMaintenanceRepackPreview:return tr("独立副本重新打包模拟");
         case R::kMaintenanceDiagnosticArchive:return tr("统计诊断包内容准备（非文件输出）");case R::kMaintenanceIssueDraft:return tr("本地问题草稿内容准备（非文件输出）");
         case R::kMaintenanceRegistration:return tr("本仓库注册配置只读复核");case R::kOrdinaryBatchStatus:return tr("所选仓库原始状态独立核验");

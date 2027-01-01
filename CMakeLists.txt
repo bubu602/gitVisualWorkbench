@@ -296,11 +296,19 @@ if(BUILD_TESTING)
         set(workspace_flow_shard_count 24)
     endif()
     math(EXPR workspace_flow_last_shard "${workspace_flow_shard_count} - 1")
+    # GD041 is registered only on Linux and requires the build-pinned
+    # native Git/core boundary. Its actual dual-format rows run in the
+    # separate pinned source lane, never in unpinned ordinary shards.
+    set(workspace_flow_gd041_exclusion)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(workspace_flow_gd041_exclusion "-DEXCLUDE_GD041=ON")
+    endif()
     foreach(shard RANGE 0 ${workspace_flow_last_shard})
         add_test(NAME workspace_flow_${shard} COMMAND "${CMAKE_COMMAND}"
             "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
             "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_${shard}.txt"
-            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON" "-DEXCLUDE_GD009=ON" "-DEXCLUDE_GD017=ON"
+            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON" "-DEXCLUDE_GD009=ON" "-DEXCLUDE_GD017=ON" "-DREQUIRE_RETAINED_DISCOVERY=ON" "-DEXCLUDE_GD153=ON"
+            ${workspace_flow_gd041_exclusion}
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
         set_tests_properties(workspace_flow_${shard} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
@@ -360,6 +368,28 @@ if(BUILD_TESTING)
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunCredentialSettings.cmake")
             set_tests_properties(workspace_flow_credential_${case}_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
         endforeach()
+    endforeach()
+    # GD189's genuine two historical reports/selection/audit fixture is a
+    # distinct dedicated Qt row per object format. Excluding only this new
+    # slot from modulo accounting preserves the exact current ordinary groups
+    # and the separate existing GD013 catalog rows; no fixture is omitted.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_retained_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_retained_${format}.txt"
+            "-DDEDICATED_RETAINED_FORMAT=${format}" "-DREQUIRE_TEST_LOG=ON"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
+        set_tests_properties(workspace_flow_retained_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD153 is a new actual dual-format Quilt lifecycle fixture. Its
+    # isolated 160s child and 180s CTest preserve all prior modulo ordinals.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd153_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd153_${format}.txt"
+            "-DGD153_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd153.cmake")
+        set_tests_properties(workspace_flow_gd153_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
     set_tests_properties(history_model workspace task_audit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 

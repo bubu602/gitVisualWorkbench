@@ -1541,6 +1541,11 @@ message SwitchRisk {
   bool other_worktree_uses_branch = 3;
   bool leaving_detached_head = 4;
   bool staged_path_prefix_overlap = 5;
+  // Bounded local direct branch ancestry only; no remote reachability or
+  // write permission. False means not verified (including not applicable).
+  bool detached_branch_reachability_verified = 6;
+  uint32 detached_uncontained_count = 7; // 0 means contained only when verified
+  bool detached_count_truncated = 8; // true only for >=501
 }
 
 message TrackingDraftQuery { string tree_id = 1; string local_oid = 2; string remote_ref = 3; }

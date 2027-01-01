@@ -160,49 +160,128 @@ void MainWindow::showMigrationTargetReview(const gitdock::v1::MigrationTargetRev
     if(same){Request request;auto *v=request.mutable_migration_target_review();*v=q;v->set_expected_observation_id(review.observation_id());queue({Kind::MigrationTargetReview,std::move(request)});}
     else prepareMigrationBridge();
 }
-void MainWindow::prepareMigrationQuilt(){
-    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();
-    QDialog dialog(this);dialog.setWindowTitle(tr("Quilt 补丁队列预检"));auto *l=column(&dialog);
-    auto *base=new QLineEdit(detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_);base->setObjectName("migrationQuiltBase");l->addWidget(label(tr("基准完整提交")));l->addWidget(base);
-    auto *dir=new QLineEdit;dir->setObjectName("migrationQuiltDir");l->addWidget(label(tr("明确选择补丁目录")));l->addWidget(dir);
-    auto *browse=button(tr("选择目录…"));l->addWidget(browse);connect(browse,&QPushButton::clicked,&dialog,[&]{auto s=QFileDialog::getExistingDirectory(&dialog,tr("选择可信 Quilt 补丁目录"));if(!s.isEmpty())dir->setText(s);});
-    auto *series=new QLineEdit("series");series->setObjectName("migrationQuiltSeries");l->addWidget(label(tr("相对顺序文件")));l->addWidget(series);
-    auto *skip=new QCheckBox(tr("跳过真正的空补丁"));skip->setObjectName("migrationQuiltSkip");l->addWidget(skip);
-    l->addWidget(label(tr("仅有限安全相对路径与 -p1 顺序；实际 Git 在独立暂存索引逐项预检，不运行 quiltimport 脚本或创建提交。")));
-    auto *run=button(tr("预检补丁队列"));run->setObjectName("migrationQuiltRun");l->addWidget(run);connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
-    auto *cancel=button(tr("取消"));l->addWidget(cancel);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=tree)return;
-    const auto selected=canonicalMaintenanceDirectory(dir->text());const int len=repo_.object_format()=="sha256"?64:40;
-    if(selected.isEmpty()||!safeQuiltName(series->text())||!fullStorageOid(base->text(),len)){setStatus(tr("基准提交、补丁目录或 series 文件名无效"));return;}
-    auto readInside=[&](const QString &name,qsizetype limit)->std::optional<QByteArray>{
-        if(!safeQuiltName(name))return std::nullopt;const auto path=QDir(selected).filePath(name);
-        const auto canonical=QFileInfo(path).canonicalFilePath();if(!withinMaintenancePath(canonical,selected)||canonical==selected)return std::nullopt;
-        return chosenMigrationFile(path,limit);
+// GD153-C: bind the receipt to the exact selected input bytes and
+// identities. Only the explicitly selected ordinary files are read. A
+// changed/missing/aliased input retires the old private result; no import.
+std::optional<std::pair<MainWindow::MigrationQuiltSelection,gitdock::v1::MigrationQuiltQuery>> MainWindow::readMigrationQuiltSelection(const QString &directory,const QString &series,const QString &base,bool skip,QString &problem) const{
+    if(!hasRepo_){problem=tr("仓库上下文已失效");return {};}
+    const auto root=PatchSelectedInput::readDirectory(directory);const int len=repo_.object_format()=="sha256"?64:40;
+    if(!root||!safeQuiltName(series)||!fullStorageOid(base,len)){problem=tr("基准提交、补丁目录或 series 文件名无效；仅支持可核验的原始本机目录");return {};}
+    const auto selected=root->canonical;
+    MigrationQuiltSelection selection;selection.directory=selected;selection.directoryIdentity=root->identity;selection.series=series;selection.repository=repo_.repo_id();selection.head=repo_.head_oid();
+    auto readInside=[&](const QString &name,qsizetype limit,bool allowEmpty)->std::optional<QByteArray>{
+        if(!safeQuiltName(name))return {};
+        const auto path=QDir::cleanPath(QDir(selected).filePath(name));
+        const auto canonical=QFileInfo(path).canonicalFilePath();
+        // Refuse alias components, not merely an escaping final path.
+        if(canonical!=path||!withinMaintenancePath(canonical,selected)||canonical==selected)return {};
+        auto observed=PatchSelectedInput::read(path,canonical,{limit,allowEmpty,selection.directory,selection.directoryIdentity});
+        if(!observed||observed->canonical!=canonical||observed->identity.isEmpty())return {};
+        selection.canonicalFiles<<canonical;selection.identities<<observed->identity;
+        return std::move(observed->bytes);
     };
-    auto order=readInside(series->text(),16*1024);if(!order){setStatus(tr("无法安全读取顺序文件（路径越界或不可读）"));return;}
-    gitdock::v1::Request q;auto *v=q.mutable_migration_quilt();v->set_tree_id(tree);v->set_base_oid(utf8(base->text()));v->set_skip_empty(skip->isChecked());v->set_series(order->constData(),size_t(order->size()));
-    QSet<QString> seen;qsizetype bytes=0;int line=0;
+    auto order=readInside(series,16*1024,false);if(!order||QString::fromUtf8(*order).toUtf8()!=*order){problem=tr("无法安全读取顺序文件（路径越界、不可读或编码无效）");return {};}
+    gitdock::v1::MigrationQuiltQuery query;query.set_tree_id(repo_.tree_id());query.set_base_oid(utf8(base));query.set_skip_empty(skip);query.set_series(order->constData(),size_t(order->size()));
+    QSet<QString> seen;qsizetype bytes=0;quint32 line=0;
     for(const auto &raw:QString::fromUtf8(*order).split('\n')){
         ++line;const auto entry=raw.trimmed();if(entry.isEmpty()||entry.startsWith('#'))continue;
         const auto fields=entry.split(QRegularExpression("\\s+"),Qt::SkipEmptyParts);
-        if(fields.isEmpty()||fields.size()>2||(fields.size()==2&&fields[1]!="-p1")||!safeQuiltName(fields[0])||seen.contains(fields[0])||seen.size()>=32){setStatus(tr("series 第 %1 行路径、选项或重复项不安全；停止队列").arg(line));return;}
-        auto patch=readInside(fields[0],128*1024);if(!patch||(bytes+=patch->size())>512*1024){setStatus(tr("series 第 %1 行缺失、越界或超限；停止队列").arg(line));return;}
-        seen.insert(fields[0]);auto *item=v->add_patches();item->set_name(utf8(fields[0]));item->set_data(patch->constData(),size_t(patch->size()));
+        if(fields.isEmpty()||fields.size()>2||(fields.size()==2&&fields[1]!="-p1")||!safeQuiltName(fields[0])||seen.contains(fields[0])||seen.size()>=32){problem=tr("series 第 %1 行路径、选项或重复项不安全；停止队列").arg(line);return {};}
+        // A true zero-byte patch remains an observed ordinary file, not a
+        // missing item; the existing native skip_empty policy decides it.
+        auto patch=readInside(fields[0],128*1024,true);if(!patch||(bytes+=patch->size())>512*1024){problem=tr("series 第 %1 行缺失、越界或超限；停止队列").arg(line);return {};}
+        seen.insert(fields[0]);selection.lines<<line;auto *item=query.add_patches();item->set_name(utf8(fields[0]));item->set_data(patch->constData(),size_t(patch->size()));
     }
-    if(seen.isEmpty()){setStatus(tr("补丁顺序为空"));return;}
-    leavePreview();pages_->setCurrentWidget(historyPage_);queue({Kind::MigrationQuilt,std::move(q)});
+    if(seen.isEmpty()){problem=tr("补丁顺序为空");return {};}
+    const auto finalRoot=PatchSelectedInput::readDirectory(selected);
+    if(!finalRoot||finalRoot->canonical!=selected||finalRoot->identity!=selection.directoryIdentity){problem=tr("补丁目录身份已变化；未启动预检");return {};}
+    return std::make_pair(std::move(selection),std::move(query));
 }
-void MainWindow::showMigrationQuilt(const gitdock::v1::MigrationQuilt &quilt){
-    QDialog dialog(this);dialog.setWindowTitle(tr("Quilt 补丁队列预检结果"));dialog.resize(860,480);auto *l=column(&dialog);
-    auto *status=label(quilt.complete()?tr("独立暂存索引逐项预检完成；未创建提交。"):tr("第 %1 行未通过，后续补丁未执行。").arg(quilt.failed_line()));status->setObjectName("migrationQuiltStatus");l->addWidget(status);
-    auto *rows=new QTableWidget(quilt.rows_size(),4);rows->setObjectName("migrationQuiltRows");l->addWidget(rows);
+bool MainWindow::migrationQuiltInputsCurrent(const MigrationQuiltSelection &selection,const gitdock::v1::MigrationQuiltQuery &query) const{
+    if(!hasRepo_||repo_.tree_id()!=query.tree_id()||repo_.repo_id()!=selection.repository||repo_.head_oid()!=selection.head||
+        selection.directoryIdentity.isEmpty()||selection.canonicalFiles.size()!=query.patches_size()+1||
+        selection.identities.size()!=selection.canonicalFiles.size()||selection.lines.size()!=query.patches_size())return false;
+    const auto rootCurrent=[&]{const auto root=PatchSelectedInput::readDirectory(selection.directory);return root&&root->canonical==selection.directory&&root->identity==selection.directoryIdentity;};
+    if(!rootCurrent())return false;
+    // Never follow a newly introduced series entry during recheck. Only
+    // the exact originally authorized file names and byte payloads may be
+    // re-observed. A changed series immediately requires fresh consent.
+    const auto same=[&](const QString &name,int index,const std::string &bytes,qsizetype limit,bool allowEmpty){
+        if(!safeQuiltName(name))return false;const auto path=QDir::cleanPath(QDir(selection.directory).filePath(name));
+        if(path!=selection.canonicalFiles.at(index)||QFileInfo(path).canonicalFilePath()!=path)return false;
+        const auto observed=PatchSelectedInput::read(path,path,{limit,allowEmpty,selection.directory,selection.directoryIdentity});
+        return observed&&observed->identity==selection.identities.at(index)&&observed->bytes==QByteArray::fromStdString(bytes);
+    };
+    if(!same(selection.series,0,query.series(),16*1024,false))return false;
+    for(int i=0;i<query.patches_size();++i)if(!same(qs(query.patches(i).name()),i+1,query.patches(i).data(),128*1024,true))return false;
+    return rootCurrent();
+}
+void MainWindow::prepareMigrationQuilt(){
+    prepareMigrationQuiltForm({},QStringLiteral("series"),detailOid_.isEmpty()?qs(repo_.head_oid()):detailOid_,false);
+}
+void MainWindow::prepareMigrationQuiltForm(const QString &directory,const QString &seriesName,const QString &baseOid,bool skipEmpty){
+    if(!hasRepo_||active_||pending_)return;const auto tree=repo_.tree_id(),repository=repo_.repo_id(),head=repo_.head_oid();const auto gen=generation_;
+    QDialog dialog(this);dialog.setWindowTitle(tr("Quilt 补丁队列预检"));auto *l=column(&dialog);
+    auto *base=new QLineEdit(baseOid);base->setObjectName("migrationQuiltBase");l->addWidget(label(tr("基准完整提交")));l->addWidget(base);
+    auto *dir=new QLineEdit(directory);dir->setObjectName("migrationQuiltDir");l->addWidget(label(tr("明确选择补丁目录")));l->addWidget(dir);
+    auto *browse=button(tr("选择目录…"));l->addWidget(browse);connect(browse,&QPushButton::clicked,&dialog,[&]{auto s=QFileDialog::getExistingDirectory(&dialog,tr("选择可信 Quilt 补丁目录"));if(!s.isEmpty())dir->setText(s);});
+    auto *series=new QLineEdit(seriesName);series->setObjectName("migrationQuiltSeries");l->addWidget(label(tr("相对顺序文件")));l->addWidget(series);
+    auto *skip=new QCheckBox(tr("跳过真正的空补丁"));skip->setObjectName("migrationQuiltSkip");skip->setChecked(skipEmpty);l->addWidget(skip);
+    l->addWidget(label(tr("仅有限安全相对路径与 -p1 顺序；实际 Git 在独立暂存索引逐项预检，不运行 quiltimport 脚本或创建提交。")));
+    auto *run=button(tr("预检补丁队列"));run->setObjectName("migrationQuiltRun");l->addWidget(run);connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
+    auto *cancel=button(tr("取消"));l->addWidget(cancel);connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
+    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||pending_||generation_!=gen||repo_.tree_id()!=tree||repo_.repo_id()!=repository||repo_.head_oid()!=head)return;
+    QString problem;auto inputs=readMigrationQuiltSelection(dir->text(),series->text(),base->text(),skip->isChecked(),problem);
+    if(!inputs){setStatus(problem);return;}
+    // Check the entire selection twice before queuing. No retained path is
+    // transmitted to the core and no source patch is ever applied in place.
+    if(!migrationQuiltInputsCurrent(inputs->first,inputs->second)){setStatus(tr("补丁队列输入已变化；未启动预检，请重新选择。"));return;}
+    gitdock::v1::Request request;*request.mutable_migration_quilt()=std::move(inputs->second);
+    Job job{Kind::MigrationQuilt,std::move(request)};job.migrationQuiltSelection=std::move(inputs->first);
+    leavePreview();pages_->setCurrentWidget(historyPage_);queue(std::move(job));
+}
+void MainWindow::showMigrationQuilt(const gitdock::v1::MigrationQuilt &quilt,const Job &origin){
+    if(!origin.migrationQuiltSelection||!origin.request.has_migration_quilt()){setStatus(tr("未核验原补丁队列；需要重新预检。"));return;}
+    const auto &selection=*origin.migrationQuiltSelection;const auto &query=origin.request.migration_quilt();
+    const int len=repo_.object_format()=="sha256"?64:40;
+    bool shape=quilt.tree_id()==query.tree_id()&&quilt.base_oid()==query.base_oid()&&quilt.skip_empty()==query.skip_empty()&&
+        quilt.rows_size()==query.patches_size()&&quilt.rows_size()==selection.lines.size()&&selection.identities.size()==quilt.rows_size()+1&&
+        selection.canonicalFiles.size()==selection.identities.size()&&!selection.directoryIdentity.isEmpty()&&quilt.complete()==(quilt.failed_line()==0)&&
+        (quilt.complete()?fullStorageOid(qs(quilt.private_tree_oid()),len):quilt.private_tree_oid().empty());
+    bool failureSeen=false;
+    for(int i=0;shape&&i<quilt.rows_size();++i){
+        const auto &row=quilt.rows(i);const bool failed=row.line()==quilt.failed_line();
+        shape=row.line()==selection.lines.at(i)&&row.name()==query.patches(i).name()&&!(row.checked()&&row.skipped())&&(!row.skipped()||query.skip_empty());
+        if(failed){shape=shape&&!failureSeen&&!row.checked()&&!row.skipped();failureSeen=true;}
+        else if(failureSeen)shape=shape&&!row.checked()&&!row.skipped();
+        else shape=shape&&(row.checked()||row.skipped());
+    }
+    if(!shape||failureSeen!=!quilt.complete()){setStatus(tr("补丁队列预检响应与原输入不一致；请重新预检。"));return;}
+    const auto sameScope=[&]{return hasRepo_&&!active_&&!pending_&&generation_==origin.request.generation()&&pages_->currentWidget()==historyPage_&&
+        repo_.tree_id()==query.tree_id()&&repo_.repo_id()==selection.repository&&repo_.head_oid()==selection.head;};
+    const auto currentInputs=[&]{return sameScope()&&migrationQuiltInputsCurrent(selection,query);};
+    QDialog dialog(this);dialog.setWindowTitle(tr("Quilt 补丁队列预检结果"));dialog.setObjectName("migrationQuiltReceipt");dialog.resize(860,480);auto *l=column(&dialog);
+    auto *status=label();status->setObjectName("migrationQuiltStatus");l->addWidget(status);
+    auto *rows=new QTableWidget(0,4);rows->setObjectName("migrationQuiltRows");l->addWidget(rows);
     rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("顺序文件行"),tr("补丁 / 主题"),tr("作者"),tr("状态")});rows->horizontalHeader()->setStretchLastSection(true);
-    for(int i=0;i<quilt.rows_size();++i){const auto &row=quilt.rows(i);const QStringList cols={QString::number(row.line()),qs(row.name())+" / "+(row.subject_present()?qs(row.subject()):tr("未提供主题")),row.author_present()?tr("存在（未展示身份）"):tr("缺失"),row.skipped()?tr("跳过空项"):row.checked()?tr("私有预检通过"):tr("未通过/未执行")};
-        for(int j=0;j<cols.size();++j)rows->setItem(i,j,new QTableWidgetItem(cols[j]));}
-    if(quilt.complete())l->addWidget(label(tr("私有树读回：%1").arg(qs(quilt.private_tree_oid()))));
-    auto *again=button(tr("重新选择队列"));l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,&QDialog::accept);
+    auto *tree=label();tree->setObjectName("migrationQuiltPrivateTree");l->addWidget(tree);
+    auto *recheck=button(tr("复核原输入（只读）"));recheck->setObjectName("migrationQuiltRecheck");l->addWidget(recheck);
+    auto *again=button(tr("重新选择队列"));again->setObjectName("migrationQuiltAgain");l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==quilt.tree_id())prepareMigrationQuilt();
+    bool retired=false;
+    const auto retire=[&]{retired=true;rows->setRowCount(0);tree->clear();tree->hide();recheck->setEnabled(false);
+        status->setText(tr("旧预检已失效；原队列文件、版本或身份无法再次核对。重新选择当前输入，禁止使用旧计划；未执行导入。"));};
+    const auto explain=[&]{status->setText(quilt.complete()?tr("独立暂存索引逐项预检完成；原输入在本次读取时一致，其后未知。未创建提交。"):
+        tr("第 %1 行未通过，后续补丁未执行；原输入在本次读取时一致，其后未知。").arg(quilt.failed_line()));};
+    if(!currentInputs())retire();
+    else{
+        explain();rows->setRowCount(quilt.rows_size());
+        for(int i=0;i<quilt.rows_size();++i){const auto &row=quilt.rows(i);const QStringList cols={QString::number(row.line()),qs(row.name())+" / "+(row.subject_present()?qs(row.subject()):tr("未提供主题")),row.author_present()?tr("存在（未展示身份）"):tr("缺失"),row.skipped()?tr("跳过空项"):row.checked()?tr("私有预检通过"):tr("未通过/未执行")};
+            for(int j=0;j<cols.size();++j)rows->setItem(i,j,new QTableWidgetItem(cols[j]));}
+        if(quilt.complete())tree->setText(tr("私有树读回：%1").arg(qs(quilt.private_tree_oid())));else tree->hide();
+    }
+    connect(recheck,&QPushButton::clicked,&dialog,[&]{if(retired)return;if(!currentInputs())retire();else explain();});
+    if(dialog.exec()==QDialog::Accepted&&sameScope())prepareMigrationQuiltForm(selection.directory,selection.series,qs(query.base_oid()),query.skip_empty());
 }
 void MainWindow::prepareMigrationCvs(){
     if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();

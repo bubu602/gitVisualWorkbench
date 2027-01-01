@@ -7,6 +7,8 @@ pub(super) struct DraftConfig {
     observed:LocalConfigObservation,
     pub(super) signing_hint:bool,
     pub(super) files_backend:bool,
+    // Conservative direct marker presence; only detached ancestry opts in.
+    pub(super) partial_clone_markers:bool,
     // Optional strict observation; old draft callers keep their prior
     // behavior. Prefix lookup requires an exact current format match.
     pub(super) object_format:Option<&'static str>,
@@ -31,7 +33,7 @@ impl Git {
         command.env("GIT_DIR",scratch.path());
         let (code,records)=self.run_child(command,Some(bytes.to_vec()),cancel.clone(),Duration::from_secs(15),true,None,64*1024).await?;
         if code!=Some(0){return Err(unsupported());}
-        let mut hint=false;let mut files_backend=true;
+        let mut hint=false;let mut files_backend=true;let mut partial_clone_markers=false;
         let(mut version_seen,mut format_seen,mut format_valid)=(false,false,true);
         let mut version=None;let mut format=Some("sha1");
         for record in records.strip_suffix(b"\0").ok_or_else(unsupported)?.split(|b|*b==0){
@@ -40,6 +42,7 @@ impl Git {
                 matches!(key.as_slice(),b"extensions.worktreeconfig"|b"core.worktree"){
                 return Err(failure(ErrorCode::Unsupported,"草稿不读取外部配置、工作树专属配置或重定向工作树"));
             }
+            partial_clone_markers|=key==b"extensions.partialclone"||key.starts_with(b"remote.")&&(key.ends_with(b".promisor")||key.ends_with(b".partialclonefilter"));
             if key==b"extensions.refstorage" {files_backend &= record.splitn(2,|b|*b==b'\n').nth(1)==Some(b"files".as_slice());}
             if key==b"core.repositoryformatversion"{
                 if version_seen{format_valid=false;}version_seen=true;
@@ -58,7 +61,7 @@ impl Git {
             (Some(1),Some("sha256"),true)=>Some("sha256"),
             _=>None,
         }};
-        Ok(DraftConfig{observed,signing_hint:hint,files_backend,object_format})
+        Ok(DraftConfig{observed,signing_hint:hint,files_backend,partial_clone_markers,object_format})
     }
     // A raw tree delta's mode does not prove referenced object type. Require
     // actual blob type for regular/symlink data; gitlinks remain foreign OIDs.

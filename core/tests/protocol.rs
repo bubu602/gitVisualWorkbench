@@ -1848,6 +1848,71 @@ fn switch_risk_pinned_detached_and_branch_with_staged_prefix_and_occupancy(){
 }
 
 #[test]
+fn switch_risk_gd038_detached_branch_containment_both_formats(){
+    use gitdock_core::pb::SwitchRiskQuery;
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let dir=d.path();let cache=TempDir::new().unwrap();
+        std::fs::write(dir.join("focus"),b"base").unwrap();git(dir,&["add","."]);git(dir,&["commit","-qm","base"]);
+        let base=oid(dir);git(dir,&["checkout","--detach",&base]);git(dir,&["commit","--allow-empty","-qm","detached one"]);
+        git(dir,&["commit","--allow-empty","-qm","detached two"]);let tip=oid(dir);
+        std::fs::write(dir.join("focus"),b"staged").unwrap();git(dir,&["add","focus"]);std::fs::write(dir.join("focus"),b"dirty").unwrap();
+        let mut c=Client::in_temp(cache.path());c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open detached")};
+        let query=||Action::SwitchRisk(SwitchRiskQuery{tree_id:repo.tree_id.clone(),head_oid:tip.clone(),target_oid:base.clone(),local_branch:"main".into()});
+        let before=snapshot(dir);
+        let Reply::SwitchRisk(r)=c.call(query())else{panic!("uncontained")};
+        assert!(r.leaving_detached_head&&r.detached_branch_reachability_verified&&!r.detached_count_truncated);
+        assert_eq!(r.detached_uncontained_count,2);assert_unchanged(&before,dir);
+        // Real canonical packed refs preserve the same uncontained result.
+        git(dir,&["pack-refs","--all"]);let before=snapshot(dir);
+        let Reply::SwitchRisk(r)=c.call(query())else{panic!("packed uncontained")};
+        assert!(r.detached_branch_reachability_verified&&!r.detached_count_truncated);
+        assert_eq!(r.detached_uncontained_count,2);assert_unchanged(&before,dir);
+        // A later actual direct local branch contains the tip; fresh query
+        // must not keep the older uncontained result even with same HEAD.
+        git(dir,&["branch","kept",&tip]);let before=snapshot(dir);
+        let Reply::SwitchRisk(r)=c.call(query())else{panic!("contained")};
+        assert!(r.leaving_detached_head&&r.detached_branch_reachability_verified&&!r.detached_count_truncated);
+        assert_eq!(r.detached_uncontained_count,0);assert_unchanged(&before,dir);
+        git(dir,&["pack-refs","--all"]);let before=snapshot(dir);
+        let Reply::SwitchRisk(r)=c.call(query())else{panic!("packed contained")};
+        assert!(r.detached_branch_reachability_verified&&!r.detached_count_truncated);
+        assert_eq!(r.detached_uncontained_count,0);assert_unchanged(&before,dir);
+        let refuse=|c:&mut Client|{
+            let before=snapshot(dir);
+            match c.call(query()){
+                Reply::SwitchRisk(v)=>assert!(!v.detached_branch_reachability_verified&&v.detached_uncontained_count==0&&!v.detached_count_truncated),
+                Reply::Failure(_)=>(), // safe native rejection of malformed refs
+                _=>panic!("uncertain branch observation"),
+            }
+            assert_unchanged(&before,dir);
+        };
+        let packed=dir.join(".git/packed-refs");let canonical=std::fs::read(&packed).unwrap();
+        assert!(canonical.ends_with(b"\n"));std::fs::write(&packed,&canonical[..canonical.len()-1]).unwrap();
+        refuse(&mut c);std::fs::write(&packed,&canonical).unwrap();
+        git(dir,&["branch","loose",&tip]);let loose=dir.join(".git/refs/heads/loose");
+        std::fs::write(&loose,tip.as_bytes()).unwrap();refuse(&mut c);
+        std::fs::write(&loose,format!("{tip}\n")).unwrap();git(dir,&["branch","-D","loose"]);
+        std::fs::create_dir_all(dir.join(".git/refs/heads")).unwrap();
+        let lock=dir.join(".git/refs/heads/fixture.LOCK");
+        std::fs::write(&lock,format!("{tip}\n")).unwrap();refuse(&mut c);std::fs::remove_file(&lock).unwrap();
+        #[cfg(target_os="linux")]{
+            let collision=dir.join(".git/refs/heads/KEPT");std::fs::write(&collision,format!("{tip}\n")).unwrap();
+            refuse(&mut c);std::fs::remove_file(&collision).unwrap();
+        }
+        git(dir,&["config","remote.origin.promisor","true"]);refuse(&mut c);git(dir,&["config","--unset","remote.origin.promisor"]);
+        let marker=dir.join(".git/objects/pack/fixture.promisor");std::fs::write(&marker,b"").unwrap();
+        refuse(&mut c);std::fs::remove_file(&marker).unwrap();
+        // A symbolic local alias is unsupported for this proof; no guessed
+        // zero or nonzero count. No source data changes during observation.
+        git(dir,&["symbolic-ref","refs/heads/alias","refs/heads/kept"]);let before=snapshot(dir);
+        let Reply::SwitchRisk(r)=c.call(query())else{panic!("unknown alias")};
+        assert!(r.leaving_detached_head&&!r.detached_branch_reachability_verified&&!r.detached_count_truncated);
+        assert_eq!(r.detached_uncontained_count,0);assert_unchanged(&before,dir);
+        c.close_cleanly();
+    }
+}
+
+#[test]
 fn config_overview_does_not_discover_source_includes_and_refuses_unsafe_config(){
     use gitdock_core::pb::LocalConfigQuery;
     for format in ["sha1","sha256"]{

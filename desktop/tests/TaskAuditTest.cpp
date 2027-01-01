@@ -59,6 +59,32 @@ private slots:
         }
         QVERIFY(audit.setRetention(false));
     }
+    void integrityReportAuditRequiresExactScopeAndTypedBoundedRows(){
+        // Synthetic malformed wire shapes exercise the audit gate only;
+        // WorkspaceFlowTest separately observes actual native reports.
+        QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
+        using namespace gitdock::v1;TaskAudit audit;
+        const std::string tree="fixture/private-integrity/tree",repo="fixture/private-integrity";
+        Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);
+        Response opened;opened.set_request_id(1);opened.set_generation(1);opened.mutable_repository()->set_repo_id(repo);opened.mutable_repository()->set_tree_id(tree);audit.responded(opened);
+        Request request;auto *q=request.mutable_maintenance_integrity();q->set_tree_id(tree);q->set_reachability(true);q->set_ignore_reflogs(true);
+        quint64 id=1;auto send=[&](const MaintenanceIntegrity &v){
+            request.set_request_id(++id);request.set_generation(id);audit.submitted(request);Response r;r.set_request_id(id);r.set_generation(id);*r.mutable_maintenance_integrity()=v;audit.responded(r);
+            for(const auto &row:audit.records())if(row.request==id)return row.state;return int(-1);
+        };
+        for(size_t width:{40u,64u}){
+            MaintenanceIntegrity good;good.set_tree_id(tree);good.set_reachability(true);good.set_ignore_reflogs(true);good.set_root_count(1);good.set_complete(true);
+            auto *row=good.add_rows();row->set_kind(MAINTENANCE_INTEGRITY_KIND_DANGLING);row->set_oid(std::string(width,'a'));row->set_object_type("commit");
+            QCOMPARE(send(good),int(TaskAudit::Completed));
+            auto bad=good;bad.set_ignore_reflogs(false);QCOMPARE(send(bad),int(TaskAudit::Unknown));bad=good;bad.set_tree_id("other");QCOMPARE(send(bad),int(TaskAudit::Unknown));
+            bad=good;*bad.add_rows()=good.rows(0);QCOMPARE(send(bad),int(TaskAudit::Unknown));bad=good;bad.mutable_rows(0)->set_oid(std::string(width,'0'));QCOMPARE(send(bad),int(TaskAudit::Unknown));
+            bad=good;bad.mutable_rows(0)->set_object_type("private-marker");QCOMPARE(send(bad),int(TaskAudit::Unknown));
+            bad=good;bad.mutable_rows(0)->set_kind(MAINTENANCE_INTEGRITY_KIND_MISSING);QCOMPARE(send(bad),int(TaskAudit::Unknown));bad.set_complete(false);QCOMPARE(send(bad),int(TaskAudit::Completed));
+            bad=good;bad.clear_rows();bad.set_complete(false);QCOMPARE(send(bad),int(TaskAudit::Unknown));
+        }
+        QVERIFY(audit.setRetention(true));QSettings settings;for(const auto &key:settings.allKeys())for(const auto &field:settings.value(key).toMap())QVERIFY(!field.toString().contains("private-integrity")&&!field.toString().contains("private-marker")&&!field.toString().contains(QString(40,'a')));
+        QVERIFY(audit.setRetention(false));
+    }
     void selectedAuthObservationRequiresExactReceiptAndNoReplay(){
         QTemporaryDir temp;QVERIFY(temp.isValid());QSettings::setDefaultFormat(QSettings::IniFormat);QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,temp.path());
         using namespace gitdock::v1;TaskAudit audit;Request open;open.set_request_id(1);open.set_generation(1);open.mutable_open()->set_trusted(true);audit.submitted(open);

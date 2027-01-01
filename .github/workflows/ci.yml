@@ -227,6 +227,14 @@ jobs:
           set -euo pipefail
           git --version
           cargo test --locked --manifest-path core/Cargo.toml --all-targets
+          # GD038 both-format native containment must execute by exact name
+          # on every matrix host; a repeat is not additional ordinary credit.
+          case_name=switch_risk_gd038_detached_branch_containment_both_formats
+          log="$(mktemp "$RUNNER_TEMP/gitdock-native-gd038.XXXXXX")"
+          cargo test --locked --manifest-path core/Cargo.toml --test protocol "$case_name" -- --exact 2>&1 | tee "$log"
+          grep -Fqx "test $case_name ... ok" "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
+          rm -f -- "$log"
           # Exact non-Linux native viewer result must be honest Unknown;
           # retain the ordinary all-targets execution on every platform.
           if [[ "$RUNNER_OS" != Linux ]]; then
@@ -492,6 +500,9 @@ jobs:
           # Actual both-format direct credential metadata and opted-in GD196 identity/layer regression.
           run_native_exact connection_security::connection_security_uses_real_config_and_explicit_hook_without_execution --test protocol
           run_native_exact connection_security::gd196_selected_cache_scope_native_identity_and_layer_both_formats --test protocol
+          # Exact actual native integrity observation; synthetic audit wire
+          # tests remain in the separate ordinary task_audit executable.
+          run_native_exact maintenance::maintenance_integrity_real_protocol_both_formats --test protocol
           if (( failures != 0 )); then
             echo "::error::Pinned native groups failed: $failures"
             exit 1
@@ -1386,6 +1397,35 @@ jobs:
             ${{ steps.pinned_qt_workbench_w76.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w76/visual/' || '' }}
           if-no-files-found: error
           retention-days: 30
+      - name: Validate GD041 isolated behavior evidence parser (synthetic tests only)
+        id: gd041_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd041_gate
+      - name: Isolated build-pinned GD041 Linux-only private-preview receipt behavior rows
+        id: pinned_qt_gd041
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.gd041_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd041.sh
+      - name: Upload exact pinned GD041 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd041.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd041-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd041/manifest.json
+            acceptance/pinned-qt-gd041/qt-sha1.log
+            acceptance/pinned-qt-gd041/qt-sha1.log.functions
+            acceptance/pinned-qt-gd041/qt-sha256.log
+            acceptance/pinned-qt-gd041/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
       - name: Validate W77 evidence parser (synthetic tests only)
         id: w77_parser
         if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
@@ -1411,6 +1451,35 @@ jobs:
             ${{ steps.pinned_qt_workbench_w77.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w77/visual/' || '' }}
           if-no-files-found: error
           retention-days: 30
+      - name: Validate GD234 isolated behavior evidence parsers (synthetic tests only)
+        id: gd234_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd234_gate
+      - name: Isolated build-pinned GD234 owned read behavior rows (separate from ordinary)
+        id: pinned_qt_gd234
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.gd234_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd234.sh
+      - name: Upload exact pinned GD234 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd234.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd234-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd234/manifest.json
+            acceptance/pinned-qt-gd234/qt-sha1.log
+            acceptance/pinned-qt-gd234/qt-sha1.log.functions
+            acceptance/pinned-qt-gd234/qt-sha256.log
+            acceptance/pinned-qt-gd234/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
       - name: Validate W78 evidence parser (synthetic tests only)
         id: w78_parser
         if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
@@ -1434,6 +1503,63 @@ jobs:
             acceptance/pinned-qt-workbench-w78/manifest.json
             acceptance/pinned-qt-workbench-w78/qt-workbench-w78.log
             ${{ steps.pinned_qt_workbench_w78.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w78/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD038 isolated behavior evidence parser (synthetic tests only)
+        id: gd038_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: PYTHONPATH=tests python -m unittest test_pinned_qt_gd038_gate
+      - name: Isolated build-pinned GD038 detached preservation review behavior rows
+        id: pinned_qt_gd038
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.gd038_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd038.sh
+      - name: Upload exact pinned GD038 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd038.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd038-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd038/manifest.json
+            acceptance/pinned-qt-gd038/qt-sha1.log
+            acceptance/pinned-qt-gd038/qt-sha1.log.functions
+            acceptance/pinned-qt-gd038/qt-sha256.log
+            acceptance/pinned-qt-gd038/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD153 isolated behavior evidence parsers (synthetic tests only)
+        id: gd153_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd153_gate
+      - name: Isolated build-pinned GD153 Quilt stale/fresh behavior rows (separate from ordinary)
+        id: pinned_qt_gd153
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.gd153_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd153.sh
+      - name: Upload exact pinned GD153 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd153.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd153-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd153/manifest.json
+            acceptance/pinned-qt-gd153/row-exits.tsv
+            acceptance/pinned-qt-gd153/qt-sha1.log
+            acceptance/pinned-qt-gd153/qt-sha1.log.functions
+            acceptance/pinned-qt-gd153/qt-sha256.log
+            acceptance/pinned-qt-gd153/qt-sha256.log.functions
           if-no-files-found: error
           retention-days: 30
   gd013-source-linux:
@@ -1765,6 +1891,33 @@ jobs:
             acceptance/pinned-qt-gd120/qt-sha256.log.functions
           if-no-files-found: error
           retention-days: 30
+      - name: Validate distinct GD189 retained behavior evidence parser (synthetic tests only)
+        id: gd189_retained_parser
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' }}
+        run: PYTHONPATH=tests python -m unittest test_pinned_qt_gd189_retained_gate
+      - name: Isolated build-pinned GD189 retained behavior rows (separate from ordinary and GD013)
+        id: pinned_qt_gd189_retained
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' && steps.gd189_retained_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.gd013_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.gd013_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.gd013_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd189_retained.sh
+      - name: Upload exact pinned GD189 retained behavior diagnostics (no visual or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd189_retained.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd189-retained-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd189-retained/manifest.json
+            acceptance/pinned-qt-gd189-retained/qt-sha1.log
+            acceptance/pinned-qt-gd189-retained/qt-sha1.log.functions
+            acceptance/pinned-qt-gd189-retained/qt-sha256.log
+            acceptance/pinned-qt-gd189-retained/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
   w79-source-linux:
     # Independent required formal source lane. Build only the test target
     # and isolated pinned debug core in parallel with the existing matrix.
@@ -1976,6 +2129,35 @@ jobs:
             acceptance/pinned-qt-workbench-w82/manifest.json
             acceptance/pinned-qt-workbench-w82/qt-workbench-w82.log
             ${{ steps.pinned_qt_workbench_w82.outputs.visual_bound == 'true' && 'acceptance/pinned-qt-workbench-w82/visual/' || '' }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD060 isolated behavior evidence parsers (synthetic tests only)
+        id: gd060_parser
+        if: ${{ !cancelled() && steps.w79_core_pin.outcome == 'success' && steps.w79_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd060_gate
+      - name: Isolated build-pinned GD060 owned read behavior rows (separate from ordinary)
+        id: pinned_qt_gd060
+        if: ${{ !cancelled() && steps.w79_core_pin.outcome == 'success' && steps.w79_test_build.outcome == 'success' && steps.gd060_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w79_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w79_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w79_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd060.sh
+      - name: Upload exact pinned GD060 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd060.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd060-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd060/manifest.json
+            acceptance/pinned-qt-gd060/qt-sha1.log
+            acceptance/pinned-qt-gd060/qt-sha1.log.functions
+            acceptance/pinned-qt-gd060/qt-sha256.log
+            acceptance/pinned-qt-gd060/qt-sha256.log.functions
           if-no-files-found: error
           retention-days: 30
   installed-preview:
