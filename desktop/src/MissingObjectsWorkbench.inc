@@ -10,15 +10,35 @@ bool sameMissingObjectsScope(const gitdock::v1::CollaborationLocalQuery &base,co
 }
 void MainWindow::buildMissingObjectsWorkbench(){
     auto f=makeReadOnlyQueryFrame(pages_,tr("缺失对象 · 本地扫描"),QStringLiteral("git rev-list --objects --missing=print"));missingObjectsPage_=f.page;f.page->setObjectName("missingObjectsWorkbench");
-    f.outer->setContentsMargins(8,8,8,8);f.outer->setSpacing(4);for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,6,6,6);pane->setSpacing(4);}
+    f.outer->setContentsMargins(8,6,8,6);f.outer->setSpacing(3);for(auto *pane:{f.conditions,f.results}){pane->setContentsMargins(6,4,6,4);pane->setSpacing(3);}f.resultActions->setSpacing(4);f.actions->setSpacing(4);
+    // The fixed capability fits as a complete badge, not a wrapped second
+    // heading row. Keep the full text and its existing presentation role.
+    for(auto *badge:f.page->findChildren<QLabel*>())if(badge->property("queryCapability").toBool()){
+        badge->setWordWrap(false);badge->setSizePolicy(QSizePolicy::Minimum,QSizePolicy::Fixed);
+    }
     f.page->setStyleSheet(QStringLiteral("QWidget#missingObjectsWorkbench QLabel#section {font-size:15px;} QWidget#missingObjectsWorkbench QLabel#info {padding:3px 4px;} QWidget#missingObjectsWorkbench QPushButton {padding:4px 8px;}"));
+    // The results already contain their own scrolling list. Allocate the
+    // actual editor pane directly so a nested scroll viewport cannot retain
+    // a taller child after the top-level window is resized.
+    if(auto *wrapper=qobject_cast<QScrollArea*>(f.split->widget(1))){
+        if(auto *pane=wrapper->takeWidget()){
+            pane->setMinimumWidth(180);pane->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
+            if(auto *retired=f.split->replaceWidget(1,pane))retired->deleteLater();
+        }
+    }
     f.split->setStretchFactor(0,1);f.split->setStretchFactor(1,2);f.split->setSizes({260,560});
     auto *selection=new QHBoxLayout;selection->addWidget(label(tr("固定提交"),"section"));missingObjectsOid_=new QLineEdit;missingObjectsOid_->setObjectName("missingObjectsOid");missingObjectsOid_->setAccessibleName(tr("完整提交对象 ID"));missingObjectsOid_->setMaxLength(128);missingObjectsOid_->setMinimumWidth(0);missingObjectsOid_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);auto font=QFontDatabase::systemFont(QFontDatabase::FixedFont);font.setPixelSize(12);missingObjectsOid_->setFont(font);selection->addWidget(missingObjectsOid_,1);f.outer->insertLayout(f.outer->indexOf(f.split),selection);
     f.conditions->addWidget(label(tr("扫描范围"),"section"));auto *range=label(tr("从所选固定提交遍历本地对象，最多显示前 200 个缺失标识。不可用的子图可能无法继续遍历；不是完整远端缺失清单。"),"info");range->setObjectName("missingObjectsRange");f.conditions->addWidget(range);
     auto *policy=label(tr("直接仓库 promisor 配置只是本机记录；远端、传输、凭据及可用对象恢复状态未知。不会发送补全、重试或恢复传输请求。"),"info");policy->setObjectName("missingObjectsPolicy");f.conditions->addWidget(policy);f.conditions->addStretch();
     f.results->addWidget(label(tr("实际本地缺失对象估算"),"section"));missingObjectsCount_=label(tr("尚未扫描。"),"info");missingObjectsCount_->setObjectName("missingObjectsCount");f.results->addWidget(missingObjectsCount_);
-    missingObjectsRows_=new QPlainTextEdit;missingObjectsRows_->setObjectName("missingObjectsRows");missingObjectsRows_->setAccessibleName(tr("本次观察的完整缺失对象 ID"));missingObjectsRows_->setReadOnly(true);missingObjectsRows_->setFont(font);missingObjectsRows_->setWordWrapMode(QTextOption::WrapAnywhere);missingObjectsRows_->setMinimumSize(0,80);f.results->addWidget(missingObjectsRows_,1);
-    missingObjectsStatus_=label(tr("请明确执行本地扫描。"),"info");missingObjectsStatus_->setObjectName("missingObjectsStatus");f.results->addWidget(missingObjectsStatus_);
+    missingObjectsRows_=new QPlainTextEdit;missingObjectsRows_->setObjectName("missingObjectsRows");missingObjectsRows_->setAccessibleName(tr("本次观察的完整缺失对象 ID"));missingObjectsRows_->setReadOnly(true);missingObjectsRows_->setFont(font);missingObjectsRows_->setWordWrapMode(QTextOption::WrapAnywhere);missingObjectsRows_->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);missingObjectsRows_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);missingObjectsRows_->setMinimumSize(0,80);f.results->addWidget(missingObjectsRows_,1);
+    // The full safety and previous-observation summary concerns the entire
+    // scan, not only the missing-ID list. Give the original wrapping label
+    // the full document width outside the splitter's scrollable content.
+    // Keep the exact text, tooltip, accessibility and status-bar binding.
+    missingObjectsStatus_=label(tr("请明确执行本地扫描。"),"info");missingObjectsStatus_->setObjectName("missingObjectsStatus");
+    auto statusPolicy=missingObjectsStatus_->sizePolicy();statusPolicy.setHorizontalPolicy(QSizePolicy::Expanding);statusPolicy.setVerticalPolicy(QSizePolicy::Minimum);missingObjectsStatus_->setSizePolicy(statusPolicy);
+    f.outer->insertWidget(f.outer->indexOf(f.split)+1,missingObjectsStatus_);
     missingObjectsFetch_=button(tr("下载 / 补全（不可用）"));missingObjectsFetch_->setObjectName("missingObjectsFetchBlocked");missingObjectsFetch_->setEnabled(false);f.resultActions->addWidget(missingObjectsFetch_);f.resultActions->addStretch();
     auto *command=commandPreviewLabel(tr("本地估算 · 不联网、不写入源"),"missingObjectsCommand");command->setWordWrap(false);auto *scroll=commandPreviewPane(command,"missingObjectsCommandScroll");f.actions->addWidget(scroll,1);scroll->ensurePolished();command->ensurePolished();scroll->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);scroll->setFixedHeight(std::max(command->minimumHeight(),command->sizeHint().height())+scroll->horizontalScrollBar()->sizeHint().height()+2);
     missingObjectsClose_=button(tr("取消 / 返回"));missingObjectsClose_->setObjectName("missingObjectsClose");f.actions->addWidget(missingObjectsClose_);

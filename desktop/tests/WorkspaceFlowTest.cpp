@@ -11468,7 +11468,17 @@ private slots:
         const auto seal=[&]{return read(".git/index")==before&&read(".git/HEAD")==head&&read(".git/refs/heads/main")==ref&&read(".git/config")==config&&read("focus.txt")==live&&fullSeal()==sealed;};
         int phase=0,receipts=0;bool actualOld=false,actualNew=false,actualHidden=false,actualUnrelated=false,aba=false,unrelatedSafe=false;QString problem;QElapsedTimer deadline;QTimer timer;timer.setInterval(10);
         quint64 oldId=0,oldGeneration=0,newId=0,newGeneration=0,hiddenId=0,hiddenGeneration=0,otherId=0,otherGeneration=0;QString actualLayout;
-        std::optional<Response> otherHeld;
+        std::optional<Response> otherHeld;std::string otherRequest;
+        QPointer<QDialog> columnDialog;int finishCount=0;bool ownerPreservedAtFinish=false;
+        const auto unrelatedStillActive=[&]{return otherHeld&&w.active_&&w.active_->kind==MainWindow::Kind::ColumnReviewOwned&&
+            !otherRequest.empty()&&w.active_->request.SerializeAsString()==otherRequest&&w.active_->request.request_id()==otherId&&
+            w.active_->request.generation()==otherGeneration&&w.id_==otherId&&w.generation_==otherGeneration&&!w.pending_&&!w.cancelSent_;};
+        const auto unrelatedDiagnostics=[&]{return QStringLiteral("held=%1 active=%2 kind=%3 requestBytes=%4 activeId=%5 activeGeneration=%6 id=%7 generation=%8 pending=%9 canceled=%10 sink=%11 refresh=%12 dialogAlive=%13 finishCount=%14 preservedAtFinish=%15")
+            .arg(bool(otherHeld)).arg(bool(w.active_)).arg(w.active_&&w.active_->kind==MainWindow::Kind::ColumnReviewOwned)
+            .arg(w.active_&&!otherRequest.empty()&&w.active_->request.SerializeAsString()==otherRequest)
+            .arg(w.active_&&w.active_->request.request_id()==otherId).arg(w.active_&&w.active_->request.generation()==otherGeneration)
+            .arg(w.id_==otherId).arg(w.generation_==otherGeneration).arg(bool(w.pending_)).arg(w.cancelSent_)
+            .arg(bool(w.columnReviewSink_)).arg(bool(w.columnReviewRefresh_)).arg(bool(columnDialog)).arg(finishCount).arg(ownerPreservedAtFinish);};
         const auto sentinel=QStringLiteral("column-copy-sentinel");QApplication::clipboard()->setText(sentinel);
         auto fail=[&](const QString &why){problem=why+"; "+fixtureModalState(w,phase);unwindFixtureModals();};
         auto editBlob=[](QLineEdit *field,const QString &value){if(!field||!field->isEnabled()||!field->isVisible())return false;field->setFocus();field->selectAll();QTest::keyClicks(field,value);return field->text()==value;};
@@ -11496,7 +11506,9 @@ private slots:
                 }else if(phase==5&&r.request_id()==otherId){
                     // Real unrelated same-kind native response held before
                     // application until the current dialog has fully closed.
-                    actualUnrelated=owned&&r.generation()==otherGeneration&&v.status()=="ok"&&v.native_confirmed()&&v.column_source_text()==unrelatedText.toStdString();
+                    actualUnrelated=owned&&r.generation()==otherGeneration&&w.active_->request.SerializeAsString()==otherRequest&&
+                        v.tree_id()==tree&&v.column_input_blob_oid().empty()&&v.column_width()==20&&!v.column_major()&&!v.column_compact()&&
+                        v.status()=="ok"&&v.native_confirmed()&&v.column_source_text()==unrelatedText.toStdString();
                     auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());auto *close=d?d->findChild<QPushButton*>("textColumnClose"):nullptr;auto *blob=d?d->findChild<QLineEdit*>("textColumnBlob"):nullptr;auto *run=d?d->findChild<QPushButton*>("textColumnRun"):nullptr;
                     if(!actualUnrelated||!close||!close->isEnabled()||!blob||blob->isEnabled()||!run||run->isEnabled()){fail("unrelated same-kind request incorrectly became editable/owned");w.result(r);return;}
                     otherHeld=r;phase=6;QTest::mouseClick(close,Qt::LeftButton);return;
@@ -11508,15 +11520,20 @@ private slots:
             if(problem.isEmpty()&&deadline.elapsed()>45000)fail("actual column replacement watchdog");
             if(!problem.isEmpty()){unwindFixtureModals();return;}
             auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            if(phase==6&&!d){
-                unrelatedSafe=otherHeld&&w.active_&&w.active_->kind==MainWindow::Kind::ColumnReviewOwned&&w.active_->request.request_id()==otherId&&w.active_->request.generation()==otherGeneration&&w.id_==otherId&&w.generation_==otherGeneration&&!w.pending_&&!w.cancelSent_&&!w.columnReviewSink_&&!w.columnReviewRefresh_;
-                if(!unrelatedSafe){fail("closing dialog canceled or cleared unrelated same-kind job");return;}
-                phase=7;w.result(*otherHeld);return;
-            }
+            // Losing QApplication's active modal pointer is not the
+            // boundary at which the stack-owned dialog and its callbacks
+            // are destroyed. The synchronous entry return below owns the
+            // final close checks and the held unrelated response delivery.
+            if(phase==6)return;
             if(!d||d->objectName()!="textColumnReviewDialog")return;
             auto *blob=d->findChild<QLineEdit*>("textColumnBlob");auto *width=d->findChild<QSpinBox*>("textColumnWidth");auto *run=d->findChild<QPushButton*>("textColumnRun");auto *copy=d->findChild<QPushButton*>("textColumnCopyOriginal");auto *copyLayout=d->findChild<QPushButton*>("textColumnCopy");auto *original=d->findChild<QTextEdit*>("textColumnOriginal");auto *output=d->findChild<QTextEdit*>("textColumnOutput");auto *status=d->findChild<QLabel*>("textColumnStatus");
             if(!blob||!width||!run||!copy||!copyLayout||!original||!output||!status){fail("actual retained column widgets missing");return;}
-            if(phase==0){blob->setText(oldBlob);width->setValue(20);phase=1;run->click();return;}
+            if(phase==0){
+                columnDialog=d;connect(d,&QDialog::finished,&w,[&](int code){
+                    ++finishCount;ownerPreservedAtFinish=phase==6&&code==QDialog::Rejected&&unrelatedStillActive();
+                });
+                blob->setText(oldBlob);width->setValue(20);phase=1;run->click();return;
+            }
             if(phase==2&&!w.active_&&!w.pending_){
                 if(!actualOld||!aba||!seal()||!run->isEnabled()||copy->isEnabled()||copyLayout->isEnabled()||!original->toPlainText().isEmpty()||!output->toPlainText().isEmpty()||blob->text()!=newBlob||width->value()!=40||w.id_!=oldId+1||QApplication::clipboard()->text()!=sentinel){fail("drained old receipt revived or fresh explicit action unavailable");return;}
                 phase=3;QTest::mouseClick(run,Qt::LeftButton);return;
@@ -11534,10 +11551,23 @@ private slots:
                 // Independent fixture-started real read of the same internal
                 // kind, not submitted by this dialog. Never grant it ownership.
                 Request r;auto *q=r.mutable_text_presentation();q->set_tree_id(tree);q->set_mode("column");q->set_text(unrelatedText.toStdString());q->set_width(20);
-                otherId=w.id_+1;otherGeneration=w.generation_+1;phase=5;w.queue({MainWindow::Kind::ColumnReviewOwned,std::move(r)});return;
+                otherId=w.id_+1;otherGeneration=w.generation_+1;r.set_request_id(otherId);r.set_generation(otherGeneration);
+                otherRequest=r.SerializeAsString();phase=5;w.queue({MainWindow::Kind::ColumnReviewOwned,std::move(r)});return;
             }
         });
-        timer.start();deadline.start();QVERIFY(postModal(w.findChild<QPushButton*>("textColumnButton"),"click"));QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(phase==7&&!w.active_&&!w.pending_&&!QApplication::activeModalWidget()),qPrintable(fixtureModalState(w,phase)),55000);timer.stop();QVERIFY2(problem.isEmpty(),qPrintable(problem));QCOMPARE(receipts,4);QVERIFY(actualOld&&actualNew&&actualHidden&&actualUnrelated&&aba&&unrelatedSafe&&seal());
+        auto *entry=w.findChild<QPushButton*>("textColumnButton");QVERIFY(entry&&entry->isEnabled());
+        // Enter the real handler directly; the timer drives its nested
+        // modal loop. Only return from the production handler proves the
+        // stack dialog has unwound and its callbacks have been cleared.
+        timer.start();deadline.start();entry->click();timer.stop();
+        QVERIFY2(problem.isEmpty(),qPrintable(problem));QCOMPARE(phase,6);
+        unrelatedSafe=unrelatedStillActive()&&finishCount==1&&ownerPreservedAtFinish&&!columnDialog&&!QApplication::activeModalWidget()&&!w.columnReviewSink_&&!w.columnReviewRefresh_;
+        QVERIFY2(unrelatedSafe,qPrintable(QStringLiteral("closing dialog canceled or cleared unrelated same-kind job after full handler return; %1; %2").arg(unrelatedDiagnostics(),fixtureModalState(w,phase))));
+        // The exact authentic CoreClient terminal response was held before
+        // application delivery; do not replay or synthesize another reply.
+        phase=7;w.result(*otherHeld);
+        QVERIFY2(!w.active_&&!w.pending_&&!w.cancelSent_&&!QApplication::activeModalWidget(),qPrintable(fixtureModalState(w,phase)));
+        QCOMPARE(w.id_,otherId);QCOMPARE(w.generation_,otherGeneration);QCOMPARE(receipts,4);QVERIFY(actualOld&&actualNew&&actualHidden&&actualUnrelated&&aba&&unrelatedSafe&&seal());
         QCOMPARE(w.repo_.tree_id(),tree);QCOMPARE(w.repo_.repo_id(),repo);QCOMPARE(w.repo_.head_oid(),headOid);QCOMPARE(QApplication::clipboard()->text(),sentinel);
         const QMap<quint64,quint64> expected{{oldId,oldGeneration},{newId,newGeneration},{hiddenId,hiddenGeneration},{otherId,otherGeneration}};
         QSet<quint64> observed;for(const auto &record:w.core_.taskAudit().records())if(record.request>entryId){
