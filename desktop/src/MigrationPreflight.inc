@@ -5,14 +5,6 @@
 #include <QSpinBox>
 #include <optional>
 namespace {
-std::optional<QByteArray> chosenMigrationFile(const QString &path,qsizetype cap){
-    if(path.isEmpty()||!QDir::isAbsolutePath(path))return std::nullopt;
-    QFileInfo info(path);if(!info.isFile()||info.isSymLink()||info.size()<0||info.size()>cap)return std::nullopt;
-    const auto canonical=info.canonicalFilePath();if(canonical.isEmpty())return std::nullopt;
-    QFile file(canonical);if(!file.open(QIODevice::ReadOnly))return std::nullopt;
-    auto bytes=file.read(cap+1);if(bytes.size()!=info.size()||bytes.size()>cap||QFileInfo(path).canonicalFilePath()!=canonical||QFileInfo(path).size()!=info.size())return std::nullopt;
-    return bytes;
-}
 const QStringList bridgeNames={"GD-151 · Subversion","GD-152 · Perforce","GD-154 · GNU Arch","GD-155 · CVS 历史"};
 bool safeQuiltName(const QString &name){
     static const QRegularExpression chars("^[A-Za-z0-9._/-]{1,512}$");
@@ -29,8 +21,63 @@ bool cvsMarker(const QString &dir){
     return meta.isDir()&&!meta.isSymLink()&&entries.isFile()&&!entries.isSymLink();
 }
 }
-void MainWindow::prepareMigrationBridge(){
-    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();
+// GD155-C: local CVS bridge preflight never grants execution. Bind the
+// redacted native response to the exact explicitly selected physical target
+// and optional author-map file, without retaining or transmitting the module.
+std::optional<std::pair<MainWindow::MigrationCvsImportSelection,gitdock::v1::MigrationBridgeQuery>> MainWindow::readMigrationCvsImportSelection(const QString &target,const QString &authors,QString &problem) const{
+    if(!hasRepo_){problem=tr("仓库上下文已失效");return {};}
+    const auto chosen=PatchSelectedInput::readDirectory(target);
+    if(!chosen||!allowedMaintenanceDirectory(chosen->canonical,{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())})){
+        problem=tr("目标目录无法核验原始本机身份或与仓库重叠；请另选");return {};
+    }
+    const auto directory=PatchSelectedInput::readDirectoryContents(chosen->canonical,chosen->identity);
+    if(!directory){problem=tr("目标目录身份或内容状态无法核验；请另选");return {};}
+    MigrationCvsImportSelection selection;selection.target=directory->directory.canonical;selection.targetIdentity=directory->directory.identity;
+    selection.targetEmpty=directory->empty;selection.repository=repo_.repo_id();selection.head=repo_.head_oid();
+    using namespace gitdock::v1;MigrationBridgeQuery query;query.set_tree_id(repo_.tree_id());query.set_kind(MIGRATION_BRIDGE_KIND_CVS);
+    query.set_source(MIGRATION_SOURCE_KIND_MODULE);query.set_mode(1);
+    if(!authors.isEmpty()){
+        const auto raw=QDir::fromNativeSeparators(authors);
+        if(!PatchSelectedInput::localDrive(raw)||raw.contains(QChar(u'\0'))){problem=tr("作者映射不可安全读取；请明确选择原始本机文件");return {};}
+        for(const auto &part:raw.split('/'))if(part=="."||part==".."){problem=tr("作者映射路径含不可核验的别名");return {};}
+        const auto path=QDir::cleanPath(raw);const auto parent=PatchSelectedInput::readDirectory(QFileInfo(path).absolutePath());
+        if(!parent){problem=tr("作者映射父目录身份不可核验");return {};}
+        const auto observed=PatchSelectedInput::read(path,path,{64*1024,true,parent->canonical,parent->identity});
+        if(!observed||observed->identity.isEmpty()||QString::fromUtf8(observed->bytes).toUtf8()!=observed->bytes){
+            problem=tr("作者映射不可安全读取；路径、身份、编码或大小不支持");return {};
+        }
+        selection.authors=path;selection.authorParent=parent->canonical;selection.authorParentIdentity=parent->identity;selection.authorIdentity=observed->identity;
+        query.set_authors(observed->bytes.constData(),size_t(observed->bytes.size()));
+    }
+    return std::make_pair(std::move(selection),std::move(query));
+}
+bool MainWindow::migrationCvsImportInputsCurrent(const MigrationCvsImportSelection &selection,const gitdock::v1::MigrationBridgeQuery &query) const{
+    using namespace gitdock::v1;
+    if(!hasRepo_||query.kind()!=MIGRATION_BRIDGE_KIND_CVS||query.source()!=MIGRATION_SOURCE_KIND_MODULE||query.mode()!=1||
+       query.tree_id()!=repo_.tree_id()||selection.repository!=repo_.repo_id()||selection.head!=repo_.head_oid()||
+       selection.targetIdentity.isEmpty()||!allowedMaintenanceDirectory(selection.target,{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())}))return false;
+    const auto targetCurrent=[&]{const auto current=PatchSelectedInput::readDirectoryContents(selection.target,selection.targetIdentity);
+        return current&&current->directory.canonical==selection.target&&current->directory.identity==selection.targetIdentity&&current->empty==selection.targetEmpty;};
+    if(!targetCurrent())return false;
+    if(selection.authors.isEmpty()){
+        if(!query.authors().empty()||!selection.authorParent.isEmpty()||!selection.authorParentIdentity.isEmpty()||!selection.authorIdentity.isEmpty())return false;
+    }else{
+        if(selection.authorParent.isEmpty()||selection.authorParentIdentity.isEmpty()||selection.authorIdentity.isEmpty())return false;
+        const auto observed=PatchSelectedInput::read(selection.authors,selection.authors,{64*1024,true,selection.authorParent,selection.authorParentIdentity});
+        if(!observed||observed->identity!=selection.authorIdentity||observed->bytes!=QByteArray::fromStdString(query.authors()))return false;
+    }
+    return targetCurrent();
+}
+bool MainWindow::migrationCvsImportPresentationCurrent(const Job &job) const{
+    if(job.kind!=Kind::MigrationBridge||!job.request.has_migration_bridge()||!job.migrationCvsImportSelection)return false;
+    const auto &q=job.request.migration_bridge();const auto &selection=*job.migrationCvsImportSelection;
+    return hasRepo_&&!active_&&!pending_&&q.kind()==gitdock::v1::MIGRATION_BRIDGE_KIND_CVS&&
+        selection.presentationEpoch==migrationCvsImportPresentationEpoch_&&generation_==job.request.generation()&&pages_->currentWidget()==historyPage_&&
+        repo_.tree_id()==q.tree_id()&&repo_.repo_id()==selection.repository&&repo_.head_oid()==selection.head;
+}
+void MainWindow::prepareMigrationBridge(){prepareMigrationBridgeForm(false,{},{});}
+void MainWindow::prepareMigrationBridgeForm(bool cvsFresh,const QString &freshTarget,const QString &freshAuthors){
+    if(!hasRepo_||active_)return;const auto tree=repo_.tree_id(),repository=repo_.repo_id(),head=repo_.head_oid();const auto gen=generation_,formEpoch=migrationCvsImportPresentationEpoch_;
     QDialog dialog(this);dialog.setWindowTitle(tr("迁移桥接（仅预检）"));dialog.resize(700,420);auto *l=column(&dialog);
     auto *kind=new QComboBox;kind->setObjectName("migrationBridgeKind");kind->addItems(bridgeNames);l->addWidget(kind);
     auto *source=new QLineEdit;source->setObjectName("migrationBridgeSource");source->setEchoMode(QLineEdit::PasswordEchoOnEdit);l->addWidget(label(tr("来源（仅在本机校验语法，不传输地址或凭据）")));l->addWidget(source);
@@ -48,6 +95,10 @@ void MainWindow::prepareMigrationBridge(){
         default:source->setPlaceholderText(tr("CVS 来源模块"));mode->addItem(tr("作者映射与目标预检"),1);break;
     }sourcePick->setEnabled(kind->currentIndex()==0);authors->setEnabled(kind->currentIndex()==3);pick->setEnabled(kind->currentIndex()==3);};
     connect(kind,&QComboBox::currentIndexChanged,&dialog,[&](int){modes();});modes();
+    if(cvsFresh){kind->setCurrentIndex(3);target->setText(freshTarget);authors->setText(freshAuthors);
+        // Deliberately require the user to re-enter the masked module. No
+        // original module, credential or address is kept in the receipt.
+        source->setFocus();}
     l->addWidget(label(tr("不访问外部来源、不启动迁移工具、不创建目标历史。")));
     auto *run=button(tr("检查迁移环境"));run->setObjectName("migrationBridgeRun");l->addWidget(run);connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *close=button(tr("取消"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
@@ -73,20 +124,39 @@ void MainWindow::prepareMigrationBridge(){
         v->set_explicitly_selected(true);auto id=QUuid::createUuid().toString(QUuid::WithoutBraces);id.remove('-');v->set_input_id(utf8(id));
         leavePreview();pages_->setCurrentWidget(historyPage_);queue({Kind::MigrationTargetReview,std::move(q)});return;
     }
+    if(k==3){
+        if(pending_||generation_!=gen||migrationCvsImportPresentationEpoch_!=formEpoch||repo_.repo_id()!=repository||repo_.head_oid()!=head)return;
+        QString problem;auto inputs=readMigrationCvsImportSelection(target->text(),authors->text(),problem);
+        if(!inputs){setStatus(problem);return;}
+        if(!migrationCvsImportInputsCurrent(inputs->first,inputs->second)){setStatus(tr("CVS 输入已变化；未启动预检，请重新选择"));return;}
+        Request q;*q.mutable_migration_bridge()=std::move(inputs->second);
+        Job job{Kind::MigrationBridge,std::move(q)};job.migrationCvsImportSelection=std::move(inputs->first);
+        leavePreview();pages_->setCurrentWidget(historyPage_);job.migrationCvsImportSelection->presentationEpoch=migrationCvsImportPresentationEpoch_;
+        queue(std::move(job));return;
+    }
+    // Existing GNU Arch route remains a separate capability observation.
     const auto canonical=canonicalMaintenanceDirectory(target->text());
     if(!allowedMaintenanceDirectory(canonical,{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())})){setStatus(tr("目标目录不存在、位于仓库或元数据目录中；请另选"));return;}
-    QByteArray mapping;
-    if(k==3&&!authors->text().isEmpty()){auto bytes=chosenMigrationFile(authors->text(),64*1024);if(!bytes){setStatus(tr("作者映射不可安全读取"));return;}mapping=*bytes;}
     migrationBridgeTarget_=canonical;leavePreview();pages_->setCurrentWidget(historyPage_);
-    Request q;auto *v=q.mutable_migration_bridge();v->set_tree_id(tree);v->set_kind(static_cast<MigrationBridgeKind>(k+1));v->set_mode(mode->currentData().toUInt());v->set_source(category);v->set_authors(mapping.constData(),size_t(mapping.size()));queue({Kind::MigrationBridge,std::move(q)});
+    Request q;auto *v=q.mutable_migration_bridge();v->set_tree_id(tree);v->set_kind(static_cast<MigrationBridgeKind>(k+1));v->set_mode(mode->currentData().toUInt());v->set_source(category);queue({Kind::MigrationBridge,std::move(q)});
 }
-void MainWindow::showMigrationBridge(const gitdock::v1::MigrationBridge &bridge){
+void MainWindow::showMigrationBridge(const gitdock::v1::MigrationBridge &bridge,const Job &origin){
+    const bool cvs=bridge.kind()==gitdock::v1::MIGRATION_BRIDGE_KIND_CVS;
+    const auto &query=origin.request.migration_bridge();
+    if(cvs&&(!origin.migrationCvsImportSelection||!origin.request.has_migration_bridge()||bridge.tree_id()!=query.tree_id()||
+        bridge.kind()!=query.kind()||bridge.source()!=query.source()||bridge.mode()!=query.mode()||
+        bridge.authors_supplied()!=!query.authors().empty()||bridge.dependency()!="cvs"||bridge.author_rows()>1000)){
+        setStatus(tr("CVS 预检响应与原始选择不一致；请重新预检"));return;
+    }
+    const auto sameScope=[&]{return migrationCvsImportPresentationCurrent(origin);};
+    const auto currentInputs=[&]{return sameScope()&&migrationCvsImportInputsCurrent(*origin.migrationCvsImportSelection,query);};
     QDialog dialog(this);dialog.setWindowTitle(tr("迁移桥接预检结果"));dialog.resize(850,470);auto *l=column(&dialog);
     const auto name=bridgeNames.value(int(bridge.kind())-1);l->addWidget(label(name,"section"));
-    const bool targetSafe=allowedMaintenanceDirectory(canonicalMaintenanceDirectory(migrationBridgeTarget_),{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())});
-    const bool empty=targetSafe&&emptyMigrationDirectory(migrationBridgeTarget_);
+    const auto target=cvs?origin.migrationCvsImportSelection->target:migrationBridgeTarget_;
+    const bool targetSafe=!cvs&&allowedMaintenanceDirectory(canonicalMaintenanceDirectory(target),{qs(repo_.root()),qs(repo_.git_dir()),qs(repo_.common_dir())});
+    const bool empty=cvs?origin.migrationCvsImportSelection->targetEmpty:targetSafe&&emptyMigrationDirectory(target);
     auto *status=label(tr("Git 桥接命令：%1；%2 CLI：%3\n目标：%4\n%5")
-        .arg(bridge.command_present()?tr("已检测到"):tr("未检测到"),qs(bridge.dependency()),bridge.dependency_present()?tr("检测到文件"):tr("未检测到文件"),visiblePath(migrationBridgeTarget_),
+        .arg(bridge.command_present()?tr("已检测到"):tr("未检测到"),qs(bridge.dependency()),bridge.dependency_present()?tr("检测到文件"):tr("未检测到文件"),visiblePath(target),
             empty?tr("观察时为空；不保证未来可写"):tr("目标非空/不可用；禁止覆盖")));
     status->setObjectName("migrationBridgeStatus");l->addWidget(status);
     QString mapping;
@@ -99,23 +169,37 @@ void MainWindow::showMigrationBridge(const gitdock::v1::MigrationBridge &bridge)
         QStringList malformed;for(auto i:bridge.malformed_lines())malformed<<QString::number(i);
         mapping=tr("cvsps：%1；作者映射：%2 行；重复行：%3；格式异常行：%4。未读取真实模块版本。")
         .arg(bridge.cvsps_present()?tr("检测到文件"):tr("未检测到文件")).arg(bridge.author_rows()).arg(problems.join(", "),malformed.join(", "));
-        mapping+=bridge.authors_supplied()?tr("\n已提供映射文件；真实模块未读取，无法判断缺失作者、历史与预期引用。"):tr("\n未提供作者映射；真实缺失作者与预期引用未知。");
+        mapping+=bridge.authors_supplied()?tr("\n已提供映射文件；真实模块未读取，无法判断缺失作者、历史与预期引用。"):
+            (cvs&&!origin.migrationCvsImportSelection->authors.isEmpty()?tr("\n已明确选择空映射文件（0 行）；真实缺失作者与预期引用未知。"):tr("\n未提供作者映射；真实缺失作者与预期引用未知。"));
         if(bridge.duplicate_lines_size()||bridge.malformed_lines_size())mapping+=tr("\n映射冲突或格式异常；不得用于实际导入。");
         break;}
     }
     auto *map=label(mapping);map->setObjectName("migrationBridgeMapping");l->addWidget(map);
     l->addWidget(label(tr("真实远程来源可访问性、有效依赖组合、实际写权限及版本映射均未验证；没有导入或可执行计划。")));
-    int next=0;
+    int next=0;QPushButton *verify=nullptr,*env=nullptr;bool retired=false;
+    if(cvs){verify=button(tr("复核原始输入（只读）"));verify->setObjectName("migrationCvsImportVerify");l->addWidget(verify);}
     auto *again=button(tr("更改输入并重新检查（旧观察失效）"));again->setObjectName("migrationBridgeRecheck");l->addWidget(again);connect(again,&QPushButton::clicked,&dialog,[&]{next=1;dialog.accept();});
-    if(bridge.kind()==gitdock::v1::MIGRATION_BRIDGE_KIND_ARCH||bridge.kind()==gitdock::v1::MIGRATION_BRIDGE_KIND_CVS){
-        auto *env=button(tr("查看版本与环境（不运行迁移依赖）"));env->setObjectName("migrationBridgeEnvironment");l->addWidget(env);
-        connect(env,&QPushButton::clicked,&dialog,[&]{next=2;dialog.accept();});
+    if(bridge.kind()==gitdock::v1::MIGRATION_BRIDGE_KIND_ARCH||cvs){
+        env=button(tr("查看版本与环境（不运行迁移依赖）"));env->setObjectName("migrationBridgeEnvironment");l->addWidget(env);
+    }
+    const auto retire=[&]{retired=true;status->setText(tr("旧 CVS 预检已失效；原目标或作者映射无法再次核验。必须重新选择当前输入，禁止提交旧计划。未执行导入。"));map->clear();map->hide();if(verify)verify->setEnabled(false);if(env)env->setEnabled(false);};
+    if(env)connect(env,&QPushButton::clicked,&dialog,[&]{if(retired)return;if(cvs&&!currentInputs()){retire();return;}next=2;dialog.accept();});
+    if(cvs){
+        status->setTextFormat(Qt::PlainText);map->setTextFormat(Qt::PlainText);
+        const auto observedStatus=status->text()+tr("\n仅本次读回原输入一致，其后未知。");
+        if(!currentInputs())retire();else status->setText(observedStatus);
+        connect(verify,&QPushButton::clicked,&dialog,[&,observedStatus]{if(retired)return;if(!currentInputs())retire();else status->setText(observedStatus);});
     }
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     const auto gen=generation_;
     if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==bridge.tree_id()&&pages_->currentWidget()==historyPage_){
-        if(next==1)prepareMigrationBridge();
-        else if(next==2&&environment_&&environment_->isEnabled())environment_->click();
+        if(next==1){
+            if(cvs){if(sameScope())prepareMigrationBridgeForm(true,origin.migrationCvsImportSelection->target,origin.migrationCvsImportSelection->authors);}
+            else prepareMigrationBridge();
+        }else if(next==2&&environment_&&environment_->isEnabled()){
+            if(cvs&&(retired||!currentInputs()))setStatus(tr("旧 CVS 预检已失效；请重新选择当前输入"));
+            else environment_->click();
+        }
     }
 }
 void MainWindow::showMigrationTargetReview(const gitdock::v1::MigrationTargetReview &review){

@@ -4,7 +4,7 @@ use super::*;
 mod recursive_gitlink;
 use super::{commit_note::{paths,strict_oid,sensitive_note,optional},ref_diagnostics::{refs,Snapshot,Ref},
     config_overview::records,private_index_ops::safe_path};
-use crate::pb::{CollaborationLocalQuery,CollaborationLocalResult,CollaborationLocalRow,MissingObjectObservation,MissingObjectObservationState,LocalConfigQuery,
+use crate::pb::{CollaborationLocalQuery,CollaborationLocalResult,CollaborationLocalRow,MissingObjectObservation,MissingObjectObservationState,LocalConfigQuery,SparseIndexMembership,SparseIndexChange,SparseIndexReview,
     RevisionResolveQuery,SnapshotExportQuery,SnapshotExportResult,WorktreeAddReviewQuery,WorktreeAddReviewResult};
 use std::{collections::{BTreeMap,BTreeSet},io::Write};
 use cap_fs_ext::{DirExt,MetadataExt as CapMetadataExt};
@@ -289,6 +289,7 @@ impl Git{
     }
     pub async fn collaboration_local(&self,ctx:&Context,q:&CollaborationLocalQuery,cancel:Cancel)->Result<CollaborationLocalResult>{
         if !matches!(q.screen,54..=57)||q.observe_recursive_local&&q.screen!=54{return Err(invalid());}
+        if q.observe_sparse_index&&(q.screen!=55||q.revision!=ctx.repo.head_oid||ctx.repo.bare||!q.path_key.is_empty()||!q.from_revision.is_empty()||q.batch_size!=0||q.sparse_only||q.boundary||q.initialize||q.recursive||q.observe_recursive_local||!q.previous_missing_oids.is_empty()){return Err(invalid());}
         validate_missing_observations(q,ctx.oid_len)?;
         let(snapshot,config,view)=self.revision_context(ctx,&q.tree_id,true,&cancel).await.map_err(|e|if q.screen==57{pointer_stage("固定仓库与私有对象目录",e)}else{e})?;let dir=view.path();
         let all=refs(&snapshot,ctx.oid_len).map_err(|e|if q.screen==57{pointer_stage("固定引用目录",e)}else{e})?;
@@ -296,6 +297,11 @@ impl Git{
             if config.object_format!=Some(ctx.repo.object_format.as_str()){return Err(failure(ErrorCode::StaleContext,"仓库对象格式已变化或不明确；请重新打开"));}
             missing_observation_head(ctx,&snapshot,&all)?;
         }
+        if q.observe_sparse_index{
+            if config.partial_clone_markers||config.object_format!=Some(ctx.repo.object_format.as_str()){return Err(unsupported());}
+            missing_observation_head(ctx,&snapshot,&all)?;
+        }
+        let mut sparse_physical=None;
         let oid=self.local_resolve(ctx,dir,&snapshot,&all,&q.revision,"commit",&cancel).await.map_err(|e|if q.screen==57{pointer_stage("固定提交解析",e)}else{e})?;
         if !q.previous_missing_oids.is_empty()&&oid!=q.revision{return Err(invalid());}
         let mut v=CollaborationLocalResult{tree_id:q.tree_id.clone(),screen:q.screen,resolved_oid:oid.clone(),..Default::default()};
@@ -339,12 +345,44 @@ impl Git{
                 if q.cone&&q.rules.iter().any(|r|!rows.iter().any(|p|p.path_key.starts_with(format!("{r}/").as_bytes()))){return Err(failure(ErrorCode::InvalidRequest,"目录不在固定树中"));}
                 let path=dir.join("fixed-sparse-rules");std::fs::OpenOptions::new().create_new(true).write(true).open(&path).map_err(|_|failed())?.write_all(&rules).map_err(|_|failed())?;
                 let mut input=Vec::new();for row in &rows{input.extend_from_slice(&row.path_key);input.push(0);}
+                let mut staged=Vec::new();
+                let mut universe=BTreeSet::<Vec<u8>>::new();
+                if q.observe_sparse_index{
+                    // All native index interpretation is in the leased private object view.
+                    if rows.len()>200||oid!=q.revision{return Err(limited());}
+                    universe.extend(rows.iter().map(|row|row.path_key.clone()));
+                    let expected=ctx.opened_identity.ok_or_else(failed)?[1];
+                    let src=PathBuf::from(&ctx.repo.git_dir);let dest=dir.join("index");let worker=cancel.clone();
+                    let physical=tokio::task::spawn_blocking(move||staged_index::capture_physical_bound(&src,expected,Some(&dest),&worker)).await.map_err(|_|failed())??.ok_or_else(unsupported)?;
+                    let inventory=self.index_rows(dir,ctx.oid_len,&cancel).await?;
+                    if inventory.len()>4096||inventory.iter().any(|r|r.stages.len()!=1||r.stages[0].stage!=0||!matches!(r.stages[0].mode,0o100644|0o100755)){return Err(unsupported());}
+                    let args=["diff","--cached","--raw","-z","--no-abbrev","--no-renames","--no-ext-diff","--no-textconv","--no-color","--ita-invisible-in-index","--ignore-submodules=dirty",&oid,"--"].map(str::to_owned);
+                    let(code,raw)=self.private_index_cmd(dir,&args,None,OUTPUT_LIMIT,&cancel).await?;
+                    if code!=Some(0){return Err(unsupported());}
+                    staged=parse_staged(&raw,ctx.oid_len)?;
+                    if staged.len()>200{return Err(limited());}
+                    for row in &staged{
+                        safe_path(&row.path_key)?;
+                        if row.path_key.len()>512||!matches!(row.old_mode,0|0o100644|0o100755)||!matches!(row.new_mode,0|0o100644|0o100755)||
+                            !matches!(StagedChangeKind::try_from(row.kind),Ok(StagedChangeKind::StagedAdded|StagedChangeKind::StagedModified|StagedChangeKind::StagedDeleted)){return Err(unsupported());}
+                        if universe.insert(row.path_key.clone()){input.extend_from_slice(&row.path_key);input.push(0);}
+                    }
+                    if input.len()>256*1024{return Err(limited());}
+                    sparse_physical=Some(physical);
+                }
                 let args=["sparse-checkout".to_owned(),"check-rules".into(),"-z".into(),if q.cone{"--cone".into()}else{"--no-cone".into()},format!("--rules-file={}",history_index::git_path(&path)?)];
                 let(code,out)=self.run_child(self.command(Some(dir),&args),Some(input),cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
-                if code!=Some(0){v.status="native_unavailable_or_invalid".into();}
+                if code!=Some(0){if q.observe_sparse_index{return Err(unsupported());}v.status="native_unavailable_or_invalid".into();}
                 else{
-                    let mut kept=BTreeSet::new();if !out.is_empty(){for key in out.strip_suffix(b"\0").ok_or_else(failed)?.split(|b|*b==0){if !kept.insert(key.to_vec())||!rows.iter().any(|r|r.path_key==key){return Err(failed());}}}
+                    let mut kept=BTreeSet::new();if !out.is_empty(){for key in out.strip_suffix(b"\0").ok_or_else(failed)?.split(|b|*b==0){if !kept.insert(key.to_vec())||(if q.observe_sparse_index{!universe.contains(key)}else{!rows.iter().any(|r|r.path_key==key)}){return Err(failed());}}}
                     for row in &mut rows{row.state=if kept.contains(&row.path_key){"included"}else{"excluded_not_deleted"}.into();}
+                    if let Some(physical)=&sparse_physical{
+                        let changes=staged.into_iter().map(|row|SparseIndexChange{
+                            membership:(if kept.contains(&row.path_key){SparseIndexMembership::SparseIndexIncluded}else{SparseIndexMembership::SparseIndexExcluded}) as i32,
+                            path_key:row.path_key,display_path:row.display_path,kind:row.kind,
+                        }).collect();
+                        v.sparse_index_review=Some(SparseIndexReview{selection:Some(q.clone()),physical_snapshot_id:physical.identity_token(),changes});
+                    }
                     v.total=rows.len() as u32;v.truncated=rows.len()>200;rows.truncate(200);v.rows=rows;v.status="immutable_rule_preview".into();
                 }
             }
@@ -433,6 +471,17 @@ impl Git{
             // config bytes and refs; the parsed format remains tied to it.
             if config.object_format!=Some(ctx.repo.object_format.as_str()){return Err(failure(ErrorCode::StaleContext,"仓库对象格式已变化或不明确；请重新打开"));}
             missing_observation_head(ctx,&snapshot,&all)?;if *cancel.borrow(){return Err(canceled());}
+        }
+        if let Some(physical)=sparse_physical{
+            let expected=ctx.opened_identity.ok_or_else(failed)?[1];
+            let src=PathBuf::from(&ctx.repo.git_dir);let private=dir.to_path_buf();let worker=cancel.clone();
+            let (again,copied)=tokio::task::spawn_blocking(move||->Result<_>{
+                Ok((staged_index::capture_physical_bound(&src,expected,None,&worker)?,staged_index::capture(&private,None,&worker)?))
+            }).await.map_err(|_|failed())??;
+            if again.as_ref()!=Some(&physical)||copied!=Some(physical.digest){return Err(failure(ErrorCode::StaleContext,"暂存索引已变化；例外未知，请重新核对"));}
+            self.revision_recheck(ctx,&q.tree_id,true,&snapshot,&config,&cancel).await?;
+            missing_observation_head(ctx,&snapshot,&all)?;
+            if *cancel.borrow(){return Err(canceled());}
         }
         Ok(v)
     }

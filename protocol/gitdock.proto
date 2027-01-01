@@ -249,7 +249,7 @@ message Request {
     ConfigDraftQuery config_draft = 113;
     LocalConfigQuery maintenance_config = 91;
     LocalConfigQuery alias_config = 71;
-    LocalConfigQuery remote_config = 62;
+    RemoteConfigQuery remote_config = 62;
     ExactRefQuery exact_refs = 51;
     SignatureMetadataQuery signature_metadata = 52;
     TagSignatureReviewQuery tag_signature_review = 706;
@@ -390,6 +390,16 @@ message ContributorStats {
 }
 // Direct fixed common config only. Never return raw values, URLs or effective settings.
 message LocalConfigQuery { string tree_id = 1; }
+// Field 1 is wire-compatible with the legacy direct inventory request.
+// Only an explicitly selected first-commit handoff binds this read to its
+// original physical source and exact direct configuration observation.
+message RemoteConfigQuery { string tree_id = 1; FirstCommitRemoteConfigScope first_commit = 2; }
+message FirstCommitRemoteConfigScope {
+  string expected_head_oid = 1; bytes expected_config_sha256 = 2;
+  uint64 root_device = 3; uint64 root_inode = 4;
+  uint64 git_device = 5; uint64 git_inode = 6;
+  uint64 config_device = 7; uint64 config_inode = 8;
+}
 message LocalConfigOverview {
   string tree_id = 1; uint32 name_count = 2; uint32 email_count = 3;
   bool name_nonempty = 4; bool email_nonempty = 5;
@@ -469,7 +479,7 @@ message MaintenanceConfigOverview {
  uint32 task_setting_count = 7; uint32 include_count = 8;
 }
 message AliasConfigOverview { string tree_id = 1; repeated AliasConfigRow aliases = 2; uint32 include_count = 3; bool direct_source_observed=4; }
-message RemoteConfigOverview { string tree_id = 1; repeated RemoteConfigRow remotes = 2; uint32 include_count = 3; bool rewrite_rules_present = 4; }
+message RemoteConfigOverview { string tree_id = 1; repeated RemoteConfigRow remotes = 2; uint32 include_count = 3; bool rewrite_rules_present = 4; string bound_first_commit_oid = 5; }
 message ExactRefQuery { string tree_id = 1; repeated string inputs = 2; bool reachable = 3; bool tags_only = 4; }
 message ExactRefRow {
   string input = 1; string oid = 2; string commit_oid = 3; string object_type = 4;
@@ -2456,6 +2466,7 @@ message CollaborationLocalQuery {
   bool boundary = 10; bool initialize = 11; bool recursive = 12;
   bool observe_recursive_local = 13; // separate explicit local-only read, never update/init
   repeated string previous_missing_oids = 14; // GD056 same fixed scope, explicit fresh local observation only
+  bool observe_sparse_index = 15; // GD055 explicit current HEAD/index observation only
 }
 message CollaborationLocalRow {
   bytes path_key = 1; string display_path = 2; string oid = 3;
@@ -2473,6 +2484,13 @@ enum MissingObjectObservationState {
   NOT_OBSERVED = 3;
 }
 message MissingObjectObservation { string oid = 1; MissingObjectObservationState state = 2; }
+enum SparseIndexMembership {
+  SPARSE_INDEX_MEMBERSHIP_UNSPECIFIED = 0;
+  SPARSE_INDEX_INCLUDED = 1;
+  SPARSE_INDEX_EXCLUDED = 2;
+}
+message SparseIndexChange { bytes path_key = 1; string display_path = 2; StagedChangeKind kind = 3; SparseIndexMembership membership = 4; }
+message SparseIndexReview { CollaborationLocalQuery selection = 1; string physical_snapshot_id = 2; repeated SparseIndexChange changes = 3; }
 message CollaborationLocalResult {
   string tree_id = 1; uint32 screen = 2; string status = 3; string resolved_oid = 4;
   repeated CollaborationLocalRow rows = 5; uint32 total = 6; bool truncated = 7;
@@ -2483,6 +2501,7 @@ message CollaborationLocalResult {
   bool lfs_catalog_known = 15; // completed clean fixed catalog query; false is unknown, not absence
   bool recursive_local_observed = 16; // bounded local observation only; not an update or clean claim
   repeated MissingObjectObservation previous_missing_observations = 17; // exact requested order, not recovery
+  SparseIndexReview sparse_index_review = 18; // observed staged deltas only; no worktree or apply claim
 }
 // GD058/059: private bounded output only. Never accepts a destination path.
 message SnapshotExportQuery {

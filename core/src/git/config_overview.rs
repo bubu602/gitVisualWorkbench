@@ -1,6 +1,6 @@
 //! Direct config observations: no includes, no effective config, no value disclosure.
 use super::*;
-use crate::pb::{LocalConfigQuery,LocalConfigOverview,RemoteConfigOverview,RemoteConfigRow};
+use crate::pb::{LocalConfigQuery,LocalConfigOverview,RemoteConfigQuery,RemoteConfigOverview,RemoteConfigRow};
 use crate::worktree_capture::{LocalConfigObservation,ObservationSeal};
 use std::collections::{BTreeMap,BTreeSet};
 
@@ -196,6 +196,9 @@ impl Git{
         let git_dir=PathBuf::from(&ctx.repo.git_dir);let common=PathBuf::from(&ctx.repo.common_dir);
         let worker=cancel.clone();
         let observed=tokio::task::spawn_blocking(move||LocalConfigObservation::capture(&git_dir,&common,&worker)).await.map_err(|_|failed())??;
+        Box::pin(self.parse_direct_config_observation(ctx,q,cancel,observed)).await
+    }
+    async fn parse_direct_config_observation(&self,ctx:&Context,q:&LocalConfigQuery,cancel:&Cancel,observed:LocalConfigObservation)->Result<(Vec<u8>,(u64,ObservationSeal))>{
         let scratch=Self::private_git_cache(ctx,None)?;
         let source=observed.bytes()?;
         let limit=crate::worktree_policy::MAX_CONFIG_BYTES;
@@ -830,9 +833,41 @@ impl Git{
         }
         Ok(result)
     }
-    pub async fn remote_config_overview(&self,ctx:&Context,q:&LocalConfigQuery,cancel:Cancel)->Result<RemoteConfigOverview>{
-        let raw=self.direct_config_records(ctx,q,&cancel).await?;
-        let mut result=RemoteConfigOverview{tree_id:q.tree_id.clone(),..Default::default()};
+    pub async fn remote_config_overview(&self,ctx:&Context,q:&RemoteConfigQuery,cancel:Cancel)->Result<RemoteConfigOverview>{
+        let local=LocalConfigQuery{tree_id:q.tree_id.clone()};
+        let (raw,bound_oid)=if let Some(bound)=&q.first_commit{
+            let stale=||failure(ErrorCode::StaleContext,"首次提交或直接配置观察已变化，请重新打开");
+            direct_context(ctx,&q.tree_id)?;
+            if !cfg!(target_os="linux")||ctx.repo.bare||ctx.repo.shallow||!ctx.repo.sequence.is_empty()||ctx.head_ref_raw!="refs/heads/main"||
+                !is_oid(&bound.expected_head_oid,ctx.oid_len)||bound.expected_head_oid!=ctx.repo.head_oid||bound.expected_config_sha256.len()!=32||
+                bound.root_inode==0||bound.git_inode==0||bound.config_inode==0{return Err(stale());}
+            let expected=[(bound.root_device,bound.root_inode),(bound.git_device,bound.git_inode),(bound.git_device,bound.git_inode)];
+            if ctx.opened_identity!=Some(expected)||repository_identity(&ctx.repo)?!=expected{return Err(stale());}
+            let root=PathBuf::from(&ctx.repo.root);let git_dir=PathBuf::from(&ctx.repo.git_dir);let common=PathBuf::from(&ctx.repo.common_dir);
+            let config_identity=(bound.config_device,bound.config_inode);let digest=bound.expected_config_sha256.clone();let oid=bound.expected_head_oid.clone();let worker=cancel.clone();
+            let observed=tokio::task::spawn_blocking(move||LocalConfigObservation::capture_first_commit(&root,&git_dir,&common,expected,config_identity,&digest,&oid,&worker)).await.map_err(|_|failed())??;
+            // The first commit object was read by the same no-follow
+            // metadata capability. Never launch Git against source objects
+            // or an alternate, or ask source Git to resolve configuration.
+            let commit=observed.first_commit_bytes()?;
+            let end=commit.windows(2).position(|v|v==b"\n\n").ok_or_else(stale)?;
+            let mut lines=commit[..end].split(|b|*b==b'\n');
+            let tree=lines.next().and_then(|line|line.strip_prefix(b"tree ")).and_then(|v|std::str::from_utf8(v).ok()).ok_or_else(stale)?;
+            let identity=|line:Option<&[u8]>,prefix:&[u8]|line.and_then(|v|v.strip_prefix(prefix)).is_some_and(|v|!v.is_empty()&&v.len()<=2048&&!v.iter().any(|b|b.is_ascii_control()));
+            if !is_oid(tree,ctx.oid_len)||tree.bytes().all(|b|b==b'0')||!identity(lines.next(),b"author ")||!identity(lines.next(),b"committer ")||lines.next().is_some(){return Err(stale());}
+            // In an empty private format-matched Git repository, hash the
+            // captured raw commit only. No source path or alternate is used.
+            let scratch=Self::private_git_cache(ctx,None)?;let format=format!("--object-format={}",ctx.repo.object_format);
+            self.query(scratch.path(),&["init","--bare","--template=","--initial-branch=main",&format,"."],&cancel).await?;
+            let (code,hash)=self.run_input(Some(scratch.path()),&["hash-object","-t","commit","--stdin"].map(str::to_owned),Some(commit),cancel.clone()).await?;
+            if code!=Some(0)||line(&hash)?!=bound.expected_head_oid{return Err(stale());}
+            // The parser uses only the bound exact copy, then rechecks the
+            // same config plus fixed HEAD/ref and source identities.
+            let (raw,_)=Box::pin(self.parse_direct_config_observation(ctx,&local,&cancel,observed)).await?;
+            if ctx.opened_identity!=Some(expected)||repository_identity(&ctx.repo)?!=expected{return Err(stale());}
+            (raw,bound.expected_head_oid.clone())
+        }else{(Box::pin(self.direct_config_records(ctx,&local,&cancel)).await?,String::new())};
+        let mut result=RemoteConfigOverview{tree_id:q.tree_id.clone(),bound_first_commit_oid:bound_oid,..Default::default()};
         let mut remotes=BTreeMap::<Vec<u8>,RemoteConfigRow>::new();
         for (key,value) in records(&raw)?{
             if is_include(key){result.include_count+=1;}

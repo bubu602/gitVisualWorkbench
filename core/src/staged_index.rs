@@ -61,6 +61,28 @@ pub(crate) fn capture_physical(git_dir:&Path,destination:Option<&Path>,cancel:&C
     -> Result<Option<PhysicalSnapshot>> {
     check_cancel(cancel)?;
     let root=Dir::open_ambient_dir(git_dir,ambient_authority()).map_err(|_| failed())?;
+    capture_physical_in(&root,destination,cancel)
+}
+/// GD055: bind the source leaf to the physically opened Git directory.
+pub(crate) fn capture_physical_bound(git_dir:&Path,expected:(u64,u64),destination:Option<&Path>,cancel:&Cancel)
+    -> Result<Option<PhysicalSnapshot>> {
+    check_cancel(cancel)?;
+    let root=Dir::open_ambient_dir(git_dir,ambient_authority()).map_err(|_| failed())?;
+    let md=root.dir_metadata().map_err(|_|failed())?;
+    if !md.is_dir()||(CapMetadataExt::dev(&md),CapMetadataExt::ino(&md))!=expected{return Err(stale());}
+    match root.symlink_metadata("index.lock"){
+        Ok(_)=>return Err(git::failure(ErrorCode::Busy,"索引被占用，请重新读取")),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),
+        Err(_)=>return Err(failed()),
+    }
+    let result=capture_physical_in(&root,destination,cancel)?;
+    match root.symlink_metadata("index.lock"){
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(result),
+        Ok(_)=>Err(stale()),
+        Err(_)=>Err(failed()),
+    }
+}
+fn capture_physical_in(root:&Dir,destination:Option<&Path>,cancel:&Cancel)->Result<Option<PhysicalSnapshot>> {
     let before=match root.symlink_metadata("index") {
         Ok(m)=>m,
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
@@ -158,6 +180,21 @@ mod tests {
         assert!(matches!(capture(source.path(),None,&cancel),Err(f) if f.code==ErrorCode::ResourceLimit as i32));
         sender.send(true).unwrap();
         assert!(matches!(capture(source.path(),None,&cancel),Err(f) if f.code==ErrorCode::Canceled as i32));
+    }
+
+    #[test]
+    fn bound_capture_refuses_distinct_directory_and_lock() {
+        let source=tempfile::tempdir().unwrap();let other=tempfile::tempdir().unwrap();let copy=tempfile::tempdir().unwrap();
+        let index=source.path().join("index");let output=copy.path().join("index");let (_sender,cancel)=tokio::sync::watch::channel(false);
+        fs::write(&index,b"same-index-fixture").unwrap();fs::write(other.path().join("index"),b"same-index-fixture").unwrap();
+        let root=Dir::open_ambient_dir(source.path(),ambient_authority()).unwrap();let md=root.dir_metadata().unwrap();
+        let expected=(CapMetadataExt::dev(&md),CapMetadataExt::ino(&md));
+        assert!(matches!(capture_physical_bound(other.path(),expected,Some(&output),&cancel),Err(f) if f.code==ErrorCode::StaleContext as i32));assert!(!output.exists());
+        fs::write(source.path().join("index.lock"),b"fixture lock").unwrap();
+        assert!(matches!(capture_physical_bound(source.path(),expected,Some(&output),&cancel),Err(f) if f.code==ErrorCode::Busy as i32));assert!(!output.exists());
+        fs::remove_file(source.path().join("index.lock")).unwrap();
+        let selected=capture_physical_bound(source.path(),expected,Some(&output),&cancel).unwrap().unwrap();
+        assert_eq!(capture_physical_bound(source.path(),expected,None,&cancel).unwrap(),Some(selected));assert_eq!(fs::read(output).unwrap(),fs::read(index).unwrap());
     }
 
     #[test]

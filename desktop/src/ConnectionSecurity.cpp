@@ -42,7 +42,7 @@ void MainWindow::openConnectionSecurityForm(bool credentialsOnly,const std::opti
     if(cacheReturn&&(credentialsOnly||!componentCacheSourceCurrent(*cacheReturn)||generation_!=cacheReturn->generation||
         id_!=cacheReturn->request||pages_->currentWidget()!=cacheReturn->sourcePage.data())){setStatus(tr("原缓存诊断已失效；请重新观察。"));return;}
     leavePreview();pages_->setCurrentWidget(historyPage_);
-    const auto bound=repo_.tree_id();const auto gen=generation_;
+    const auto bound=repo_.tree_id();const auto gen=generation_;const auto browserNavigation=browserDiagnosticNavigation_;
     QDialog d(this);d.setWindowTitle(tr("身份与连接 · 安全观察"));d.resize(720,425);
     auto *l=new QVBoxLayout(&d);l->addWidget(text(tr("仅直接本仓库配置。全局、系统和实际生效来源未验证；不读取凭据文件、不运行助手或脚本、不启动浏览器。")));
     auto *mode=new QComboBox;mode->setObjectName("connectionSecurityMode");
@@ -66,13 +66,34 @@ void MainWindow::openConnectionSecurityForm(bool credentialsOnly,const std::opti
     auto update=[&]{cache->setVisible(mode->currentIndex()==1);hookBox->setVisible(mode->currentIndex()==2);read->setChecked(false);};connect(mode,&QComboBox::currentIndexChanged,&d,update);update();
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *go=buttons->addButton(tr("观察 / 预览（只读）"),QDialogButtonBox::AcceptRole);go->setObjectName("connectionSecurityCheck");l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=bound||pages_->currentWidget()!=historyPage_)return;
+    if(!cacheReturn&&mode->currentIndex()==3&&(pending_||browserNavigation!=browserDiagnosticNavigation_))return;
     if(cacheReturn&&(!componentCacheSourceCurrent(*cacheReturn)||generation_!=cacheReturn->generation||id_!=cacheReturn->request)){setStatus(tr("原缓存诊断已失效；请重新观察。"));return;}
     gitdock::v1::Request req;auto *v=req.mutable_connection_security();v->set_tree_id(bound);v->set_kind(cacheReturn?2:mode->currentIndex()+1);
     if(cacheReturn){v->set_cache_draft_seconds(cacheReturn->seconds);v->set_verify_component_cache_scope(true);}
     else if(mode->currentIndex()==1)v->set_cache_draft_seconds(static_cast<uint32_t>(period->value())*(unit->currentIndex()==0?60u:1u));
     if(mode->currentIndex()==2){v->set_hook_name(hook->currentText().toStdString());v->set_explicitly_read_hook(read->isChecked());}
     if(credentialsOnly&&v->kind()!=1)return;
-    Job job{Kind::ConnectionSecurity,std::move(req)};job.componentCredentialSettings=credentialsOnly;job.componentCacheReturn=cacheReturn;queue(std::move(job));
+    Job job{Kind::ConnectionSecurity,std::move(req)};job.componentCredentialSettings=credentialsOnly;job.componentCacheReturn=cacheReturn;
+    if(job.request.connection_security().kind()==4)job.browserDiagnosticNavigation=browserNavigation;
+    queue(std::move(job));
+}
+bool MainWindow::browserDiagnosticPresentationCurrent(const Job &job) const{
+    return job.kind==Kind::ConnectionSecurity&&job.request.has_connection_security()&&job.request.connection_security().kind()==4&&
+        job.browserDiagnosticNavigation&&*job.browserDiagnosticNavigation==browserDiagnosticNavigation_&&
+        hasRepo_&&handshaken_&&core_.ready()&&!pending_&&pages_->currentWidget()==historyPage_&&
+        job.request.connection_security().tree_id()==repo_.tree_id()&&job.request.generation()==generation_;
+}
+bool MainWindow::browserDiagnosticCancelAckMayUpdateStatus(const gitdock::v1::Response &r) const{
+    // Toolbar cancellation advances generation, but the live browser view
+    // may still own the cancel control's status. Match the actual control
+    // identity instead of requiring the original query generation.
+    return active_&&active_->kind==Kind::ConnectionSecurity&&active_->request.has_connection_security()&&
+        active_->request.connection_security().kind()==4&&active_->browserDiagnosticNavigation&&
+        *active_->browserDiagnosticNavigation==browserDiagnosticNavigation_&&hasRepo_&&handshaken_&&core_.ready()&&!pending_&&
+        pages_->currentWidget()==historyPage_&&active_->request.connection_security().tree_id()==repo_.tree_id()&&
+        cancelSent_&&r.has_cancel()&&r.cancel().accepted()&&r.cancel().target_request_id()==active_->request.request_id()&&
+        r.request_id()==id_&&r.generation()==generation_&&
+        (status_->text()==tr("正在查询…")||status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…"));
 }
 void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v,const std::optional<ComponentCacheReturn> &cacheReturn){
     if(v.kind()<1||v.kind()>4||v.write_allowed()||!v.effective_unknown())return;
@@ -90,13 +111,16 @@ void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v
             setStatus(tr("缓存设置与原 GD-196 直接观察不再一致；未进入草稿，请重新诊断。"));return;
         }
     }
-    const auto gen=generation_,request=id_;
+    const auto gen=generation_,request=id_,browserNavigation=browserDiagnosticNavigation_;
     const auto source=repo_;
     const auto currentScope=[&]{return hasRepo_&&!active_&&!pending_&&generation_==gen&&id_==request&&
         repo_.repo_id()==source.repo_id()&&repo_.tree_id()==source.tree_id()&&repo_.tree_id()==v.tree_id()&&
         repo_.root()==source.root()&&repo_.git_dir()==source.git_dir()&&repo_.common_dir()==source.common_dir()&&
         repo_.object_format()==source.object_format()&&repo_.head_oid()==source.head_oid()&&repo_.head_ref()==source.head_ref()&&
         pages_->currentWidget()==historyPage_;};
+    const auto browserCurrent=[&]{return currentScope()&&handshaken_&&core_.ready()&&browserNavigation==browserDiagnosticNavigation_;};
+    constexpr int browserAuditExit=2;
+    QTimer *browserGuard=nullptr;
     QDialog d(this);d.resize(920,560);
     d.setWindowTitle(v.kind()==1?tr("凭据助手（本地直接配置）"):v.kind()==2?tr("凭据缓存策略预览"):v.kind()==3?tr("标准钩子审查（不执行）"):tr("浏览器诊断"));
     auto *l=new QVBoxLayout(&d);l->addWidget(text(tr("作用域：当前仓库直接配置；有效环境未知。include 记录 %1。未授予写入或启动授权。").arg(v.includes())));
@@ -191,6 +215,8 @@ void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v
         if(v.script_lines_size()){auto *body=new QTextEdit;body->setReadOnly(true);body->setObjectName("securityHookText");QStringList lines;for(const auto &s:v.script_lines())lines<<cs(s);body->setPlainText(lines.join('\n'));l->addWidget(body);}
         auto *run=new QPushButton(tr("试运行（未开放）"));run->setEnabled(false);l->addWidget(run);
     }else{
+        if(!browserCurrent())return;
+        d.setObjectName("browserDiagnosticResult");
         const auto browser=v.browser_choice()=="custom"?tr("未知或自定义程序（原字符串隐藏）"):
             v.browser_choice().empty()?tr("未观察到直接选择"):cs(v.browser_choice());
         auto *source=text(tr("仓库直接浏览器字段：%1；自定义启动配置：%2；观察到的选择：%3。有效配置未知，未运行配置字符串。").arg(v.browser_config_count()).arg(v.custom_browser_count()).arg(browser));
@@ -198,10 +224,18 @@ void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v
         auto *table=new QTableWidget(4,2,&d);table->setHorizontalHeaderLabels({tr("本地路径候选"),tr("仅查找可执行文件")});table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);table->setEditTriggers(QAbstractItemView::NoEditTriggers);
         const QStringList names{"firefox","chrome","chromium","xdg-open"};for(int i=0;i<names.size();++i){table->setItem(i,0,new QTableWidgetItem(names[i]));table->setItem(i,1,new QTableWidgetItem(QStandardPaths::findExecutable(names[i]).isEmpty()?tr("当前 PATH 未找到"):tr("找到，启动能力未检测")));}l->addWidget(table);
         auto *back=new QPushButton(tr("返回浏览器帮助主题"));back->setObjectName("browserDiagnosticHelp");l->addWidget(back);connect(back,&QPushButton::clicked,&d,&QDialog::accept);
+        auto *auditExit=new QPushButton(tr("关闭诊断并查看任务与操作日志"));auditExit->setObjectName("browserDiagnosticAuditExit");l->addWidget(auditExit);
+        connect(auditExit,&QPushButton::clicked,&d,[&]{if(browserCurrent())d.done(browserAuditExit);else d.reject();});
+        browserGuard=new QTimer(&d);browserGuard->setInterval(100);connect(browserGuard,&QTimer::timeout,&d,[&]{if(!browserCurrent())d.reject();});browserGuard->start();
     }
     auto *close=new QPushButton(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&d,&QDialog::reject);
     if(cacheReturn){if(auto *rows=d.findChild<QTableWidget*>("securityHelpers")){rows->clearSelection();rows->setCurrentItem(nullptr);}close->setDefault(true);close->setFocus();}
-    if(d.exec()==QDialog::Accepted&&v.kind()==4&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_)showCommandCenter(true,QStringLiteral("GD-168"));
+    const int outcome=d.exec();
+    if(browserGuard)browserGuard->stop();
+    if(v.kind()==4&&browserCurrent()){
+        if(outcome==QDialog::Accepted)showCommandCenter(true,QStringLiteral("GD-168"));
+        else if(outcome==browserAuditExit){if(auto *audit=findChild<QPushButton*>("taskAuditButton");audit&&audit->isEnabled())audit->click();}
+    }
 }
 
 void MainWindow::openTransportSecurity(){

@@ -1,5 +1,6 @@
 #include "OwnedFirstDialog.h"
 #include "CoreClient.h"
+#include "FirstCommitRemoteReview.h"
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -506,7 +507,8 @@ static void showOwnedReplayDialog(QWidget *parent,const QString &gitPath,const Q
     QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);refresh();d.exec();QObject::disconnect(&core,nullptr,&d,nullptr);core.closeSession();
 }
 
-static bool showOrdinaryFirstDialogImpl(QWidget *parent,const QString &gitPath,const QString &repoPath,const std::vector<std::string> &pathKeys,const QString &message,bool multi){
+static bool showOrdinaryFirstDialogImpl(QWidget *parent,const QString &gitPath,const QString &repoPath,const std::vector<std::string> &pathKeys,const QString &message,bool multi,FirstCommitRemoteReview::Receipt *remoteAuthority){
+    if(remoteAuthority)remoteAuthority->verifiedCommit.clear();
     auto keys=pathKeys;std::sort(keys.begin(),keys.end());const std::string pathKey=keys.size()==1?keys.front():std::string{};
     QDialog d(parent);d.setWindowTitle(multi?tr("普通仓库 · 多文件首次提交"):tr("普通仓库 · 严格首次提交"));d.resize(800,670);CoreClient core(&d);auto *l=new QVBoxLayout(&d);
     auto *notice=new QLabel(multi?tr("只支持受信任直接 Linux 未出生 main 仓库，最多四个根层普通文件，必须明确选择全部暂存成员。暂存内容和实际工作文件分别独立备份恢复；首次提交仅使用暂存内容，保留未暂存的工作文件。默认无额外工作文件；可单独选择严格四文件模式，保留一项字面共享规则忽略文件。存在任意源钩子时拒绝，不执行、不绕过；不推送、不自动重试。"):tr("只支持受信任的直接 Linux 未出生 main 仓库、单个根层普通暂存文件、工作文件与暂存内容相同且没有额外文件。复核时生成独立私有备份与原始索引副本。提交后索引和工作文件不变，不推送、不调用钩子、不自动重试。"),&d);
@@ -523,12 +525,15 @@ static bool showOrdinaryFirstDialogImpl(QWidget *parent,const QString &gitPath,c
     auto *confirm=new QPushButton(tr("最终确认首次提交"),&d);confirm->setObjectName("ordinaryFirstConfirmRun");l->addWidget(confirm);
     auto *vault=new QLineEdit(&d);vault->setPlaceholderText(tr("已知私有备份标识，可重新打开后只读核验"));l->addWidget(vault);
     auto *recover=new QPushButton(tr("只读核验已知回执"),&d);l->addWidget(recover);
+    auto *remoteReview=new QPushButton(tr("核对远程配置（GD-047，只读）"),&d);remoteReview->setObjectName("ordinaryFirstRemoteReview");remoteReview->hide();l->addWidget(remoteReview);
     auto *close=new QPushButton(tr("关闭"),&d);close->setObjectName("ordinaryFirstClose");l->addWidget(close);
     enum Phase{Idle,Hello,Open,Plan,Confirm,Recover};Phase phase=Idle,next=Idle;quint64 serial=0,gen=0,pending=0,pendingGen=0,planGen=0;
-    bool handshaken=false,submitted=false,changed=false;std::optional<OrdinaryFirstPlan> plan;std::string tree;OrdinaryFirstPlanRequest draft;OrdinaryFirstMultiPlanRequest multiDraft;OrdinaryFirstFourPlanRequest fourDraft;bool fourMode=false,hookMode=false;
+    bool handshaken=false,submitted=false,changed=false,remoteOpened=false;std::string completedForRemote;std::optional<OrdinaryFirstPlan> plan;std::string tree;OrdinaryFirstPlanRequest draft;OrdinaryFirstMultiPlanRequest multiDraft;OrdinaryFirstFourPlanRequest fourDraft;bool fourMode=false,hookMode=false;
     auto refresh=[&]{const bool busy=phase!=Idle;name->setEnabled(!busy&&!plan);email->setEnabled(!busy&&!plan);msg->setReadOnly(busy||plan);consent->setEnabled(!busy&&!plan);four->setEnabled(multi&&!busy&&!plan);kept->setEnabled(multi&&four->isChecked()&&!busy&&!plan);auditedHook->setEnabled(multi&&four->isChecked()&&!busy&&!plan);
         planButton->setEnabled(!busy&&!plan&&!keys.empty()&&keys.size()<=(multi?4u:1u)&&(!four->isChecked()||(keys.size()==3&&!kept->text().isEmpty()))&&consent->isChecked()&&!name->text().isEmpty()&&!email->text().isEmpty()&&!msg->toPlainText().trimmed().isEmpty());
-        confirm->setEnabled(!busy&&plan&&plan->publication_authorized()&&!submitted);recover->setEnabled(!busy&&idValid(vault->text().toStdString())&&(!plan||submitted));};
+        confirm->setEnabled(!busy&&plan&&plan->publication_authorized()&&!submitted);recover->setEnabled(!busy&&idValid(vault->text().toStdString())&&(!plan||submitted));
+        const bool remoteReady=remoteAuthority&&remoteOpened&&!busy&&handshaken&&plan&&submitted&&!completedForRemote.empty()&&completedForRemote==plan->candidate_oid()&&remoteAuthority->headCurrent(completedForRemote);
+        remoteReview->setVisible(remoteReady);remoteReview->setEnabled(remoteReady);};
     auto send=[&](Request r,Phase p,quint64 g){r.set_request_id(++serial);r.set_generation(g);phase=p;pending=serial;pendingGen=g;if(!core.send(r)){phase=Idle;review->setText(tr("核心不可用；不会自动重放。"));}refresh();};
     std::function<void(Phase)> start;
     start=[&](Phase p){if(!handshaken){next=p;phase=Hello;refresh();if(!core.ready())core.start();else{Request r;auto *h=r.mutable_hello();h->set_major(1);h->set_git_executable(gitPath.toStdString());send(std::move(r),Hello,++gen);}return;}
@@ -537,12 +542,12 @@ static bool showOrdinaryFirstDialogImpl(QWidget *parent,const QString &gitPath,c
         else if(p==Recover){auto *q=hookMode?r.mutable_ordinary_first_hook_recover():fourMode?r.mutable_ordinary_first_four_recover():multi?r.mutable_ordinary_first_multi_recover():r.mutable_ordinary_first_recover();q->set_tree_id(tree);q->set_vault_id(vault->text().toStdString());send(std::move(r),Recover,++gen);}
     };
     QObject::connect(&core,&CoreClient::online,&d,[&]{if(phase!=Hello)return;Request r;auto *h=r.mutable_hello();h->set_major(1);h->set_git_executable(gitPath.toStdString());send(std::move(r),Hello,++gen);});
-    QObject::connect(&core,&CoreClient::offline,&d,[&](const QString&t){phase=Idle;handshaken=false;tree.clear();review->setText(t+tr("。保留备份标识，只读核验；不重放。"));refresh();});
+    QObject::connect(&core,&CoreClient::offline,&d,[&](const QString&t){phase=Idle;handshaken=false;tree.clear();remoteOpened=false;completedForRemote.clear();review->setText(t+tr("。保留备份标识，只读核验；不重放。"));refresh();});
     QObject::connect(&core,&CoreClient::response,&d,[&](const Response&r){
         if(phase==Idle||r.request_id()!=pending||r.generation()!=pendingGen)return;auto p=phase;phase=Idle;
         if(r.has_failure()){review->setText(QString::fromStdString(r.failure().message())+tr("。未证明提交成功，不自动重放。"));refresh();return;}
         if(p==Hello){if(!r.has_hello()||r.hello().major()!=1||!r.hello().read_only()){review->setText(tr("握手无效。"));refresh();return;}handshaken=true;start(next);return;}
-        if(p==Open){if(!r.has_repository()||r.repository().root()!=repoPath.toStdString()||r.repository().bare()||r.repository().head_ref()!="refs/heads/main"){review->setText(tr("仓库身份或范围不符。"));refresh();return;}tree=r.repository().tree_id();start(next);return;}
+        if(p==Open){if(!r.has_repository()||r.repository().root()!=repoPath.toStdString()||r.repository().bare()||r.repository().head_ref()!="refs/heads/main"){review->setText(tr("仓库身份或范围不符。"));refresh();return;}tree=r.repository().tree_id();remoteOpened=remoteAuthority&&remoteAuthority->matchesUnborn(r.repository());start(next);return;}
         if(p==Plan&&((hookMode&&r.has_ordinary_first_hook_plan())||(!hookMode&&fourMode&&r.has_ordinary_first_four_plan())||(!fourMode&&multi&&r.has_ordinary_first_multi_plan())||(!multi&&r.has_ordinary_first_plan()))){
             if(hookMode&&(!r.ordinary_first_hook_plan().has_plan()||!r.ordinary_first_hook_plan().exact_policy_verified()||!r.ordinary_first_hook_plan().hook_run_pending()||r.ordinary_first_hook_plan().hook_digest().size()!=32||r.ordinary_first_hook_plan().interpreter_digest().size()!=32)){review->setText(tr("精确审计钩子证明不一致；禁止执行。"));refresh();return;}
             const auto &v=hookMode?r.ordinary_first_hook_plan().plan():fourMode?r.ordinary_first_four_plan():multi?r.ordinary_first_multi_plan():r.ordinary_first_plan();const auto len=int(v.candidate_oid().size());
@@ -575,14 +580,14 @@ static bool showOrdinaryFirstDialogImpl(QWidget *parent,const QString &gitPath,c
             if(h.hook_exit_code()!=0||!h.publication_attempted()||!h.safe_reason().empty()||h.publication_unknown()||!h.has_result()){review->setText(tr("固定钩子或发布结果未证实；保留备份，不自动重试。"));refresh();return;}
             const auto &v=h.result();const bool complete=v.state()==FIRST_COMMIT_TASK_STATE_COMPLETED;
             if(v.workspace_id()!=vault->text().toStdString()||v.task_id()<=0||v.sequence()<=0||v.plan_id()!=plan->plan_id()||(complete&&v.verified_commit_oid()!=plan->candidate_oid())){review->setText(tr("发布回执不一致；只读核验。"));refresh();return;}
-            if(complete){changed=true;review->setText(tr("commit-msg 退出码 0；首次提交已实际核验：%1").arg(QString::fromStdString(v.verified_commit_oid())));}else review->setText(tr("钩子通过，但提交未确认成功；保留备份，不重试。"));
+            if(complete){changed=true;completedForRemote=v.verified_commit_oid();review->setText(tr("commit-msg 退出码 0；首次提交已实际核验：%1").arg(QString::fromStdString(v.verified_commit_oid())));}else review->setText(tr("钩子通过，但提交未确认成功；保留备份，不重试。"));
         }else if((p==Confirm&&!hookMode&&(fourMode?r.has_ordinary_first_four_confirm():multi?r.has_ordinary_first_multi_confirm():r.has_ordinary_first_confirm()))||(p==Recover&&(hookMode?r.has_ordinary_first_hook_recover():fourMode?r.has_ordinary_first_four_recover():multi?r.has_ordinary_first_multi_recover():r.has_ordinary_first_recover()))){
             const auto &v=p==Confirm?(fourMode?r.ordinary_first_four_confirm():multi?r.ordinary_first_multi_confirm():r.ordinary_first_confirm()):(hookMode?r.ordinary_first_hook_recover():fourMode?r.ordinary_first_four_recover():multi?r.ordinary_first_multi_recover():r.ordinary_first_recover());
             const bool complete=v.state()==FIRST_COMMIT_TASK_STATE_COMPLETED;
             if(v.workspace_id()!=vault->text().toStdString()||v.task_id()<=0||v.sequence()<=0||v.plan_id().size()!=32||
                 (p==Confirm&&(!plan||v.plan_id()!=plan->plan_id()))||(complete&&!hexOid(v.verified_commit_oid(),40)&&!hexOid(v.verified_commit_oid(),64))||
                 (complete&&plan&&v.verified_commit_oid()!=plan->candidate_oid())){review->setText(tr("回执不一致；只读核验。"));refresh();return;}
-            if(complete){changed=true;review->setText(tr("任务 %1 · 普通仓库首次提交已核验：\n%2").arg(v.task_id()).arg(QString::fromStdString(v.verified_commit_oid())));}
+            if(complete){changed=true;if(p==Confirm)completedForRemote=v.verified_commit_oid();review->setText(tr("任务 %1 · 普通仓库首次提交已核验：\n%2").arg(v.task_id()).arg(QString::fromStdString(v.verified_commit_oid())));}
             else review->setText(tr("任务 %1 · 尚未确认成功。只读核验，不重试。").arg(v.task_id()));
         }else review->setText(tr("意外核心响应。"));refresh();
     });
@@ -593,12 +598,18 @@ static bool showOrdinaryFirstDialogImpl(QWidget *parent,const QString &gitPath,c
         else{draft.Clear();draft.set_path_key(pathKey);draft.set_author_name(name->text().toUtf8().toStdString());draft.set_author_email(email->text().toUtf8().toStdString());draft.set_message(msg->toPlainText().toUtf8().toStdString());draft.set_explicitly_review(true);draft.set_explicitly_private_backup(true);}start(Plan);});
     QObject::connect(confirm,&QPushButton::clicked,&d,[&]{if(!confirm->isEnabled()||!plan)return;QMessageBox box(QMessageBox::Warning,tr("最终确认普通仓库首次提交"),hookMode?tr("明确执行固定审计 commit-msg 前缀策略；仅退出码 0 才发布已复核首次提交。退出码 1 保留草稿，无源提交；不执行其他脚本、不推送。"):tr("仅写入已复核的首次提交，索引和工作文件原样保留，不推送。"),QMessageBox::Yes|QMessageBox::No,&d);box.setObjectName("ordinaryFirstFinalConfirm");box.setDefaultButton(QMessageBox::No);if(box.exec()!=QMessageBox::Yes)return;
         Request r;OrdinaryFirstConfirmRequest *q=nullptr;if(hookMode){auto *h=r.mutable_ordinary_first_hook_confirm();h->set_explicitly_run_audited_commit_msg(true);q=h->mutable_confirmation();}else q=fourMode?r.mutable_ordinary_first_four_confirm():multi?r.mutable_ordinary_first_multi_confirm():r.mutable_ordinary_first_confirm();q->set_tree_id(tree);q->set_vault_id(plan->vault_id());q->set_plan_id(plan->plan_id());q->set_receipt_digest(plan->receipt_digest());q->set_challenge(plan->challenge());q->set_explicitly_confirmed(true);submitted=true;changed=true;send(std::move(r),Confirm,planGen);});
-    QObject::connect(recover,&QPushButton::clicked,&d,[&]{if(recover->isEnabled()){if(!plan){fourMode=multi&&four->isChecked();hookMode=fourMode&&auditedHook->isChecked();}start(Recover);}});
+    QObject::connect(recover,&QPushButton::clicked,&d,[&]{if(recover->isEnabled()){completedForRemote.clear();if(!plan){fourMode=multi&&four->isChecked();hookMode=fourMode&&auditedHook->isChecked();}start(Recover);}});
+    QObject::connect(remoteReview,&QPushButton::clicked,&d,[&]{
+        if(!remoteReview->isEnabled())return;
+        if(remoteAuthority&&remoteOpened&&plan&&completedForRemote==plan->candidate_oid()&&remoteAuthority->headCurrent(completedForRemote)){
+            remoteAuthority->verifiedCommit=completedForRemote;d.accept();
+        }else{completedForRemote.clear();review->setText(tr("已核验提交后的仓库或 HEAD 已变化；远程状态未知。请重新打开仓库。"));refresh();}
+    });
     QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);refresh();d.exec();QObject::disconnect(&core,nullptr,&d,nullptr);core.closeSession();return changed;
 }
 
-bool showOrdinaryFirstDialog(QWidget *p,const QString &git,const QString &repo,const std::string &path,const QString &message){return showOrdinaryFirstDialogImpl(p,git,repo,path.empty()?std::vector<std::string>{}:std::vector<std::string>{path},message,false);}
-bool showOrdinaryFirstMultiDialog(QWidget *p,const QString &git,const QString &repo,const std::vector<std::string> &paths,const QString &message){return showOrdinaryFirstDialogImpl(p,git,repo,paths,message,true);}
+bool showOrdinaryFirstDialog(QWidget *p,const QString &git,const QString &repo,const std::string &path,const QString &message,FirstCommitRemoteReview::Receipt *remoteAuthority){return showOrdinaryFirstDialogImpl(p,git,repo,path.empty()?std::vector<std::string>{}:std::vector<std::string>{path},message,false,remoteAuthority);}
+bool showOrdinaryFirstMultiDialog(QWidget *p,const QString &git,const QString &repo,const std::vector<std::string> &paths,const QString &message,FirstCommitRemoteReview::Receipt *remoteAuthority){return showOrdinaryFirstDialogImpl(p,git,repo,paths,message,true,remoteAuthority);}
 
 // A confirmed write may reach its native CAS before a cancellation request.
  // Do not close/kill the independent core while waiting for its durable reply.

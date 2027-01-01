@@ -10,6 +10,7 @@
 #include <functional>
 #include <utility>
 #include "CoreClient.h"
+#include "FirstCommitRemoteReview.h"
 #include "HistoryModel.h"
 #include "FilePreviewModel.h"
 #include "WorktreePreviewPane.h"
@@ -17,6 +18,7 @@
 #include <QPointer>
 
 class QApplication;
+class QAction;
 class QDialog;
 class QLabel;
 class QPushButton;
@@ -50,8 +52,9 @@ private:
     struct LegacyLineDiagnosticSelection { QPointer<QWidget> page; QString commit; QByteArray path; quint64 epoch=0; };
     struct BinaryStageExportScope { gitdock::v1::BinaryConflictPreview observation; unsigned stage=0; quint64 navigation=0; QPointer<QWidget> page; std::optional<gitdock::v1::PrivateExportResult> privateOutput; };
     struct ComponentCacheReturn { gitdock::v1::Repository source; QPointer<QWidget> sourcePage; quint64 request=0,generation=0; unsigned seconds=0; std::string layer; };
+    struct MigrationCvsImportSelection { QString target,authors,authorParent; QByteArray targetIdentity,authorParentIdentity,authorIdentity; bool targetEmpty=false; std::string repository,head; std::optional<quint64> presentationEpoch; };
     struct MigrationQuiltSelection { QString directory,series; QByteArray directoryIdentity; QStringList canonicalFiles; QList<QByteArray> identities; QList<quint32> lines; std::string repository,head; };
-    struct Job { Kind kind; gitdock::v1::Request request; bool auditedHookPresence=false; MergeDraftMode mergeDraftMode=MergeDraftMode::Commit; std::optional<gitdock::v1::PreviewObjectScope> externalDiffScope; std::optional<QString> mergeMessageCandidate; bool storageWorkbench=false; bool maintenanceWorkbench=false; bool webWorkbench=false; bool maintenanceReportWorkbench=false; bool replacementWorkbench=false; bool localPreviewWorkbench=false; bool remoteConfigWorkbench=false; bool rewriteWorkbench=false; bool fetchReviewWorkbench=false; bool pullReviewWorkbench=false; bool liveRefsWorkbench=false; QString patchApplySelectedPath,patchApplyCanonical; QByteArray patchApplyFileIdentity; bool cvsWorkbench=false; QString storageArchiveDetail,storageArchiveScope,storageArchiveRevision; bool componentCredentialSettings=false; std::optional<BinaryStageExportScope> binaryStageExport; std::optional<LegacyLineDiagnosticSelection> legacyLineDiagnosticSelection; bool contributorWorkbench=false; bool treeCompareWorkbench=false; bool versionWorkbench=false; quint64 contributorWorkbenchEpoch=0; quint64 treeCompareWorkbenchEpoch=0; quint64 versionWorkbenchEpoch=0; std::optional<quint64> maintenancePruneNavigation; std::optional<ComponentCacheReturn> componentCacheReturn; std::optional<MigrationQuiltSelection> migrationQuiltSelection; };
+    struct Job { Kind kind; gitdock::v1::Request request; bool auditedHookPresence=false; MergeDraftMode mergeDraftMode=MergeDraftMode::Commit; std::optional<gitdock::v1::PreviewObjectScope> externalDiffScope; std::optional<QString> mergeMessageCandidate; bool storageWorkbench=false; bool maintenanceWorkbench=false; bool webWorkbench=false; bool maintenanceReportWorkbench=false; bool replacementWorkbench=false; bool localPreviewWorkbench=false; bool remoteConfigWorkbench=false; bool rewriteWorkbench=false; bool fetchReviewWorkbench=false; bool pullReviewWorkbench=false; bool liveRefsWorkbench=false; QString patchApplySelectedPath,patchApplyCanonical; QByteArray patchApplyFileIdentity; bool cvsWorkbench=false; QString storageArchiveDetail,storageArchiveScope,storageArchiveRevision; bool componentCredentialSettings=false; std::optional<BinaryStageExportScope> binaryStageExport; std::optional<LegacyLineDiagnosticSelection> legacyLineDiagnosticSelection; bool contributorWorkbench=false; bool treeCompareWorkbench=false; bool versionWorkbench=false; quint64 contributorWorkbenchEpoch=0; quint64 treeCompareWorkbenchEpoch=0; quint64 versionWorkbenchEpoch=0; std::optional<quint64> maintenancePruneNavigation; std::optional<ComponentCacheReturn> componentCacheReturn; std::optional<MigrationQuiltSelection> migrationQuiltSelection; std::optional<MigrationCvsImportSelection> migrationCvsImportSelection; std::optional<quint64> browserDiagnosticNavigation; quint64 sparseIndexPresentationEpoch=0,sparseIndexStatusEpoch=0,sparseIndexCancelId=0,sparseIndexCancelGeneration=0; };
     void openRevisionQueryInput(Kind kind);
     bool completeRevisionQueryInput(const Job &,bool canceled,const QString &failure={});
     QDialog *revisionQueryInput_=nullptr;
@@ -74,6 +77,9 @@ private:
     void showTransportSecurity(const gitdock::v1::TransportSecurity &);
     QPushButton *transportSecurity_=nullptr;
     void showConnectionSecurity(const gitdock::v1::ConnectionSecurity &,const std::optional<ComponentCacheReturn> &cacheReturn=std::nullopt);
+    bool browserDiagnosticPresentationCurrent(const Job &) const;
+    bool browserDiagnosticCancelAckMayUpdateStatus(const gitdock::v1::Response &) const;
+    quint64 browserDiagnosticNavigation_=0;
     QPushButton *connectionSecurity_=nullptr;
     void openConfigDraft();
     void showConfigDraft(const gitdock::v1::ConfigDraftPreview &preview,const gitdock::v1::ConfigDraftQuery &query);
@@ -327,7 +333,12 @@ private:
     void buildRemoteConfigPage();
     void openRemoteConfigPage();
     void openRemoteConfigPageForRemote(const QString &remote);
-    void requestRemoteConfigPageOverview(const QString &remote);
+    void requestRemoteConfigPageOverview(const QString &remote,const std::optional<FirstCommitRemoteReview::Receipt> &firstCommit=std::nullopt);
+    struct FirstCommitRemotePending {FirstCommitRemoteReview::Receipt receipt;quint64 request=0,generation=0,navigation=0;bool history=false;};
+    quint64 firstCommitRemoteNavigation_=0;
+    std::optional<FirstCommitRemotePending> firstCommitRemotePending_;
+    std::optional<FirstCommitRemoteReview::BoundConfig> remoteConfigPageFirstCommit_;
+    void openFirstCommitRemoteConfigPage(const FirstCommitRemoteReview::Receipt &);
     QString remoteConfigPagePrefill_;
     void clearRemoteConfigPage();
     void updateRemoteConfigPage();
@@ -609,6 +620,9 @@ private:
     void updateTagManagementWorkbench();
     void submitTagManagementCatalog();
     void submitTagManagementRead();
+    void submitTagManagementSignatureRead();
+    void submitTagManagementReadImpl(bool signatureDetails);
+    void showTagManagementSignatureDetails();
     void completeTagManagementWorkbench(const Job &,const gitdock::v1::Response &,bool);
     bool tagManagementCurrent() const;
     bool tagManagementScope() const;
@@ -616,9 +630,11 @@ private:
     QWidget *tagManagementPage_=nullptr;
     QPushButton *tagManagementNav_=nullptr,*tagManagementCatalogRun_=nullptr,*tagManagementRun_=nullptr,*tagManagementStop_=nullptr,*tagManagementClose_=nullptr,*tagManagementCopy_=nullptr;
     QTableWidget *tagManagementRows_=nullptr;
+    QAction *tagManagementSignatureAction_=nullptr;
+    QPointer<QDialog> tagManagementSignatureDialog_;
     QPlainTextEdit *tagManagementProof_=nullptr;
     QLabel *tagManagementStatus_=nullptr,*tagManagementCatalogScope_=nullptr;
-    bool tagManagementVisible_=false,tagManagementPending_=false;
+    bool tagManagementVisible_=false,tagManagementPending_=false,tagManagementSignaturePending_=false;
     quint64 tagManagementEpoch_=0,tagManagementSubmittedEpoch_=0,tagManagementGeneration_=0,tagManagementRequest_=0;
     std::string tagManagementTree_,tagManagementRepo_,tagManagementHead_,tagManagementRoot_;
     std::optional<gitdock::v1::RefList> tagManagementCatalog_;
@@ -1595,6 +1611,12 @@ private:
     QList<QuerySession> querySessions_;
     quint64 nextQuerySession_=0;
     quint64 advancedLogPresentationEpoch_=0;
+    quint64 sparseIndexPresentationEpoch_=0,sparseIndexStatusEpoch_=0;
+    static bool sparseIndexJob(const Job &);
+    bool sparseIndexViewOwns(const Job &) const;
+    bool sparseIndexStatusOwns(const Job &) const;
+    bool sparseIndexCancelAckMayUpdateStatus(const gitdock::v1::Response &) const;
+    static bool sparseIndexResultValid(const gitdock::v1::CollaborationLocalQuery &,const gitdock::v1::CollaborationLocalResult &);
     bool terminalDialogOpen_=false;
     void prepareAdvancedLog(const QStringList &initial={});
     void showTerminalSessions(quint64 preferred=0);
@@ -1764,6 +1786,7 @@ private:
     void showBinaryConflictPreview(const gitdock::v1::BinaryConflictPreview &preview);
     quint64 binaryStageExportNavigation_=0;
     quint64 maintenancePruneNavigation_=0;
+    quint64 migrationCvsImportPresentationEpoch_=0;
     bool binaryStageExportCurrent(const BinaryStageExportScope &) const;
     void queueBinaryStageExportObservation(const BinaryStageExportScope &,bool after);
     void completeBinaryStageExportObservation(const BinaryStageExportScope &,const gitdock::v1::BinaryConflictPreview &,bool after,bool canceled);
@@ -1803,6 +1826,10 @@ private:
     void queryOrdinaryStashChoices();
     void showOrdinaryStashChoices(const gitdock::v1::OrdinaryStashChoices &choices);
     void prepareMigrationBridge();
+    void prepareMigrationBridgeForm(bool cvsFresh,const QString &target,const QString &authors);
+    std::optional<std::pair<MigrationCvsImportSelection,gitdock::v1::MigrationBridgeQuery>> readMigrationCvsImportSelection(const QString &target,const QString &authors,QString &problem) const;
+    bool migrationCvsImportInputsCurrent(const MigrationCvsImportSelection &,const gitdock::v1::MigrationBridgeQuery &) const;
+    bool migrationCvsImportPresentationCurrent(const Job &) const;
     void prepareMigrationQuilt();
     void prepareMigrationQuiltForm(const QString &directory,const QString &series,const QString &base,bool skip);
     std::optional<std::pair<MigrationQuiltSelection,gitdock::v1::MigrationQuiltQuery>> readMigrationQuiltSelection(const QString &directory,const QString &series,const QString &base,bool skip,QString &problem) const;
@@ -1867,7 +1894,7 @@ private:
     bool localPreviewPending_=false;
     std::optional<gitdock::v1::MigrationWeb> localPreviewObservation_;
     void prepareMigrationWeb();
-    void showMigrationBridge(const gitdock::v1::MigrationBridge &bridge);
+    void showMigrationBridge(const gitdock::v1::MigrationBridge &bridge,const Job &origin);
     void showMigrationTargetReview(const gitdock::v1::MigrationTargetReview &review);
     void showMigrationQuilt(const gitdock::v1::MigrationQuilt &quilt,const Job &origin);
     void showMigrationCvs(const gitdock::v1::MigrationCvs &cvs);

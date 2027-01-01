@@ -290,3 +290,40 @@ exec "$DOCK_TEST_REAL_GIT" "$@"
     assert!(matches!(response.result,Some(Reply::Failure(f))if f.code==ErrorCode::StaleContext as i32));
     assert_eq!(std::fs::read(target.join("external-file")).unwrap(),b"retain");assert_eq!(before,snapshot(root));
 }
+
+#[test]
+fn sparse_explicit_staged_rule_exception_scope_is_bounded_both_formats(){
+    use gitdock_core::pb::{SparseIndexMembership,StagedChangeKind};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let root=d.path();
+        for folder in ["src","docs"]{std::fs::create_dir(root.join(folder)).unwrap();}
+        for path in ["src/keep","docs/change","docs/dirty"]{std::fs::write(root.join(path),b"base").unwrap();}
+        git(root,&["add","--","src","docs"]);git(root,&["commit","-qm","fixed"]);
+        for path in ["src/keep","docs/change","docs/new","docs/dirty","docs/untracked"]{std::fs::write(root.join(path),b"change").unwrap();}
+        git(root,&["add","--","src/keep","docs/change","docs/new"]);
+        let head=oid(root);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open")};
+        let q=CollaborationLocalQuery{screen:55,tree_id:repo.tree_id.clone(),revision:head.clone(),rules:vec!["src".into()],cone:true,observe_sparse_index:true,..Default::default()};
+        let rules=TempDir::new().unwrap();let rule_file=rules.path().join("rules");std::fs::write(&rule_file,b"src\n").unwrap();
+        let rule_arg=format!("--rules-file={}",fixture_git_path(&rule_file));
+        let before=snapshot(root);
+        assert_eq!(git(root,&["diff","--cached","--name-status","-z","--no-renames","HEAD","--"]),b"M\0docs/change\0A\0docs/new\0M\0src/keep\0");
+        assert_eq!(input_git(root,&["sparse-checkout","check-rules","-z","--cone",&rule_arg],b"docs/change\0docs/new\0src/keep\0"),b"src/keep\0");
+        let observed=|c:&mut Client,q:CollaborationLocalQuery|match c.call(Action::CollaborationLocal(q)){Reply::CollaborationLocal(v)=>v,Reply::Failure(f)=>panic!("sparse {fmt}: {} {}",f.code,f.message),_=>panic!("sparse reply")};
+        let v=observed(&mut c,q.clone());assert_eq!(v.status,"immutable_rule_preview");assert!(!v.truncated);let review=v.sparse_index_review.unwrap();assert_eq!(review.selection,Some(q.clone()));assert_eq!(review.changes.len(),3);
+        for (path,kind,membership) in [(b"docs/change".as_slice(),StagedChangeKind::StagedModified,SparseIndexMembership::SparseIndexExcluded),(b"docs/new".as_slice(),StagedChangeKind::StagedAdded,SparseIndexMembership::SparseIndexExcluded),(b"src/keep".as_slice(),StagedChangeKind::StagedModified,SparseIndexMembership::SparseIndexIncluded)]{
+            let row=review.changes.iter().find(|r|r.path_key==path).unwrap();assert_eq!(row.kind,kind as i32);assert_eq!(row.membership,membership as i32);
+        }
+        assert_eq!(before,snapshot(root));
+        for invalid in [CollaborationLocalQuery{revision:"HEAD".into(),..q.clone()},CollaborationLocalQuery{screen:56,..q.clone()},CollaborationLocalQuery{recursive:true,..q.clone()}]{
+            assert!(matches!(c.call(Action::CollaborationLocal(invalid)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+        }
+        let lock=root.join(".git/index.lock");std::fs::write(&lock,b"fixture lock").unwrap();let locked=snapshot(root);
+        assert!(matches!(c.call(Action::CollaborationLocal(q.clone())),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
+        let committed=observed(&mut c,CollaborationLocalQuery{observe_sparse_index:false,..q.clone()});assert!(committed.sparse_index_review.is_none());assert!(committed.rows.iter().all(|r|r.path_key!=b"docs/new"));
+        assert_eq!(locked,snapshot(root));std::fs::remove_file(lock).unwrap();assert_eq!(before,snapshot(root));
+        git(root,&["add","--","docs/dirty"]);let changed=snapshot(root);
+        let fresh=observed(&mut c,q.clone()).sparse_index_review.unwrap();assert_ne!(fresh.physical_snapshot_id,review.physical_snapshot_id);assert_eq!(fresh.changes.len(),4);assert!(fresh.changes.iter().any(|r|r.path_key==b"docs/dirty"));assert_eq!(changed,snapshot(root));
+        git(root,&["commit","-qm","external actor advances selected HEAD"]);let advanced=snapshot(root);
+        assert!(matches!(c.call(Action::CollaborationLocal(q)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_eq!(advanced,snapshot(root));
+    }
+}

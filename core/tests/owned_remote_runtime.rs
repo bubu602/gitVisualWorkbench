@@ -645,7 +645,7 @@ mod linux {
             let p=prepare(&mut c);assert!(matches!(c.call(5,Action::OrdinaryAssociationRead(read(&p,false))),Reply::Failure(_)));assert!(matches!(c.call(6,Action::OrdinaryAssociationRead(read(&p,true))),Reply::Failure(_)));
             let p=prepare(&mut c);let plan_request=c.1;assert!(matches!(c.call(5,Action::Cancel(pb::Cancel{target_request_id:plan_request})),Reply::Cancel(v) if v.target_request_id==plan_request&&v.accepted));assert!(matches!(c.call(6,Action::OrdinaryAssociationRead(read(&p,true))),Reply::Failure(_)));
 
-            let p=prepare(&mut c);assert!(matches!(c.call(5,Action::RemoteConfig(pb::LocalConfigQuery{tree_id:repo.tree_id.clone()})),Reply::RemoteConfig(_)));assert!(matches!(c.call(6,Action::OrdinaryAssociationRead(read(&p,true))),Reply::Failure(_)));
+            let p=prepare(&mut c);assert!(matches!(c.call(5,Action::RemoteConfig(pb::RemoteConfigQuery{tree_id:repo.tree_id.clone(),first_commit:None})),Reply::RemoteConfig(_)));assert!(matches!(c.call(6,Action::OrdinaryAssociationRead(read(&p,true))),Reply::Failure(_)));
             let p=prepare(&mut c);let old_conf=fs::read(dir.join(".git/config")).unwrap();git(&exe,dir,&["config","branch.main.remote","origin"]);let changed_source=seal(dir);
             assert!(matches!(c.call(5,Action::OrdinaryAssociationRead(read(&p,true))),Reply::Failure(f) if f.code==pb::ErrorCode::StaleContext as i32));assert_eq!(seal(dir),changed_source);let p=prepare(&mut c);assert!(!p.association_absent&&p.receipt_id.is_empty());fs::write(dir.join(".git/config"),old_conf).unwrap();
             let p=prepare(&mut c);
@@ -707,7 +707,7 @@ mod linux {
             let p=prepare(&mut c,&repo);let mut denied=read(&p,vec![]);denied.explicitly_read_local_remote=false;assert!(matches!(c.call(5,Action::OrdinaryUpstreamRead(denied)),Reply::Failure(_)));
             let p=prepare(&mut c,&repo);let plan_request=c.1;assert!(matches!(c.call(5,Action::Cancel(pb::Cancel{target_request_id:plan_request})),Reply::Cancel(v) if v.target_request_id==plan_request&&v.accepted));assert!(matches!(c.call(6,Action::OrdinaryUpstreamRead(read(&p,vec![]))),Reply::Failure(_)));
 
-            let p=prepare(&mut c,&repo);assert!(matches!(c.call(5,Action::RemoteConfig(pb::LocalConfigQuery{tree_id:repo.tree_id.clone()})),Reply::RemoteConfig(_)));
+            let p=prepare(&mut c,&repo);assert!(matches!(c.call(5,Action::RemoteConfig(pb::RemoteConfigQuery{tree_id:repo.tree_id.clone(),first_commit:None})),Reply::RemoteConfig(_)));
             assert!(matches!(c.call(5,Action::OrdinaryUpstreamRead(read(&p,vec![]))),Reply::Failure(_)));
             // In-flight selection change: explicit cancellation must retire
             // the running read and its one-shot authority, not return a stale

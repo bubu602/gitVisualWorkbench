@@ -18,6 +18,7 @@
 #elif defined(Q_OS_UNIX)
 #  include <cerrno>
 #  include <fcntl.h>
+#  include <dirent.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
 #endif
@@ -29,6 +30,7 @@ inline constexpr qsizetype limit=384*1024;
 struct ReadPolicy {qsizetype maxBytes=limit;bool allowEmpty=false;QString rootPath;QByteArray rootIdentity;};
 struct Snapshot {QString canonical;QByteArray identity;QByteArray bytes;};
 struct DirectorySnapshot {QString canonical;QByteArray identity;};
+struct DirectoryContents {DirectorySnapshot directory;bool empty=false;};
 inline void number(QByteArray &value,quint64 n){value+=QByteArray::number(n);value+=':';}
 
 #if defined(Q_OS_WIN)
@@ -54,14 +56,30 @@ inline bool appendDirectoryIdentity(HANDLE h,QByteArray &chain){
     const QByteArray raw(reinterpret_cast<const char*>(id.id),16);if(raw==QByteArray(16,'\0'))return false;
     chain+=raw.toHex()+':';number(chain,id.volume);number(chain,info.dwFileAttributes);return true;
 }
-inline QByteArray nativeDirectoryIdentity(const QString &canonical){
+inline QByteArray nativeDirectoryIdentity(const QString &canonical,bool *empty=nullptr,const QByteArray &expected={}){
     if(!directoryRoute(canonical))return {};Handles handles;QByteArray chain;
     const auto parts=canonical.mid(3).split('/',Qt::SkipEmptyParts);QString path=canonical.left(3);
     for(int i=0;i<=parts.size();++i){
         const auto h=openHandle(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
         if(h==INVALID_HANDLE_VALUE)return {};handles.retain(h);
         if(!appendDirectoryIdentity(h,chain))return {};
-        if(i==parts.size())break;
+        if(i==parts.size()){
+            if(!expected.isEmpty()&&chain!=expected)return {};
+            if(empty){
+                // All physical ancestor handles remain held without delete
+                // sharing. Observe only whether an entry exists, never open it.
+                const auto wildcard=QDir::toNativeSeparators(QDir(path).filePath("*"));WIN32_FIND_DATAW entry{};
+                const auto search=FindFirstFileW(reinterpret_cast<LPCWSTR>(wildcard.utf16()),&entry);
+                if(search==INVALID_HANDLE_VALUE){if(GetLastError()!=ERROR_FILE_NOT_FOUND)return {};*empty=true;}
+                else {
+                    bool found=false,ok=true;
+                    for(;;){const auto name=QString::fromWCharArray(entry.cFileName);if(name!="."&&name!=".."){found=true;break;}
+                        if(!FindNextFileW(search,&entry)){ok=GetLastError()==ERROR_NO_MORE_FILES;break;}}
+                    FindClose(search);if(!ok)return {};*empty=!found;
+                }
+            }
+            break;
+        }
         if(parts[i].isEmpty()||parts[i]=="."||parts[i]=="..")return {};
         path=QDir(path).filePath(parts[i]);
     }
@@ -115,14 +133,27 @@ inline bool appendDirectoryIdentity(int fd,QByteArray &chain){
     struct stat info{};if(::fstat(fd,&info)!=0||!S_ISDIR(info.st_mode)||!info.st_ino)return false;
     number(chain,quint64(info.st_dev));number(chain,quint64(info.st_ino));number(chain,quint64(info.st_mode));return true;
 }
-inline QByteArray nativeDirectoryIdentity(const QString &canonical){
+inline QByteArray nativeDirectoryIdentity(const QString &canonical,bool *empty=nullptr,const QByteArray &expected={}){
     if(!directoryRoute(canonical))return {};Handles handles;QByteArray chain;
     const int flags=O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC;
     int fd=::open("/",flags);if(fd<0)return {};handles.retain(fd);
     const auto parts=canonical.mid(1).split('/',Qt::SkipEmptyParts);
     for(int i=0;i<=parts.size();++i){
         if(!appendDirectoryIdentity(fd,chain))return {};
-        if(i==parts.size())break;
+        if(i==parts.size()){
+            if(!expected.isEmpty()&&chain!=expected)return {};
+            if(empty){
+                // Enumerate the same held physical directory, not a re-opened
+                // pathname. Stop at the first entry; no names escape the UI.
+                const int duplicate=::fcntl(fd,F_DUPFD_CLOEXEC,0);if(duplicate<0)return {};
+                DIR *entries=::fdopendir(duplicate);if(!entries){::close(duplicate);return {};}
+                bool found=false,ok=true;
+                for(;;){errno=0;const auto *entry=::readdir(entries);if(!entry){ok=errno==0;break;}
+                    const QByteArray name(entry->d_name);if(name!="."&&name!=".."){found=true;break;}}
+                if(::closedir(entries)!=0||!ok)return {};*empty=!found;
+            }
+            break;
+        }
         if(parts[i].isEmpty()||parts[i]=="."||parts[i]=="..")return {};
         const auto part=QFile::encodeName(parts[i]);if(part.contains('\0')||part.contains('/'))return {};
         fd=::openat(fd,part.constData(),flags);if(fd<0)return {};handles.retain(fd);
@@ -171,7 +202,7 @@ inline std::optional<Snapshot> native(const QString &canonical,const ReadPolicy 
 #else
 inline bool localDrive(const QString &){return false;}
 inline bool directoryRoute(const QString &){return false;}
-inline QByteArray nativeDirectoryIdentity(const QString &){return {};}
+inline QByteArray nativeDirectoryIdentity(const QString &,bool * =nullptr,const QByteArray & ={}){return {};}
 inline std::optional<Snapshot> native(const QString &,const ReadPolicy &){return std::nullopt;}
 #endif
 
@@ -186,6 +217,14 @@ inline std::optional<DirectorySnapshot> readDirectory(const QString &selected){
     const auto identity=nativeDirectoryIdentity(path);if(identity.isEmpty())return {};
     const QFileInfo after(path);if(!after.isDir()||after.isSymLink()||after.canonicalFilePath()!=path||nativeDirectoryIdentity(path)!=identity)return {};
     return DirectorySnapshot{path,identity};
+}
+inline std::optional<DirectoryContents> readDirectoryContents(const QString &selected,const QByteArray &expected={}){
+    const auto directory=readDirectory(selected);if(!directory||(!expected.isEmpty()&&directory->identity!=expected))return {};
+    bool first=false,second=false;
+    if(nativeDirectoryIdentity(directory->canonical,&first,directory->identity)!=directory->identity||
+       nativeDirectoryIdentity(directory->canonical,&second,directory->identity)!=directory->identity||first!=second)return {};
+    const auto final=readDirectory(directory->canonical);if(!final||final->identity!=directory->identity)return {};
+    return DirectoryContents{*directory,first};
 }
 inline std::optional<Snapshot> read(const QString &selected,const QString &expectedCanonical={},const ReadPolicy &policy={}){
     if(policy.maxBytes<=0||policy.maxBytes>limit||!localDrive(selected)||selected.contains(QChar(u'\0')))return std::nullopt;

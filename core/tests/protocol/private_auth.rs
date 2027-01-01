@@ -19,7 +19,7 @@ fn actual_loopback_401_native_git_no_credentials_both_formats(){
 #[cfg(target_os="linux")]
 #[test]
 fn selected_remote_auth_one_shot_stale_config_head_and_redaction_both_formats(){
- use gitdock_core::pb::{self,SelectedAuthPrepare,SelectedAuthRun,SelectedAuthDirection,LocalConfigQuery};
+ use gitdock_core::pb::{self,SelectedAuthPrepare,SelectedAuthRun,SelectedAuthDirection,RemoteConfigQuery};
  for fmt in ["sha1","sha256"]{
   let r=workspace_fixture(fmt);let p=r.path();git(p,&["commit","--allow-empty","-qm","base"]);
   git(p,&["config","credential.helper","!echo forbidden > selected-helper-forbidden"]);
@@ -47,7 +47,7 @@ fn selected_remote_auth_one_shot_stale_config_head_and_redaction_both_formats(){
   let plan=prepare(&mut c,&repo,push);git(p,&["config","remote.origin.pushurl","https://user:fixture-push-secret@push.invalid/review"]);assert!(matches!(c.call(Action::SelectedAuthRun(run(&plan))),Reply::Failure(_)));
   let plan=prepare(&mut c,&repo,fetch);assert_eq!(plan.direct_transport,"https");let mut mismatch=run(&plan);mismatch.remote_name="backup".into();assert!(matches!(c.call(Action::SelectedAuthRun(mismatch)),Reply::Failure(_)));
   let plan=prepare(&mut c,&repo,fetch);
-  assert!(matches!(c.call(Action::RemoteConfig(LocalConfigQuery{tree_id:repo.tree_id.clone()})),Reply::RemoteConfig(_)));
+  assert!(matches!(c.call(Action::RemoteConfig(RemoteConfigQuery{tree_id:repo.tree_id.clone(),first_commit:None})),Reply::RemoteConfig(_)));
   assert!(matches!(c.call(Action::SelectedAuthRun(run(&plan))),Reply::Failure(_)));
   let plan=prepare(&mut c,&repo,push);git(p,&["commit","--allow-empty","-qm","changed HEAD"]);assert!(matches!(c.call(Action::SelectedAuthRun(run(&plan))),Reply::Failure(_)));
   let Reply::Repository(repo)=c.open(p,true)else{panic!("reopen")};

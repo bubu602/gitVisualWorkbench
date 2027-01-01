@@ -909,7 +909,7 @@ impl AmbientSourceAbsence {
 /// contain credentials: keep its bytes internal and never format or persist
 /// them in a report. A future caller must establish trust, recheck repo/index
 /// identity and separately account for global/system/attribute configuration.
-pub(crate) struct LocalConfigObservation {reader:Reader,observed:Observation}
+pub(crate) struct LocalConfigObservation {reader:Reader,observed:Observation,first_commit:Option<(Observation,Observation,Observation)>}
 
 impl LocalConfigObservation {
     fn guard(reader:&Reader,cancel:&Cancel)->Result<()>{
@@ -940,7 +940,50 @@ impl LocalConfigObservation {
         let observed=reader.capture_with_limit(b"config",MAX_LOCAL_CONFIG_BYTES,cancel)?;
         if !matches!(&observed.body,Body::Regular{bytes,..} if !bytes.is_empty()){return Err(unsupported());}
         Self::guard(&reader,cancel)?;
-        Ok(Self{reader,observed})
+        Ok(Self{reader,observed,first_commit:None})
+    }
+    // Opt-in GD223 direct-only observation. Match original native identity
+    // while opening the fixed metadata root and while reading each leaf,
+    // not merely canonical path before/after a separate capture.
+    pub(crate) fn capture_first_commit(root:&Path,git_dir:&Path,common:&Path,expected:[Identity;3],
+        config_identity:Identity,config_digest:&[u8],oid:&str,cancel:&Cancel)->Result<Self>{
+        if !cfg!(target_os="linux")||git_dir!=common||git_dir!=root.join(".git").as_path()||expected[0]==expected[1]||expected[1]!=expected[2]||config_digest.len()!=32||!matches!(oid.len(),40|64)||!oid.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||oid.bytes().all(|b|b==b'0'){return Err(unsupported());}
+        check_cancel(cancel)?;
+        let dir=open_root(git_dir)?;
+        if id(&dir.dir_metadata().map_err(|_|failed())?)!=expected[1]||id(&open_root(root)?.dir_metadata().map_err(|_|failed())?)!=expected[0]{return Err(stale());}
+        let reader=Reader{root:git_dir.to_path_buf(),root_id:expected[1],mount:dir_mount(&dir)?,protected:vec![(root.to_path_buf(),expected[0])]};
+        Self::guard(&reader,cancel)?;
+        let head=reader.capture_with_limit(b"HEAD",256,cancel)?;
+        let branch=reader.capture_with_limit(b"refs/heads/main",256,cancel)?;
+        if !matches!(&head.body,Body::Regular{bytes,..} if bytes==b"ref: refs/heads/main\n")||
+           !matches!(&branch.body,Body::Regular{bytes,..} if bytes==format!("{oid}\n").as_bytes()){return Err(stale());}
+        let observed=reader.capture_with_limit(b"config",MAX_LOCAL_CONFIG_BYTES,cancel)?;
+        if !matches!(&observed.body,Body::Regular{bytes,digest,identity,..} if !bytes.is_empty()&&*identity==config_identity&&digest.as_slice()==config_digest){return Err(stale());}
+        // Exact ordinary first commit must still be a loose local object.
+        // Do not ask Git to follow the source object graph or alternates.
+        let object_key=format!("objects/{}/{}",&oid[..2],&oid[2..]);
+        let object=reader.capture_with_limit(object_key.as_bytes(),128*1024,cancel)?;
+        if !matches!(&object.body,Body::Regular{bytes,..} if !bytes.is_empty()){return Err(stale());}
+        let result=Self{reader,observed,first_commit:Some((head,branch,object))};
+        result.recheck(cancel)?;Ok(result)
+    }
+    // Decode only the already bound private copy. Reject trailing data,
+    // malformed size headers or expansion beyond the small commit budget.
+    pub(crate) fn first_commit_bytes(&self)->Result<Vec<u8>>{
+        use miniz_oxide::inflate::{TINFLStatus,core::{decompress,DecompressorOxide,inflate_flags}};
+        let Some((_,_,object))=&self.first_commit else{return Err(unsupported());};
+        let Body::Regular{bytes,..}=&object.body else{return Err(stale());};
+        const MAX:usize=128*1024;
+        let mut state=DecompressorOxide::new();let mut decoded=vec![0u8;MAX+64];
+        let flags=inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER|inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+        let(status,consumed,written)=decompress(&mut state,bytes,&mut decoded,0,flags);
+        if status==TINFLStatus::HasMoreOutput{return Err(limited());}
+        if status!=TINFLStatus::Done||consumed!=bytes.len()||written>decoded.len(){return Err(stale());}
+        decoded.truncate(written);let split=decoded.iter().position(|b|*b==0).ok_or_else(stale)?;
+        let length=std::str::from_utf8(decoded[..split].strip_prefix(b"commit ").ok_or_else(stale)?).map_err(|_|stale())?;
+        if length.is_empty()||length.len()>6||(length.len()>1&&length.starts_with('0'))||!length.bytes().all(|b|b.is_ascii_digit()){return Err(stale());}
+        let n=length.parse::<usize>().map_err(|_|stale())?;
+        if n>MAX||decoded.len()-split-1!=n{return Err(stale());}Ok(decoded.split_off(split+1))
     }
     pub(crate) fn seal(&self)->(u64,ObservationSeal){
         (self.reader.mount,self.observed.seal())
@@ -952,6 +995,11 @@ impl LocalConfigObservation {
         Self::guard(&self.reader,cancel)?;
         let current=self.reader.capture_with_limit(b"config",MAX_LOCAL_CONFIG_BYTES,cancel)?;
         if current!=self.observed{return Err(stale());}
+        if let Some((head,branch,object))=&self.first_commit{
+            if &self.reader.capture_with_limit(b"HEAD",256,cancel)?!=head||
+               &self.reader.capture_with_limit(b"refs/heads/main",256,cancel)?!=branch||
+               &self.reader.capture_with_limit(&object.key,128*1024,cancel)?!=object{return Err(stale());}
+        }
         Self::guard(&self.reader,cancel)
     }
 }

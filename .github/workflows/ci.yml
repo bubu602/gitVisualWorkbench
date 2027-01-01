@@ -114,8 +114,10 @@ jobs:
     # The Linux formal lane now runs independent mandatory native and five Qt
     # fixtures. Each fixture retains its own timeout and failure status.
     # Reserve the additional W46–W48 independently bounded 45-minute step
-    # only on the formal Linux job, plus 40 minutes for W49–W51, 55 for W52–W54, 35 for W55–W57, and 35 for W58–W61; Windows and macOS ceilings are unchanged.
-    timeout-minutes: ${{ matrix.os == 'windows-2025' && 75 || (matrix.os == 'ubuntu-24.04' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))) && 360 || 60 }}
+    # only on the formal Linux job, plus 40 minutes for W49–W51, 55 for W52–W54, 35 for W55–W57, and 35 for W58–W61.
+    # The formal Windows overall job ceiling is 105 minutes; other Windows
+    # modes retain 75 minutes and macOS retains 60 minutes. Per-test caps are unchanged.
+    timeout-minutes: ${{ matrix.os == 'windows-2025' && ((github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')) && 105 || 75) || (matrix.os == 'ubuntu-24.04' && (github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))) && 360 || 60 }}
     steps:
       - name: Detect repository object format
         id: object_format
@@ -216,6 +218,49 @@ jobs:
           path: ${{ runner.temp }}/gitdock-windows-runtime-lease-diagnostic/
           if-no-files-found: warn
           retention-days: 30
+      - name: Validate independent Windows alias matrix report parser (synthetic tests only)
+        id: windows_alias_matrix_parser
+        if: runner.os == 'Windows' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          python -B tools/tests/test_windows_runtime_alias_matrix_gate.py -v
+          exit $LASTEXITCODE
+      - name: Windows synthetic runtime alias matrix (independent diagnostic only)
+        id: windows_alias_matrix_probe
+        if: runner.os == 'Windows' && steps.windows_alias_matrix_parser.outcome == 'success' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        continue-on-error: true
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          VERIFIED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $lines = @(python -I -B tools/run_windows_runtime_alias_matrix_diagnostic.py)
+          $rc = $LASTEXITCODE
+          # Bind only the one exact success-of-binding receipt correlated
+          # with actual exit. A Python import/start failure may itself be 1.
+          $bound = ($lines.Count -eq 1) -and ((($rc -eq 0) -and ($lines[0] -ceq "Windows alias matrix diagnostic outcome: strict_pass; actual probe exit=0; no production authority.")) -or (($rc -eq 1) -and (($lines[0] -ceq "Windows alias matrix diagnostic outcome: complete_negative; actual probe exit=1; no production authority.") -or ($lines[0] -ceq "Windows alias matrix diagnostic outcome: incomplete; actual probe exit=1; no production authority."))))
+          if ($bound) {
+            Write-Output $lines[0]
+            'diagnostics_bound=true' >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Output "Windows alias matrix diagnostic binding not established."
+            if ($rc -eq 0) { $rc = 2 }
+          }
+          exit $rc
+      - name: Upload independent Windows runtime alias matrix diagnostics (not product acceptance)
+        if: always() && runner.os == 'Windows' && steps.windows_alias_matrix_probe.outputs.diagnostics_bound == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-windows-runtime-alias-matrix-${{ runner.arch }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gitdock-windows-runtime-alias-matrix-diagnostic/context.json
+            ${{ runner.temp }}/gitdock-windows-runtime-alias-matrix-diagnostic/runtime-alias-matrix.json
+          if-no-files-found: error
+          retention-days: 30
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: "1.101.0"
@@ -263,6 +308,36 @@ jobs:
           python tests/verify_local_config_policy.py
           python tests/verify_private_attribute_candidate.py
           python tests/verify_raw_worktree_pair.py
+      - name: macOS Homebrew native reference primitive comparator (independent diagnostic only)
+        id: macos_homebrew_native_ref_probe
+        if: runner.os == 'macOS' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        # Separate explicit native role, never replaces the original Apple diagnostic.
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s tests -p test_macos_homebrew_ref_diagnostic.py
+          if receipt="$(python -B tools/probe_macos_homebrew_ref_transactions.py)"; then rc=0; else rc=$?; fi
+          if [[ ( "$rc" == 0 || "$rc" == 1 ) && "$receipt" == "macOS Homebrew diagnostic report bound; actual diagnostic exit=$rc; no production authority." ]]; then
+            printf '%s\n' "$receipt"
+            printf 'report_bound=true\n' >> "$GITHUB_OUTPUT"
+          else
+            echo "macOS Homebrew diagnostic report binding not established." >&2
+            exit 2
+          fi
+          exit "$rc"
+      - name: Upload independent macOS Homebrew ref comparator (not product acceptance)
+        if: always() && runner.os == 'macOS' && steps.macos_homebrew_native_ref_probe.outputs.report_bound == 'true' && (github.ref == 'refs/heads/ci/v3-all' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all'))
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-native-ref-homebrew-primitives-${{ matrix.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gitdock-homebrew-ref-primitives.json
+          if-no-files-found: warn
+          retention-days: 30
       - name: Verify ambient Git sources on Linux
         if: runner.os == 'Linux'
         run: python tests/verify_ambient_user_sources.py
@@ -503,6 +578,8 @@ jobs:
           # Exact actual native integrity observation; synthetic audit wire
           # tests remain in the separate ordinary task_audit executable.
           run_native_exact maintenance::maintenance_integrity_real_protocol_both_formats --test protocol
+          # GD223 Linux-only exact physical first-commit remote-config proof; no repeated ordinary credit.
+          run_native_exact first_commit_bound_remote_config_exact_physical_read_no_legacy_change --test protocol
           if (( failures != 0 )); then
             echo "::error::Pinned native groups failed: $failures"
             exit 1
@@ -1532,6 +1609,36 @@ jobs:
             acceptance/pinned-qt-gd038/qt-sha256.log.functions
           if-no-files-found: error
           retention-days: 30
+      - name: Validate GD168 isolated behavior evidence parsers (synthetic tests only)
+        id: gd168_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd168_gate
+      - name: Isolated build-pinned GD168 browser diagnostic passive/retired behavior rows (separate from ordinary)
+        id: pinned_qt_gd168
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.gd168_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd168.sh
+      - name: Upload exact pinned GD168 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd168.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd168-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd168/manifest.json
+            acceptance/pinned-qt-gd168/row-exits.tsv
+            acceptance/pinned-qt-gd168/qt-sha1.log
+            acceptance/pinned-qt-gd168/qt-sha1.log.functions
+            acceptance/pinned-qt-gd168/qt-sha256.log
+            acceptance/pinned-qt-gd168/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
       - name: Validate GD153 isolated behavior evidence parsers (synthetic tests only)
         id: gd153_parser
         if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
@@ -1560,6 +1667,164 @@ jobs:
             acceptance/pinned-qt-gd153/qt-sha1.log.functions
             acceptance/pinned-qt-gd153/qt-sha256.log
             acceptance/pinned-qt-gd153/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD058 isolated behavior evidence parsers (synthetic tests only)
+        id: gd058_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd058_gate
+      - name: Isolated build-pinned GD058 bundle collision/cancel/private alternate behavior rows (separate from ordinary)
+        id: pinned_qt_gd058
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.gd058_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd058.sh
+      - name: Upload exact pinned GD058 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd058.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd058-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd058/manifest.json
+            acceptance/pinned-qt-gd058/row-exits.tsv
+            acceptance/pinned-qt-gd058/qt-sha1.log
+            acceptance/pinned-qt-gd058/qt-sha1.log.functions
+            acceptance/pinned-qt-gd058/qt-sha256.log
+            acceptance/pinned-qt-gd058/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD155 isolated behavior evidence parsers (synthetic tests only)
+        id: gd155_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd155_gate
+      - name: Isolated build-pinned GD155 CVS import preflight stale/fresh behavior rows (separate from ordinary)
+        id: pinned_qt_gd155
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.gd155_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd155.sh
+      - name: Upload exact pinned GD155 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd155.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd155-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd155/manifest.json
+            acceptance/pinned-qt-gd155/row-exits.tsv
+            acceptance/pinned-qt-gd155/qt-sha1.log
+            acceptance/pinned-qt-gd155/qt-sha1.log.functions
+            acceptance/pinned-qt-gd155/qt-sha256.log
+            acceptance/pinned-qt-gd155/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD055 isolated behavior evidence parsers (synthetic tests only)
+        id: gd055_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd055_gate
+      - name: Isolated build-pinned GD055 staged sparse-rule exception/late-scope behavior rows (separate from ordinary)
+        id: pinned_qt_gd055
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.gd055_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd055.sh
+      - name: Upload exact pinned GD055 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd055.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd055-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd055/manifest.json
+            acceptance/pinned-qt-gd055/row-exits.tsv
+            acceptance/pinned-qt-gd055/qt-sha1.log
+            acceptance/pinned-qt-gd055/qt-sha1.log.functions
+            acceptance/pinned-qt-gd055/qt-sha256.log
+            acceptance/pinned-qt-gd055/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD081 isolated behavior evidence parsers (synthetic tests only)
+        id: gd081_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd081_gate
+      - name: Isolated build-pinned GD081 selected-tag signature metadata stale/fresh behavior rows (separate from ordinary)
+        id: pinned_qt_gd081
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.gd081_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd081.sh
+      - name: Upload exact pinned GD081 behavior diagnostics (no signature verification, capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd081.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd081-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd081/manifest.json
+            acceptance/pinned-qt-gd081/row-exits.tsv
+            acceptance/pinned-qt-gd081/qt-sha1.log
+            acceptance/pinned-qt-gd081/qt-sha1.log.functions
+            acceptance/pinned-qt-gd081/qt-sha256.log
+            acceptance/pinned-qt-gd081/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD223 isolated behavior evidence parsers (synthetic tests only)
+        id: gd223_parser
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd223_gate
+      - name: Isolated build-pinned GD223 Linux-only actual first-commit remote-review handoff scenarios (separate from ordinary)
+        id: pinned_qt_gd223
+        if: ${{ !cancelled() && steps.w68_w69_core_pin.outcome == 'success' && steps.w68_w69_test_build.outcome == 'success' && steps.gd223_parser.outcome == 'success' }}
+        timeout-minutes: 21
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w68_w69_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w68_w69_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w68_w69_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd223.sh
+      - name: Upload exact pinned GD223 behavior diagnostics (no remote mutation, capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd223.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd223-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd223/manifest.json
+            acceptance/pinned-qt-gd223/row-exits.tsv
+            acceptance/pinned-qt-gd223/qt-sha1-missing.log
+            acceptance/pinned-qt-gd223/qt-sha1-missing.log.functions
+            acceptance/pinned-qt-gd223/qt-sha256-missing.log
+            acceptance/pinned-qt-gd223/qt-sha256-missing.log.functions
+            acceptance/pinned-qt-gd223/qt-sha1-configured.log
+            acceptance/pinned-qt-gd223/qt-sha1-configured.log.functions
+            acceptance/pinned-qt-gd223/qt-sha256-stale.log
+            acceptance/pinned-qt-gd223/qt-sha256-stale.log.functions
+            acceptance/pinned-qt-gd223/qt-sha1-close.log
+            acceptance/pinned-qt-gd223/qt-sha1-close.log.functions
+            acceptance/pinned-qt-gd223/qt-sha256-stale-config.log
+            acceptance/pinned-qt-gd223/qt-sha256-stale-config.log.functions
           if-no-files-found: error
           retention-days: 30
   gd013-source-linux:

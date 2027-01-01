@@ -1747,7 +1747,7 @@ fn direct_local_config_metadata_never_returns_values_or_expands_includes(){
         let Reply::LocalConfig(meta)=c.call(Action::LocalConfig(q()))else{panic!("local metadata")};
         assert_eq!((meta.name_count,meta.email_count),(2,1));assert!(meta.name_nonempty&&meta.email_nonempty);
         assert_eq!((meta.signing_count,meta.signing_key_count,meta.signer_program_count,meta.hooks_path_count,meta.include_count),(1,1,1,1,2));
-        let Reply::RemoteConfig(remote)=c.call(Action::RemoteConfig(q()))else{panic!("remote metadata")};
+        let Reply::RemoteConfig(remote)=c.call(Action::RemoteConfig(gitdock_core::pb::RemoteConfigQuery{tree_id:repo.tree_id.clone(),first_commit:None}))else{panic!("remote metadata")};
         assert_eq!(remote.remotes.len(),2);assert_eq!(remote.include_count,2);assert!(remote.rewrite_rules_present);
         let origin=&remote.remotes[0];assert_eq!(origin.display_name,"Origin");
         assert_eq!((origin.fetch_url_count,origin.push_url_count,origin.fetch_refspec_count,origin.push_refspec_count),(2,1,1,1));
@@ -1762,7 +1762,7 @@ fn direct_local_config_metadata_never_returns_values_or_expands_includes(){
         assert_eq!(snapshot(dir),before);
         std::fs::write(dir.join(".git/config.lock"),b"fixture lock").unwrap();
         let before=snapshot(dir);
-        assert!(matches!(c.call(Action::RemoteConfig(q())),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
+        assert!(matches!(c.call(Action::RemoteConfig(gitdock_core::pb::RemoteConfigQuery{tree_id:repo.tree_id.clone(),first_commit:None})),Reply::Failure(f) if f.code==ErrorCode::Busy as i32));
         assert_eq!(snapshot(dir),before);c.close_cleanly();
     }
 }
@@ -3207,5 +3207,76 @@ fn merge_message_actual_source_changed_missing_and_fresh_readback_both_formats()
         let Reply::Repository(repo)=c.open(p,true)else{panic!("reopen")};
         let fresh=read(&mut c,MergeMessageQuery{tree_id:repo.tree_id,..q});assert_eq!(fresh.source_refs,vec!["refs/heads/source-alias"]);assert_ne!(fresh.source_binding,v.source_binding);
         assert_unchanged(&missing,p);
+    }
+}
+
+#[cfg(target_os="linux")]
+#[test]
+fn first_commit_bound_remote_config_exact_physical_read_no_legacy_change(){
+    use gitdock_core::pb::{FirstCommitRemoteConfigScope,LocalConfigQuery,RemoteConfigQuery};
+    use sha2::{Digest,Sha256};use std::os::unix::fs::MetadataExt;
+    for format in ["sha1","sha256"]{
+        let temp=workspace_fixture(format);let root=temp.path().canonicalize().unwrap();let meta=root.join(".git");let config=meta.join("config");
+        std::fs::write(root.join("draft.txt"),b"first
+").unwrap();git(&root,&["add","draft.txt"]);git(&root,&["commit","-qm","native first"]);
+        let head=oid(&root);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(&root,true)else{panic!("first commit open")};
+        assert_eq!(repo.head_oid,head);let legacy=RemoteConfigQuery{tree_id:repo.tree_id.clone(),first_commit:None};
+        assert_eq!(legacy.encode_to_vec(),LocalConfigQuery{tree_id:repo.tree_id.clone()}.encode_to_vec());
+        let scope=||{let r=std::fs::metadata(&root).unwrap();let g=std::fs::metadata(&meta).unwrap();let f=std::fs::metadata(&config).unwrap();
+            FirstCommitRemoteConfigScope{expected_head_oid:head.clone(),expected_config_sha256:Sha256::digest(std::fs::read(&config).unwrap()).to_vec(),
+                root_device:r.dev(),root_inode:r.ino(),git_device:g.dev(),git_inode:g.ino(),config_device:f.dev(),config_inode:f.ino()}};
+        let bound=|scope|RemoteConfigQuery{tree_id:repo.tree_id.clone(),first_commit:Some(scope)};
+        let first=scope();let before=snapshot(&root);
+        let Reply::RemoteConfig(v)=c.call(Action::RemoteConfig(bound(first.clone())))else{panic!("actual bound remote read")};
+        assert!(v.remotes.is_empty()&&v.bound_first_commit_oid==head);assert_eq!(snapshot(&root),before);
+        let Reply::RemoteConfig(unbound)=c.call(Action::RemoteConfig(legacy.clone()))else{panic!("legacy read")};assert!(unbound.bound_first_commit_oid.is_empty()&&unbound.remotes.is_empty());
+        let mut wrong=first.clone();wrong.root_inode^=1;assert!(matches!(c.call(Action::RemoteConfig(bound(wrong))),Reply::Failure(_)));
+        let mut wrong=first.clone();wrong.git_inode^=1;assert!(matches!(c.call(Action::RemoteConfig(bound(wrong))),Reply::Failure(_)));
+        let mut wrong=first.clone();wrong.config_inode^=1;assert!(matches!(c.call(Action::RemoteConfig(bound(wrong))),Reply::Failure(_)));
+        let mut wrong=first.clone();wrong.expected_config_sha256[0]^=1;assert!(matches!(c.call(Action::RemoteConfig(bound(wrong))),Reply::Failure(_)));
+        assert_eq!(snapshot(&root),before);
+        // Actual first object is a loose object. Corrupt/trailing bytes and
+        // missing local object must fail rather than traversing alternates.
+        let object=meta.join("objects").join(&head[..2]).join(&head[2..]);let object_bytes=std::fs::read(&object).unwrap();
+        let object_mode=std::fs::metadata(&object).unwrap().permissions();
+        let parked=object.with_extension("actor-parked");
+        for broken in [vec![0u8;object_bytes.len()],{let mut v=object_bytes.clone();v.push(0);v}]{
+            std::fs::rename(&object,&parked).unwrap();std::fs::write(&object,broken).unwrap();
+            let corrupt=snapshot(&root);assert!(matches!(c.call(Action::RemoteConfig(bound(first.clone()))),Reply::Failure(_)));
+            assert_eq!(snapshot(&root),corrupt);std::fs::remove_file(&object).unwrap();std::fs::rename(&parked,&object).unwrap();
+        }
+        let alt=TempDir::new().unwrap();let alternate=alt.path().canonicalize().unwrap();
+        let alt_leaf=alternate.join(&head[..2]).join(&head[2..]);std::fs::create_dir_all(alt_leaf.parent().unwrap()).unwrap();std::fs::copy(&object,&alt_leaf).unwrap();
+        std::fs::rename(&object,&parked).unwrap();let alternate_file=meta.join("objects/info/alternates");
+        std::fs::write(&alternate_file,format!("{}\n",alternate.display())).unwrap();assert_eq!(git(&root,&["cat-file","-t",&head]),b"commit\n");
+        let alternate_source=snapshot(&root);assert!(matches!(c.call(Action::RemoteConfig(bound(first.clone()))),Reply::Failure(_)));assert_eq!(snapshot(&root),alternate_source);
+        std::fs::remove_file(alternate_file).unwrap();std::fs::rename(&parked,&object).unwrap();
+        assert_eq!(snapshot(&root),before);
+        // Actual native packed-only candidate is not part of the bounded
+        // loose-object scope, even though ordinary Git can still read it.
+        git(&root,&["repack","-ad"]);git(&root,&["prune-packed"]);assert!(!object.exists());assert_eq!(git(&root,&["cat-file","-t",&head]),b"commit\n");
+        let packed=snapshot(&root);assert!(matches!(c.call(Action::RemoteConfig(bound(first.clone()))),Reply::Failure(_)));assert_eq!(snapshot(&root),packed);
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();std::fs::write(&object,&object_bytes).unwrap();std::fs::set_permissions(&object,object_mode).unwrap();
+        let restored=snapshot(&root);assert!(matches!(c.call(Action::RemoteConfig(bound(first.clone()))),Reply::RemoteConfig(v) if v.bound_first_commit_oid==head));assert_eq!(snapshot(&root),restored);
+        // Independent disposable actor replaces the direct config inode at
+        // identical spelling/bytes; old scope fails, explicit fresh works.
+        let original=std::fs::read(&config).unwrap();let replacement=meta.join("config.actor");
+        std::fs::write(&replacement,&original).unwrap();std::fs::rename(&replacement,&config).unwrap();
+        assert_ne!(scope().config_inode,first.config_inode);let same_bytes=snapshot(&root);
+        assert!(matches!(c.call(Action::RemoteConfig(bound(first))),Reply::Failure(_)));let fresh=scope();
+        assert!(matches!(c.call(Action::RemoteConfig(bound(fresh.clone()))),Reply::RemoteConfig(v) if v.bound_first_commit_oid==head&&v.remotes.is_empty()));
+        assert_eq!(snapshot(&root),same_bytes);
+        git(&root,&["config","remote.review-mirror.url","https://example.invalid/GD223_PRIVATE_CANARY"]);
+        let configured=snapshot(&root);assert!(matches!(c.call(Action::RemoteConfig(bound(fresh))),Reply::Failure(_)));
+        let current=scope();let Reply::RemoteConfig(v)=c.call(Action::RemoteConfig(bound(current.clone())))else{panic!("fresh configured scope")};
+        assert_eq!(v.bound_first_commit_oid,head);assert_eq!(v.remotes.len(),1);assert_eq!(v.remotes[0].display_name,"review-mirror");
+        assert!(!v.encode_to_vec().windows(b"GD223_PRIVATE_CANARY".len()).any(|w|w==b"GD223_PRIVATE_CANARY"));assert_eq!(snapshot(&root),configured);
+        git(&root,&["commit","--allow-empty","-qm","fixture actor advanced"]);let changed=snapshot(&root);
+        assert!(matches!(c.call(Action::RemoteConfig(bound(current))),Reply::Failure(_)));
+        // Existing unbound GD047 behavior is unchanged even after HEAD drift.
+        assert!(matches!(c.call(Action::RemoteConfig(legacy)),Reply::RemoteConfig(v) if v.bound_first_commit_oid.is_empty()&&v.remotes.len()==1));
+        let Reply::Repository(reopened)=c.open(&root,true)else{panic!("actor reopen")};
+        let mut not_first=scope();not_first.expected_head_oid=reopened.head_oid;assert!(matches!(c.call(Action::RemoteConfig(bound(not_first))),Reply::Failure(_)));
+        assert_eq!(snapshot(&root),changed);c.close_cleanly();
     }
 }

@@ -300,15 +300,20 @@ if(BUILD_TESTING)
     # native Git/core boundary. Its actual dual-format rows run in the
     # separate pinned source lane, never in unpinned ordinary shards.
     set(workspace_flow_gd041_exclusion)
+    # GD223 is likewise Linux-only, but has six independently pinned
+    # first-commit handoff scenario rows, never an unpinned CTest.
+    set(workspace_flow_gd223_exclusion)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(workspace_flow_gd041_exclusion "-DEXCLUDE_GD041=ON")
+        set(workspace_flow_gd223_exclusion "-DEXCLUDE_GD223=ON")
     endif()
     foreach(shard RANGE 0 ${workspace_flow_last_shard})
         add_test(NAME workspace_flow_${shard} COMMAND "${CMAKE_COMMAND}"
             "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
             "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_${shard}.txt"
-            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON" "-DEXCLUDE_GD009=ON" "-DEXCLUDE_GD017=ON" "-DREQUIRE_RETAINED_DISCOVERY=ON" "-DEXCLUDE_GD153=ON"
+            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON" "-DEXCLUDE_GD009=ON" "-DEXCLUDE_GD017=ON" "-DREQUIRE_RETAINED_DISCOVERY=ON" "-DEXCLUDE_GD153=ON" "-DEXCLUDE_GD058=ON" "-DEXCLUDE_GD155=ON" "-DEXCLUDE_GD168=ON" "-DEXCLUDE_GD055=ON" "-DEXCLUDE_GD081=ON"
             ${workspace_flow_gd041_exclusion}
+            ${workspace_flow_gd223_exclusion}
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
         set_tests_properties(workspace_flow_${shard} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
@@ -381,6 +386,16 @@ if(BUILD_TESTING)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
         set_tests_properties(workspace_flow_retained_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
+    # GD168 is a new actual dual-format browser diagnostic passive lifecycle fixture. Its
+    # isolated 160s child and 180s CTest preserve all prior modulo ordinals.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd168_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd168_${format}.txt"
+            "-DGD168_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd168.cmake")
+        set_tests_properties(workspace_flow_gd168_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
     # GD153 is a new actual dual-format Quilt lifecycle fixture. Its
     # isolated 160s child and 180s CTest preserve all prior modulo ordinals.
     foreach(format IN ITEMS sha1 sha256)
@@ -390,6 +405,46 @@ if(BUILD_TESTING)
             "-DGD153_FORMAT=${format}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd153.cmake")
         set_tests_properties(workspace_flow_gd153_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # New exact actual bundle collision/cancel/private alternate fixture.
+    # Its isolated pair preserves all previous ordinary modulo ordinals.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd058_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd058_${format}.txt"
+            "-DGD058_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd058.cmake")
+        set_tests_properties(workspace_flow_gd058_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD155 is a new actual dual-format CVS import preflight lifecycle fixture. Its
+    # isolated 160s child and 180s CTest preserve all prior modulo ordinals.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd155_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd155_${format}.txt"
+            "-DGD155_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd155.cmake")
+        set_tests_properties(workspace_flow_gd155_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD055's actual dual-format staged sparse-rule observation has a
+    # separate 160s child/180s CTest budget; all prior shard ordinals stay.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd055_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd055_${format}.txt"
+            "-DGD055_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd055.cmake")
+        set_tests_properties(workspace_flow_gd055_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD081-C is one new selected-tag signature metadata lifecycle slot.
+    # Separate both formats; preserve every previous ordinary ordinal.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd081_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd081_${format}.txt"
+            "-DGD081_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd081.cmake")
+        set_tests_properties(workspace_flow_gd081_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
     set_tests_properties(history_model workspace task_audit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
