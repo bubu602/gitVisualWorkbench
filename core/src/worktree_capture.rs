@@ -969,6 +969,7 @@ impl LocalConfigObservation {
     }
     // Decode only the already bound private copy. Reject trailing data,
     // malformed size headers or expansion beyond the small commit budget.
+    #[cfg(target_os="linux")]
     pub(crate) fn first_commit_bytes(&self)->Result<Vec<u8>>{
         use miniz_oxide::inflate::{TINFLStatus,core::{decompress,DecompressorOxide,inflate_flags}};
         let Some((_,_,object))=&self.first_commit else{return Err(unsupported());};
@@ -985,6 +986,11 @@ impl LocalConfigObservation {
         let n=length.parse::<usize>().map_err(|_|stale())?;
         if n>MAX||decoded.len()-split-1!=n{return Err(stale());}Ok(decoded.split_off(split+1))
     }
+    // The GD223 loose-object decoder is supported only by the Linux-bound
+    // observation path. Other targets must not link the Linux-only crate or
+    // acquire an alternate decoding/reading capability.
+    #[cfg(not(target_os="linux"))]
+    pub(crate) fn first_commit_bytes(&self)->Result<Vec<u8>>{Err(unsupported())}
     pub(crate) fn seal(&self)->(u64,ObservationSeal){
         (self.reader.mount,self.observed.seal())
     }

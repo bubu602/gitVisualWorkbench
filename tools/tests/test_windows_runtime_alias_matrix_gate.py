@@ -312,6 +312,79 @@ class MatrixArtifactGate(unittest.TestCase):
             self.assertEqual(out.getvalue(), "")
             self.assertNotIn("source bytes differ", err.getvalue())
 
+    def test_fixed_refusal_vocabulary_never_emits_private_exception(self):
+        for stage in gate.STAGES:
+            self.assertEqual(gate.refusal_line(stage, RuntimeError("C:\\private secret")),
+                "Windows alias matrix diagnostic binding refused; no artifact authorized. "
+                f"stage={stage}; reason=unspecified.")
+        self.assertEqual(gate.refusal_line("C:\\private", gate.PinRefusal("secret")),
+            "Windows alias matrix diagnostic binding refused; no artifact authorized. "
+            "stage=unspecified; reason=unspecified.")
+        for reason in gate.PIN_REASONS:
+            self.assertIn(f"reason={reason}.", gate.refusal_line("pin_matrix", gate.PinRefusal(reason)))
+
+    def test_refused_held_source_crlf_requires_exact_bytes_and_never_returns(self):
+        # Simulated native ReadFile only, not Windows runtime evidence.
+        expected = b"first\nsecond\n"
+        converted = expected.replace(b"\n", b"\r\n")
+        def native(body):
+            n = types.SimpleNamespace(k=types.SimpleNamespace(), check=lambda ok: self.assertTrue(ok))
+            def read(handle, buf, capacity, count, overlapped):
+                self.assertEqual(handle, 42)
+                self.assertLessEqual(capacity, 2 * gate.MAX_REPORT_BYTES + 1)
+                data = body[:capacity]
+                gate.C.memmove(buf, data, len(data))
+                count._obj.value = len(data)
+                return True
+            n.k.ReadFile = mock.Mock(side_effect=read)
+            return n
+        for body, original, size, reason, reads in (
+            (converted, expected, len(converted), "exact_crlf_checkout_mismatch", 1),
+            (b"x" + converted[1:], expected, len(converted), "source_size_mismatch", 1),
+            (converted + b"x", expected, len(converted), "source_size_mismatch", 1),
+            (converted[:-1], expected, len(converted), "source_size_mismatch", 1),
+            (converted, expected, len(converted)+1, "source_size_mismatch", 0),
+            (converted, b"first\r\nsecond\n", len(converted), "source_size_mismatch", 0),
+            (b"", b"\n"*(gate.MAX_REPORT_BYTES+1), 2*(gate.MAX_REPORT_BYTES+1), "source_size_mismatch", 0),
+        ):
+            n = native(body)
+            with self.assertRaises(gate.PinRefusal) as refused:
+                gate.refuse_size_mismatch(n, 42, original, size)
+            self.assertEqual(refused.exception.reason, reason)
+            self.assertEqual(n.k.ReadFile.call_count, reads)
+        gate.read_source_bytes(native(expected), 42, expected)
+        with self.assertRaises(gate.PinRefusal) as refused:
+            gate.read_source_bytes(native(b"x"+expected[1:]), 42, expected)
+        self.assertEqual(refused.exception.reason, "source_bytes_mismatch")
+
+    def test_each_fixed_pin_refusal_stops_before_untrusted_import_probe_or_publish(self):
+        env = dict(ENV, RUNNER_TEMP=r"D:\a\_temp", GITHUB_WORKSPACE=r"D:\a\repo\repo")
+        head = subprocess.CompletedProcess([], 0, stdout=b"a"*64+b"\n", stderr=b"")
+        root = Path(matrix.__file__).parent
+        blobs = [subprocess.CompletedProcess([], 0, stdout=(root/(name+".py")).read_bytes(), stderr=b"")
+                 for name in gate.MODULES]
+        for denied, stage in zip(gate.MODULES, gate.PIN_STAGES):
+            def pin(source, expected, vault):
+                if source.name == denied + ".py":
+                    raise gate.PinRefusal("exact_crlf_checkout_mismatch")
+                return contextlib.nullcontext(hashlib.sha256(expected).hexdigest())
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(gate.os.environ, env, clear=True), \
+                 mock.patch.object(gate, "runner_owned_root", return_value=gate.runner_temp_path(env["RUNNER_TEMP"])), \
+                 mock.patch.object(gate, "bounded_child", side_effect=(head, *blobs)) as run, \
+                 mock.patch.object(gate, "pinned_source", side_effect=pin), \
+                 mock.patch.object(gate, "verified_module", wraps=gate.verified_module) as load, \
+                 mock.patch.object(gate, "publish") as publish, \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(gate.main([]), 2)
+                self.assertEqual(run.call_count, 4)
+                self.assertEqual(load.call_count, 1)  # immutable vault bootstrap only
+                publish.assert_not_called()
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(err.getvalue(),
+                "Windows alias matrix diagnostic binding refused; no artifact authorized. "
+                f"stage={stage}; reason=exact_crlf_checkout_mismatch.\n")
+
     def test_binder_initialization_does_not_import_mutable_probe(self):
         source = inspect.getsource(gate)
         isolated = types.ModuleType("_gate_import_sentinel")

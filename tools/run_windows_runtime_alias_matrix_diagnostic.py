@@ -23,6 +23,30 @@ def require(condition, message):
 MAX_REPORT_BYTES = 65536  # Pre-import bound, must match verified module.
 MODULES = ("probe_windows_private_vault", "probe_windows_runtime_file_lease",
            "probe_windows_runtime_alias_lease_matrix")
+# Public diagnostic vocabulary, fixed locally. No exception text, native
+# error, private path, source bytes, or candidate hash enters refusal logging.
+BLOB_STAGES = ("blob_vault", "blob_lease", "blob_matrix")
+PIN_STAGES = ("pin_vault", "pin_lease", "pin_matrix")
+STAGES = frozenset(("event_identity", "fixed_sources", "runner_root", "checkout_head",
+                    *BLOB_STAGES, "bootstrap_vault", *PIN_STAGES,
+                    "load_lease", "load_matrix", "probe", "post_pin_recheck",
+                    "report_schema", "context_binding", "publish"))
+PIN_REASONS = frozenset(("source_size_mismatch", "source_bytes_mismatch",
+                         "exact_crlf_checkout_mismatch"))
+
+
+class PinRefusal(RuntimeError):
+    def __init__(self, reason):
+        # Accept only fixed vocabulary; never echo a caller-provided message.
+        self.reason = reason if reason in PIN_REASONS else "unspecified"
+        super().__init__("immutable source refusal")
+
+
+def refusal_line(stage, error):
+    code = stage if stage in STAGES else "unspecified"
+    reason = error.reason if isinstance(error, PinRefusal) and error.reason in PIN_REASONS else "unspecified"
+    return ("Windows alias matrix diagnostic binding refused; no artifact authorized. "
+            f"stage={code}; reason={reason}.")
 # Fixed isolated subprocess bootstrap. No external path is accepted by the
 # measurement, and no local helper import or cached bytecode is consulted.
 CHILD_BOOTSTRAP = """
@@ -352,12 +376,31 @@ def bounded_child(args, *, stdout_limit, timeout, cwd=None):
                 worker.join(timeout=1)
 
 
-def read_source_bytes(native, handle, expected):
-    # No diagnostic module import is permitted before its bytes are pinned.
+def held_bytes_equal(native, handle, expected):
+    # Bound the allocation even for the refused CRLF observation below.
+    require(0 < len(expected) <= 2 * MAX_REPORT_BYTES, "source comparison exceeds bound")
     buf, count = C.create_string_buffer(len(expected) + 1), W.DWORD()
     native.check(native.k.ReadFile(handle, buf, len(buf), C.byref(count), None))
-    require(count.value == len(expected) and buf.raw[:count.value] == expected,
-            "immutable probe bytes differ")
+    return count.value == len(expected) and buf.raw[:count.value] == expected
+
+
+def read_source_bytes(native, handle, expected):
+    # No diagnostic module import is permitted before its bytes are pinned.
+    if not held_bytes_equal(native, handle, expected):
+        raise PinRefusal("source_bytes_mismatch")
+
+
+def refuse_size_mismatch(native, handle, expected, observed_size):
+    # Only the already refused size mismatch is classified further. Require
+    # a pure LF immutable blob and exactly equal CRLF bytes on this held
+    # physical handle; a mere size coincidence is never classified as CRLF.
+    # This function cannot return or normalize a successful pin.
+    if (0 < len(expected) <= MAX_REPORT_BYTES and b"\r" not in expected and
+            b"\n" in expected and observed_size == len(expected) + expected.count(b"\n")):
+        converted = expected.replace(b"\n", b"\r\n")
+        if held_bytes_equal(native, handle, converted):
+            raise PinRefusal("exact_crlf_checkout_mismatch")
+    raise PinRefusal("source_size_mismatch")
 
 
 @contextlib.contextmanager
@@ -395,8 +438,9 @@ def pinned_source(source, expected, vault):
             volume = verified[0]
         held = stack.enter_context(n.open(source, vault.GENERIC_READ, vault.SHARE_READ))
         initial = n.verify(held, False, volume, private=False)
-        require(any(ch != "0" for ch in initial[1]) and initial[2] == len(expected),
-                "source identity/size differs")
+        require(any(ch != "0" for ch in initial[1]), "source identity differs")
+        if initial[2] != len(expected):
+            refuse_size_mismatch(n, held, expected, initial[2])
         read_source_bytes(n, held, expected)
         yield hashlib.sha256(expected).hexdigest()
         require(n.verify(held, False, volume, private=False) == initial,
@@ -415,19 +459,23 @@ def main(argv=None):
     if argv:
         print("This hosted diagnostic binder accepts no arguments.", file=sys.stderr)
         return 2
+    stage = "event_identity"
     try:
         identity = env_identity(os.environ)
+        stage = "fixed_sources"
         root = Path(__file__).absolute().parent
         sources = {name: root / (name + ".py") for name in MODULES}
         require(all(path.is_file() and not path.is_symlink() for path in sources.values()),
                 "fixed diagnostic source missing")
+        stage = "runner_root"
         temp = runner_owned_root(os.environ, str(root.parent))
+        stage = "checkout_head"
         head = bounded_child(["git", "--no-replace-objects", "rev-parse", "HEAD"],
                              cwd=root.parent, stdout_limit=128, timeout=15)
         require(head.returncode == 0 and not head.stderr and
                 head.stdout.strip() == identity["candidate"].encode("ascii"), "checkout identity differs")
         blobs = {}
-        for name in MODULES:
+        for name, stage in zip(MODULES, BLOB_STAGES):
             blob = bounded_child(["git", "--no-replace-objects", "show",
                                   identity["candidate"] + ":tools/" + name + ".py"],
                                  cwd=root.parent, stdout_limit=MAX_REPORT_BYTES, timeout=15)
@@ -437,28 +485,36 @@ def main(argv=None):
         with contextlib.ExitStack() as stack:
             # Bootstrap native identity code only from immutable event bytes;
             # never import a mutable checkout helper before its authority.
+            stage = "bootstrap_vault"
             vault = stack.enter_context(verified_module(MODULES[0], sources[MODULES[0]], blobs[MODULES[0]]))
             pins = {}
             with contextlib.ExitStack() as physical:
-                for name in MODULES:
+                for name, stage in zip(MODULES, PIN_STAGES):
                     pins[name] = physical.enter_context(pinned_source(sources[name], blobs[name], vault))
+                stage = "load_lease"
                 stack.enter_context(verified_module(MODULES[1], sources[MODULES[1]], blobs[MODULES[1]]))
+                stage = "load_matrix"
                 matrix = stack.enter_context(verified_module(MODULES[2], sources[MODULES[2]], blobs[MODULES[2]]))
                 require(matrix.MAX_REPORT_BYTES == MAX_REPORT_BYTES, "verified report bound differs")
+                stage = "probe"
                 result = bounded_child([sys.executable, "-I", "-B", "-c", CHILD_BOOTSTRAP,
                                         str(root), *(pins[name] for name in MODULES)],
                                        stdout_limit=MAX_REPORT_BYTES, timeout=90)
                 require(result.stderr == b"", "unexpected diagnostic stderr")
+                stage = "post_pin_recheck"
             # All three physical source handles and names reverified/closed.
+            stage = "report_schema"
             classification = validate_report(result.stdout, result.returncode, matrix)
+            stage = "context_binding"
             context = encode_context(identity, result.stdout, result.returncode, classification,
                                      pins[MODULES[2]], matrix, pins)
+            stage = "publish"
             publish(temp, result.stdout, context, vault)
         print(f"Windows alias matrix diagnostic outcome: {classification}; actual probe exit={result.returncode}; no production authority.")
         return result.returncode
-    except (RuntimeError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         # Do not emit raw exceptions, paths, native stderr or unbound output.
-        print("Windows alias matrix diagnostic binding refused; no artifact authorized.", file=sys.stderr)
+        print(refusal_line(stage, error), file=sys.stderr)
         return 2
 
 
