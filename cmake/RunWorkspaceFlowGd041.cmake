@@ -5,7 +5,7 @@ if(NOT DEFINED TEST_EXECUTABLE OR NOT DEFINED TEST_LOG OR NOT DEFINED GD041_FORM
    NOT GD041_FORMAT MATCHES "^(sha1|sha256)$")
     message(FATAL_ERROR "Invalid GD041 dedicated invocation")
 endif()
-set(selected switchRiskGd041DetachedPreservationBeforeDeparture)
+set(selected orderedCherryPrivateReceiptSurvivesPageReopen)
 set(listing "${TEST_LOG}.functions")
 file(REMOVE "${listing}" "${TEST_LOG}")
 execute_process(COMMAND "${TEST_EXECUTABLE}" --gitdock-list-tests "${listing}" RESULT_VARIABLE discover TIMEOUT 15)

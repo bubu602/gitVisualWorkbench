@@ -42,7 +42,7 @@ for format in sha1 sha256; do
         rc=1
         continue
     fi
-    echo "=== actual pinned Qt GD041 row switchRiskGd041DetachedPreservationBeforeDeparture:$format ==="
+    echo "=== actual pinned Qt GD041 row orderedCherryPrivateReceiptSurvivesPageReopen:$format ==="
     # Same actual CMake dedicated 160s child watchdog and 180s outer bound
     # as ordinary. Each row uses fresh home/temp, no screenshot request.
     if HOME="$row_root/home" XDG_CACHE_HOME="$row_root/cache" XDG_DATA_HOME="$row_root/data" \

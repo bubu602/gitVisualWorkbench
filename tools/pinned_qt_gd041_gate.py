@@ -12,7 +12,7 @@ from pinned_qt_upload_gate import regular_read, digest, HEX, qt_log_text
 from pinned_qt_w62_w65_gate import binary_digest
 
 LANE="pinned-qt-gd041"
-CASE="switchRiskGd041DetachedPreservationBeforeDeparture"
+CASE="orderedCherryPrivateReceiptSurvivesPageReopen"
 FORMATS=("sha1","sha256")
 ROWS=tuple(f"{CASE}:{fmt}" for fmt in FORMATS)
 RAW_NAMES={name for fmt in FORMATS for name in (f"qt-{fmt}.log",f"qt-{fmt}.log.functions")}

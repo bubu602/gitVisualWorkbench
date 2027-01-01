@@ -24,6 +24,19 @@ def log(fmt,elapsed=42):
 
 
 class Gd041Gate(unittest.TestCase):
+    def test_real_registered_slot_and_gate_name_alignment(self):
+        # This is source identity, not a MOC discovery or a product run.
+        source=(ROOT/"desktop/tests/WorkspaceFlowTest.cpp").read_text(encoding="utf-8")
+        ordinary=(ROOT/"cmake/RunWorkspaceFlow.cmake").read_text(encoding="utf-8")
+        pinned=(ROOT/"cmake/RunWorkspaceFlowGd041.cmake").read_text(encoding="utf-8")
+        shell=(ROOT/"tools/pinned_qt_gd041.sh").read_text(encoding="utf-8")
+        self.assertEqual(u.CASE,"orderedCherryPrivateReceiptSurvivesPageReopen")
+        self.assertEqual(source.count(f"void {u.CASE}("),1)
+        self.assertEqual(source.count(f"void {u.CASE}_data("),1)
+        self.assertIn(f"set(gd041_case {u.CASE})",ordinary)
+        self.assertIn(f"set(selected {u.CASE})",pinned)
+        self.assertIn(f"actual pinned Qt GD041 row {u.CASE}:$format",shell)
+
     def test_exact_rows_and_no_double_credit(self):
         self.assertEqual(u.ROWS,tuple(f"{u.CASE}:{fmt}" for fmt in ("sha1","sha256")))
         import pinned_qt_gd013_gate as old
