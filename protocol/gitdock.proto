@@ -2450,6 +2450,7 @@ message CollaborationLocalQuery {
   string from_revision = 7; uint32 batch_size = 8; bool sparse_only = 9;
   bool boundary = 10; bool initialize = 11; bool recursive = 12;
   bool observe_recursive_local = 13; // separate explicit local-only read, never update/init
+  repeated string previous_missing_oids = 14; // GD056 same fixed scope, explicit fresh local observation only
 }
 message CollaborationLocalRow {
   bytes path_key = 1; string display_path = 2; string oid = 3;
@@ -2457,6 +2458,16 @@ message CollaborationLocalRow {
   string local_head_oid = 6; string local_observation = 7;
   string staged_observation = 8; string working_observation = 9;
 }
+// GD056: prior missing IDs are not trusted as evidence of prior absence.
+// The current fixed graph and bounded native header check determine only
+// these local observations, never recovery, payload integrity or transport.
+enum MissingObjectObservationState {
+  MISSING_OBJECT_OBSERVATION_UNSPECIFIED = 0;
+  MISSING_LOCAL = 1;
+  LOCAL_HEADER_PRESENT = 2;
+  NOT_OBSERVED = 3;
+}
+message MissingObjectObservation { string oid = 1; MissingObjectObservationState state = 2; }
 message CollaborationLocalResult {
   string tree_id = 1; uint32 screen = 2; string status = 3; string resolved_oid = 4;
   repeated CollaborationLocalRow rows = 5; uint32 total = 6; bool truncated = 7;
@@ -2466,6 +2477,7 @@ message CollaborationLocalResult {
   string committed_filter = 14; // lfs, unspecified, unset, set, other_hidden, unavailable
   bool lfs_catalog_known = 15; // completed clean fixed catalog query; false is unknown, not absence
   bool recursive_local_observed = 16; // bounded local observation only; not an update or clean claim
+  repeated MissingObjectObservation previous_missing_observations = 17; // exact requested order, not recovery
 }
 // GD058/059: private bounded output only. Never accepts a destination path.
 message SnapshotExportQuery {

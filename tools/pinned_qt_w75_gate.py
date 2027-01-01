@@ -34,7 +34,10 @@ GOOD_TOTAL=r"Totals: 3 passed, 0 failed, 0 skipped, 0 blacklisted, [0-9]+ms"
 def validate_rows(log, success):
     gate.require(b"\0" not in log,"embedded NUL in W75 raw log")
     text=qt_log_text(log)
-    gate.require(not success or not re.search(r"^(?:SKIP|FAIL!|QFATAL)[^\S\r\n]*:",text,re.MULTILINE),"W75 failed/skipped row")
+    # Success cannot contain unexpected Qt terminal dispositions, even if
+    # ordinary PASS totals happen to be otherwise well-formed. Preserve the
+    # existing failed-diagnostic reporting path.
+    gate.require(not success or not re.search(r"^(?:SKIP|FAIL!|QFATAL|XFAIL|XPASS|BPASS|BFAIL!?|BXFAIL|BXPASS|BSKIP!?)[^\S\r\n]*:",text,re.MULTILINE),"W75 failed/skipped or unexpected terminal row")
     blocks=re.split(HEADER,text,flags=re.MULTILINE)
     rows=tuple(blocks[1::2])
     gate.require(len(re.findall(r"^=== actual pinned Qt row.*$",text,re.MULTILINE))==len(rows),

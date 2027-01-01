@@ -1,5 +1,5 @@
 use super::*;
-use gitdock_core::pb::{CollaborationLocalQuery,SnapshotExportQuery,WorktreeAddReviewQuery,WorktreeOpenQuery,WorktreeListQuery};
+use gitdock_core::pb::{CollaborationLocalQuery,MissingObjectObservationState,SnapshotExportQuery,WorktreeAddReviewQuery,WorktreeOpenQuery,WorktreeListQuery};
 fn input_git(dir:&Path,args:&[&str],input:&[u8])->Vec<u8>{
     let mut cmd=Command::new(executable());for(k,_)in std::env::vars_os(){if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}}
     let mut p=cmd.current_dir(dir).args(args).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -147,16 +147,82 @@ root.txt filter=private-hidden-value
         assert_eq!(v.status,"pointer");assert_eq!(v.rows.len(),1);assert_eq!(v.rows[0].oid,blob);assert_eq!(v.pointer_hash,hash);assert!(!v.lfs_catalog_listed||v.lfs_catalog_known);assert_eq!(v.pointer_size,6);assert_eq!(v.local_object_state,"missing");assert_eq!(v.committed_filter,"lfs");
         let other=match c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"root.txt".to_vec(),..q(57)})){Reply::CollaborationLocal(v)=>v,Reply::Failure(f)=>panic!("other committed attr {fmt}: code={} {}",f.code,f.message),_=>panic!("other attr unexpected reply")};assert_eq!(other.committed_filter,"other_hidden");assert!(!format!("{other:?}").contains("private-hidden-value"));
         let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{batch_size:500,..q(56)}))else{panic!("missing estimate")};
-        assert_eq!(v.status,"not_confirmed_partial_clone");assert_eq!(v.total,0);
+        assert_eq!(v.status,"not_confirmed_partial_clone");assert_eq!(v.total,0);assert!(v.previous_missing_observations.is_empty());
         assert!(matches!(c.call(Action::CollaborationLocal(CollaborationLocalQuery{rules:vec!["../bad".into()],cone:true,..q(55)})),Reply::Failure(_)));
         assert_eq!(before,snapshot(root));
         let lfs=root.join(".git/lfs/objects/aa/aa");std::fs::create_dir_all(&lfs).unwrap();std::fs::write(lfs.join(&hash),b"abcdef").unwrap();
         let v=match c.call(Action::CollaborationLocal(CollaborationLocalQuery{path_key:b"pointer".to_vec(),..q(57)})){Reply::CollaborationLocal(v)=>v,Reply::Failure(f)=>panic!("pointer available {fmt}: code={} {}",f.code,f.message),_=>panic!("pointer available unexpected reply")};assert_eq!(v.local_object_state,"present_size_only");assert_eq!(v.rows[0].oid,blob);
         let object=String::from_utf8(git(root,&["rev-parse","HEAD:other/f"])).unwrap().trim().to_owned();
-        let loose=root.join(".git/objects").join(&object[..2]).join(&object[2..]);std::fs::remove_file(loose).unwrap();
+        let loose=root.join(".git/objects").join(&object[..2]).join(&object[2..]);let saved=std::fs::read(&loose).unwrap();let saved_mode=std::fs::metadata(&loose).unwrap().permissions();std::fs::remove_file(&loose).unwrap();
+        let outside=String::from_utf8(input_git(root,&["hash-object","-w","--stdin"],b"unreachable GD056 header observation fixture\n")).unwrap().trim().to_owned();
+        assert_ne!(outside,object);
         git(root,&["config","remote.origin.promisor","true"]);
         let before=snapshot(root);let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(CollaborationLocalQuery{batch_size:500,..q(56)}))else{panic!("missing object")};
-        assert_eq!(v.status,"local_missing_estimate");assert_eq!(v.total,1);assert_eq!(v.rows[0].oid,object);assert_eq!(before,snapshot(root));
+        assert_eq!(v.status,"local_missing_estimate");assert_eq!(v.total,1);assert_eq!(v.rows[0].oid,object);assert!(v.previous_missing_observations.is_empty());assert_eq!(before,snapshot(root));
+        // GD056 controlled local observation only. The disposable fixture
+        // independently removes another loose object and restores just the
+        // first original byte-identical object; the product never writes.
+        let second=String::from_utf8(git(root,&["rev-parse","HEAD:docs/f"])).unwrap().trim().to_owned();
+        assert_ne!(second,object);assert_ne!(second,outside);
+        let loose_second=root.join(".git/objects").join(&second[..2]).join(&second[2..]);assert!(loose_second.is_file());std::fs::remove_file(&loose_second).unwrap();
+        let fixed=CollaborationLocalQuery{revision:tip.clone(),batch_size:500,..q(56)};
+        let mut both=vec![object.clone(),second.clone()];both.sort();
+        let absent=snapshot(root);let Reply::CollaborationLocal(first)=c.call(Action::CollaborationLocal(fixed.clone()))else{panic!("two missing objects")};
+        assert_eq!(first.status,"local_missing_estimate");assert_eq!(first.total,2);assert!(!first.truncated&&first.previous_missing_observations.is_empty());
+        assert_eq!(first.rows.iter().map(|r|r.oid.clone()).collect::<Vec<_>>(),both);assert_unchanged(&absent,root);
+        {let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&loose).unwrap();f.write_all(&saved).unwrap();}
+        std::fs::set_permissions(&loose,saved_mode).unwrap();assert_eq!(std::fs::read(&loose).unwrap(),saved);
+        let mut expected=absent.clone();expected.insert(loose.strip_prefix(root).unwrap().to_owned(),Some(saved));assert_unchanged(&expected,root);
+        // Independent native read-only oracle rejects all transport; the
+        // outside-graph ID really is local but must not enter the app probe.
+        let check=|args:&[&str]|{let mut cmd=Command::new(executable());for(k,_)in std::env::vars_os(){if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}}
+            let o=cmd.current_dir(root).args(["--no-replace-objects","-c","maintenance.auto=false","-c","gc.auto=0"]).args(args).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).env("GIT_ALLOW_PROTOCOL","").env("GIT_NO_LAZY_FETCH","1").env("GIT_OPTIONAL_LOCKS","0").env("GIT_TERMINAL_PROMPT","0").output().unwrap();assert!(o.status.success()&&o.stderr.is_empty());o.stdout};
+        assert_eq!(check(&["cat-file","-t",&object]),b"blob\n");assert_eq!(check(&["cat-file","-t",&outside]),b"blob\n");
+        let graph=String::from_utf8(check(&["rev-list","--objects","--no-object-names","--missing=print",&tip])).unwrap();
+        assert!(graph.lines().any(|id|id==object)&&graph.lines().any(|id|id==format!("?{second}"))&&!graph.lines().any(|id|id==outside||id==format!("?{outside}")));
+        let prior_ids={let mut ids=both.clone();ids.push(outside.clone());ids.sort();ids};
+        let query=CollaborationLocalQuery{previous_missing_oids:prior_ids.clone(),..fixed.clone()};
+        let Reply::CollaborationLocal(v)=c.call(Action::CollaborationLocal(query.clone()))else{panic!("GD056 actual prior local observation")};
+        assert_eq!(v.status,"local_missing_estimate");assert_eq!(v.resolved_oid,tip);assert_eq!(v.total,1);assert!(!v.truncated&&v.rows.len()==1);assert_eq!(v.rows[0].oid,second);assert_eq!(v.previous_missing_observations.len(),3);
+        for(sample,id)in v.previous_missing_observations.iter().zip(&prior_ids){
+            assert_eq!(&sample.oid,id);
+            let expected_state=if *id==object{MissingObjectObservationState::LocalHeaderPresent}else if *id==second{MissingObjectObservationState::MissingLocal}else{assert_eq!(*id,outside);MissingObjectObservationState::NotObserved};
+            assert_eq!(sample.state,expected_state as i32);
+        }
+        assert_unchanged(&expected,root);assert_eq!(check(&["rev-parse","--verify","HEAD"]).strip_suffix(b"\n").unwrap(),tip.as_bytes());
+        for invalid_ids in [vec![object.clone(),object.clone()],{let mut v=both.clone();v.reverse();v},vec!["0".repeat(object.len())],vec!["a".repeat(object.len()-1)],vec!["A".repeat(object.len())],vec![object.clone();201]]{
+            assert!(matches!(c.call(Action::CollaborationLocal(CollaborationLocalQuery{previous_missing_oids:invalid_ids,..fixed.clone()})),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));
+            assert_unchanged(&expected,root);
+        }
+        for invalid_scope in [CollaborationLocalQuery{screen:55,..query.clone()},CollaborationLocalQuery{revision:"HEAD".into(),..query.clone()},CollaborationLocalQuery{from_revision:prior.clone(),..query.clone()},CollaborationLocalQuery{boundary:true,..query.clone()},CollaborationLocalQuery{sparse_only:true,..query.clone()},CollaborationLocalQuery{batch_size:1,..query.clone()}]{
+            assert!(matches!(c.call(Action::CollaborationLocal(invalid_scope)),Reply::Failure(f) if f.code==ErrorCode::InvalidRequest as i32));assert_unchanged(&expected,root);
+        }
+        // Only this disposable fixture edits direct config bytes. A
+        // contradictory marker and ambiguous or changed object format must
+        // fail without touching refs, objects, index or dirty source.
+        let config_path=root.join(".git/config");let config_bytes=std::fs::read(&config_path).unwrap();
+        let mut contradictory=config_bytes.clone();contradictory.extend_from_slice(b"\n[remote \"origin\"]\n\tpromisor = false\n");
+        std::fs::write(&config_path,contradictory).unwrap();let conflict=snapshot(root);
+        assert!(matches!(c.call(Action::CollaborationLocal(query.clone())),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));assert_unchanged(&conflict,root);
+        std::fs::write(&config_path,&config_bytes).unwrap();assert_unchanged(&expected,root);
+        let mut duplicate_format=config_bytes.clone();duplicate_format.extend_from_slice(format!("\n[core]\n\trepositoryformatversion = {}\n",if fmt=="sha1"{0}else{1}).as_bytes());
+        std::fs::write(&config_path,duplicate_format).unwrap();let ambiguous=snapshot(root);
+        assert!(matches!(c.call(Action::CollaborationLocal(query.clone())),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&ambiguous,root);
+        std::fs::write(&config_path,&config_bytes).unwrap();assert_unchanged(&expected,root);
+        let other_format=if fmt=="sha1"{"sha256"}else{"sha1"};
+        let format_drift=format!("[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tobjectformat = {other_format}\n[remote \"origin\"]\n\tpromisor = true\n");
+        std::fs::write(&config_path,format_drift).unwrap();let changed_format=snapshot(root);
+        assert!(matches!(c.call(Action::CollaborationLocal(query.clone())),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&changed_format,root);
+        std::fs::write(&config_path,&config_bytes).unwrap();assert_unchanged(&expected,root);
+        check(&["config","remote.origin.promisor","false"]);let no_promisor=snapshot(root);
+        assert!(matches!(c.call(Action::CollaborationLocal(query.clone())),Reply::Failure(f) if f.code==ErrorCode::Unsupported as i32));assert_unchanged(&no_promisor,root);
+        check(&["config","remote.origin.promisor","true"]);
+        // Exact previous-opened HEAD is no longer current. Only this
+        // independent disposable fixture changes the reference.
+        check(&["update-ref","refs/heads/main",&prior,&tip]);let drift=snapshot(root);
+        assert!(matches!(c.call(Action::CollaborationLocal(query)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert_unchanged(&drift,root);
+        assert_eq!(std::fs::read(root.join(".gitattributes")).unwrap(),b"pointer -filter\n");
+        assert_eq!(check(&["rev-parse","--verify","HEAD"]).strip_suffix(b"\n").unwrap(),prior.as_bytes());
     }
 }
 #[test]

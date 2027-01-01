@@ -1736,6 +1736,35 @@ jobs:
             acceptance/pinned-qt-credential-settings/qt-*.log.functions
           if-no-files-found: error
           retention-days: 30
+      - name: Validate GD120 isolated behavior evidence parsers (synthetic tests only)
+        id: gd120_parser
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd120_gate
+      - name: Isolated build-pinned GD120 owned read behavior rows (separate from ordinary)
+        id: pinned_qt_gd120
+        if: ${{ !cancelled() && steps.gd013_core_pin.outcome == 'success' && steps.gd013_test_build.outcome == 'success' && steps.gd120_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.gd013_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.gd013_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.gd013_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd120.sh
+      - name: Upload exact pinned GD120 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd120.outputs.diagnostics_bound == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd120-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd120/manifest.json
+            acceptance/pinned-qt-gd120/qt-sha1.log
+            acceptance/pinned-qt-gd120/qt-sha1.log.functions
+            acceptance/pinned-qt-gd120/qt-sha256.log
+            acceptance/pinned-qt-gd120/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
   w79-source-linux:
     # Independent required formal source lane. Build only the test target
     # and isolated pinned debug core in parallel with the existing matrix.

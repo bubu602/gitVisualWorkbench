@@ -616,6 +616,14 @@ class WorkspaceFlowTest final : public QObject {
         if(!w||!w->isWindow()||!w->isVisible()||!w->missingObjectsCurrent()||w->size()!=size||!w->missingObjectsPage_->isVisible()||w->status_->text()!=w->missingObjectsStatus_->text()||QApplication::activeModalWidget())return QStringLiteral("GD056 actual page/current/size/status");
         const auto &q=*w->missingObjectsSubmitted_;const auto &v=*w->missingObjectsResult_;
         if(q.screen()!=56||q.tree_id()!=w->repo_.tree_id()||q.revision()!=w->missingObjectsOid_->text().toStdString()||q.batch_size()!=500||!q.path_key().empty()||q.rules_size()||q.cone()||!q.from_revision().empty()||q.sparse_only()||q.boundary()||q.initialize()||q.recursive()||q.observe_recursive_local()||v.screen()!=56||v.resolved_oid()!=q.revision()||v.status()!="local_missing_estimate"||!v.local_promisor_configured()||v.total()!=1||v.rows_size()!=1||v.truncated()||v.rows(0).state()!="missing_local"||w->missingObjectsRows_->toPlainText()!=QString::fromStdString(v.rows(0).oid())||!w->missingObjectsCount_->text().contains(QStringLiteral("本次观察缺失：1 个"))||!w->missingObjectsStatus_->text().contains(QStringLiteral("未联网、未补全或修改源"))||w->missingObjectsFetch_->isEnabled()||!w->missingObjectsRun_->isEnabled()||w->missingObjectsStop_->isEnabled())return QStringLiteral("GD056 exact local-only single remaining result");
+        if(q.previous_missing_oids_size()!=2||v.previous_missing_observations_size()!=2)return QStringLiteral("GD056 exact prior observation count");
+        int present=0,still=0;const auto detail=w->missingObjectsStatus_->accessibleDescription();
+        for(int i=0;i<2;++i){const auto &row=v.previous_missing_observations(i);if(row.oid()!=q.previous_missing_oids(i)||!fixtureFullOid(QByteArray::fromStdString(row.oid()),w->repo_.object_format()=="sha256"?64:40)||(i&&row.oid()<=v.previous_missing_observations(i-1).oid()))return QStringLiteral("GD056 exact prior observation binding");QString state;
+            if(row.state()==gitdock::v1::LOCAL_HEADER_PRESENT&&row.oid()!=v.rows(0).oid()){++present;state=QStringLiteral("本地头部可见");}
+            else if(row.state()==gitdock::v1::MISSING_LOCAL&&row.oid()==v.rows(0).oid()){++still;state=QStringLiteral("仍缺失");}
+            else return QStringLiteral("GD056 exact typed local header state");
+            if(!detail.contains(QString::fromStdString(row.oid())+QStringLiteral("  ")+state))return QStringLiteral("GD056 prior observation accessible detail");}
+        if(present!=1||still!=1||!w->missingObjectsStatus_->text().contains(QStringLiteral("仍缺失 1 / 本地头部可见 1 / 未观察 0"))||!w->missingObjectsStatus_->text().contains(QStringLiteral("不证明完整对象或下载"))||w->missingObjectsStatus_->toolTip()!=QStringLiteral("<qt>")+detail.toHtmlEscaped().replace(QLatin1Char('\n'),QStringLiteral("<br>"))+QStringLiteral("</qt>"))return QStringLiteral("GD056 exact prior observation disclosure");
         auto full=[](QWidget *x){return x&&x->isVisible()&&QRegion(x->rect()).subtracted(x->visibleRegion()).isEmpty();};
         for(auto *control:QList<QWidget*>{w->missingObjectsOid_,w->missingObjectsRows_,w->missingObjectsCount_,w->missingObjectsStatus_,w->missingObjectsRun_,w->missingObjectsStop_,w->missingObjectsClose_,w->missingObjectsFetch_})if(!full(control))return QStringLiteral("GD056 clipped control %1").arg(control->objectName());
         for(const auto *id:{"missingObjectsRange","missingObjectsPolicy","missingObjectsCount","missingObjectsStatus"}){auto *label=w->missingObjectsPage_->findChild<QLabel*>(id);if(!full(label)||label->heightForWidth(label->width())>label->height())return QStringLiteral("GD056 clipped text %1").arg(QString::fromLatin1(id));}
@@ -10905,10 +10913,13 @@ private slots:
         QVERIFY(QFile::remove(absoluteA));QVERIFY(QFile::remove(absoluteB));auto missing=full;missing.remove(pathA);missing.remove(pathB);QCOMPARE(seal(root_),missing);
         auto oracle=[&]{QStringList ids;for(const auto &line:native({"rev-list","--objects","--no-object-names","--missing=print",tip}).split('\n'))if(line.startsWith('?'))ids<<QString::fromLatin1(line.mid(1));ids.sort();return ids;};
         QStringList both{a,b};both.sort();QCOMPARE(oracle(),both);
-        const auto baseline=w.id_;int replies=0;bool authentic=true,late=false,retired=false;
+        const auto baseline=w.id_;int replies=0;bool authentic=true,late=false,retired=false,aba=false;
         QVERIFY(disconnect(&w.core_,&CoreClient::response,&w,&MainWindow::result));connect(&w.core_,&CoreClient::response,&w,[&](const Response &r){
             if(r.has_collaboration_local()&&w.active_&&w.active_->kind==MainWindow::Kind::MissingObjectsWorkbench){++replies;const auto &q=w.active_->request.collaboration_local();const auto &v=r.collaboration_local();authentic&=r.request_id()==w.active_->request.request_id()&&r.generation()==w.active_->request.generation()&&r.generation()==w.generation_&&q.screen()==56&&q.tree_id()==w.repo_.tree_id()&&q.revision()==tip.toStdString()&&q.batch_size()==500&&!q.sparse_only()&&q.from_revision().empty()&&v.tree_id()==q.tree_id()&&v.screen()==56&&v.resolved_oid()==q.revision();
-                if(late){const auto gen=w.generation_,epoch=w.missingObjectsEpoch_,id=w.id_;authentic&=v.local_promisor_configured()&&v.status()=="local_missing_estimate"&&v.total()==1&&v.rows_size()==1&&!v.truncated()&&v.rows(0).oid()==b.toStdString()&&v.rows(0).state()=="missing_local";w.missingObjectsOid_->setText(oldTip);retired=w.generation_>gen&&w.missingObjectsEpoch_>epoch&&w.id_==id+1&&w.cancelSent_&&!w.missingObjectsPending_&&!w.missingObjectsResult_;}}
+                const QStringList expectedPrior=replies==2?both:(replies==3||replies==5?QStringList{b}:QStringList{});
+                authentic&=q.previous_missing_oids_size()==expectedPrior.size()&&v.previous_missing_observations_size()==expectedPrior.size();
+                for(int i=0;i<expectedPrior.size()&&i<q.previous_missing_oids_size()&&i<v.previous_missing_observations_size();++i){const auto &row=v.previous_missing_observations(i);authentic&=q.previous_missing_oids(i)==expectedPrior[i].toStdString()&&row.oid()==expectedPrior[i].toStdString()&&row.state()==(expectedPrior[i]==a?LOCAL_HEADER_PRESENT:MISSING_LOCAL);}
+                if(late){const auto gen=w.generation_,epoch=w.missingObjectsEpoch_,id=w.id_;authentic&=v.local_promisor_configured()&&v.status()=="local_missing_estimate"&&v.total()==1&&v.rows_size()==1&&!v.truncated()&&v.rows(0).oid()==b.toStdString()&&v.rows(0).state()=="missing_local";w.missingObjectsOid_->setText(oldTip);if(aba)w.missingObjectsOid_->setText(tip);retired=w.generation_>gen&&w.missingObjectsEpoch_>epoch&&w.id_==id+1&&w.cancelSent_&&!w.missingObjectsPending_&&!w.missingObjectsResult_&&!w.missingObjectsSubmitted_&&w.missingObjectsStatus_->toolTip().isEmpty()&&w.missingObjectsStatus_->accessibleDescription().isEmpty();}}
             w.result(r);
         });
         w.missingObjectsNav_->click();QVERIFY(w.pages_->currentWidget()==w.missingObjectsPage_&&w.missingObjectsOid_->text()==tip&&w.missingObjectsRun_->isEnabled()&&!w.missingObjectsFetch_->isEnabled());QCOMPARE(w.id_,baseline);
@@ -10916,10 +10927,18 @@ private slots:
         // Restore exactly one original loose object via an external disposable
         // fixture actor, not a product fetch or recovery operation.
         {QFile restore(absoluteA);QVERIFY(restore.open(QIODevice::WriteOnly|QIODevice::NewOnly));QCOMPARE(restore.write(full.value(pathA)),qint64(full.value(pathA).size()));restore.close();QVERIFY(QFile::setPermissions(absoluteA,permissionsA));QCOMPARE(QFile::permissions(absoluteA),permissionsA);}
-        auto remaining=missing;remaining.insert(pathA,full.value(pathA));QCOMPARE(seal(root_),remaining);QCOMPARE(oracle(),QStringList({b}));
+        auto remaining=missing;remaining.insert(pathA,full.value(pathA));QCOMPARE(seal(root_),remaining);QCOMPARE(oracle(),QStringList({b}));QCOMPARE(native({"cat-file","-t",a}),QByteArray("blob\n"));
         w.missingObjectsRun_->click();QTRY_VERIFY_WITH_TIMEOUT(w.missingObjectsCurrent(),30000);QVERIFY(authentic&&replies==2);QCOMPARE(w.missingObjectsRows_->toPlainText(),b);QCOMPARE(w.missingObjectsResult_->total(),1u);QCOMPARE(seal(root_),remaining);
         for(const QSize size:{QSize(1600,900),QSize(1100,650)}){w.resize(size);QTRY_COMPARE_WITH_TIMEOUT(w.size(),size,5000);QTRY_VERIFY2_WITH_TIMEOUT(missingObjectsCaptureIssue(&w,size).isEmpty(),qPrintable(missingObjectsCaptureIssue(&w,size)),5000);if(format=="sha1")QVERIFY(captureCommonFixture(&w,size.width()==1600?"GD-056-remaining-local-full-workbench":"GD-056-remaining-local-narrow-workbench",size.width()==1600?CaptureSurface::MissingObjectsWorkbenchWide:CaptureSurface::MissingObjectsWorkbenchNarrow));}
         late=true;w.missingObjectsRun_->click();QTRY_VERIFY_WITH_TIMEOUT(retired&&!w.active_&&!w.pending_,30000);QVERIFY(authentic&&replies==3&&!w.missingObjectsCurrent()&&w.missingObjectsOid_->text()==oldTip&&w.missingObjectsRows_->toPlainText().isEmpty()&&w.missingObjectsCount_->text().contains(QStringLiteral("数量未知"))&&!w.missingObjectsFetch_->isEnabled());
+        QCOMPARE(seal(root_),remaining);
+        // A new explicit request after input change starts with no prior
+        // list. Then retire a second authentic old response through A→B→A
+        // before it can consume the same visible fixed OID again.
+        late=false;retired=false;w.missingObjectsOid_->setText(tip);QVERIFY(w.missingObjectsRun_->isEnabled()&&!w.missingObjectsCurrent());w.missingObjectsRun_->click();
+        QTRY_VERIFY_WITH_TIMEOUT(w.missingObjectsCurrent(),30000);QVERIFY(authentic&&replies==4&&w.missingObjectsSubmitted_->previous_missing_oids_size()==0&&w.missingObjectsResult_->previous_missing_observations_size()==0&&w.missingObjectsStatus_->toolTip().isEmpty()&&w.missingObjectsStatus_->accessibleDescription().isEmpty());
+        late=true;aba=true;w.missingObjectsRun_->click();QTRY_VERIFY_WITH_TIMEOUT(retired&&!w.active_&&!w.pending_,30000);
+        QVERIFY(authentic&&replies==5&&!w.missingObjectsCurrent()&&!w.missingObjectsSubmitted_&&!w.missingObjectsResult_&&w.missingObjectsOid_->text()==tip&&w.missingObjectsRows_->toPlainText().isEmpty()&&w.missingObjectsStatus_->toolTip().isEmpty()&&w.missingObjectsStatus_->accessibleDescription().isEmpty()&&w.missingObjectsCount_->text().contains(QStringLiteral("数量未知"))&&!w.missingObjectsFetch_->isEnabled()&&w.missingObjectsRun_->isEnabled());
         QCOMPARE(seal(root_),remaining);const auto after=w.id_;w.missingObjectsClose_->click();QVERIFY(w.pages_->currentWidget()==w.historyPage_&&!w.missingObjectsCurrent());QCOMPARE(w.id_,after);QCOMPARE(seal(root_),remaining);
     }
 
@@ -11435,53 +11454,98 @@ private slots:
 
     void selectedNativeColumnsActualLateResultAndExactOriginal_data(){QTest::addColumn<QString>("format");QTest::newRow("sha1")<<QStringLiteral("sha1");QTest::newRow("sha256")<<QStringLiteral("sha256");}
     void selectedNativeColumnsActualLateResultAndExactOriginal(){
-        QFETCH(QString,format);
+        using namespace gitdock::v1;QFETCH(QString,format);
         const QByteArray oldText="first old record\nsecond old record\n",newText="first new record\n"+QByteArray(250,'x')+"\nlast new record\n";
+        const QByteArray hiddenText="password=synthetic-hidden-fixture\n",unrelatedText="unrelated fixture column record\n";
         auto stored=[&](const QByteArray &bytes){QProcess p;p.setWorkingDirectory(root_);p.setProcessEnvironment(fixtureGitEnvironment());p.start(git_,{"hash-object","-w","--stdin"});if(!p.waitForStarted(15000)||p.write(bytes)!=bytes.size())return QString();p.closeWriteChannel();return fixtureNativeSucceeded(p)?QString::fromLatin1(p.readAllStandardOutput().trimmed()):QString();};
-        const auto oldBlob=stored(oldText),newBlob=stored(newText),hiddenBlob=stored("password=synthetic-hidden-fixture\n");
+        const auto oldBlob=stored(oldText),newBlob=stored(newText),hiddenBlob=stored(hiddenText);
         const int widthOid=format=="sha256"?64:40;QVERIFY(fixtureFullOid(oldBlob.toLatin1(),widthOid)&&fixtureFullOid(newBlob.toLatin1(),widthOid)&&fixtureFullOid(hiddenBlob.toLatin1(),widthOid));
         const auto before=read(".git/index"),head=read(".git/HEAD"),ref=read(".git/refs/heads/main"),config=read(".git/config"),live=read("focus.txt");
-        MainWindow w;w.show();w.gitPath_=git_;w.pendingOpen_=root_;w.core_.start();QTRY_VERIFY_WITH_TIMEOUT(w.hasRepo_&&!w.active_,30000);QCOMPARE(QString::fromStdString(w.repo_.object_format()),format);
-        const auto seal=[&]{return read(".git/index")==before&&read(".git/HEAD")==head&&read(".git/refs/heads/main")==ref&&read(".git/config")==config&&read("focus.txt")==live;};
-        int phase=0,receipts=0;bool actualOld=false,actualNew=false,actualHidden=false;QString problem;QElapsedTimer deadline;QTimer timer;timer.setInterval(10);
+        MainWindow w;w.show();w.gitPath_=git_;w.pendingOpen_=root_;w.core_.start();QTRY_VERIFY_WITH_TIMEOUT(w.hasRepo_&&!w.active_&&!w.pending_,30000);QCOMPARE(QString::fromStdString(w.repo_.object_format()),format);
+        const auto tree=w.repo_.tree_id(),repo=w.repo_.repo_id(),headOid=w.repo_.head_oid();const auto entryId=w.id_;
+        auto fullSeal=[&]{QMap<QString,QByteArray> out;QDirIterator it(root_,QDir::AllEntries|QDir::Hidden|QDir::System|QDir::NoDotAndDotDot,QDirIterator::Subdirectories);while(it.hasNext()){const auto path=it.next();const QFileInfo info(path);if(info.isSymLink()){out.clear();return out;}QByteArray bytes=QByteArray::number(int(info.permissions()));bytes.append('\0');if(info.isFile()){QFile file(path);if(!file.open(QIODevice::ReadOnly)){out.clear();return out;}bytes+=file.readAll();}else if(!info.isDir()){out.clear();return out;}out.insert(QDir(root_).relativeFilePath(path)+(info.isDir()?"/":""),bytes);}return out;};
+        const auto sealed=fullSeal();QVERIFY(!sealed.isEmpty());
+        const auto seal=[&]{return read(".git/index")==before&&read(".git/HEAD")==head&&read(".git/refs/heads/main")==ref&&read(".git/config")==config&&read("focus.txt")==live&&fullSeal()==sealed;};
+        int phase=0,receipts=0;bool actualOld=false,actualNew=false,actualHidden=false,actualUnrelated=false,aba=false,unrelatedSafe=false;QString problem;QElapsedTimer deadline;QTimer timer;timer.setInterval(10);
+        quint64 oldId=0,oldGeneration=0,newId=0,newGeneration=0,hiddenId=0,hiddenGeneration=0,otherId=0,otherGeneration=0;QString actualLayout;
+        std::optional<Response> otherHeld;
+        const auto sentinel=QStringLiteral("column-copy-sentinel");QApplication::clipboard()->setText(sentinel);
         auto fail=[&](const QString &why){problem=why+"; "+fixtureModalState(w,phase);unwindFixtureModals();};
+        auto editBlob=[](QLineEdit *field,const QString &value){if(!field||!field->isEnabled()||!field->isVisible())return false;field->setFocus();field->selectAll();QTest::keyClicks(field,value);return field->text()==value;};
         QVERIFY(disconnect(&w.core_,&CoreClient::response,&w,&MainWindow::result));
-        connect(&w.core_,&CoreClient::response,&w,[&](const gitdock::v1::Response&r){
-            if(!r.has_text_presentation()||r.text_presentation().mode()!="column")return;
-            const auto &v=r.text_presentation();++receipts;
-            if(phase==1&&v.column_input_blob_oid()==oldBlob.toStdString()){
-                actualOld=v.native_confirmed()&&v.status()=="ok"&&v.column_source_text()==oldText.toStdString()&&v.column_width()==20&&!v.column_major();
-                auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!actualOld||!d||d->objectName()!="textColumnReviewDialog"||!w.active_||w.active_->request.request_id()!=r.request_id()){fail("actual old native response not held before production receipt renderer");return;}
-                auto *blob=d->findChild<QLineEdit*>("textColumnBlob");auto *order=d->findChild<QComboBox*>("textColumnOrder");auto *width=d->findChild<QSpinBox*>("textColumnWidth");auto *run=d->findChild<QPushButton*>("textColumnRun");auto *copy=d->findChild<QPushButton*>("textColumnCopyOriginal");
-                if(!blob||!order||!width||!run||!copy){fail("replacement widgets absent");return;}
-                blob->setText(newBlob);order->setCurrentIndex(1);width->setValue(40);
-                if(copy->isEnabled()||!run->isEnabled()){fail("old result remained actionable before replacement");return;}
-                phase=2;run->click();return;
+        connect(&w.core_,&CoreClient::response,&w,[&](const Response&r){
+            if(r.has_text_presentation()&&r.text_presentation().mode()=="column"){
+                const auto &v=r.text_presentation();++receipts;
+                const bool owned=w.active_&&w.active_->kind==MainWindow::Kind::ColumnReviewOwned&&w.active_->request.request_id()==r.request_id()&&w.active_->request.generation()==r.generation()&&w.active_->request.has_text_presentation();
+                if(phase==1&&v.column_input_blob_oid()==oldBlob.toStdString()){
+                    actualOld=owned&&v.native_confirmed()&&v.status()=="ok"&&v.column_source_text()==oldText.toStdString()&&v.column_width()==20&&!v.column_major();
+                    auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!actualOld||!d||d->objectName()!="textColumnReviewDialog"){fail("actual old native response not held before production receipt renderer");w.result(r);return;}
+                    auto *blob=d->findChild<QLineEdit*>("textColumnBlob");auto *order=d->findChild<QComboBox*>("textColumnOrder");auto *width=d->findChild<QSpinBox*>("textColumnWidth");auto *run=d->findChild<QPushButton*>("textColumnRun");auto *copy=d->findChild<QPushButton*>("textColumnCopyOriginal");auto *copyLayout=d->findChild<QPushButton*>("textColumnCopy");auto *original=d->findChild<QTextEdit*>("textColumnOriginal");auto *output=d->findChild<QTextEdit*>("textColumnOutput");
+                    if(!blob||!order||!width||!run||!copy||!copyLayout||!original||!output||!blob->isEnabled()||!order->isEnabled()||!width->isEnabled()||run->isEnabled()){fail("actual owned-read controls absent or disabled");w.result(r);return;}
+                    oldId=r.request_id();oldGeneration=r.generation();const auto oldRequest=w.active_->request.SerializeAsString();
+                    const bool first=editBlob(blob,newBlob)&&w.id_==oldId+1&&w.generation_==oldGeneration+1&&w.cancelSent_&&!w.pending_&&!run->isEnabled();
+                    const bool awayBack=editBlob(blob,oldBlob)&&w.id_==oldId+1&&w.generation_==oldGeneration+1&&!run->isEnabled();
+                    const bool final=editBlob(blob,newBlob);order->setFocus();QTest::keyClick(order,Qt::Key_Down);width->setFocus();for(int i=0;i<20;++i)QTest::keyClick(width,Qt::Key_Up);
+                    aba=first&&awayBack&&final&&order->currentIndex()==1&&width->value()==40&&w.active_&&w.active_->request.SerializeAsString()==oldRequest&&w.id_==oldId+1&&w.generation_==oldGeneration+1&&!w.pending_&&!run->isEnabled()&&!copy->isEnabled()&&!copyLayout->isEnabled()&&original->toPlainText().isEmpty()&&output->toPlainText().isEmpty()&&QApplication::clipboard()->text()==sentinel;
+                    if(!aba){fail("ABA did not retire exactly one owned request or copy/results stayed actionable");w.result(r);return;}
+                    phase=2;
+                }else if(phase==3&&v.column_input_blob_oid()==newBlob.toStdString()){
+                    newId=r.request_id();newGeneration=r.generation();actualNew=owned&&newId>oldId+1&&newGeneration>oldGeneration+1&&v.native_confirmed()&&v.status()=="ok"&&v.column_source_text()==newText.toStdString()&&v.column_width()==40&&v.column_major()&&v.output().find(std::string(250,'x'))!=std::string::npos;actualLayout=QString::fromStdString(v.output());
+                }else if(phase==4&&v.column_input_blob_oid()==hiddenBlob.toStdString()){
+                    hiddenId=r.request_id();hiddenGeneration=r.generation();actualHidden=owned&&v.status()=="sensitive_hidden"&&!v.native_confirmed()&&v.output().empty()&&v.column_source_text().empty();
+                }else if(phase==5&&r.request_id()==otherId){
+                    // Real unrelated same-kind native response held before
+                    // application until the current dialog has fully closed.
+                    actualUnrelated=owned&&r.generation()==otherGeneration&&v.status()=="ok"&&v.native_confirmed()&&v.column_source_text()==unrelatedText.toStdString();
+                    auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());auto *close=d?d->findChild<QPushButton*>("textColumnClose"):nullptr;auto *blob=d?d->findChild<QLineEdit*>("textColumnBlob"):nullptr;auto *run=d?d->findChild<QPushButton*>("textColumnRun"):nullptr;
+                    if(!actualUnrelated||!close||!close->isEnabled()||!blob||blob->isEnabled()||!run||run->isEnabled()){fail("unrelated same-kind request incorrectly became editable/owned");w.result(r);return;}
+                    otherHeld=r;phase=6;QTest::mouseClick(close,Qt::LeftButton);return;
+                }
             }
-            if(phase==2&&v.column_input_blob_oid()==newBlob.toStdString())actualNew=v.native_confirmed()&&v.status()=="ok"&&v.column_source_text()==newText.toStdString()&&v.column_width()==40&&v.column_major()&&v.output().find(std::string(250,'x'))!=std::string::npos;
-            if(phase==3&&v.column_input_blob_oid()==hiddenBlob.toStdString())actualHidden=v.status()=="sensitive_hidden"&&!v.native_confirmed()&&v.output().empty()&&v.column_source_text().empty();
+            w.result(r);
         });
-        connect(&w.core_,&CoreClient::response,&w,&MainWindow::result);
         connect(&timer,&QTimer::timeout,&w,[&]{
             if(problem.isEmpty()&&deadline.elapsed()>45000)fail("actual column replacement watchdog");
             if(!problem.isEmpty()){unwindFixtureModals();return;}
-            auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d||d->objectName()!="textColumnReviewDialog")return;
+            auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if(phase==6&&!d){
+                unrelatedSafe=otherHeld&&w.active_&&w.active_->kind==MainWindow::Kind::ColumnReviewOwned&&w.active_->request.request_id()==otherId&&w.active_->request.generation()==otherGeneration&&w.id_==otherId&&w.generation_==otherGeneration&&!w.pending_&&!w.cancelSent_&&!w.columnReviewSink_&&!w.columnReviewRefresh_;
+                if(!unrelatedSafe){fail("closing dialog canceled or cleared unrelated same-kind job");return;}
+                phase=7;w.result(*otherHeld);return;
+            }
+            if(!d||d->objectName()!="textColumnReviewDialog")return;
             auto *blob=d->findChild<QLineEdit*>("textColumnBlob");auto *width=d->findChild<QSpinBox*>("textColumnWidth");auto *run=d->findChild<QPushButton*>("textColumnRun");auto *copy=d->findChild<QPushButton*>("textColumnCopyOriginal");auto *copyLayout=d->findChild<QPushButton*>("textColumnCopy");auto *original=d->findChild<QTextEdit*>("textColumnOriginal");auto *output=d->findChild<QTextEdit*>("textColumnOutput");auto *status=d->findChild<QLabel*>("textColumnStatus");
             if(!blob||!width||!run||!copy||!copyLayout||!original||!output||!status){fail("actual retained column widgets missing");return;}
             if(phase==0){blob->setText(oldBlob);width->setValue(20);phase=1;run->click();return;}
-            if(phase==2&&!w.active_){
-                if(!actualOld||!actualNew||!seal()||!copy->isEnabled()||!copyLayout->isEnabled()||original->toPlainText()!=QString::fromUtf8(newText)||output->toPlainText().contains("old record")||!output->toPlainText().contains(QString(250,'x'))||output->lineWrapMode()!=QTextEdit::NoWrap){fail("actual replacement selected source/full output mismatch");return;}
-                copy->click();if(QApplication::clipboard()->text()!=QString::fromUtf8(newText)){fail("actual source copy not exact");return;}
-                if(format=="sha1"&&!captureCommonFixture(d,"GD-120-native-column-reselection")){fail("actual column capture failed");return;}
-                blob->setText(hiddenBlob);if(copy->isEnabled()||copyLayout->isEnabled()||!original->toPlainText().isEmpty()||!output->toPlainText().isEmpty()){fail("new source retained old output");return;}
-                phase=3;run->click();return;
+            if(phase==2&&!w.active_&&!w.pending_){
+                if(!actualOld||!aba||!seal()||!run->isEnabled()||copy->isEnabled()||copyLayout->isEnabled()||!original->toPlainText().isEmpty()||!output->toPlainText().isEmpty()||blob->text()!=newBlob||width->value()!=40||w.id_!=oldId+1||QApplication::clipboard()->text()!=sentinel){fail("drained old receipt revived or fresh explicit action unavailable");return;}
+                phase=3;QTest::mouseClick(run,Qt::LeftButton);return;
             }
-            if(phase==3&&!w.active_){
-                if(!actualHidden||copy->isEnabled()||copyLayout->isEnabled()||!original->toPlainText().isEmpty()||!output->toPlainText().isEmpty()||!status->text().contains(QStringLiteral("敏感"))||!seal()){fail("actual sensitive source was disclosed or previous receipt retained");return;}
-                phase=4;d->reject();return;
+            if(phase==3&&!w.active_&&!w.pending_){
+                if(!actualOld||!actualNew||!seal()||!copy->isEnabled()||!copyLayout->isEnabled()||original->toPlainText()!=QString::fromUtf8(newText)||output->toPlainText()!=actualLayout||output->toPlainText().contains("old record")||!output->toPlainText().contains(QString(250,'x'))||output->lineWrapMode()!=QTextEdit::NoWrap){fail("actual replacement selected source/full output mismatch");return;}
+                copy->click();if(QApplication::clipboard()->text()!=QString::fromUtf8(newText)){fail("actual source copy not exact");return;}
+                copyLayout->click();if(QApplication::clipboard()->text()!=actualLayout){fail("actual layout copy not exact");return;}
+                if(format=="sha1"&&!captureCommonFixture(d,"GD-120-native-column-reselection")){fail("actual column capture failed");return;}
+                QApplication::clipboard()->setText(sentinel);blob->setText(hiddenBlob);if(copy->isEnabled()||copyLayout->isEnabled()||!original->toPlainText().isEmpty()||!output->toPlainText().isEmpty()){fail("new source retained old output");return;}
+                phase=4;run->click();return;
+            }
+            if(phase==4&&!w.active_&&!w.pending_){
+                if(!actualHidden||copy->isEnabled()||copyLayout->isEnabled()||!original->toPlainText().isEmpty()||!output->toPlainText().isEmpty()||!status->text().contains(QStringLiteral("敏感"))||!seal()||QApplication::clipboard()->text()!=sentinel){fail("actual sensitive source was disclosed or previous receipt retained");return;}
+                // Independent fixture-started real read of the same internal
+                // kind, not submitted by this dialog. Never grant it ownership.
+                Request r;auto *q=r.mutable_text_presentation();q->set_tree_id(tree);q->set_mode("column");q->set_text(unrelatedText.toStdString());q->set_width(20);
+                otherId=w.id_+1;otherGeneration=w.generation_+1;phase=5;w.queue({MainWindow::Kind::ColumnReviewOwned,std::move(r)});return;
             }
         });
-        timer.start();deadline.start();QVERIFY(postModal(w.findChild<QPushButton*>("textColumnButton"),"click"));QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(phase==4&&!w.active_&&!QApplication::activeModalWidget()),qPrintable(fixtureModalState(w,phase)),55000);timer.stop();QVERIFY2(problem.isEmpty(),qPrintable(problem));QCOMPARE(receipts,3);QVERIFY(actualOld&&actualNew&&actualHidden&&seal());
+        timer.start();deadline.start();QVERIFY(postModal(w.findChild<QPushButton*>("textColumnButton"),"click"));QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(phase==7&&!w.active_&&!w.pending_&&!QApplication::activeModalWidget()),qPrintable(fixtureModalState(w,phase)),55000);timer.stop();QVERIFY2(problem.isEmpty(),qPrintable(problem));QCOMPARE(receipts,4);QVERIFY(actualOld&&actualNew&&actualHidden&&actualUnrelated&&aba&&unrelatedSafe&&seal());
+        QCOMPARE(w.repo_.tree_id(),tree);QCOMPARE(w.repo_.repo_id(),repo);QCOMPARE(w.repo_.head_oid(),headOid);QCOMPARE(QApplication::clipboard()->text(),sentinel);
+        const QMap<quint64,quint64> expected{{oldId,oldGeneration},{newId,newGeneration},{hiddenId,hiddenGeneration},{otherId,otherGeneration}};
+        QSet<quint64> observed;for(const auto &record:w.core_.taskAudit().records())if(record.request>entryId){
+            QVERIFY(!TaskAudit::redacted(record).contains("synthetic-hidden-fixture")&&!TaskAudit::redacted(record).contains("first new record")&&!TaskAudit::redacted(record).contains(QString::fromUtf8(unrelatedText.trimmed())));
+            if(record.action==int(Request::kTextPresentation)){QVERIFY(expected.contains(record.request)&&expected.value(record.request)==record.generation&&!observed.contains(record.request));observed.insert(record.request);}
+            else QVERIFY(record.action==int(Request::kCancel));
+        }
+        QCOMPARE(observed.size(),expected.size());QVERIFY(!w.columnReviewSink_&&!w.columnReviewRefresh_);
     }
 
     void revisionReviewSymbolicRangeAndResolveRealDialogs(){
@@ -16041,22 +16105,70 @@ private slots:
         const QString manual="existing manual draft",original="# comment  \n\n  body  \n\nsecond  \n\n",sentinel="untouched clipboard";
         auto native=[&](const QString &input,bool comments){QProcess p;p.setProcessEnvironment(fixtureGitEnvironment());p.setWorkingDirectory(root_);p.start(git_,comments?QStringList{"stripspace","--strip-comments"}:QStringList{"stripspace"});if(!p.waitForStarted(15000))return QByteArray{};const auto bytes=input.toUtf8();if(p.write(bytes)!=bytes.size())return QByteArray{};p.closeWriteChannel();if(!fixtureNativeSucceeded(p))return QByteArray{};return p.readAllStandardOutput();};
         const auto stripped=native(original,true),retained=native(original,false);QVERIFY(!stripped.isEmpty()&&!retained.isEmpty()&&stripped!=retained);
-        MainWindow w;w.show();w.gitPath_=git_;w.pendingOpen_=root_;w.core_.start();QTRY_VERIFY_WITH_TIMEOUT(w.hasRepo_&&!w.active_,30000);QCOMPARE(w.repo_.object_format(),format.toStdString());
+        const QString unrelated="unrelated retained operation  ";const auto unrelatedExpected=native(unrelated,false),manualExpected=native(manual,false);
+        QVERIFY(!unrelatedExpected.isEmpty()&&!manualExpected.isEmpty());
+        MainWindow w;w.resize(1600,900);w.show();w.gitPath_=git_;w.pendingOpen_=root_;w.core_.start();QTRY_VERIFY_WITH_TIMEOUT(w.hasRepo_&&!w.active_,30000);QCOMPARE(w.repo_.object_format(),format.toStdString());
+        auto sourceSeal=[&]{QMap<QString,QByteArray> out;QDirIterator it(root_,QDir::AllEntries|QDir::Hidden|QDir::System|QDir::NoDotAndDotDot,QDirIterator::Subdirectories);while(it.hasNext()){const auto path=it.next();const QFileInfo info(path);if(info.isSymLink()){out.clear();return out;}QByteArray bytes=QByteArray::number(int(info.permissions()));bytes.append('\0');if(info.isFile()){QFile file(path);if(!file.open(QIODevice::ReadOnly)){out.clear();return out;}bytes+=file.readAll();}else if(!info.isDir()){out.clear();return out;}out.insert(QDir(root_).relativeFilePath(path)+(info.isDir()?"/":""),bytes);}return out;};
+        const auto sealed=sourceSeal();QVERIFY(!sealed.isEmpty());const auto tree=w.repo_.tree_id(),repo=w.repo_.repo_id(),headOid=w.repo_.head_oid();
+        // Audit IDs span retained sessions; request integers alone do not.
+        QMap<QString,TaskAudit::Record> priorAudit;for(const auto &record:w.core_.taskAudit().records()){QVERIFY(!record.id.isEmpty()&&!priorAudit.contains(record.id));priorAudit.insert(record.id,record);}
+        const auto auditScope=[](const std::string &raw){return QString::fromLatin1(QCryptographicHash::hash(QByteArray("gitdock-task-audit-v1:")+QByteArray::fromStdString(raw),QCryptographicHash::Sha256).toHex());};
+
         w.commitMessageDraft_=manual;QApplication::clipboard()->setText(sentinel);const auto initialId=w.id_;w.stripspaceNav_->click();QVERIFY(w.pages_->currentWidget()==w.stripspacePage_&&!w.stripspaceComments_->isChecked()&&w.id_==initialId&&!w.active_&&!w.pending_);QCOMPARE(w.stripspaceInput_->toPlainText(),manual);
         w.stripspaceInput_->setPlainText(original);w.stripspaceComments_->setChecked(true);QVERIFY(w.stripspaceComments_->isChecked()&&w.id_==initialId&&!w.active_&&!w.pending_&&w.stripspaceRun_->isEnabled()&&!w.stripspaceCopy_->isEnabled());
-        int responses=0;bool armed=true,retired=false,authentic=true;
+        int responses=0,cancelAcks=0;bool armed=true,retired=false,authentic=true,unrelatedSafe=false,cancelBound=true;
+        quint64 oldId=0,oldGeneration=0,unrelatedId=0,unrelatedGeneration=0;QMap<quint64,quint64> actualRequests;
+        auto keyEdit=[&](const QString &expected){
+            if(!w.stripspaceInput_->isEnabled()||!w.stripspaceInput_->isVisible()||w.stripspaceInput_->isReadOnly()||w.stripspaceInput_->toPlainText()!=expected)return false;
+            // Position only the cursor, then use actual enabled input key events.
+            w.stripspaceInput_->setFocus();w.stripspaceInput_->moveCursor(QTextCursor::End);
+            QTest::keyClicks(w.stripspaceInput_,QStringLiteral("changed"));
+            const bool edited=w.stripspaceInput_->toPlainText()==expected+"changed";
+            for(int i=0;i<7;++i)QTest::keyClick(w.stripspaceInput_,Qt::Key_Backspace);
+            return edited&&w.stripspaceInput_->toPlainText()==expected;
+        };
+        auto toggle=[&](bool expected){
+            if(!w.stripspaceComments_->isEnabled()||!w.stripspaceComments_->isVisible())return false;
+            w.stripspaceComments_->setFocus();QTest::keyClick(w.stripspaceComments_,Qt::Key_Space);return w.stripspaceComments_->isChecked()==expected;
+        };
         QVERIFY(disconnect(&w.core_,&CoreClient::response,&w,&MainWindow::result));
         connect(&w.core_,&CoreClient::response,&w,[&](const Response &r){
+            if(r.has_cancel()){
+                ++cancelAcks;
+                // Native terminal was already received. ACK identity proves
+                // the exact cancel wire, irrespective of accepted=false/true.
+                cancelBound&=oldId>0&&r.request_id()==oldId+1&&r.generation()==oldGeneration+1&&r.cancel().target_request_id()==oldId;
+            }
             if(w.active_&&w.active_->kind==MainWindow::Kind::StripspaceWorkbench&&r.request_id()==w.active_->request.request_id()&&r.has_patch_input()){
-                ++responses;const auto q=w.active_->request.patch_input();const auto &v=r.patch_input();
-                authentic&=q.mode()==PATCH_STRIPSPACE&&v.mode()==q.mode()&&v.tree_id()==q.tree_id()&&v.input_digest()==QCryptographicHash::hash(QByteArray::fromStdString(q.input()),QCryptographicHash::Sha256).toHex().toStdString();
-                if(armed){armed=false;authentic&=v.preview_text()==stripped.toStdString();const auto gen=w.generation_,id=w.id_;w.stripspaceComments_->setChecked(false);w.stripspaceInput_->setPlainText(original+"changed");w.stripspaceInput_->setPlainText(original);
-                    retired=w.generation_>gen&&w.id_==id+1&&w.cancelSent_&&!w.stripspaceCopy_->isEnabled()&&!w.stripspaceResult_&&w.stripspacePreview_->toPlainText().isEmpty();}
+                ++responses;const auto request=w.active_->request;const auto q=request.patch_input();const auto &v=r.patch_input();
+                authentic&=!actualRequests.contains(r.request_id())&&r.generation()==request.generation()&&q.tree_id()==tree&&q.mode()==PATCH_STRIPSPACE&&v.mode()==q.mode()&&v.tree_id()==q.tree_id()&&v.input_digest()==QCryptographicHash::hash(QByteArray::fromStdString(q.input()),QCryptographicHash::Sha256).toHex().toStdString();
+                actualRequests.insert(r.request_id(),r.generation());
+                if(armed){
+                    armed=false;oldId=r.request_id();oldGeneration=r.generation();const auto epoch=w.stripspaceEpoch_;
+                    authentic&=q.input()==original.toUtf8().toStdString()&&q.strip_comments()&&v.preview_text()==stripped.toStdString()&&w.stripspacePending_&&w.stripspaceSubmitted_&&q.SerializeAsString()==w.stripspaceSubmitted_->SerializeAsString()&&w.stripspaceRequest_==oldId&&w.stripspaceGeneration_==oldGeneration&&w.stripspaceSubmittedEpoch_==epoch;
+                    // Native response already exists at CoreClient's observer.
+                    // Actual enabled rule ABA and input ABA retire that one
+                    // UI-owned request before production applies its response.
+                    const bool first=toggle(false)&&w.generation_==oldGeneration+1&&w.id_==oldId+1&&w.cancelSent_&&!w.pending_&&!w.stripspaceRun_->isEnabled();
+                    const bool back=toggle(true)&&w.stripspaceComments_->isEnabled()&&w.id_==oldId+1&&w.generation_==oldGeneration+1;
+                    const bool finalRule=toggle(false),edit=keyEdit(original);
+                    retired=first&&back&&finalRule&&edit&&w.stripspaceEpoch_>epoch&&w.active_&&w.active_->request.SerializeAsString()==request.SerializeAsString()&&w.generation_==oldGeneration+1&&w.id_==oldId+1&&w.cancelSent_&&!w.pending_&&!w.stripspacePending_&&!w.stripspaceSubmitted_&&!w.stripspaceCopy_->isEnabled()&&!w.stripspaceRun_->isEnabled()&&!w.stripspaceResult_&&w.stripspacePreview_->toPlainText().isEmpty()&&w.stripspaceInput_->toPlainText()==original&&w.commitMessageDraft_==manual&&QApplication::clipboard()->text()==sentinel;
+                }else if(r.request_id()==unrelatedId){
+                    // An independently fixture-started real read of this kind
+                    // is not the page's submitted scope, even while visible.
+                    const bool beforeEdit=!w.stripspacePending_&&!w.stripspaceSubmitted_&&!w.stripspaceResult_&&!w.stripspaceRun_->isEnabled()&&!w.stripspaceCopy_->isEnabled()&&r.generation()==unrelatedGeneration&&q.input()==unrelated.toUtf8().toStdString()&&!q.strip_comments()&&v.preview_text()==unrelatedExpected.toStdString();
+                    const bool edit=keyEdit("# comment only"),ruleOff=toggle(false),ruleBack=toggle(true);
+                    const bool untouched=w.active_&&w.active_->request.SerializeAsString()==request.SerializeAsString()&&w.generation_==unrelatedGeneration&&w.id_==unrelatedId&&!w.pending_&&!w.cancelSent_&&!w.stripspaceRun_->isEnabled()&&!w.stripspaceCopy_->isEnabled();
+                    const bool closeEnabled=w.stripspaceClose_->isEnabled()&&w.stripspaceClose_->isVisible();
+                    if(closeEnabled)QTest::mouseClick(w.stripspaceClose_,Qt::LeftButton);
+                    unrelatedSafe=beforeEdit&&edit&&ruleOff&&ruleBack&&untouched&&closeEnabled&&w.pages_->currentWidget()==w.historyPage_&&w.active_&&w.active_->request.SerializeAsString()==request.SerializeAsString()&&w.generation_==unrelatedGeneration&&w.id_==unrelatedId&&!w.pending_&&!w.cancelSent_&&!w.stripspaceCurrent()&&!w.stripspaceResult_&&!w.stripspaceCopy_->isEnabled()&&w.stripspacePreview_->toPlainText().isEmpty()&&w.commitMessageDraft_==manual&&QApplication::clipboard()->text().toUtf8()==retained;
+                }
             }
             w.result(r);
         });
-        w.stripspaceRun_->click();QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&!w.pending_,30000);
-        QVERIFY(authentic&&retired&&responses==1&&!w.stripspaceCurrent()&&!w.stripspaceCopy_->isEnabled());QCOMPARE(QApplication::clipboard()->text(),sentinel);QCOMPARE(w.commitMessageDraft_,manual);
+        w.stripspaceRun_->click();QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&!w.pending_&&cancelAcks==1,30000);
+        QVERIFY(cancelBound&&authentic&&retired&&responses==1&&!w.stripspaceCurrent()&&!w.stripspaceCopy_->isEnabled()&&w.stripspaceRun_->isEnabled()&&w.id_==oldId+1&&w.generation_==oldGeneration+1&&!w.stripspacePending_&&!w.stripspaceSubmitted_);
+        QCOMPARE(w.stripspaceInput_->toPlainText(),original);QVERIFY(!w.stripspaceComments_->isChecked()&&w.stripspacePreview_->toPlainText().isEmpty());QCOMPARE(QApplication::clipboard()->text(),sentinel);QCOMPARE(w.commitMessageDraft_,manual);QCOMPARE(sourceSeal(),sealed);
         w.stripspaceRun_->click();QTRY_VERIFY_WITH_TIMEOUT(w.stripspaceCurrent(),30000);QVERIFY(responses==2&&authentic&&w.stripspaceCopy_->isEnabled());QCOMPARE(w.stripspacePreview_->toPlainText().toUtf8(),retained);QCOMPARE(w.stripspaceInput_->toPlainText(),original);
         w.stripspaceCopy_->click();QCOMPARE(QApplication::clipboard()->text().toUtf8(),retained);QCOMPARE(w.commitMessageDraft_,manual);
         for(const QSize size:{QSize(1600,900),QSize(1100,650)}){w.resize(size);QTRY_COMPARE_WITH_TIMEOUT(w.size(),size,5000);
@@ -16066,6 +16178,35 @@ private slots:
             if(format=="sha1"){QTRY_VERIFY2_WITH_TIMEOUT(stripspaceCaptureIssue(&w,size).isEmpty(),qPrintable(stripspaceCaptureIssue(&w,size)),5000);QVERIFY(captureCommonFixture(&w,size.width()==1600?"GD-094-normalized-retained-comments-full-workbench":"GD-094-normalized-retained-comments-narrow-workbench",size.width()==1600?CaptureSurface::StripspaceWorkbenchWide:CaptureSurface::StripspaceWorkbenchNarrow));}}
         w.stripspaceComments_->setChecked(true);w.stripspaceInput_->setPlainText("# comment only");QVERIFY(!w.stripspaceCopy_->isEnabled());w.stripspaceRun_->click();QTRY_VERIFY_WITH_TIMEOUT(w.stripspaceCurrent(),30000);
         QVERIFY(responses==3&&authentic&&w.stripspaceResult_->status()=="empty_normalized"&&!w.stripspaceCopy_->isEnabled());QCOMPARE(w.stripspacePreview_->toPlainText(),QString{});QCOMPARE(w.stripspaceInput_->toPlainText(),QString("# comment only"));QCOMPARE(QApplication::clipboard()->text().toUtf8(),retained);QCOMPARE(w.commitMessageDraft_,manual);
+        QCOMPARE(sourceSeal(),sealed);
+        // This request is a genuine typed native fixture read, not a new Run
+        // from the page. The actual response is held through the user edits
+        // and page departure above; neither can cancel the unrelated request.
+        Request independent;auto *q=independent.mutable_patch_input();q->set_tree_id(tree);q->set_mode(PATCH_STRIPSPACE);q->set_input(unrelated.toUtf8().toStdString());q->set_strip_comments(false);
+        unrelatedId=w.id_+1;unrelatedGeneration=w.generation_+1;w.queue({MainWindow::Kind::StripspaceWorkbench,std::move(independent)});
+        QTRY_VERIFY_WITH_TIMEOUT(!w.active_&&!w.pending_,30000);QVERIFY(responses==4&&authentic&&unrelatedSafe&&w.id_==unrelatedId&&w.generation_==unrelatedGeneration&&w.pages_->currentWidget()==w.historyPage_&&!w.stripspaceCurrent()&&!w.stripspaceResult_&&w.stripspacePreview_->toPlainText().isEmpty()&&!w.stripspaceCopy_->isEnabled());
+        QCOMPARE(w.commitMessageDraft_,manual);QCOMPARE(QApplication::clipboard()->text().toUtf8(),retained);QCOMPARE(sourceSeal(),sealed);
+        const auto reopenId=w.id_,reopenGeneration=w.generation_;QVERIFY(w.stripspaceNav_->isEnabled());w.stripspaceNav_->click();
+        QVERIFY(w.pages_->currentWidget()==w.stripspacePage_&&w.id_==reopenId&&w.generation_==reopenGeneration&&!w.active_&&!w.pending_&&!w.stripspaceResult_&&!w.stripspaceCopy_->isEnabled()&&w.stripspaceRun_->isEnabled());
+        QCOMPARE(w.stripspaceInput_->toPlainText(),manual);QVERIFY(!w.stripspaceComments_->isChecked()&&w.stripspacePreview_->toPlainText().isEmpty());
+        QTest::mouseClick(w.stripspaceRun_,Qt::LeftButton);QTRY_VERIFY_WITH_TIMEOUT(w.stripspaceCurrent(),30000);
+        QVERIFY(responses==5&&authentic&&cancelBound&&cancelAcks==1&&w.id_==reopenId+1&&w.generation_==reopenGeneration+1&&w.stripspaceCopy_->isEnabled());
+        QCOMPARE(w.stripspacePreview_->toPlainText().toUtf8(),manualExpected);QCOMPARE(w.stripspaceInput_->toPlainText(),manual);QCOMPARE(w.commitMessageDraft_,manual);QCOMPARE(QApplication::clipboard()->text().toUtf8(),retained);
+        QCOMPARE(w.repo_.tree_id(),tree);QCOMPARE(w.repo_.repo_id(),repo);QCOMPARE(w.repo_.head_oid(),headOid);QCOMPARE(sourceSeal(),sealed);
+        QSet<QString> unchangedAudit,allAuditIds;QSet<quint64> audited;
+        for(const auto &record:w.core_.taskAudit().records()){
+            QVERIFY(!record.id.isEmpty()&&!allAuditIds.contains(record.id));allAuditIds.insert(record.id);
+            if(priorAudit.contains(record.id)){
+                const auto &old=priorAudit[record.id];
+                QVERIFY(record.repository==old.repository&&record.tree==old.tree&&record.request==old.request&&record.generation==old.generation&&record.action==old.action&&record.state==old.state&&record.error==old.error&&record.started==old.started&&record.finished==old.finished);
+                unchangedAudit.insert(record.id);continue;
+            }
+            QVERIFY(record.repository==auditScope(repo)&&record.tree==auditScope(tree)&&record.action==int(Request::kPatchInput)&&actualRequests.contains(record.request)&&actualRequests.value(record.request)==record.generation&&!audited.contains(record.request));
+            const auto redacted=TaskAudit::redacted(record);
+            QVERIFY(!redacted.contains(manual)&&!redacted.contains(unrelated)&&!redacted.contains(original)&&!redacted.contains("# comment")&&!redacted.contains("  body  ")&&!redacted.contains("second  "));
+            audited.insert(record.request);
+        }
+        QCOMPARE(unchangedAudit.size(),priorAudit.size());QCOMPARE(audited.size(),actualRequests.size());
         QCOMPARE(read(".git/index"),index);QCOMPARE(read(".git/HEAD"),head);QCOMPARE(read(".git/refs/heads/main"),tip);QCOMPARE(read("focus.txt"),live);QCOMPARE(read(".git/config"),config);
     }
     void stripspaceEmptyRetainsDraftAndRuleReentryActualDialog_data(){QTest::addColumn<QString>("format");QTest::newRow("sha1")<<QStringLiteral("sha1");QTest::newRow("sha256")<<QStringLiteral("sha256");}

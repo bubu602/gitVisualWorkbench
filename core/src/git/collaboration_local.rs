@@ -4,13 +4,120 @@ use super::*;
 mod recursive_gitlink;
 use super::{commit_note::{paths,strict_oid,sensitive_note,optional},ref_diagnostics::{refs,Snapshot,Ref},
     config_overview::records,private_index_ops::safe_path};
-use crate::pb::{CollaborationLocalQuery,CollaborationLocalResult,CollaborationLocalRow,LocalConfigQuery,
+use crate::pb::{CollaborationLocalQuery,CollaborationLocalResult,CollaborationLocalRow,MissingObjectObservation,MissingObjectObservationState,LocalConfigQuery,
     RevisionResolveQuery,SnapshotExportQuery,SnapshotExportResult,WorktreeAddReviewQuery,WorktreeAddReviewResult};
 use std::{collections::{BTreeMap,BTreeSet},io::Write};
 use cap_fs_ext::{DirExt,MetadataExt as CapMetadataExt};
 use cap_std::{ambient_authority,fs::Dir};
 const MEMBERS:usize=4096;
 const ARTIFACT_CAP:usize=PREVIEW_BLOB_LIMIT;
+
+const MISSING_OBSERVATION_LIMIT:usize=200;
+fn validate_missing_observations(q:&CollaborationLocalQuery,len:usize)->Result<()> {
+    if q.previous_missing_oids.is_empty(){return Ok(());}
+    if q.screen!=56||q.previous_missing_oids.len()>MISSING_OBSERVATION_LIMIT||q.batch_size!=500||
+        !q.path_key.is_empty()||!q.rules.is_empty()||q.cone||!q.from_revision.is_empty()||q.sparse_only||q.boundary||q.initialize||q.recursive||q.observe_recursive_local||
+        !is_oid(&q.revision,len)||q.revision.bytes().all(|b|b==b'0'){return Err(invalid());}
+    if q.previous_missing_oids.iter().any(|id|!is_oid(id,len)||id.bytes().all(|b|b==b'0'))||
+        q.previous_missing_oids.windows(2).any(|w|w[0]>=w[1]){return Err(invalid());}
+    Ok(())
+}
+// Direct records are a local marker only. A conflicting or unrecognized
+// direct promisor value must not justify an optional prior observation.
+fn strict_prior_promisor(records:&[(&[u8],&[u8])])->Result<bool>{
+    let mut direct=BTreeMap::new();
+    for (key,value) in records{
+        if !key.starts_with(b"remote.")||!key.ends_with(b".promisor"){continue;}
+        let enabled=match value.to_ascii_lowercase().as_slice(){
+            b"true"|b"yes"|b"on"|b"1"=>true,
+            b"false"|b"no"|b"off"|b"0"=>false,
+            _=>return Err(unsupported()),
+        };
+        if direct.insert(*key,enabled).is_some_and(|old|old!=enabled){return Err(unsupported());}
+    }
+    Ok(direct.values().any(|value|*value))
+}
+// Optional repeat observation also requires the original opened physical
+// repository and exact direct attached/detached HEAD. Never ask source Git
+// to interpret symbolic refs or included configuration.
+fn missing_observation_head(ctx:&Context,snapshot:&Snapshot,all:&BTreeMap<String,Ref>)->Result<()>{
+    let changed=||failure(ErrorCode::StaleContext,"仓库或 HEAD 已变化；请重新打开后扫描");
+    if ctx.opened_identity!=Some(repository_identity(&ctx.repo)?)||!is_oid(&ctx.repo.head_oid,ctx.oid_len)||ctx.repo.head_oid.bytes().all(|b|b==b'0'){return Err(changed());}
+    let head=snapshot.get("HEAD").ok_or_else(changed)?.strip_suffix(b"\n").ok_or_else(changed)?;
+    if ctx.head_ref_raw.is_empty(){
+        if head!=ctx.repo.head_oid.as_bytes(){return Err(changed());}
+    }else{
+        if !ctx.head_ref_raw.starts_with("refs/heads/")||head!=format!("ref: {}",ctx.head_ref_raw).as_bytes()||
+            all.get(&ctx.head_ref_raw).is_none_or(|r|r.state!="direct"||r.oid!=ctx.repo.head_oid){return Err(changed());}
+    }Ok(())
+}
+// Exact native graph intersection only; absent prior IDs are NOT_OBSERVED,
+// even when they happen to exist in the local object store. Keep the old
+// default scan parser exactly on requests that supply no prior IDs.
+fn missing_observation_scan(raw:&[u8],prior:&[String],len:usize)->Result<(BTreeSet<String>,BTreeSet<String>)>{
+    let body=raw.strip_suffix(b"\n").ok_or_else(failed)?;
+    if body.is_empty(){return Err(failed());}
+    let mut missing=BTreeSet::new();let mut encountered=BTreeSet::new();
+    for line in body.split(|b|*b==b'\n'){
+        if let Some(raw_id)=line.strip_prefix(b"?"){
+            let id=strict_oid(raw_id,len)?;
+            if encountered.contains(&id)||!missing.insert(id){return Err(failed());}
+        }else{
+            let id=strict_oid(line,len)?;
+            if prior.binary_search(&id).is_ok(){
+                if missing.contains(&id){return Err(failed());}
+                encountered.insert(id);
+            }
+        }
+    }Ok((missing,encountered))
+}
+fn verify_missing_headers(expected:&BTreeSet<String>,code:Option<i32>,raw:&[u8],stderr:&[u8])->Result<()>{
+    let changed=||failure(ErrorCode::StaleContext,"本地对象头部观察不完整或已变化；请重新扫描");
+    if code!=Some(0)||!stderr.is_empty()||expected.is_empty(){return Err(changed());}
+    let body=raw.strip_suffix(b"\n").ok_or_else(changed)?;
+    let mut records=body.split(|b|*b==b'\n');
+    for id in expected{
+        let row=records.next().ok_or_else(changed)?;
+        let pos=row.iter().position(|b|*b==b' ').ok_or_else(changed)?;let(head,suffix)=row.split_at(pos);let kind=&suffix[1..];
+        if head!=id.as_bytes()||!matches!(kind,b"commit"|b"tree"|b"blob"|b"tag"){return Err(changed());}
+    }
+    if records.next().is_some(){return Err(changed());}Ok(())
+}
+#[cfg(test)]
+#[test]
+fn missing_observation_headers_and_graph_are_literal_bounded_and_scope_limited(){
+    assert!(strict_prior_promisor(&[(b"remote.origin.promisor",b"true"),(b"remote.other.promisor",b"false")]).unwrap());
+    assert!(!strict_prior_promisor(&[(b"remote.origin.promisor",b"false")]).unwrap());
+    assert!(strict_prior_promisor(&[(b"remote.origin.promisor",b"true"),(b"remote.origin.promisor",b"false")]).is_err());
+    assert!(strict_prior_promisor(&[(b"remote.origin.promisor",b"true"),(b"remote.other.promisor",b"unknown")]).is_err());
+    for len in [40,64]{
+        let a="1".repeat(len);let b="2".repeat(len);let c="3".repeat(len);
+        let prior=vec![a.clone(),b.clone(),c.clone()];
+        let raw=format!("{a}\n?{b}\n");
+        let(missing,present)=missing_observation_scan(raw.as_bytes(),&prior,len).unwrap();
+        assert_eq!(missing,BTreeSet::from([b.clone()]));assert_eq!(present,BTreeSet::from([a.clone()]));
+        assert!(verify_missing_headers(&present,Some(0),format!("{a} blob\n").as_bytes(),b"").is_ok());
+        let two=BTreeSet::from([a.clone(),b.clone()]);
+        assert!(verify_missing_headers(&two,Some(0),format!("{a} blob\n{b} tree\n").as_bytes(),b"").is_ok());
+        for bad in [format!("{b} tree\n{a} blob\n"),format!("{a} blob\n{a} blob\n"),format!("{a} blob\n"),format!("{a} blob\n{b} missing\n")]{assert!(verify_missing_headers(&two,Some(0),bad.as_bytes(),b"").is_err());}
+        for malformed in [format!("{a} missing\n"),format!("{a} blob extra\n"),format!("{b} blob\n"),format!("{a} blob"),format!("{a} blob\n{a} blob\n"),format!("{a} blob\r\n"),format!("{a} blob\n\n")]{
+            assert!(verify_missing_headers(&present,Some(0),malformed.as_bytes(),b"").is_err());
+        }
+        assert!(verify_missing_headers(&present,Some(1),format!("{a} blob\n").as_bytes(),b"").is_err());
+        assert!(verify_missing_headers(&present,Some(0),format!("{a} blob\n").as_bytes(),b"warning").is_err());
+        for bad in [format!("{a}\n?{a}\n"),format!("?{a}\n{a}\n"),format!("?{b}\n?{b}\n"),format!("{a}\n\n"),format!("{a}"),format!("{a}\n?{}\n","0".repeat(len)),format!("-{a}\n")]{
+            assert!(missing_observation_scan(bad.as_bytes(),&prior,len).is_err());
+        }
+        let q=CollaborationLocalQuery{screen:56,batch_size:500,revision:a.clone(),previous_missing_oids:prior,..Default::default()};
+        assert!(validate_missing_observations(&q,len).is_ok());
+        for ids in [vec![b.clone(),a.clone()],vec![a.clone(),a.clone()],vec!["0".repeat(len)],vec!["a".repeat(len-1)],vec!["A".repeat(len)],vec![a.clone();201]]{
+            assert!(validate_missing_observations(&CollaborationLocalQuery{previous_missing_oids:ids,..q.clone()},len).is_err());
+        }
+        assert!(validate_missing_observations(&CollaborationLocalQuery{screen:55,..q.clone()},len).is_err());
+        assert!(validate_missing_observations(&CollaborationLocalQuery{from_revision:b,..q.clone()},len).is_err());
+        assert!(validate_missing_observations(&CollaborationLocalQuery{boundary:true,..q.clone()},len).is_err());
+    }
+}
 
 fn path_rows(raw:&[u8],len:usize)->Result<Vec<CollaborationLocalRow>>{
     let mut rows=Vec::new();let mut seen=BTreeSet::new();
@@ -182,9 +289,15 @@ impl Git{
     }
     pub async fn collaboration_local(&self,ctx:&Context,q:&CollaborationLocalQuery,cancel:Cancel)->Result<CollaborationLocalResult>{
         if !matches!(q.screen,54..=57)||q.observe_recursive_local&&q.screen!=54{return Err(invalid());}
+        validate_missing_observations(q,ctx.oid_len)?;
         let(snapshot,config,view)=self.revision_context(ctx,&q.tree_id,true,&cancel).await.map_err(|e|if q.screen==57{pointer_stage("固定仓库与私有对象目录",e)}else{e})?;let dir=view.path();
         let all=refs(&snapshot,ctx.oid_len).map_err(|e|if q.screen==57{pointer_stage("固定引用目录",e)}else{e})?;
+        if !q.previous_missing_oids.is_empty(){
+            if config.object_format!=Some(ctx.repo.object_format.as_str()){return Err(failure(ErrorCode::StaleContext,"仓库对象格式已变化或不明确；请重新打开"));}
+            missing_observation_head(ctx,&snapshot,&all)?;
+        }
         let oid=self.local_resolve(ctx,dir,&snapshot,&all,&q.revision,"commit",&cancel).await.map_err(|e|if q.screen==57{pointer_stage("固定提交解析",e)}else{e})?;
+        if !q.previous_missing_oids.is_empty()&&oid!=q.revision{return Err(invalid());}
         let mut v=CollaborationLocalResult{tree_id:q.tree_id.clone(),screen:q.screen,resolved_oid:oid.clone(),..Default::default()};
         match q.screen{
             54=>{
@@ -238,18 +351,35 @@ impl Git{
             56=>{
                 if q.batch_size==0||q.batch_size>100000||q.sparse_only{return Err(failure(ErrorCode::Unsupported,"只支持固定完整修订范围的本地缺失对象估算；稀疏范围与下载未开放"));}
                 let local=self.direct_config_records(ctx,&LocalConfigQuery{tree_id:q.tree_id.clone()},&cancel).await?;
-                v.local_promisor_configured=records(&local)?.iter().any(|(k,val)|k.starts_with(b"remote.")&&k.ends_with(b".promisor")&&matches!(val.to_ascii_lowercase().as_slice(),b"true"|b"yes"|b"on"|b"1"));
+                let direct=records(&local)?;
+                v.local_promisor_configured=direct.iter().any(|(k,val)|k.starts_with(b"remote.")&&k.ends_with(b".promisor")&&matches!(val.to_ascii_lowercase().as_slice(),b"true"|b"yes"|b"on"|b"1"));
+                if !q.previous_missing_oids.is_empty()&&(!strict_prior_promisor(&direct)?||!v.local_promisor_configured){return Err(failure(ErrorCode::Unsupported,"未确认无矛盾的直接 promisor 配置；不提供上次缺失标识观察"));}
                 let mut args=vec!["rev-list".into(),"--objects".into(),"--no-object-names".into(),"--missing=print".into()];
                 if q.boundary{args.push("--boundary".into());}
                 args.push(oid.clone());if !q.from_revision.is_empty(){let from=self.local_resolve(ctx,dir,&snapshot,&all,&q.from_revision,"commit",&cancel).await?;args.push(format!("^{from}"));}
                 let(code,raw)=self.run_child(self.command(Some(dir),&args),None,cancel.clone(),Duration::from_secs(20),true,None,OUTPUT_LIMIT).await?;
                 if code!=Some(0){v.status="incomplete_scan".into();}
                 else{
-                    let mut missing=BTreeSet::new();
-                    for line in raw.split(|b|*b==b'\n').filter(|b|!b.is_empty()){
-                        if let Some(id)=line.strip_prefix(b"?"){if !missing.insert(strict_oid(id,ctx.oid_len)?){return Err(failed());}}
-                        else{strict_oid(line.strip_prefix(b"-").unwrap_or(line),ctx.oid_len)?;}
-                    }
+                    let missing=if q.previous_missing_oids.is_empty(){
+                        let mut missing=BTreeSet::new();
+                        for line in raw.split(|b|*b==b'\n').filter(|b|!b.is_empty()){
+                            if let Some(id)=line.strip_prefix(b"?"){if !missing.insert(strict_oid(id,ctx.oid_len)?){return Err(failed());}}
+                            else{strict_oid(line.strip_prefix(b"-").unwrap_or(line),ctx.oid_len)?;}
+                        }missing
+                    }else{
+                        let(missing,encountered)=missing_observation_scan(&raw,&q.previous_missing_oids,ctx.oid_len)?;
+                        if !encountered.is_empty(){
+                            let input=encountered.iter().map(|id|format!("{id}\n")).collect::<String>().into_bytes();
+                            let args=["cat-file","--batch-check=%(objectname) %(objecttype)"].map(str::to_owned);
+                            let(code,headers,stderr)=self.run_child_diagnostic(self.command(Some(dir),&args),Some(input),cancel.clone(),Duration::from_secs(12),true,None,16384,false).await?;
+                            verify_missing_headers(&encountered,code,&headers,&stderr)?;
+                        }
+                        for id in &q.previous_missing_oids{
+                            let state=if missing.contains(id){MissingObjectObservationState::MissingLocal}else if encountered.contains(id){MissingObjectObservationState::LocalHeaderPresent}else{MissingObjectObservationState::NotObserved};
+                            v.previous_missing_observations.push(MissingObjectObservation{oid:id.clone(),state:state as i32});
+                        }
+                        missing
+                    };
                     v.total=missing.len() as u32;v.truncated=missing.len()>200;
                     v.rows=missing.into_iter().take(200).map(|oid|CollaborationLocalRow{oid,state:"missing_local".into(),..Default::default()}).collect();
                     v.status=if v.local_promisor_configured{"local_missing_estimate"}else{"not_confirmed_partial_clone"}.into();
@@ -297,7 +427,14 @@ impl Git{
             }
             _=>return Err(invalid())
         }
-        self.revision_recheck(ctx,&q.tree_id,true,&snapshot,&config,&cancel).await.map_err(|e|if q.screen==57{pointer_stage("最终源引用/配置核对",e)}else{e})?;Ok(v)
+        self.revision_recheck(ctx,&q.tree_id,true,&snapshot,&config,&cancel).await.map_err(|e|if q.screen==57{pointer_stage("最终源引用/配置核对",e)}else{e})?;
+        if !q.previous_missing_oids.is_empty(){
+            // revision_recheck above rechecks the exact initial direct
+            // config bytes and refs; the parsed format remains tied to it.
+            if config.object_format!=Some(ctx.repo.object_format.as_str()){return Err(failure(ErrorCode::StaleContext,"仓库对象格式已变化或不明确；请重新打开"));}
+            missing_observation_head(ctx,&snapshot,&all)?;if *cancel.borrow(){return Err(canceled());}
+        }
+        Ok(v)
     }
     pub async fn snapshot_export(&self,ctx:&Context,q:&SnapshotExportQuery,cancel:Cancel)->Result<SnapshotExportResult>{
         if !q.confirm_private||q.external_destination||q.include_worktree||!name_ok(&q.file_name)||!matches!(q.mode.as_str(),"bundle"|"zip"){return Err(unsupported());}

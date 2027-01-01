@@ -2864,6 +2864,11 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completeCvsWorkbench(finished,r,current&&!cancellationRequested);
     } else if(finished.webWorkbench){
         completeWebWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::ColumnReviewOwned){
+        if(columnReviewSink_)columnReviewSink_(finished.request,r,current&&!cancellationRequested);
+        else if(!active_&&!pending_&&requestBound&&
+            (status_->text()==tr("正在查询…")||status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…")))
+            setStatus(tr("原排版查询已结束，未应用旧结果。"));
     } else if(kind==Kind::ArchiveOrigin){
         // An archive read belongs only to its retained input session. A
         // closed or changed selection must never open a detached result.
@@ -2895,7 +2900,6 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             if(kind==Kind::IdentityVariablePage&&pages_->currentWidget()==identityPage_)showIdentityVariablePage(finished.request.identity_variable(),nullptr,qs(r.failure().message()));
             if(kind==Kind::IdentityVariable&&identityVariableSink_)identityVariableSink_(finished.request.identity_variable(),nullptr,qs(r.failure().message()));
 
-            if(kind==Kind::TextPresentation&&finished.request.text_presentation().mode()=="column"&&columnReviewSink_)columnReviewSink_(finished.request.text_presentation(),nullptr,qs(r.failure().message()));
             if((kind==Kind::GitkWorkbenchCapability||kind==Kind::GitkWorkbenchFileHistory)&&pages_->currentWidget()==gitkWorkbench_)failGitkWorkbench();
             if(kind==Kind::CheckoutStateWorkbench&&pages_->currentWidget()==checkoutStatePage_)failCheckoutStateWorkbench(finished.request.ordinary_batch_status(),r.failure());
             if(kind==Kind::ArchWorkbench&&pages_->currentWidget()==archWorkbench_)failArchWorkbench(finished.request.migration_bridge());
@@ -3969,7 +3973,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             if(pages_->currentWidget()==urlWorkbench_)showUrlWorkbench(finished.request.text_presentation(),r.text_presentation(),cancellationRequested);
         }
         if(!responseMatched&&(kind==Kind::TextPresentation&&r.has_text_presentation()&&r.text_presentation().tree_id()==repo_.tree_id()&&r.text_presentation().tree_id()==finished.request.text_presentation().tree_id()&&r.text_presentation().mode()==finished.request.text_presentation().mode())){responseMatched=true;
-            if(r.text_presentation().mode()=="column"&&columnReviewSink_){if(cancellationRequested)columnReviewSink_(finished.request.text_presentation(),nullptr,tr("原查询已取消。"));else columnReviewSink_(finished.request.text_presentation(),&r.text_presentation(),{});}
+            if(r.text_presentation().mode()=="column"&&columnReviewSink_)setStatus(tr("其他排版查询已结束，未应用到当前选择。"));
             else if(pages_->currentWidget()==historyPage_){
                 const auto &v=r.text_presentation();QDialog dlg(this);dlg.setWindowTitle(v.mode()=="url"?tr("解析远程地址结果"):tr("多列文本排版结果"));dlg.resize(800,450);auto *l=column(&dlg);
                 QString copyText;
@@ -7735,6 +7739,7 @@ void MainWindow::updateControls() {
     updateRevisionResolveWorkbench();
     updateRevisionFormatWorkbench();
     updateUrlWorkbench();
+    if(columnReviewRefresh_)columnReviewRefresh_();
     updateDaemonWorkbench();
     updateGitkWorkbench();
     updateArchWorkbench();

@@ -113,6 +113,21 @@ class W75GateTest(unittest.TestCase):
             self.log.write_bytes(raw);self.bind()
             with self.assertRaises(g.GateError):self.validate()
 
+    def test_unexpected_terminal_forms_never_bind_success(self):
+        u.validate_rows(self.valid,True)
+        for marker in ("XFAIL","XPASS","BPASS","BFAIL","BFAIL!","BXFAIL","BXPASS","BSKIP","BSKIP!"):
+            # All old named rows remain; reject both their own and foreign
+            # unexpected terminal output anywhere, but retain failed logs.
+            for row,block in zip(u.ROWS,self.blocks):
+                fn,fmt=row.split(":")
+                for identity in (f"WorkspaceFlowTest::{fn}({fmt})","Foreign::unexpected()"):
+                    extra=f"{marker}   : {identity}\n".encode()
+                    changed=block.replace(b"PASS   : WorkspaceFlowTest::cleanupTestCase()",extra+b"PASS   : WorkspaceFlowTest::cleanupTestCase()",1)
+                    for invalid in (extra+self.valid,self.valid.replace(block,changed,1),self.valid+extra):
+                        with self.subTest(marker=marker,row=row,identity=identity):
+                            with self.assertRaises(g.GateError):u.validate_rows(invalid,True)
+                            u.validate_rows(invalid,False)
+
     def test_lifecycle_total_exit_order(self):
         head,init,selected,cleanup,total,exit_row=self.blocks[0].splitlines(keepends=True)
         for parts in ((head,selected,init,cleanup,total,exit_row),(head,init,cleanup,selected,total,exit_row),
