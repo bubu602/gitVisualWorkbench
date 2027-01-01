@@ -1,0 +1,3 @@
+/tools/probe_windows_private_vault.py text eol=lf
+/tools/probe_windows_runtime_file_lease.py text eol=lf
+/tools/probe_windows_runtime_alias_lease_matrix.py text eol=lf

@@ -8,6 +8,7 @@
 #include <QTextEdit>
 #include <QPlainTextEdit>
 #include "MainWindow.h"
+#include <memory>
 #include "GitHelpWorkbench.h"
 #include "OwnedFirstDialog.h"
 #include "OwnedRemoteDialog.h"
@@ -1090,6 +1091,7 @@ void MainWindow::buildUi() {
     split->addWidget(navPane);
     pages_ = new QStackedWidget;
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++binaryStageExportNavigation_;++legacyLineDiagnosticEpoch_;++maintenancePruneNavigation_;});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++legacyStageDiagnosticEpoch_;});
     // A leave-and-return is still a new view; old read-only log results
     // remain in their original session rather than stealing this view.
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++advancedLogPresentationEpoch_;});
@@ -1097,6 +1099,18 @@ void MainWindow::buildUi() {
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++browserDiagnosticNavigation_;});
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++sparseIndexPresentationEpoch_;});
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++firstCommitRemoteNavigation_;});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++reuseReviewNavigation_;});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++recoveryNavigation_;retireRecoveryConflictRead();});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++commandAliasNavigation_;});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++scriptInitDiagnosticNavigation_;});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++monitorFallbackNavigation_;if(monitorFallbackNotice_&&pages_->currentWidget()!=worktreePage_)monitorFallbackNotice_->hide();});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++backupInspectionNavigation_;++mergeDirectionNavigation_;
+        if(mergeDirection_&&active_&&mergeDirectionOf(active_->request)&&mergeDirectionStatusOwns(*active_)&&!pending_)retireMergeDirection();else mergeDirection_.reset();});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{
+        ++ftpMirrorNavigation_;
+        if(active_&&active_->ftpMirrorPresentation&&ftpMirrorStatusOwns(*active_))
+            setStatus(tr("原镜像核验已退出；旧观察未应用。"));
+    });
     split->addWidget(pages_);split->setStretchFactor(0,0);split->setStretchFactor(1,1);split->setSizes({220,1380});
     outer->addWidget(split,1);
 
@@ -1660,8 +1674,8 @@ void MainWindow::buildUi() {
     connect(unbornUnstageOpen_,&QPushButton::clicked,this,&MainWindow::openUnbornUnstage);
     unbornSharedRuleOpen_=button(tr("共享 .gitignore 整份暂存"));unbornSharedRuleOpen_->setObjectName("unbornSharedRuleOpen");unbornSharedRuleOpen_->hide();workspaceHeader->addWidget(unbornSharedRuleOpen_);connect(unbornSharedRuleOpen_,&QPushButton::clicked,this,&MainWindow::openUnbornSharedRule);
     wc->addLayout(workspaceHeader);
-    connect(stagedRefresh_,&QPushButton::clicked,this,&MainWindow::loadStaged);
-    connect(worktreeOpen_, &QPushButton::clicked, this, &MainWindow::openTrackedFiles);
+    connect(stagedRefresh_,&QPushButton::clicked,this,[this]{loadStaged();});
+    connect(worktreeOpen_, &QPushButton::clicked, this, [this]{openTrackedFiles();});
     stagedBanner_=label(tr("尚未读取暂存区。"),"info");wc->addWidget(stagedBanner_);
     auto *workspaceSplit=new QSplitter(Qt::Horizontal);workspaceSplit->setObjectName("workspaceOverviewSplit");wc->addWidget(workspaceSplit,1);
     auto *stagedPane=new QWidget;auto *stagedLayout=column(stagedPane,12);stagedLayout->setSpacing(8);
@@ -1685,6 +1699,9 @@ void MainWindow::buildUi() {
     connect(stagedFilter_, &QLineEdit::textChanged, this, &MainWindow::filterStagedFiles);
     connect(stagedFiles_,&QTableWidget::cellDoubleClicked,this,[this](int,int){openStagedPreview();});
     connect(stagedFiles_,&QTableWidget::itemSelectionChanged,this,&MainWindow::updateControls);
+    connect(stagedFiles_,&QTableWidget::itemSelectionChanged,this,[this]{++legacyStageDiagnosticEpoch_;});
+    connect(stagedFiles_,&QTableWidget::currentCellChanged,this,[this](int row,int,int previousRow,int){if(row!=previousRow)++legacyStageDiagnosticEpoch_;});
+    connect(stagedFilter_,&QLineEdit::textChanged,this,[this]{++legacyStageDiagnosticEpoch_;});
     stagedLayout->addWidget(line());stagedLayout->addWidget(label(tr("提交信息与复核"),"section"));
     auto *disabledActions=new QHBoxLayout;disabledActions->addWidget(blocked(tr("暂存选中")));disabledActions->addWidget(blocked(tr("取消暂存")));
     stagedLayout->addLayout(disabledActions);
@@ -1705,7 +1722,7 @@ void MainWindow::buildUi() {
     wd->addWidget(label(tr("差异内容按需读取。打开后可切换并排 / 统一，并按行预演取消暂存。"),"info"));
     wd->addWidget(label(tr("实际工作树状态"),"section"));
     auto *fileState=button(tr("打开文件清单与未暂存预览"));fileState->setObjectName("workspaceOpenInventory");wd->addWidget(fileState);
-    connect(fileState,&QPushButton::clicked,this,&MainWindow::openTrackedFiles);
+    connect(fileState,&QPushButton::clicked,this,[this]{openTrackedFiles();});
     workspaceInventoryEntry_=fileState;
     wd->addWidget(label(tr("当前未自动读取未暂存内容或未跟踪文件。请按需进入清单，任何实际写入仍未开放。"),"info"));
     wd->addStretch();auto *workspaceDetailScroll=new QScrollArea;workspaceDetailScroll->setObjectName("workspaceDetailScroll");
@@ -1730,6 +1747,9 @@ void MainWindow::buildUi() {
     untrackedOpen_->setToolTip(tr("核对完整索引、已跟踪的 .gitignore 和仓库 info/exclude，只列出未跟踪路径。遇到不支持的规则时停止。"));
     worktreeHeader->addWidget(untrackedOpen_);
     worktreeLayout->addLayout(worktreeHeader);
+    monitorFallbackNotice_=label(tr("已回退到常规扫描入口（不调用监视助手）。索引清单不代表无修改；请选择普通已跟踪文件，按可用能力明确检查或授权原始字节核对。其他路径及有效 Git 状态未知。"),"info");
+    monitorFallbackNotice_->setObjectName("monitorFallbackNotice");monitorFallbackNotice_->setTextFormat(Qt::PlainText);
+    monitorFallbackNotice_->setWordWrap(true);monitorFallbackNotice_->hide();worktreeLayout->addWidget(monitorFallbackNotice_);
     connect(untrackedOpen_, &QPushButton::clicked, this, [this] { loadTrackedFiles(true); });
     worktreePane_ = new WorktreePreviewPane(worktreePage_);
     worktreeLayout->addWidget(worktreePane_, 1);
@@ -2196,11 +2216,38 @@ void MainWindow::queue(Job job) {
     case R::kOrdinaryIgnoreCreatePrepare:case R::kOrdinaryIgnoreCreateConfirm:job.auditedHookPresence=ordinaryIgnoreAuditedHook_;break;
     default:break;
     }
-    if(active_) {pending_=std::move(job);cancelActive();}
+    if(active_) {
+        const bool backupReselection=active_->kind==Kind::BackupInspect&&job.kind==Kind::BackupInspect&&
+            active_->backupInspectionPresentation&&job.backupInspectionPresentation&&
+            active_->backupInspectionPresentation->selection!=job.backupInspectionPresentation->selection;
+        const bool conflictReselection=active_->recoveryConflictPresentation&&job.recoveryConflictPresentation&&
+            active_->recoveryConflictPresentation->dialog==job.recoveryConflictPresentation->dialog&&
+            active_->recoveryConflictPresentation->selection!=job.recoveryConflictPresentation->selection;
+        pending_=std::move(job);
+        // A retired read-only archive can drain without canceling a native
+        // terminal that may already be recorded by CoreClient. Do not send
+        // the newly consented archive before that old request is finished.
+        if(conflictReselection){setStatus(tr("新冲突路径已明确选择；等待原只读核验结束，不应用原结果。"));pending_->recoveryConflictPresentation->statusEpoch=recoveryConflictStatusEpoch_;}
+        else if(backupReselection)setStatus(tr("新备份已明确选择；等待原只读核验结束后再读取，不应用原结果。"));
+        else cancelActive();
+    }
     else dispatch(std::move(job));
     updateControls();
 }
 void MainWindow::dispatch(Job job) {
+    if(job.recoveryConflictPresentation&&!recoveryConflictViewOwns(job)){refreshRecoveryConflictReadControls();return;}
+    if(const auto *direction=mergeDirectionOf(job.request)){
+        const auto &request=job.request;
+        const auto left=request.has_merge_preview()?request.merge_preview().left_oid():request.has_merge_conflict()?request.merge_conflict().left_oid():request.three_way_file().left_oid();
+        const auto right=request.has_merge_preview()?request.merge_preview().right_oid():request.has_merge_conflict()?request.merge_conflict().right_oid():request.three_way_file().right_oid();
+        if(!mergeDirectionCurrent(*direction,left,right)){retireMergeDirection();return;}
+    }
+
+    if(job.kind==Kind::BackupInspect&&(!backupInspectionViewOwns(job)||!backupInspectionFileCurrent(job))){
+        if(job.backupInspectionPresentation&&backupInspectionContextCurrent(*job.backupInspectionPresentation))
+            setStatus(tr("所选备份在提交前已变化；未读取旧文件，请重新选择。"));
+        return;
+    }
     if(job.kind==Kind::MigrationBridge&&job.request.has_migration_bridge()&&job.request.migration_bridge().kind()==gitdock::v1::MIGRATION_BRIDGE_KIND_CVS){
         // The form authorized this exact history presentation after its page
         // selection. Never rebind a queued older choice to a newer view.
@@ -2216,8 +2263,16 @@ void MainWindow::dispatch(Job job) {
     active_=std::move(job);cancelSent_=false;
     auto wire=active_->request;if(active_->auditedHookPresence&&!wrapAuditedUnborn(active_->request,wire)){offline(tr("固定钩子保留请求不一致；未执行。"));return;}
     if(!core_.send(wire)) {offline(tr("无法向核心提交查询；请重新打开仓库。"));return;}
-    setStatus(active_->kind==Kind::Index ? tr("正在建立私有历史索引，可取消…") : tr("正在查询…"));
+    setStatus(active_->recoveryConflictPresentation ? tr("正在只读核对所选冲突路径…") : active_->ftpMirrorPresentation ? tr("正在只读核对所选 FTP 镜像设置…") : active_->kind==Kind::CommitSshVerify ? tr("正在只读核验所选公钥签名…") : active_->kind==Kind::BackupInspect ? tr("正在只读核验当前所选备份…") : active_->kind==Kind::RecoveryLive ? tr("正在只读核对原选变基现场…") : active_->kind==Kind::ComponentDiagnostic&&active_->request.component_diagnostic().screen()==201 ? tr("正在只读核对原选脚本环境…") : active_->kind==Kind::Index ? tr("正在建立私有历史索引，可取消…") : tr("正在查询…"));
     if(sparseIndexJob(*active_))active_->sparseIndexStatusEpoch=sparseIndexStatusEpoch_;
+    if(reuseReviewJob(*active_)&&active_->reuseReviewPresentation)active_->reuseReviewPresentation->statusEpoch=reuseReviewStatusEpoch_;
+    if(active_->kind==Kind::CommandCenterAlias&&active_->commandAliasScope)active_->commandAliasScope->statusEpoch=commandAliasStatusEpoch_;
+    if(active_->monitorFallbackScope)active_->monitorFallbackScope->statusEpoch=monitorFallbackStatusEpoch_;
+    if(active_->kind==Kind::BackupInspect&&active_->backupInspectionPresentation)active_->backupInspectionPresentation->statusEpoch=backupInspectionStatusEpoch_;
+    if(active_->recoveryConflictPresentation)active_->recoveryConflictPresentation->statusEpoch=recoveryConflictStatusEpoch_;
+    if(active_->ftpMirrorPresentation)active_->ftpMirrorPresentation->statusEpoch=ftpMirrorStatusEpoch_;
+    if(active_->commitSshScope)active_->commitSshScope->statusEpoch=commitSshStatusEpoch_;
+    if(mergeDirectionOf(active_->request))active_->mergeDirectionStatusEpoch=mergeDirectionStatusEpoch_;
 }
 void MainWindow::cancelActive() {
     if(!active_ || cancelSent_) return;
@@ -2234,10 +2289,32 @@ void MainWindow::cancelActive() {
     }
     const bool sparse=sparseIndexJob(*active_);
     if(sparse){active_->sparseIndexCancelId=r.request_id();active_->sparseIndexCancelGeneration=r.generation();}
-    const bool ownStatus=(!ordered||orderedCherryStatusOwned(active_->request,true))&&
-        (!sparse||(!pending_&&sparseIndexViewOwns(*active_)&&sparseIndexStatusOwns(*active_)&&r.generation()==active_->request.generation()+1));
+    const bool reuse=reuseReviewJob(*active_);
+    if(reuse&&active_->reuseReviewPresentation){active_->reuseReviewPresentation->cancelId=r.request_id();active_->reuseReviewPresentation->cancelGeneration=r.generation();}
+    const bool alias=active_->kind==Kind::CommandCenterAlias;
+    if(alias&&active_->commandAliasScope){active_->commandAliasScope->cancelId=r.request_id();active_->commandAliasScope->cancelGeneration=r.generation();}
+    const bool monitor=active_->monitorFallbackScope.has_value();
+    if(monitor){active_->monitorFallbackScope->cancelId=r.request_id();active_->monitorFallbackScope->cancelGeneration=r.generation();}
+    const bool backup=active_->kind==Kind::BackupInspect;
+    if(backup&&active_->backupInspectionPresentation){active_->backupInspectionPresentation->cancelId=r.request_id();active_->backupInspectionPresentation->cancelGeneration=r.generation();}
+    const bool conflict=active_->recoveryConflictPresentation.has_value();
+    if(conflict){active_->recoveryConflictPresentation->cancelId=r.request_id();active_->recoveryConflictPresentation->cancelGeneration=r.generation();}
+    const bool ftpMirror=active_->ftpMirrorPresentation.has_value();
+    if(ftpMirror){active_->ftpMirrorPresentation->cancelId=r.request_id();active_->ftpMirrorPresentation->cancelGeneration=r.generation();}
+    const bool sshVerify=active_->commitSshScope.has_value();
+    if(sshVerify){active_->commitSshScope->cancelId=r.request_id();active_->commitSshScope->cancelGeneration=r.generation();}
+    const bool direction=mergeDirectionOf(active_->request)!=nullptr;
+    const bool ownStatus=(!direction||(mergeDirectionJobCurrent(*active_)&&mergeDirectionStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&(!ordered||orderedCherryStatusOwned(active_->request,true))&&
+        (!conflict||(!pending_&&recoveryConflictViewOwns(*active_,false)&&active_->recoveryConflictPresentation->statusEpoch==recoveryConflictStatusEpoch_&&r.generation()==active_->request.generation()+1))&&
+        (!ftpMirror||(!pending_&&ftpMirrorViewOwns(*active_,false)&&ftpMirrorStatusOwns(*active_)&&r.request_id()==active_->request.request_id()+1&&r.generation()==active_->request.generation()+1))&&
+        (!sshVerify||(!pending_&&commitSshViewOwns(*active_)&&commitSshStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&
+        (!monitor||(!pending_&&monitorFallbackViewOwns(*active_)&&monitorFallbackStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&
+        (!sparse||(!pending_&&sparseIndexViewOwns(*active_)&&sparseIndexStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&
+        (!reuse||(!pending_&&reuseReviewViewOwns(*active_)&&reuseReviewStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&
+        (!alias||(!pending_&&commandAliasViewOwns(*active_)&&commandAliasStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&
+        (!backup||(!pending_&&backupInspectionViewOwns(*active_,false)&&backupInspectionStatusOwns(*active_)&&r.generation()==active_->request.generation()+1));
     if(!core_.send(r)) offline(tr("无法发送取消请求；请重新打开仓库。"));
-    else if(ownStatus){setStatus(tr("取消已请求，等待核心确认…"));if(sparse&&active_)active_->sparseIndexStatusEpoch=sparseIndexStatusEpoch_;}
+    else if(ownStatus){setStatus(tr("取消已请求，等待核心确认…"));if(sparse&&active_)active_->sparseIndexStatusEpoch=sparseIndexStatusEpoch_;if(reuse&&active_&&active_->reuseReviewPresentation)active_->reuseReviewPresentation->statusEpoch=reuseReviewStatusEpoch_;if(alias&&active_&&active_->commandAliasScope)active_->commandAliasScope->statusEpoch=commandAliasStatusEpoch_;if(monitor&&active_&&active_->monitorFallbackScope)active_->monitorFallbackScope->statusEpoch=monitorFallbackStatusEpoch_;if(backup&&active_&&active_->backupInspectionPresentation)active_->backupInspectionPresentation->statusEpoch=backupInspectionStatusEpoch_;if(conflict&&active_&&active_->recoveryConflictPresentation)active_->recoveryConflictPresentation->statusEpoch=recoveryConflictStatusEpoch_;if(ftpMirror&&active_&&active_->ftpMirrorPresentation)active_->ftpMirrorPresentation->statusEpoch=ftpMirrorStatusEpoch_;if(sshVerify&&active_&&active_->commitSshScope)active_->commitSshScope->statusEpoch=commitSshStatusEpoch_;if(active_&&mergeDirectionOf(active_->request))active_->mergeDirectionStatusEpoch=mergeDirectionStatusEpoch_;}
     if(ordered)updateOrderedCherryReceipt();
 }
 void MainWindow::retireScopedReadReceipt(quint64 requestId) {
@@ -2272,7 +2349,25 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
     gitdock::v1::Response normalized;const gitdock::v1::Response *view=&wire;
     const bool retiredSparseWire=active_&&sparseIndexJob(*active_)&&
         (cancelSent_||wire.generation()!=active_->request.generation()||wire.generation()!=generation_||!sparseIndexViewOwns(*active_)||!sparseIndexStatusOwns(*active_));
-    if(!retiredSparseWire&&active_&&wire.request_id()==active_->request.request_id()&&!wire.has_cancel()&&!wire.has_failure()){
+    const bool retiredIntegrityObjectWire=active_&&active_->kind==Kind::IntegrityObjectRead&&
+        (cancelSent_||wire.generation()!=active_->request.generation()||!integrityObjectReadOwns(*active_));
+    const bool retiredReuseWire=active_&&reuseReviewJob(*active_)&&
+        (cancelSent_||wire.generation()!=active_->request.generation()||wire.generation()!=generation_||!reuseReviewViewOwns(*active_)||!reuseReviewStatusOwns(*active_));
+    const bool retiredCommandAliasWire=active_&&active_->kind==Kind::CommandCenterAlias&&
+        (cancelSent_||wire.generation()!=active_->request.generation()||wire.generation()!=generation_||!commandAliasViewOwns(*active_)||!commandAliasStatusOwns(*active_));
+    const bool retiredMonitorWire=active_&&active_->monitorFallbackScope&&
+        (cancelSent_||wire.generation()!=active_->request.generation()||wire.generation()!=generation_||!monitorFallbackViewOwns(*active_)||!monitorFallbackStatusOwns(*active_));
+    const bool retiredBackupWire=active_&&active_->kind==Kind::BackupInspect&&
+        (cancelSent_||wire.generation()!=active_->request.generation()||wire.generation()!=generation_||!backupInspectionViewOwns(*active_)||!backupInspectionStatusOwns(*active_));
+    const bool retiredRecoveryConflictWire=active_&&active_->recoveryConflictPresentation&&
+        (cancelSent_||wire.generation()!=active_->request.generation()||wire.generation()!=generation_||!recoveryConflictViewOwns(*active_)||active_->recoveryConflictPresentation->statusEpoch!=recoveryConflictStatusEpoch_);
+    // The typed FTP path validates every response itself; in particular an
+    // old malformed audited-unborn envelope cannot run the generic offline path.
+    const bool ftpMirrorWire=active_&&active_->ftpMirrorPresentation.has_value();
+    const bool retiredSshVerifyWire=active_&&active_->commitSshScope&&
+        (cancelSent_||wire.generation()!=active_->request.generation()||wire.generation()!=generation_||!commitSshViewOwns(*active_)||!commitSshStatusOwns(*active_));
+    const bool scopedMergeWire=active_&&mergeDirectionOf(active_->request);
+    if(!retiredRecoveryConflictWire&&!ftpMirrorWire&&!retiredSparseWire&&!retiredIntegrityObjectWire&&!retiredReuseWire&&!retiredCommandAliasWire&&!retiredMonitorWire&&!retiredBackupWire&&!retiredSshVerifyWire&&!scopedMergeWire&&active_&&wire.request_id()==active_->request.request_id()&&!wire.has_cancel()&&!wire.has_failure()){
         if(active_->auditedHookPresence){normalized=wire;if(!unwrapAuditedUnborn(active_->request,wire,normalized)){offline(tr("固定钩子保留回应不一致；请核对实际结果，不重试。"));return;}view=&normalized;}
         else if(wire.has_audited_unborn_operation()){offline(tr("未请求的固定钩子保留回应；未核验结果。"));return;}
     }
@@ -2281,12 +2376,39 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         if(active_ && r.cancel().target_request_id()==active_->request.request_id() && r.cancel().accepted()&&
            (active_->kind!=Kind::AdvancedLog||advancedLogCancelAckMayUpdateStatus(r))&&
            (active_->kind!=Kind::ConnectionSecurity||active_->request.connection_security().kind()!=4||browserDiagnosticCancelAckMayUpdateStatus(r))&&
-           (!sparseIndexJob(*active_)||sparseIndexCancelAckMayUpdateStatus(r))){
+           (!sparseIndexJob(*active_)||sparseIndexCancelAckMayUpdateStatus(r))&&
+           (!reuseReviewJob(*active_)||reuseReviewCancelAckMayUpdateStatus(r))&&
+           (active_->kind!=Kind::RecoveryLive||(cancelSent_&&r.request_id()==id_&&r.generation()==generation_&&
+               recoveryReadPresentationCurrent(*active_,false)&&status_->text()==tr("取消已请求，等待核心确认…")))&&
+           (active_->kind!=Kind::CommandCenterAlias||commandAliasCancelAckMayUpdateStatus(r))&&
+           (!active_->monitorFallbackScope||monitorFallbackCancelAckMayUpdateStatus(r))&&
+           (!active_->ftpMirrorPresentation||ftpMirrorCancelAckMayUpdateStatus(r))&&
+           (!active_->commitSshScope||commitSshCancelAckMayUpdateStatus(r))&&
+           (active_->kind!=Kind::ComponentDiagnostic||active_->request.component_diagnostic().screen()!=201||
+            (cancelSent_&&r.request_id()==id_&&r.generation()==generation_&&scriptInitDiagnosticCurrent(*active_,false)&&
+             status_->text()==tr("取消已请求，等待核心确认…")))&&
+           (mergeDirectionOf(active_->request)==nullptr||(cancelSent_&&!pending_&&r.request_id()==id_&&r.generation()==generation_&&r.generation()==active_->request.generation()+1&&mergeDirectionJobCurrent(*active_)&&mergeDirectionStatusOwns(*active_)&&status_->text()==tr("取消已请求，等待核心确认…")))&&
+           (active_->kind!=Kind::BackupInspect||(cancelSent_&&active_->backupInspectionPresentation&&!pending_&&
+              r.request_id()==id_&&r.generation()==generation_&&r.request_id()==active_->backupInspectionPresentation->cancelId&&
+              r.generation()==active_->backupInspectionPresentation->cancelGeneration&&r.generation()==active_->request.generation()+1&&
+              backupInspectionViewOwns(*active_,false)&&backupInspectionStatusOwns(*active_)&&status_->text()==tr("取消已请求，等待核心确认…")))&&
+           (!active_->recoveryConflictPresentation||(cancelSent_&&!pending_&&r.request_id()==id_&&r.generation()==generation_&&
+               r.request_id()==active_->recoveryConflictPresentation->cancelId&&r.generation()==active_->recoveryConflictPresentation->cancelGeneration&&
+               r.generation()==active_->request.generation()+1&&recoveryConflictViewOwns(*active_,false)&&
+               active_->recoveryConflictPresentation->statusEpoch==recoveryConflictStatusEpoch_&&status_->text()==tr("取消已请求，等待核心确认…")))&&
+           active_->kind!=Kind::IntegrityObjectRead){ // Selected metadata cancellation leaves its retired presentation alone.
             const bool ordered=active_->kind==Kind::CherryPickPreview&&active_->request.has_cherry_pick_preview()&&active_->request.cherry_pick_preview().explicitly_preview_ordered_pair();
             if(!ordered||(cancelSent_&&r.request_id()==id_&&r.generation()==generation_&&orderedCherryReceiptScope()&&orderedCherryReceipt_->cancelRequest==r.request_id()&&
                 orderedCherryReceipt_->cancelGeneration==r.generation()&&orderedCherryStatusOwned(active_->request,true)))
                 {setStatus(tr("核心已受理取消；等待查询进程退出…"));
-                if(sparseIndexJob(*active_))active_->sparseIndexStatusEpoch=sparseIndexStatusEpoch_;}
+                if(sparseIndexJob(*active_))active_->sparseIndexStatusEpoch=sparseIndexStatusEpoch_;
+                if(reuseReviewJob(*active_)&&active_->reuseReviewPresentation)active_->reuseReviewPresentation->statusEpoch=reuseReviewStatusEpoch_;
+                if(active_->kind==Kind::CommandCenterAlias&&active_->commandAliasScope)active_->commandAliasScope->statusEpoch=commandAliasStatusEpoch_;
+                if(active_->monitorFallbackScope)active_->monitorFallbackScope->statusEpoch=monitorFallbackStatusEpoch_;
+                if(active_->kind==Kind::BackupInspect&&active_->backupInspectionPresentation)active_->backupInspectionPresentation->statusEpoch=backupInspectionStatusEpoch_;
+                if(active_->recoveryConflictPresentation)active_->recoveryConflictPresentation->statusEpoch=recoveryConflictStatusEpoch_;
+                if(active_->ftpMirrorPresentation)active_->ftpMirrorPresentation->statusEpoch=ftpMirrorStatusEpoch_;
+                if(active_->commitSshScope)active_->commitSshScope->statusEpoch=commitSshStatusEpoch_;if(mergeDirectionOf(active_->request))active_->mergeDirectionStatusEpoch=mergeDirectionStatusEpoch_;}
         }
         return;
     }
@@ -2833,6 +2955,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completePackIndexWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::CommitSignatureWorkbench){
         completeCommitSignatureWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::CommitSshVerify){
+        completeCommitSshVerification(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::LiveIgnoreWorkbench){
         completeLiveIgnoreWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::TagManagementCatalog||kind==Kind::TagManagementRead){
@@ -2887,6 +3011,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completeRepositoryStructureCatalogPage(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::ScriptLocaleWorkbench){
         completeScriptLocaleWorkbench(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::TransportSecurity&&completedRequest.has_transport_security()&&completedRequest.transport_security().explicitly_observe_ftp_mirror()){
+        completeFtpMirrorReview(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::LegacyHttpFetchWorkbench){
         completeLegacyHttpFetchWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::HttpsRemoteWorkbench){
@@ -2907,6 +3033,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         completeRemoteConfigPage(finished,r,current&&!cancellationRequested);
     } else if(finished.replacementWorkbench){
         completeReplacementPage(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::IntegrityObjectRead){
+        completeIntegrityObjectRead(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::IntegrityWorkbench){
         completeIntegrityWorkbench(finished,r,current&&!cancellationRequested);
     } else if(finished.maintenanceWorkbench){
@@ -2965,6 +3093,114 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             (r.has_collaboration_local()&&sparseIndexResultValid(finished.request.collaboration_local(),r.collaboration_local()));
         if(requestBound&&exactTerminal&&!active_&&!pending_&&sparseIndexStatusOwns(finished))
             setStatus(tr("原暂存例外观察已退出；当前例外未知，请重新检查。"));
+    } else if(mergeDirectionOf(finished.request)) {
+        completeMergeDirection(finished,r,current&&!cancellationRequested);
+    } else if(reuseReviewJob(finished)) {
+        completeReuseReview(finished,r,current&&!cancellationRequested);
+    } else if(finished.recoveryConflictPresentation) {
+        completeRecoveryConflictRead(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::RecoveryLive) {
+        // The real result remains in its original CoreClient audit. Only
+        // the exact still-selected repository/view may show that observation.
+        const bool selected=current&&!cancellationRequested&&recoveryReadPresentationCurrent(finished);
+        if(selected){
+            if(r.has_failure())setStatus(qs(r.failure().message()));
+            else if(r.has_recovery_live()&&r.recovery_live().tree_id()==completedRequest.recovery_live().tree_id()&&
+                    r.recovery_live().tree_id()==repo_.tree_id()){
+                setStatus(tr("原选变基现场已只读核对"));
+                showRecoveryLive(r.recovery_live(),finished);
+            }else{offline(tr("变基现场响应与当前请求不一致，请重新打开仓库。"));return;}
+        }else if(!pending_&&(requestBound||recoveryReadPresentationCurrent(finished,false))&&
+                 (status_->text()==tr("正在只读核对原选变基现场…")||
+                  (recoveryReadPresentationCurrent(finished,false)&&
+                   (status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…"))))){
+            setStatus(tr("原变基现场查询已结束，旧结果未应用。请明确重新核对。"));
+        }
+    } else if(kind==Kind::CommandCenterAlias) {
+        completeCommandAlias(finished,r,current&&!cancellationRequested);
+    } else if(finished.monitorFallbackScope) {
+        // These exact passive diagnostic, staged-index and chained inventory requests cannot
+        // open another page or replace newer status after their owner retires.
+        const bool viewOwns=monitorFallbackViewOwns(finished),statusOwns=monitorFallbackStatusOwns(finished);
+        if(current&&!cancellationRequested&&viewOwns&&statusOwns){
+            if(r.has_failure()){
+                setStatus(qs(r.failure().message()));
+                if(kind==Kind::Staged)stagedBanner_->setText(tr("常规扫描尚未完成索引清单；不能判定无修改。请重新读取。"));
+                if(kind==Kind::Tracked){monitorFallbackNotice_->hide();worktreeFailure(finished,r.failure());}
+            }else if(kind==Kind::ComponentDiagnostic&&r.has_component_diagnostic()&&r.component_diagnostic().screen()==192&&
+                    r.component_diagnostic().context_verified()&&r.component_diagnostic().tree_id()==finished.monitorFallbackScope->tree){
+                const auto &v=r.component_diagnostic();const QStringList states={"local_enabled","local_disabled","local_missing","local_multiple","local_custom_hidden","effective_unobserved","unavailable"};
+                const QStringList catalogs={"builtin_listed","catalog_listed","not_listed","probe_failed"};
+                if(!states.contains(qs(v.config_state()))||!catalogs.contains(qs(v.catalog_state()))||v.cache_timeout_known()||v.cache_timeout_seconds()||!v.message_preview().empty()||v.missing_placeholder()||v.source_hidden()){
+                    offline(tr("文件监视诊断响应不一致；请重新打开仓库。"));return;
+                }
+                setStatus(tr("文件监视仅直接配置已观察；不读取守护进程"));
+                showInternalComponent(v,finished);
+            }else if(kind==Kind::Staged&&r.has_staged()&&r.staged().tree_id()==repo_.tree_id()&&r.staged().head_oid()==repo_.head_oid()&&
+                      r.staged().snapshot_id().size()==64&&r.staged().files_size()<=1000){
+                showStaged(r.staged());
+                if(!active_&&monitorFallbackViewOwns(finished)&&worktreeOpen_->isEnabled()){
+                    // The user explicitly chose this route. Only bind the
+                    // verified fresh index inventory; live bytes require a
+                    // separate ordinary selection and existing read consent.
+                    openTrackedFiles(true);
+                }
+            }else if(kind==Kind::Tracked&&r.has_tracked()&&r.tracked().tree_id()==finished.monitorFallbackScope->tree&&
+                      r.tracked().staged_snapshot_id()==finished.monitorFallbackScope->stagedSnapshot&&
+                      !r.tracked().untracked_checked()&&!r.tracked().repository_ignores_checked()){
+                // Reuse the original strict merge/inventory validation. The
+                // notice is an actual current inventory receipt, not a spinner.
+                showTrackedFiles(r.tracked(),r.request_id(),false);
+                if(!active_&&monitorFallbackViewOwns(finished)&&worktreePane_->hasInventory(
+                    QByteArray::fromStdString(finished.monitorFallbackScope->tree),
+                    QByteArray::fromStdString(finished.monitorFallbackScope->stagedSnapshot)))monitorFallbackNotice_->show();
+            }else{offline(tr("常规扫描入口的当前响应不一致；请重新打开仓库。"));return;}
+        }else if(requestBound&&!pending_&&statusOwns){
+            setStatus(tr("文件监视诊断或扫描入口已结束，旧结果未应用。"));
+            if(kind==Kind::Staged&&viewOwns)stagedBanner_->setText(tr("常规扫描尚未完成；请重新读取。"));
+            if(kind==Kind::Tracked&&viewOwns){monitorFallbackNotice_->hide();worktreePane_->resetInventory(tr("旧常规扫描清单未应用；请重新读取。"));}
+        }
+    } else if(kind==Kind::ComponentDiagnostic&&completedRequest.component_diagnostic().screen()==201) {
+        // Only the original selected shell-setup catalog diagnostic may
+        // render or update its own status. Actual audit lives independently.
+        const bool selected=current&&!cancellationRequested&&scriptInitDiagnosticCurrent(finished);
+        if(selected){
+            if(r.has_failure())setStatus(qs(r.failure().message()));
+            else if(r.has_component_diagnostic()&&r.component_diagnostic().screen()==201&&
+                    r.component_diagnostic().tree_id()==completedRequest.component_diagnostic().tree_id()&&
+                    r.component_diagnostic().context_verified()==hasRepo_&&r.component_diagnostic().config_state()=="not_observed"&&
+                    !r.component_diagnostic().cache_timeout_known()&&r.component_diagnostic().cache_timeout_seconds()==0&&
+                    r.component_diagnostic().message_preview().empty()&&!r.component_diagnostic().missing_placeholder()&&!r.component_diagnostic().source_hidden()&&
+                    (r.component_diagnostic().catalog_state()=="builtin_listed"||r.component_diagnostic().catalog_state()=="catalog_listed"||
+                     r.component_diagnostic().catalog_state()=="not_listed"||r.component_diagnostic().catalog_state()=="probe_failed")){
+                setStatus(tr("原选脚本环境已只读核对；未执行脚本"));
+                showInternalComponent(r.component_diagnostic(),finished);
+            }else{offline(tr("脚本环境诊断响应不一致，请重新打开仓库。"));return;}
+        }else if(!pending_&&(requestBound||scriptInitDiagnosticCurrent(finished,false))&&
+                 (status_->text()==tr("正在只读核对原选脚本环境…")||
+                  (scriptInitDiagnosticCurrent(finished,false)&&
+                   (status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…"))))){
+            setStatus(tr("原脚本环境诊断已结束，旧结果未应用。"));
+        }
+    } else if(kind==Kind::BackupInspect) {
+        // The old genuine read remains in the original CoreClient audit.
+        // A new chooser retires the old selection before its nested event loop.
+        const bool selected=current&&!cancellationRequested&&backupInspectionViewOwns(finished)&&backupInspectionStatusOwns(finished);
+        if(selected){
+            if(!backupInspectionFileCurrent(finished)){
+                if(backupInspectionStatusOwns(finished))setStatus(tr("所选备份物理身份或清单已变化；旧结果未应用，请重新选择。"));
+            }else if(r.has_failure()){
+                if(backupInspectionStatusOwns(finished))setStatus(qs(r.failure().message()));
+            }else if(r.has_backup_inspect()&&r.backup_inspect().tree_id()==completedRequest.backup_inspect().tree_id()&&
+                      r.backup_inspect().manifest_digest()==completedRequest.backup_inspect().expected_manifest_digest()&&
+                      !r.backup_inspect().independent_restore_proven()&&!r.backup_inspect().source_match_proven()){
+                Job presentation=finished;setStatus(tr("当前所选备份内容摘要已只读核验"));
+                presentation.backupInspectionPresentation->statusEpoch=backupInspectionStatusEpoch_;
+                showBackupInspection(r.backup_inspect(),presentation);
+            }else{offline(tr("备份核验响应与原选身份或清单不一致，请重新选择。"));return;}
+        }else if(!pending_&&requestBound&&backupInspectionStatusOwns(finished)){
+            setStatus(tr("原备份核验已结束，旧结果未应用；请明确重新选择。"));
+        }
     } else if(orderedTerminal) {
         // The receipt owns the terminal even if the page was closed or the
         // query superseded. Never let its failure/cancel or old result enter
@@ -3253,10 +3489,6 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         if(!responseMatched&&(kind==Kind::StageCandidate&&r.has_stage_candidate()&&pages_->currentWidget()==worktreePage_&&hasRepo_)){responseMatched=true;
             showStageCandidate(r.stage_candidate(),finished.request.stage_candidate());
         }
-        if(!responseMatched&&(kind==Kind::BackupInspect&&r.has_backup_inspect()&&hasRepo_&&
-                  r.backup_inspect().tree_id()==repo_.tree_id()&&r.backup_inspect().tree_id()==finished.request.backup_inspect().tree_id())){responseMatched=true;
-            showBackupInspection(r.backup_inspect(),finished.request.backup_inspect());
-        }
         if(!responseMatched&&(kind==Kind::BackupRestorePrecheck&&r.has_backup_restore_precheck()&&hasRepo_&&
                   r.backup_restore_precheck().has_backup()&&r.backup_restore_precheck().backup().tree_id()==repo_.tree_id()&&
                   r.backup_restore_precheck().backup().tree_id()==finished.request.backup_restore_precheck().tree_id()&&
@@ -3515,9 +3747,6 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         }
         if(!responseMatched&&(kind==Kind::OrdinaryRebaseAction&&r.has_ordinary_rebase_action()&&r.ordinary_rebase_action().has_query()&&r.ordinary_rebase_action().query().tree_id()==repo_.tree_id())) {responseMatched=true;
             showOrdinaryRebaseAction(r.ordinary_rebase_action());
-        }
-        if(!responseMatched&&(kind==Kind::RecoveryLive&&r.has_recovery_live()&&r.recovery_live().tree_id()==repo_.tree_id()&&r.recovery_live().tree_id()==finished.request.recovery_live().tree_id())){responseMatched=true;
-            if(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)showRecoveryLive(r.recovery_live());
         }
         if(!responseMatched&&((kind==Kind::RecoveryLabStart&&r.has_recovery_lab_start())||(kind==Kind::RecoveryLabQuery&&r.has_recovery_lab_query())||
                   (kind==Kind::RecoveryLabResolve&&r.has_recovery_lab_resolve())||(kind==Kind::RecoveryLabAction&&r.has_recovery_lab_action()))){responseMatched=true;
@@ -4039,6 +4268,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             const auto &v=r.component_diagnostic();
             if(v.screen()==190&&(cancellationRequested||!finished.legacyLineDiagnosticSelection||!legacyLineDiagnosticSelectionCurrent(*finished.legacyLineDiagnosticSelection)))
                 setStatus(tr("旧版行追溯的原诊断选择已失效；不打开新文件或其他任务，请重新选择。"));
+            else if(v.screen()==191&&(cancellationRequested||(finished.legacyStageDiagnosticSelection&&!legacyStageDiagnosticSelectionCurrent(*finished.legacyStageDiagnosticSelection))))
+                setStatus(tr("原暂存诊断选择已失效；不打开其他文件或旧差异块，请重新选择。"));
             else if(((v.screen()!=197&&v.screen()!=193&&v.screen()!=196&&v.screen()!=189)||!cancellationRequested)&&componentSourcePage_==pages_->currentWidget()&&v.context_verified()==hasRepo_&&v.tree_id()==(hasRepo_?repo_.tree_id():std::string()))showInternalComponent(v,finished);
         }
         if(!responseMatched&&(kind==Kind::ObjectPairDiff&&r.has_object_pair_diff()&&r.object_pair_diff().tree_id()==repo_.tree_id()&&r.object_pair_diff().tree_id()==finished.request.object_pair_diff().tree_id())){responseMatched=true;
@@ -4895,6 +5126,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                   r.has_staged() && r.staged().tree_id()==repo_.tree_id() &&
                   r.staged().head_oid()==repo_.head_oid() && r.staged().snapshot_id().size()==64 && r.staged().files_size()<=1000)) {responseMatched=true;
             showStaged(r.staged());
+            if(kind==Kind::Staged&&finished.legacyStageDiagnosticSelection&&!cancellationRequested)completeLegacyStageDiagnosticRefresh(finished);
             if(kind==Kind::RefreshInventory && hasRepo_ && pages_->currentWidget()==worktreePage_)
                 loadTrackedFiles(false);
         }
@@ -4918,18 +5150,19 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         notice.setTextFormat(Qt::PlainText);notice.exec();
     }
     if(!active_ && pending_) {auto job=std::move(*pending_);pending_.reset();dispatch(std::move(job));}
+    refreshRecoveryConflictReadControls();
     if(!active_&&recoveryAutoPending_){
         recoveryAutoPending_=false;
         // Opening a repository with an interrupted sequence now deliberately
         // lands on GD202's recovery page, not on history. The automatic
         // read-only rebase observation must follow that page as well. Do
         // not interrupt navigation to unrelated pages.
-        if(hasRepo_&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_))queryRecoveryLive();
+        if(hasRepo_&&recoveryAutoNavigation_==recoveryNavigation_&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_))queryRecoveryLive();
     }
     updateControls();
 }
 void MainWindow::offline(const QString &message) {
-    firstCommitRemotePending_.reset();
+    retireRecoveryConflictRead();    firstCommitRemotePending_.reset();
     retireOrderedCherryReceipt();
     if(structurePanel_||structurePending_)retireRepositoryStructure(true,false);
     if(revisionQueryInput_)revisionQueryInput_->reject();
@@ -4956,7 +5189,7 @@ void MainWindow::offline(const QString &message) {
     pages_->setCurrentWidget(recentPage_);setStatus(message);updateControls();
 }
 void MainWindow::showRepository(const gitdock::v1::Repository &repo) {
-    retireOrderedCherryReceipt();
+    retireRecoveryConflictRead();    retireOrderedCherryReceipt();
     // Only an accepted native repository receipt retires the stale context,
     // never closing or reopening the checkout-state page.
     checkoutStateReopenRequired_=false;invalidateCheckoutStateWorkbench();
@@ -4991,6 +5224,7 @@ void MainWindow::showRepository(const gitdock::v1::Repository &repo) {
         recoveryObserved_->setText(tr("当前工作树：%1\nGit 元数据：%2\n未完成操作：%3").arg(visiblePath(qs(repo.root())),visiblePath(qs(repo.git_dir())),qs(repo.sequence())));
         pages_->setCurrentWidget(recoveryPage_);
     }
+    recoveryAutoNavigation_=recoveryNavigation_;
     resetHistory();
 }
 bool MainWindow::unbornGuideEligible() const {
@@ -5540,18 +5774,18 @@ void MainWindow::filterStagedFiles() {
 }
 
 void MainWindow::clearStaged() {
-    workspaceView_.reset();
+    workspaceView_.reset();if(monitorFallbackNotice_)monitorFallbackNotice_->hide();
     if(!stagedFiles_) return;
     stagedList_.Clear();{QSignalBlocker block(stagedFiles_);stagedFiles_->setRowCount(0);}
     stagedCount_->setText(tr("已暂存变更"));
     stagedBanner_->setText(tr("尚未读取暂存区。"));
 }
-void MainWindow::loadStaged() {
-    if(!hasRepo_ || repo_.bare()) return;
+void MainWindow::loadStaged(bool monitorFallback) {
+    if(!hasRepo_ || repo_.bare() || (monitorFallback&&(active_||pending_||pages_->currentWidget()!=workspacePage_||!core_.ready()||!handshaken_))) return;
     clearStaged();
     stagedBanner_->setText(tr("正在读取 HEAD 与索引的差异…"));
     gitdock::v1::Request r;r.mutable_staged()->set_tree_id(repo_.tree_id());
-    queue({Kind::Staged,std::move(r)});
+    Job job{Kind::Staged,std::move(r)};if(monitorFallback)job.monitorFallbackScope=currentMonitorFallbackScope();queue(std::move(job));
 }
 void MainWindow::showStaged(const gitdock::v1::StagedList &list) {
     for(const auto &f:list.files()){
@@ -7020,12 +7254,14 @@ void MainWindow::showOrderedCherryPair(const gitdock::v1::CommitReplayQuery &q,c
 void MainWindow::startMergeReview(){startMergeReviewWithMode(MergeDraftMode::Commit);}
 void MainWindow::startMergeReviewWithMode(MergeDraftMode mode){
     if(!hasRepo_||active_||repo_.shallow()||repo_.head_oid().empty()||repo_.head_ref().empty()){setStatus(tr("合并预览需要已观察的当前本地分支与完整历史。"));return;}
-    leavePreview();pages_->setCurrentWidget(historyPage_);
+    leavePreview();pages_->setCurrentWidget(historyPage_);mergeDirection_.reset();
     const auto tree=repo_.tree_id(),target=repo_.head_oid(),targetRef=repo_.head_ref();const auto gen=generation_;
     QDialog d(this);d.setWindowTitle(tr("合并分支 · 只读预览"));d.resize(850,420);auto *layout=column(&d,20);
     auto *row=new QHBoxLayout;auto *sourcePane=new QVBoxLayout;sourcePane->addWidget(label(tr("来源分支"),"section"));auto *source=new QComboBox;source->setObjectName("mergeSourceBranch");sourcePane->addWidget(source);row->addLayout(sourcePane,1);
     row->addWidget(label(tr("→ 合入"),"section"));auto *targetPane=new QVBoxLayout;targetPane->addWidget(label(tr("当前目标分支 · 固定"),"section"));auto *fixed=label(qs(targetRef).remove("refs/heads/")+"\n"+qs(target),"info");fixed->setObjectName("mergeFixedTarget");targetPane->addWidget(fixed);row->addLayout(targetPane,1);layout->addLayout(row);
-    for(const auto &b:repo_.branches())if(b.oid()!=target)source->addItem(qs(b.name())+" ("+qs(b.oid()).left(12)+")",qs(b.oid()));
+    for(const auto &b:repo_.branches())if(b.oid()!=target){source->addItem(qs(b.name())+" ("+qs(b.oid()).left(12)+")",qs(b.oid()));source->setItemData(source->count()-1,qs(b.name()),Qt::UserRole+1);}
+    auto *bindDirection=new QCheckBox(tr("固定当前本地引用方向（冲突偏向前必须复核）"),&d);bindDirection->setObjectName("mergeBindCurrentDirection");layout->addWidget(bindDirection);
+    bindDirection->setToolTip(tr("严格方向核验只支持普通仓库中的直接本地松散引用；其他布局不会冒充已核验方向。"));
     layout->addWidget(label(tr("合并方式（先选择拟议方案，再核对实际历史）"),"section"));
     auto *requestedMode=new QComboBox(&d);requestedMode->setObjectName("mergeRequestedMode");requestedMode->setAccessibleName(tr("拟议合并方式"));
     requestedMode->addItem(tr("建立合并提交（--no-ff）"),int(MergeDraftMode::Commit));
@@ -7039,6 +7275,11 @@ void MainWindow::startMergeReviewWithMode(MergeDraftMode mode){
     bool modeValid=false;const int selectedMode=requestedMode->currentData().toInt(&modeValid);
     if(!modeValid||requestedMode->currentIndex()<0||selectedMode<int(MergeDraftMode::Commit)||selectedMode>int(MergeDraftMode::FastForward))return;
     gitdock::v1::Request r;auto *q=r.mutable_merge_preview();q->set_tree_id(tree);q->set_left_oid(target);q->set_right_oid(utf8(source->currentData().toString()));
+    if(bindDirection->isChecked()){
+        auto *direction=q->mutable_direction();direction->set_target_ref(targetRef);direction->set_source_ref(utf8(source->currentData(Qt::UserRole+1).toString()));
+        const auto observed=mergeDirectionPhysical(*direction,q->left_oid(),q->right_oid());if(!observed){retireMergeDirection();return;}
+        mergeDirection_=MergeDirectionPresentation{*direction,repo_.repo_id(),tree,q->left_oid(),q->right_oid(),repo_.root(),repo_.git_dir(),repo_.common_dir(),mergeDirectionNavigation_,*observed};
+    }
     Job job{Kind::MergePreview,std::move(r)};job.mergeDraftMode=static_cast<MergeDraftMode>(selectedMode);queue(std::move(job));
 }
 void MainWindow::showMergePreview(const gitdock::v1::MergePreview &preview,MergeDraftMode mode){
@@ -7077,12 +7318,14 @@ void MainWindow::showMergePreview(const gitdock::v1::MergePreview &preview,Merge
                 offline(tr("原生相对目标的树目录核验与路径条目不一致"));return;}
         }
     }
+    if(preview.has_direction()&&!mergeDirectionCurrent(preview.direction(),preview.left_oid(),preview.right_oid())){retireMergeDirection();return;}
     const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(tr("隔离合并预览（只读）"));dialog.resize(1180,720);auto *layout=column(&dialog,16);
     QString summary=tr("%1 · %5：%6 项。\n目标（左）：%2\n来源（右）：%3\n共同祖先：%4")
         .arg(finding,qs(preview.left_oid()),qs(preview.right_oid()),qs(preview.base_oid()),conflict?tr("冲突路径"):tr("相对左侧的变更路径")).arg(preview.total());
     if(preview.truncated())summary+=tr(" 仅显示前 200 项。");
     if(conflict&&!preview.total())summary+=tr("\n路径未列出不等于零冲突。未通过模拟，不能定位具体文件；请人工复核或重新选择来源。");
     if(!conflict)summary+=tr("\n临时树摘要：%1（根树字节重新计算对象标识，并已核对全部相对目标的变更目录；不是持久化提交或执行凭证）").arg(qs(preview.result_tree_oid()));
+    if(preview.has_direction()){auto *direction=label(tr("当前目标引用：%1\n所选来源引用：%2").arg(qs(preview.direction().target_ref()),qs(preview.direction().source_ref())));direction->setObjectName("mergeBoundDirection");direction->setTextFormat(Qt::PlainText);layout->addWidget(direction);guardMergeDirectionModal(dialog,preview.direction(),preview.left_oid(),preview.right_oid());}
     layout->addWidget(label(tr("合并分支 · 隔离预览（只读）"),"title"));auto *summaryLabel=label(summary);summaryLabel->setObjectName("mergePreviewFinding");layout->addWidget(summaryLabel);layout->addWidget(label(tr("仅用隔离 Git 默认策略模拟有限的普通文件树（单一共同祖先）；不使用真实仓库的自定义合并驱动、工作区或索引，不创建引用、不执行合并。实际结果仍需重新验证。")));
     auto *table=new QTableWidget(preview.entries_size(),2,&dialog);table->setAccessibleName(tr("合并预览路径"));
     table->setHorizontalHeaderLabels({tr("路径"),tr("预览状态")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);reviewPathTable(table);
@@ -7122,12 +7365,12 @@ void MainWindow::showMergePreview(const gitdock::v1::MergePreview &preview,Merge
         reason->setText(denied?tr("已选择仅快进；固定提交已分叉，共同祖先不是目标提交。禁止执行；保留仅快进，不会自动改成普通合并或压缩合并。"):
             fastForward?tr("固定历史允许快进或已包含；没有实际执行。"):tr("固定提交已分叉，不能仅快进；不会自动改成普通合并。"));
         start->setText(denied?tr("仅快进已阻止（分支分叉）"):tr("开始合并（尚未开放写入）"));start->setToolTip(reason->text());start->setEnabled(false);
-        if(message)message->setEnabled(selected!=MergeDraftMode::FastForward&&status!=gitdock::v1::MERGE_PREVIEW_ALREADY_CONTAINED&&(!conflict||preview.total()>0));
+        if(message)message->setEnabled(!preview.has_direction()&&selected!=MergeDraftMode::FastForward&&status!=gitdock::v1::MERGE_PREVIEW_ALREADY_CONTAINED&&(!conflict||preview.total()>0));
     };
     for(auto *b:{mergeCommit,squash,ff})connect(b,&QRadioButton::toggled,&dialog,strategyUpdate);strategyUpdate();
     strategyLayout->addStretch();auto *strategyScroll=new QScrollArea;strategyScroll->setObjectName("mergeStrategyScroll");strategyScroll->setWidget(strategy);strategyScroll->setWidgetResizable(true);strategyScroll->setFrameShape(QFrame::NoFrame);strategyScroll->setFocusPolicy(Qt::NoFocus);sizeToolScroll(strategyScroll,270,430);split->addWidget(strategyScroll);split->setSizes({690,440});split->setStretchFactor(0,1);layout->addWidget(split,1);
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);buttons->addButton(start,QDialogButtonBox::ActionRole);int action=0;
-    auto *back=buttons->addButton(tr("返回分支对照"),QDialogButtonBox::ActionRole);connect(back,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
+    auto *back=buttons->addButton(preview.has_direction()?tr("重新选择方向"):tr("返回分支对照"),QDialogButtonBox::ActionRole);connect(back,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});
     auto *changeSource=buttons->addButton(tr("重选来源（当前分支）"),QDialogButtonBox::ActionRole);changeSource->setObjectName("mergeReselectSource");changeSource->setEnabled(preview.left_oid()==repo_.head_oid()&&!repo_.head_ref().empty());connect(changeSource,&QPushButton::clicked,&dialog,[&]{action=4;dialog.accept();});
     message=buttons->addButton(tr("生成合并说明草稿"),QDialogButtonBox::ActionRole);message->setObjectName("mergeMessageDraftAction");strategyUpdate();connect(message,&QPushButton::clicked,&dialog,[&]{if(message->isEnabled()){action=3;dialog.accept();}});
     auto *inspect=buttons->addButton(tr("查看冲突三方"),QDialogButtonBox::ActionRole);inspect->setObjectName("mergePreviewInspect");inspect->setEnabled(false);
@@ -7137,15 +7380,17 @@ void MainWindow::showMergePreview(const gitdock::v1::MergePreview &preview,Merge
     connect(table,&QTableWidget::cellDoubleClicked,&dialog,[&](int,int){if(selected()){action=2;dialog.accept();}});
     connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);setStatus(finding+tr("，未修改源仓库。"));
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||preview.tree_id()!=repo_.tree_id()||gen!=generation_||pages_->currentWidget()!=historyPage_)return;
-    if(action==4)startMergeReviewWithMode(selectedMode());
+    if(preview.has_direction()&&!mergeDirectionCurrent(preview.direction(),preview.left_oid(),preview.right_oid())){retireMergeDirection();return;}
+    if(action==4||(action==1&&preview.has_direction()))startMergeReviewWithMode(selectedMode());
     else if(action==1){gitdock::v1::Request r;auto *q=r.mutable_branch_comparison();q->set_tree_id(preview.tree_id());q->set_left_oid(preview.left_oid());
         q->set_right_oid(preview.right_oid());queue({Kind::BranchComparison,std::move(r)});}
     else if(action==3&&selectedMode()!=MergeDraftMode::FastForward&&status!=gitdock::v1::MERGE_PREVIEW_ALREADY_CONTAINED&&(!conflict||preview.total()>0)){gitdock::v1::Request r;auto *q=r.mutable_merge_message();q->set_tree_id(preview.tree_id());q->set_left_oid(preview.left_oid());q->set_right_oid(preview.right_oid());q->set_base_oid(preview.base_oid());queue({Kind::MergeMessage,std::move(r)});}
     else if(action==2&&selected()){gitdock::v1::Request r;auto *q=r.mutable_merge_conflict();q->set_tree_id(preview.tree_id());q->set_left_oid(preview.left_oid());
-        q->set_right_oid(preview.right_oid());q->set_base_oid(preview.base_oid());q->set_path_key(preview.entries(table->currentRow()).path_key());q->set_offset(0);
+        q->set_right_oid(preview.right_oid());q->set_base_oid(preview.base_oid());q->set_path_key(preview.entries(table->currentRow()).path_key());q->set_offset(0);if(preview.has_direction())*q->mutable_direction()=preview.direction();
         queue({Kind::MergeConflict,std::move(r)});}
 }
 void MainWindow::showMergeConflict(const gitdock::v1::MergeConflictContext &context,quint64 requestId,quint64 requestGeneration){
+    if(context.has_direction()&&!mergeDirectionCurrent(context.direction(),context.left_oid(),context.right_oid())){retireMergeDirection();return;}
     const auto len=repo_.object_format()=="sha256"?64u:40u;auto valid=[len](const std::string &id){
         return id.size()==len&&id.find_first_not_of("0123456789abcdef")==std::string::npos&&id.find_first_not_of('0')!=std::string::npos;};
     const auto offset=context.offset();if(context.sides_size()!=3||offset>65536||offset%80||!valid(context.base_oid())||!valid(context.left_oid())||!valid(context.right_oid())){
@@ -7174,7 +7419,9 @@ void MainWindow::showMergeConflict(const gitdock::v1::MergeConflictContext &cont
         total=std::max(total,side.total_lines());
     }
     if((offset&&offset>=total)||context.has_more()!=(offset+80<total)){offline(tr("冲突三方分页不一致，请重新打开仓库。"));return;}
-    const auto gen=generation_;QDialog dialog(this);dialog.setWindowTitle(tr("隔离合并冲突三方复核"));dialog.resize(1160,680);auto *layout=column(&dialog,16);
+    const auto gen=generation_;const auto reuseNavigation=reuseReviewNavigation_;const auto reuseHistory=detailOid_;
+    const auto reuseRepo=repo_.repo_id(),reuseHead=repo_.head_oid(),reuseRoot=repo_.root();
+    QDialog dialog(this);dialog.setWindowTitle(tr("隔离合并冲突三方复核"));dialog.resize(1160,680);auto *layout=column(&dialog,16);
     layout->addWidget(label(tr("%1\n%2\n仅按各自原始行号并排；不是自动冲突对齐，不写入或标记已解决。")
         .arg(qs(context.display_path()),details.join("\n"))));
     const auto rows=total>offset?std::min(80u,total-offset):0u;
@@ -7189,15 +7436,16 @@ void MainWindow::showMergeConflict(const gitdock::v1::MergeConflictContext &cont
     auto *draftHeader=new QHBoxLayout;draftHeader->addWidget(label(tr("合并结果 · 临时文本草稿（不暂存）"),"section"),1);
     auto *left=button(tr("采用左侧显示行"));left->setObjectName("conflictDraftLeft");auto *right=button(tr("采用右侧显示行"));right->setObjectName("conflictDraftRight");auto *reset=button(tr("重置草稿"));reset->setObjectName("conflictDraftReset");for(auto *b:{left,right,reset}){b->setEnabled(completeText);draftHeader->addWidget(b);}layout->addLayout(draftHeader);
     auto *draft=new QTextEdit;draft->setObjectName("conflictTextDraft");draft->setReadOnly(!completeText);draft->setPlaceholderText(completeText?tr("手动编辑临时显示行草稿；取消即丢弃，无法写入原文。"):tr("缺失、二进制、超预算或分段内容不能转为文本草稿。"));draft->setMinimumHeight(100);layout->addWidget(draft,1);
-    auto applySide=[&](int index){if(!completeText)return;QStringList lines;for(const auto &l:context.sides(index).lines())lines<<qs(l.text());draft->setPlainText(lines.join('\n'));};
+    auto applySide=[&](int index){if(!completeText)return;if(context.has_direction()&&!mergeDirectionCurrent(context.direction(),context.left_oid(),context.right_oid())){retireMergeDirection();dialog.reject();return;}QStringList lines;for(const auto &l:context.sides(index).lines())lines<<qs(l.text());draft->setPlainText(lines.join('\n'));};
     connect(left,&QPushButton::clicked,&dialog,[&]{applySide(1);});connect(right,&QPushButton::clicked,&dialog,[&]{applySide(2);});connect(reset,&QPushButton::clicked,draft,&QTextEdit::clear);
     auto *draftInfo=label(tr("此处仅为完整显示行的手工草稿，非逐字节文件；原始换行末尾、实时冲突索引及执行前复核均未核验。未标记解决。"),"info");layout->addWidget(draftInfo);
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);int action=0;
     auto *mark=buttons->addButton(tr("标记已解决（写入未开放）"),QDialogButtonBox::ActionRole);mark->setObjectName("conflictResolveBlocked");mark->setEnabled(false);
     auto *back=buttons->addButton(tr("返回合并预览"),QDialogButtonBox::ActionRole);auto *prev=buttons->addButton(tr("上一段"),QDialogButtonBox::ActionRole);
-    auto *external=buttons->addButton(tr("外部合并工具"),QDialogButtonBox::ActionRole);external->setObjectName("threeWayExternalMergePolicy");
+    auto *external=buttons->addButton(tr("外部合并工具"),QDialogButtonBox::ActionRole);external->setObjectName("threeWayExternalMergePolicy");if(context.has_direction())external->setEnabled(false);
     connect(external,&QPushButton::clicked,&dialog,[&]{
         if(!hasRepo_||active_||pending_||generation_!=gen||repo_.tree_id()!=context.tree_id()||pages_->currentWidget()!=historyPage_)return;
+        if(context.has_direction()&&!mergeDirectionCurrent(context.direction(),context.left_oid(),context.right_oid())){retireMergeDirection();dialog.reject();return;}
         // Retain only the exact existing redacted upper read request. No
         // inferred business task, historical output or new diagnostic IPC.
         std::optional<TaskAudit::Record> record;auto &audit=core_.taskAudit();
@@ -7220,14 +7468,21 @@ void MainWindow::showMergeConflict(const gitdock::v1::MergeConflictContext &cont
     auto *next=buttons->addButton(tr("下一段"),QDialogButtonBox::ActionRole);prev->setEnabled(offset>0);next->setEnabled(context.has_more());
     connect(back,&QPushButton::clicked,&dialog,[&]{action=1;dialog.accept();});connect(prev,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
     connect(next,&QPushButton::clicked,&dialog,[&]{action=3;dialog.accept();});connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    if(context.has_direction()){auto *direction=label(tr("当前目标引用：%1\n所选来源引用：%2").arg(qs(context.direction().target_ref()),qs(context.direction().source_ref())));direction->setObjectName("mergeBoundDirection");direction->setTextFormat(Qt::PlainText);layout->addWidget(direction);guardMergeDirectionModal(dialog,context.direction(),context.left_oid(),context.right_oid());}
     setStatus(tr("已复核固定合并冲突路径的三方历史对象，未修改源仓库。"));
     if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||context.tree_id()!=repo_.tree_id()||gen!=generation_||pages_->currentWidget()!=historyPage_)return;
-    if(action==1){gitdock::v1::Request r;auto *q=r.mutable_merge_preview();q->set_tree_id(context.tree_id());q->set_left_oid(context.left_oid());q->set_right_oid(context.right_oid());
+    if(context.has_direction()&&!mergeDirectionCurrent(context.direction(),context.left_oid(),context.right_oid())){retireMergeDirection();return;}
+    if(action==1){gitdock::v1::Request r;auto *q=r.mutable_merge_preview();q->set_tree_id(context.tree_id());q->set_left_oid(context.left_oid());q->set_right_oid(context.right_oid());if(context.has_direction())*q->mutable_direction()=context.direction();
         queue({Kind::MergePreview,std::move(r)});}
-    else if(action>=4&&action<=7&&threeText){gitdock::v1::Request r;auto *q=r.mutable_three_way_file();q->set_tree_id(context.tree_id());q->set_left_oid(context.left_oid());q->set_right_oid(context.right_oid());q->set_base_oid(context.base_oid());q->set_path_key(context.path_key());q->set_expected_base_blob(context.sides(0).object_oid());q->set_expected_left_blob(context.sides(1).object_oid());q->set_expected_right_blob(context.sides(2).object_oid());q->set_include_reuse(action==5);q->set_preference(action==6?gitdock::v1::CONFLICT_PREFERENCE_TARGET:action==7?gitdock::v1::CONFLICT_PREFERENCE_SOURCE:gitdock::v1::CONFLICT_PREFERENCE_NONE);queue({Kind::ThreeWayFile,std::move(r)});}
+    else if(action>=4&&action<=7&&threeText){gitdock::v1::Request r;auto *q=r.mutable_three_way_file();q->set_tree_id(context.tree_id());q->set_left_oid(context.left_oid());q->set_right_oid(context.right_oid());q->set_base_oid(context.base_oid());q->set_path_key(context.path_key());q->set_expected_base_blob(context.sides(0).object_oid());q->set_expected_left_blob(context.sides(1).object_oid());q->set_expected_right_blob(context.sides(2).object_oid());q->set_include_reuse(action==5);q->set_preference(action==6?gitdock::v1::CONFLICT_PREFERENCE_TARGET:action==7?gitdock::v1::CONFLICT_PREFERENCE_SOURCE:gitdock::v1::CONFLICT_PREFERENCE_NONE);if(context.has_direction())*q->mutable_direction()=context.direction();
+        if(action==5){
+            if(pending_||reuseNavigation!=reuseReviewNavigation_||reuseHistory!=detailOid_||reuseRepo!=repo_.repo_id()||reuseHead!=repo_.head_oid()||reuseRoot!=repo_.root())return;
+            ReuseReviewPresentation scope;scope.navigation=reuseNavigation;scope.selectedHistory=reuseHistory;scope.repository=reuseRepo;scope.tree=context.tree_id();scope.head=reuseHead;scope.root=reuseRoot;scope.query=q->SerializeAsString();
+            Job job{Kind::ThreeWayFile,std::move(r)};job.reuseReviewPresentation=std::move(scope);queue(std::move(job));
+        }else queue({Kind::ThreeWayFile,std::move(r)});}
     else if((action==2&&offset)||(action==3&&context.has_more())){gitdock::v1::Request r;auto *q=r.mutable_merge_conflict();q->set_tree_id(context.tree_id());
         q->set_left_oid(context.left_oid());q->set_right_oid(context.right_oid());q->set_base_oid(context.base_oid());q->set_path_key(context.path_key());
-        q->set_offset(action==2?offset-80:offset+80);queue({Kind::MergeConflict,std::move(r)});}
+        q->set_offset(action==2?offset-80:offset+80);if(context.has_direction())*q->mutable_direction()=context.direction();queue({Kind::MergeConflict,std::move(r)});}
 }
 void MainWindow::showResetRisk(const gitdock::v1::ResetRisk &r){
     if(r.worktree_inspected()||r.paths_size()>1000||r.overlap_count()>r.staged_count()){offline(tr("重置草稿无效，请重新打开仓库。"));return;}
@@ -7263,27 +7518,74 @@ void MainWindow::showResetRisk(const gitdock::v1::ResetRisk &r){
         if(action==1)requestBackupInspection();else if(action==2){gitdock::v1::Request req;auto *q=req.mutable_reset_rehearsal();q->set_tree_id(r.tree_id());q->set_head_oid(r.head_oid());q->set_target_oid(r.target_oid());queue({Kind::ResetRehearsal,std::move(req)});}
     }
 }
-void MainWindow::requestBackupInspection(){
-    if(!hasRepo_||active_){setStatus(tr("请先打开可信仓库并等待当前查询完成。"));return;}
-    const auto tree=repo_.tree_id();
-    const auto chosen=QFileDialog::getOpenFileName(this,tr("选择已有 GitDock 备份（只读取）"),{},tr("GitDock 备份 (*.gda)"));
-    if(chosen.isEmpty())return;
-    const QFileInfo info(chosen);const auto path=info.canonicalFilePath();
-    if(path.isEmpty()||!info.isFile()||info.isSymLink()){QMessageBox::warning(this,tr("备份未核验"),tr("请选择实际存在的普通 .gda 文件，不接受符号链接。"));return;}
-    QMessageBox consent(QMessageBox::Question,tr("允许读取所选备份"),tr("只核验选中的备份文件和内部 SHA-256 校验：\n%1\n不显示备份中的文件内容，不创建恢复目录，也不执行重置。").arg(visiblePath(path)),QMessageBox::Yes|QMessageBox::No,this);consent.setObjectName("durableBackupReadConsent");
-    consent.setTextFormat(Qt::PlainText);consent.setDefaultButton(QMessageBox::No);if(consent.exec()!=QMessageBox::Yes)return;
-    if(!hasRepo_||active_||tree!=repo_.tree_id())return;
-    gitdock::v1::Request r;auto *q=r.mutable_backup_inspect();q->set_tree_id(tree);q->set_archive_path(utf8(path));q->set_explicitly_selected(true);
-    queue({Kind::BackupInspect,std::move(r)});
+bool MainWindow::backupInspectionContextCurrent(const BackupInspectionPresentation &scope)const{
+    return hasRepo_&&handshaken_&&core_.ready()&&scope.page&&scope.page.data()==pages_->currentWidget()&&
+        scope.navigation==backupInspectionNavigation_&&scope.selection==backupInspectionSelection_&&scope.repository==repo_.repo_id()&&
+        scope.tree==repo_.tree_id()&&scope.head==repo_.head_oid()&&scope.root==repo_.root()&&scope.git==repo_.git_dir()&&scope.common==repo_.common_dir();
 }
-void MainWindow::showBackupInspection(const gitdock::v1::BackupInspection &v,const gitdock::v1::BackupInspectQuery &q){
+bool MainWindow::backupInspectionViewOwns(const Job &owner,bool requireGeneration)const{
+    const auto &scope=owner.backupInspectionPresentation;
+    if(owner.kind!=Kind::BackupInspect||!owner.request.has_backup_inspect()||!scope||!backupInspectionContextCurrent(*scope)||pending_||
+       (requireGeneration&&owner.request.generation()!=generation_))return false;
+    const auto &q=owner.request.backup_inspect();
+    return q.explicitly_selected()&&q.tree_id()==scope->tree&&q.archive_path()==utf8(scope->file.canonical)&&
+        !scope->file.fileIdentity.isEmpty()&&scope->file.manifestDigest.size()==32&&
+        q.expected_archive_identity()==scope->file.fileIdentity.toStdString()&&q.expected_archive_parent_identity()==scope->file.parentIdentity.toStdString()&&q.expected_manifest_digest()==scope->file.manifestDigest.toStdString();
+}
+bool MainWindow::backupInspectionFileCurrent(const Job &owner)const{
+    const auto &scope=owner.backupInspectionPresentation;if(!scope)return false;
+    const auto observed=BackupSelectedInput::observe(scope->file.canonical,true,&scope->file);return observed&&*observed==scope->file;
+}
+bool MainWindow::backupInspectionStatusOwns(const Job &owner)const{
+    return owner.backupInspectionPresentation&&owner.backupInspectionPresentation->statusEpoch==backupInspectionStatusEpoch_;
+}
+bool MainWindow::backupInspectionReplaceable()const{
+    return !backupInspectionChooserOpen_&&hasRepo_&&active_&&!pending_&&!cancelSent_&&backupInspectionViewOwns(*active_);
+}
+void MainWindow::requestBackupInspection(){
+    const bool replacing=backupInspectionReplaceable();
+    if(backupInspectionChooserOpen_||!hasRepo_||pending_||(active_&&!replacing)||!core_.ready()){setStatus(tr("请先打开可信仓库并等待当前查询完成。"));return;}
+    const auto retiredId=replacing?active_->request.request_id():quint64(0);
+    if(replacing){++generation_;setStatus(tr("旧备份核验已失效；请重新选择当前备份。"));}
+    BackupInspectionPresentation scope;scope.page=pages_->currentWidget();scope.navigation=backupInspectionNavigation_;
+    scope.selection=++backupInspectionSelection_;scope.repository=repo_.repo_id();scope.tree=repo_.tree_id();scope.head=repo_.head_oid();
+    scope.root=repo_.root();scope.git=repo_.git_dir();scope.common=repo_.common_dir();
+    const auto gen=generation_;
+    auto oldActive=[&]{return retiredId&&active_&&active_->kind==Kind::BackupInspect&&active_->request.request_id()==retiredId;};
+    auto current=[&]{return backupInspectionContextCurrent(scope)&&generation_==gen&&!pending_&&(!active_||oldActive());};
+    // Scope owns the nested chooser; a second click or old callback cannot
+    // create another pending job. The new read is dispatched only on drain.
+    backupInspectionChooserOpen_=true;updateControls();
+    auto abandon=[&]{backupInspectionChooserOpen_=false;updateControls();};
+    const auto chosen=QFileDialog::getOpenFileName(this,replacing?tr("重新选择已有 GitDock 备份（旧核验已失效，只读取）"):tr("选择已有 GitDock 备份（只读取）"),{},tr("GitDock 备份 (*.gda)"));
+    if(chosen.isEmpty()||!current()){abandon();return;}
+    const auto raw=QDir::fromNativeSeparators(chosen);bool dots=false;for(const auto &part:raw.split('/'))dots|=part=="."||part=="..";
+    const QFileInfo info(chosen);const auto path=info.canonicalFilePath();
+    const auto metadata=!dots&&!info.isSymLink()&&info.isFile()?BackupSelectedInput::observe(path,false):std::nullopt;
+    if(!metadata||!current()){if(current())setStatus(tr("无法核验所选普通备份的物理身份；请选择实际本地 .gda 文件。"));abandon();return;}
+    QMessageBox consent(QMessageBox::Question,tr("允许读取所选备份"),tr("只核验选中的备份文件和内部 SHA-256 校验：\n%1\n不显示备份中的文件内容，不创建恢复目录，也不执行重置。").arg(visiblePath(path)),QMessageBox::Yes|QMessageBox::No,this);consent.setObjectName("durableBackupReadConsent");
+    consent.setTextFormat(Qt::PlainText);consent.setDefaultButton(QMessageBox::No);
+    if(consent.exec()!=QMessageBox::Yes||!current()){abandon();return;}
+    const auto selected=BackupSelectedInput::observe(path,true,&*metadata);
+    if(!selected||!selected->samePhysical(*metadata)||!current()){if(current())setStatus(tr("备份在确认期间变化；未提交核验，请重新选择。"));abandon();return;}
+    scope.file=*selected;
+    gitdock::v1::Request r;auto *q=r.mutable_backup_inspect();q->set_tree_id(scope.tree);q->set_archive_path(utf8(path));q->set_explicitly_selected(true);
+    q->set_expected_archive_identity(scope.file.fileIdentity.toStdString());q->set_expected_archive_parent_identity(scope.file.parentIdentity.toStdString());q->set_expected_manifest_digest(scope.file.manifestDigest.toStdString());
+    Job job{Kind::BackupInspect,std::move(r)};job.backupInspectionPresentation=scope;
+    backupInspectionChooserOpen_=false;queue(std::move(job));
+}
+void MainWindow::showBackupInspection(const gitdock::v1::BackupInspection &v,const Job &owner){
+    const auto &q=owner.request.backup_inspect();
+    auto current=[&]{return !active_&&backupInspectionViewOwns(owner)&&backupInspectionStatusOwns(owner)&&backupInspectionFileCurrent(owner);};
+    if(!current())return;
     if(v.manifest_digest().size()!=32||v.independent_restore_proven()||v.source_match_proven()){
         offline(tr("无法识别备份核验范围，请重新打开仓库。"));return;
     }
     QDialog dialog(this);dialog.setWindowTitle(tr("本地备份内容核验 · 只读"));dialog.resize(720,480);auto *l=column(&dialog,16);
     l->addWidget(label(tr("内部文件及内容摘要核验通过。")));
+    auto *selectedPath=label(visiblePath(qs(q.archive_path())));selectedPath->setObjectName("backupInspectionSelectedPath");selectedPath->setTextFormat(Qt::PlainText);selectedPath->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(selectedPath);
     const QString digest=QString::fromLatin1(QByteArray::fromStdString(v.manifest_digest()).toHex());
-    auto *seal=label(tr("清单摘要 (SHA-256)：%1").arg(digest));seal->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(seal);
+    auto *seal=label(tr("清单摘要 (SHA-256)：%1").arg(digest));seal->setObjectName("backupInspectionManifest");seal->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(seal);
     l->addWidget(label(tr("清单版本 %1 · 对象格式 %2 · 历史包 %3").arg(v.manifest_version()).arg(qs(v.object_format()),v.history_bundle_present()?tr("存在"):tr("无"))));
     l->addWidget(label(tr("引用 %1 项 · 索引 %2 项 · 工作树 %3 项（普通文件 %4）").arg(v.ref_count()).arg(v.index_count()).arg(v.worktree_count()).arg(v.worktree_file_count())));
     l->addWidget(label(tr("已核验唯一内容 %1 项，共 %2 字节。").arg(v.unique_content_count()).arg(v.verified_content_bytes())));
@@ -7293,18 +7595,22 @@ void MainWindow::showBackupInspection(const gitdock::v1::BackupInspection &v,con
     auto *independent=button(tr("独立恢复校验（仅私有临时目录）"));independent->setEnabled(v.raw_index_present());l->addWidget(independent);connect(independent,&QPushButton::clicked,&dialog,[&]{action=2;dialog.accept();});
     auto *restore=button(tr("恢复到全新独立仓库（先复核）"));restore->setEnabled(v.raw_index_present());l->addWidget(restore);connect(restore,&QPushButton::clicked,&dialog,[&]{action=3;dialog.accept();});
     auto *close=button(tr("关闭"));l->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);close->setFocus();
-    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=q.tree_id())return;
-    if(action==2){gitdock::v1::Request req;auto *p=req.mutable_durable_backup_restore();*p->mutable_backup()=q;p->set_expected_manifest_digest(v.manifest_digest());queue({Kind::DurableBackupRestore,std::move(req)});return;}
+    if(dialog.exec()!=QDialog::Accepted||!current())return;
+    // A separate restore operation keeps its existing explicit manifest /
+    // native lease proof. The selected inspector identity is not permission
+    // to restore and must not silently claim a restore-native identity bind.
+    auto restoreInput=q;restoreInput.clear_expected_archive_identity();restoreInput.clear_expected_archive_parent_identity();restoreInput.clear_expected_manifest_digest();
+    if(action==2){gitdock::v1::Request req;auto *p=req.mutable_durable_backup_restore();*p->mutable_backup()=restoreInput;p->set_expected_manifest_digest(v.manifest_digest());queue({Kind::DurableBackupRestore,std::move(req)});return;}
     if(action!=1&&action!=3)return;
     const auto selectedParent=QFileDialog::getExistingDirectory(this,tr("选择计划恢复目录的现有父目录"));
-    if(selectedParent.isEmpty())return;const auto parent=QFileInfo(selectedParent).canonicalFilePath();if(parent.isEmpty())return;
+    if(selectedParent.isEmpty()||!current())return;const auto parent=QFileInfo(selectedParent).canonicalFilePath();if(parent.isEmpty())return;
     bool ok=false;
     const auto leaf=QInputDialog::getText(this,tr("新目录名称"),tr("输入尚未存在的目录名称（不会创建）"),QLineEdit::Normal,{},&ok);
-    if(!ok||leaf.isEmpty())return;
+    if(!ok||leaf.isEmpty()||!current())return;
     const auto branch=QInputDialog::getText(this,tr("恢复分支草稿"),tr("输入计划使用的新本地分支名称"),QLineEdit::Normal,{},&ok);
     if(!ok||branch.isEmpty())return;
-    if(!hasRepo_||active_||repo_.tree_id()!=q.tree_id())return;
-    if(action==3){gitdock::v1::Request req;auto *p=req.mutable_durable_restore_target();*p->mutable_backup()=q;p->set_expected_manifest_digest(v.manifest_digest());p->set_target_parent(utf8(parent));p->set_target_leaf(utf8(leaf));p->set_branch_name(utf8(branch));p->set_explicitly_selected(true);queue({Kind::DurableRestoreTarget,std::move(req)});return;}
+    if(!current())return;
+    if(action==3){gitdock::v1::Request req;auto *p=req.mutable_durable_restore_target();*p->mutable_backup()=restoreInput;p->set_expected_manifest_digest(v.manifest_digest());p->set_target_parent(utf8(parent));p->set_target_leaf(utf8(leaf));p->set_branch_name(utf8(branch));p->set_explicitly_selected(true);queue({Kind::DurableRestoreTarget,std::move(req)});return;}
     gitdock::v1::Request r;auto *p=r.mutable_backup_restore_precheck();*p->mutable_backup()=q;p->set_tree_id(q.tree_id());
     p->set_expected_manifest_digest(v.manifest_digest());p->set_target_parent(utf8(parent));p->set_target_leaf(utf8(leaf));p->set_branch_name(utf8(branch));p->set_explicitly_selected(true);
     queue({Kind::BackupRestorePrecheck,std::move(r)});
@@ -7959,8 +8265,14 @@ void MainWindow::showCommitBlame(const gitdock::v1::CommitBlame &blame){
         queue({Kind::CommitFileContext,std::move(r)});
     }
 }
-void MainWindow::setStatus(const QString &text) {++sparseIndexStatusEpoch_;status_->setText(text);}
+void MainWindow::setStatus(const QString &text) {++recoveryConflictStatusEpoch_;++ftpMirrorStatusEpoch_;++commitSshStatusEpoch_;++mergeDirectionStatusEpoch_;++monitorFallbackStatusEpoch_;++sparseIndexStatusEpoch_;++reuseReviewStatusEpoch_;++commandAliasStatusEpoch_;++backupInspectionStatusEpoch_;status_->setText(text);}
 void MainWindow::updateControls() {
+    refreshRecoveryConflictReadControls();
+    if(auto *backup=findChild<QPushButton*>("backupInspectButton")){
+        const bool replace=backupInspectionReplaceable();
+        backup->setText(replace?tr("重新选择备份（旧核验失效）"):tr("本地备份核验（只读）"));
+        backup->setEnabled(!backupInspectionChooserOpen_&&hasRepo_&&!pending_&&(!active_||replace));
+    }
     if(gitHelpWorkbench_)gitHelpWorkbench_->sync();
     const auto *selectedItem=branches_?branches_->currentItem():nullptr;
     const bool selectedVerified=hasRepo_&&selectedItem&&branchSelection_.has_selection()&&branchSelection_.source_unchanged()&&branchSelection_.selection().tree_id()==repo_.tree_id()&&branchSelection_.selection().expected_head_oid()==repo_.head_oid()&&qs(branchSelection_.selection().selected_ref())==selectedItem->data(Qt::UserRole+1).toString()&&qs(branchSelection_.selection().expected_tip_oid())==selectedItem->data(Qt::UserRole).toString();
@@ -8697,6 +9009,7 @@ void MainWindow::presentPatchRange(const gitdock::v1::PatchRangeComparison &resu
 
 #include "CherryReview.inc"
 
+#include "MergeDirection.inc"
 #include "MergePolicy.inc"
 #include "MergeStrategy.inc"
 #include "BranchProtection.inc"
@@ -8841,10 +9154,117 @@ bool MainWindow::legacyLineDiagnosticSelectionCurrent(const LegacyLineDiagnostic
     const auto now=currentLegacyLineDiagnosticSelection();
     return old.page&&old.page.data()==now.page.data()&&old.epoch==now.epoch&&old.commit==now.commit&&old.path==now.path;
 }
+MainWindow::LegacyStageDiagnosticSelection MainWindow::currentLegacyStageDiagnosticSelection()const{
+    LegacyStageDiagnosticSelection selection;selection.page=pages_->currentWidget();selection.epoch=legacyStageDiagnosticEpoch_;
+    if(!hasRepo_||repo_.bare()||selection.page.data()!=workspacePage_||stagedList_.tree_id()!=repo_.tree_id()||
+       stagedList_.head_oid()!=repo_.head_oid()||stagedList_.snapshot_id().size()!=64||
+       stagedList_.snapshot_id().find_first_not_of("0123456789abcdef")!=std::string::npos||
+       stagedList_.snapshot_id().find_first_not_of('0')==std::string::npos)return selection;
+    const auto rows=stagedFiles_->selectionModel()->selectedRows(0);const int row=stagedFiles_->currentRow();
+    if(rows.size()!=1||rows.front().row()!=row||row<0||row>=stagedList_.files_size()||stagedFiles_->isRowHidden(row)||!stagedFiles_->item(row,0))return selection;
+    const auto path=stagedFiles_->item(row,0)->data(Qt::UserRole).toByteArray();const auto key=path.toStdString();
+    if(path.isEmpty()||path.size()>4096||path.contains('\0')||stagedList_.files(row).path_key()!=key||
+       std::count_if(stagedList_.files().begin(),stagedList_.files().end(),[&](const auto &file){return file.path_key()==key;})!=1)return selection;
+    selection.path=path;selection.repository=repo_.repo_id();selection.tree=repo_.tree_id();selection.head=repo_.head_oid();selection.snapshot=stagedList_.snapshot_id();
+    return selection;
+}
+bool MainWindow::legacyStageDiagnosticSelectionCurrent(const LegacyStageDiagnosticSelection &old)const{
+    const auto now=currentLegacyStageDiagnosticSelection();
+    return old.page&&old.page.data()==now.page.data()&&!old.path.isEmpty()&&old.epoch==now.epoch&&old.path==now.path&&old.repository==now.repository&&old.tree==now.tree&&old.head==now.head&&old.snapshot==now.snapshot;
+}
+void MainWindow::refreshLegacyStageDiagnosticSelection(const LegacyStageDiagnosticSelection &old){
+    if(active_||pending_||!core_.ready()||!legacyStageDiagnosticSelectionCurrent(old))return;
+    // No previous block coordinates, selection model or draft survives
+    // this explicit fresh read. It cannot submit an index write.
+    clearPreview();clearStaged();++legacyStageDiagnosticEpoch_;
+    auto intent=old;intent.epoch=legacyStageDiagnosticEpoch_;
+    stagedBanner_->setText(tr("旧差异块坐标已丢弃；正在重新读取所选暂存文件的索引快照…"));
+    gitdock::v1::Request r;r.mutable_staged()->set_tree_id(old.tree);
+    Job job{Kind::Staged,std::move(r)};job.legacyStageDiagnosticSelection=std::move(intent);queue(std::move(job));
+}
+void MainWindow::completeLegacyStageDiagnosticRefresh(const Job &job){
+    if(!job.legacyStageDiagnosticSelection)return;const auto &old=*job.legacyStageDiagnosticSelection;
+    if(!hasRepo_||repo_.bare()||!core_.ready()||active_||pending_||
+       job.request.request_id()!=id_||job.request.generation()!=generation_||!job.request.has_staged()||job.request.staged().tree_id()!=old.tree||
+       !old.page||pages_->currentWidget()!=workspacePage_||old.page.data()!=workspacePage_||old.epoch!=legacyStageDiagnosticEpoch_||
+       repo_.repo_id()!=old.repository||repo_.tree_id()!=old.tree||repo_.head_oid()!=old.head||
+       stagedList_.tree_id()!=old.tree||stagedList_.head_oid()!=old.head||stagedList_.snapshot_id().size()!=64||
+       stagedList_.snapshot_id().find_first_not_of("0123456789abcdef")!=std::string::npos||
+       stagedList_.snapshot_id().find_first_not_of('0')==std::string::npos)return;
+    const auto key=old.path.toStdString();int row=-1,count=0;
+    for(int i=0;i<stagedList_.files_size();++i)if(stagedList_.files(i).path_key()==key){row=i;++count;}
+    if(count!=1||row<0||row>=stagedFiles_->rowCount()||stagedFiles_->isRowHidden(row)||!stagedFiles_->item(row,0)||
+       stagedFiles_->item(row,0)->data(Qt::UserRole).toByteArray()!=old.path){
+        stagedFiles_->clearSelection();stagedFiles_->setCurrentCell(-1,-1);
+        stagedBanner_->setText(tr("已丢弃旧差异块坐标。原文件不在当前可见的暂存差异中；请重新选择，不会打开其他文件。"));
+        setStatus(stagedBanner_->text());return;
+    }
+    const auto fresh=stagedList_.snapshot_id();const bool changed=fresh!=old.snapshot;
+    stagedFiles_->selectRow(row);
+    const auto selected=currentLegacyStageDiagnosticSelection();
+    if(active_||pending_||generation_!=job.request.generation()||selected.page.data()!=old.page.data()||
+       selected.path!=old.path||selected.repository!=old.repository||selected.tree!=old.tree||
+       selected.head!=old.head||selected.snapshot!=fresh)return;
+    openStagedPreview();
+    if(pages_->currentWidget()==previewPage_&&previewStaged_&&previewStagedSnapshot_==fresh&&previewPath_==old.path){
+        previewVersions_->setText(previewVersions_->text()+"\n"+(changed?tr("暂存快照已变化；旧差异块坐标已丢弃，当前基于重新读取的快照。"):
+            tr("已重新读取暂存快照；未复用旧差异块坐标。")));
+    }
+}
+bool MainWindow::scriptInitDiagnosticCurrent(const Job &origin,bool requireGeneration) const{
+    const auto &scope=origin.scriptInitDiagnosticPresentation;
+    if(origin.kind!=Kind::ComponentDiagnostic||!origin.request.has_component_diagnostic()||origin.request.component_diagnostic().screen()!=201||
+       !origin.request.component_diagnostic().message_template().empty()||!scope||!scope->page||scope->page.data()!=pages_->currentWidget()||
+       scope->navigation!=scriptInitDiagnosticNavigation_||scope->repositoryPresent!=hasRepo_||!handshaken_||!core_.ready()||pending_||
+       origin.request.component_diagnostic().tree_id()!=scope->tree||(requireGeneration&&origin.request.generation()!=generation_))return false;
+    if(!hasRepo_)return scope->repository.empty()&&scope->tree.empty()&&scope->head.empty()&&scope->root.empty()&&scope->common.empty();
+    return scope->repository==repo_.repo_id()&&scope->tree==repo_.tree_id()&&scope->head==repo_.head_oid()&&
+        scope->root==repo_.root()&&scope->common==repo_.common_dir();
+}
+std::optional<TaskAudit::Record> MainWindow::scriptInitDiagnosticRecord(const Job &origin){
+    if(!hasRepo_||active_||!scriptInitDiagnosticCurrent(origin))return {};
+    auto &audit=core_.taskAudit();if(!audit.fetchScopeMatches(origin.request.component_diagnostic().tree_id()))return {};
+    int matches=0;std::optional<TaskAudit::Record> result;
+    for(const auto &record:audit.records())if(record.repository==audit.currentRepository()&&record.tree==audit.currentTree()&&
+        record.request==origin.request.request_id()&&record.generation==origin.request.generation()&&record.action==gitdock::v1::Request::kComponentDiagnostic){
+        ++matches;if(!record.id.isEmpty()&&record.state==TaskAudit::Completed&&record.error==0&&record.finished>=record.started)result=record;
+    }
+    return matches==1?result:std::nullopt;
+}
+MainWindow::MonitorFallbackScope MainWindow::currentMonitorFallbackScope() const{
+    MonitorFallbackScope scope;scope.page=pages_->currentWidget();scope.navigation=monitorFallbackNavigation_;
+    if(hasRepo_){scope.repository=repo_.repo_id();scope.tree=repo_.tree_id();scope.head=repo_.head_oid();scope.root=repo_.root();scope.common=repo_.common_dir();scope.stagedSnapshot=stagedList_.snapshot_id();}
+    return scope;
+}
+bool MainWindow::monitorFallbackViewOwns(const Job &job) const{
+    const auto &s=job.monitorFallbackScope;
+    if(!s||!s->page||s->page.data()!=pages_->currentWidget()||s->navigation!=monitorFallbackNavigation_||
+       !hasRepo_||!handshaken_||!core_.ready()||pending_||s->repository!=repo_.repo_id()||s->tree!=repo_.tree_id()||
+       s->head!=repo_.head_oid()||s->root!=repo_.root()||s->common!=repo_.common_dir())return false;
+    return (job.kind==Kind::ComponentDiagnostic&&job.request.has_component_diagnostic()&&job.request.component_diagnostic().screen()==192&&
+            job.request.component_diagnostic().tree_id()==s->tree&&job.request.component_diagnostic().message_template().empty())||
+           (job.kind==Kind::Staged&&s->page.data()==workspacePage_&&job.request.has_staged()&&job.request.staged().tree_id()==s->tree)||
+           (job.kind==Kind::Tracked&&s->page.data()==worktreePage_&&job.request.has_tracked()&&job.request.tracked().tree_id()==s->tree&&
+            s->stagedSnapshot.size()==64&&s->stagedSnapshot==stagedList_.snapshot_id()&&stagedList_.tree_id()==s->tree&&stagedList_.head_oid()==s->head&&
+            job.request.tracked().staged_snapshot_id()==s->stagedSnapshot&&!job.request.tracked().include_untracked()&&!job.request.tracked().use_repository_ignores());
+}
+bool MainWindow::monitorFallbackStatusOwns(const Job &job) const{
+    return job.monitorFallbackScope&&job.monitorFallbackScope->statusEpoch==monitorFallbackStatusEpoch_&&
+        (status_->text()==tr("正在查询…")||status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…"));
+}
+bool MainWindow::monitorFallbackCancelAckMayUpdateStatus(const gitdock::v1::Response &r) const{
+    return active_&&active_->monitorFallbackScope&&cancelSent_&&r.has_cancel()&&r.cancel().accepted()&&r.cancel().target_request_id()==active_->request.request_id()&&
+        r.request_id()==id_&&r.generation()==generation_&&r.request_id()==active_->monitorFallbackScope->cancelId&&r.generation()==active_->monitorFallbackScope->cancelGeneration&&r.generation()==active_->request.generation()+1&&
+        monitorFallbackViewOwns(*active_)&&monitorFallbackStatusOwns(*active_)&&status_->text()==tr("取消已请求，等待核心确认…");
+}
 void MainWindow::chooseInternalComponent(){
     if(active_)return;
     if(!handshaken_){setStatus(tr("Git 能力尚未检测，请等待核心握手。"));return;}
-    const auto tree=hasRepo_?repo_.tree_id():std::string();auto *page=pages_->currentWidget();const auto generation=generation_;const auto legacySelection=currentLegacyLineDiagnosticSelection();
+    const auto tree=hasRepo_?repo_.tree_id():std::string();auto *page=pages_->currentWidget();const auto generation=generation_;const auto legacySelection=currentLegacyLineDiagnosticSelection();const auto stageSelection=currentLegacyStageDiagnosticSelection();
+    const auto monitorSelection=currentMonitorFallbackScope();
+    ScriptInitDiagnosticPresentation scriptSelection;scriptSelection.page=page;scriptSelection.navigation=scriptInitDiagnosticNavigation_;scriptSelection.repositoryPresent=hasRepo_;
+    if(hasRepo_){scriptSelection.repository=repo_.repo_id();scriptSelection.tree=tree;scriptSelection.head=repo_.head_oid();scriptSelection.root=repo_.root();scriptSelection.common=repo_.common_dir();}
+
     QDialog dlg(this);dlg.setWindowTitle(tr("兼容与内部组件"));dlg.resize(660,560);auto *l=column(&dlg);
     l->addWidget(label(tr("仅查看受支持名称、调用关系与已有观察。不启动内部助手、读取凭据、运行脚本、清理或远程写入。")));
     auto *list=new QListWidget;list->setObjectName("internalComponentList");l->addWidget(list);
@@ -8868,11 +9288,21 @@ void MainWindow::chooseInternalComponent(){
         if(!legacyLineDiagnosticSelectionCurrent(legacySelection)){setStatus(tr("旧版行追溯的选择已变化；请重新选择。"));return;}
         job.legacyLineDiagnosticSelection=legacySelection;
     }
+    if(job.request.component_diagnostic().screen()==191&&!stageSelection.path.isEmpty()){
+        if(!legacyStageDiagnosticSelectionCurrent(stageSelection)){setStatus(tr("原暂存文件选择已失效；请重新选择。"));return;}
+        job.legacyStageDiagnosticSelection=stageSelection;
+    }
+    if(job.request.component_diagnostic().screen()==192&&hasRepo_){job.monitorFallbackScope=monitorSelection;if(!monitorFallbackViewOwns(job))return;}
+    if(job.request.component_diagnostic().screen()==201){
+        job.scriptInitDiagnosticPresentation=scriptSelection;
+        if(!scriptInitDiagnosticCurrent(job,false)){setStatus(tr("原脚本环境诊断选择已变化；请重新选择。"));return;}
+    }
     componentSourcePage_=page;queue(std::move(job));
 }
 
 void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticResult &v,const Job &origin){
     if(v.screen()<188||v.screen()>201)return;const int i=int(v.screen())-188;
+    if(v.screen()==201&&(active_||!scriptInitDiagnosticCurrent(origin)))return;
     // A legacy in-flight reply does not supply a locale workbench receipt.
     // Navigate to the same read-only page, requiring a fresh explicit read.
     if(v.screen()==199&&hasRepo_&&v.context_verified()&&v.tree_id()==repo_.tree_id()&&handshaken_&&core_.ready()&&!active_&&!pending_){
@@ -8881,7 +9311,7 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
         return;
     }
     const bool repo=hasRepo_&&v.context_verified();const auto tree=v.tree_id();auto *page=pages_->currentWidget();const auto generation=generation_;
-    QDialog dlg(this);dlg.setWindowTitle(componentTitles()[i]);if(v.screen()==197){dlg.setObjectName("componentAskpassDiagnostic");dlg.setProperty("componentDiagnosticTree",qs(v.tree_id()));}else if(v.screen()==190){dlg.setObjectName("componentLegacyLineDiagnostic");}dlg.resize(1040,610);auto *layout=column(&dlg);
+    QDialog dlg(this);dlg.setWindowTitle(componentTitles()[i]);if(v.screen()==201)dlg.setObjectName("componentScriptInitDiagnostic");if(v.screen()==197){dlg.setObjectName("componentAskpassDiagnostic");dlg.setProperty("componentDiagnosticTree",qs(v.tree_id()));}else if(v.screen()==190){dlg.setObjectName("componentLegacyLineDiagnostic");}dlg.resize(1040,610);auto *layout=column(&dlg);
     layout->addWidget(label(QStringLiteral("GD-%1  %2  ·  %3").arg(v.screen()).arg(componentTitles()[i],componentNames()[i])));
     auto *panes=new QSplitter(Qt::Horizontal);layout->addWidget(panes,1);
     auto *table=new QTableWidget;table->setObjectName("componentObservations");table->setColumnCount(3);
@@ -8926,14 +9356,18 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
         row(tr("修订"),selectedOid.isEmpty()?tr("无已选修订"):selectedOid,tr("只读"));
         row(tr("意图"),tr("逐行归属不同于历史内容增减搜索"),tr("需要明确选择"));
         actionText=tr("打开逐行追溯");enabled=repo&&!repo_.shallow()&&!selectedOid.isEmpty()&&!path.isEmpty();action=3;break;
-    case 191:
-        if(repo&&page==workspacePage_&&stagedFiles_->currentRow()>=0&&stagedFiles_->item(stagedFiles_->currentRow(),0))path=stagedFiles_->item(stagedFiles_->currentRow(),0)->data(Qt::UserRole).toByteArray();
-        row(tr("暂存文件"),path.isEmpty()?tr("无已选文件"):visiblePath(QString::fromUtf8(path)),tr("须重读差异"));
-        row(tr("索引"),tr("不会因跳转而改变"),tr("只读"));actionText=tr("选择差异块");enabled=repo&&!repo_.bare();action=4;break;
+    case 191:{
+        const bool fixed=origin.legacyStageDiagnosticSelection.has_value();
+        const bool current=fixed&&legacyStageDiagnosticSelectionCurrent(*origin.legacyStageDiagnosticSelection);
+        if(repo&&current)path=origin.legacyStageDiagnosticSelection->path;
+        row(tr("暂存文件"),fixed&&!current?tr("原暂存文件选择已失效"):path.isEmpty()?tr("无已选文件"):visiblePath(QString::fromUtf8(path)),tr("须重读差异"));
+        row(tr("索引"),tr("不会因跳转而改变"),tr("只读"));
+        row(tr("差异块"),tr("始终丢弃旧坐标，重新读取暂存快照；不会替换已选文件。"),tr("重新读取"));
+        actionText=tr("选择差异块");enabled=repo&&!repo_.bare()&&(!fixed||current);action=4;break;}
     case 192:
         row(tr("启用设置"),localSetting(),tr("非有效状态"));row(tr("守护进程"),tr("未启动也未检查现有进程"),tr("未知"));
-        row(tr("常规扫描"),tr("返回工作区可读取已授权索引摘要；未读取实时修改"),tr("不代表无修改"));
-        actionText=tr("查看工作区状态");enabled=repo&&!repo_.bare();action=5;break;
+        row(tr("常规扫描"),tr("不使用监视助手；重新核对索引清单，再明确选择普通文件检查或授权原始字节核对。"),tr("未检查，不代表无修改"));
+        actionText=tr("打开常规扫描（选择文件）");enabled=repo&&!repo_.bare()&&monitorFallbackViewOwns(origin);action=5;break;
     case 193:
         row(tr("主任务"),unknown,tr("未检测"));row(tr("工作单元"),tr("无已采集的失败路径或进度"),tr("未知"));
         row(tr("已打开 HEAD"),repo?qs(repo_.head_oid()):tr("未观察"),tr("上次打开"));actionText=tr("查看当前检出状态（非任务回执）");enabled=repo&&!repo_.bare()&&!repo_.head_oid().empty();action=11;break;
@@ -8979,10 +9413,10 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
         auto *preview=new QTextEdit;preview->setObjectName("componentMessagePreview");preview->setReadOnly(true);preview->setPlainText(qs(v.message_preview()));context->addWidget(preview);
         actionText=tr("查看语言设置");enabled=true;action=7;break;}
     case 201:
-        row(tr("仓库根目录"),repo?visiblePath(qs(repo_.root())):tr("无上下文"),repo?tr("路径已核对"):tr("未检测"));
-        row(tr("公共目录"),repo?visiblePath(qs(repo_.common_dir())):tr("无上下文"),repo?tr("路径已核对"):tr("未检测"));
-        row(tr("脚本执行"),tr("从未启动内部脚本"),tr("禁止"));
-        actionText=tr("返回仓库结构");enabled=repo;action=8;break;
+        row(tr("仓库根目录"),repo?visiblePath(qs(repo_.root())):tr("无上下文"),repo?tr("本次只读观察"):tr("未检测"));
+        row(tr("公共目录"),repo?visiblePath(qs(repo_.common_dir())):tr("无上下文"),repo?tr("本次只读观察"):tr("未检测"));
+        row(tr("脚本执行"),tr("本次仅列出固定目录；没有执行内部脚本或读取环境变量"),tr("未执行"));
+        actionText=tr("返回仓库结构");enabled=repo&&scriptInitDiagnosticCurrent(origin);action=8;break;
     }
     context->addStretch(1);layout->addWidget(label(tr("命令关系仅供说明：%1。诊断不是业务任务，不创建执行记录。").arg(componentNames()[i])));
     auto *buttons=new QDialogButtonBox;auto *go=buttons->addButton(actionText,QDialogButtonBox::AcceptRole);go->setObjectName("componentPrimary");go->setEnabled(enabled);
@@ -9032,7 +9466,29 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
             else if(logs->isEnabled()&&!legacyLog()){logs->setEnabled(false);note->setText(tr("原诊断记录已失效；不会打开其他任务。"));}
         });watch->start();
     }
-    int choice=0;connect(logs,&QPushButton::clicked,&dlg,[&]{if((v.screen()==190&&!legacyLog())||(v.screen()==189&&!integrityDiagnosticLog()))return;choice=2;dlg.accept();});
+    auto stageCurrent=[this,&origin,tree,generation,page]{return origin.legacyStageDiagnosticSelection&&
+        origin.request.request_id()==id_&&origin.request.generation()==generation&&legacyStageDiagnosticSelectionCurrent(*origin.legacyStageDiagnosticSelection)&&
+        hasRepo_&&core_.ready()&&!active_&&!pending_&&generation_==generation&&repo_.tree_id()==tree&&pages_->currentWidget()==page;};
+    if(v.screen()==191&&origin.legacyStageDiagnosticSelection){
+        auto *watch=new QTimer(&dlg);watch->setInterval(100);connect(watch,&QTimer::timeout,&dlg,[stageCurrent,go]{if(!stageCurrent())go->setEnabled(false);});watch->start();
+    }
+    const auto exact201=v.screen()==201?scriptInitDiagnosticRecord(origin):std::nullopt;
+    auto scriptInitLog=[this,&origin,&exact201]()->std::optional<TaskAudit::Record>{
+        if(!exact201)return {};
+        const auto now=scriptInitDiagnosticRecord(origin);const auto &old=*exact201;
+        return now&&now->id==old.id&&now->repository==old.repository&&now->tree==old.tree&&now->request==old.request&&now->generation==old.generation&&now->action==old.action&&
+            now->state==old.state&&now->error==old.error&&now->started==old.started&&now->finished==old.finished?now:std::nullopt;
+    };
+    if(v.screen()==201){
+        logs->setEnabled(scriptInitLog().has_value());
+        auto *note=label(logs->isEnabled()?tr("仅查看本次真实只读目录诊断；返回仓库结构需另行选择，不会自动运行。"):tr("没有当前可核验的本次诊断记录；不会打开其他任务。"));
+        note->setObjectName("componentScriptInitLogStatus");layout->addWidget(note);
+        auto *watch=new QTimer(&dlg);watch->setInterval(100);connect(watch,&QTimer::timeout,&dlg,[this,&origin,scriptInitLog,go,logs,note]{
+            if(active_||!scriptInitDiagnosticCurrent(origin)){go->setEnabled(false);logs->setEnabled(false);note->setText(tr("原诊断选择已失效；请重新选择。"));}
+            else if(logs->isEnabled()&&!scriptInitLog()){logs->setEnabled(false);note->setText(tr("原诊断记录不可核验；不会打开其他任务。"));}
+        });watch->start();
+    }
+    int choice=0;connect(logs,&QPushButton::clicked,&dlg,[&]{if((v.screen()==190&&!legacyLog())||(v.screen()==189&&!integrityDiagnosticLog())||(v.screen()==201&&!scriptInitLog()))return;choice=2;dlg.accept();});
     connect(go,&QPushButton::clicked,&dlg,[&]{choice=1;dlg.accept();});
     if(v.screen()==190){
         auto *search=buttons->addButton(tr("返回历史筛选"),QDialogButtonBox::ActionRole);search->setEnabled(repo);
@@ -9042,8 +9498,11 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
     auto *close=buttons->addButton(tr("关闭"),QDialogButtonBox::RejectRole);close->setObjectName("componentDiagnosticClose");connect(close,&QPushButton::clicked,&dlg,&QDialog::reject);close->setDefault(true);close->setFocus();layout->addWidget(buttons);
     if(dlg.exec()!=QDialog::Accepted||active_||generation_!=generation||tree!=(hasRepo_?repo_.tree_id():std::string())||pages_->currentWidget()!=page)return;
     if(v.screen()==190&&!legacyCurrent())return;
+    if(v.screen()==191&&choice==1&&origin.legacyStageDiagnosticSelection&&!stageCurrent())return;
+    if(v.screen()==201&&!scriptInitDiagnosticCurrent(origin))return;
     if(choice==2&&v.screen()==190){const auto selected=legacyLog();if(selected)core_.taskAudit().showDialog(this,{}, {},&*selected,[legacyLog]{return legacyLog().has_value();});return;}
     if(choice==2&&v.screen()==189){const auto selected=integrityDiagnosticLog();if(selected)core_.taskAudit().showDialog(this,{}, {},&*selected,[integrityDiagnosticLog]{return integrityDiagnosticLog().has_value();});return;}
+    if(choice==2&&v.screen()==201){const auto selected=scriptInitLog();if(selected)core_.taskAudit().showDialog(this,{}, {},&*selected,[scriptInitLog]{return scriptInitLog().has_value();});return;}
     if(choice==2&&ledger){ledger->click();return;}
     if(choice==4&&v.screen()==188&&repo){openInitCompatWorkbench();return;}
     if(choice==3&&repo){leavePreview();pages_->setCurrentWidget(historyPage_);search_->setFocus();setStatus(tr("内容增减搜索需在历史筛选中另选条件；未运行作者统计。"));return;}
@@ -9060,11 +9519,11 @@ void MainWindow::showInternalComponent(const gitdock::v1::ComponentDiagnosticRes
         gitdock::v1::Request r;auto *q=r.mutable_commit_line_scope();q->set_tree_id(tree);q->set_oid(utf8(selectedOid));q->set_path_key(path.toStdString());
         Job job{Kind::CommitLineScope,std::move(r)};job.legacyLineDiagnosticSelection=origin.legacyLineDiagnosticSelection;queue(std::move(job));break;}
     case 4:
-        // Existing staged coordinates are never reused for a write. A fresh
-        // preview query validates the selected snapshot; stale results fail.
-        if(page==workspacePage_&&!path.isEmpty()&&stagedFiles_->currentRow()>=0&&stagedFiles_->item(stagedFiles_->currentRow(),0)&&stagedFiles_->item(stagedFiles_->currentRow(),0)->data(Qt::UserRole).toByteArray()==path){openStagedPreview();}
+        if(origin.legacyStageDiagnosticSelection){if(stageCurrent())refreshLegacyStageDiagnosticSelection(*origin.legacyStageDiagnosticSelection);}
         else workspaceNav_->click();break;
-    case 5:workspaceNav_->click();setStatus(tr("监视进程状态未知；只读取授权索引摘要，不代表工作树无修改。"));break;
+    case 5:
+        if(!monitorFallbackViewOwns(origin)||origin.request.request_id()!=id_||origin.request.generation()!=generation_)return;
+        leavePreview();pages_->setCurrentWidget(workspacePage_);loadStaged(true);break;
     case 6:
         if(!path.isEmpty()&&componentModules_&&componentModules_->tree_id()==tree&&componentModules_->oid()==repo_.head_oid()&&componentModulePath_==path){
             const auto retained=*componentModules_;showSubmodules(retained,path);

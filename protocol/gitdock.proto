@@ -252,6 +252,7 @@ message Request {
     RemoteConfigQuery remote_config = 62;
     ExactRefQuery exact_refs = 51;
     SignatureMetadataQuery signature_metadata = 52;
+    CommitSshVerifyQuery commit_ssh_verify = 719;
     TagSignatureReviewQuery tag_signature_review = 706;
     ContributorQuery contributors = 43;
     VersionQuery version_description = 44;
@@ -490,6 +491,17 @@ message SignatureMetadataQuery { string tree_id = 1; string oid = 2; }
 message SignatureMetadata {
   string tree_id = 1; string oid = 2; string object_type = 3; string target_oid = 4;
   string format_hint = 5; bool present = 6; bool object_hash_verified = 7; bool envelope_complete = 8; string verification_state = 9; bool helper_executed = 10; string target_type = 11;
+}
+// GD080-A bounded selected public-key verification; no ambient trust or signer identity.
+message CommitSshVerifyQuery {
+  string tree_id = 1; string oid = 2; string selected_public_key = 3;
+  bool explicitly_selected_public_key = 4;
+}
+message CommitSshVerification {
+  string tree_id = 1; string oid = 2; bool object_hash_verified = 3;
+  string selected_key_sha256 = 4; string embedded_key_sha256 = 5;
+  string state = 6; bool provider_attempted = 7; bool verifier_completed = 8;
+  bool global_trust_established = 9;
 }
 // GD081 exact selected safe local tag; light tags have no tag object.
 // Neither target hash verification nor armor metadata is signature validity.
@@ -768,6 +780,7 @@ message Response {
     RemoteConfigOverview remote_config = 63;
     ExactRefResults exact_refs = 52;
     SignatureMetadata signature_metadata = 53;
+    CommitSshVerification commit_ssh_verification = 720;
     TagSignatureReview tag_signature_review = 707;
     ContributorStats contributors = 44;
     VersionDescription version_description = 45;
@@ -968,7 +981,9 @@ message CommitBlame {
   uint32 start_line = 5; uint32 end_line = 6; repeated CommitBlameBlock blocks = 7; repeated CommitSourceLine source_lines = 8; bool ignore_whitespace = 9;
 }
 // Isolated simulation only; result tree ID is ephemeral, never a write permit.
-message MergePreviewQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; }
+// Explicit GD183 current direct local branch observation; no write authority.
+message MergeDirectionBinding { string target_ref = 1; string source_ref = 2; bytes native_observation = 3; }
+message MergePreviewQuery { string tree_id = 1; string left_oid = 2; string right_oid = 3; MergeDirectionBinding direction = 4; }
 enum MergePreviewStatus { MERGE_PREVIEW_UNSPECIFIED = 0; MERGE_PREVIEW_CLEAN = 1; MERGE_PREVIEW_CONFLICT = 2; MERGE_PREVIEW_FAST_FORWARD = 3; MERGE_PREVIEW_ALREADY_CONTAINED = 4; }
 enum MergePreviewChange { MERGE_CHANGE_UNSPECIFIED = 0; MERGE_CHANGE_ADDED = 1; MERGE_CHANGE_MODIFIED = 2; MERGE_CHANGE_DELETED = 3; MERGE_CHANGE_TYPE_CHANGED = 4; MERGE_CHANGE_CONFLICT = 5; }
 message MergePreviewEntry { bytes path_key = 1; string display_path = 2; MergePreviewChange kind = 3; }
@@ -984,7 +999,7 @@ message MergePreview {
   // Clean native simulation only: raw root tree rehash, complete relative
   // path/catalog cross-check. IDs are ephemeral evidence, not write permission.
   bool result_tree_hash_verified = 10; bool relative_changes_verified = 11;
-  repeated MergePreviewFileProof file_proofs = 12;
+  repeated MergePreviewFileProof file_proofs = 12; MergeDirectionBinding direction = 13;
 }
 // Local metadata only. Raw registered directory key is never opened or used
 // as a Git argument by this query; only known complete commit IDs may be opened.
@@ -1142,7 +1157,7 @@ message BisectDraft { string tree_id = 1; string good_oid = 2; string bad_oid = 
 
 message MergeConflictQuery {
   string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
-  bytes path_key = 5; uint32 offset = 6; string expected_base_blob = 7; string expected_left_blob = 8; string expected_right_blob = 9; bool include_reuse = 10; ConflictPreference preference = 11;
+  bytes path_key = 5; uint32 offset = 6; string expected_base_blob = 7; string expected_left_blob = 8; string expected_right_blob = 9; bool include_reuse = 10; ConflictPreference preference = 11; MergeDirectionBinding direction = 12;
 }
 enum ConflictPreference { CONFLICT_PREFERENCE_NONE = 0; CONFLICT_PREFERENCE_TARGET = 1; CONFLICT_PREFERENCE_SOURCE = 2; }
 enum MergeConflictSideState { CONFLICT_SIDE_UNSPECIFIED = 0; CONFLICT_SIDE_MISSING = 1; CONFLICT_SIDE_DIRECTORY = 2; CONFLICT_SIDE_TEXT = 3; CONFLICT_SIDE_METADATA_ONLY = 4; }
@@ -1154,7 +1169,7 @@ message MergeConflictContext {
   string tree_id = 1; string left_oid = 2; string right_oid = 3; string base_oid = 4;
   bytes path_key = 5; string display_path = 6; uint32 offset = 7;
   // Side order is base, target (left), source (right).
-  repeated MergeConflictSide sides = 8; bool has_more = 9;
+  repeated MergeConflictSide sides = 8; bool has_more = 9; MergeDirectionBinding direction = 10;
 }
 message HelloResult { uint32 major = 1; string git_version = 2; bool read_only = 3; }
 message Branch { string name = 1; string oid = 2; }
@@ -1749,6 +1764,11 @@ message BackupInspectQuery {
   string tree_id = 1;
   string archive_path = 2;
   bool explicitly_selected = 3;
+  // Optional GD214-C exact selected physical file and canonical manifest
+  // observation. All must be supplied together; legacy queries remain valid.
+  bytes expected_archive_identity = 4;
+  bytes expected_manifest_digest = 5;
+  bytes expected_archive_parent_identity = 6;
 }
 message BackupInspection {
   string tree_id = 1;
@@ -1883,8 +1903,17 @@ message MaintenanceRepackPreview {
   uint32 required_objects = 8; uint32 missing_required_objects = 9;
 }
 message MaintenancePackRefsRow { string display_name = 1; string oid = 2; bool loose = 3; bool packed = 4; bool symbolic = 5; bool candidate = 6; }
+enum MaintenancePackRefsVerificationState {
+  MAINTENANCE_PACK_REFS_VERIFICATION_UNSPECIFIED = 0;
+  MAINTENANCE_PACK_REFS_VERIFIED = 1;
+  MAINTENANCE_PACK_REFS_OUTPUT_INCOMPLETE = 2;
+}
 message MaintenancePackRefsPreview {
   string tree_id = 1; bool verified = 2; uint32 direct_count = 3; repeated MaintenancePackRefsRow rows = 4;
+  // Actual observed incomplete private output is not a publishable result:
+  // no rows or direct output count, and no execution or cleanup authority.
+  MaintenancePackRefsVerificationState verification_state = 5;
+  uint32 missing_direct_count = 6;
 }
 
 message MaintenanceGcPlan {
@@ -2383,7 +2412,14 @@ message OwnedChangeEdit { StageEdit id = 1; uint32 source_line = 2; string displ
 // credential files, helper execution, external URL launching or write permit.
 message ConnectionSecurityQuery { string tree_id = 1; uint32 kind = 2; uint32 cache_draft_seconds = 3; string hook_name = 4; bool explicitly_read_hook = 5; bool verify_component_cache_scope = 6; }
 message ComponentCacheScope { string config_state = 1; uint32 timeout_seconds = 2; bool timeout_known = 3; }
-message CredentialHelperObservation { string kind = 1; bool scoped = 2; bool plaintext_risk = 3; bool timeout_known = 4; uint32 timeout_seconds = 5; }
+// Exact configured simple helper name in the current Git bundled command
+// inventory only. This is not PATH, effective config, or runtime availability.
+enum CredentialHelperInventoryState {
+  CREDENTIAL_HELPER_INVENTORY_STATE_UNSPECIFIED = 0;
+  CREDENTIAL_HELPER_INVENTORY_STATE_LISTED = 1;
+  CREDENTIAL_HELPER_INVENTORY_STATE_NOT_LISTED = 2;
+}
+message CredentialHelperObservation { string kind = 1; bool scoped = 2; bool plaintext_risk = 3; bool timeout_known = 4; uint32 timeout_seconds = 5; CredentialHelperInventoryState inventory_state = 6; }
 message HookObservation { string name = 1; string state = 2; uint64 bytes = 3; bool executable_known = 4; bool executable = 5; }
 message ConnectionSecurity {
   string tree_id = 1; uint32 kind = 2; uint32 includes = 3; repeated CredentialHelperObservation helpers = 4;
@@ -2579,7 +2615,14 @@ message OwnedUpstreamStatus { string workspace_id = 1; bytes remote_plan_id = 2;
 enum OwnedRemoteExternalKind { OWNED_REMOTE_EXTERNAL_UNSPECIFIED = 0; OWNED_REMOTE_EXTERNAL_AUTHENTICATE = 1; OWNED_REMOTE_EXTERNAL_PROTECTION = 2; OWNED_REMOTE_EXTERNAL_FORCE_UPDATE = 3; }
 message OwnedRemoteExternalCapability { OwnedRemoteExternalKind kind = 1; }
 
-message TransportSecurityQuery { string tree_id = 1; string remote_name = 2; uint32 kind = 3; }
+message TransportSecurityQuery { string tree_id = 1; string remote_name = 2; uint32 kind = 3; bool explicitly_observe_ftp_mirror = 4; uint64 previous_ftp_observation_request_id = 5; }
+enum FtpMirrorFlag { FTP_MIRROR_FLAG_UNKNOWN = 0; FTP_MIRROR_FLAG_ABSENT = 1; FTP_MIRROR_FLAG_ENABLED = 2; FTP_MIRROR_FLAG_DISABLED = 3; }
+// Bounded lexical classes of direct refspec records, not valid/effective rules.
+message FtpRefspecCounts { uint32 total=1; uint32 explicit_mapping=2; uint32 wildcard_mapping=3; uint32 source_only=4; uint32 negative=5; uint32 deletion=6; uint32 matching=7; uint32 other=8; uint32 force_prefixed=9; }
+message FtpMirrorObservation {
+ FtpMirrorFlag direct_mirror=1; uint32 direct_mirror_count=2; FtpRefspecCounts fetch=3; FtpRefspecCounts push=4;
+ bool indirect_unknown=5; bool effective_unknown=6; uint64 observation_request_id=7; bool unique_direct_ftp=8;
+}
 message TransportEndpoint { bool push = 1; string protocol = 2; string host = 3; bool redacted = 4; }
 message TransportSecurity {
  string tree_id = 1; string remote_name = 2; uint32 kind = 3; string component = 4;
@@ -2587,7 +2630,7 @@ message TransportSecurity {
  string global_policy = 8; string protocol_policy = 9; uint32 global_policy_count = 10; uint32 protocol_policy_count = 11;
  string tls_verify = 12; uint32 tls_verify_count = 13; uint32 scoped_tls_count = 14;
  bool catalog_observed = 15; bool component_listed = 16; bool policy_blocked = 17;
- bool session_verified = 18; bool write_allowed = 19;
+ bool session_verified = 18; bool write_allowed = 19; FtpMirrorObservation ftp_mirror = 20;
 }
 // Generated unborn ignore editor. No ordinary repository changes.
 enum IgnoreEditorTarget { IGNORE_EDITOR_TARGET_UNSPECIFIED = 0; IGNORE_EDITOR_TARGET_SHARED = 1; IGNORE_EDITOR_TARGET_LOCAL = 2; }
@@ -3040,7 +3083,9 @@ message OrdinaryIgnoreCreateResult { OrdinaryIgnoreCreateConfirm query=1; string
 enum BinaryConflictChoice { BINARY_CONFLICT_OBSERVE=0; BINARY_CONFLICT_STAGE2=2; BINARY_CONFLICT_STAGE3=3; BINARY_CONFLICT_DELETE=4; }
 message BinaryConflictQuery { string tree_id=1; string snapshot_id=2; bytes path_key=3; BinaryConflictChoice choice=4; bool explicit_review=5; bytes expected_binding=6; }
 message BinaryConflictSide { uint32 stage=1; uint32 mode=2; string oid=3; uint64 byte_length=4; bytes sha256=5; string status=6; }
-message BinaryConflictPreview { BinaryConflictQuery query=1; bytes binding=2; string sequence=3; string head_oid=4; repeated BinaryConflictSide sides=5; uint32 before_conflicts=6; uint32 after_conflicts=7; bool candidate_verified=8; string candidate_oid=9; uint32 candidate_mode=10; bytes candidate_sha256=11; bool deletion=12; bool other_paths_unchanged=13; bool source_index_head_rechecked=14; bool execution_allowed=15; string display_path=16; }
+message BinaryConflictPreview { BinaryConflictQuery query=1; bytes binding=2; string sequence=3; string head_oid=4; repeated BinaryConflictSide sides=5; uint32 before_conflicts=6; uint32 after_conflicts=7; bool candidate_verified=8; string candidate_oid=9; uint32 candidate_mode=10; bytes candidate_sha256=11; bool deletion=12; bool other_paths_unchanged=13; bool source_index_head_rechecked=14; bool execution_allowed=15; string display_path=16; RebaseConflictDirection rebase_direction=17; }
+// GD182-B: presentation-only exact same-path stage-to-commit observation.
+message RebaseConflictDirection { string base_head_oid=1; string replay_oid=2; string onto_oid=3; string replay_parent_oid=4; }
 
 // GD204 exact explicitly selected live text and immutable conflict stages.
 enum TextConflictChoice { TEXT_CONFLICT_OBSERVE=0; TEXT_CONFLICT_STAGE2=2; TEXT_CONFLICT_STAGE3=3; TEXT_CONFLICT_MANUAL=4; }

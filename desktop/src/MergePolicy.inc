@@ -1,4 +1,39 @@
+bool MainWindow::reuseReviewJob(const Job &job){
+    return job.kind==Kind::ThreeWayFile&&job.request.has_three_way_file()&&job.request.three_way_file().include_reuse();
+}
+bool MainWindow::reuseReviewViewOwns(const Job &job) const{
+    if(!reuseReviewJob(job)||!job.reuseReviewPresentation||!hasRepo_||!handshaken_||!core_.ready()||pending_||pages_->currentWidget()!=historyPage_)return false;
+    const auto &scope=*job.reuseReviewPresentation;
+    return scope.navigation==reuseReviewNavigation_&&scope.selectedHistory==detailOid_&&scope.repository==repo_.repo_id()&&scope.tree==repo_.tree_id()&&
+        scope.head==repo_.head_oid()&&scope.root==repo_.root()&&scope.tree==job.request.three_way_file().tree_id()&&scope.query==job.request.three_way_file().SerializeAsString();
+}
+bool MainWindow::reuseReviewStatusOwns(const Job &job) const{
+    return job.reuseReviewPresentation&&job.reuseReviewPresentation->statusEpoch==reuseReviewStatusEpoch_&&
+        (status_->text()==tr("正在查询…")||status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…"));
+}
+bool MainWindow::reuseReviewCancelAckMayUpdateStatus(const gitdock::v1::Response &r) const{
+    return active_&&reuseReviewJob(*active_)&&active_->reuseReviewPresentation&&cancelSent_&&!pending_&&r.has_cancel()&&r.cancel().accepted()&&
+        r.request_id()==id_&&r.request_id()==active_->reuseReviewPresentation->cancelId&&
+        r.generation()==generation_&&r.generation()==active_->reuseReviewPresentation->cancelGeneration&&r.generation()==active_->request.generation()+1&&
+        r.cancel().target_request_id()==active_->request.request_id()&&reuseReviewViewOwns(*active_)&&reuseReviewStatusOwns(*active_);
+}
+void MainWindow::completeReuseReview(const Job &job,const gitdock::v1::Response &r,bool current){
+    const auto &query=job.request.three_way_file();
+    const bool bound=r.request_id()==job.request.request_id()&&r.generation()==job.request.generation();
+    // Capture/validation of the old native frame remains part of its task
+    // audit. A retired view never applies its candidate or generic failure.
+    if(!current||!bound||!reuseReviewViewOwns(job)||!reuseReviewStatusOwns(job)){
+        const bool exactTerminal=(r.has_failure()&&r.failure().code()>=gitdock::v1::INVALID_REQUEST&&r.failure().code()<=gitdock::v1::UNSUPPORTED&&!r.failure().message().empty())||
+            (r.has_three_way_file()&&r.three_way_file().has_query()&&r.three_way_file().query().SerializeAsString()==query.SerializeAsString());
+        if(!active_&&!pending_&&reuseReviewStatusOwns(job))setStatus(bound&&exactTerminal?tr("原冲突复用只读查询已退出；当前选择未应用旧候选。"):tr("原冲突复用查询响应未核验；未应用候选。"));
+        return;
+    }
+    if(r.has_failure()){setStatus(qs(r.failure().message()));return;}
+    if(!r.has_three_way_file()){offline(tr("当前冲突复用响应不一致；未应用候选。"));return;}
+    showThreeWayFile(query,r.three_way_file());
+}
 void MainWindow::showThreeWayFile(const gitdock::v1::MergeConflictQuery &q,const gitdock::v1::ThreeWayFileResult &r){
+    if(q.has_direction()&&!mergeDirectionCurrent(q.direction(),q.left_oid(),q.right_oid())){retireMergeDirection();return;}
     if(!r.has_query()||r.query().SerializeAsString()!=q.SerializeAsString()||q.tree_id()!=repo_.tree_id()||
         r.base_blob()!=q.expected_base_blob()||r.left_blob()!=q.expected_left_blob()||r.right_blob()!=q.expected_right_blob()||
         r.conflicts()>127||r.original_conflicts()>127||
@@ -6,12 +41,14 @@ void MainWindow::showThreeWayFile(const gitdock::v1::MergeConflictQuery &q,const
     for(int i=0;i<r.lines_size();++i)if(r.lines(i).line()!=static_cast<uint32_t>(i+1)){offline(tr("三方结果行号不一致"));return;}
     if(r.has_reuse()!=q.include_reuse()){offline(tr("冲突复用响应与请求不一致"));return;}
     if(pages_->currentWidget()!=historyPage_)return;
-    const auto gen=generation_;QDialog d(this);d.resize(1100,650);d.setWindowTitle(tr("三方文件合并结果（只读）"));auto *l=column(&d);
+    const auto gen=generation_;const auto reviewNavigation=reuseReviewNavigation_;const auto reviewHistory=detailOid_;
+    QDialog d(this);d.resize(1100,650);d.setWindowTitle(tr("三方文件合并结果（只读）"));auto *l=column(&d);
     l->addWidget(label(tr("共同祖先：%1\n目标：%2\n来源：%3\n%4；仅生成临时文本，三个源文件和索引未改写。").arg(qs(q.base_oid()),qs(q.left_oid()),qs(q.right_oid()),r.conflicts()?tr("发现 %1 个冲突片段").arg(r.conflicts()):tr("文件内容模拟无冲突"))));
     if(q.preference()!=gitdock::v1::CONFLICT_PREFERENCE_NONE)l->addWidget(label(tr("原始三方模拟有 %1 个冲突；本结果仅对冲突片段偏向 %2，同时保留可无冲突合入部分，不是整个树策略或真实冲突已解决。").arg(r.original_conflicts()).arg(q.preference()==gitdock::v1::CONFLICT_PREFERENCE_TARGET?tr("目标左侧"):tr("来源右侧"))));
     QStringList values;for(const auto &line:r.lines())values<<qs(line.text());if(r.truncated())values<<tr("[仅显示前400行，剩余内容未展示]");
     auto *text=new QTextEdit(&d);text->setReadOnly(true);text->setPlainText(values.join('\n'));l->addWidget(text,1);
     if(r.has_reuse()){
+        auto *path=label(tr("所选冲突路径：%1").arg(visiblePath(QString::fromUtf8(QByteArray::fromStdString(q.path_key())))));path->setObjectName("reuseReviewSelectedPath");path->setTextFormat(Qt::PlainText);path->setWordWrap(true);l->addWidget(path);
         const auto &v=r.reuse();const bool matched=v.status()=="matched";const auto len=repo_.object_format()=="sha256"?64u:40u;
         const bool known=v.status()=="matched"||v.status()=="metadata_only"||v.status()=="not_found"||v.status()=="ambiguous"||v.status()=="no_conflict";
         if(!known||((matched||v.status()=="metadata_only")?(v.cache_id().size()!=len||v.cache_id().find_first_not_of("0123456789abcdef")!=std::string::npos):!v.cache_id().empty())||(!matched&&(v.lines_size()||v.total_lines()||v.truncated()))){offline(tr("历史复用候选不一致"));return;}
@@ -22,8 +59,12 @@ void MainWindow::showThreeWayFile(const gitdock::v1::MergeConflictQuery &q,const
             if(v.truncated())historical<<tr("[仅显示前400行]");auto *candidate=new QTextEdit(&d);candidate->setReadOnly(true);candidate->setPlainText(historical.join('\n'));l->addWidget(candidate,1);
         }else l->addWidget(label(v.status()=="ambiguous"?tr("存在多个完全匹配的复用记录，需要人工选择；未建议应用。"):v.status()=="metadata_only"?tr("匹配记录不可显示文本；不自动应用。"):v.status()=="no_conflict"?tr("当前文件模拟无冲突，不需要复用。"):tr("未发现精确匹配的默认历史冲突记录；请手动处理。")));
     }
+    if(q.has_direction()){auto *direction=label(tr("当前目标引用：%1\n所选来源引用：%2").arg(qs(q.direction().target_ref()),qs(q.direction().source_ref())));direction->setObjectName("mergeBoundDirection");direction->setTextFormat(Qt::PlainText);l->addWidget(direction);guardMergeDirectionModal(d,q.direction(),q.left_oid(),q.right_oid());}
+    if(q.include_reuse())setStatus(tr("已读取所选冲突复用候选；未应用候选或标记已解决。"));
     auto *b=new QDialogButtonBox(QDialogButtonBox::Close,&d);auto *back=b->addButton(tr("返回三方源文件"),QDialogButtonBox::ActionRole);connect(back,&QPushButton::clicked,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);l->addWidget(b);
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||gen!=generation_||q.tree_id()!=repo_.tree_id()||pages_->currentWidget()!=historyPage_)return;
+    if(q.has_direction()&&!mergeDirectionCurrent(q.direction(),q.left_oid(),q.right_oid())){retireMergeDirection();return;}
+    if(q.include_reuse()&&(reviewNavigation!=reuseReviewNavigation_||reviewHistory!=detailOid_||pending_))return;
     gitdock::v1::Request request;*request.mutable_merge_conflict()=q;request.mutable_merge_conflict()->clear_expected_base_blob();request.mutable_merge_conflict()->clear_expected_left_blob();request.mutable_merge_conflict()->clear_expected_right_blob();request.mutable_merge_conflict()->set_include_reuse(false);request.mutable_merge_conflict()->set_preference(gitdock::v1::CONFLICT_PREFERENCE_NONE);queue({Kind::MergeConflict,std::move(request)});
 }
 void MainWindow::showMergeMessageFailure(const QString &message,const std::optional<QString> &candidate){

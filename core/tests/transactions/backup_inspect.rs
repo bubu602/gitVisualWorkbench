@@ -27,13 +27,37 @@ fn exported_backup_readonly_inspection_and_independent_restore(){
         let mut client=Client::new();
         assert!(matches!(client.call(Action::Hello(pb::Hello{major:1,git_executable:exe().to_str().unwrap().into()})),Reply::Hello(h) if h.read_only));
         let Reply::Repository(repo)=client.call(Action::Open(pb::Open{directory:f.source.canonicalize().unwrap().to_str().unwrap().into(),trusted:true}))else{panic!("fixture open")};
-        let q=pb::BackupInspectQuery{tree_id:repo.tree_id.clone(),archive_path:path.to_str().unwrap().into(),explicitly_selected:true};
+        let q=pb::BackupInspectQuery{tree_id:repo.tree_id.clone(),archive_path:path.to_str().unwrap().into(),explicitly_selected:true,..Default::default()};
         let mut denied=q.clone();denied.explicitly_selected=false;
         assert!(matches!(client.call(Action::BackupInspect(denied)),Reply::Failure(_)));
         let Reply::BackupInspect(check)=client.call(Action::BackupInspect(q.clone()))else{panic!("archive check")};
         assert_eq!(check.manifest_digest,report.manifest_digest);
         assert_eq!(check.object_format,format);assert_eq!(check.index_count,original.index.len() as u32);assert_eq!(check.worktree_count,original.files.len() as u32);
         assert!(check.history_bundle_present&&!check.independent_restore_proven&&!check.source_match_proven);
+        #[cfg(unix)]{
+            use std::os::unix::fs::MetadataExt;
+            let identity=|path:&Path|{let m=fs::metadata(path).unwrap();format!("{}:{}:{}:{}:{}:{}:{}:{}:",m.dev(),m.ino(),m.len(),m.mode(),m.mtime() as u64,m.mtime_nsec() as u64,m.ctime() as u64,m.ctime_nsec() as u64).into_bytes()};
+            let chain=|path:&Path|{let mut dirs:Vec<_>=path.parent().unwrap().ancestors().collect();dirs.reverse();dirs.iter().map(|d|{let m=fs::metadata(d).unwrap();format!("{}:{}:{}:",m.dev(),m.ino(),m.mode())}).collect::<String>().into_bytes()};
+            let original_archive=fs::read(&path).unwrap();
+            let mut bound=q.clone();bound.expected_archive_identity=identity(&path);bound.expected_archive_parent_identity=chain(&path);bound.expected_manifest_digest=check.manifest_digest.clone();
+            assert!(matches!(client.call(Action::BackupInspect(bound.clone())),Reply::BackupInspect(v) if v==check));
+            let mut wrong=bound.clone();wrong.expected_archive_identity[0]^=1;
+            assert!(matches!(client.call(Action::BackupInspect(wrong)),Reply::Failure(f) if f.code==pb::ErrorCode::StaleContext as i32));
+            let mut wrong=bound.clone();wrong.expected_archive_parent_identity[0]^=1;
+            assert!(matches!(client.call(Action::BackupInspect(wrong)),Reply::Failure(f) if f.code==pb::ErrorCode::StaleContext as i32));
+            let mut wrong=bound.clone();wrong.expected_manifest_digest[0]^=1;
+            assert!(matches!(client.call(Action::BackupInspect(wrong)),Reply::Failure(f) if f.code==pb::ErrorCode::StaleContext as i32));
+            let mut partial=bound.clone();partial.expected_manifest_digest.clear();
+            assert!(matches!(client.call(Action::BackupInspect(partial)),Reply::Failure(f) if f.code==pb::ErrorCode::InvalidRequest as i32));
+            // Same exact bytes at another physical file are not the original
+            // selection; an independently selected fresh identity can read it.
+            let copied=f.vault.join("same-selected-bytes.gda");fs::write(&copied,&original_archive).unwrap();
+            let mut fresh=bound.clone();fresh.archive_path=copied.canonicalize().unwrap().to_str().unwrap().into();
+            assert!(matches!(client.call(Action::BackupInspect(fresh.clone())),Reply::Failure(f) if f.code==pb::ErrorCode::StaleContext as i32));
+            fresh.expected_archive_identity=identity(&copied);fresh.expected_archive_parent_identity=chain(&copied);
+            assert!(matches!(client.call(Action::BackupInspect(fresh)),Reply::BackupInspect(v) if v==check));
+            assert_eq!(fs::read(&path).unwrap(),original_archive);assert_eq!(fs::read(&copied).unwrap(),original_archive);
+        }
         let mut p=pb::BackupRestorePrecheckQuery{backup:Some(q.clone()),expected_manifest_digest:check.manifest_digest,
             target_parent:f.vault.canonicalize().unwrap().to_str().unwrap().into(),target_leaf:"destination".into(),branch_name:"restore/review".into(),
             explicitly_selected:true,tree_id:repo.tree_id.clone()};

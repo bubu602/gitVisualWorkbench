@@ -1,4 +1,29 @@
 cmake_minimum_required(VERSION 3.21)
+if(DEFINED EXCLUDE_GD203 OR DEFINED GD203_FORMAT)
+    message(FATAL_ERROR "Invalid mixed GD203 selector")
+endif()
+if(DEFINED EXCLUDE_GD173 OR DEFINED GD173_FORMAT)
+    message(FATAL_ERROR "Conflicting GD173 selector")
+endif()
+if(DEFINED GD080_FORMAT OR DEFINED EXCLUDE_GD080)
+    message(FATAL_ERROR "Conflicting GD080 selector")
+endif()
+if(DEFINED EXCLUDE_GD183 OR DEFINED GD183_FORMAT)
+    message(FATAL_ERROR "Invalid mixed GD183 selector")
+endif()
+# A dedicated GD182 selection or ordinary exclusion cannot be mixed into this wrapper.
+if(DEFINED GD182_FORMAT OR DEFINED EXCLUDE_GD182)
+    message(FATAL_ERROR "Conflicting GD182 selector")
+endif()
+if(DEFINED EXCLUDE_GD214 OR DEFINED GD214_FORMAT)
+    message(FATAL_ERROR "Invalid mixed GD214 selector")
+endif()
+if(DEFINED GD128_FORMAT)
+    message(FATAL_ERROR "Conflicting GD128 selector")
+endif()
+if(DEFINED EXCLUDE_GD192 OR DEFINED GD192_FORMAT)
+    message(FATAL_ERROR "Conflicting GD192 selector")
+endif()
 # Fixed dedicated exact selected browser diagnostic passive lifecycle data row.
 # Old ordinary cohorts are preserved by separately excluding only this new slot.
 if(NOT DEFINED TEST_EXECUTABLE OR NOT DEFINED TEST_LOG OR
@@ -8,7 +33,11 @@ if(NOT DEFINED TEST_EXECUTABLE OR NOT DEFINED TEST_LOG OR
    DEFINED REQUIRE_PREFIX_DISCOVERY OR DEFINED REQUIRE_RETAINED_DISCOVERY OR
    DEFINED EXCLUDE_GD058 OR DEFINED EXCLUDE_GD155 OR DEFINED EXCLUDE_GD055 OR
    DEFINED EXCLUDE_GD081 OR
-   DEFINED EXCLUDE_GD223)
+   DEFINED EXCLUDE_GD223 OR
+   DEFINED EXCLUDE_GD124 OR DEFINED EXCLUDE_GD179 OR DEFINED EXCLUDE_GD226 OR
+   DEFINED EXCLUDE_GD078 OR DEFINED EXCLUDE_GD164 OR DEFINED EXCLUDE_GD202 OR
+   DEFINED EXCLUDE_GD016 OR DEFINED EXCLUDE_GD191 OR DEFINED EXCLUDE_GD201 OR
+   DEFINED EXCLUDE_GD128)
     message(FATAL_ERROR "Invalid GD168 dedicated invocation")
 endif()
 set(selected browserDiagnosticActualPassiveAuditAndRetiredView)

@@ -303,17 +303,49 @@ if(BUILD_TESTING)
     # GD223 is likewise Linux-only, but has six independently pinned
     # first-commit handoff scenario rows, never an unpinned CTest.
     set(workspace_flow_gd223_exclusion)
+    # GD226 Linux-only selected-target dual-format fixture is separately pinned.
+    set(workspace_flow_gd226_exclusion)
+    # GD164-B is likewise Linux-only, with actual build-pinned native
+    # inventory and explicit nonplaintext alternative rows.
+    set(workspace_flow_gd164_exclusion)
+    # GD182-B is Linux-only and requires the separate build-pinned native direction fixture.
+    set(workspace_flow_gd182_exclusion)
+    set(workspace_flow_gd173_exclusion)
+    # GD192-B bounded selected raw comparison is Linux-only and build-pinned.
+    set(workspace_flow_gd192_exclusion)
+    # GD080-A selected public-key crypto is Linux-only and build-pinned.
+    set(workspace_flow_gd080_exclusion)
+    # GD214-C actual archive export/selection fixture is Linux-only and build-pinned.
+    set(workspace_flow_gd214_exclusion)
+    # GD203-C selected recovery conflict lifecycle is Linux-only and build-pinned.
+    set(workspace_flow_gd203_exclusion)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(workspace_flow_gd041_exclusion "-DEXCLUDE_GD041=ON")
         set(workspace_flow_gd223_exclusion "-DEXCLUDE_GD223=ON")
+        set(workspace_flow_gd226_exclusion "-DEXCLUDE_GD226=ON")
+        set(workspace_flow_gd164_exclusion "-DEXCLUDE_GD164=ON")
+        set(workspace_flow_gd182_exclusion "-DEXCLUDE_GD182=ON")
+        set(workspace_flow_gd173_exclusion "-DEXCLUDE_GD173=ON")
+        set(workspace_flow_gd192_exclusion "-DEXCLUDE_GD192=ON")
+        set(workspace_flow_gd080_exclusion "-DEXCLUDE_GD080=ON")
+        set(workspace_flow_gd214_exclusion "-DEXCLUDE_GD214=ON")
+        set(workspace_flow_gd203_exclusion "-DEXCLUDE_GD203=ON")
     endif()
     foreach(shard RANGE 0 ${workspace_flow_last_shard})
         add_test(NAME workspace_flow_${shard} COMMAND "${CMAKE_COMMAND}"
             "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
             "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_${shard}.txt"
-            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON" "-DEXCLUDE_GD009=ON" "-DEXCLUDE_GD017=ON" "-DREQUIRE_RETAINED_DISCOVERY=ON" "-DEXCLUDE_GD153=ON" "-DEXCLUDE_GD058=ON" "-DEXCLUDE_GD155=ON" "-DEXCLUDE_GD168=ON" "-DEXCLUDE_GD055=ON" "-DEXCLUDE_GD081=ON"
+            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON" "-DEXCLUDE_GD009=ON" "-DEXCLUDE_GD017=ON" "-DREQUIRE_RETAINED_DISCOVERY=ON" "-DEXCLUDE_GD153=ON" "-DEXCLUDE_GD058=ON" "-DEXCLUDE_GD155=ON" "-DEXCLUDE_GD168=ON" "-DEXCLUDE_GD055=ON" "-DEXCLUDE_GD081=ON" "-DEXCLUDE_GD124=ON" "-DEXCLUDE_GD179=ON" "-DEXCLUDE_GD078=ON" "-DEXCLUDE_GD202=ON" "-DEXCLUDE_GD016=ON" "-DEXCLUDE_GD191=ON" "-DEXCLUDE_GD201=ON" "-DEXCLUDE_GD128=ON" "-DEXCLUDE_GD183=ON"
             ${workspace_flow_gd041_exclusion}
             ${workspace_flow_gd223_exclusion}
+            ${workspace_flow_gd226_exclusion}
+            ${workspace_flow_gd164_exclusion}
+            ${workspace_flow_gd182_exclusion}
+            ${workspace_flow_gd173_exclusion}
+            ${workspace_flow_gd192_exclusion}
+            ${workspace_flow_gd080_exclusion}
+            ${workspace_flow_gd214_exclusion}
+            ${workspace_flow_gd203_exclusion}
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlow.cmake")
         set_tests_properties(workspace_flow_${shard} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
@@ -445,6 +477,95 @@ if(BUILD_TESTING)
             "-DGD081_FORMAT=${format}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd081.cmake")
         set_tests_properties(workspace_flow_gd081_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD124-C is one new selected integrity-object metadata lifecycle slot.
+    # Separate both formats; preserve every previous ordinary ordinal.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd124_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd124_${format}.txt"
+            "-DGD124_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd124.cmake")
+        set_tests_properties(workspace_flow_gd124_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # Actual incoming-intent strategy reselect/cancel/explicit preview row.
+    # Dedicated on all platforms; preserve prior ordinary modulo ordinals.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd179_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd179_${format}.txt"
+            "-DGD179_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd179.cmake")
+        set_tests_properties(workspace_flow_gd179_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD078-C is one new conflict reuse candidate lifecycle slot.
+    # Separate both formats; preserve every previous ordinary ordinal.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd078_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd078_${format}.txt"
+            "-DGD078_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd078.cmake")
+        set_tests_properties(workspace_flow_gd078_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD202-C is one new selected recovery repository lifecycle slot.
+    # Separate both formats; preserve every previous ordinary ordinal.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd202_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd202_${format}.txt"
+            "-DGD202_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd202.cmake")
+        set_tests_properties(workspace_flow_gd202_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD016-A bounded read-only subset is one new saved direct alias preview slot.
+    # Separate both formats; preserve every previous ordinary ordinal.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd016_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd016_${format}.txt"
+            "-DGD016_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd016.cmake")
+        set_tests_properties(workspace_flow_gd016_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # Actual changed staged-file / exact refresh diagnostic fixture.
+    # Dedicated on all platforms; preserve every prior ordinary ordinal.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd191_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd191_${format}.txt"
+            "-DGD191_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd191.cmake")
+        set_tests_properties(workspace_flow_gd191_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD201-C is one new selected script-environment diagnostic lifecycle slot.
+    # Separate both formats; preserve every previous ordinary ordinal.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd201_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd201_${format}.txt"
+            "-DGD201_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd201.cmake")
+        set_tests_properties(workspace_flow_gd201_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD128-C actual incomplete private pack-refs output refusal slot.
+    # Separate both formats; preserve every previous ordinary ordinal.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd128_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd128_${format}.txt"
+            "-DGD128_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd128.cmake")
+        set_tests_properties(workspace_flow_gd128_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD183-B actual current selected merge direction retirement fixture.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd183_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd183_${format}.txt"
+            "-DGD183_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd183.cmake")
+        set_tests_properties(workspace_flow_gd183_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
     set_tests_properties(history_model workspace task_audit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 

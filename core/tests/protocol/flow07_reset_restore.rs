@@ -335,7 +335,7 @@ fn flow07_external_reset_after_archive_and_independent_restore_both_formats() {
         let Reply::Repository(current)=c.open(p,true)else{panic!("fresh target source open")};
         assert_eq!(current.tree_id,repo.tree_id);
         assert_eq!(current.head_oid,target);
-        let inspect=BackupInspectQuery{tree_id:current.tree_id.clone(),archive_path:archive_file.to_str().unwrap().into(),explicitly_selected:true};
+        let inspect=BackupInspectQuery{tree_id:current.tree_id.clone(),archive_path:archive_file.to_str().unwrap().into(),explicitly_selected:true,..Default::default()};
         let Reply::BackupInspect(inspection)=c.call(Action::BackupInspect(inspect.clone()))else{panic!("durable archive inspect")};
         assert_eq!(hex(&inspection.manifest_digest),saved.manifest_digest);
         assert!(inspection.raw_index_present && inspection.history_bundle_present);

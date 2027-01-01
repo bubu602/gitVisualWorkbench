@@ -9,6 +9,8 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPointer>
+#include <QRegularExpression>
+#include <QSet>
 #include <QPlainTextEdit>
 #include <QFileInfo>
 #include <QPushButton>
@@ -17,6 +19,60 @@
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
+
+namespace {
+bool commandAliasLiteral(const QString &literal){
+    if(QStringList{"status","status -s","status --short","log","log --oneline","branch --list","show --stat","diff --stat"}.contains(literal))return true;
+    const auto m=QRegularExpression(QRegularExpression::anchoredPattern(QStringLiteral("log -([1-9][0-9]{0,2})(?: --oneline)?"))).match(literal);
+    return m.hasMatch()&&m.captured(1).toInt()<=100;
+}
+bool commandAliasName(const QString &name){
+    return QRegularExpression(QRegularExpression::anchoredPattern(QStringLiteral("[A-Za-z0-9_-]{1,64}"))).match(name).hasMatch();
+}
+bool commandAliasReceiptValid(const gitdock::v1::AliasConfigOverview &v){
+    if(!v.direct_source_observed()||v.aliases_size()>100)return false;
+    QSet<QString> names;
+    for(const auto &r:v.aliases()){
+        const auto name=QString::fromStdString(r.display_name()),literal=QString::fromStdString(r.safe_literal_preview());
+        const bool hidden=name==QStringLiteral("[名称已隐藏]");
+        if((!hidden&&(!commandAliasName(name)||names.contains(name)))||!r.definitions()||r.empty_count()>r.definitions()||
+           r.shell_like_count()>r.definitions()-r.empty_count()||(r.shell_like_count()&&!r.external_possible())||
+           (!literal.isEmpty()&&(!commandAliasLiteral(literal)||hidden||r.definitions()!=1||r.empty_count()||r.external_possible()||r.cycle_possible())))return false;
+        if(!hidden)names.insert(name);
+    }
+    return true;
+}
+bool commandAliasPreviewEligible(const gitdock::v1::AliasConfigRow &r,const gitdock::v1::AliasConfigOverview &v){
+    return v.include_count()==0&&r.definitions()==1&&!r.empty_count()&&!r.shell_like_count()&&!r.external_possible()&&!r.cycle_possible()&&!r.expansion_unknown()&&
+        commandAliasName(QString::fromStdString(r.display_name()))&&commandAliasLiteral(QString::fromStdString(r.safe_literal_preview()));
+}
+}
+bool MainWindow::commandAliasViewOwns(const Job &job) const{
+    if(job.kind!=Kind::CommandCenterAlias||!job.commandAliasScope||!job.request.has_alias_config()||!hasRepo_||!handshaken_||!core_.ready()||pending_||pages_->currentWidget()!=historyPage_)return false;
+    const auto &scope=*job.commandAliasScope;
+    return scope.navigation==commandAliasNavigation_&&scope.repository==repo_.repo_id()&&scope.tree==repo_.tree_id()&&scope.head==repo_.head_oid()&&scope.root==repo_.root()&&
+        scope.tree==job.request.alias_config().tree_id()&&scope.selectedHistory==detailOid_&&scope.stagedSnapshot==stagedList_.snapshot_id();
+}
+bool MainWindow::commandAliasStatusOwns(const Job &job) const{
+    return job.commandAliasScope&&job.commandAliasScope->statusEpoch==commandAliasStatusEpoch_&&
+        (status_->text()==tr("正在查询…")||status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…"));
+}
+bool MainWindow::commandAliasCancelAckMayUpdateStatus(const gitdock::v1::Response &r) const{
+    return active_&&active_->kind==Kind::CommandCenterAlias&&active_->commandAliasScope&&cancelSent_&&!pending_&&r.has_cancel()&&r.cancel().accepted()&&
+        r.request_id()==id_&&r.request_id()==active_->commandAliasScope->cancelId&&r.generation()==generation_&&r.generation()==active_->commandAliasScope->cancelGeneration&&
+        r.generation()==active_->request.generation()+1&&r.cancel().target_request_id()==active_->request.request_id()&&commandAliasViewOwns(*active_)&&commandAliasStatusOwns(*active_);
+}
+void MainWindow::completeCommandAlias(const Job &job,const gitdock::v1::Response &r,bool current){
+    const bool bound=r.request_id()==job.request.request_id()&&r.generation()==job.request.generation();
+    const bool valid=r.has_alias_config()&&r.alias_config().tree_id()==job.request.alias_config().tree_id()&&commandAliasReceiptValid(r.alias_config());
+    if(!bound||!current||!commandAliasViewOwns(job)||!commandAliasStatusOwns(job)){
+        if(!active_&&!pending_&&commandAliasStatusOwns(job))setStatus(bound&&(valid||r.has_failure())?tr("原命令中心别名观察已退出；未应用旧查询。"):tr("原命令中心别名响应未核验；未添加预览。"));
+        return;
+    }
+    if(!valid){setStatus(tr("本仓库直接别名未核验；未添加字面预览。"));return;}
+    setStatus(tr("本仓库直接别名已观察；未保存或执行别名。"));
+    showCommandCenter(false,job.commandAliasScope->search,r.alias_config());
+}
 
 QVector<MainWindow::CommandCenterEntry> MainWindow::commandCenterEntries() const {
     return {
@@ -71,14 +127,26 @@ QVector<MainWindow::CommandCenterEntry> MainWindow::commandCenterEntries() const
         {"gitrevisions",tr("修订范围指南"),"revision restore 版本 范围",tr("Git 修订名可能歧义；图形入口使用已验证的完整对象 ID。"),nullptr,true},
     };
 }
-void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
+void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic,const std::optional<gitdock::v1::AliasConfigOverview> &aliases) {
     using Entry=CommandCenterEntry;
-    const auto entries=commandCenterEntries();
+    auto entries=commandCenterEntries();int eligibleAliases=0;
+    if(aliases&&commandAliasReceiptValid(*aliases)&&aliases->tree_id()==repo_.tree_id()){
+        for(const auto &r:aliases->aliases())if(commandAliasPreviewEligible(r,*aliases)){
+            const auto name=QString::fromStdString(r.display_name()),literal=QString::fromStdString(r.safe_literal_preview());
+            entries.append(Entry{name,tr("直接本地别名：%1").arg(name),QStringLiteral("GD-016 alias ")+name,
+                tr("查询时观察到的唯一直接字面值；未读取全局配置，不解析有效展开，不保存或执行。"),nullptr,false,true,literal});
+            ++eligibleAliases;
+        }
+    }
     const QPointer<QWidget> source=pages_->currentWidget(), focus=QApplication::focusWidget();
     const auto generation=generation_; const auto tree=repo_.tree_id(); const auto oid=detailOid_;
-    const auto snapshot=stagedList_.snapshot_id();
+    const auto snapshot=stagedList_.snapshot_id();const auto aliasNavigation=commandAliasNavigation_;
+    const auto aliasRepo=repo_.repo_id(),aliasHead=repo_.head_oid(),aliasRoot=repo_.root();
     auto sameSource=[&]{return source && source==pages_->currentWidget() && generation==generation_ && tree==repo_.tree_id() && oid==detailOid_ && snapshot==stagedList_.snapshot_id();};
+    const auto sameAliasSource=[&]{return sameSource()&&source==historyPage_&&hasRepo_&&handshaken_&&core_.ready()&&!active_&&!pending_&&
+        aliasNavigation==commandAliasNavigation_&&aliasRepo==repo_.repo_id()&&aliasHead==repo_.head_oid()&&aliasRoot==repo_.root();};
     auto availability=[&](const Entry &e)->QString{
+        if(e.aliasPreview)return sameAliasSource()?tr("仅字面预览 / 不执行"):tr("来源已变化，请重新读取");
         if(!e.target)return tr("未开放执行");
         if(!sameSource())return tr("来源已变化，请重新打开");
         if(e.target!=environment_ && active_)return tr("查询进行中");
@@ -99,16 +167,19 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
     auto *guides=new QCheckBox(tr("包含指南"));guides->setChecked(true);filters->addWidget(guides);
     auto *installed=new QCheckBox(tr("仅显示已安装手册"));installed->setObjectName("installedHelpOnly");filters->addWidget(installed);
     auto *sourceInfo=new QLabel(handshaken_?tr("Git 已握手：%1。手册安装状态未知，未调用本机查看器。").arg(gitVersion_->text()):tr("尚未检测 Git；提供内置简要帮助。"));
-    sourceInfo->setTextFormat(Qt::PlainText);sourceInfo->setWordWrap(true);filters->addWidget(sourceInfo);filters->addStretch();
+    sourceInfo->setTextFormat(Qt::PlainText);sourceInfo->setWordWrap(true);filters->addWidget(sourceInfo);
+    auto *aliasRead=new QPushButton(tr("读取本仓库已保存的直接别名"));aliasRead->setObjectName("commandAliasRead");aliasRead->setVisible(!helpMode);filters->addWidget(aliasRead);
+    auto *aliasObservation=new QLabel(aliases?tr("本次直接观察 %1 项；普通受限字面预览 %2 项。配置变化后请重新读取，未验证有效展开。").arg(aliases->aliases_size()).arg(eligibleAliases):tr("尚未读取本仓库直接别名。"));aliasObservation->setObjectName("commandAliasObservation");aliasObservation->setTextFormat(Qt::PlainText);aliasObservation->setWordWrap(true);aliasObservation->setVisible(!helpMode);filters->addWidget(aliasObservation);filters->addStretch();
     auto *results=new QVBoxLayout;columns->addLayout(results,4);results->addWidget(new QLabel(tr("已识别业务入口")));
     auto *table=new QTableWidget(0,3);table->setObjectName("commandResults");table->setHorizontalHeaderLabels({tr("主题"),tr("操作"),tr("能力")});table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);results->addWidget(table,1);
     auto *selectedPane=new QVBoxLayout;columns->addLayout(selectedPane,3);auto *selectedTitle=new QLabel(tr("选择业务入口"));selectedTitle->setObjectName("commandSelectedTitle");selectedTitle->setTextFormat(Qt::PlainText);selectedTitle->setWordWrap(true);selectedPane->addWidget(selectedTitle);
     auto *detail=new QLabel;detail->setTextFormat(Qt::PlainText);detail->setWordWrap(true);selectedPane->addWidget(detail);
-    auto *preview=new QLabel;preview->setTextFormat(Qt::PlainText);preview->setWordWrap(true);selectedPane->addWidget(preview);
+    auto *preview=new QLabel;preview->setObjectName("commandAliasLiteralPreview");preview->setTextFormat(Qt::PlainText);preview->setWordWrap(true);selectedPane->addWidget(preview);
     auto *nativeStatus=new QLabel(tr("本机简明用法尚未核对；完整手册与查看器仍未知。"));nativeStatus->setObjectName("nativeHelpStatus");nativeStatus->setTextFormat(Qt::PlainText);nativeStatus->setWordWrap(true);selectedPane->addWidget(nativeStatus);
     auto *nativeUsage=new QPlainTextEdit;nativeUsage->setObjectName("nativeHelpUsage");nativeUsage->setReadOnly(true);nativeUsage->setMinimumHeight(180);nativeUsage->hide();selectedPane->addWidget(nativeUsage,1);selectedPane->addStretch();
     auto *buttons=new QHBoxLayout;layout->addLayout(buttons);
     auto *help=new QPushButton(tr("打开帮助"));auto *nativeHelp=new QPushButton(tr("读取本机简明用法"));nativeHelp->setObjectName("nativeHelpRead");nativeHelp->setToolTip(tr("只读取固定已安装 Git 内建主题的 -h 用法，不使用手册查看器、别名或外部命令。"));auto *params=new QPushButton(tr("结构化入口 / 参数"));auto *go=new QPushButton(tr("打开业务入口"));auto *close=new QPushButton(tr("返回来源"));
+    help->setObjectName("commandHelp");params->setObjectName("commandStructuredParameters");go->setObjectName("commandOpenBusiness");close->setObjectName("commandReturn");
     for(auto *b:{help,nativeHelp,params,go,close}){b->setAutoDefault(false);buttons->addWidget(b);}
     const QStringList nativeTopics={"restore","status","log","diff","switch"};
     CoreClient *probe=nullptr;quint64 epoch=0;QTimer nativeDeadline;nativeDeadline.setSingleShot(true);
@@ -117,12 +188,15 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
     QVector<int> shown;
     auto selected=[&]()->int{const auto row=table->currentRow();return row>=0&&row<shown.size()?shown[row]:-1;};
     auto refresh=[&]{
-        const auto i=selected();help->setEnabled(i>=0);params->setEnabled(i>=0);
+        if(aliases&&!sameAliasSource()){dialog.reject();return;}
+        aliasRead->setEnabled(!helpMode&&sameAliasSource()&&search->text().size()<=128);
+        const auto i=selected();const bool literal=i>=0&&entries[i].aliasPreview;
+        help->setEnabled(i>=0&&!literal);params->setEnabled(i>=0&&!literal);
         if(probe&&!sameSource())invalidateNative();
-        nativeHelp->setEnabled(i>=0&&sameSource()&&handshaken_&&!observedGitPath_.isEmpty()&&nativeTopics.contains(entries[i].topic)&&!probe);
+        nativeHelp->setEnabled(i>=0&&!literal&&sameSource()&&handshaken_&&!observedGitPath_.isEmpty()&&nativeTopics.contains(entries[i].topic)&&!probe);
         go->setEnabled(i>=0&&availability(entries[i]).isEmpty());
         if(i<0){selectedTitle->setText(tr("未选中业务入口"));detail->setText(installed->isChecked()?tr("未验证本机手册安装状态；清除此筛选可阅读内置资料。"):tr("无匹配项。未知命令或自由参数不享受只读保证；不会执行或转终端。"));preview->clear();return;}
-        const auto &e=entries[i];selectedTitle->setText(e.title);detail->setText(e.summary);preview->setText(tr("帮助主题：%1 · 内置资料；原命令名：%2").arg(e.topic,e.guide?e.topic:"git "+e.topic));
+        const auto &e=entries[i];selectedTitle->setText(e.title);detail->setText(e.summary);preview->setText(e.aliasPreview?tr("查得直接字面值：alias.%1 = %2\n仅预览；不执行，不是有效展开或保存结果。").arg(e.topic,e.aliasLiteral):tr("帮助主题：%1 · 内置资料；原命令名：%2").arg(e.topic,e.guide?e.topic:"git "+e.topic));
         for(int r=0;r<shown.size();++r){const auto reason=availability(entries[shown[r]]);const auto value=reason.isEmpty()?tr("可打开"):reason;if(table->item(r,2)->text()!=value)table->item(r,2)->setText(value);}
     };
     auto rebuild=[&]{
@@ -130,14 +204,14 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
         const QSignalBlocker block(table);shown.clear();table->setRowCount(0);
         auto query=search->text().trimmed().toLower();if(query.startsWith("git "))query=query.mid(4).trimmed();
         for(int i=0;i<entries.size();++i){const auto &e=entries[i];if(installed->isChecked()||(!guides->isChecked()&&e.guide)||!QString(e.topic+" "+e.title+" "+e.keywords).contains(query,Qt::CaseInsensitive))continue;
-            int row=table->rowCount();table->insertRow(row);shown.append(i);table->setItem(row,0,new QTableWidgetItem(e.guide?e.topic:"git "+e.topic));table->setItem(row,1,new QTableWidgetItem(e.title));table->setItem(row,2,new QTableWidgetItem);
+            int row=table->rowCount();table->insertRow(row);shown.append(i);table->setItem(row,0,new QTableWidgetItem(e.aliasPreview?"alias."+e.topic:e.guide?e.topic:"git "+e.topic));table->setItem(row,1,new QTableWidgetItem(e.title));table->setItem(row,2,new QTableWidgetItem);
         }
         if(!shown.isEmpty())table->selectRow(0);refresh();
     };
     connect(search,&QLineEdit::textChanged,&dialog,rebuild);connect(guides,&QCheckBox::toggled,&dialog,rebuild);connect(installed,&QCheckBox::toggled,&dialog,rebuild);connect(table,&QTableWidget::itemSelectionChanged,&dialog,[&]{invalidateNative();refresh();});
     connect(&nativeDeadline,&QTimer::timeout,&dialog,[&]{++epoch;retireNative();nativeUsage->hide();nativeStatus->setText(tr("本机简明用法核对超时。可阅读内置简要帮助并复制官方链接；未启动查看器。"));refresh();});
     connect(nativeHelp,&QPushButton::clicked,&dialog,[&]{
-        const auto i=selected();if(!nativeHelp->isEnabled()||i<0||!nativeTopics.contains(entries[i].topic)||!sameSource())return;
+        const auto i=selected();if(!nativeHelp->isEnabled()||i<0||entries[i].aliasPreview||!nativeTopics.contains(entries[i].topic)||!sameSource())return;
         const auto topic=entries[i].topic,keyword=search->text(),exe=observedGitPath_,version=gitVersion_->text();
         if(!QFileInfo(exe).isFile()||QFileInfo(exe).canonicalFilePath()!=exe){invalidateNative();nativeStatus->setText(tr("已可信 Git 路径已变化；请先重新检测版本。"));refresh();return;}
         invalidateNative();const auto requestEpoch=epoch;probe=new CoreClient(&dialog);auto *session=probe;session->setObjectName("nativeHelpProbe");
@@ -196,13 +270,14 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
         });
         nativeDeadline.start(25000);session->start();
     });
-    connect(help,&QPushButton::clicked,&dialog,[&]{const int i=selected();if(i<0)return;const auto &e=entries[i];
+    connect(help,&QPushButton::clicked,&dialog,[&]{const int i=selected();if(i<0||entries[i].aliasPreview)return;const auto &e=entries[i];
         QDialog doc(&dialog);doc.setWindowTitle(tr("内置简要帮助"));auto *v=new QVBoxLayout(&doc);auto *text=new QLabel((e.guide?e.topic:"git "+e.topic)+"\n"+e.summary+"\n"+tr("来源：GitDock 内置简要帮助（未核实本机手册）。"));text->setTextFormat(Qt::PlainText);text->setWordWrap(true);v->addWidget(text);
         const auto url="https://git-scm.com/docs/"+(e.guide?e.topic:"git-"+e.topic);auto *copy=new QPushButton(tr("复制官方文档链接"));v->addWidget(copy);connect(copy,&QPushButton::clicked,&doc,[url]{QApplication::clipboard()->setText(url);});auto *back=new QPushButton(tr("返回检索"));v->addWidget(back);connect(back,&QPushButton::clicked,&doc,&QDialog::accept);doc.resize(510,260);doc.exec();
     });
-    int chosen=-1;
+    int chosen=-1;bool aliasRequested=false;QString aliasSearch;
+    connect(aliasRead,&QPushButton::clicked,&dialog,[&]{if(aliasRead->isEnabled()&&sameAliasSource()){aliasRequested=true;aliasSearch=search->text();dialog.accept();}});
     connect(go,&QPushButton::clicked,&dialog,[&]{int i=selected();if(i>=0&&availability(entries[i]).isEmpty()){chosen=i;dialog.accept();}});
-    connect(params,&QPushButton::clicked,&dialog,[&]{int i=selected();if(i<0)return;const auto &e=entries[i];QDialog structured(&dialog);structured.setWindowTitle(tr("高级参数 · 结构化业务入口"));auto *v=new QVBoxLayout(&structured);
+    connect(params,&QPushButton::clicked,&dialog,[&]{int i=selected();if(i<0||entries[i].aliasPreview)return;const auto &e=entries[i];QDialog structured(&dialog);structured.setWindowTitle(tr("高级参数 · 结构化业务入口"));auto *v=new QVBoxLayout(&structured);
         auto *info=new QLabel(tr("GD-234 · %1\n%2\n参数由对应业务表单校验；此处不解析命令行或执行未知参数。").arg(e.title,e.summary));info->setTextFormat(Qt::PlainText);info->setWordWrap(true);v->addWidget(info);
         auto *fields=new QTableWidget(2,2);fields->setHorizontalHeaderLabels({tr("上下文"),tr("已绑定值")});fields->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);fields->setEditTriggers(QAbstractItemView::NoEditTriggers);fields->setItem(0,0,new QTableWidgetItem(tr("命令主题")));fields->setItem(0,1,new QTableWidgetItem(e.topic));fields->setItem(1,0,new QTableWidgetItem(tr("当前提交")));fields->setItem(1,1,new QTableWidgetItem(oid.isEmpty()?tr("未选"):oid));v->addWidget(fields);
         auto *open=new QPushButton(tr("打开已识别业务入口"));open->setEnabled(availability(e).isEmpty());v->addWidget(open);auto *back=new QPushButton(tr("返回检索"));v->addWidget(back);connect(back,&QPushButton::clicked,&structured,&QDialog::reject);connect(open,&QPushButton::clicked,&structured,[&]{if(availability(e).isEmpty()){chosen=i;structured.accept();}});structured.resize(640,350);if(structured.exec()==QDialog::Accepted)dialog.accept();
@@ -211,6 +286,10 @@ void MainWindow::showCommandCenter(bool helpMode,const QString &initialTopic) {
     QTimer timer;connect(&timer,&QTimer::timeout,&dialog,refresh);timer.start(250);
     search->setText(initialTopic);rebuild();search->setFocus();
     const bool accepted=dialog.exec()==QDialog::Accepted;++epoch;retireNative();
-    if(accepted&&chosen>=0&&availability(entries[chosen]).isEmpty())entries[chosen].target->click();
+    if(accepted&&aliasRequested&&sameAliasSource()&&aliasSearch.size()<=128){
+        CommandAliasScope owner;owner.navigation=aliasNavigation;owner.search=aliasSearch;owner.selectedHistory=oid;owner.repository=aliasRepo;owner.tree=tree;owner.head=aliasHead;owner.root=aliasRoot;owner.stagedSnapshot=snapshot;
+        gitdock::v1::Request request;request.mutable_alias_config()->set_tree_id(tree);
+        Job job{Kind::CommandCenterAlias,std::move(request)};job.commandAliasScope=std::move(owner);queue(std::move(job));
+    }else if(accepted&&chosen>=0&&availability(entries[chosen]).isEmpty()&&!entries[chosen].aliasPreview)entries[chosen].target->click();
     else if(sameSource()&&focus&&focus->isVisible()&&focus->isEnabled())focus->setFocus();
 }

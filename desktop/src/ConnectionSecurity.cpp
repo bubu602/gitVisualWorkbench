@@ -139,6 +139,54 @@ void MainWindow::showConnectionSecurity(const gitdock::v1::ConnectionSecurity &v
         // Only real, redacted, already-observed direct rows are presented, not
         // guesses about available helpers. Selecting a row never enables it.
         const auto selectedRow=[table]{const int row=table->currentRow();return row>=0&&table->selectionModel()->isRowSelected(row,QModelIndex())?row:-1;};
+        if(v.kind()==1){
+            // GD164-B: only a typed, current, exact direct row may offer a
+            // non-plaintext alternative. The inventory is a bounded past
+            // observation, not proof of execution, effective config or PATH.
+            auto *unavailable=text(QString());unavailable->setObjectName("credentialUnavailableHelper");unavailable->hide();l->addWidget(unavailable);
+            auto *compare=new QPushButton(tr("查看其它非明文助手（不切换）"));compare->setObjectName("credentialUnavailableChooseAlternative");compare->setAutoDefault(false);compare->setDefault(false);compare->hide();l->addWidget(compare);
+            auto *comparison=text(QString());comparison->setObjectName("credentialUnavailableAlternativeState");comparison->hide();l->addWidget(comparison);
+            auto *end=new QPushButton(tr("结束替代查看（保持设置）"));end->setObjectName("credentialUnavailableEndAlternative");end->setAutoDefault(false);end->setDefault(false);end->hide();l->addWidget(end);
+            auto origin=std::make_shared<int>(-1);
+            const auto eligible=[&](int row,gitdock::v1::CredentialHelperInventoryState state){
+                if(row<0||row>=v.helpers_size())return false;const auto &h=v.helpers(row);
+                return !h.scoped()&&!h.plaintext_risk()&&h.inventory_state()==state&&
+                    (h.kind()=="cache"||h.kind()=="osxkeychain"||h.kind()=="libsecret"||h.kind()=="wincred");
+            };
+            const auto updateInventory=[&,origin,unavailable,compare,comparison,end,eligible,selectedRow]{
+                if(!currentScope()){
+                    if(*origin>=0||unavailable->isVisible())d.reject();
+                    unavailable->hide();compare->hide();comparison->hide();end->hide();return;
+                }
+                const int row=selectedRow();const bool active=*origin>=0;
+                const int missing=active?*origin:row;
+                if(!eligible(missing,gitdock::v1::CREDENTIAL_HELPER_INVENTORY_STATE_NOT_LISTED)){
+                    unavailable->hide();compare->hide();comparison->hide();end->hide();return;
+                }
+                unavailable->setText(tr("第 %1 行（%2）：本次 Git 内建及随附命令清单未发现所配置的助手。其它 PATH、实际生效和运行能力未知；不会改为明文存储。").arg(missing+1).arg(cs(v.helpers(missing).kind())));
+                unavailable->show();compare->setVisible(!active);comparison->setVisible(active);end->setVisible(active);
+                if(!active)return;
+                if(row!=missing&&eligible(row,gitdock::v1::CREDENTIAL_HELPER_INVENTORY_STATE_LISTED)){
+                    comparison->setText(tr("查看替代第 %1 行（%2）：本次清单已列出。未启动、未切换、未保存；实际可用性仍待独立核验。").arg(row+1).arg(cs(v.helpers(row).kind())));
+                }else{
+                    bool other=false;for(int i=0;i<v.helpers_size();++i)other|=i!=missing&&eligible(i,gitdock::v1::CREDENTIAL_HELPER_INVENTORY_STATE_LISTED);
+                    comparison->setText(other?tr("请选择另一条已列出的直接非明文助手进行查看。不会自动选择，也不提供明文存储作为替代。"):
+                        tr("本次没有已列出的其它直接非明文助手。保持原设置，可另行检查受信系统助手后重新观察；不降级为明文。"));
+                }
+            };
+            connect(table,&QTableWidget::itemSelectionChanged,&d,updateInventory);
+            connect(table,&QTableWidget::currentCellChanged,&d,[updateInventory](int,int,int,int){updateInventory();});
+            connect(compare,&QPushButton::clicked,&d,[&,origin,eligible,selectedRow,updateInventory]{
+                const int row=selectedRow();
+                if(!currentScope()||*origin>=0||!eligible(row,gitdock::v1::CREDENTIAL_HELPER_INVENTORY_STATE_NOT_LISTED))return;
+                *origin=row;updateInventory();table->setFocus();
+            });
+            connect(end,&QPushButton::clicked,&d,[&,origin,updateInventory]{
+                if(!currentScope()){d.reject();return;}*origin=-1;updateInventory();
+            });
+            auto *inventoryGuard=new QTimer(&d);inventoryGuard->setInterval(100);
+            connect(inventoryGuard,&QTimer::timeout,&d,updateInventory);inventoryGuard->start();updateInventory();
+        }
         auto alternateOrigin=std::make_shared<int>(-1);
         auto alternateActive=std::make_shared<bool>(false);
         const auto alternateRow=[&](int row){if(row<0||row>=v.helpers_size())return false;const auto &h=v.helpers(row);
@@ -247,14 +295,24 @@ void MainWindow::openTransportSecurity(){
     kind->addItems({tr("GD-169 旧式 HTTP 获取"),tr("GD-170 旧式 HTTP 推送"),tr("GD-171 HTTP 远程助手"),tr("GD-172 HTTPS 远程助手"),tr("GD-173 FTP 兼容助手"),tr("GD-174 FTPS 兼容助手"),tr("GD-175 外部传输程序"),tr("GD-176 文件描述符传输")});l->addWidget(kind);
     l->addWidget(text(tr("明确选择直接远端名称（不是地址）")));auto *remote=new QLineEdit("origin");remote->setMaxLength(64);remote->setObjectName("transportRemoteName");l->addWidget(remote);
     auto *b=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *go=b->addButton(tr("只读检测"),QDialogButtonBox::AcceptRole);l->addWidget(b);
+    auto *mirror=b->addButton(tr("检查镜像设置（直接只读）"),QDialogButtonBox::ActionRole);mirror->setObjectName("transportFtpMirrorReview");mirror->hide();
+#ifdef Q_OS_LINUX
+    mirror->setEnabled(true);
+#else
+    mirror->setEnabled(false);mirror->setToolTip(tr("当前平台尚未核验所需物理配置身份，不执行镜像观察。"));
+#endif
+    bool directMirror=false;const auto navigation=ftpMirrorNavigation_;
+    connect(kind,qOverload<int>(&QComboBox::currentIndexChanged),&d,[mirror](int index){mirror->setVisible(index==4);});
+    connect(mirror,&QPushButton::clicked,&d,[&]{if(kind->currentIndex()==4&&mirror->isEnabled()){directMirror=true;d.accept();}});
     connect(b,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(b,&QDialogButtonBox::rejected,&d,&QDialog::reject);
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=tree||pages_->currentWidget()!=historyPage_)return;
     const auto name=remote->text();
     if(!directRemoteName(name)){setStatus(tr("输入有效的直接远端名称。"));return;}
+    if(directMirror){if(kind->currentIndex()==4&&ftpMirrorNavigation_==navigation)submitFtpMirrorReview(name.toStdString());return;}
     gitdock::v1::Request req;auto *q=req.mutable_transport_security();q->set_tree_id(tree);q->set_remote_name(name.toStdString());q->set_kind(kind->currentIndex()+1);queue({Kind::TransportSecurity,std::move(req)});
 }
 void MainWindow::showTransportSecurity(const gitdock::v1::TransportSecurity &v){
-    if(v.kind()<1||v.kind()>8||v.write_allowed()||v.session_verified()||!directRemoteName(cs(v.remote_name())))return;
+    if(v.kind()<1||v.kind()>8||v.write_allowed()||v.session_verified()||v.has_ftp_mirror()||!directRemoteName(cs(v.remote_name())))return;
     QDialog d(this);d.resize(900,540);const QStringList titles{tr("旧式 HTTP 获取"),tr("旧式 HTTP 推送"),tr("HTTP 远程助手"),tr("HTTPS 远程助手"),tr("FTP 兼容助手"),tr("FTPS 兼容助手"),tr("外部传输程序"),tr("文件描述符传输")};
     d.setWindowTitle(titles.at(v.kind()-1));auto *l=new QVBoxLayout(&d);
     auto *scope=text(tr("远端：%1；组件：%2；来源：本仓库直接配置，不含全局或系统配置。仅展示协议与脱敏主机；地址路径、账号和令牌不显示。").arg(cs(v.remote_name()),cs(v.component())));
@@ -269,11 +327,20 @@ void MainWindow::showTransportSecurity(const gitdock::v1::TransportSecurity &v){
     // No URL, hidden token or helper configuration crosses this route.
     const QStringList actions{tr("打开抓取页（本地复核，不连接）"),tr("检查所选远端地址与配置（脱敏）"),
         tr("核对所选 HTTP 远端配置"),tr("查看所选远端的本地跟踪引用（不连接）"),
-        tr("检查所选镜像设置（本地配置）"),tr("查看所选 FTPS 远端配置"),
+        tr("查看所选远端的一般本地配置"),tr("查看所选 FTPS 远端配置"),
         tr("核对所选远端配置（只读）"),tr("核对所选远端配置（只读）")};
     int destination=-1;
     const auto reviewTab=v.kind()==1||v.kind()==4?1:0;
-    auto *review=new QPushButton(actions.at(v.kind()-1));review->setObjectName("transportReview");l->addWidget(review);
+    auto *review=new QPushButton(actions.at(v.kind()-1));review->setObjectName("transportReview");
+    const auto mirrorNavigation=ftpMirrorNavigation_;
+    if(v.kind()==5){
+        auto *row=new QHBoxLayout;row->addWidget(review);auto *mirror=new QPushButton(tr("检查镜像设置（直接只读）"));mirror->setObjectName("transportFtpMirrorReview");row->addWidget(mirror);l->addLayout(row);
+#ifdef Q_OS_LINUX
+        connect(mirror,&QPushButton::clicked,&d,[&]{destination=6;d.accept();});
+#else
+        mirror->setEnabled(false);mirror->setToolTip(tr("当前平台尚未核验所需物理配置身份。"));
+#endif
+    }else l->addWidget(review);
     connect(review,&QPushButton::clicked,&d,[&]{destination=reviewTab;d.accept();});
     if(v.kind()==1&&v.policy_blocked()){
         auto *draft=new QPushButton(tr("修改所选远端（仅地址草稿，不连接或保存）"));draft->setObjectName("transportRemoteDraft");l->addWidget(draft);
@@ -290,7 +357,117 @@ void MainWindow::showTransportSecurity(const gitdock::v1::TransportSecurity &v){
     const auto gen=generation_;if(d.exec()==QDialog::Accepted&&destination>=0&&hasRepo_&&!active_&&generation_==gen&&repo_.tree_id()==v.tree_id()&&pages_->currentWidget()==historyPage_){
         if(destination==4){openRemoteEndpointDraft(v.remote_name(),v.tree_id());return;}
         if(destination==5&&v.kind()==2){openLegacyHttpPushWorkbench(cs(v.remote_name()));return;}
+        if(destination==6&&v.kind()==5){if(mirrorNavigation==ftpMirrorNavigation_)submitFtpMirrorReview(v.remote_name());return;}
         remoteReviewTab_=destination;
         gitdock::v1::Request req;auto *q=req.mutable_remote_review();q->set_tree_id(v.tree_id());q->set_remote_name(v.remote_name());queue({Kind::RemoteReview,std::move(req)});
     }
+}
+
+void MainWindow::submitFtpMirrorReview(const std::string &remote,quint64 previous){
+#ifdef Q_OS_LINUX
+    if(!hasRepo_||repo_.bare()||active_||pending_||!core_.ready()||!handshaken_||pages_->currentWidget()!=historyPage_||!directRemoteName(cs(remote)))return;
+    gitdock::v1::Request r;auto *q=r.mutable_transport_security();q->set_tree_id(repo_.tree_id());q->set_kind(5);q->set_remote_name(remote);
+    q->set_explicitly_observe_ftp_mirror(true);q->set_previous_ftp_observation_request_id(previous);
+    Job job{Kind::TransportSecurity,std::move(r)};
+    job.ftpMirrorPresentation=FtpMirrorPresentation{historyPage_,ftpMirrorNavigation_,0,0,0,repo_.repo_id(),repo_.tree_id(),repo_.head_oid(),repo_.head_ref(),repo_.root(),repo_.git_dir(),repo_.common_dir(),repo_.object_format()};
+    queue(std::move(job));
+#else
+    Q_UNUSED(remote);Q_UNUSED(previous);
+#endif
+}
+bool MainWindow::ftpMirrorViewOwns(const Job &job,bool requireGeneration)const{
+    const auto &scope=job.ftpMirrorPresentation;
+    if(job.kind!=Kind::TransportSecurity||!job.request.has_transport_security()||!scope||!scope->page||!hasRepo_||repo_.bare()||pending_||!handshaken_||!core_.ready()||
+       pages_->currentWidget()!=historyPage_||scope->page.data()!=historyPage_||scope->navigation!=ftpMirrorNavigation_||
+       (requireGeneration&&(job.request.request_id()!=id_||job.request.generation()!=generation_))||scope->repository!=repo_.repo_id()||scope->tree!=repo_.tree_id()||
+       scope->head!=repo_.head_oid()||scope->headRef!=repo_.head_ref()||scope->root!=repo_.root()||scope->git!=repo_.git_dir()||
+       scope->common!=repo_.common_dir()||scope->format!=repo_.object_format())return false;
+    const auto &q=job.request.transport_security();
+    return q.explicitly_observe_ftp_mirror()&&q.kind()==5&&q.tree_id()==scope->tree&&directRemoteName(cs(q.remote_name()));
+}
+bool MainWindow::ftpMirrorStatusOwns(const Job &job)const{
+    return job.ftpMirrorPresentation&&job.ftpMirrorPresentation->statusEpoch==ftpMirrorStatusEpoch_&&
+        (status_->text()==tr("正在只读核对所选 FTP 镜像设置…")||status_->text()==tr("取消已请求，等待核心确认…")||
+         status_->text()==tr("核心已受理取消；等待查询进程退出…"));
+}
+bool MainWindow::ftpMirrorCancelAckMayUpdateStatus(const gitdock::v1::Response &r)const{
+    return active_&&active_->ftpMirrorPresentation&&cancelSent_&&!pending_&&r.has_cancel()&&r.cancel().accepted()&&
+        r.cancel().target_request_id()==active_->request.request_id()&&r.request_id()==id_&&r.generation()==generation_&&
+        r.request_id()==active_->ftpMirrorPresentation->cancelId&&r.generation()==active_->ftpMirrorPresentation->cancelGeneration&&
+        r.request_id()==active_->request.request_id()+1&&r.generation()==active_->request.generation()+1&&
+        ftpMirrorViewOwns(*active_,false)&&ftpMirrorStatusOwns(*active_)&&status_->text()==tr("取消已请求，等待核心确认…");
+}
+bool MainWindow::ftpMirrorPresentationCurrent(const Job &job)const{
+    return !active_&&ftpMirrorViewOwns(job)&&job.ftpMirrorPresentation&&job.ftpMirrorPresentation->statusEpoch==ftpMirrorStatusEpoch_;
+}
+void MainWindow::completeFtpMirrorReview(const Job &job,const gitdock::v1::Response &response,bool current){
+    using namespace gitdock::v1;
+    const auto &q=job.request.transport_security();
+    const auto &v=response.transport_security();
+    const bool receipt=response.request_id()==job.request.request_id()&&response.generation()==job.request.generation()&&response.has_transport_security()&&
+        v.has_ftp_mirror()&&v.ftp_mirror().observation_request_id()==response.request_id()&&v.tree_id()==q.tree_id()&&v.remote_name()==q.remote_name()&&v.kind()==5;
+    auto retire=[&]{if(receipt&&!active_)retireScopedReadReceipt(response.request_id());};
+    const bool exactFailure=response.request_id()==job.request.request_id()&&response.generation()==job.request.generation()&&response.has_failure()&&
+        response.failure().code()>=INVALID_REQUEST&&response.failure().code()<=UNSUPPORTED&&!response.failure().message().empty();
+    const auto &m=v.ftp_mirror();const auto &fetch=m.fetch();const auto &push=m.push();
+    auto countOK=[](const FtpRefspecCounts &c,bool pushing){
+        return c.total()<=128&&c.explicit_mapping()<=128&&c.wildcard_mapping()<=128&&c.source_only()<=128&&c.negative()<=128&&
+            c.deletion()<=128&&c.matching()<=128&&c.other()<=128&&c.force_prefixed()<=c.total()&&
+            c.total()==c.explicit_mapping()+c.wildcard_mapping()+c.source_only()+c.negative()+c.deletion()+c.matching()+c.other()&&
+            (pushing?c.negative()==0:c.deletion()==0&&c.matching()==0);
+    };
+    bool valid=receipt&&m.has_fetch()&&m.has_push()&&countOK(fetch,false)&&countOK(push,true)&&m.effective_unknown()&&m.direct_mirror_count()<=1024&&
+        !v.write_allowed()&&!v.session_verified()&&!v.catalog_observed()&&!v.component_listed()&&v.component()=="remote-ftp"&&v.endpoints_size()<=64&&
+        (!(v.rewrites()||v.includes())||m.indirect_unknown());
+    unsigned direct=0,ftp=0;
+    for(const auto &e:v.endpoints()){
+        const auto protocol=cs(e.protocol());valid&=e.redacted()&&cs(e.host())==QStringLiteral("[地址已隐藏]")&&
+            QStringList{"unknown","custom-helper","ext","fd","http","https","ftp","ftps","git","ssh","local"}.contains(protocol);
+        if(!e.push()){++direct;if(e.protocol()=="ftp")++ftp;}
+    }
+    valid&=!m.unique_direct_ftp()||(direct==1&&ftp==1);
+    const bool ambiguous=m.indirect_unknown()||!m.unique_direct_ftp()||m.direct_mirror_count()>1;
+    const auto state=m.direct_mirror();
+    valid&=ambiguous?state==FTP_MIRROR_FLAG_UNKNOWN:m.direct_mirror_count()==0?state==FTP_MIRROR_FLAG_ABSENT:
+        state==FTP_MIRROR_FLAG_ENABLED||state==FTP_MIRROR_FLAG_DISABLED||state==FTP_MIRROR_FLAG_UNKNOWN;
+    if(!current||!ftpMirrorPresentationCurrent(job)||!ftpMirrorStatusOwns(job)){
+        // An exact same-scope cancel control may retire its own spinner
+        // after its old terminal drains; do not claim it interrupted Git.
+        // Navigation, status ABA, another request and malformed payloads
+        // never replace a distinct newer status.
+        const auto &scope=job.ftpMirrorPresentation;
+        const bool ownedCancel=scope&&ftpMirrorViewOwns(job,false)&&ftpMirrorStatusOwns(job)&&!active_&&!pending_&&scope->cancelId&&
+            scope->cancelId==id_&&scope->cancelGeneration==generation_&&scope->cancelId==job.request.request_id()+1&&
+            scope->cancelGeneration==job.request.generation()+1&&(valid||exactFailure);
+        if(ownedCancel)setStatus(tr("原镜像核验已结束，旧结果未应用；请重新选择。"));
+        retire();return;
+    }
+    if(exactFailure){setStatus(tr("镜像设置无法核验；原观察已失效，请重新选择。"));return;}
+    if(!valid){retire();setStatus(tr("镜像设置回应与原选范围不一致；未使用旧观察。"));return;}
+    Job presentation=job;setStatus(tr("所选 FTP 镜像直接配置已只读核对；生效值未知。"));
+    presentation.ftpMirrorPresentation->statusEpoch=ftpMirrorStatusEpoch_;
+    QDialog dialog(this);dialog.setObjectName("ftpMirrorReviewDialog");dialog.setWindowTitle(tr("所选 FTP 镜像设置 · 直接配置"));dialog.resize(860,510);
+    auto *layout=new QVBoxLayout(&dialog);
+    auto *scope=text(tr("远端：%1；直接 FTP 来源记录：%2。所有地址（含主机）、认证材料及原始引用规则均隐藏；不连接。")
+        .arg(cs(v.remote_name()),m.unique_direct_ftp()?tr("唯一 FTP 记录"):tr("不唯一或来源未知")));scope->setObjectName("ftpMirrorScope");layout->addWidget(scope);
+    const auto stateText=state==FTP_MIRROR_FLAG_ENABLED?tr("唯一直接 mirror=true"):state==FTP_MIRROR_FLAG_DISABLED?tr("唯一直接 mirror=false"):
+        state==FTP_MIRROR_FLAG_ABSENT?tr("直接 mirror 未设置（不推断默认值）"):tr("镜像状态未知（重复、非规范、来源不唯一或间接配置）");
+    auto *summary=text(tr("%1；直接 mirror 记录 %2；包含/重写/工作树配置影响：%3。实际生效值、权限及服务状态均未知。")
+        .arg(stateText).arg(m.direct_mirror_count()).arg(m.indirect_unknown()?tr("未知"):tr("未见直接指示")));summary->setObjectName("ftpMirrorFlag");layout->addWidget(summary);
+    auto *rows=new QTableWidget(9,3,&dialog);rows->setObjectName("ftpMirrorRefspecCounts");rows->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    rows->setHorizontalHeaderLabels({tr("直接引用规则词法分类（非有效规则）"),tr("fetch"),tr("push")});rows->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);layout->addWidget(rows,1);
+    const QStringList names={tr("全部记录"),tr("明确映射"),tr("通配映射"),tr("单一来源"),tr("负向"),tr("删除形态"),tr("匹配形态"),tr("其他/未识别"),tr("含 + 前缀（非独立合计）")};
+    const QList<quint32> f{fetch.total(),fetch.explicit_mapping(),fetch.wildcard_mapping(),fetch.source_only(),fetch.negative(),fetch.deletion(),fetch.matching(),fetch.other(),fetch.force_prefixed()};
+    const QList<quint32> p{push.total(),push.explicit_mapping(),push.wildcard_mapping(),push.source_only(),push.negative(),push.deletion(),push.matching(),push.other(),push.force_prefixed()};
+    for(int i=0;i<names.size();++i){rows->setItem(i,0,new QTableWidgetItem(names.at(i)));rows->setItem(i,1,new QTableWidgetItem(QString::number(f.at(i))));rows->setItem(i,2,new QTableWidgetItem(QString::number(p.at(i))));}
+    auto *notice=text(tr("只计数直接记录，不推断抓取、推送、删除或强制更新权限；不调用 FTP 助手、传输认证信息或重试。"));
+    layout->addWidget(notice);auto *buttons=new QHBoxLayout;layout->addLayout(buttons);
+    auto *again=new QPushButton(tr("重新核对同一镜像"));again->setObjectName("ftpMirrorRecheck");buttons->addWidget(again);
+    auto *close=new QPushButton(tr("关闭"));close->setObjectName("ftpMirrorClose");buttons->addWidget(close);
+    bool recheck=false;connect(again,&QPushButton::clicked,&dialog,[&]{if(ftpMirrorPresentationCurrent(presentation)){recheck=true;dialog.accept();}else dialog.reject();});
+    connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+    QTimer guard;guard.setInterval(100);connect(&guard,&QTimer::timeout,&dialog,[&]{if(!ftpMirrorPresentationCurrent(presentation))dialog.reject();});guard.start();
+    dialog.exec();guard.stop();
+    if(recheck&&ftpMirrorPresentationCurrent(presentation)){submitFtpMirrorReview(q.remote_name(),m.observation_request_id());return;}
+    retire();
 }

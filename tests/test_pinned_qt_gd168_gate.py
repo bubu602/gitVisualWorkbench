@@ -249,7 +249,11 @@ class Gd168CMakeSynthetic(unittest.TestCase):
         for fmt in u.FORMATS:
             for flag in ("EXCLUDE_GD009","EXCLUDE_GD017","EXCLUDE_GD041","EXCLUDE_GD153",
                          "EXCLUDE_GD058","EXCLUDE_GD155","EXCLUDE_GD168","EXCLUDE_GD055","EXCLUDE_GD081","EXCLUDE_GD223",
-                         "REQUIRE_PREFIX_DISCOVERY","REQUIRE_RETAINED_DISCOVERY"):
+                         "REQUIRE_PREFIX_DISCOVERY","REQUIRE_RETAINED_DISCOVERY",
+                         "EXCLUDE_GD124","EXCLUDE_GD179","EXCLUDE_GD226",
+                         "EXCLUDE_GD078","EXCLUDE_GD164","EXCLUDE_GD202",
+                         "EXCLUDE_GD016","EXCLUDE_GD191","EXCLUDE_GD201",
+                         "EXCLUDE_GD128"):
                 for value in ("ON","OFF"):
                     rc,selected,raw=self.run_wrapper(names,f"-DGD168_FORMAT={fmt}",f"-D{flag}={value}")
                     self.assertNotEqual(rc,0,raw);self.assertIsNone(selected)

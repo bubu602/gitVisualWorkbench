@@ -62,7 +62,7 @@ struct Layout {
     ranges: BTreeMap<[u8; 32], (u64, u64)>,
 }
 
-fn scan(stream: &mut (impl Read + Seek), mut canceled: impl FnMut() -> bool) -> Result<Layout, Error> {
+fn scan(stream: &mut (impl Read + Seek), expected: Option<[u8;32]>, mut canceled: impl FnMut() -> bool) -> Result<Layout, Error> {
     if canceled() { return Err(Error::Canceled); }
     let size = seek(stream, SeekFrom::End(0))?;
     if size > MAX_SIZE { return Err(Error::Limit); }
@@ -81,6 +81,9 @@ fn scan(stream: &mut (impl Read + Seek), mut canceled: impl FnMut() -> bool) -> 
         if canceled() { return Err(Error::Canceled); }
         read_exact(stream, chunk)?;
     }
+    // Bound readers reject even a different valid manifest before decoding
+    // its contents or touching any archive body.
+    if expected.is_some_and(|digest| Sha256::digest(&bytes).as_slice()!=digest.as_slice()) { return Err(Error::Stale); }
     let manifest = Manifest::decode_checked(&bytes)?;
     let (objects, total_bytes) = manifest.objects()?;
     if size != OVERHEAD + length as u64 + total_bytes { return Err(Error::DigestMismatch); }
@@ -111,12 +114,18 @@ fn scan(stream: &mut (impl Read + Seek), mut canceled: impl FnMut() -> bool) -> 
 pub struct Archive<R> {
     stream: R,
     layout: Layout,
+    expected: Option<[u8;32]>,
 }
 
 impl<R: Read + Seek> Archive<R> {
     pub fn open(mut stream: R, canceled: impl FnMut() -> bool) -> Result<Self, Error> {
-        let layout = scan(&mut stream, canceled)?;
-        Ok(Self { stream, layout })
+        let layout = scan(&mut stream, None, canceled)?;
+        Ok(Self { stream, layout, expected: None })
+    }
+
+    pub(crate) fn open_bound(mut stream:R, expected:[u8;32], canceled:impl FnMut()->bool)->Result<Self,Error>{
+        let layout=scan(&mut stream,Some(expected),canceled)?;
+        Ok(Self{stream,layout,expected:Some(expected)})
     }
 
     pub fn manifest(&self) -> &Manifest { &self.layout.manifest }
@@ -126,7 +135,7 @@ impl<R: Read + Seek> Archive<R> {
     /// Re-read the entire original handle after restore and before use.
     /// Even a second, independently valid archive cannot replace this one.
     pub fn verify(&mut self, canceled: impl FnMut() -> bool) -> Result<VerifiedContent, Error> {
-        let current = scan(&mut self.stream, canceled)?;
+        let current = scan(&mut self.stream, self.expected, canceled)?;
         if current.report != self.layout.report || current.manifest != self.layout.manifest {
             return Err(Error::Stale);
         }
@@ -188,6 +197,37 @@ mod tests {
         assert_eq!(report.total_bytes, (BODY.len() + HISTORY.len()) as u64);
         assert_eq!(out.position(), OVERHEAD + m.encode_checked().unwrap().len() as u64 + report.total_bytes);
         out.into_inner()
+    }
+
+    #[test]
+    fn bound_scan_rejects_changed_valid_manifest_before_body_on_open_and_verify(){
+        use std::{cell::{Cell,RefCell},rc::Rc};
+        struct Changing{data:Rc<RefCell<Vec<u8>>>,position:u64,limit:Rc<Cell<u64>>,body:Rc<Cell<bool>>}
+        impl Read for Changing {
+            fn read(&mut self,out:&mut [u8])->io::Result<usize>{
+                if self.position>=self.limit.get()&&!out.is_empty(){self.body.set(true);return Err(io::ErrorKind::PermissionDenied.into());}
+                let data=self.data.borrow();let mut cursor=Cursor::new(data.as_slice());cursor.set_position(self.position);
+                let n=cursor.read(out)?;self.position=cursor.position();Ok(n)
+            }
+        }
+        impl Seek for Changing {
+            fn seek(&mut self,next:SeekFrom)->io::Result<u64>{
+                let data=self.data.borrow();let mut cursor=Cursor::new(data.as_slice());cursor.set_position(self.position);
+                self.position=cursor.seek(next)?;Ok(self.position)
+            }
+        }
+        let original=fixture();let mut other=original.clone();other.plan_key=vec![7;32];
+        let expected:[u8;32]=Sha256::digest(original.encode_checked().unwrap()).into();
+        let wrong=encoded(&other);let prefix=PREFIX+other.encode_checked().unwrap().len() as u64;
+        let state=Rc::new(RefCell::new(wrong.clone()));let limit=Rc::new(Cell::new(prefix));let body=Rc::new(Cell::new(false));
+        let stream=||Changing{data:state.clone(),position:0,limit:limit.clone(),body:body.clone()};
+        assert!(matches!(Archive::open_bound(stream(),expected,||false),Err(Error::Stale)));
+        assert!(!body.get());
+        *state.borrow_mut()=encoded(&original);limit.set(u64::MAX);
+        let mut archive=Archive::open_bound(stream(),expected,||false).unwrap();
+        assert_eq!(archive.verify(||false).unwrap().manifest_digest,expected);
+        *state.borrow_mut()=wrong;limit.set(prefix);
+        assert_eq!(archive.verify(||false),Err(Error::Stale));assert!(!body.get());
     }
 
     #[test]

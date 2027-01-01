@@ -514,18 +514,26 @@ void MainWindow::showMaintenancePackRefsPreview(const gitdock::v1::MaintenancePa
     auto *autoMode=new QCheckBox(tr("自动维护（不可用）"));autoMode->setEnabled(false);l->addWidget(autoMode);
     l->addWidget(label(tr("命令预览：git pack-refs --all --no-prune")));l->addWidget(label(tr("实际 Git 在安全替代名称的独立副本中模拟。原引用名称、对象指向和松散引用不写入或删除。")));l->addStretch();
     auto *right=new QWidget;body->addWidget(right,5);auto *r=column(right,8);r->setSpacing(8);
-    auto *status=label(preview.verified()?tr("模拟映射与保留松散引用验证已通过：%1 项").arg(preview.direct_count()):tr("模拟未完成，不授权执行"));
+    const bool verified=preview.verified()&&preview.verification_state()==gitdock::v1::MAINTENANCE_PACK_REFS_VERIFIED&&preview.missing_direct_count()==0;
+    const bool incomplete=!preview.verified()&&preview.verification_state()==gitdock::v1::MAINTENANCE_PACK_REFS_OUTPUT_INCOMPLETE&&
+        preview.direct_count()==0&&preview.rows_size()==0&&preview.missing_direct_count()>0;
+    auto *status=label(verified?tr("模拟映射与保留松散引用验证已通过：%1 项").arg(preview.direct_count()):
+        incomplete?tr("模拟验证未通过：实际输出不完整（缺失 %1 项）").arg(preview.missing_direct_count()):tr("模拟未完成，不授权执行"));
     status->setObjectName("maintenancePackRefsStatus");r->addWidget(status);
-    auto *rows=new QTableWidget(preview.rows_size(),4);rows->setObjectName("maintenancePackRefsRows");rows->setAccessibleName(tr("模拟引用分布与真实对象标识"));r->addWidget(rows,1);
+    if(!verified){
+        auto *authority=label(tr("未生成可发布输出、执行计划或后续清理授权。原引用不写入、不删除。"));
+        authority->setObjectName("maintenancePackRefsAuthority");r->addWidget(authority);
+    }
+    auto *rows=new QTableWidget(verified?preview.rows_size():0,4);rows->setObjectName("maintenancePackRefsRows");rows->setAccessibleName(tr("模拟引用分布与真实对象标识"));r->addWidget(rows,1);
     rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("引用"),tr("对象标识"),tr("现有存储"),tr("模拟处理")});
-    for(int i=0;i<preview.rows_size();++i){const auto &p=preview.rows(i);
+    for(int i=0;verified&&i<preview.rows_size();++i){const auto &p=preview.rows(i);
         const QString storage=p.symbolic()?tr("符号引用"):p.loose()?(p.packed()?tr("松散 / 已打包"):tr("松散")):tr("已打包");
         const QStringList cols={qs(p.display_name()),qs(p.oid()),storage,p.candidate()?tr("模拟打包并保留"):tr("保留")};
         for(int j=0;j<cols.size();++j)rows->setItem(i,j,new QTableWidgetItem(cols[j]));}
     maintenanceIdentityTable(rows,true);
     auto *tools=new QHBoxLayout;r->addLayout(tools);
-    tools->addWidget(maintenanceIdentityCopy(rows,0,tr("复制完整引用"),"maintenancePackRefsCopyName"));
-    tools->addWidget(maintenanceIdentityCopy(rows,1,tr("复制完整对象标识"),"maintenancePackRefsCopyOid"));
+    tools->addWidget(maintenanceIdentityCopy(rows,0,tr("复制完整引用"),"maintenancePackRefsCopyName",[verified]{return verified;}));
+    tools->addWidget(maintenanceIdentityCopy(rows,1,tr("复制完整对象标识"),"maintenancePackRefsCopyOid",[verified]{return verified;}));
     auto *close=button(tr("关闭模拟结果"));outer->addWidget(close);connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);dialog.exec();
 }
 

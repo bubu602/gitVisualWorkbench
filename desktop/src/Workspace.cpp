@@ -90,7 +90,7 @@ void MainWindow::backFromPreview() {
     loadTrackedFiles(false);
 }
 
-void MainWindow::openTrackedFiles() {
+void MainWindow::openTrackedFiles(bool monitorFallback) {
     if (!hasRepo_ || repo_.bare() || active_ || pages_->currentWidget() != workspacePage_ ||
         stagedList_.tree_id() != repo_.tree_id() || stagedList_.head_oid() != repo_.head_oid() ||
         stagedList_.snapshot_id().size() != 64) return;
@@ -99,7 +99,7 @@ void MainWindow::openTrackedFiles() {
     // Keep an enabled way out during loading. Only redirect focus on
     // completion if the user hasn't already moved to another control.
     worktreeBack_->setFocus();
-    loadTrackedFiles(false);
+    loadTrackedFiles(false,monitorFallback);
 }
 
 void MainWindow::refreshInventory() {
@@ -117,9 +117,11 @@ void MainWindow::refreshInventory() {
     queue({Kind::RefreshInventory, std::move(request)});
 }
 
-void MainWindow::loadTrackedFiles(bool includeUntracked) {
+void MainWindow::loadTrackedFiles(bool includeUntracked,bool monitorFallback) {
     if (pages_->currentWidget() != worktreePage_ || (active_ && !cancelSent_) || !hasRepo_ ||
-        (includeUntracked && !untrackedOpen_->isVisible())) return;
+        (includeUntracked && !untrackedOpen_->isVisible()) ||
+        (monitorFallback&&(active_||pending_||includeUntracked||!handshaken_||!core_.ready()||stagedList_.tree_id()!=repo_.tree_id()||
+                          stagedList_.head_oid()!=repo_.head_oid()||stagedList_.snapshot_id().size()!=64))) return;
     if (includeUntracked) {
         workspaceView_ = worktreePane_->viewState();
         worktreeBack_->setFocus();
@@ -133,7 +135,7 @@ void MainWindow::loadTrackedFiles(bool includeUntracked) {
     q->set_staged_snapshot_id(stagedList_.snapshot_id());
     q->set_include_untracked(includeUntracked);
     q->set_use_repository_ignores(includeUntracked);
-    queue({Kind::Tracked, std::move(r)});
+    Job job{Kind::Tracked,std::move(r)};if(monitorFallback)job.monitorFallbackScope=currentMonitorFallbackScope();queue(std::move(job));
 }
 
 void MainWindow::cancelWorktreeRead(quint64 selectionId) {

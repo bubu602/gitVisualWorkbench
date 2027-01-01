@@ -432,7 +432,7 @@ mod partial_restore_tests{
             let stage=PathBuf::from(result.staging_path);assert_eq!(stage.parent(),Some(parent.as_path()));assert!(!parent.join("new-restored").exists());
             assert_eq!(fs::read(stage.join("changed")).unwrap(),b"fixture changed after independent capture\n");assert_eq!(fs::read(stage.join("untracked")).unwrap(),b"untracked archive bytes\n");
             assert_eq!(fs::read(&arc).unwrap(),archive_bytes);assert_eq!(restore_catalog(dir,&c).unwrap(),before);
-            let restored=g.durable_backup_restore(&ctx,&DurableBackupRestoreQuery{backup:Some(BackupInspectQuery{tree_id:q.tree_id.clone(),archive_path:arc.to_str().unwrap().into(),explicitly_selected:true}),expected_manifest_digest:report.manifest_digest.to_vec()},c.clone()).await.unwrap();
+            let restored=g.durable_backup_restore(&ctx,&DurableBackupRestoreQuery{backup:Some(BackupInspectQuery{tree_id:q.tree_id.clone(),archive_path:arc.to_str().unwrap().into(),explicitly_selected:true,..Default::default()}),expected_manifest_digest:report.manifest_digest.to_vec()},c.clone()).await.unwrap();
             assert!(restored.raw_index_verified&&restored.logical_restore_verified);assert_eq!(restored.head_oid,q.head_oid);assert_eq!(restored.manifest_digest,exported.manifest_digest);
             assert_eq!(fs::read(&arc).unwrap(),archive_bytes);assert_eq!(restore_catalog(dir,&c).unwrap(),before);assert!(stage.is_dir()&&!parent.join("new-restored").exists());
         }

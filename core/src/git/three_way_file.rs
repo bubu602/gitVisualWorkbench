@@ -18,6 +18,8 @@ impl Git{
         }
         if q.expected_base_blob!=sides.sides[0].object_oid||q.expected_left_blob!=sides.sides[1].object_oid||q.expected_right_blob!=sides.sides[2].object_oid{return Err(failure(ErrorCode::StaleContext,"三方文件对象已变化，请重新读取冲突来源"));}
         super::fixed_graph::graph_layout(ctx)?;let cfg=Box::pin(self.draft_config(ctx,&c)).await?;
+        if q.direction.is_some()&&!cfg.files_backend{return Err(unsupported());}
+        super::merge_direction::recheck(ctx,&q.tree_id,&q.left_oid,&q.right_oid,q.direction.as_ref(),&c)?;
         let private=self.private_object_view(ctx,&c).await?;let dir=private.path();
         use std::io::Write;
         let filenames=["base.input","left.input","right.input"];
@@ -70,6 +72,7 @@ impl Git{
         }
         let reuse=if q.include_reuse&&count>0{let canonical=super::reuse_observation::canonical_diff3(&raw)?;let common=ctx.repo.common_dir.clone();let len=ctx.oid_len;let worker=c.clone();Some(tokio::task::spawn_blocking(move||super::reuse_observation::observe_reuse(&common,len,&canonical,&worker)).await.map_err(|_|failed())??)}else if q.include_reuse{Some(crate::pb::ReuseCandidate{status:"no_conflict".into(),..Default::default()})}else{None};
         self.graph_shallow_guard(ctx,&c).await?;self.check_context(ctx,&q.tree_id,&c).await?;cfg.recheck(&c).await?;super::fixed_graph::graph_layout(ctx)?;
+        super::merge_direction::recheck(ctx,&q.tree_id,&q.left_oid,&q.right_oid,q.direction.as_ref(),&c)?;
         Ok(ThreeWayFileResult{query:Some(q.clone()),base_blob:sides.sides[0].object_oid.clone(),left_blob:sides.sides[1].object_oid.clone(),right_blob:sides.sides[2].object_oid.clone(),conflicts:count,total_lines:total,truncated:total>400,lines,reuse,original_conflicts})
     }
 }

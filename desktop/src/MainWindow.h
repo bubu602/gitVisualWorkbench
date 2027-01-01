@@ -11,6 +11,7 @@
 #include <utility>
 #include "CoreClient.h"
 #include "FirstCommitRemoteReview.h"
+#include "BackupSelectedInput.h"
 #include "HistoryModel.h"
 #include "FilePreviewModel.h"
 #include "WorktreePreviewPane.h"
@@ -47,14 +48,25 @@ private:
     friend int runV3PrivateStageEvidenceProbe(QApplication &, MainWindow &, const QString &, const QString &);
 #endif
     enum class Kind { TagManagementCatalog, TagManagementRead, PreviewOldObjectMetadata, PreviewNewObjectMetadata, CommitTreeFileOpenScope, TagSignatureReview, CommitLineScope, OrdinaryReceiverImportPrepare, OrdinaryReceiverImportConfirm, OrdinaryReceiverImportRecheck, OrdinaryLocalPublishPrepare, OrdinaryLocalPublishConfirm, OrdinaryLocalPublishRecheck, SelectedLiveHashPrepare, SelectedLiveHashRead, MigrationTargetReview, OrdinaryManualConflictBackup, OrdinaryManualConflictConfirm, OrdinaryManualConflictReview, OrdinaryManualConflictStatus, UnbornUnstageBackup, UnbornUnstageConfirm, UnbornUnstagePreview, UnbornUnstageReview, UnbornUnstageStatus, OrdinaryAssociationPrepare, OrdinaryAssociationRead, OrdinaryUpstreamPrepare, OrdinaryUpstreamRead, UnbornSharedRuleReview, UnbornStagePreview, UnbornStageReview, UnbornStageBackup, UnbornStageConfirm, UnbornStageStatus, RebaseAbortDraftBackup, RebaseAbortCapture, RebaseAbortReview, SelectedAuthPrepare, SelectedAuthRun, RebaseStagedContinue, OrdinaryRebaseAction, RebaseCompletionCapture, RebaseCompletionReview, ResetReadbackPrepare, ResetReadback, TextConflict, BinaryConflict, BinaryStageExportVerify, BinaryStageExportCopy, BinaryStageExportAfter, OrdinaryConflictIndexReview, OrdinaryConflictIndexBackup, OrdinaryConflictIndexConfirm, OrdinaryConflictIndexStatus, OrdinaryIgnoreCreatePrepare, OrdinaryIgnoreCreateConfirm, OrdinaryTwoLayerPrepare, OrdinaryTwoLayerRead, Flow10StashChoices, Flow10StashPreview, MaintenanceRegistration, OrdinarySameTipSwitchBackup, OrdinaryTagDetachPrepare, OrdinaryTagDetachConfirm, OrdinarySameTipSwitchPrepare, OrdinarySameTipSwitchConfirm, Flow08Review, OrdinaryMoveReview, OrdinaryMoveBackup, OrdinaryMoveRecheck, OrdinaryMoveConflictRead, OrdinaryFileDeleteReview, OrdinaryFileDeleteBackup, OrdinaryFileDeleteRecheck, OrdinaryFileDeleteCancel, OrdinaryDetachedBackup, OrdinaryDetachedPrepare, OrdinaryDetachedConfirm, LinkedStagePreview, LinkedStageGuard, OrdinaryDeleteBackup, OrdinaryDeletePrepare, OrdinaryDeleteConfirm, OrdinaryUnstageLinesPreview, OrdinaryUnstageLinesBuild, OrdinaryUnstageLinesBackup, OrdinaryUnstageLinesConfirm, OrdinaryUnstageLinesStatus, OrdinaryCleanReview, OrdinaryCleanBackup, OrdinaryCleanRecheck, OrdinaryCleanCancel, OrdinaryRenameBackup, OrdinaryRenamePrepare, OrdinaryRenameConfirm, OrdinaryStagePublicationReview, OrdinaryStagePublicationBackup, OrdinaryStagePublicationConfirm, OrdinaryStagePublicationStatus, OrdinaryUnstageReview, OrdinaryUnstageBackup, OrdinaryUnstageConfirm, OrdinaryUnstageStatus, OrdinaryRestoreReview, OrdinaryRestoreBackup, OrdinaryRestoreConfirm, OrdinaryRestoreStatus, OrdinaryBranchPrepare, OrdinaryBranchConfirm, OrdinaryLightweightTagPrepare, OrdinaryLightweightTagConfirm, OrdinaryAnnotatedTagPrepare, OrdinaryAnnotatedTagConfirm, OrdinaryHistoricalBranchPrepare, OrdinaryHistoricalBranchConfirm, OrdinaryNotePrepare, OrdinaryNoteConfirm, ControlledImportPrepare, ControlledImportConfirm, ControlledImportRecheck, OrdinaryTrackingPrepare, OrdinaryTrackingConfirm, OrdinaryTrackingRecheck, OrdinaryUntrackReview, OrdinaryUntrackBackup, OrdinaryUntrackConfirm, OrdinaryUntrackStatus, LiveFetchPublishPrepare, LiveFetchPublishConfirm, LiveFetchPublishRecheck, DurableRestoreTarget, OrdinaryStagePreview, OrdinaryStageBuild, NativeHistorySplit, NativeReplay, LiveFetchPreview, LiveRemotePrepare, LiveRemoteRead, RawWorktreePrepare, RawWorktreeRead, DurableBackupExport, DurableBackupRestore, OrdinaryFileKeys, OrdinaryFilePlan, OrdinaryFileRecheck, OrdinaryStashChoices, PrivateAuth, HistoryEditPreview, ReplayBasePreview, ReplayRangePreview, PrivateClone, AdvancedLog, IgnoreEditorOpen, IgnoreEditorPreview, IgnoreEditorSave, IgnoreEditorAdvance, UndoPreflight, UndoBackup, TransportSecurity, ResetRehearsal, BranchProtection, FileOperationPlan, FileOperationRead, FileOperationBackup, FileOperationExecute, FileOperationCleanRecheck, CommitIgnore, LiveIgnore, LiveIgnoreWorkbench, CollaborationLocal, MissingObjectsWorkbench, LfsCatalogWorkbench, LfsPointerWorkbench, SnapshotExport, WorktreeAddReview, OpenRelatedWorktree, RecoveryLive, RecoveryLabStart, RecoveryLabQuery, RecoveryLabResolve, RecoveryLabBackup, RecoveryLabAction, RecoveryLabOutcome, ComponentDiagnostic, PassiveComponentWorkbench, CheckoutStateWorkbench, MergeStrategy, ConnectionSecurity, MigrationBridge, ArchWorkbench, MigrationQuilt, MigrationCvs, MigrationTool, GitkWorkbenchCapability, GitkWorkbenchFileHistory, MigrationWeb, IndexConflict, Mailmap, IndexObject, PrivateExport, TreeConstruct, CommitConstruct, TreeIndexDiff, ObjectPairDiff, StorageStream, StorageStreamPublish, StorageStreamImport, SelectedStreamTarget, StorageStaticInfo, StorageStaticExport, StorageCapability, DaemonWorkbench, StoragePack, StoragePackPublish, StorageIndex, StorageUnpack, SelectedPackUnpack, PatchExport, PatchInput, MaintenanceTask, EnrollmentPreflight, MaintenanceDiagnosticArchive, MaintenanceIssueDraft, RevisionFormat, RevisionFormatWorkbench, IdentityVariable, IdentityVariablePage, IdentityLocalDraftRead, TextPresentation, UrlWorkbench, ArchiveOrigin, MaintenanceExpiry, RemoteEndpointDraft, ThreeWayFile, MergeMessage, StageCandidate, MaintenanceGcPlan, MaintenanceRedundant, RemoteReview, RefUpdateReview, RefUpdateWorkbench, SymbolicQuery, SymbolicQueryPage, RevisionRange, RevisionRangeWorkbench, RevisionResolve, RevisionResolveWorkbench, MaintenanceRepackPreview, MaintenancePackRefsPreview, MaintenanceIntegrity, IntegrityWorkbench, RefStorage, RefLookup, RefLookupPage, RepositoryStructure, RepositoryStructureCatalogPage, MaintenanceGraph, MaintenanceMidx, ConfigDraft, BackupInspect, BackupRestorePrecheck, WriteOccupancy, MaintenancePrunePacked, CherryReview, ObjectInspect, ObjectPrefix, IndexInspect, MaintenanceConfig, MaintenanceIndex, PackIndexCatalog, PackIndexRead, InitPreflight, MaintenanceSpace, MaintenancePack, FileHash, RefNameCheck, HistoricalChanges, LastModified, Replacements, ReplacementPrivate, CommitNote, ExistingNoteCompare, TrackingDraft, CommitAncestors, PatchRange, PatchIdentity, PatchEquivalence, Hello, Open, Contributors, VersionDescription, ExactRefs, SignatureMetadata, AliasConfig, LocalConfig, RemoteConfig, History, HistorySearch, RefList, BranchSelection, BranchComparison, RebasePlan, RebaseReview, BranchDraft, ResetRisk, TagDraft, SwitchRisk, CommitContentSearch, CommitFileContext, CommitTree, CommitBlame, CherryPickPreview, RevertPreview, MergePreview, WorktreeList, SubmoduleList, FileHistory, MergeConflict, BisectBoundaryReview, BisectDraft, CommitAttributes, LiveAttributes, LiveAttributesPage, ObjectMetadata, LargeFiles, Detail, Index, Staged, CommitReview, AmendDraft, Preview, StagedPreview, UnstageDraft, UnstageRecheck,
-                      RefreshInventory, Tracked, WorktreePreview, WorktreeStatus, ExternalDiffConfig, ScriptLocaleWorkbench, LegacyHttpPushWorkbench, CommitSignatureWorkbench, CvsExportWorkbench, BisectWorkbench, LegacyHttpFetchWorkbench, PatchStableWorkbench, PatchFileCompareWorkbench, HookReviewWorkbench, MailmapWorkbench, StreamTargetWorkbench, HttpsRemoteWorkbench, InitCompatWorkbench, StripspaceWorkbench, RegisteredWorktreeCatalog, RegisteredWorktreeWorkbench, GraphVerifyWorkbench, MidxVerifyWorkbench, WriteOccupancyWorkbench, ArchiveSourceWorkbench, SubmoduleComponentCatalog, SubmoduleComponentWorkbench, TrailerWorkbench, MailParseWorkbench, FtpsRemoteWorkbench, ExtractWorkbench, IndexExportWorkbench, FixedTreeWorkbench, ColumnReviewOwned };
+                      RefreshInventory, Tracked, WorktreePreview, WorktreeStatus, ExternalDiffConfig, ScriptLocaleWorkbench, LegacyHttpPushWorkbench, CommitSignatureWorkbench, CommitSshVerify, CvsExportWorkbench, BisectWorkbench, LegacyHttpFetchWorkbench, PatchStableWorkbench, PatchFileCompareWorkbench, HookReviewWorkbench, MailmapWorkbench, StreamTargetWorkbench, HttpsRemoteWorkbench, InitCompatWorkbench, StripspaceWorkbench, RegisteredWorktreeCatalog, RegisteredWorktreeWorkbench, GraphVerifyWorkbench, MidxVerifyWorkbench, WriteOccupancyWorkbench, ArchiveSourceWorkbench, SubmoduleComponentCatalog, SubmoduleComponentWorkbench, TrailerWorkbench, MailParseWorkbench, FtpsRemoteWorkbench, ExtractWorkbench, IndexExportWorkbench, FixedTreeWorkbench, ColumnReviewOwned, IntegrityObjectRead, CommandCenterAlias };
     enum class MergeDraftMode { Commit, Squash, FastForward };
     struct LegacyLineDiagnosticSelection { QPointer<QWidget> page; QString commit; QByteArray path; quint64 epoch=0; };
+    struct LegacyStageDiagnosticSelection { QPointer<QWidget> page; QByteArray path; std::string repository,tree,head,snapshot; quint64 epoch=0; };
     struct BinaryStageExportScope { gitdock::v1::BinaryConflictPreview observation; unsigned stage=0; quint64 navigation=0; QPointer<QWidget> page; std::optional<gitdock::v1::PrivateExportResult> privateOutput; };
     struct ComponentCacheReturn { gitdock::v1::Repository source; QPointer<QWidget> sourcePage; quint64 request=0,generation=0; unsigned seconds=0; std::string layer; };
     struct MigrationCvsImportSelection { QString target,authors,authorParent; QByteArray targetIdentity,authorParentIdentity,authorIdentity; bool targetEmpty=false; std::string repository,head; std::optional<quint64> presentationEpoch; };
     struct MigrationQuiltSelection { QString directory,series; QByteArray directoryIdentity; QStringList canonicalFiles; QList<QByteArray> identities; QList<quint32> lines; std::string repository,head; };
-    struct Job { Kind kind; gitdock::v1::Request request; bool auditedHookPresence=false; MergeDraftMode mergeDraftMode=MergeDraftMode::Commit; std::optional<gitdock::v1::PreviewObjectScope> externalDiffScope; std::optional<QString> mergeMessageCandidate; bool storageWorkbench=false; bool maintenanceWorkbench=false; bool webWorkbench=false; bool maintenanceReportWorkbench=false; bool replacementWorkbench=false; bool localPreviewWorkbench=false; bool remoteConfigWorkbench=false; bool rewriteWorkbench=false; bool fetchReviewWorkbench=false; bool pullReviewWorkbench=false; bool liveRefsWorkbench=false; QString patchApplySelectedPath,patchApplyCanonical; QByteArray patchApplyFileIdentity; bool cvsWorkbench=false; QString storageArchiveDetail,storageArchiveScope,storageArchiveRevision; bool componentCredentialSettings=false; std::optional<BinaryStageExportScope> binaryStageExport; std::optional<LegacyLineDiagnosticSelection> legacyLineDiagnosticSelection; bool contributorWorkbench=false; bool treeCompareWorkbench=false; bool versionWorkbench=false; quint64 contributorWorkbenchEpoch=0; quint64 treeCompareWorkbenchEpoch=0; quint64 versionWorkbenchEpoch=0; std::optional<quint64> maintenancePruneNavigation; std::optional<ComponentCacheReturn> componentCacheReturn; std::optional<MigrationQuiltSelection> migrationQuiltSelection; std::optional<MigrationCvsImportSelection> migrationCvsImportSelection; std::optional<quint64> browserDiagnosticNavigation; quint64 sparseIndexPresentationEpoch=0,sparseIndexStatusEpoch=0,sparseIndexCancelId=0,sparseIndexCancelGeneration=0; };
+    struct ReuseReviewPresentation { quint64 navigation=0,statusEpoch=0,cancelId=0,cancelGeneration=0; QString selectedHistory; std::string repository,tree,head,root,query; };
+    struct RecoveryReadPresentation { QPointer<QWidget> page; quint64 navigation=0; std::string repository,tree,head; };
+    struct RecoveryConflictPresentation { QPointer<QDialog> dialog; QPointer<QWidget> page; quint64 navigation=0,selection=0,statusEpoch=0,cancelId=0,cancelGeneration=0; std::string repository,tree,head,root,snapshot,path; };
+    struct CommandAliasScope { quint64 navigation=0,statusEpoch=0,cancelId=0,cancelGeneration=0; QString search,selectedHistory; std::string repository,tree,head,root,stagedSnapshot; };
+    struct ScriptInitDiagnosticPresentation { QPointer<QWidget> page; quint64 navigation=0; bool repositoryPresent=false; std::string repository,tree,head,root,common; };
+    struct MonitorFallbackScope { QPointer<QWidget> page; quint64 navigation=0,statusEpoch=0,cancelId=0,cancelGeneration=0; std::string repository,tree,head,root,common,stagedSnapshot; };
+    struct BackupInspectionPresentation { QPointer<QWidget> page; quint64 navigation=0,selection=0,statusEpoch=0,cancelId=0,cancelGeneration=0; std::string repository,tree,head,root,git,common; BackupSelectedInput::Selection file; };
+    struct FtpMirrorPresentation { QPointer<QWidget> page; quint64 navigation=0,statusEpoch=0,cancelId=0,cancelGeneration=0; std::string repository,tree,head,headRef,root,git,common,format; };
+    struct CommitSshScope { quint64 epoch=0,statusEpoch=0,cancelId=0,cancelGeneration=0; std::string repository,tree,head,root,common,oid,keySha256; };
+    struct MergeDirectionPresentation { gitdock::v1::MergeDirectionBinding binding; std::string repository,tree,left,right,root,git,common; quint64 navigation=0; QByteArray physical; };
+    struct Job { Kind kind; gitdock::v1::Request request; bool auditedHookPresence=false; MergeDraftMode mergeDraftMode=MergeDraftMode::Commit; std::optional<gitdock::v1::PreviewObjectScope> externalDiffScope; std::optional<QString> mergeMessageCandidate; bool storageWorkbench=false; bool maintenanceWorkbench=false; bool webWorkbench=false; bool maintenanceReportWorkbench=false; bool replacementWorkbench=false; bool localPreviewWorkbench=false; bool remoteConfigWorkbench=false; bool rewriteWorkbench=false; bool fetchReviewWorkbench=false; bool pullReviewWorkbench=false; bool liveRefsWorkbench=false; QString patchApplySelectedPath,patchApplyCanonical; QByteArray patchApplyFileIdentity; bool cvsWorkbench=false; QString storageArchiveDetail,storageArchiveScope,storageArchiveRevision; bool componentCredentialSettings=false; std::optional<BinaryStageExportScope> binaryStageExport; std::optional<LegacyLineDiagnosticSelection> legacyLineDiagnosticSelection; bool contributorWorkbench=false; bool treeCompareWorkbench=false; bool versionWorkbench=false; quint64 contributorWorkbenchEpoch=0; quint64 treeCompareWorkbenchEpoch=0; quint64 versionWorkbenchEpoch=0; std::optional<quint64> maintenancePruneNavigation; std::optional<ComponentCacheReturn> componentCacheReturn; std::optional<MigrationQuiltSelection> migrationQuiltSelection; std::optional<MigrationCvsImportSelection> migrationCvsImportSelection; std::optional<quint64> browserDiagnosticNavigation; quint64 sparseIndexPresentationEpoch=0,sparseIndexStatusEpoch=0,sparseIndexCancelId=0,sparseIndexCancelGeneration=0; std::optional<ReuseReviewPresentation> reuseReviewPresentation; std::optional<RecoveryReadPresentation> recoveryReadPresentation; std::optional<CommandAliasScope> commandAliasScope; std::optional<LegacyStageDiagnosticSelection> legacyStageDiagnosticSelection; std::optional<ScriptInitDiagnosticPresentation> scriptInitDiagnosticPresentation; std::optional<MonitorFallbackScope> monitorFallbackScope; std::optional<BackupInspectionPresentation> backupInspectionPresentation; std::optional<RecoveryConflictPresentation> recoveryConflictPresentation; std::optional<FtpMirrorPresentation> ftpMirrorPresentation; std::optional<CommitSshScope> commitSshScope; quint64 mergeDirectionStatusEpoch=0; };
     void openRevisionQueryInput(Kind kind);
     bool completeRevisionQueryInput(const Job &,bool canceled,const QString &failure={});
     QDialog *revisionQueryInput_=nullptr;
@@ -75,6 +87,13 @@ private:
     bool componentCacheSourceCurrent(const ComponentCacheReturn &) const;
     void openTransportSecurity();
     void showTransportSecurity(const gitdock::v1::TransportSecurity &);
+    quint64 ftpMirrorNavigation_=0,ftpMirrorStatusEpoch_=0;
+    void submitFtpMirrorReview(const std::string &,quint64 previous=0);
+    bool ftpMirrorViewOwns(const Job &,bool requireGeneration=true)const;
+    bool ftpMirrorStatusOwns(const Job &)const;
+    bool ftpMirrorCancelAckMayUpdateStatus(const gitdock::v1::Response &)const;
+    bool ftpMirrorPresentationCurrent(const Job &)const;
+    void completeFtpMirrorReview(const Job &,const gitdock::v1::Response &,bool current);
     QPushButton *transportSecurity_=nullptr;
     void showConnectionSecurity(const gitdock::v1::ConnectionSecurity &,const std::optional<ComponentCacheReturn> &cacheReturn=std::nullopt);
     bool browserDiagnosticPresentationCurrent(const Job &) const;
@@ -94,9 +113,14 @@ private:
     QPushButton *batchPageNav_=nullptr;
 
     QPushButton *maintenanceConfig_=nullptr,*batchCheck_=nullptr;
-    struct CommandCenterEntry { QString topic,title,keywords,summary; QPushButton *target; bool guide=false; };
+    struct CommandCenterEntry { QString topic,title,keywords,summary; QPushButton *target; bool guide=false,aliasPreview=false; QString aliasLiteral; };
     QVector<CommandCenterEntry> commandCenterEntries() const;
-    void showCommandCenter(bool helpMode=false,const QString &initialTopic={});
+    void showCommandCenter(bool helpMode=false,const QString &initialTopic={},const std::optional<gitdock::v1::AliasConfigOverview> &aliases={});
+    bool commandAliasViewOwns(const Job &) const;
+    bool commandAliasStatusOwns(const Job &) const;
+    bool commandAliasCancelAckMayUpdateStatus(const gitdock::v1::Response &) const;
+    void completeCommandAlias(const Job &,const gitdock::v1::Response &,bool);
+    quint64 commandAliasNavigation_=0,commandAliasStatusEpoch_=0;
     GitHelpWorkbench *gitHelpWorkbench_=nullptr;
     void openGitHelpWorkbench();
     void loadRecents();
@@ -149,17 +173,17 @@ private:
     void showPreviewObjectMetadata(const gitdock::v1::ObjectMetadata &metadata,bool newer);
     bool previewObjectMetadataAvailable(bool newer) const;
 
-    void loadStaged();
+    void loadStaged(bool monitorFallback=false);
     void clearStaged();
     void filterStagedFiles();
     void showStaged(const gitdock::v1::StagedList &list);
     void reviewCommit(bool amend=false);
     void showCommitReview(const gitdock::v1::CommitReview &review,bool amend=false,const QString &amendMessage=QString{});
-    void openTrackedFiles();
+    void openTrackedFiles(bool monitorFallback=false);
     void refreshInventory();
     void openInventoryStaged(const QByteArray &key);
     void backFromPreview();
-    void loadTrackedFiles(bool includeUntracked);
+    void loadTrackedFiles(bool includeUntracked,bool monitorFallback=false);
     void cancelWorktreeRead(quint64 selectionId=0);
     void showTrackedFiles(const gitdock::v1::TrackedList &list, quint64 inventoryId, bool includeUntracked);
     std::optional<gitdock::v1::RawWorktreePrepareQuery> ordinaryStageIntent_;
@@ -546,13 +570,21 @@ private:
     void submitCommitSignatureWorkbench();
     void completeCommitSignatureWorkbench(const Job &,const gitdock::v1::Response &,bool);
     bool commitSignatureCurrent() const;
+    void submitCommitSshVerification();
+    bool commitSshViewOwns(const Job &) const;
+    bool commitSshStatusOwns(const Job &) const;
+    bool commitSshCancelAckMayUpdateStatus(const gitdock::v1::Response &) const;
+    void completeCommitSshVerification(const Job &,const gitdock::v1::Response &,bool current);
+    QPushButton *commitSshVerify_=nullptr;
+    quint64 commitSshStatusEpoch_=0,commitSshPresentedGeneration_=0;
+    std::optional<CommitSshScope> commitSshPresentedScope_;
     bool commitSignatureOidValid(const QString &) const;
     QWidget *commitSignaturePage_=nullptr;
     QPushButton *commitSignatureNav_=nullptr,*commitSignatureRun_=nullptr,*commitSignatureClose_=nullptr,*commitSignatureCopy_=nullptr;
     QLineEdit *commitSignatureOid_=nullptr;
     QTableWidget *commitSignatureRows_=nullptr;
     QLabel *commitSignatureStatus_=nullptr;
-    bool commitSignatureVisible_=false,commitSignaturePending_=false;
+    bool commitSignatureVisible_=false,commitSignaturePending_=false,commitSignatureMetadataStatusEnabled_=true;
     quint64 commitSignatureEpoch_=0,commitSignatureSubmittedEpoch_=0,commitSignatureGeneration_=0,commitSignatureRequest_=0;
     std::string commitSignatureTree_,commitSignatureRepo_,commitSignatureHead_,commitSignatureSelected_;
     std::optional<gitdock::v1::SignatureMetadata> commitSignatureResult_;
@@ -1449,6 +1481,14 @@ private:
     void completeIntegrityWorkbench(const Job &,const gitdock::v1::Response &,bool);
     void filterIntegrityWorkbench();
     bool integrityWorkbenchCurrent() const;
+    bool integrityReportDisplayCurrent() const;
+    const gitdock::v1::MaintenanceIntegrityRow *integritySelectedRow() const;
+    void retireIntegrityObjectRead();
+    void integritySelectionChanged();
+    void submitIntegrityObjectRead();
+    bool integrityObjectReadOwns(const Job &) const;
+    void completeIntegrityObjectRead(const Job &,const gitdock::v1::Response &,bool);
+    void showIntegrityObjectRead(const gitdock::v1::ObjectMetadata &);
     QString integrityWorkbenchSelectedOid() const;
     QWidget *integrityWorkbench_=nullptr;
     QPushButton *integrityWorkbenchNav_=nullptr,*integrityRun_=nullptr,*integrityCopy_=nullptr,*integrityLocate_=nullptr,*integrityDangling_=nullptr,*integrityRawToggle_=nullptr;
@@ -1457,6 +1497,12 @@ private:
     QComboBox *integrityFilter_=nullptr;
     QPlainTextEdit *integritySource_=nullptr,*integritySelected_=nullptr,*integrityRaw_=nullptr;
     QTableWidget *integrityRows_=nullptr,*integrityFacts_=nullptr;
+    QAction *integrityObjectReadAction_=nullptr;
+    QPointer<QDialog> integrityObjectDialog_;
+    struct IntegrityObjectSelection { gitdock::v1::ObjectMetadataQuery query; std::string row; quint64 scanRequest=0,scanGeneration=0,scanEpoch=0,request=0,generation=0; QByteArray source; };
+    std::optional<IntegrityObjectSelection> integrityObjectSelection_;
+    QByteArray integrityReportSource_;
+    quint64 integrityDisplayGeneration_=0;
     std::string integrityTree_;
     quint64 integrityGeneration_=0,integrityRequest_=0,integrityEpoch_=0,integritySubmittedEpoch_=0;
     std::optional<gitdock::v1::MaintenanceIntegrityQuery> integrityQuery_;
@@ -1635,7 +1681,21 @@ private:
     LegacyLineDiagnosticSelection currentLegacyLineDiagnosticSelection() const;
     bool legacyLineDiagnosticSelectionCurrent(const LegacyLineDiagnosticSelection &) const;
     quint64 legacyLineDiagnosticEpoch_=0;
+    LegacyStageDiagnosticSelection currentLegacyStageDiagnosticSelection() const;
+    bool legacyStageDiagnosticSelectionCurrent(const LegacyStageDiagnosticSelection &) const;
+    void refreshLegacyStageDiagnosticSelection(const LegacyStageDiagnosticSelection &);
+    void completeLegacyStageDiagnosticRefresh(const Job &);
+    quint64 legacyStageDiagnosticEpoch_=0;
     QWidget *componentSourcePage_ = nullptr;
+    quint64 monitorFallbackNavigation_=0,monitorFallbackStatusEpoch_=0;
+    QLabel *monitorFallbackNotice_=nullptr;
+    MonitorFallbackScope currentMonitorFallbackScope() const;
+    bool monitorFallbackViewOwns(const Job &) const;
+    bool monitorFallbackStatusOwns(const Job &) const;
+    bool monitorFallbackCancelAckMayUpdateStatus(const gitdock::v1::Response &) const;
+    quint64 scriptInitDiagnosticNavigation_=0;
+    bool scriptInitDiagnosticCurrent(const Job &,bool requireGeneration=true) const;
+    std::optional<TaskAudit::Record> scriptInitDiagnosticRecord(const Job &);
     // Exact reports from this opened core/repository context only. No durable
     // report payloads, cross-reopen reuse, or implicit rerun.
     struct ComponentIntegrityReport {
@@ -1698,6 +1758,9 @@ private:
     gitdock::v1::RecoveryLabState recoveryLabSnapshot_;
     gitdock::v1::RecoveryLabOperation recoveryPendingOp_=gitdock::v1::RECOVERY_LAB_OPERATION_UNSPECIFIED;
     bool recoveryAutoPending_=false;
+    quint64 recoveryNavigation_=0,recoveryAutoNavigation_=0;
+    quint64 recoveryConflictEpoch_=0,recoveryConflictStatusEpoch_=0;
+    std::optional<RecoveryConflictPresentation> recoveryConflictSelection_;
     gitdock::v1::OrdinaryFilePlanQuery ordinaryFileInput_;
     std::optional<gitdock::v1::OrdinaryFilePlanQuery> ordinaryMoveResume_;
     quint64 ordinaryMoveResumeGeneration_=0;
@@ -1783,6 +1846,15 @@ private:
     void showCommitIgnore(const gitdock::v1::CommitIgnore &result);
     void showLiveIgnore(const gitdock::v1::LiveIgnoreResult &result);
     void queryRecoveryLive();
+    bool recoveryReadPresentationCurrent(const Job &,bool requireGeneration=true) const;
+    bool recoveryConflictViewOwns(const Job &,bool requireGeneration=true) const;
+    bool recoveryConflictSelectionCurrent(const RecoveryConflictPresentation &) const;
+    void retainRecoveryConflictRead(QDialog *,const gitdock::v1::RecoveryLive &,const Job &,bool);
+    void requestRecoveryConflictRead(bool);
+    void refreshRecoveryConflictReadControls();
+    void retireRecoveryConflictRead(bool close=true);
+    void retireRecoveryConflictReadStatus(QDialog *);
+    void completeRecoveryConflictRead(const Job &,const gitdock::v1::Response &,bool);
     void showBinaryConflictPreview(const gitdock::v1::BinaryConflictPreview &preview);
     quint64 binaryStageExportNavigation_=0;
     quint64 maintenancePruneNavigation_=0;
@@ -1811,7 +1883,7 @@ private:
     void showRebaseCompletionReceipt(const gitdock::v1::RebaseCompletionCaptureQuery &,const gitdock::v1::RebaseCompletionReceipt &);
     void showRebaseCompletionReview(const gitdock::v1::RebaseCompletionReviewQuery &,const gitdock::v1::RebaseCompletionReview &);
     gitdock::v1::RebaseCompletionReceipt rebaseCompletionReceipt_;
-    void showRecoveryLive(const gitdock::v1::RecoveryLive &live);
+    void showRecoveryLive(const gitdock::v1::RecoveryLive &live,const Job &owner);
     void showRebaseStagedContinue(const gitdock::v1::RebaseStagedContinueReview &,const gitdock::v1::RebaseStagedContinueQuery &);
     void showOrdinaryRebaseAction(const gitdock::v1::OrdinaryRebaseActionReview &review);
     void queryRecoveryLab(bool newLab=false);
@@ -2053,6 +2125,12 @@ private:
     QString mergeMessageDraft_,mergeMessageTree_,mergeMessageLeft_,mergeMessageRight_;
     QPushButton *externalDiffPolicy_=nullptr;
     void showThreeWayFile(const gitdock::v1::MergeConflictQuery &,const gitdock::v1::ThreeWayFileResult &);
+    static bool reuseReviewJob(const Job &);
+    bool reuseReviewViewOwns(const Job &) const;
+    bool reuseReviewStatusOwns(const Job &) const;
+    bool reuseReviewCancelAckMayUpdateStatus(const gitdock::v1::Response &) const;
+    void completeReuseReview(const Job &,const gitdock::v1::Response &,bool);
+    quint64 reuseReviewNavigation_=0,reuseReviewStatusEpoch_=0;
     void showMergeMessage(const gitdock::v1::MergeMessageQuery &,const gitdock::v1::MergeMessageDraft &,const std::optional<QString> &);
     void showMergeMessageFailure(const QString &,const std::optional<QString> &);
     void showMergeConflict(const gitdock::v1::MergeConflictContext &context,quint64 requestId,quint64 requestGeneration);
@@ -2109,7 +2187,25 @@ private:
     void showResetRisk(const gitdock::v1::ResetRisk &risk);
     void showEnrollmentPreflight(const gitdock::v1::EnrollmentPreflight &);
     void requestBackupInspection();
-    void showBackupInspection(const gitdock::v1::BackupInspection &,const gitdock::v1::BackupInspectQuery &);
+    std::optional<MergeDirectionPresentation> mergeDirection_;
+    quint64 mergeDirectionNavigation_=0,mergeDirectionStatusEpoch_=0;
+    static std::optional<QString> mergeDirectionLocalPath(QString,bool windows);
+    static const gitdock::v1::MergeDirectionBinding *mergeDirectionOf(const gitdock::v1::Request &);
+    std::optional<QByteArray> mergeDirectionPhysical(const gitdock::v1::MergeDirectionBinding &,const std::string &,const std::string &) const;
+    bool mergeDirectionCurrent(const gitdock::v1::MergeDirectionBinding &,const std::string &,const std::string &) const;
+    bool mergeDirectionJobCurrent(const Job &) const;
+    bool mergeDirectionStatusOwns(const Job &) const;
+    void retireMergeDirection();
+    void completeMergeDirection(const Job &,const gitdock::v1::Response &,bool);
+    void guardMergeDirectionModal(QDialog &,const gitdock::v1::MergeDirectionBinding &,const std::string &,const std::string &);
+    quint64 backupInspectionNavigation_=0,backupInspectionSelection_=0,backupInspectionStatusEpoch_=0;
+    bool backupInspectionChooserOpen_=false;
+    bool backupInspectionContextCurrent(const BackupInspectionPresentation &)const;
+    bool backupInspectionViewOwns(const Job &,bool requireGeneration=true)const;
+    bool backupInspectionFileCurrent(const Job &)const;
+    bool backupInspectionStatusOwns(const Job &)const;
+    bool backupInspectionReplaceable()const;
+    void showBackupInspection(const gitdock::v1::BackupInspection &,const Job &);
     void showBackupPrecheck(const gitdock::v1::BackupRestorePrecheck &);
     void showBranchDraft(const gitdock::v1::BranchDraft &draft);
     void searchCommitContents();

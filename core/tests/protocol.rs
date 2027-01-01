@@ -682,7 +682,7 @@ fn isolated_merge_preview_distinguishes_conflict_clean_fast_forward_and_refuses_
         let object_path=dir.join(".git/objects").join(&expected_tree[..2]).join(&expected_tree[2..]);assert!(!object_path.exists());
         let catalog=|tree:&str|{let raw=git(private,&["ls-tree","-r","-l","-z",tree,"--"]);let mut rows=std::collections::BTreeMap::new();for row in raw.strip_suffix(&[0]).unwrap().split(|b|*b==0){let tab=row.iter().position(|b|*b==b'\t').unwrap();let fields=std::str::from_utf8(&row[..tab]).unwrap().split_whitespace().collect::<Vec<_>>();rows.insert(row[tab+1..].to_vec(),(fields[2].to_owned(),u32::from_str_radix(fields[0],8).unwrap(),fields[3].parse::<u64>().unwrap()));}rows};
         let left_catalog=catalog(&left);let result_catalog=catalog(expected_tree);
-        let query=|left:&str,right:&str|Action::MergePreview(MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.into(),right_oid:right.into()});
+        let query=|left:&str,right:&str|Action::MergePreview(MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.into(),right_oid:right.into(),..Default::default()});
         let Reply::MergePreview(conflict)=c.call(query(&left,&right)) else{panic!("conflict merge")};
         assert_eq!(conflict.status,Status::MergePreviewConflict as i32);assert_eq!(conflict.base_oid,base);
         assert!(conflict.result_tree_oid.is_empty()&&!conflict.result_tree_hash_verified&&!conflict.relative_changes_verified&&conflict.file_proofs.is_empty());assert_eq!(conflict.total,1);assert_eq!(conflict.entries[0].path_key,b"conflict.txt");
@@ -825,7 +825,7 @@ fn merge_conflict_context_reads_actual_three_committed_sides_with_paging_and_met
         git(dir,&["add","--","."]);git(dir,&["commit","-qm","right"]);let right=oid(dir);
         std::fs::write(dir.join("text.txt"),b"dirty local fixture\n").unwrap();git(dir,&["add","--","text.txt"]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true) else{panic!("open")};let before=snapshot(dir);
-        let Reply::MergePreview(preview)=c.call(Action::MergePreview(MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone()})) else{panic!("merge preview")};
+        let Reply::MergePreview(preview)=c.call(Action::MergePreview(MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone(),..Default::default()})) else{panic!("merge preview")};
         assert_eq!(preview.status,Status::MergePreviewConflict as i32);assert_eq!(preview.total,5);
         let query=|key:&[u8],offset:u32,base:&str|Action::MergeConflict(MergeConflictQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone(),base_oid:base.into(),path_key:key.to_vec(),offset,..Default::default()});
         let Reply::MergeConflict(first)=c.call(query(b"text.txt",0,&base)) else{panic!("three side")};
@@ -2384,7 +2384,7 @@ fn private_diff3_reuses_only_exact_observed_record_and_generates_merge_draft(){
         assert_eq!(git(p,&["ls-files","--unmerged","-z","--","f"]),expected_stages,"{fmt} actual fixture conflict stages differ");
         std::fs::write(p.join("f"),"verified historic resolution\n").unwrap();git(p,&["rerere"]);git(p,&["merge","--abort"]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
-        let preview=MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone()};
+        let preview=MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone(),..Default::default()};
         let reply=c.call(Action::MergePreview(preview.clone()));
         let Reply::MergePreview(observed)=reply else{panic!("{fmt} actual native merge preview refused: {reply:?}")};
         assert_eq!(observed.status,MergePreviewStatus::MergePreviewConflict as i32,"{fmt} actual preview not conflict: {observed:?}");
@@ -2550,7 +2550,7 @@ fn favored_conflict_blocks_retain_nonconflicting_edits(){
         git(p,&["branch","source"]);std::fs::write(p.join("f"),base_text.replace("start","left safe").replace("center","left conflict")).unwrap();git(p,&["commit","-qam","left"]);let left=oid(p);
         git(p,&["switch","-q","source"]);std::fs::write(p.join("f"),base_text.replace("center","right conflict").replace("end","right safe")).unwrap();git(p,&["commit","-qam","right"]);let right=oid(p);git(p,&["switch","-q","main"]);
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};let before=snapshot(p);
-        let pv=MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone()};assert!(matches!(c.call(Action::MergePreview(pv)),Reply::MergePreview(_)));
+        let pv=MergePreviewQuery{tree_id:repo.tree_id.clone(),left_oid:left.clone(),right_oid:right.clone(),..Default::default()};assert!(matches!(c.call(Action::MergePreview(pv)),Reply::MergePreview(_)));
         let q=MergeConflictQuery{tree_id:repo.tree_id,left_oid:left,right_oid:right,base_oid:base,path_key:b"f".to_vec(),..Default::default()};
         let Reply::MergeConflict(s)=c.call(Action::MergeConflict(q.clone()))else{panic!("sides")};
         let q=MergeConflictQuery{expected_base_blob:s.sides[0].object_oid.clone(),expected_left_blob:s.sides[1].object_oid.clone(),expected_right_blob:s.sides[2].object_oid.clone(),..q};
@@ -2730,7 +2730,7 @@ fn durable_backup_new_only_raw_index_publication_and_independent_reopen(){
         // Reopen in a fresh process: proof comes from durable archive bytes,
         // not an in-memory capture/lease or the source repository objects.
         let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(p,true)else{panic!("reopen")};
-        let inspect=BackupInspectQuery{tree_id:repo.tree_id,archive_path:path.to_str().unwrap().into(),explicitly_selected:true};
+        let inspect=BackupInspectQuery{tree_id:repo.tree_id,archive_path:path.to_str().unwrap().into(),explicitly_selected:true,..Default::default()};
         let Reply::BackupInspect(v)=c.call(Action::BackupInspect(inspect.clone()))else{panic!("inspect")};assert!(v.raw_index_present);assert!(!v.independent_restore_proven);
         let restore=DurableBackupRestoreQuery{backup:Some(inspect.clone()),expected_manifest_digest:v.manifest_digest};
         let Reply::DurableBackupRestore(restored)=c.call(Action::DurableBackupRestore(restore.clone()))else{panic!("independent durable reopen")};
@@ -2763,7 +2763,7 @@ fn durable_restore_new_directory_is_independent_no_overwrite_and_rejects_changed
         let Reply::ResetRehearsal(v)=c.call(Action::ResetRehearsal(cap))else{panic!("capture")};
         let Reply::DurableBackupExport(v)=c.call(Action::DurableBackupExport(DurableBackupExportQuery{tree_id:repo.tree_id.clone(),head_oid:head.clone(),target_oid:target,expected_lease:v.lease,destination_path:archive_path.to_str().unwrap().into(),explicitly_selected:true}))else{panic!("export")};
         assert_eq!(v.status,"published_verified");let archive_bytes=std::fs::read(&archive_path).unwrap();
-        let b=BackupInspectQuery{tree_id:repo.tree_id,archive_path:archive_path.to_str().unwrap().into(),explicitly_selected:true};
+        let b=BackupInspectQuery{tree_id:repo.tree_id,archive_path:archive_path.to_str().unwrap().into(),explicitly_selected:true,..Default::default()};
         let Reply::BackupInspect(v)=c.call(Action::BackupInspect(b.clone()))else{panic!("inspect")};
         let q=DurableRestoreTargetQuery{backup:Some(b.clone()),expected_manifest_digest:v.manifest_digest,target_parent:parent.to_str().unwrap().into(),target_leaf:"restored".into(),branch_name:"recovered".into(),explicitly_selected:true,..Default::default()};
         assert!(matches!(c.call(Action::DurableRestoreTarget(DurableRestoreTargetQuery{explicitly_selected:false,..q.clone()})),Reply::Failure(_)));

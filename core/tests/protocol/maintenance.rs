@@ -1343,3 +1343,42 @@ fn live_ignore_actual_local_rules_and_raw_index_unborn_and_born_both_formats(){
         assert!(!v.unborn&&v.index_present&&v.head_oid==head&&v.ignored&&v.rule_file==".git/info/exclude"&&v.source_unchanged);assert_eq!(born,snapshot(dir));
     }
 }
+
+// A genuinely missing previously observed ref target produces incomplete
+// native pack-refs output in the private copy, not a synthetic fault hook.
+#[test]
+fn maintenance_pack_refs_actual_incomplete_output_not_publishable_both_formats(){
+    use gitdock_core::pb::MaintenancePackRefsVerificationState as State;
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();
+        git(dir,&["commit","--allow-empty","-qm","healthy selected HEAD"]);
+        let head=oid(dir);git(dir,&["branch","side"]);
+        std::fs::write(dir.join("withdrawn-object"),b"fixture only withdrawn object\n").unwrap();
+        let missing=String::from_utf8(git(dir,&["hash-object","-w","withdrawn-object"])).unwrap().trim().to_owned();
+        assert_ne!(head,missing);git(dir,&["update-ref","refs/tags/zz-withdrawn",&missing]);
+        let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(dir,true)else{panic!("open selected actual repository")};
+        let q=||Action::MaintenancePackRefsPreview(MaintenanceSpaceQuery{tree_id:repo.tree_id.clone()});
+        let before=snapshot(dir);
+        let Reply::MaintenancePackRefsPreview(good)=c.call(q())else{panic!("initial native complete output")};
+        assert!(good.verified&&good.direct_count>=3&&good.missing_direct_count==0&&good.verification_state==State::MaintenancePackRefsVerified as i32);
+        assert!(good.rows.iter().any(|row|row.display_name=="refs/tags/zz-withdrawn"&&row.oid==missing&&row.candidate));
+        assert_unchanged(&before,dir);
+        let object=dir.join(".git/objects").join(&missing[..2]).join(&missing[2..]);
+        let mut perms=std::fs::metadata(&object).unwrap().permissions();
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;perms.set_mode(0o600);}
+        #[cfg(windows)] perms.set_readonly(false);
+        std::fs::set_permissions(&object,perms).unwrap();std::fs::remove_file(&object).unwrap();
+        let actor=snapshot(dir);
+        let Reply::MaintenancePackRefsPreview(refused)=c.call(q())else{panic!("actual native incomplete output receipt")};
+        assert_eq!(refused.tree_id,repo.tree_id);assert!(!refused.verified&&refused.rows.is_empty()&&refused.direct_count==0);
+        assert_eq!(refused.verification_state,State::MaintenancePackRefsOutputIncomplete as i32);assert_eq!(refused.missing_direct_count,1);
+        assert_eq!(head,oid(dir));assert_eq!(std::fs::read(dir.join(".git/refs/tags/zz-withdrawn")).unwrap(),format!("{missing}\n").as_bytes());
+        assert_unchanged(&actor,dir);
+        let restored=String::from_utf8(git(dir,&["hash-object","-w","withdrawn-object"])).unwrap().trim().to_owned();
+        assert_eq!(restored,missing);let after=snapshot(dir);
+        let Reply::MaintenancePackRefsPreview(fresh)=c.call(q())else{panic!("actual separately requested complete output")};
+        assert!(fresh.verified&&fresh.missing_direct_count==0&&fresh.verification_state==State::MaintenancePackRefsVerified as i32);
+        assert_eq!(fresh.rows,good.rows);assert_eq!(fresh.direct_count,good.direct_count);assert_unchanged(&after,dir);c.close_cleanly();
+    }
+}

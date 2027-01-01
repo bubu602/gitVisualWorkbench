@@ -3,7 +3,7 @@
 use super::*;
 use super::maintenance::{snapshot,names,read_file,hex};
 use super::maintenance_integrity::{capture_roots,Roots};
-use crate::pb::{MaintenanceSpaceQuery,MaintenanceRepackPreview,MaintenanceRepackRow,MaintenancePackRefsPreview,MaintenancePackRefsRow,MaintenanceRepackVerificationState as State};
+use crate::pb::{MaintenanceSpaceQuery,MaintenanceRepackPreview,MaintenanceRepackRow,MaintenancePackRefsPreview,MaintenancePackRefsRow,MaintenanceRepackVerificationState as State,MaintenancePackRefsVerificationState as RefState};
 use std::{collections::{BTreeMap,BTreeSet},io::Read};
 use cap_fs_ext::{DirExt,MetadataExt as CapMetadataExt,OpenOptionsFollowExt,FollowSymlinks};
 use crate::worktree_capture::{open_root,same_volume_directory,same_volume_regular_file,dir_mount};
@@ -71,6 +71,44 @@ fn parse_required(raw:&[u8],len:usize)->Result<BTreeSet<String>>{
 struct OutputAssessment{state:State,packs:Vec<MaintenanceRepackRow>,bytes:u64,missing:u32}
 impl OutputAssessment{
     fn refused(state:State,missing:u32)->Self{Self{state,packs:vec![],bytes:0,missing}}
+}
+// Exact private reference records only. No source filename or raw diagnostic
+// leaves this parser. Empty stdout is permitted for a failed show-ref prefix,
+// but not a fabricated packed-refs file.
+fn private_pack_ref_map(raw:&[u8],len:usize,packed:bool)->Result<BTreeMap<String,String>>{
+    let mut observed=BTreeMap::new();
+    if raw.is_empty(){return if packed{Err(failed())}else{Ok(observed)};}
+    let text=std::str::from_utf8(raw).map_err(|_|failed())?;
+    let body=text.strip_suffix('\n').ok_or_else(failed)?;
+    let mut header=false;let mut peel=false;
+    for line in body.split('\n'){
+        if packed&&line.starts_with('#'){
+            if header||!observed.is_empty()||!line.starts_with("# pack-refs with:"){return Err(failed());}
+            header=true;peel=false;continue;
+        }
+        if packed&&line.starts_with('^'){
+            if !peel||!hex(&line[1..],len){return Err(failed());}
+            peel=false;continue;
+        }
+        let (oid,name)=line.split_once(' ').ok_or_else(failed)?;
+        if !hex(oid,len)||oid.bytes().all(|b|b==b'0')||
+            !name.strip_prefix("refs/gitdock-pack-preview/").is_some_and(|s|!s.is_empty()&&s.len()<=10&&s.bytes().all(|b|b.is_ascii_digit()))||
+            observed.insert(name.into(),oid.into()).is_some()||observed.len()>ROW_LIMIT{return Err(failed());}
+        peel=true;
+    }
+    Ok(observed)
+}
+fn private_pack_refs_loose_exact(path:&Path,expected:&BTreeMap<String,String>)->Result<()>{
+    let root=open_root(path)?;
+    let refs=root.open_dir_nofollow("refs").map_err(|_|failed())?;same_volume_directory(&root,&refs)?;
+    let dir=refs.open_dir_nofollow("gitdock-pack-preview").map_err(|_|failed())?;same_volume_directory(&refs,&dir)?;
+    let actual=names(&dir)?;if actual.len()!=expected.len(){return Err(failed());}
+    let mut budget=8*MIB;
+    for (key,oid) in expected{
+        let leaf=key.strip_prefix("refs/gitdock-pack-preview/").ok_or_else(failed)?;
+        if !actual.iter().any(|s|s==leaf)||read_file(&dir,leaf,&mut budget)?!=format!("{oid}\n").as_bytes(){return Err(failed());}
+    }
+    Ok(())
 }
 impl Git{
     async fn required_repack_objects(&self,ctx:&Context,path:&Path,roots:&Roots,index:Option<[u8;32]>,c:&Cancel)->Result<BTreeSet<String>>{
@@ -196,8 +234,13 @@ impl Git{
             after_bytes:assessed.bytes,packs:assessed.packs,verification_state:assessed.state as i32,required_objects:required.len() as u32,missing_required_objects:assessed.missing})
     }
     pub async fn maintenance_pack_refs_preview(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<MaintenancePackRefsPreview>{
+        if *cancel.borrow(){return Err(canceled());}
+        let identity=preview_context_identity(ctx)?;
+        let stale=||failure(ErrorCode::StaleContext,"源对象、引用或仓库物理身份已变化，模拟结果失效");
+        if ctx.opened_identity!=Some(identity){return Err(stale());}
         let files=snapshot(ctx,&q.tree_id,&cancel,None)?;
         let roots=capture_roots(ctx,&q.tree_id,true,&cancel)?;
+        if !roots.matches_opened_head(ctx)||preview_context_identity(ctx)?!=identity{return Err(stale());}
         let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
         let path=scratch.path();let dir=path.join("refs/gitdock-pack-preview");std::fs::create_dir_all(&dir).map_err(|_|failed())?;
         let mut expected=BTreeMap::new();let mut rows=Vec::new();
@@ -212,27 +255,58 @@ impl Git{
             }
             rows.push(MaintenancePackRefsRow{display_name:display(name,256),oid:oid.clone(),loose:*loose,packed:*packed,symbolic:*symbolic,candidate:!*symbolic});
         }
+        let mut missing_direct_count=0;
         if !expected.is_empty(){
-            let before=self.query(path,&["show-ref"],&cancel).await?;
-            let args=vec!["pack-refs".into(),"--all".into(),"--no-prune".into()];
-            let (code,_)=self.run_child(self.command(Some(path),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
-            if code!=Some(0){return Err(failure(ErrorCode::GitFailed,"私有引用打包模拟未完成；源仓库未修改"));}
-            let after=self.query(path,&["show-ref"],&cancel).await?;
-            if before!=after{return Err(failed());}
-            for (key,oid) in &expected{if std::fs::read(path.join(key)).map_err(|_|failed())?!=format!("{oid}\n").as_bytes(){return Err(failed());}}
-            let packed=std::fs::read_to_string(path.join("packed-refs")).map_err(|_|failed())?;
-            let mut observed=BTreeMap::new();
-            for line in packed.lines(){
-                if line.starts_with('#')||line.starts_with('^'){continue;}
-                let (oid,name)=line.split_once(' ').ok_or_else(failed)?;
-                if !hex(oid,ctx.oid_len)||observed.insert(name.into(),oid.into()).is_some(){return Err(failed());}
+            private_pack_refs_loose_exact(path,&expected)?;
+            let private_root=open_root(path)?;
+            match private_root.symlink_metadata("packed-refs"){
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                _=>return Err(failed()),
             }
-            if observed!=expected{return Err(failed());}
+            let show=["show-ref".to_owned()];
+            let before=self.run_child_diagnostic(self.command(Some(path),&show),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT,true).await?;
+            let before_map=private_pack_ref_map(&before.1,ctx.oid_len,false)?;
+            // Existing VERIFIED still requires complete, successful native
+            // show-ref. One exact known missing surrogate is permitted to
+            // proceed only on this private copy to observe actual incomplete
+            // output; all other failures are hard refusals.
+            let missing=if before.0==Some(0)&&before.2.is_empty()&&before_map==expected{None}
+            else if before.0==Some(128)&&before_map.iter().all(|(key,oid)|expected.get(key)==Some(oid)){
+                let key=expected.iter().find_map(|(key,oid)|{
+                    let exact=format!("fatal: git show-ref: bad ref {key} ({oid})\n");
+                    (before.2==exact.as_bytes()&&!before_map.contains_key(key)).then(||key.clone())
+                }).ok_or_else(failed)?;
+                Some(key)
+            }else{return Err(failed())};
+            let args=vec!["pack-refs".into(),"--all".into(),"--no-prune".into()];
+            let (code,stdout,stderr)=self.run_child_diagnostic(self.command(Some(path),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT,true).await?;
+            if code!=Some(0)||!stdout.is_empty(){return Err(failure(ErrorCode::GitFailed,"私有引用打包模拟未完成；源仓库未修改"));}
+            let after=self.run_child_diagnostic(self.command(Some(path),&show),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT,true).await?;
+            if before!=after{return Err(failed());}
+            private_pack_refs_loose_exact(path,&expected)?;
+            let root=open_root(path)?;let mut budget=8*MIB;
+            let raw=read_file(&root,"packed-refs",&mut budget)?;
+            let observed=private_pack_ref_map(&raw,ctx.oid_len,true)?;
+            if let Some(key)=missing{
+                let mut partial=expected.clone();partial.remove(&key);
+                let exact=format!("error: {key} does not point to a valid object!\n");
+                // Only real nonempty strict-subset output with one exact
+                // omitted expected mapping and native diagnostic can be
+                // called incomplete. No output/candidate rows/filterable
+                // IDs or plan authority escape this refusal.
+                if partial.is_empty()||observed!=partial||stderr!=exact.as_bytes(){return Err(failed());}
+                missing_direct_count=1;
+            }else if !stderr.is_empty()||observed!=expected{return Err(failed());}
         }
-        if snapshot(ctx,&q.tree_id,&cancel,None)?!=files||capture_roots(ctx,&q.tree_id,true,&cancel)?!=roots{
-            return Err(failure(ErrorCode::StaleContext,"源对象或引用已变化，模拟结果失效"));
+        if snapshot(ctx,&q.tree_id,&cancel,None)?!=files||capture_roots(ctx,&q.tree_id,true,&cancel)?!=roots||
+            preview_context_identity(ctx)?!=identity{return Err(stale());}
+        if *cancel.borrow(){return Err(canceled());}
+        if missing_direct_count!=0{
+            return Ok(MaintenancePackRefsPreview{tree_id:q.tree_id.clone(),verified:false,direct_count:0,rows:vec![],
+                verification_state:RefState::MaintenancePackRefsOutputIncomplete as i32,missing_direct_count});
         }
-        Ok(MaintenancePackRefsPreview{tree_id:q.tree_id.clone(),verified:true,direct_count:expected.len() as u32,rows})
+        Ok(MaintenancePackRefsPreview{tree_id:q.tree_id.clone(),verified:true,direct_count:expected.len() as u32,rows,
+            verification_state:RefState::MaintenancePackRefsVerified as i32,missing_direct_count:0})
     }
 }
 

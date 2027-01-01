@@ -104,6 +104,58 @@ fn binary_metadata(ctx:&Context,reader:&crate::worktree_capture::Reader,c:&Cance
     }
     Ok(result)
 }
+// A rebase has separate onto and current detached HEAD: after earlier
+// picks the latter is the base for this pick. Never infer stage labels
+// from the user's branch name or a partial/ambiguous rebase marker.
+// Only the bounded copied object store is queried, with literal paths.
+impl Git{
+    async fn verified_rebase_direction(&self,ctx:&Context,dir:&Path,seq:&str,meta:&[crate::worktree_capture::Observation],
+        path:&[u8],sides:&[crate::pb::BinaryConflictSide],c:&Cancel)->Result<Option<crate::pb::RebaseConflictDirection>>{
+        if seq!="rebase"||!ctx.head_ref_raw.is_empty()||meta.len()!=BINARY_METADATA_FIELDS.len()||sides.len()!=3{return Ok(None);}
+        let oid=|n:usize|metadata_bytes(&meta[n]).and_then(|bytes|bytes.strip_suffix(b"\n"))
+            .and_then(|bytes|std::str::from_utf8(bytes).ok()).filter(|s|is_oid(s,ctx.oid_len)&&s.bytes().any(|b|b!=b'0'));
+        let (Some(replay),Some(stopped),Some(onto),Some(original))=(oid(4),oid(7),oid(9),oid(8))else{return Ok(None);};
+        // Canonical positive progress fields identify an actual bounded
+        // merge-backend step, not a directory name alone.
+        let progress=|n:usize|metadata_bytes(&meta[n]).and_then(|b|b.strip_suffix(b"\n"))
+            .filter(|b|!b.is_empty()&&b[0]!=b'0'&&b.iter().all(u8::is_ascii_digit))
+            .and_then(|b|std::str::from_utf8(b).ok()).and_then(|s|s.parse::<u32>().ok()).filter(|n|(1..=100000).contains(n));
+        let (Some(step),Some(total))=(progress(5),progress(6))else{return Ok(None);};
+        if step>total{return Ok(None);}
+        let head=ctx.repo.head_oid.as_str();
+        if replay!=stopped||replay==head||!is_oid(head,ctx.oid_len)||head.bytes().all(|b|b==b'0'){return Ok(None);}
+        let path=match std::str::from_utf8(path){Ok(p)=>p,Err(_)=>return Ok(None)};
+        // Require a single-parent stopped commit and real commit objects
+        // in the independently captured object store. No rev expansion
+        // from arbitrary input, replacement refs, or source Git traversal.
+        for commit in [head,replay,onto,original]{
+            if self.query(dir,&["cat-file","-t",commit],c).await?!=b"commit\n"{return Ok(None);}
+        }
+        // Both ancestry relations must be true in the fixed copied
+        // graph: initial onto -> current accumulated HEAD and stopped
+        // replay -> original pre-rebase tip. Nonzero is Unknown.
+        self.query(dir,&["merge-base","--is-ancestor",onto,head],c).await?;
+        self.query(dir,&["merge-base","--is-ancestor",replay,original],c).await?;
+        let parent=self.query(dir,&["rev-list","--parents","-n","1",replay],c).await?;
+        let parent=line(&parent)?;
+        let mut tokens=parent.split(' ');
+        if tokens.next()!=Some(replay){return Ok(None);}
+        let Some(parent)=tokens.next().filter(|p|is_oid(p,ctx.oid_len)&&p.bytes().any(|b|b!=b'0'))else{return Ok(None);};
+        if tokens.next().is_some()||self.query(dir,&["cat-file","-t",parent],c).await?!=b"commit\n"{return Ok(None);}
+        // Prove each actual index stage corresponds to the exact same path
+        // in the named commit, not merely an assumption from rebase syntax.
+        // Renames, missing sides, submodules and other unsupported profiles
+        // retain raw stage numbers and explicitly unknown named direction.
+        for (i,commit) in [parent,head,replay].into_iter().enumerate(){
+            let side=&sides[i];
+            if side.stage!=(i+1) as u32||!matches!(side.mode,0o100644|0o100755)||!is_oid(&side.oid,ctx.oid_len)||side.oid.bytes().all(|b|b==b'0'){return Ok(None);}
+            let expected=format!("{:06o} blob {}\t{}\0",side.mode,side.oid,path).into_bytes();
+            let raw=self.query(dir,&["--literal-pathspecs","ls-tree","-z","--full-tree",commit,"--",path],c).await?;
+            if raw!=expected{return Ok(None);}
+        }
+        Ok(Some(crate::pb::RebaseConflictDirection{base_head_oid:head.into(),replay_oid:replay.into(),onto_oid:onto.into(),replay_parent_oid:parent.into()}))
+    }
+}
 fn binding(ctx:&Context,identity:[(u64,u64);3],snapshot:&str,index_identity:&str,path:&[u8],seq:&str,meta:&[crate::worktree_capture::Observation],sides:&[crate::pb::BinaryConflictSide])->Vec<u8>{
     let mut h=Sha256::new();h.update(b"gitdock/binary-conflict-preview/v2");
     fn add(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_be_bytes());h.update(b);}
@@ -115,10 +167,11 @@ fn binding(ctx:&Context,identity:[(u64,u64);3],snapshot:&str,index_identity:&str
 }
 impl Git{
     pub async fn binary_conflict_preview(&self,ctx:&Context,q:&crate::pb::BinaryConflictQuery,c:Cancel)->Result<crate::pb::BinaryConflictPreview>{
-        Box::pin(self.binary_conflict_inner(ctx,q,c,None,None,None)).await
+        Box::pin(self.binary_conflict_inner(ctx,q,c,None,None,None,None)).await
     }
     async fn binary_conflict_inner(&self,ctx:&Context,q:&crate::pb::BinaryConflictQuery,c:Cancel,manual:Option<&[u8]>,
-        attribute_keys:Option<&[Vec<u8>]>,text_sides:Option<&mut Vec<crate::pb::TextConflictSide>>)->Result<crate::pb::BinaryConflictPreview>{
+        attribute_keys:Option<&[Vec<u8>]>,text_sides:Option<&mut Vec<crate::pb::TextConflictSide>>,
+        direction_metadata:Option<&mut Option<Vec<crate::worktree_capture::Observation>>>)->Result<crate::pb::BinaryConflictPreview>{
         use crate::pb::{BinaryConflictPreview,BinaryConflictSide,BinaryConflictChoice as C,IndexStage};
         use super::private_index_ops::{safe_path,digest_label};
         let choice=C::try_from(q.choice).map_err(|_|invalid())?;
@@ -193,10 +246,15 @@ impl Git{
                 output.push(item);
             }
         }
+        // Presentation enrichment is optional and never grants candidate or
+        // index authority. Unknown on unsupported native observations.
+        let rebase_direction=match self.verified_rebase_direction(ctx,dir,&seq,&meta,&q.path_key,&sides,&c).await{
+            Ok(v)=>v,Err(e) if e.code==ErrorCode::Canceled as i32=>return Err(e),Err(_)=>None
+        };
         let expected=binding(ctx,identity,&q.snapshot_id,&physical.identity_token(),&q.path_key,&seq,&meta,&sides);
         if choice!=C::BinaryConflictObserve&&q.expected_binding!=expected{return Err(binary_stale());}
         let mut result=BinaryConflictPreview{query:Some(q.clone()),binding:expected,sequence:seq.clone(),head_oid:ctx.repo.head_oid.clone(),sides,
-            before_conflicts:before_count,after_conflicts:before_count,display_path:row.display_path.clone(),..Default::default()};
+            before_conflicts:before_count,after_conflicts:before_count,display_path:row.display_path.clone(),rebase_direction,..Default::default()};
         if choice!=C::BinaryConflictObserve{
             let mut expected_after=before.clone();
             let at=expected_after.iter().position(|r|r.path_key==q.path_key).ok_or_else(binary_stale)?;
@@ -251,6 +309,10 @@ impl Git{
         Box::pin(self.private_index_recheck(ctx,&q.tree_id,&config,true,digest,&c)).await?;
         if binary_metadata(ctx,&reader,&c)?!=meta||sequence(ctx)?!=seq||repository_identity(&ctx.repo)?!=identity{return Err(binary_stale());}
         if Box::pin(self.physical_index_preview(ctx,&c)).await?.as_ref()!=Some(&physical){return Err(binary_stale());}
+        // The last index capture awaited; re-read the exact metadata after
+        // that suspension so the named roles cannot survive late drift.
+        if result.rebase_direction.is_some()&&(binary_metadata(ctx,&reader,&c)?!=meta||sequence(ctx)?!=seq||repository_identity(&ctx.repo)?!=identity){return Err(binary_stale());}
+        if let Some(output)=direction_metadata{*output=if result.rebase_direction.is_some(){Some(meta)}else{None};}
         if *c.borrow(){return Err(canceled());}
         result.source_index_head_rechecked=true;result.execution_allowed=false;Ok(result)
     }
@@ -311,8 +373,8 @@ impl Git{
         let blocks=text_blocks(bytes)?;let (live_lines,live_total_lines)=safe_text_lines(bytes);
         let digest=Sha256::digest(bytes).to_vec();let final_newline=bytes.ends_with(b"\n");
         let base=BinaryConflictQuery{tree_id:q.tree_id.clone(),snapshot_id:q.snapshot_id.clone(),path_key:q.path_key.clone(),choice:B::BinaryConflictObserve as i32,explicit_review:true,expected_binding:vec![]};
-        let mut text_sides=vec![];
-        let mut proof=Box::pin(self.binary_conflict_inner(ctx,&base,c.clone(),None,Some(attrs.keys()),Some(&mut text_sides))).await?;
+        let mut text_sides=vec![];let mut direction_metadata=None;
+        let mut proof=Box::pin(self.binary_conflict_inner(ctx,&base,c.clone(),None,Some(attrs.keys()),Some(&mut text_sides),Some(&mut direction_metadata))).await?;
         if text_sides.len()!=3{return Err(failed());}
         let mode_ok=|i:usize|text_sides[i].text_available&&proof.sides[i].mode&0o777==*mode;
         let manual_allowed=mode_ok(1)&&mode_ok(2)&&proof.sides[1].mode==proof.sides[2].mode;
@@ -329,10 +391,18 @@ impl Git{
                 _=>return Err(failure(ErrorCode::Unsupported,"候选仍有冲突标记、换行/模式不支持或所选阶段不可用；未写入源仓库")),
             };
             let next=BinaryConflictQuery{choice:selected as i32,expected_binding:proof.binding.clone(),..base};
-            proof=Box::pin(self.binary_conflict_inner(ctx,&next,c.clone(),manual,Some(attrs.keys()),None)).await?;
+            let initial_direction_metadata=direction_metadata.clone();
+            proof=Box::pin(self.binary_conflict_inner(ctx,&next,c.clone(),manual,Some(attrs.keys()),None,Some(&mut direction_metadata))).await?;
+            if direction_metadata!=initial_direction_metadata{return Err(binary_stale());}
             if !proof.candidate_verified||!proof.other_paths_unchanged||proof.execution_allowed{return Err(failed());}
         }
         attrs.recheck(&c)?;reader.recheck(&q.path_key,&live,&c)?;
+        if proof.rebase_direction.is_some(){
+            // Recheck the entire exact metadata observation (physical
+            // file identities and bytes), not just the displayed IDs.
+            let metadata=Reader::fixed_metadata_root(gd)?;
+            if Some(binary_metadata(ctx,&metadata,&c)?)!=direction_metadata||sequence(ctx)?!="rebase"{return Err(binary_stale());}
+        }
         if repository_identity(&ctx.repo)?!=identity{return Err(binary_stale());}
         Ok(TextConflictPreview{query:Some(q.clone()),binding:expected,proof:Some(proof),live_size:bytes.len() as u64,live_sha256:digest,
             live_mode:*mode,final_newline,blocks,live_lines,live_total_lines,text_sides,source_working_rechecked:true,manual_allowed,execution_allowed:false})

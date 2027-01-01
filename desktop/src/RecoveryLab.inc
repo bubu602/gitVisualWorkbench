@@ -2,13 +2,24 @@
 // staged edits, continue/skip/abort and backups here are generated fixtures.
 void MainWindow::queryRecoveryLive(){
     if(!hasRepo_||active_||repo_.bare())return;
-    recoveryAutoPending_=false;const bool fromRecovery=pages_->currentWidget()==recoveryPage_;leavePreview();
+    retireRecoveryConflictRead();recoveryAutoPending_=false;const bool fromRecovery=pages_->currentWidget()==recoveryPage_;leavePreview();
     // An automatic check started on the interrupted-operation landing page
     // must not silently navigate away from that explicit read-only context.
     if(!fromRecovery)pages_->setCurrentWidget(historyPage_);
-    gitdock::v1::Request q;q.mutable_recovery_live()->set_tree_id(repo_.tree_id());queue({Kind::RecoveryLive,std::move(q)});
+    gitdock::v1::Request q;q.mutable_recovery_live()->set_tree_id(repo_.tree_id());Job job{Kind::RecoveryLive,std::move(q)};
+    job.recoveryReadPresentation=RecoveryReadPresentation{pages_->currentWidget(),recoveryNavigation_,repo_.repo_id(),repo_.tree_id(),repo_.head_oid()};
+    queue(std::move(job));
 }
-void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live){
+bool MainWindow::recoveryReadPresentationCurrent(const Job &owner,bool requireGeneration) const{
+    const auto &scope=owner.recoveryReadPresentation;
+    return owner.kind==Kind::RecoveryLive&&owner.request.has_recovery_live()&&scope&&scope->page&&hasRepo_&&!pending_&&
+        scope->page==pages_->currentWidget()&&(scope->page==historyPage_||scope->page==recoveryPage_)&&
+        scope->navigation==recoveryNavigation_&&scope->repository==repo_.repo_id()&&scope->tree==repo_.tree_id()&&
+        scope->head==repo_.head_oid()&&owner.request.recovery_live().tree_id()==scope->tree&&
+        (!requireGeneration||owner.request.generation()==generation_);
+}
+void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live,const Job &owner){
+    if(active_||!recoveryReadPresentationCurrent(owner)||live.tree_id()!=repo_.tree_id())return;
     QDialog dialog(this);dialog.resize(720,390);dialog.setWindowTitle(tr("重新打开仓库 · 变基现场核对"));auto *l=column(&dialog);
     QString progress=live.active()?(live.progress_known()?tr("第 %1 / %2 步").arg(live.step()).arg(live.total()):tr("进度未知")):tr("当前未检测到变基");
     auto *status=label(tr("%1；%2 个未合并路径。\n当前提交：%3").arg(progress).arg(live.conflicts_size()).arg(live.current_known()?qs(live.current_oid()):tr("未知/不适用")));
@@ -17,11 +28,11 @@ void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live){
     auto *view=button(tr("查看冲突"));view->setObjectName("recoveryLiveView");view->setEnabled(live.active());l->addWidget(view);
     connect(view,&QPushButton::clicked,&dialog,&QDialog::accept);
     auto *later=button(tr("稍后处理"));later->setObjectName("recoveryLiveLater");l->addWidget(later);connect(later,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()!=QDialog::Accepted||!hasRepo_||active_||repo_.tree_id()!=live.tree_id())return;
-    QDialog detail(this);detail.resize(900,500);detail.setWindowTitle(tr("未完成的变基 · 只读阶段"));auto *d=column(&detail);
+    if(dialog.exec()!=QDialog::Accepted||active_||!recoveryReadPresentationCurrent(owner)||repo_.tree_id()!=live.tree_id())return;
+    auto detailOwner=std::make_unique<QDialog>(this);auto *detail=detailOwner.get();detail->resize(900,500);detail->setWindowTitle(tr("未完成的变基 · 只读阶段"));auto *d=column(detail);
     d->addWidget(label(tr("原尖端：%1\n目标基底：%2\n当前进度：%3").arg(qs(live.original_oid()),qs(live.onto_oid()),progress)));
     auto *rows=new QTableWidget(live.conflicts_size(),4);rows->setObjectName("recoveryLiveRows");d->addWidget(rows);
-    rows->setHorizontalHeaderLabels({tr("路径"),tr("基底 Stage 1"),tr("目标 Stage 2"),tr("重放 Stage 3")});rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->horizontalHeader()->setStretchLastSection(true);
+    rows->setHorizontalHeaderLabels({tr("路径"),tr("Stage 1"),tr("Stage 2"),tr("Stage 3")});rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->horizontalHeader()->setStretchLastSection(true);
     const auto oidLength=repo_.object_format()=="sha256"?64u:40u;
     for(int i=0;i<live.conflicts_size();++i){
         const auto &f=live.conflicts(i);auto *path=new QTableWidgetItem(qs(f.display_path()));path->setToolTip(path->text());rows->setItem(i,0,path);
@@ -39,34 +50,184 @@ void MainWindow::showRecoveryLive(const gitdock::v1::RecoveryLive &live){
     auto *whole=button(tr("复核所选冲突整份版本"));whole->setObjectName("recoveryLiveWhole");whole->setEnabled(false);
     auto *rowActions=new QHBoxLayout;d->addLayout(rowActions);rowActions->addWidget(whole,1);
     auto *copy=button(tr("复制所选完整标识"));copy->setObjectName("recoveryLiveCopyOid");copy->setEnabled(false);copy->setToolTip(tr("选择实际阶段对象单元格，只复制完整对象标识。"));rowActions->addWidget(copy);
-    auto refreshCopy=[&]{const auto *cell=rows->currentItem();copy->setEnabled(cell&&!cell->data(Qt::UserRole).toString().isEmpty());};
-    connect(rows,&QTableWidget::currentCellChanged,&detail,[&](int,int,int,int){refreshCopy();});
-    connect(copy,&QPushButton::clicked,&detail,[&]{const auto *cell=rows->currentItem();if(copy->isEnabled()&&cell)QApplication::clipboard()->setText(cell->data(Qt::UserRole).toString());});
+    auto refreshCopy=[&]{const auto *cell=rows->currentItem();copy->setEnabled(!active_&&recoveryReadPresentationCurrent(owner)&&cell&&!cell->data(Qt::UserRole).toString().isEmpty());};
+    connect(rows,&QTableWidget::currentCellChanged,detail,[&](int,int,int,int){refreshCopy();});
+    connect(copy,&QPushButton::clicked,detail,[&]{const auto *cell=rows->currentItem();if(copy->isEnabled()&&cell&&!active_&&recoveryReadPresentationCurrent(owner))QApplication::clipboard()->setText(cell->data(Qt::UserRole).toString());});
     auto *text=button(tr("复核实际文本冲突"));text->setObjectName("recoveryLiveText");text->setEnabled(false);d->addWidget(text);
     rows->setSelectionBehavior(QAbstractItemView::SelectRows);rows->setSelectionMode(QAbstractItemView::SingleSelection);
-    connect(rows,&QTableWidget::currentCellChanged,&detail,[&](int row,int,int,int){const bool selected=row>=0&&row<live.conflicts_size()&&live.index_snapshot_id().size()==64&&!live.conflicts(row).path_key().empty();whole->setEnabled(selected);text->setEnabled(selected);});
-    connect(whole,&QPushButton::clicked,&detail,[&]{const int i=rows->currentRow();if(!whole->isEnabled()||i<0||i>=live.conflicts_size())return;const auto &key=live.conflicts(i).path_key();path=QByteArray(key.data(),qsizetype(key.size()));action=2;detail.accept();});
-    connect(text,&QPushButton::clicked,&detail,[&]{const int i=rows->currentRow();if(!text->isEnabled()||i<0||i>=live.conflicts_size())return;const auto &key=live.conflicts(i).path_key();path=QByteArray(key.data(),qsizetype(key.size()));action=3;detail.accept();});
+    connect(rows,&QTableWidget::currentCellChanged,detail,[&](int row,int,int,int){const bool selected=row>=0&&row<live.conflicts_size()&&live.index_snapshot_id().size()==64&&!live.conflicts(row).path_key().empty();whole->setEnabled(selected);text->setEnabled(selected);});
+    connect(whole,&QPushButton::clicked,detail,[&]{const int i=rows->currentRow();if(!whole->isEnabled()||i<0||i>=live.conflicts_size())return;const auto &key=live.conflicts(i).path_key();path=QByteArray(key.data(),qsizetype(key.size()));action=2;detail->accept();});
+    connect(text,&QPushButton::clicked,detail,[&]{const int i=rows->currentRow();if(!text->isEnabled()||i<0||i>=live.conflicts_size())return;const auto &key=live.conflicts(i).path_key();path=QByteArray(key.data(),qsizetype(key.size()));action=3;detail->accept();});
     auto *staged=button(tr("继续前核对全部暂存路径（只读）"));staged->setObjectName("ordinaryRebaseStagedContinue");d->addWidget(staged);
     staged->setEnabled(live.backend()=="merge"&&live.progress_known()&&live.current_known()&&live.conflicts_size()==0&&live.index_snapshot_id().size()==64);
-    connect(staged,&QPushButton::clicked,&detail,[&]{if(staged->isEnabled()){action=6;detail.accept();}});
+    connect(staged,&QPushButton::clicked,detail,[&]{if(staged->isEnabled()){action=6;detail->accept();}});
     auto *cont=button(tr("复核私有继续（只用暂存结果）"));cont->setObjectName("ordinaryRebaseContinue");d->addWidget(cont);
     auto *skip=button(tr("复核私有跳过（源现场保留）"));skip->setObjectName("ordinaryRebaseSkip");d->addWidget(skip);
     const bool finalPick=live.backend()=="merge"&&live.progress_known()&&live.step()==1&&live.total()==1&&live.current_known();
     cont->setEnabled(finalPick&&live.conflicts_size()==0);skip->setEnabled(finalPick&&live.conflicts_size()>0);
-    connect(cont,&QPushButton::clicked,&detail,[&]{action=4;detail.accept();});connect(skip,&QPushButton::clicked,&detail,[&]{action=5;detail.accept();});
-    auto *refresh=button(tr("重新核对实际现场"));d->addWidget(refresh);connect(refresh,&QPushButton::clicked,&detail,[&]{action=1;detail.accept();});
-    auto *close=button(tr("返回仓库"));close->setObjectName("recoveryLiveClose");d->addWidget(close);connect(close,&QPushButton::clicked,&detail,&QDialog::reject);
-    const auto generation=generation_;
-    if(detail.exec()==QDialog::Accepted&&!active_&&hasRepo_&&repo_.tree_id()==live.tree_id()&&generation_==generation&&(pages_->currentWidget()==historyPage_||pages_->currentWidget()==recoveryPage_)){
+    connect(cont,&QPushButton::clicked,detail,[&]{action=4;detail->accept();});connect(skip,&QPushButton::clicked,detail,[&]{action=5;detail->accept();});
+    auto *refresh=button(tr("重新核对实际现场"));d->addWidget(refresh);connect(refresh,&QPushButton::clicked,detail,[&]{action=1;detail->accept();});
+    auto *close=button(tr("返回仓库"));close->setObjectName("recoveryLiveClose");d->addWidget(close);connect(close,&QPushButton::clicked,detail,&QDialog::reject);
+    if(detail->exec()==QDialog::Accepted&&!active_&&recoveryReadPresentationCurrent(owner)&&repo_.tree_id()==live.tree_id()){
         if(action==1)queryRecoveryLive();
         else if(action==6){gitdock::v1::Request req;auto *q=req.mutable_rebase_staged_continue();q->set_tree_id(live.tree_id());q->set_index_snapshot_id(live.index_snapshot_id());q->set_expected_head_oid(repo_.head_oid());q->set_expected_current_oid(live.current_oid());q->set_expected_original_oid(live.original_oid());q->set_expected_onto_oid(live.onto_oid());q->set_expected_step(live.step());q->set_expected_total(live.total());q->set_explicitly_review_staged(true);queue({Kind::RebaseStagedContinue,std::move(req)});}
         else if(action==4||action==5){gitdock::v1::Request req;auto *v=req.mutable_ordinary_rebase_action();v->set_tree_id(live.tree_id());v->set_expected_current_oid(live.current_oid());v->set_expected_original_oid(live.original_oid());v->set_expected_onto_oid(live.onto_oid());v->set_operation(action==4?"continue":"skip");v->set_confirm_private_review(true);queue({Kind::OrdinaryRebaseAction,std::move(req)});}
-        else if(action==2&&!path.isEmpty()){gitdock::v1::Request req;auto *q=req.mutable_binary_conflict();q->set_tree_id(live.tree_id());q->set_snapshot_id(live.index_snapshot_id());q->set_path_key(path.constData(),path.size());q->set_explicit_review(true);queue({Kind::BinaryConflict,std::move(req)});}
-        else if(action==3&&!path.isEmpty()){gitdock::v1::Request req;auto *q=req.mutable_text_conflict();q->set_tree_id(live.tree_id());q->set_snapshot_id(live.index_snapshot_id());q->set_path_key(path.constData(),path.size());q->set_explicitly_read_selected(true);queue({Kind::TextConflict,std::move(req)});}
+        else if((action==2||action==3)&&!path.isEmpty()){
+            // Retain the exact actual table, not a rebuilt copy. All old modal
+            // callbacks captured stack state; disconnect before modeless ownership.
+            for(QObject *sender:{static_cast<QObject*>(rows),static_cast<QObject*>(copy),static_cast<QObject*>(whole),static_cast<QObject*>(text),static_cast<QObject*>(staged),static_cast<QObject*>(cont),static_cast<QObject*>(skip),static_cast<QObject*>(refresh),static_cast<QObject*>(close)})
+                QObject::disconnect(sender,nullptr,detail,nullptr);
+            copy->setEnabled(false);staged->setEnabled(false);cont->setEnabled(false);skip->setEnabled(false);refresh->setEnabled(false);
+            retainRecoveryConflictRead(detailOwner.release(),live,owner,action==3);
+        }
     }
 }
 
+// GD203-C: the conflict inventory is retained modeless only after an explicit
+// selected-path read. Selection, request identity and native task audit are
+// independent: retiring the presentation never rewrites the native audit.
+bool MainWindow::recoveryConflictSelectionCurrent(const RecoveryConflictPresentation &s) const{
+    if(!recoveryConflictSelection_||!s.dialog||!s.page||!hasRepo_)return false;
+    const auto &now=*recoveryConflictSelection_;
+    return now.dialog==s.dialog&&now.selection==s.selection&&now.path==s.path&&now.snapshot==s.snapshot&&
+        now.repository==s.repository&&now.tree==s.tree&&now.head==s.head&&now.root==s.root&&now.navigation==s.navigation&&now.page==s.page&&
+        s.navigation==recoveryNavigation_&&s.page==pages_->currentWidget()&&(s.page==historyPage_||s.page==recoveryPage_)&&
+        s.repository==repo_.repo_id()&&s.tree==repo_.tree_id()&&s.head==repo_.head_oid()&&s.root==repo_.root()&&
+        s.snapshot.size()==64&&!s.path.empty();
+}
+bool MainWindow::recoveryConflictViewOwns(const Job &job,bool requireGeneration) const{
+    using namespace gitdock::v1;const auto &s=job.recoveryConflictPresentation;
+    if(!s||!recoveryConflictSelectionCurrent(*s)||(requireGeneration&&job.request.generation()!=generation_))return false;
+    if(job.kind==Kind::TextConflict&&job.request.has_text_conflict()){
+        const auto &q=job.request.text_conflict();return q.tree_id()==s->tree&&q.snapshot_id()==s->snapshot&&q.path_key()==s->path&&
+            q.choice()==TEXT_CONFLICT_OBSERVE&&q.explicitly_read_selected()&&q.expected_binding().empty()&&q.draft().empty();
+    }
+    if(job.kind==Kind::BinaryConflict&&job.request.has_binary_conflict()){
+        const auto &q=job.request.binary_conflict();return q.tree_id()==s->tree&&q.snapshot_id()==s->snapshot&&q.path_key()==s->path&&
+            q.choice()==BINARY_CONFLICT_OBSERVE&&q.explicit_review()&&q.expected_binding().empty();
+    }
+    return false;
+}
+void MainWindow::retireRecoveryConflictReadStatus(QDialog *dialog){
+    if(!dialog)return;
+    bool owned=false;
+    if(pending_&&pending_->recoveryConflictPresentation&&pending_->recoveryConflictPresentation->dialog==dialog){
+        owned=pending_->recoveryConflictPresentation->statusEpoch==recoveryConflictStatusEpoch_&&
+            status_->text()==tr("新冲突路径已明确选择；等待原只读核验结束，不应用原结果。");
+        pending_.reset();
+    }
+    if(!owned&&active_&&active_->recoveryConflictPresentation&&active_->recoveryConflictPresentation->dialog==dialog){
+        owned=active_->recoveryConflictPresentation->statusEpoch==recoveryConflictStatusEpoch_&&
+            (status_->text()==tr("正在只读核对所选冲突路径…")||status_->text()==tr("取消已请求，等待核心确认…")||
+             status_->text()==tr("核心已受理取消；等待查询进程退出…"));
+    }
+    if(owned)setStatus(tr("当前冲突读取选择已退役；旧结果不会应用，请明确复核当前选择。"));
+}
+void MainWindow::retireRecoveryConflictRead(bool close){
+    if(!recoveryConflictSelection_)return;
+    auto dialog=recoveryConflictSelection_->dialog;
+    retireRecoveryConflictReadStatus(dialog.data());
+    recoveryConflictSelection_.reset();++recoveryConflictEpoch_;
+    if(close&&dialog)dialog->reject();
+}
+void MainWindow::refreshRecoveryConflictReadControls(){
+    if(!recoveryConflictSelection_||!recoveryConflictSelection_->dialog)return;
+    const auto &s=*recoveryConflictSelection_;auto *dialog=s.dialog.data();
+    const bool compatibleActive=!active_||(active_->recoveryConflictPresentation&&active_->recoveryConflictPresentation->dialog==s.dialog&&
+        active_->recoveryConflictPresentation->selection!=s.selection);
+    const bool enabled=recoveryConflictSelectionCurrent(s)&&compatibleActive&&!pending_;
+    for(auto *b:{dialog->findChild<QPushButton*>("recoveryLiveWhole"),dialog->findChild<QPushButton*>("recoveryLiveText")})if(b)b->setEnabled(enabled);
+}
+void MainWindow::requestRecoveryConflictRead(bool text){
+    if(!recoveryConflictSelection_||!recoveryConflictSelectionCurrent(*recoveryConflictSelection_)||pending_)return;
+    const auto &s=*recoveryConflictSelection_;
+    if(active_&&(!active_->recoveryConflictPresentation||active_->recoveryConflictPresentation->dialog!=s.dialog||
+        active_->recoveryConflictPresentation->selection==s.selection))return;
+    gitdock::v1::Request req;
+    if(text){auto *q=req.mutable_text_conflict();q->set_tree_id(s.tree);q->set_snapshot_id(s.snapshot);q->set_path_key(s.path);q->set_explicitly_read_selected(true);}
+    else{auto *q=req.mutable_binary_conflict();q->set_tree_id(s.tree);q->set_snapshot_id(s.snapshot);q->set_path_key(s.path);q->set_explicit_review(true);}
+    Job job{text?Kind::TextConflict:Kind::BinaryConflict,std::move(req)};job.recoveryConflictPresentation=s;
+    if(auto *label=s.dialog->findChild<QLabel*>("recoveryConflictReadStatus"))
+        label->setText(active_?tr("已明确选择新路径；等待原读取退出，不应用原结果。"):tr("正在读取所选路径；真实索引和工作树不会被修改。"));
+    queue(std::move(job));refreshRecoveryConflictReadControls();
+}
+void MainWindow::retainRecoveryConflictRead(QDialog *detail,const gitdock::v1::RecoveryLive &live,const Job &owner,bool text){
+    using namespace gitdock::v1;
+    auto *rows=detail->findChild<QTableWidget*>("recoveryLiveRows");auto *whole=detail->findChild<QPushButton*>("recoveryLiveWhole");
+    auto *readText=detail->findChild<QPushButton*>("recoveryLiveText");auto *close=detail->findChild<QPushButton*>("recoveryLiveClose");
+    if(!rows||!whole||!readText||!close||!recoveryReadPresentationCurrent(owner)||live.tree_id()!=repo_.tree_id()||live.index_snapshot_id().size()!=64){delete detail;return;}
+    retireRecoveryConflictRead();const auto &parent=*owner.recoveryReadPresentation;
+    auto selectedPath=[live](int row)->std::string{
+        if(row<0||row>=live.conflicts_size())return {};const auto &path=live.conflicts(row).path_key();if(path.empty())return {};
+        int count=0;for(const auto &entry:live.conflicts())if(entry.path_key()==path)++count;return count==1?path:std::string{};
+    };
+    const auto path=selectedPath(rows->currentRow());if(path.empty()){delete detail;return;}
+    detail->setObjectName("recoveryConflictRetained");detail->setAttribute(Qt::WA_DeleteOnClose);detail->setWindowModality(Qt::NonModal);detail->setModal(false);
+    recoveryConflictSelection_=RecoveryConflictPresentation{detail,parent.page,parent.navigation,++recoveryConflictEpoch_,0,0,0,parent.repository,parent.tree,parent.head,repo_.root(),live.index_snapshot_id(),path};
+    auto *status=label(tr("选择路径后必须明确复核；原查询的任务记录保留。"));status->setObjectName("recoveryConflictReadStatus");status->setTextFormat(Qt::PlainText);detail->layout()->addWidget(status);
+    connect(detail,&QDialog::finished,this,[this,detail](int){if(recoveryConflictSelection_&&recoveryConflictSelection_->dialog==detail)retireRecoveryConflictRead(false);});
+    connect(rows,&QTableWidget::currentCellChanged,detail,[this,detail,selectedPath,status](int row,int,int,int){
+        if(!recoveryConflictSelection_||recoveryConflictSelection_->dialog!=detail)return;
+        auto &s=*recoveryConflictSelection_;const auto next=selectedPath(row);
+        if(next!=s.path){retireRecoveryConflictReadStatus(detail);
+            s.path=next;s.selection=++recoveryConflictEpoch_;
+            status->setText(tr("已更换所选路径，原读取结果不会应用。请明确复核当前选择。"));}
+        refreshRecoveryConflictReadControls();
+    });
+    connect(whole,&QPushButton::clicked,detail,[this,whole]{if(whole->isEnabled())requestRecoveryConflictRead(false);});
+    connect(readText,&QPushButton::clicked,detail,[this,readText]{if(readText->isEnabled())requestRecoveryConflictRead(true);});
+    connect(close,&QPushButton::clicked,detail,&QDialog::reject);
+    detail->show();requestRecoveryConflictRead(text);
+}
+void MainWindow::completeRecoveryConflictRead(const Job &job,const gitdock::v1::Response &r,bool current){
+    if(!job.recoveryConflictPresentation)return;
+    const bool selected=current&&recoveryConflictViewOwns(job)&&job.recoveryConflictPresentation->statusEpoch==recoveryConflictStatusEpoch_&&!pending_;
+    if(!selected){
+        // Only neutralize the still-owned old query status, never the new
+        // local selection or an unrelated page's newer status.
+        const auto &s=*job.recoveryConflictPresentation;
+        if(!pending_&&recoveryConflictSelection_&&recoveryConflictSelection_->dialog==s.dialog&&
+            s.statusEpoch==recoveryConflictStatusEpoch_&&r.generation()==job.request.generation()&&
+            ((r.has_failure()&&r.failure().code()>=gitdock::v1::INVALID_REQUEST&&r.failure().code()<=gitdock::v1::UNSUPPORTED&&!r.failure().message().empty())||(job.kind==Kind::TextConflict&&r.has_text_conflict()&&r.text_conflict().has_query()&&r.text_conflict().query().SerializeAsString()==job.request.text_conflict().SerializeAsString())||
+             (job.kind==Kind::BinaryConflict&&r.has_binary_conflict()&&r.binary_conflict().has_query()&&r.binary_conflict().query().SerializeAsString()==job.request.binary_conflict().SerializeAsString())))
+            setStatus(tr("原冲突读取已退出，旧结果未应用；请明确复核当前选择。"));
+        refreshRecoveryConflictReadControls();return;
+    }
+    auto dialog=job.recoveryConflictPresentation->dialog;
+    if(r.has_failure()){
+        if(r.failure().code()<gitdock::v1::INVALID_REQUEST||r.failure().code()>gitdock::v1::UNSUPPORTED||r.failure().message().empty()){offline(tr("所选冲突失败响应无效，请重新打开仓库。"));return;}
+        if(dialog)if(auto *status=dialog->findChild<QLabel*>("recoveryConflictReadStatus"))status->setText(qs(r.failure().message()));
+        setStatus(qs(r.failure().message()));refreshRecoveryConflictReadControls();return;
+    }
+    const bool text=job.kind==Kind::TextConflict&&r.has_text_conflict()&&r.text_conflict().has_query()&&
+        r.text_conflict().query().SerializeAsString()==job.request.text_conflict().SerializeAsString();
+    const bool binary=job.kind==Kind::BinaryConflict&&r.has_binary_conflict()&&r.binary_conflict().has_query()&&
+        r.binary_conflict().query().SerializeAsString()==job.request.binary_conflict().SerializeAsString();
+    if(!text&&!binary){offline(tr("所选冲突响应与当前请求不一致，请重新打开仓库。"));return;}
+    retireRecoveryConflictRead();setStatus(tr("当前所选冲突已只读核对"));
+    if(text)showTextConflictPreview(r.text_conflict());else showBinaryConflictPreview(r.binary_conflict());
+}
+
+namespace {
+// GD182-B: display only the native, same-path stage mapping. The stage
+// choices and all existing candidate/write guards remain unchanged.
+bool rebaseDirectionKnown(const gitdock::v1::BinaryConflictPreview &v,size_t len){
+    const auto valid=[len](const std::string &oid){return oid.size()==len&&oid.find_first_not_of("0123456789abcdef")==std::string::npos&&oid.find_first_not_of('0')!=std::string::npos;};
+    if(v.sequence()!="rebase"||!v.has_rebase_direction())return false;
+    if(v.sides_size()!=3)return false;
+    for(int i=0;i<3;++i){const auto &side=v.sides(i);if(side.stage()!=uint(i+1)||(side.mode()!=0100644&&side.mode()!=0100755)||!valid(side.oid()))return false;}
+    const auto &d=v.rebase_direction();
+    return d.base_head_oid()==v.head_oid()&&d.base_head_oid()!=d.replay_oid()&&valid(d.base_head_oid())&&valid(d.replay_oid())&&valid(d.onto_oid())&&valid(d.replay_parent_oid());
+}
+QString rebaseDirectionText(const gitdock::v1::BinaryConflictPreview &v,size_t len,bool full=false){
+    if(v.sequence().find("rebase")==std::string::npos)return {};
+    if(!rebaseDirectionKnown(v,len))return QObject::tr("变基两侧提交身份未知；保留原始 Stage 2 / 3，不猜测方向。");
+    const auto &d=v.rebase_direction();
+    const auto show=[full](const std::string &oid){return full?qs(oid):qs(oid).left(12);};
+    return QObject::tr("基底 Stage 2（本步 HEAD）%1；重放 Stage 3（原提交）%2；变基起点 onto %3")
+        .arg(show(d.base_head_oid()),show(d.replay_oid()),show(d.onto_oid()));
+}
+}
 void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPreview &v){
     using namespace gitdock::v1;const auto &q=v.query();const auto choice=q.choice();const size_t len=repo_.object_format()=="sha256"?64:40;
     const auto validOid=[len](const std::string &oid){return oid.size()==len&&oid.find_first_not_of("0123456789abcdef")==std::string::npos;};
@@ -77,6 +238,12 @@ void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPrev
         (choice!=BINARY_CONFLICT_OBSERVE&&choice!=BINARY_CONFLICT_STAGE2&&choice!=BINARY_CONFLICT_STAGE3&&choice!=BINARY_CONFLICT_DELETE)){bad();return;}
     QDialog dlg(this);dlg.resize(1030,560);dlg.setWindowTitle(tr("整份二进制 / 冲突版本 · 私有复核"));
     auto *l=column(&dlg);auto *title=label(tr("文件：%1\n检测现场：%2；固定 HEAD：%3\n阶段 2 / 3 为原始 Git 来源；合并中我方 / 对方，变基中目标 / 重放。").arg(qs(v.display_path()),v.sequence().empty()?tr("未检测到序列"):qs(v.sequence()),qs(v.head_oid())));title->setTextFormat(Qt::PlainText);l->addWidget(title);
+    const auto direction=rebaseDirectionText(v,len);
+    if(!direction.isEmpty()){
+        title->setObjectName("binaryConflictRebaseDirection");
+        title->setText(tr("文件：%1\n检测现场：%2；固定 HEAD：%3\n%4").arg(qs(v.display_path()),qs(v.sequence()),qs(v.head_oid()),direction));
+        title->setToolTip(rebaseDirectionText(v,len,true));title->setAccessibleName(title->toolTip());
+    }
     auto *table=new QTableWidget(3,6);table->setObjectName("binaryConflictStages");table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setHorizontalHeaderLabels({tr("阶段"),tr("模式"),tr("对象"),tr("字节"),tr("原始摘要 SHA-256"),tr("状态")});table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);table->horizontalHeader()->setSectionResizeMode(4,QHeaderView::Stretch);l->addWidget(table);
     auto verified=[](const BinaryConflictSide &s){return s.status()=="verified_binary"||s.status()=="verified_whole";};
@@ -97,8 +264,8 @@ void MainWindow::showBinaryConflictPreview(const gitdock::v1::BinaryConflictPrev
             if((j==2&&!missing&&validOid(s.oid()))||(j==4&&good&&digest.size()==64))cell->setData(Qt::UserRole,cell->text());
             table->setItem(i,j,cell);
         }
-        if(good&&i==1)pick->addItem(v.sides(2).status()=="missing"?tr("保留存在的整份 Stage 2"):v.sequence()=="merge"?tr("整份 Stage 2（我方）"):tr("整份 Stage 2（目标 / 原始阶段）"),BINARY_CONFLICT_STAGE2);
-        if(good&&i==2)pick->addItem(v.sides(1).status()=="missing"?tr("保留存在的整份 Stage 3"):v.sequence()=="merge"?tr("整份 Stage 3（对方）"):tr("整份 Stage 3（重放 / 原始阶段）"),BINARY_CONFLICT_STAGE3);
+        if(good&&i==1)pick->addItem(v.sides(2).status()=="missing"?tr("保留存在的整份 Stage 2"):v.sequence()=="merge"?tr("整份 Stage 2（我方）"):rebaseDirectionKnown(v,len)?tr("整份 Stage 2（基底）"):tr("整份 Stage 2（原始阶段）"),BINARY_CONFLICT_STAGE2);
+        if(good&&i==2)pick->addItem(v.sides(1).status()=="missing"?tr("保留存在的整份 Stage 3"):v.sequence()=="merge"?tr("整份 Stage 3（对方）"):rebaseDirectionKnown(v,len)?tr("整份 Stage 3（重放）"):tr("整份 Stage 3（原始阶段）"),BINARY_CONFLICT_STAGE3);
     }
     pick->addItem(tr("移除该路径（仅私有候选）"),BINARY_CONFLICT_DELETE);
     const bool proof=choice!=BINARY_CONFLICT_OBSERVE;
@@ -204,7 +371,13 @@ void MainWindow::showTextConflictPreview(const gitdock::v1::TextConflictPreview 
     }else if(!q.expected_binding().empty()||!q.draft().empty()||p.query().choice()!=BINARY_CONFLICT_OBSERVE||p.candidate_verified()||p.other_paths_unchanged()||
         p.before_conflicts()==0||p.before_conflicts()!=p.after_conflicts()||!p.candidate_oid().empty()){bad();return;}
     QDialog dlg(this);dlg.setWindowTitle(tr("真实文本冲突 · 私有候选复核"));dlg.resize(1120,700);auto *l=column(&dlg);
-    l->addWidget(label(tr("文件：%1；固定 HEAD：%2；原始 UTF-8 LF 文本 %3 字节，%4 个完整冲突块。").arg(qs(p.display_path()),qs(p.head_oid())).arg(v.live_size()).arg(v.blocks_size())));
+    auto *title=label(tr("文件：%1；固定 HEAD：%2；原始 UTF-8 LF 文本 %3 字节，%4 个完整冲突块。").arg(qs(p.display_path()),qs(p.head_oid())).arg(v.live_size()).arg(v.blocks_size()));
+    title->setTextFormat(Qt::PlainText);l->addWidget(title);
+    const auto direction=rebaseDirectionText(p,len);
+    if(!direction.isEmpty()){
+        title->setObjectName("textConflictRebaseDirection");title->setText(title->text()+"\n"+direction);
+        title->setToolTip(rebaseDirectionText(p,len,true));title->setAccessibleName(title->toolTip());
+    }
     auto *markerRows=new QTableWidget(v.blocks_size(),4);markerRows->setObjectName("textConflictBlocks");markerRows->setEditTriggers(QAbstractItemView::NoEditTriggers);
     markerRows->setHorizontalHeaderLabels({tr("开始行"),tr("共同祖先行"),tr("分隔行"),tr("结束行")});markerRows->horizontalHeader()->setStretchLastSection(true);markerRows->setMaximumHeight(125);l->addWidget(markerRows);
     quint32 previous=0;for(int i=0;i<v.blocks_size();++i){const auto &b=v.blocks(i);
@@ -216,7 +389,15 @@ void MainWindow::showTextConflictPreview(const gitdock::v1::TextConflictPreview 
         shown=std::max(shown,s.lines_size());
     }
     auto *lines=new QTableWidget(shown,5);lines->setObjectName("textConflictSources");lines->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    lines->setHorizontalHeaderLabels({tr("原始行"),tr("共同祖先"),tr("目标 Stage2"),tr("重放 Stage3"),tr("实际工作文件（只读脱敏）")});for(int j=1;j<5;++j)lines->horizontalHeader()->setSectionResizeMode(j,QHeaderView::Stretch);l->addWidget(lines,1);
+    lines->setHorizontalHeaderLabels({tr("原始行"),tr("共同祖先"),tr("目标 Stage2"),tr("重放 Stage3"),tr("实际工作文件（只读脱敏）")});
+    if(!direction.isEmpty()){
+        // Labels refer to the same immutable receipt, never current branch
+        // display text. Unknown stays explicitly numbered instead.
+        const bool known=rebaseDirectionKnown(p,len);
+        lines->horizontalHeaderItem(2)->setText(known?tr("基底 Stage 2"):tr("Stage 2（身份未知）"));
+        lines->horizontalHeaderItem(3)->setText(known?tr("重放 Stage 3"):tr("Stage 3（身份未知）"));
+        if(known){lines->horizontalHeaderItem(2)->setToolTip(qs(p.rebase_direction().base_head_oid()));lines->horizontalHeaderItem(3)->setToolTip(qs(p.rebase_direction().replay_oid()));}
+    }for(int j=1;j<5;++j)lines->horizontalHeader()->setSectionResizeMode(j,QHeaderView::Stretch);l->addWidget(lines,1);
     for(int i=0;i<shown;++i){
         lines->setItem(i,0,new QTableWidgetItem(QString::number(i+1)));
         for(int j=0;j<3;++j)if(i<v.text_sides(j).lines_size()){const auto &s=v.text_sides(j).lines(i);if(s.line()!=uint(i+1)){bad();return;}lines->setItem(i,j+1,new QTableWidgetItem(qs(s.text())));}

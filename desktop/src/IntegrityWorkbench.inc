@@ -24,6 +24,12 @@ void MainWindow::buildIntegrityWorkbench(){
     integrityRows_=new QTableWidget(0,3);integrityRows_->setObjectName("integrityWorkbenchRows");integrityRows_->setHorizontalHeaderLabels({tr("问题"),tr("对象类型"),tr("完整对象标识")});integrityRows_->setEditTriggers(QAbstractItemView::NoEditTriggers);integrityRows_->setSelectionBehavior(QAbstractItemView::SelectRows);integrityRows_->setSelectionMode(QAbstractItemView::SingleSelection);integrityRows_->verticalHeader()->hide();integrityRows_->horizontalHeader()->setMinimumSectionSize(40);
     integrityRows_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);integrityRows_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);integrityRows_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);
     integrityRows_->setTextElideMode(Qt::ElideRight);integrityRows_->setMinimumHeight(integrityRows_->fontMetrics().lineSpacing()*3+24);integrityRows_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);f.results->addWidget(integrityRows_,1);
+    integrityObjectReadAction_=new QAction(tr("只读核对所选对象元数据"),integrityRows_);integrityObjectReadAction_->setObjectName("integrityWorkbenchObjectRead");
+    integrityObjectReadAction_->setToolTip(tr("读取所选完整对象标识、类型及大小；不执行修复。"));
+    integrityRows_->addAction(integrityObjectReadAction_);integrityRows_->setContextMenuPolicy(Qt::ActionsContextMenu);
+    integrityRows_->setAccessibleDescription(tr("选择诊断对象后右键或双击，可单独读取元数据；原报告不变。"));
+    connect(integrityObjectReadAction_,&QAction::triggered,this,&MainWindow::submitIntegrityObjectRead);
+    connect(integrityRows_,&QTableWidget::cellDoubleClicked,this,[this](int row,int){if(row==integrityRows_->currentRow())submitIntegrityObjectRead();});
     integrityRawToggle_=button(tr("已脱敏诊断"));integrityRawToggle_->setObjectName("integrityWorkbenchRawToggle");f.results->addWidget(integrityRawToggle_);
     integrityRaw_=new QPlainTextEdit;integrityRaw_->setObjectName("integrityWorkbenchRaw");integrityRaw_->setReadOnly(true);integrityRaw_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);integrityRaw_->setPlaceholderText(tr("原始进程输出未采集；只显示已核验的结构化诊断"));integrityRaw_->hide();f.results->addWidget(integrityRaw_,1);
     integritySelected_=new QPlainTextEdit;integritySelected_->setObjectName("integrityWorkbenchSelected");integritySelected_->setReadOnly(true);integritySelected_->setAccessibleName(tr("所选完整对象标识"));integritySelected_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));integritySelected_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);integritySelected_->setFixedHeight(integritySelected_->fontMetrics().lineSpacing()*2+22);integritySelected_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);integritySelected_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);integritySelected_->setPlaceholderText(tr("选择问题后显示完整对象标识"));f.resultActions->addWidget(integritySelected_,1);
@@ -37,8 +43,8 @@ void MainWindow::buildIntegrityWorkbench(){
     connect(integrityReach_,&QCheckBox::toggled,this,changed);connect(integrityIgnore_,&QCheckBox::toggled,this,changed);
     connect(integrityFilter_,&QComboBox::currentIndexChanged,this,[this]{integrityCommitsOnly_=false;filterIntegrityWorkbench();});
     connect(integrityDangling_,&QPushButton::clicked,this,[this]{if(!integrityWorkbenchCurrent())return;{QSignalBlocker b(integrityFilter_);integrityFilter_->setCurrentIndex(1);}integrityCommitsOnly_=true;filterIntegrityWorkbench();});
-    connect(integrityRows_,&QTableWidget::itemSelectionChanged,this,&MainWindow::updateIntegrityWorkbench);
-    connect(integrityRows_,&QTableWidget::currentCellChanged,this,&MainWindow::updateIntegrityWorkbench);
+    connect(integrityRows_,&QTableWidget::itemSelectionChanged,this,&MainWindow::integritySelectionChanged);
+    connect(integrityRows_,&QTableWidget::currentCellChanged,this,&MainWindow::integritySelectionChanged);
     connect(integrityRawToggle_,&QPushButton::clicked,this,[this]{if(integrityWorkbenchCurrent())integrityRaw_->setVisible(!integrityRaw_->isVisible());});
     connect(integrityCopy_,&QPushButton::clicked,this,[this]{const auto oid=integrityWorkbenchSelectedOid();if(!oid.isEmpty())QApplication::clipboard()->setText(oid);});
     connect(integrityLocate_,&QPushButton::clicked,this,[this]{
@@ -65,30 +71,109 @@ void MainWindow::openIntegrityWorkbench(){
 void MainWindow::invalidateIntegrityWorkbench(){
     if(!integrityWorkbench_)return;
     const bool own=integrityQuery_&&active_&&!pending_&&active_->kind==Kind::IntegrityWorkbench&&active_->request.request_id()==integrityRequest_&&active_->request.generation()==integrityGeneration_&&generation_==integrityGeneration_&&active_->request.maintenance_integrity().SerializeAsString()==integrityQuery_->SerializeAsString();
+    retireIntegrityObjectRead();integrityReportSource_.clear();integrityDisplayGeneration_=0;
     ++integrityEpoch_;integrityQuery_.reset();integrityResult_.reset();integrityRequest_=integrityGeneration_=integritySubmittedEpoch_=0;integrityCommitsOnly_=false;
     {QSignalBlocker a(integrityRows_),b(integrityFilter_);integrityRows_->setRowCount(0);integrityFilter_->setCurrentIndex(0);}
     integrityFacts_->setRowCount(0);integritySelected_->clear();integrityRaw_->clear();integrityRaw_->hide();integritySummary_->setText(tr("检查汇总 · 待校验"));integrityStatus_->setText(tr("选择已变化；旧结果已失效，请明确重新校验。"));
     if(own){++generation_;cancelActive();}
 }
-bool MainWindow::integrityWorkbenchCurrent() const{
-    return hasRepo_&&handshaken_&&core_.ready()&&!active_&&!pending_&&pages_->currentWidget()==integrityWorkbench_&&integrityTree_==repo_.tree_id()&&integrityQuery_&&integrityResult_&&integrityRequest_>0&&integrityGeneration_==generation_&&integritySubmittedEpoch_==integrityEpoch_&&integrityQuery_->tree_id()==integrityTree_&&integrityQuery_->reachability()==integrityReach_->isChecked()&&integrityQuery_->ignore_reflogs()==integrityIgnore_->isChecked()&&integrityResult_->tree_id()==integrityTree_&&integrityResult_->reachability()==integrityQuery_->reachability()&&integrityResult_->ignore_reflogs()==integrityQuery_->ignore_reflogs();
+bool MainWindow::integrityReportDisplayCurrent() const{
+    // The scan receipt keeps its original request/generation. Only an
+    // explicitly selected metadata read advances this presentation epoch.
+    return hasRepo_&&handshaken_&&core_.ready()&&!pending_&&(!active_||active_->kind==Kind::IntegrityObjectRead)&&
+        pages_->currentWidget()==integrityWorkbench_&&integrityTree_==repo_.tree_id()&&integrityQuery_&&integrityResult_&&integrityRequest_>0&&
+        integrityDisplayGeneration_==generation_&&integrityReportSource_.size()==32&&integrityReportSource_==componentIntegritySourceDigest()&&
+        integritySubmittedEpoch_==integrityEpoch_&&integrityQuery_->tree_id()==integrityTree_&&integrityQuery_->reachability()==integrityReach_->isChecked()&&
+        integrityQuery_->ignore_reflogs()==integrityIgnore_->isChecked()&&integrityResult_->tree_id()==integrityTree_&&
+        integrityResult_->reachability()==integrityQuery_->reachability()&&integrityResult_->ignore_reflogs()==integrityQuery_->ignore_reflogs();
+}
+bool MainWindow::integrityWorkbenchCurrent() const{return !active_&&integrityReportDisplayCurrent();}
+const gitdock::v1::MaintenanceIntegrityRow *MainWindow::integritySelectedRow() const{
+    if(!integrityReportDisplayCurrent())return nullptr;
+    const auto selected=integrityRows_->selectionModel()->selectedRows();const int row=integrityRows_->currentRow();
+    if(selected.size()!=1||row<0||row>=integrityResult_->rows_size()||row>=integrityRows_->rowCount()||selected.front().row()!=row||integrityRows_->isRowHidden(row))return nullptr;
+    const auto &entry=integrityResult_->rows(row);const auto exact=qs(entry.oid());
+    const auto *oid=integrityRows_->item(row,2),*type=integrityRows_->item(row,1);
+    if(!oid||!type||!queryPageOid(entry.oid(),repo_.object_format())||oid->text()!=exact||oid->data(Qt::UserRole).toString()!=exact||
+       type->text()!=qs(entry.object_type())||type->data(Qt::UserRole).toString()!=type->text())return nullptr;
+    return &entry;
 }
 QString MainWindow::integrityWorkbenchSelectedOid() const{
-    if(!integrityWorkbenchCurrent())return {};
-    const auto selected=integrityRows_->selectionModel()->selectedRows();const int row=integrityRows_->currentRow();
-    if(selected.size()!=1||row<0||row>=integrityResult_->rows_size()||row>=integrityRows_->rowCount()||selected.front().row()!=row||integrityRows_->isRowHidden(row)||!integrityRows_->item(row,2))return {};
-    const auto &oid=integrityResult_->rows(row).oid();const auto exact=qs(oid);
-    return queryPageOid(oid,repo_.object_format())&&integrityRows_->item(row,2)->text()==exact&&integrityRows_->item(row,2)->data(Qt::UserRole).toString()==exact?exact:QString{};
+    const auto *row=integritySelectedRow();return row?qs(row->oid()):QString{};
+}
+void MainWindow::retireIntegrityObjectRead(){
+    integrityObjectSelection_.reset();
+    if(auto *dialog=integrityObjectDialog_.data()){integrityObjectDialog_.clear();dialog->reject();}
+}
+void MainWindow::integritySelectionChanged(){
+    const auto *row=integritySelectedRow();
+    if(integrityObjectSelection_&&(!row||row->SerializeAsString()!=integrityObjectSelection_->row)){
+        retireIntegrityObjectRead();
+        // Keep the genuine scan and newly selected row. Drain the old
+        // passive query without dispatching another or changing the report.
+        integrityStatus_->setText(tr("对象选择已变化；旧元数据不再适用，请明确读取当前选择。"));
+    }
+    updateIntegrityWorkbench();
+}
+void MainWindow::submitIntegrityObjectRead(){
+    updateIntegrityWorkbench();
+    const auto *row=integritySelectedRow();
+    if(!row||!integrityWorkbenchCurrent()||!integrityObjectReadAction_->isEnabled())return;
+    retireIntegrityObjectRead();
+    IntegrityObjectSelection selection;
+    selection.query.set_tree_id(integrityTree_);selection.query.set_oid(row->oid());selection.row=row->SerializeAsString();
+    selection.scanRequest=integrityRequest_;selection.scanGeneration=integrityGeneration_;selection.scanEpoch=integrityEpoch_;
+    selection.source=integrityReportSource_;selection.request=id_+1;selection.generation=generation_+1;
+    integrityDisplayGeneration_=selection.generation;integrityObjectSelection_=selection;
+    integrityStatus_->setText(tr("正在只读核对所选对象元数据；原完整性报告仍是此前观察。"));
+    gitdock::v1::Request request;*request.mutable_object_metadata()=selection.query;
+    queue({Kind::IntegrityObjectRead,std::move(request)});
+}
+bool MainWindow::integrityObjectReadOwns(const Job &job) const{
+    const auto *row=integritySelectedRow();
+    return row&&integrityObjectSelection_&&job.kind==Kind::IntegrityObjectRead&&job.request.has_object_metadata()&&
+        job.request.request_id()==integrityObjectSelection_->request&&job.request.generation()==integrityObjectSelection_->generation&&
+        job.request.object_metadata().SerializeAsString()==integrityObjectSelection_->query.SerializeAsString()&&
+        integrityObjectSelection_->scanRequest==integrityRequest_&&integrityObjectSelection_->scanGeneration==integrityGeneration_&&
+        integrityObjectSelection_->scanEpoch==integrityEpoch_&&integrityObjectSelection_->source==integrityReportSource_&&
+        row->SerializeAsString()==integrityObjectSelection_->row;
+}
+void MainWindow::completeIntegrityObjectRead(const Job &job,const gitdock::v1::Response &r,bool current){
+    // Old native responses belong only to the retired selection. They may
+    // finish the task audit, but cannot change the new row or open a modal.
+    if(!integrityObjectReadOwns(job))return;
+    const auto *row=integritySelectedRow();const auto &v=r.object_metadata();
+    const bool kind=v.object_type()=="commit"||v.object_type()=="tree"||v.object_type()=="blob"||v.object_type()=="tag";
+    if(!current||r.request_id()!=job.request.request_id()||r.generation()!=job.request.generation()||!r.has_object_metadata()||v.has_preview()||v.tree_id()!=integrityTree_||v.oid()!=row->oid()||!kind||
+       (!row->object_type().empty()&&v.object_type()!=row->object_type())){
+        retireIntegrityObjectRead();integrityStatus_->setText(tr("当前对象元数据未核验；不提供修复或完整健康结论。"));updateIntegrityWorkbench();return;
+    }
+    integrityStatus_->setText(tr("当前所选对象元数据已读取；原完整性报告不重新校验。"));
+    const auto completed=job;const auto data=v;
+    QTimer::singleShot(0,this,[this,completed,data]{
+        if(!active_&&!pending_&&integrityObjectReadOwns(completed))showIntegrityObjectRead(data);
+    });
+}
+void MainWindow::showIntegrityObjectRead(const gitdock::v1::ObjectMetadata &v){
+    if(integrityObjectDialog_||!integrityObjectSelection_||!integrityWorkbenchCurrent())return;
+    auto *dialog=new QDialog(this);integrityObjectDialog_=dialog;dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName("integritySelectedObjectDialog");dialog->setWindowTitle(tr("所选诊断对象 · 只读元数据"));dialog->resize(760,360);
+    auto *layout=column(dialog,10);auto *detail=new QPlainTextEdit(dialog);detail->setReadOnly(true);detail->setObjectName("integritySelectedObjectMetadata");
+    detail->setPlainText(tr("完整对象标识：\n%1\n对象类型：%2\n大小（字节）：%3\n此为单独对象读取，不是完整性再校验或修复。").arg(qs(v.oid()),qs(v.object_type())).arg(qulonglong(v.size())));layout->addWidget(detail);
+    auto *close=new QDialogButtonBox(QDialogButtonBox::Close,dialog);layout->addWidget(close);connect(close,&QDialogButtonBox::rejected,dialog,&QDialog::reject);
+    connect(dialog,&QDialog::finished,this,[this,dialog]{if(integrityObjectDialog_.data()==dialog)integrityObjectDialog_.clear();});
+    dialog->open();
 }
 void MainWindow::updateIntegrityWorkbench(){
     if(!integrityWorkbench_)return;const bool visible=pages_->currentWidget()==integrityWorkbench_;
     integrityWorkbenchNav_->setEnabled(hasRepo_&&!active_);if(!visible)return;
     const bool scope=hasRepo_&&handshaken_&&core_.ready()&&!integrityTree_.empty()&&integrityTree_==repo_.tree_id();
-    if((integrityQuery_||integrityResult_)&&(!scope||integrityGeneration_!=generation_||integritySubmittedEpoch_!=integrityEpoch_))invalidateIntegrityWorkbench();
+    if((integrityQuery_||integrityResult_)&&(!scope||integrityDisplayGeneration_!=generation_||integritySubmittedEpoch_!=integrityEpoch_||integrityReportSource_!=componentIntegritySourceDigest()))invalidateIntegrityWorkbench();
     if(!scope){integritySource_->clear();integrityStatus_->setText(tr("仓库或连接已变化；返回历史并重新打开校验页。"));}
     integrityReach_->setEnabled(scope);integrityIgnore_->setEnabled(scope);integrityRun_->setEnabled(scope&&!active_&&!pending_);
     const bool current=integrityWorkbenchCurrent();integrityFilter_->setEnabled(current);integrityDangling_->setEnabled(current&&integrityResult_->reachability());integrityRawToggle_->setEnabled(current);
-    const auto oid=integrityWorkbenchSelectedOid();integrityCopy_->setEnabled(!oid.isEmpty());integrityLocate_->setEnabled(!oid.isEmpty());if(integritySelected_->toPlainText()!=oid)integritySelected_->setPlainText(oid);
+    const auto oid=integrityWorkbenchSelectedOid();integrityCopy_->setEnabled(current&&!oid.isEmpty());integrityLocate_->setEnabled(current&&!oid.isEmpty());
+    integrityObjectReadAction_->setEnabled(current&&!oid.isEmpty());if(integritySelected_->toPlainText()!=oid)integritySelected_->setPlainText(oid);
     integrityCommand_->setText(tr("git fsck --full · 私有对象副本 · %1 · %2").arg(integrityReach_->isChecked()?tr("验证可达性"):tr("不报告悬空"),integrityIgnore_->isChecked()?tr("排除日志根"):tr("包含已捕获日志根")));
     if(scope&&!active_&&!pending_)setStatus(integrityStatus_->text());
 }
@@ -96,7 +181,8 @@ void MainWindow::submitIntegrityWorkbench(){
     updateIntegrityWorkbench();if(!integrityRun_->isEnabled())return;
     invalidateIntegrityWorkbench();
     gitdock::v1::MaintenanceIntegrityQuery q;q.set_tree_id(integrityTree_);q.set_reachability(integrityReach_->isChecked());q.set_ignore_reflogs(integrityIgnore_->isChecked());
-    integrityQuery_=q;integrityGeneration_=generation_+1;integrityRequest_=id_+1;integritySubmittedEpoch_=integrityEpoch_;
+    integrityReportSource_=componentIntegritySourceDigest();if(integrityReportSource_.size()!=32)return;
+    integrityQuery_=q;integrityGeneration_=generation_+1;integrityDisplayGeneration_=integrityGeneration_;integrityRequest_=id_+1;integritySubmittedEpoch_=integrityEpoch_;
     integrityStatus_->setText(tr("正在校验；改变范围会取消旧结果。"));gitdock::v1::Request request;*request.mutable_maintenance_integrity()=q;queue({Kind::IntegrityWorkbench,std::move(request)});
 }
 void MainWindow::filterIntegrityWorkbench(){
@@ -104,7 +190,7 @@ void MainWindow::filterIntegrityWorkbench(){
     if(!integrityWorkbenchCurrent()){updateIntegrityWorkbench();return;}
     {QSignalBlocker b(integrityRows_);integrityRows_->clearSelection();integrityRows_->setCurrentCell(-1,-1);const int kind=integrityFilter_->currentData().toInt();
         for(int i=0;i<integrityResult_->rows_size();++i){const auto &r=integrityResult_->rows(i);const bool keep=kind==0||r.kind()==kind||(kind==MAINTENANCE_INTEGRITY_KIND_WARNING&&r.kind()==MAINTENANCE_INTEGRITY_KIND_OTHER);integrityRows_->setRowHidden(i,!keep||(integrityCommitsOnly_&&r.object_type()!="commit"));}}
-    updateIntegrityWorkbench();
+    integritySelectionChanged();
 }
 void MainWindow::completeIntegrityWorkbench(const Job &job,const gitdock::v1::Response &r,bool current){
     using namespace gitdock::v1;

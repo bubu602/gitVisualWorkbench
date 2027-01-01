@@ -64,6 +64,7 @@ mod last_modified;
 mod mailmap;
 mod cherry_review;
 mod merge_preview;
+mod merge_direction;
 mod merge_mainline;
 mod merge_strategy;
 mod local_inventory;
@@ -183,6 +184,7 @@ pub struct Context {
     selected_live_hash:Option<Arc<selected_live_hash::LiveHashReceipt>>,
     ordinary_upstream:Option<Arc<upstream_status::UpstreamReceipt>>,
     config_draft_observation:Option<Arc<config_overview::ConfigDraftObservation>>,
+    ftp_mirror_observation:Option<Arc<transport_security::FtpMirrorSeal>>,
     live_remote: Option<Arc<config_overview::LiveRemotePrepared>>,
     live_fetch: Option<Arc<config_overview::LiveFetchPrepared>>,
     live_publication_offer: Option<Arc<config_overview::LivePublicationOffer>>,
@@ -509,6 +511,7 @@ impl Context {
     /// A bounded observation of the actual conflict list, not an execution
     /// plan. Superseded by any unrelated query or a new preview.
     pub fn discard_merge_preview(&mut self){self.merge_preview=None;}
+    pub fn has_bound_merge_direction(&self)->bool{self.merge_preview.as_ref().is_some_and(|p|p.direction.is_some())}
     pub fn remember_merge_preview(&mut self,preview:&crate::pb::MergePreview){
         self.merge_preview=if preview.tree_id==self.repo.tree_id&&preview.status==crate::pb::MergePreviewStatus::MergePreviewConflict as i32{
             Some(Arc::new(preview.clone()))
@@ -796,7 +799,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,config_draft_observation:None,storage_stream_export:None,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_historical_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_tag_detach:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_move:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, replacement_offer:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,config_draft_observation:None,ftp_mirror_observation:None,storage_stream_export:None,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_historical_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_tag_detach:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_move:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, replacement_offer:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

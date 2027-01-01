@@ -1,6 +1,6 @@
 use super::*;
 use super::internal_components::{context_location,verify_head,direct_cache_scope};
-use crate::pb::{ConnectionSecurityQuery,ConnectionSecurity,CredentialHelperObservation,HookObservation,LocalConfigQuery};
+use crate::pb::{ConnectionSecurityQuery,ConnectionSecurity,CredentialHelperObservation,CredentialHelperInventoryState as Inventory,HookObservation,LocalConfigQuery};
 use crate::worktree_capture::{open_root,same_volume_directory,same_volume_regular_file};
 use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt,MetadataExt as CapMetadataExt};
 use cap_std::fs::OpenOptions;
@@ -24,6 +24,48 @@ fn helper(value:&[u8],scoped:bool)->CredentialHelperObservation{
         if let Some(n)=numeric.and_then(|v|v.parse::<u32>().ok()).filter(|n|*n>0&&*n<=604800){r.timeout_seconds=n;r.timeout_known=true;}
     }
     r
+}
+// Only exact simple direct choices receive a fixed bundled command name.
+// Never parse a shell expression into a candidate, resolve a configured
+// executable path, invoke a helper, or disclose original bytes/arguments.
+fn fixed_helper_inventory_name(value:&[u8],scoped:bool)->Option<&'static str>{
+    if scoped{return None;}
+    match value{
+        b"cache"=>Some("credential-cache"),b"osxkeychain"=>Some("credential-osxkeychain"),
+        b"libsecret"=>Some("credential-libsecret"),b"wincred"=>Some("credential-wincred"),_=>None,
+    }
+}
+fn bundled_helper_inventory(raw:&[u8])->Option<HashSet<&str>>{
+    if !raw.ends_with(b"\n")||raw.len()>256*1024{return None;}
+    let text=std::str::from_utf8(raw).ok()?;
+    let mut commands=HashSet::new();let mut count=0;
+    for line in text.lines(){
+        count+=1;
+        if count>8192||line.is_empty()||line.len()>128||
+            !line.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'){return None;}
+        commands.insert(line);
+    }
+    (commands.contains("log")&&commands.contains("credential")).then_some(commands)
+}
+#[cfg(test)]
+mod gd164_inventory_parser_tests{
+    use super::*;
+    #[test]
+    fn only_exact_unambiguous_direct_simple_names_and_complete_catalogue(){
+        assert_eq!(fixed_helper_inventory_name(b"cache",false),Some("credential-cache"));
+        assert_eq!(fixed_helper_inventory_name(b"wincred",false),Some("credential-wincred"));
+        // Existing manager/core normalization is intentionally insufficient
+        // to present a specific bundled command as the same selected row.
+        for value in [b"manager".as_slice(),b"manager-core",b"cache --timeout=900",b"cache;echo x",b" cache",b"store",b"!echo x",b"/private/cache"]{
+            assert_eq!(fixed_helper_inventory_name(value,false),None);
+        }
+        assert_eq!(fixed_helper_inventory_name(b"cache",true),None);
+        let catalog=b"log\ncredential\ncredential-cache\ncredential-cache\n";
+        let actual=bundled_helper_inventory(catalog).unwrap();assert!(actual.contains("credential-cache")&&!actual.contains("credential-wincred"));
+        for raw in [b"log\ncredential".as_slice(),b"log\ncredential\n\n",b"log\ncredential\ncontains space\n",b"log\ncredential\ncredential-cache\0\n",b"log\n",b"credential\n",b"log\rcredential\n",b"log\ncredential\n\xff\n"]{
+            assert!(bundled_helper_inventory(raw).is_none());
+        }
+    }
 }
 #[derive(PartialEq)]
 struct Hooks { rows:Vec<HookObservation>, state:String, lines:Vec<String>, seal:Option<[u8;32]> }
@@ -125,8 +167,19 @@ impl Git{
         let initial_head=if q.verify_component_cache_scope{
             Some(Box::pin(self.selected_cache_head(ctx,&q.tree_id,&cancel)).await?)
         }else{None};
+        // New GD164 inventory is deliberately Linux physical-scope only.
+        // Existing unbound credential/cache observations remain unchanged
+        // everywhere, including when this optional observation is unavailable.
+        let inventory_identity=if cfg!(target_os="linux")&&q.kind==1&&!ctx.repo.bare{
+            ctx.opened_identity.filter(|id|id[0]!=id[1]&&id[1]==id[2]&&repository_identity(&ctx.repo).ok()==Some(*id))
+        }else{None};
         let local=LocalConfigQuery{tree_id:q.tree_id.clone()};
-        let raw=Box::pin(self.direct_config_records(ctx,&local,&cancel)).await?;
+        let stale=||failure(ErrorCode::StaleContext,"直接仓库配置或身份已变化，请重新检测");
+        let (raw,inventory_seal)=if let Some(identity)=inventory_identity{
+            let (raw,seal)=Box::pin(self.direct_config_records_observed(ctx,&local,&cancel)).await?;
+            if !seal.1.matches_fixed_local_config_root(identity[1]){return Err(stale());}
+            (raw,Some(seal))
+        }else{(Box::pin(self.direct_config_records(ctx,&local,&cancel)).await?,None)};
         let mut out=ConnectionSecurity{tree_id:q.tree_id.clone(),kind:q.kind,effective_unknown:true,cache_draft_seconds:q.cache_draft_seconds,..Default::default()};
         let rows=super::config_overview::records(&raw)?;
         if q.verify_component_cache_scope{
@@ -136,10 +189,13 @@ impl Git{
             if !backends.is_empty()&&(backends.len()!=1||backends[0]!=b"files"){return Err(unsupported());}
             out.component_cache_scope=Some(direct_cache_scope(&rows));
         }
+        let mut fixed_inventory_names=Vec::new();
         for (k,v) in rows{
             if include(k){out.includes+=1}
             if k==b"credential.helper"||k.starts_with(b"credential.")&&k.ends_with(b".helper"){
-                out.helpers.push(helper(v,k!=b"credential.helper"));
+                let scoped=k!=b"credential.helper";
+                out.helpers.push(helper(v,scoped));
+                if q.kind==1{fixed_inventory_names.push(fixed_helper_inventory_name(v,scoped));}
                 if out.helpers.len()>64{return Err(limited())}
             }
             if k==b"credential.usehttppath"{out.use_http_path_count+=1;out.use_http_path_true=v.eq_ignore_ascii_case(b"true")||v==b"1";}
@@ -153,6 +209,26 @@ impl Git{
                 if let Ok(s)=std::str::from_utf8(&b){out.capability_list_observed=s.lines().any(|v|v=="log");out.cache_builtin=s.lines().any(|v|v=="credential-cache");out.store_builtin=s.lines().any(|v|v=="credential-store");}
             }
         }
+        if inventory_seal.is_some()&&fixed_inventory_names.iter().any(Option::is_some){
+            // Git builtins/main only: do not scan additional PATH commands,
+            // load user configuration, execute helpers or connect anywhere.
+            if let Ok(scratch)=Self::private_git_cache(ctx,None){
+                let args=["--list-cmds=builtins,main".to_owned()];
+                // Git internally enumerates PATH even for this output
+                // category. The trusted executable is an absolute path;
+                // remove inherited PATH in this new inventory child only.
+                let mut command=self.command(Some(scratch.path()),&args);command.env_remove("PATH").env("GIT_DIR",scratch.path());
+                if let Ok((Some(0),raw))=Box::pin(self.run_child(command,None,cancel.clone(),Duration::from_secs(8),true,None,256*1024)).await{
+                    if let Some(commands)=bundled_helper_inventory(&raw){
+                        for (row,name) in out.helpers.iter_mut().zip(fixed_inventory_names){
+                            if let Some(name)=name{
+                                row.inventory_state=if commands.contains(name){Inventory::Listed as i32}else{Inventory::NotListed as i32};
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if q.kind==3{
             if out.custom_hooks_path_count!=0||out.includes!=0{out.selected_hook_state="effective_path_unknown".into();}
             else{
@@ -164,7 +240,15 @@ impl Git{
                 out.hooks=observation.rows;out.selected_hook_state=observation.state;out.script_lines=observation.lines;
             }
         }
-        if Box::pin(self.direct_config_records(ctx,&local,&cancel)).await?!=raw{return Err(failure(ErrorCode::StaleContext,"直接仓库配置已变化，请重新检测"))}
+        if let (Some(identity),Some(seal))=(inventory_identity,inventory_seal){
+            let (again,next)=Box::pin(self.direct_config_records_observed(ctx,&local,&cancel)).await?;
+            // Exact raw records alone do not detect replacement by a new
+            // same-byte inode. Include the entire existing private seal.
+            if again!=raw||next!=seal||!next.1.matches_fixed_local_config_root(identity[1])||
+                ctx.opened_identity!=Some(identity)||repository_identity(&ctx.repo).ok()!=Some(identity){return Err(stale());}
+        }else if Box::pin(self.direct_config_records(ctx,&local,&cancel)).await?!=raw{
+            return Err(failure(ErrorCode::StaleContext,"直接仓库配置已变化，请重新检测"));
+        }
         if let Some(head)=initial_head{if Box::pin(self.selected_cache_head(ctx,&q.tree_id,&cancel)).await?!=head{return Err(failure(ErrorCode::StaleContext,"HEAD 已变化，请重新打开"));}}
         if *cancel.borrow(){return Err(canceled())}
         Ok(out)

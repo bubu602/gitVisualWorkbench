@@ -53,8 +53,7 @@ fn flow11_real_merge_candidate_review_and_published_merge_revert_boundary_both_f
         let Reply::Repository(r)=c.open(dir,true)else{panic!("open divergent fixture")};
         let before=snapshot(dir);
         let Reply::MergePreview(preview)=c.call(Action::MergePreview(MergePreviewQuery{
-            tree_id:r.tree_id.clone(),left_oid:target.clone(),right_oid:source.clone()
-        }))else{panic!("actual merge preview")};
+            tree_id:r.tree_id.clone(),left_oid:target.clone(),right_oid:source.clone(),..Default::default()}))else{panic!("actual merge preview")};
         assert_eq!(preview.status,MergePreviewStatus::MergePreviewConflict as i32);
         assert_eq!(preview.base_oid,base);assert_eq!(preview.total,1);
         assert_eq!(preview.entries[0].path_key,b"focus.txt");

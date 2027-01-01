@@ -58,10 +58,12 @@ impl Git{
         // again using the pinned commits and original path bytes.
         let preview=ctx.merge_preview.as_ref().ok_or_else(||failure(ErrorCode::StaleContext,"请先重新读取合并预览"))?;
         if preview.status!=MergePreviewStatus::MergePreviewConflict as i32||preview.base_oid!=q.base_oid||
-            preview.left_oid!=q.left_oid||preview.right_oid!=q.right_oid||preview.tree_id!=q.tree_id||
+            preview.left_oid!=q.left_oid||preview.right_oid!=q.right_oid||preview.tree_id!=q.tree_id||preview.direction!=q.direction||
             !preview.entries.iter().any(|entry|entry.path_key==q.path_key){
             return Err(failure(ErrorCode::StaleContext,"该路径不在本次已显示的固定合并冲突中"));
         }
+        if q.direction.is_some()&&!cfg.files_backend{return Err(unsupported());}
+        super::merge_direction::recheck(ctx,&q.tree_id,&q.left_oid,&q.right_oid,q.direction.as_ref(),&cancel)?;
         let shallow=|raw:Vec<u8>|->Result<()>{if boolean(&raw)?{Err(failure(ErrorCode::StaleContext,"浅克隆边界已变化，请重新打开仓库"))}else{Ok(())}};
         shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
         let scratch=Box::pin(self.private_object_view(ctx,&cancel)).await?;
@@ -75,8 +77,9 @@ impl Git{
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
         if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"冲突来源所属仓库已改变"));}
+        super::merge_direction::recheck(ctx,&q.tree_id,&q.left_oid,&q.right_oid,q.direction.as_ref(),&cancel)?;
         Ok(MergeConflictContext{tree_id:q.tree_id.clone(),left_oid:q.left_oid.clone(),right_oid:q.right_oid.clone(),
             base_oid:q.base_oid.clone(),path_key:q.path_key.clone(),display_path:path_display(&q.path_key),offset:q.offset,
-            sides,has_more:q.offset+PAGE<total})
+            sides,has_more:q.offset+PAGE<total,direction:q.direction.clone()})
     }
 }

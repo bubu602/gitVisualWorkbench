@@ -1,5 +1,6 @@
 //! Fixed local ref resolution and signature presence, not cryptographic verification.
 use super::*;
+mod ssh_verify;
 use crate::pb::{ExactRefQuery,ExactRefResults,ExactRefRow,SignatureMetadataQuery,SignatureMetadata};
 
 fn safe_name(name:&str)->bool{

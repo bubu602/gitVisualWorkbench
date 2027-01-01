@@ -97,3 +97,47 @@ fn binary_conflict_preview_actual_merge_binary_delete_modify_whole_choices_both_
         }
     }
 }
+
+#[test]
+fn binary_conflict_rebase_named_direction_exact_second_pick_and_drift_both_formats(){
+    for format in ["sha1","sha256"]{
+        let d=workspace_fixture(format);let p=d.path();
+        std::fs::write(p.join("focus.txt"),b"base\nkeep\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","base"]);
+        git(p,&["switch","-c","replay"]);
+        std::fs::write(p.join("independent"),b"first replay\n").unwrap();git(p,&["add","."]);git(p,&["commit","-qm","first replay"]);
+        std::fs::write(p.join("focus.txt"),b"second replay\nkeep\n").unwrap();git(p,&["commit","-qam","second replay"]);
+        let native=|args:&[&str]|String::from_utf8(git(p,args)).unwrap().trim().to_owned();
+        let replay=native(&["rev-parse","HEAD"]);let parent=native(&["rev-parse","HEAD^"]);
+        git(p,&["switch","main"]);std::fs::write(p.join("focus.txt"),b"target\nkeep\n").unwrap();git(p,&["commit","-qam","target"]);
+        let onto=native(&["rev-parse","HEAD"]);git(p,&["switch","replay"]);
+        let mut cmd=Command::new(executable());for(k,_)in std::env::vars_os(){if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(k);}}
+        let result=cmd.current_dir(p).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"}).env("GIT_OPTIONAL_LOCKS","0")
+            .args(["-c","maintenance.auto=false","-c","gc.auto=0","rebase","--merge","main"]).output().unwrap();
+        assert_eq!(result.status.code(),Some(1));let head=native(&["rev-parse","HEAD"]);assert_ne!(head,onto);assert_eq!(native(&["rev-parse","REBASE_HEAD"]),replay);
+        for (i,commit) in [parent.as_str(),head.as_str(),replay.as_str()].iter().enumerate(){
+            assert_eq!(native(&["rev-parse",&format!(":{}:focus.txt",i+1)]),native(&["rev-parse",&format!("{commit}:focus.txt")]));
+        }
+        let before=snapshot(p);let mut c=Client::new();c.hello();
+        let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
+        let Reply::RecoveryLive(live)=c.call(Action::RecoveryLive(RecoveryLiveQuery{tree_id:repo.tree_id.clone()}))else{panic!("live")};
+        assert_eq!((live.step,live.total),(2,2));let q=BinaryConflictQuery{tree_id:repo.tree_id,snapshot_id:live.index_snapshot_id,path_key:b"focus.txt".to_vec(),choice:C::BinaryConflictObserve as i32,explicit_review:true,expected_binding:vec![]};
+        let Reply::BinaryConflict(v)=c.call(Action::BinaryConflict(q.clone()))else{panic!("actual conflict")};
+        let direction=v.rebase_direction.as_ref().expect("verified same-path direction");
+        assert_eq!((&direction.base_head_oid,&direction.replay_oid,&direction.onto_oid,&direction.replay_parent_oid),(&head,&replay,&onto,&parent));
+        assert!(v.source_index_head_rechecked&&!v.execution_allowed);assert_unchanged(&before,p);
+        // The fixture changes only one existing metadata name. A fresh
+        // observation must report Unknown and the old candidate token fails.
+        std::fs::write(p.join(".git/rebase-merge/stopped-sha"),format!("{onto}\n")).unwrap();let changed=snapshot(p);
+        let Reply::BinaryConflict(u)=c.call(Action::BinaryConflict(q.clone()))else{panic!("raw stages retained")};
+        assert!(u.rebase_direction.is_none()&&!u.execution_allowed);assert_eq!(u.sides,v.sides);
+        assert!(matches!(c.call(Action::BinaryConflict(BinaryConflictQuery{choice:C::BinaryConflictStage2 as i32,expected_binding:v.binding.clone(),..q.clone()})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_unchanged(&changed,p);
+        std::fs::write(p.join(".git/rebase-merge/stopped-sha"),format!("{replay}\n")).unwrap();
+        // Actual valid commit object, but not an ancestor of current HEAD.
+        std::fs::write(p.join(".git/rebase-merge/onto"),format!("{replay}\n")).unwrap();let wrong_onto=snapshot(p);
+        let Reply::BinaryConflict(u)=c.call(Action::BinaryConflict(q.clone()))else{panic!("raw stages retained after unrelated onto")};
+        assert!(u.rebase_direction.is_none()&&!u.execution_allowed);assert_eq!(u.sides,v.sides);
+        assert!(matches!(c.call(Action::BinaryConflict(BinaryConflictQuery{choice:C::BinaryConflictStage2 as i32,expected_binding:v.binding,..q})),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert_unchanged(&wrong_onto,p);
+    }
+}

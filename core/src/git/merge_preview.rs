@@ -122,6 +122,8 @@ impl Git{
         if ctx.opened_identity!=Some(identity){return Err(failure(ErrorCode::StaleContext,"合并预览所属仓库已改变"));}
         super::fixed_graph::graph_layout(ctx)?;
         let cfg=Box::pin(self.draft_config(ctx,&cancel)).await?;
+        if q.direction.is_some()&&!cfg.files_backend{return Err(unsupported());}
+        let direction=super::merge_direction::observe(ctx,&q.tree_id,&q.left_oid,&q.right_oid,q.direction.as_ref(),&cancel)?;
         if ctx.repo.shallow{return Err(failure(ErrorCode::Unsupported,"浅克隆不提供完整合并预览"));}
         let verify_shallow=|value:Vec<u8>|->Result<()>{if boolean(&value)?{Err(failure(ErrorCode::StaleContext,"浅克隆边界已变化，请重新打开仓库"))}else{Ok(())}};
         verify_shallow(self.query(&ctx.cwd,&["rev-parse","--is-shallow-repository"],&cancel).await?)?;
@@ -181,11 +183,12 @@ impl Git{
         self.check_context(ctx,&q.tree_id,&cancel).await?;
         cfg.recheck(&cancel).await?;super::fixed_graph::graph_layout(ctx)?;
         if preview_context_identity(ctx)?!=identity{return Err(failure(ErrorCode::StaleContext,"合并预览所属仓库已改变"));}
+        super::merge_direction::recheck(ctx,&q.tree_id,&q.left_oid,&q.right_oid,direction.as_ref(),&cancel)?;
         Ok(MergePreview{tree_id:q.tree_id.clone(),left_oid:q.left_oid.clone(),right_oid:q.right_oid.clone(),base_oid:base,
             // The result tree is ephemeral and is not valid as an execution
             // receipt or navigable Git object after the private view drops.
             result_tree_oid:if status==Status::MergePreviewConflict{String::new()}else{tree},
-            status:status as i32,total:count,entries,truncated:count>DISPLAY_MAX as u32,result_tree_hash_verified:status!=Status::MergePreviewConflict,relative_changes_verified:status!=Status::MergePreviewConflict,file_proofs})
+            status:status as i32,total:count,entries,truncated:count>DISPLAY_MAX as u32,result_tree_hash_verified:status!=Status::MergePreviewConflict,relative_changes_verified:status!=Status::MergePreviewConflict,file_proofs,direction})
     }
 }
 

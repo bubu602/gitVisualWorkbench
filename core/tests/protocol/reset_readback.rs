@@ -82,7 +82,7 @@ fn durable_backup_retained_across_private_rehearsal_confirmation_both_formats(){
         let Reply::Repository(repo)=c.open(p,true)else{panic!("open")};
         let q=prior(&mut c,&repo,&head,&target,&file);
         let archive=std::fs::read(&file).unwrap();assert!(archive.starts_with(b"GDBA"));assert_eq!(before,snapshot(p));
-        let inspect=BackupInspectQuery{tree_id:repo.tree_id.clone(),archive_path:file.to_str().unwrap().into(),explicitly_selected:true};
+        let inspect=BackupInspectQuery{tree_id:repo.tree_id.clone(),archive_path:file.to_str().unwrap().into(),explicitly_selected:true,..Default::default()};
         let Reply::BackupInspect(checked)=c.call(Action::BackupInspect(inspect.clone()))else{panic!("retained archive inspect")};
         let restore=DurableBackupRestoreQuery{backup:Some(inspect),expected_manifest_digest:checked.manifest_digest};
         let Reply::DurableBackupRestore(reopened)=c.call(Action::DurableBackupRestore(restore.clone()))else{panic!("archive independent reopen")};

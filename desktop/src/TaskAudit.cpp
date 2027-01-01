@@ -46,6 +46,13 @@ bool validState(int n){return n>=TaskAudit::Submitted&&n<=TaskAudit::Unknown;}
 bool validBornOid(const std::string &s){
     return (s.size()==40||s.size()==64)&&s.find_first_not_of("0123456789abcdef")==std::string::npos;
 }
+std::optional<std::string> selectedSshKeyDigest(const std::string &text){
+    const auto raw=QByteArray::fromStdString(text);const QByteArray prefix="ssh-ed25519 ";
+    if(!raw.startsWith(prefix)||raw.size()!=prefix.size()+68)return {};
+    const auto b64=raw.mid(prefix.size()),key=QByteArray::fromBase64(b64);
+    if(key.size()!=51||key.toBase64()!=b64||!key.startsWith(QByteArray("\0\0\0\x0bssh-ed25519\0\0\0\x20",19)))return {};
+    return QCryptographicHash::hash(key,QCryptographicHash::Sha256).toHex().toStdString();
+}
 bool privateConflictShape(const gitdock::v1::BinaryConflictPreview &p,bool manual){
     using namespace gitdock::v1;
     if(!p.has_query()||!p.query().explicit_review()||p.query().path_key().empty()||p.query().snapshot_id().size()!=64||
@@ -260,6 +267,8 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
     r.action=q.action_case();r.started=now();add(r);
     if(find(q.request_id())){
         switch(q.action_case()){
+        case R::kCommitSshVerify:{const auto &v=q.commit_ssh_verify();const auto key=selectedSshKeyDigest(v.selected_public_key());
+            if(v.explicitly_selected_public_key()&&validBornOid(v.oid())&&key)sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.oid()+*key));break;}
         case R::kPatchInput:{const auto &v=q.patch_input();if(v.mode()==gitdock::v1::PATCH_MAIL_PARSE){const auto raw=QCryptographicHash::hash(QByteArray::fromStdString(v.input()),QCryptographicHash::Sha256).toHex().toStdString();sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+raw));}break;}
         case R::kMaintenanceIntegrity:sameTipQueryDigest_.insert(q.request_id(),scope(q.maintenance_integrity().SerializeAsString()));break;
         case R::kMaintenancePack:{const auto &v=q.maintenance_pack();if(validBornOid(v.pack_id()))sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.pack_id()));break;}
@@ -1040,6 +1049,18 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
                     else if(v.exit_code()!=0&&v.status()=="exited_nonzero")r->state=Failed;
                 }
             }break;
+        case R::kCommitSshVerify:
+            if(q.has_commit_ssh_verification()){const auto &v=q.commit_ssh_verification();const auto &state=v.state();
+                const bool embedded=!v.embedded_key_sha256().empty(),matched=embedded&&v.embedded_key_sha256()==v.selected_key_sha256();
+                if(sameTree(v.tree_id())&&validBornOid(v.oid())&&v.object_hash_verified()&&!v.global_trust_established()&&digest(QString::fromStdString(v.selected_key_sha256()))&&
+                   (!embedded||digest(QString::fromStdString(v.embedded_key_sha256())))&&!sameTipDigest.isEmpty()&&sameTipDigest==scope(v.tree_id()+v.oid()+v.selected_key_sha256())){
+                    // Completed means the narrowly selected observation
+                    // completed, never signer identity, trust or a write.
+                    if((matched&&v.provider_attempted()&&v.verifier_completed()&&(state=="verified_selected_key"||state=="invalid_signature"))||
+                       (!v.provider_attempted()&&!v.verifier_completed()&&((state=="selected_key_mismatch"&&embedded&&!matched)||
+                        (!embedded&&(state=="unsigned"||state=="unsupported_signature"||state=="malformed_signature")))))r->state=Completed;
+                }
+            }break;
         default:r->state=q.result_case()==gitdock::v1::Response::RESULT_NOT_SET?Unknown:Completed;break;
         }
     }
@@ -1076,6 +1097,7 @@ QString TaskAudit::actionName(int n){
         case R::kSelectedPackUnpack:return tr("所选对象包严格解包预检");
         case R::kSelectedStreamTarget:return tr("所选历史流与实际空目标只读核验");
         case R::kComponentDiagnostic:return tr("内部组件只读诊断（非业务任务）");
+        case R::kCommitSshVerify:return tr("所选公钥签名只读核验（非业务任务）");
         case R::kConnectionSecurity:return tr("连接安全只读观察（非业务任务）");
         case R::kMigrationTargetReview:return tr("所选迁移目录只读核验");
         case R::kMigrationTool:return tr("外部工具只读能力诊断（非业务任务）");case R::kMigrationWeb:return tr("本地网页回环端口瞬时预检（非业务任务）");

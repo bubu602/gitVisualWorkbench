@@ -138,7 +138,27 @@ pub(crate) struct ObservationSeal {
     key:Vec<u8>, chain:Vec<Identity>, missing_at:Option<usize>,
     regular:Option<([u8;32],u64,Option<u32>,Identity)>,
 }
+impl ObservationSeal {
+    /// Only the already captured fixed direct config root may be compared
+    /// to an independently opened physical metadata identity. No file
+    /// bytes, hash, leaf identity or general filesystem capability escapes.
+    pub(crate) fn matches_fixed_local_config_root(&self,expected:(u64,u64))->bool{
+        self.key.as_slice()==b"config"&&self.chain.as_slice()==[expected]&&self.missing_at.is_none()&&self.regular.is_some()
+    }
+}
 impl Observation {
+    // Only the selected ordinary direct reference records are permitted to
+    // produce an opaque equality digest. This is never write authorization.
+    pub(crate) fn merge_direction_digest(&self)->Result<[u8;32]>{
+        if self.key.as_slice()!=b"HEAD"&&!self.key.starts_with(b"refs/heads/"){return Err(unsupported());}
+        let Body::Regular{bytes,digest,mode,identity}=&self.body else{return Err(stale());};
+        if self.missing_at.is_some()||bytes.len()>512{return Err(unsupported());}
+        let mut h=Sha256::new();h.update(b"gitdock/selected-merge-direct-ref/v1");
+        h.update((self.key.len() as u64).to_be_bytes());h.update(&self.key);
+        for (dev,ino) in &self.chain{h.update(dev.to_be_bytes());h.update(ino.to_be_bytes());}
+        h.update(identity.0.to_be_bytes());h.update(identity.1.to_be_bytes());
+        h.update(mode.unwrap_or(0).to_be_bytes());h.update(digest);Ok(h.finalize().into())
+    }
     pub(crate) fn seal(&self)->ObservationSeal {
         ObservationSeal {
             key:self.key.clone(),chain:self.chain.clone(),missing_at:self.missing_at,
@@ -352,6 +372,11 @@ impl Reader {
         let mut scan=0;let again=self.read_once(key,&parts,byte_limit,false,&mut scan,cancel)?;
         if first!=again{return Err(stale());}
         self.root_checked()?;check_cancel(cancel)?;Ok(first)
+    }
+    /// Narrow bounded read-only selected direct reference, all supported OS.
+    pub(crate) fn capture_merge_direct_ref(&self,key:&[u8],cancel:&Cancel)->Result<Observation>{
+        if key!=b"HEAD"&&!key.starts_with(b"refs/heads/"){return Err(unsupported());}
+        self.capture_with_limit(key,512,cancel)
     }
     /// Specific Linux embedded-module read profile: actual opened root,
     /// intermediate dirs and leaf must be current-owner, not shared writable.
