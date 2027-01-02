@@ -1,7 +1,7 @@
 //! Maintenance diagnostics run on an independent bounded object-store copy.
 //! Only exact object filenames from the opened ordinary repository are read.
 use super::*;
-use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenancePackFileState as PackState,MaintenanceIndex,MaintenanceIndexRow,MaintenancePackIndexState as IndexState,MaintenancePrunePacked,MaintenancePrunePackedQuery,MaintenancePrunePackedRow,MaintenanceGraphQuery,MaintenanceIndexDiagnostic,MaintenanceIndexLayer,MaintenanceIndexCheck};
+use crate::pb::{MaintenanceSpaceQuery,MaintenanceSpace,MaintenancePackQuery,MaintenancePack,MaintenancePackRow,MaintenancePackFileState as PackState,MaintenanceIndex,MaintenanceIndexRow,MaintenancePackIndexState as IndexState,MaintenancePrunePacked,MaintenancePrunePackedQuery,MaintenancePrunePackedRow,MaintenanceGraphQuery,MaintenanceIndexDiagnostic,MaintenanceIndexLayer,MaintenanceIndexCheck,MaintenanceVerifierState as Verifier};
 use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt};
 use cap_std::fs::{Dir,OpenOptions};
 use std::{collections::BTreeMap,io::{Read,Write}};
@@ -146,6 +146,54 @@ fn midx_names(raw:&[u8],len:usize,files:&BTreeMap<String,Vec<u8>>)->Result<Vec<S
     let padding=records.collect::<Vec<_>>();
     if padding.is_empty()||padding.iter().any(|part|!part.is_empty()){return Err(unsupported());}
     Ok(ids)
+}
+// MIDX verification is read-only. Compare every copied byte and exact
+// object-store member before/after its native process; no new writer or
+// source path enters the verifier.
+fn midx_private_read(dir:&Dir,name:&str,budget:&mut u64)->Result<Vec<u8>>{
+    let mut options=OpenOptions::new();options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]{use cap_std::fs::OpenOptionsExt;options.custom_flags(libc::O_NONBLOCK|libc::O_NOCTTY);}
+    let file=dir.open_with(name,&options).map_err(|_|inaccessible())?;
+    crate::worktree_capture::same_volume_regular_file(dir,&file)?;
+    let len=file.metadata().map_err(|_|failed())?.len();if len>*budget{return Err(limited());}
+    let mut data=Vec::new();file.take(*budget+1).read_to_end(&mut data).map_err(|_|failed())?;
+    if data.len() as u64!=len{return Err(failed());}*budget-=len;Ok(data)
+}
+fn midx_private_bytes(root:&Dir,expected:&BTreeMap<String,Vec<u8>>,cancel:&Cancel)->Result<BTreeMap<String,Vec<u8>>>{
+    // Known generated bare layout; no foreign metadata, config, refs or logs
+    // may join the observed verifier inputs. The held application lease is
+    // not an input and is not reopened or claimed byte-identical here.
+    if names(root)?!=[".gitdock-cache-lease-v2","HEAD","config","objects","refs"].map(str::to_owned){return Err(unsupported());}
+    let refs=root.open_dir_nofollow("refs").map_err(|_|unsupported())?;crate::worktree_capture::same_volume_directory(root,&refs)?;
+    if names(&refs)?!=["heads","tags"].map(str::to_owned){return Err(unsupported());}
+    for name in ["heads","tags"]{let child=refs.open_dir_nofollow(name).map_err(|_|unsupported())?;crate::worktree_capture::same_volume_directory(&refs,&child)?;if !names(&child)?.is_empty(){return Err(unsupported());}}
+    let objects=root.open_dir_nofollow("objects").map_err(|_|inaccessible())?;crate::worktree_capture::same_volume_directory(root,&objects)?;
+    let mut actual=BTreeMap::new();let mut budget=BYTE_CAP;
+    for dir in names(&objects)?{
+        if *cancel.borrow(){return Err(canceled());}
+        if dir!="info"&&dir!="pack"&&!hex(&dir,2){return Err(unsupported());}
+        let child=objects.open_dir_nofollow(&dir).map_err(|_|unsupported())?;crate::worktree_capture::same_volume_directory(&objects,&child)?;
+        for leaf in names(&child)?{
+            if *cancel.borrow(){return Err(canceled());}
+            let key=format!("{dir}/{leaf}");
+            if !expected.contains_key(&key)||actual.len()>=FILE_CAP{return Err(unsupported());}
+            actual.insert(key,midx_private_read(&child,&leaf,&mut budget)?);
+        }
+    }
+    if &actual!=expected{return Err(failure(ErrorCode::StaleContext,"独立多包索引副本字节变化，未发布验证结果"));}
+    let mut meta=BTreeMap::new();let mut bound=64*1024;
+    for name in ["HEAD","config"]{meta.insert(name.to_owned(),midx_private_read(root,name,&mut bound)?);}
+    Ok(meta)
+}
+fn midx_source_digest(files:&BTreeMap<String,Vec<u8>>)->[u8;32]{
+    use sha2::{Digest,Sha256};
+    let mut h=Sha256::new();h.update(b"GitDock/selected-midx-verification/v1\0");
+    for(name,bytes) in files{h.update((name.len() as u64).to_be_bytes());h.update(name.as_bytes());h.update((bytes.len() as u64).to_be_bytes());h.update(bytes);}
+    h.finalize().into()
+}
+pub(super) fn verify_midx_source_observation(ctx:&Context,id:&str,expected:[u8;32],cancel:&Cancel)->Result<()>{
+    if midx_source_digest(&derived_snapshot(ctx,id,cancel,false)?.0)!=expected{return Err(failure(ErrorCode::StaleContext,"实际多包索引验证输入已变化，请刷新"));}
+    Ok(())
 }
 impl Git{
     pub(super) async fn maintenance_copy(&self,ctx:&Context,id:&str,files:&BTreeMap<String,Vec<u8>>,cancel:&Cancel)->Result<cache_lease::Cache>{
@@ -424,15 +472,38 @@ impl Git{
         Ok(out)
     }
     pub async fn maintenance_midx(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<MaintenanceIndexDiagnostic>{
-        let (files,ids)=derived_snapshot(ctx,&q.tree_id,&cancel,false)?;
-        let mut out=MaintenanceIndexDiagnostic{tree_id:q.tree_id.clone(),exists:!ids.is_empty(),pack_count:ids.len() as u32,..Default::default()};
-        if ids.is_empty(){return Ok(out);}
+        Box::pin(self.maintenance_midx_observed(ctx,q,cancel)).await.map(|(v,_)|v)
+    }
+    pub(super) async fn maintenance_midx_observed(&self,ctx:&Context,q:&MaintenanceSpaceQuery,cancel:Cancel)->Result<(MaintenanceIndexDiagnostic,[u8;32])>{
+        use cap_fs_ext::MetadataExt as CapMetadataExt;
+        let stale=||failure(ErrorCode::StaleContext,"多包索引所在仓库或独立副本已变化，请刷新");
+        let identity=ctx.opened_identity.ok_or_else(stale)?;
+        if preview_context_identity(ctx)?!=identity{return Err(stale());}
+        let (files,ids)=derived_snapshot(ctx,&q.tree_id,&cancel,false)?;let digest=midx_source_digest(&files);
+        let mut out=MaintenanceIndexDiagnostic{tree_id:q.tree_id.clone(),exists:!ids.is_empty(),pack_count:ids.len() as u32,
+            verification_state:Verifier::NotRun as i32,..Default::default()};
+        if ids.is_empty(){
+            if preview_context_identity(ctx)?!=identity||derived_snapshot(ctx,&q.tree_id,&cancel,false)?.0!=files{return Err(stale());}
+            out.source_unchanged=true;return Ok((out,digest));
+        }
         let scratch=self.maintenance_copy(ctx,&q.tree_id,&files,&cancel).await?;
+        let held=crate::worktree_capture::open_root(scratch.path())?;
+        let md=held.dir_metadata().map_err(|_|stale())?;let physical=(CapMetadataExt::dev(&md),CapMetadataExt::ino(&md));
+        let mount=crate::worktree_capture::dir_mount(&held)?;
+        let current=||->Result<()>{
+            let fresh=crate::worktree_capture::open_root(scratch.path())?;let md=fresh.dir_metadata().map_err(|_|stale())?;
+            if (CapMetadataExt::dev(&md),CapMetadataExt::ino(&md))!=physical||crate::worktree_capture::dir_mount(&fresh)?!=mount{return Err(stale());}Ok(())
+        };
+        current()?;let before=midx_private_bytes(&held,&files,&cancel)?;current()?;
         let args=vec!["multi-pack-index".into(),"verify".into(),"--object-dir=objects".into(),"--no-progress".into()];
         let (code,_)=self.run_child(self.command(Some(scratch.path()),&args),None,cancel.clone(),Duration::from_secs(15),true,None,OUTPUT_LIMIT).await?;
-        out.verified=code==Some(0);
-        out.layers=ids.into_iter().map(|display_id|MaintenanceIndexLayer{display_id,check:if out.verified{MaintenanceIndexCheck::Verified as i32}else{MaintenanceIndexCheck::Failed as i32}}).collect();
-        if derived_snapshot(ctx,&q.tree_id,&cancel,false)?.0!=files{return Err(failure(ErrorCode::StaleContext,"多包索引已变化，请刷新"));}
-        Ok(out)
+        current()?;if midx_private_bytes(&held,&files,&cancel)?!=before{return Err(stale());}current()?;
+        if preview_context_identity(ctx)?!=identity||derived_snapshot(ctx,&q.tree_id,&cancel,false)?.0!=files{return Err(stale());}
+        if *cancel.borrow(){return Err(canceled());}
+        out.native_verify_attempted=true;out.native_verify_exit_code_known=code.is_some();out.native_verify_exit_code=code.unwrap_or_default();
+        out.private_verifier_inputs_unchanged=true;out.source_unchanged=true;out.verified=code==Some(0);
+        out.verification_state=match code{Some(0)=>Verifier::Passed,Some(_)=>Verifier::NativeRejected,None=>Verifier::Unknown} as i32;
+        out.layers=ids.into_iter().map(|display_id|MaintenanceIndexLayer{display_id,check:if out.verified{MaintenanceIndexCheck::Verified as i32}else if code.is_some(){MaintenanceIndexCheck::Failed as i32}else{MaintenanceIndexCheck::NotChecked as i32}}).collect();
+        Ok((out,digest))
     }
 }

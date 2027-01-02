@@ -311,6 +311,10 @@ if(BUILD_TESTING)
     # GD182-B is Linux-only and requires the separate build-pinned native direction fixture.
     set(workspace_flow_gd182_exclusion)
     set(workspace_flow_gd173_exclusion)
+    set(workspace_flow_gd004_exclusion)
+    # GD011 selected branch read-only preflight is Linux-only and separately pinned.
+    set(workspace_flow_gd011_exclusion)
+    set(workspace_flow_gd037_exclusion)
     # GD192-B bounded selected raw comparison is Linux-only and build-pinned.
     set(workspace_flow_gd192_exclusion)
     # GD080-A selected public-key crypto is Linux-only and build-pinned.
@@ -326,6 +330,9 @@ if(BUILD_TESTING)
         set(workspace_flow_gd164_exclusion "-DEXCLUDE_GD164=ON")
         set(workspace_flow_gd182_exclusion "-DEXCLUDE_GD182=ON")
         set(workspace_flow_gd173_exclusion "-DEXCLUDE_GD173=ON")
+        set(workspace_flow_gd004_exclusion "-DEXCLUDE_GD004=ON")
+        set(workspace_flow_gd011_exclusion "-DEXCLUDE_GD011=ON")
+        set(workspace_flow_gd037_exclusion "-DEXCLUDE_GD037=ON")
         set(workspace_flow_gd192_exclusion "-DEXCLUDE_GD192=ON")
         set(workspace_flow_gd080_exclusion "-DEXCLUDE_GD080=ON")
         set(workspace_flow_gd214_exclusion "-DEXCLUDE_GD214=ON")
@@ -335,13 +342,16 @@ if(BUILD_TESTING)
         add_test(NAME workspace_flow_${shard} COMMAND "${CMAKE_COMMAND}"
             "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
             "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_${shard}.txt"
-            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON" "-DEXCLUDE_GD009=ON" "-DEXCLUDE_GD017=ON" "-DREQUIRE_RETAINED_DISCOVERY=ON" "-DEXCLUDE_GD153=ON" "-DEXCLUDE_GD058=ON" "-DEXCLUDE_GD155=ON" "-DEXCLUDE_GD168=ON" "-DEXCLUDE_GD055=ON" "-DEXCLUDE_GD081=ON" "-DEXCLUDE_GD124=ON" "-DEXCLUDE_GD179=ON" "-DEXCLUDE_GD078=ON" "-DEXCLUDE_GD202=ON" "-DEXCLUDE_GD016=ON" "-DEXCLUDE_GD191=ON" "-DEXCLUDE_GD201=ON" "-DEXCLUDE_GD128=ON" "-DEXCLUDE_GD183=ON"
+            "-DSHARD_INDEX=${shard}" "-DSHARD_COUNT=${workspace_flow_shard_count}" "-DREQUIRE_PREFIX_DISCOVERY=ON" "-DEXCLUDE_GD009=ON" "-DEXCLUDE_GD017=ON" "-DREQUIRE_RETAINED_DISCOVERY=ON" "-DEXCLUDE_GD153=ON" "-DEXCLUDE_GD058=ON" "-DEXCLUDE_GD155=ON" "-DEXCLUDE_GD168=ON" "-DEXCLUDE_GD055=ON" "-DEXCLUDE_GD081=ON" "-DEXCLUDE_GD124=ON" "-DEXCLUDE_GD179=ON" "-DEXCLUDE_GD078=ON" "-DEXCLUDE_GD202=ON" "-DEXCLUDE_GD016=ON" "-DEXCLUDE_GD191=ON" "-DEXCLUDE_GD201=ON" "-DEXCLUDE_GD128=ON" "-DEXCLUDE_GD183=ON" "-DEXCLUDE_GD235=ON" "-DEXCLUDE_GD122=ON"
             ${workspace_flow_gd041_exclusion}
             ${workspace_flow_gd223_exclusion}
             ${workspace_flow_gd226_exclusion}
             ${workspace_flow_gd164_exclusion}
             ${workspace_flow_gd182_exclusion}
             ${workspace_flow_gd173_exclusion}
+            ${workspace_flow_gd004_exclusion}
+            ${workspace_flow_gd011_exclusion}
+            ${workspace_flow_gd037_exclusion}
             ${workspace_flow_gd192_exclusion}
             ${workspace_flow_gd080_exclusion}
             ${workspace_flow_gd214_exclusion}
@@ -566,6 +576,25 @@ if(BUILD_TESTING)
             "-DGD183_FORMAT=${format}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd183.cmake")
         set_tests_properties(workspace_flow_gd183_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD235-B bounded external actor drift and selected read-only terminal refresh.
+    # Actual terminal writes remain unsupported; preserve prior ordinary groups.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd235_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd235_${format}.txt"
+            "-DGD235_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd235.cmake")
+        set_tests_properties(workspace_flow_gd235_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endforeach()
+    # GD122-C actual selected MIDX native verifier rejection and retired receipt.
+    foreach(format IN ITEMS sha1 sha256)
+        add_test(NAME workspace_flow_gd122_${format} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:workspace_flow_test>"
+            "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/workspace_flow_gd122_${format}.txt"
+            "-DGD122_FORMAT=${format}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunWorkspaceFlowGd122.cmake")
+        set_tests_properties(workspace_flow_gd122_${format} PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endforeach()
     set_tests_properties(history_model workspace task_audit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 

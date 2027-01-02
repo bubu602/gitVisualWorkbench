@@ -1,4 +1,4 @@
-"""Strict source-only W68–W69: four named rows and four exact SHA1 scopes."""
+"""Strict source-only W68–W69: four named rows and five exact SHA1 scopes."""
 import argparse
 import json
 import os
@@ -22,6 +22,9 @@ REQUIRED_SCOPES={
                              ("narrow-workbench","workbench_narrow",(1100,650)))
     for variant in (stem+"-"+label,)
 }
+# The old four exact names remain mandatory. Only this one actual wide
+# split capture is added; compact remains the separately bound unified view.
+REQUIRED_SCOPES["GD-108-split-selected-patch-full-workbench--treeCompareWorkbenchActualImmutableDirectionsAndLateScope--sha1.png"]=("workbench_wide","tree_compare_split_selected_patch_page",(1600,900))
 ROWS=tuple(f"{fn}:{fmt}" for fn in FUNCTIONS for fmt in ("sha1","sha256"))
 HEADER=r"^=== actual pinned Qt row ([^\s]+) ===[^\S\r\n]*$"
 PASS=r"^PASS[^\S\r\n]*:[^\S\r\n]*([^\r\n]*)$"
@@ -84,7 +87,7 @@ def checked_png(path,width,height,expected):
 
 
 def validate_captures(actual,images,success):
-    gate.require(len(REQUIRED_SCOPES)==4 and all(visual.SCOPED_FIXTURES.get(name)==expected
+    gate.require(len(REQUIRED_SCOPES)==5 and all(visual.SCOPED_FIXTURES.get(name)==expected
                  for name,expected in REQUIRED_SCOPES.items()),"W68–W69 registry differs")
     captures=actual["captures"]
     names={x["path"] for x in captures}

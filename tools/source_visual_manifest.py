@@ -176,9 +176,12 @@ for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("n
 # GD124 real selected dangling commit from bounded integrity read, not full health.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-124-dangling-{_variant}--integrityWorkbenchActualDanglingAndLateScope--sha1.png"]=(_scope,"integrity_dangling_local_page",_size)
-# GD108 actual immutable tree comparison selected native unified patch, not split view.
+# GD108 actual immutable tree comparison: retained native unified captures
+# and one independently parsed selected-path split view at nominal wide.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-108-unified-selected-patch-{_variant}--treeCompareWorkbenchActualImmutableDirectionsAndLateScope--sha1.png"]=(_scope,"tree_compare_unified_selected_patch_page",_size)
+# GD108 parsed native split is distinct from both mandatory unified viewports.
+SCOPED_FIXTURES["GD-108-split-selected-patch-full-workbench--treeCompareWorkbenchActualImmutableDirectionsAndLateScope--sha1.png"]=("workbench_wide","tree_compare_split_selected_patch_page",(1600,900))
 # GD133 exact independently verified selected private pack-index observation.
 for _variant,_scope,_size in (("full-workbench","workbench_wide",(1600,900)),("narrow-workbench","workbench_narrow",(1100,650))):
     SCOPED_FIXTURES[f"GD-133-verified-index-{_variant}--packIndexWorkbenchActualPairsAndLateScope--sha1.png"]=(_scope,"verified_pack_index_page",_size)

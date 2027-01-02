@@ -29,9 +29,66 @@ fn validate_rows(raw:&[u8],len:usize)->Result<(Vec<(String,String,u64)>,u64)>{
  }
  Ok((rows,total))
 }
+// This preflight is deliberately separate from the legacy clone. No Git
+// child, object-view/cache allocation, write-tree, destination, cleanup or
+// permission to proceed is created here. Only the exact selected loose ref
+// in an opened physical files repository is read; packed/unsafe is Unknown.
+fn observe_preflight(ctx:&Context,q:&PrivateCloneQuery,c:&Cancel)->Result<&'static str>{
+ use crate::worktree_capture::{Reader,Body,EntryKind,dir_mount};
+ use cap_fs_ext::MetadataExt as CapMetadataExt;
+ super::config_overview::direct_context(ctx,&q.tree_id)?;
+ let original=ctx.opened_identity.ok_or_else(unsupported)?;
+ if ctx.repo.bare||ctx.repo.shallow||ctx.repo.branches_truncated||original[1]!=original[2]||original!=repository_identity(&ctx.repo)?{return Err(unsupported());}
+ let head=ctx.head_ref_raw.strip_prefix("refs/heads/").filter(|v|branch_ok(v)).ok_or_else(unsupported)?;
+ let root=crate::worktree_capture::open_root(Path::new(&ctx.repo.git_dir))?;
+ let meta=root.dir_metadata().map_err(|_|failed())?;
+ let id=(CapMetadataExt::dev(&meta),CapMetadataExt::ino(&meta));let mount=dir_mount(&root)?;
+ if id!=original[1]{return Err(unsupported());}
+ let reader=Reader::fixed_metadata_root(Path::new(&ctx.repo.git_dir))?;reader.require_fixed_root_identity(id,mount)?;
+ let selected=format!("refs/heads/{}",q.branch);
+ let locks=["HEAD.lock".to_owned(),"packed-refs".to_owned(),"packed-refs.lock".to_owned(),"reftable".to_owned(),
+             format!("refs/heads/{head}.lock"),format!("{selected}.lock")];
+ let guarded=||->Result<()>{
+     for lock in &locks{if reader.observe_entry_metadata(lock.as_bytes(),c)?.kind!=EntryKind::Missing{return Err(unsupported());}}
+     for name in [b"refs".as_slice(),b"refs/heads".as_slice()]{if reader.observe_entry_metadata(name,c)?.kind!=EntryKind::Directory{return Err(unsupported());}}
+     Ok(())
+ };
+ guarded()?;
+ let keys=["HEAD",ctx.head_ref_raw.as_str(),selected.as_str()];
+ let observed=keys.iter().map(|name|reader.capture_merge_direct_ref(name.as_bytes(),c)).collect::<Result<Vec<_>>>()?;
+ let expected_head=format!("ref: {}\n",ctx.head_ref_raw);let expected_tip=format!("{}\n",ctx.repo.head_oid);
+ if !is_oid(&ctx.repo.head_oid,ctx.oid_len)||ctx.repo.head_oid.bytes().all(|b|b==b'0')||
+    !matches!(&observed[0].body,Body::Regular{bytes,..} if bytes==expected_head.as_bytes())||
+    !matches!(&observed[1].body,Body::Regular{bytes,..} if bytes==expected_tip.as_bytes()){return Err(unsupported());}
+ let result=match &observed[2].body{
+   Body::Missing=>"missing",
+   Body::Regular{bytes,..} if bytes.ends_with(b"\n")&&strict_oid(&bytes[..bytes.len()-1],ctx.oid_len).is_ok()=>"present",
+   _=>return Err(unsupported())
+ };
+ for (key,v) in keys.iter().zip(observed.iter()){if reader.capture_merge_direct_ref(key.as_bytes(),c)?!=*v{return Err(unsupported());}}
+ guarded()?;reader.require_fixed_root_identity(id,mount)?;
+ super::config_overview::direct_context(ctx,&q.tree_id)?;
+ if original!=repository_identity(&ctx.repo)?{return Err(unsupported());}
+ if *c.borrow(){return Err(canceled());}
+ Ok(result)
+}
+fn private_clone_preflight(ctx:&Context,q:&PrivateCloneQuery,c:&Cancel,request:u64,generation:u64)->Failure{
+ use crate::pb::PrivateClonePreflightReceipt;
+ if !q.preflight_only||q.confirm_private||q.network||q.recurse_submodules||!branch_ok(&q.branch)||q.tree_id!=ctx.repo.tree_id||request==0||generation==0{return invalid();}
+ let (mut failure,observed)=match observe_preflight(ctx,q,c){
+   Ok("missing")=>(failure(ErrorCode::StaleContext,"本次只读分支预检未观察到所选直接引用；未启动克隆"),"missing"),
+   Ok("present")=>(failure(ErrorCode::Unsupported,"本次只读分支预检观察到所选直接引用；未启动克隆"),"present"),
+   Ok(_)=>(unsupported(),"unknown"),
+   Err(e)=>(e,"unknown"),
+ };
+ failure.private_clone_preflight=Some(PrivateClonePreflightReceipt{tree_id:q.tree_id.clone(),branch:q.branch.clone(),attempt_request:request,
+     attempt_generation:generation,selected_direct_ref:observed.into(),native_clone_dispatched:false,private_directory_created:false});
+ failure
+}
 impl Git{
+ pub fn private_clone_preflight(&self,ctx:&Context,q:&PrivateCloneQuery,c:&Cancel,request:u64,generation:u64)->Failure{private_clone_preflight(ctx,q,c,request,generation)}
  pub async fn private_clone(&self,ctx:&Context,q:&PrivateCloneQuery,cancel:Cancel)->Result<PrivateCloneResult>{
-  if !q.confirm_private||!branch_ok(&q.branch)||q.network||q.recurse_submodules{return Err(unsupported())}
+  if q.preflight_only||!q.confirm_private||!branch_ok(&q.branch)||q.network||q.recurse_submodules{return Err(unsupported())}
   if ctx.private_exports.lock().map_err(|_|failed())?.len()>=4{return Err(limited())}
   let (snapshot,config,view)=self.revision_context(ctx,&q.tree_id,true,&cancel).await?;
   let all=refs(&snapshot,ctx.oid_len)?;let name=format!("refs/heads/{}",q.branch);

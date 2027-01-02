@@ -83,7 +83,13 @@ class W68W69GateTest(unittest.TestCase):
         self.assertEqual(len(set(u.ROWS)),4)
         self.assertFalse(set(u.ROWS)&(set(previous.ROWS)|set(previous_workbench.ROWS)))
         self.assertEqual(set(u.FUNCTIONS),{"treeCompareWorkbenchActualImmutableDirectionsAndLateScope","packIndexWorkbenchActualPairsAndLateScope"})
-        self.assertEqual(len(u.REQUIRED_SCOPES),4)
+        self.assertEqual(u.REQUIRED_SCOPES,{
+            "GD-108-unified-selected-patch-full-workbench--treeCompareWorkbenchActualImmutableDirectionsAndLateScope--sha1.png":("workbench_wide","tree_compare_unified_selected_patch_page",(1600,900)),
+            "GD-108-unified-selected-patch-narrow-workbench--treeCompareWorkbenchActualImmutableDirectionsAndLateScope--sha1.png":("workbench_narrow","tree_compare_unified_selected_patch_page",(1100,650)),
+            "GD-133-verified-index-full-workbench--packIndexWorkbenchActualPairsAndLateScope--sha1.png":("workbench_wide","verified_pack_index_page",(1600,900)),
+            "GD-133-verified-index-narrow-workbench--packIndexWorkbenchActualPairsAndLateScope--sha1.png":("workbench_narrow","verified_pack_index_page",(1100,650)),
+            "GD-108-split-selected-patch-full-workbench--treeCompareWorkbenchActualImmutableDirectionsAndLateScope--sha1.png":("workbench_wide","tree_compare_split_selected_patch_page",(1600,900)),
+        })
         self.assertEqual(self.validate(),{"diagnostics_bound":"true","visual_bound":"true"})
 
     def test_missing_failed_duplicate_stray_wrong_format(self):
@@ -169,6 +175,31 @@ class W68W69GateTest(unittest.TestCase):
         q.write_text(side);self.bind()
         extra=self.out/"extra.png";extra.write_bytes(image)
         with self.assertRaises(g.GateError):self.validate()
+
+    def test_each_old_scope_and_new_split_scope_remain_mandatory(self):
+        split="GD-108-split-selected-patch-full-workbench--treeCompareWorkbenchActualImmutableDirectionsAndLateScope--sha1.png"
+        old="GD-108-unified-selected-patch-full-workbench--treeCompareWorkbenchActualImmutableDirectionsAndLateScope--sha1.png"
+        for name in sorted(u.REQUIRED_SCOPES):
+            with self.subTest(missing=name):
+                p=self.images/name;q=p.with_name(p.name+".scope.json")
+                raw=p.read_bytes();metadata=q.read_bytes();p.unlink();q.unlink();self.bind()
+                with self.assertRaises(g.GateError):self.validate()
+                p.write_bytes(raw);q.write_bytes(metadata);self.bind()
+                self.assertEqual(self.validate()["visual_bound"],"true")
+        p=self.images/split;q=p.with_name(p.name+".scope.json")
+        meta=json.loads(q.read_text());original=p.read_bytes()
+        # A unified screenshot cannot masquerade as split even with exact
+        # expected identity and a newly bound digest; old wide remains present.
+        p.write_bytes((self.images/old).read_bytes());q.write_text(json.dumps(dict(meta,sha256=g.file_sha(p))));self.bind()
+        with self.assertRaises(g.GateError):self.validate()
+        p.write_bytes(original);q.write_text(json.dumps(meta));self.bind()
+        for field,value in (("surface","tree_compare_unified_selected_patch_page"),("scope","workbench_narrow"),("logical_width",1100),("logical_height",650),("file",old)):
+            q.write_text(json.dumps(dict(meta,**{field:value})))
+            with self.assertRaises(g.GateError):self.validate()
+            q.write_text(json.dumps(meta))
+        q.unlink();self.bind()
+        with self.assertRaises(g.GateError):self.validate()
+        q.write_text(json.dumps(meta));self.bind();self.assertEqual(self.validate()["visual_bound"],"true")
 
     def test_crc_pixel_scale_and_duplicate_capture_rejected(self):
         name=sorted(u.REQUIRED_SCOPES)[0];scope,surface,dims=u.REQUIRED_SCOPES[name]

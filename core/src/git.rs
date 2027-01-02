@@ -121,7 +121,7 @@ type Result<T> = std::result::Result<T, Failure>;
 pub type Cancel = watch::Receiver<bool>;
 
 pub fn failure(code: ErrorCode, message: &str) -> Failure {
-    Failure { code: code as i32, message: message.into() }
+    Failure { code: code as i32, message: message.into(),..Default::default() }
 }
 fn canceled() -> Failure { failure(ErrorCode::Canceled, "查询已取消") }
 fn failed() -> Failure { failure(ErrorCode::GitFailed, "Git 查询失败；请检查仓库与本地 Git 配置") }
@@ -185,6 +185,7 @@ pub struct Context {
     ordinary_upstream:Option<Arc<upstream_status::UpstreamReceipt>>,
     config_draft_observation:Option<Arc<config_overview::ConfigDraftObservation>>,
     ftp_mirror_observation:Option<Arc<transport_security::FtpMirrorSeal>>,
+    terminal_return_sessions:Vec<u64>,
     live_remote: Option<Arc<config_overview::LiveRemotePrepared>>,
     live_fetch: Option<Arc<config_overview::LiveFetchPrepared>>,
     live_publication_offer: Option<Arc<config_overview::LivePublicationOffer>>,
@@ -741,6 +742,30 @@ impl Git {
     pub async fn open(&self, directory: &str, trusted: bool, cancel: Cancel) -> Result<Context> {
         Box::pin(self.open_scoped(directory,trusted,false,cancel)).await
     }
+    pub fn remember_terminal_return_session(ctx:&mut Context,session_id:u64,tree:&str){
+        if session_id==0||tree!=ctx.repo.tree_id{return}
+        ctx.terminal_return_sessions.retain(|id|*id!=session_id);
+        if ctx.terminal_return_sessions.len()>=12{ctx.terminal_return_sessions.remove(0);}
+        ctx.terminal_return_sessions.push(session_id);
+    }
+    pub async fn terminal_return_open(&self,old:Option<&Context>,q:&crate::pb::Open,cancel:Cancel)->Result<Context>{
+        let stale=||failure(ErrorCode::StaleContext,"原终端仓库或工作树身份已变化；请重新选择可信仓库");
+        let selected=q.terminal_return.as_ref().ok_or_else(invalid)?;
+        if !q.trusted||selected.session_id==0||selected.tree_id.is_empty(){return Err(invalid())}
+        let old=old.ok_or_else(stale)?;
+        if selected.tree_id!=old.repo.tree_id||q.directory!=old.repo.root||!old.terminal_return_sessions.contains(&selected.session_id){return Err(stale())}
+        let identity=old.opened_identity.ok_or_else(stale)?;
+        if repository_identity(&old.repo).ok()!=Some(identity){return Err(stale())}
+        // HEAD and index may genuinely have changed externally. Reopen only
+        // the original physical repository/worktree; never reuse its cache,
+        // private plans, preview cursor or write receipt.
+        let fresh=Box::pin(self.open(&q.directory,true,cancel.clone())).await?;
+        if fresh.repo.repo_id!=old.repo.repo_id||fresh.repo.tree_id!=old.repo.tree_id||fresh.repo.root!=old.repo.root||
+            fresh.repo.git_dir!=old.repo.git_dir||fresh.repo.common_dir!=old.repo.common_dir||fresh.repo.object_format!=old.repo.object_format||
+            fresh.repo.bare!=old.repo.bare||fresh.opened_identity!=Some(identity)||repository_identity(&fresh.repo).ok()!=Some(identity){return Err(stale())}
+        if *cancel.borrow(){return Err(canceled())}
+        Ok(fresh)
+    }
     async fn open_scoped(&self,directory:&str,trusted:bool,exact_direct:bool,cancel:Cancel)->Result<Context>{
         if !trusted { return Err(failure(ErrorCode::TrustRequired, "打开前须确认仓库来源可信")); }
         if directory.len() > 8192 || !Path::new(directory).is_absolute() { return Err(invalid()); }
@@ -799,7 +824,7 @@ impl Git {
             object_format, bare, head_ref: display(&head_ref, 256), head_oid, branches, branches_truncated, shallow, sequence
         };
         let opened_identity=repository_identity(&repo).ok();
-        Ok(Context { opened_identity,config_draft_observation:None,ftp_mirror_observation:None,storage_stream_export:None,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_historical_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_tag_detach:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_move:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, replacement_offer:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Ok(Context { opened_identity,config_draft_observation:None,ftp_mirror_observation:None,terminal_return_sessions:Vec::new(),storage_stream_export:None,storage_pack_export:None,static_export:None,selected_auth:None,ordinary_receiver_import:None,ordinary_local_publish:None,ordinary_association:None,selected_live_hash:None,ordinary_upstream:None,reset_readback:None,ordinary_preflight:None,linked_stage_plan:None,ordinary_branch:None,ordinary_lightweight_tag:None,ordinary_note:None,ordinary_annotated_tag:None,ordinary_historical_branch:None,ordinary_rename:None,ordinary_delete:None,ordinary_detached:None,ordinary_ignore_create:None,ordinary_same_tip_switch:None,ordinary_tag_detach:None,ordinary_untrack:None,ordinary_clean:None,ordinary_file_delete:None,ordinary_move:None,ordinary_conflict_index:None,ordinary_restore:None,ordinary_unstage:None,ordinary_unstage_lines:None,ordinary_raw_plan:None,ordinary_stage_plan:None,ordinary_stage_publication:None,unborn_stage_preview:None,unborn_stage_publication:None,repo, cwd: root, oid_len, head_ref_raw: head_ref, index: None, preview:None, unstage:None, merge_preview:None, replacement_offer:None, rebase_plan:None, recovery_lab:None, file_operation:None, ignore_editor:None, live_remote:None,live_fetch:None,live_publication_offer:None,live_publication_plan:None,ordinary_offer:None,ordinary_plan:None,import_offer:None,import_plan:None, private_tree_preview:Arc::new(std::sync::Mutex::new(None)), private_exports:Arc::new(std::sync::Mutex::new(Vec::new())) })
     }
 
     pub(crate) async fn check_context(&self, ctx: &Context, tree_id: &str, cancel: &Cancel) -> Result<()> {

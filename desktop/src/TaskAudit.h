@@ -24,7 +24,20 @@ public:
         qint64 task=0,sequence=0,started=0,checked=0;
         bool verified=false;
     };
+    // Separate generated-owned navigation task scope. The read-only selector
+    // is not a confirmation challenge and never creates a second audit task.
+    struct OwnedNavRecord {
+        gitdock::v1::OwnedNavProgressQuery selector;
+        qint64 sequence=0;
+        int recorded=0,observed=0;
+        unsigned phase=0;
+        bool retain=false;
+    };
     TaskAudit();
+    bool ownedNavSubmitted(const gitdock::v1::OwnedNavProgressQuery &,bool retain);
+    bool ownedNavTerminal(const gitdock::v1::OwnedNavProgressQuery &,const gitdock::v1::OwnedNavStatus &);
+    bool ownedNavObserved(const gitdock::v1::OwnedNavProgressQuery &,const gitdock::v1::OwnedNavProgress &);
+    QVector<OwnedNavRecord> ownedNavRecords() const;
     // An explicitly confirmed generated-local transfer is unresolved until a
     // validated native status arrives; no raw outputs or replay credentials.
     void ownedRemoteSubmitted(const QString &workspace,const QString &plan,const QString &candidate);
@@ -71,6 +84,9 @@ public:
 private:
     QVector<Record> current_;
     QVector<OwnedRemoteRecord> ownedCurrent_;
+    QVector<OwnedNavRecord> ownedNavCurrent_;
+    bool retainOwnedNav(const OwnedNavRecord &);
+    OwnedNavRecord *findOwnedNav(const gitdock::v1::OwnedNavProgressQuery &);
     // Session-only independently validated evidence for an existing task.
     // These are never stored in QSettings or treated as transport authority.
     struct OwnedDiagnosticEvidence {qint64 task=0,sequence=0,queried=0;int state=0;QString candidate,observed;bool privateRejected=false;quint32 remoteOnly=0,candidateOnly=0;};

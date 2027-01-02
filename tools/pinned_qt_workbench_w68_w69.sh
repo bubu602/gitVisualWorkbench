@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Source-only W68–W69 two actual workbench fixtures. Exactly four SHA1
-# scopes permitted, SHA256 behavior only. No installed or formal acceptance.
+# Source-only W68–W69 two actual workbench fixtures. Exactly five SHA1
+# scopes required on success, SHA256 behavior only. No installed or formal acceptance.
 set -euo pipefail
 out="$PWD/acceptance/pinned-qt-workbench-w68-w69"
 mkdir -p "$PWD/acceptance"

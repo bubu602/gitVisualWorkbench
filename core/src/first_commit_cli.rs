@@ -1071,6 +1071,14 @@ impl<'a> PreparedNavigation<'a>{
             let mut out=vec![0;expected.len()];self.child.stdout.as_mut().ok_or(Error::Unverified)?.read_exact(&mut out).await.map_err(|_|Error::Unverified)?;
             if out!=expected{return Err(Error::Unverified);}Ok(())}).await.map_err(|_|Error::Unverified)?
     }
+    // Historical progress witness only: exact native prepare ACK was already
+    // checked by pin(), then locks and unreaped child are observed together.
+    #[cfg(target_os="linux")]
+    pub(crate) fn observe_prepared_child(&mut self)->Result<()>{
+        self.verify()?;
+        if !self.isolation.observe_unreaped_live(&self.child).map_err(|_|Error::Unverified)?{return Err(Error::Unverified);}
+        self.verify()
+    }
     async fn stop(&mut self)->bool{self.child.stdin.take();match timeout(WAIT,self.isolation.wait(&mut self.child)).await{Ok(Ok(s))=>s.success(),_=>{let _=self.isolation.stop();false}}}
     pub(crate) async fn abort(mut self){let _=self.exchange("abort\n",b"abort: ok\n").await;self.stop().await;if let Some(mut guard)=self.guard.take(){let _=guard.finish().await;}}
     pub(crate) async fn commit(mut self)->Publication{

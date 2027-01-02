@@ -7,6 +7,8 @@ message Request {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof action {
+    PrivateSquashQuery private_squash = 906;
+    OwnedNavProgressQuery owned_nav_progress = 907;
     OrdinaryMoveConflictReadQuery ordinary_move_conflict_read = 902;
     IdentityLocalDraftReadQuery identity_local_draft_read = 882;
     NativeHelpQuery native_help = 842;
@@ -522,7 +524,9 @@ message VersionQuery { string tree_id = 1; string oid = 2; bool annotated_only =
 message VersionDescription { string tree_id = 1; string oid = 2; string description = 3; string abbreviation = 4; string tag = 5; uint32 distance = 6; bool annotated_only = 7; bool force_long = 8; }
 
 message Hello { uint32 major = 1; string git_executable = 2; }
-message Open { string directory = 1; bool trusted = 2; }
+// Explicit refresh of an already-open read-only terminal session. No new target or writer grant.
+message TerminalReturnOpenScope { string tree_id = 1; uint64 session_id = 2; }
+message Open { string directory = 1; bool trusted = 2; TerminalReturnOpenScope terminal_return = 3; }
 message History {
   string tree_id = 1;
   // Empty scope = HEAD; "*" = pinned local branches + HEAD; otherwise full branch tip OID.
@@ -548,6 +552,8 @@ message Response {
   uint64 request_id = 1;
   uint64 generation = 2;
   oneof result {
+    PrivateSquashCandidate private_squash = 906;
+    OwnedNavProgress owned_nav_progress = 907;
     OrdinaryMoveConflictReadResult ordinary_move_conflict_read = 903;
     IdentityLocalDraftReadResult identity_local_draft_read = 883;
     NativeHelpResult native_help = 843;
@@ -1482,7 +1488,7 @@ enum ErrorCode {
   CANCELED = 7; TIMEOUT = 8; RESOURCE_LIMIT = 9; BUSY = 10;
   STALE_CONTEXT = 11; UNSUPPORTED = 12;
 }
-message Failure { ErrorCode code = 1; string message = 2; }
+message Failure { ErrorCode code = 1; string message = 2; PrivateClonePreflightReceipt private_clone_preflight = 3; }
 
 // GD-043: immutable tree delta, not a worktree status, write token or operation.
 message ResetRiskQuery { string tree_id = 1; string head_oid = 2; string target_oid = 3; }
@@ -1812,9 +1818,16 @@ message BackupRestorePrecheck {
 message MaintenanceGraphQuery { string tree_id = 1; bool top_only = 2; }
 enum MaintenanceIndexCheck { MAINTENANCE_INDEX_CHECK_NOT_CHECKED = 0; MAINTENANCE_INDEX_CHECK_VERIFIED = 1; MAINTENANCE_INDEX_CHECK_FAILED = 2; }
 message MaintenanceIndexLayer { string display_id = 1; MaintenanceIndexCheck check = 2; }
+enum MaintenanceVerifierState { MAINTENANCE_VERIFIER_STATE_UNKNOWN=0; MAINTENANCE_VERIFIER_STATE_NOT_RUN=1; MAINTENANCE_VERIFIER_STATE_PASSED=2; MAINTENANCE_VERIFIER_STATE_NATIVE_REJECTED=3; }
 message MaintenanceIndexDiagnostic {
   string tree_id = 1; bool exists = 2; bool verified = 3; bool top_only = 4;
   repeated MaintenanceIndexLayer layers = 5; uint32 pack_count = 6;
+  // Exact MIDX native verification evidence only; absent for graph diagnostics.
+  MaintenanceVerifierState verification_state=7; bool native_verify_attempted=8;
+  bool native_verify_exit_code_known=9; int32 native_verify_exit_code=10;
+  // Copied object-store membership/bytes and generated HEAD/config; not a
+  // whole private filesystem or continuous immutability guarantee.
+  bool private_verifier_inputs_unchanged=11; bool source_unchanged=12;
 }
 // GD-013: fixed metadata only; linked registration requires explicit trust.
 message RepositoryStructureQuery {
@@ -2032,6 +2045,11 @@ message MaintenanceTaskSimulation {
   string tree_id = 1; MaintenanceTaskKind kind = 2; bool captured = 3;
   bool busy = 4; bool task_completed = 5; bool readback_verified = 6;
   uint32 generated_layers = 7; string result = 8;
+  // Bound selected MIDX verification result; never a dependent write ticket.
+  MaintenanceVerifierState verification_state=9; bool native_verify_attempted=10;
+  bool native_verify_exit_code_known=11; int32 native_verify_exit_code=12;
+  // Same bounded verifier-input observation as MaintenanceIndexDiagnostic.
+  bool private_verifier_inputs_unchanged=13; bool source_unchanged=14; bool dependent_write_authorized=15;
 }
 
 message PatchExportQuery { string tree_id = 1; string base_oid = 2; string tip_oid = 3; bool cover_letter = 4; bool request_summary = 5; string remote_ref = 6; bool explicitly_read_local_receiver = 7; }
@@ -2665,13 +2683,28 @@ message AdvancedLogResult {
 
 // Scoped owned navigation: 1 light tag, 2 unsigned annotated tag,
 // 3 same-commit symbolic HEAD switch, 4 same-commit detached HEAD at tag.
-message OwnedNavPlanRequest { string workspace_id=1; int32 operation=2; string name=3; string message=4; bool explicit_scoped=5; }
-message OwnedNavPlan { string workspace_id=1; int32 operation=2; string name=3; string target_oid=4; string object_oid=5; string previous_head_ref=6; bytes plan_id=7; bytes receipt_digest=8; bytes challenge=9; bool independently_restored=10; bool same_commit_no_worktree_write=11; bool unsigned=12; }
+message OwnedNavPlanRequest { string workspace_id=1; int32 operation=2; string name=3; string message=4; bool explicit_scoped=5; bool durable_progress=6; }
+message OwnedNavPlan { string workspace_id=1; int32 operation=2; string name=3; string target_oid=4; string object_oid=5; string previous_head_ref=6; bytes plan_id=7; bytes receipt_digest=8; bytes challenge=9; bool independently_restored=10; bool same_commit_no_worktree_write=11; bool unsigned=12; bool durable_progress=13; }
 message OwnedNavConfirmRequest { string workspace_id=1; int32 operation=2; bytes plan_id=3; bytes receipt_digest=4; bytes challenge=5; bool explicitly_confirmed=6; }
 message OwnedNavRecoverRequest { string workspace_id=1; int32 operation=2; }
 message OwnedNavStatus { string workspace_id=1; int32 operation=2; bytes plan_id=3; int64 task_id=4; int64 sequence=5; FirstCommitTaskState state=6; string verified_name=7; string verified_target_oid=8; string verified_object_oid=9; string verified_head_ref=10; bool detached=11; }
 
-message PrivateCloneQuery { string tree_id = 1; string branch = 2; bool confirm_private = 3; bool network = 4; bool recurse_submodules = 5; }
+// Versioned, read-only observation of the exact opted owned navigation receipt.
+// Phase is historical evidence, not a live-process assertion or a replay permit.
+message OwnedNavProgressQuery { string workspace_id=1; int32 operation=2; bytes plan_id=3; bytes receipt_digest=4; int64 task_id=5; }
+message OwnedNavProgress {
+ string workspace_id=1; int32 operation=2; bytes plan_id=3; bytes receipt_digest=4; int64 task_id=5; int64 sequence=6;
+ FirstCommitTaskState recorded_state=7; FirstCommitTaskState observed_state=8;
+ uint32 durable_phase=9; bool active_observer=10; bool native_currently_live=11;
+ OwnedNavStatus verified_readback=12; bool execution_authorized=13; bool readback_fresh=14;
+}
+
+message PrivateCloneQuery { string tree_id = 1; string branch = 2; bool confirm_private = 3; bool network = 4; bool recurse_submodules = 5; bool preflight_only = 6; }
+// Read-only branch observation; never starts or allocates a clone.
+message PrivateClonePreflightReceipt {
+ string tree_id = 1; string branch = 2; uint64 attempt_request = 3; uint64 attempt_generation = 4;
+ string selected_direct_ref = 5; bool native_clone_dispatched = 6; bool private_directory_created = 7;
+}
 message PrivateCloneResult {
  string tree_id = 1; string branch = 2; string commit_oid = 3; string tree_oid = 4; string object_format = 5;
  string output_path = 6; uint32 file_count = 7; uint64 file_bytes = 8; bool verified = 9; bool private_only = 10; string bundle_sha256 = 11;
@@ -3239,3 +3272,25 @@ message OrdinaryTagDetachConfirm { string tree_id=1; string tag_name=2; string t
 message OrdinaryTagDetachResult { OrdinaryTagDetachConfirm query=1; int64 task_id=2; string state=3; string verified_detached_oid=4; bool confirmed_detached=5; bool main_tag_index_worktree_objects_unchanged=6; bool post_detach_independent_restore=7;
  // False means terminal outcome persistence was not verified, even if native CAS may have occurred.
  bool outcome_recorded=8; }
+
+
+// GD004 private squash candidate. No source index or reference writes, no commit,
+// and no durable execution receipt. The private stage-zero index is discarded.
+message PrivateSquashQuery {
+  string tree_id = 1;
+  string left_oid = 2;
+  string right_oid = 3;
+  MergeDirectionBinding direction = 4;
+  bool explicitly_prepare = 5;
+}
+message PrivateSquashCandidate {
+  PrivateSquashQuery query = 1;
+  MergeDirectionBinding observed_direction = 2;
+  string base_oid = 3;
+  string result_tree_oid = 4;
+  uint32 stage_zero_count = 5;
+  repeated MergePreviewEntry changes = 6;
+  repeated MergePreviewFileProof file_proofs = 7;
+  bool private_index_verified = 8;
+  bool source_rechecked = 9;
+}

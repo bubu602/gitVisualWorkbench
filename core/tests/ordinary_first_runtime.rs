@@ -28,7 +28,7 @@ fn ordinary_first_candidate_and_native_absent_cas(){
         fs::write(root.join("draft.txt"),b"first staged content\n").unwrap();git(&exe,&root,&["add","--","draft.txt"]);
         let before=snapshot(&root);let raw=fs::read(root.join(".git/index")).unwrap();
         let mut c=Client::new(&exe);
-        let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("ordinary open")};
+        let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("ordinary open")};
         assert!(r.head_oid.is_empty());let q=pb::OrdinaryFirstPlanRequest{tree_id:r.tree_id,path_key:b"draft.txt".to_vec(),author_name:"Fixture Author".into(),author_email:"fixture@example.invalid".into(),message:"first explicit commit".into(),explicitly_review:true,explicitly_private_backup:true};
         let mut wrong=q.clone();wrong.explicitly_private_backup=false;assert!(matches!(c.call(3,Action::OrdinaryFirstPlan(wrong)),Reply::Failure(_)));
         let mut wrong=q.clone();wrong.author_name="Bad\nName".into();assert!(matches!(c.call(3,Action::OrdinaryFirstPlan(wrong)),Reply::Failure(_)));
@@ -57,7 +57,7 @@ fn ordinary_first_candidate_and_native_absent_cas(){
         let after=snapshot(&root);
         assert!(matches!(c.call(3,Action::OrdinaryFirstConfirm(confirm)),Reply::OrdinaryFirstConfirm(s)if s.task_id==done.task_id));
         drop(c);let mut c=Client::new(&exe);
-        let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("ordinary reopen")};
+        let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("ordinary reopen")};
         let recover=pb::OrdinaryFirstRecoverRequest{tree_id:r.tree_id,vault_id:p.vault_id.clone()};
         let reply=c.call(5,Action::OrdinaryFirstRecover(recover.clone()));let Reply::OrdinaryFirstRecover(rec)=reply else{panic!("recover {reply:?}")};
         assert_eq!(rec.task_id,done.task_id);assert_eq!(rec.verified_commit_oid,p.candidate_oid);
@@ -78,7 +78,7 @@ fn ordinary_first_stale_and_foreign_lock_refusal(){
     git(&exe,&root,&["init","-q","--template=","-b","main"]);
     fs::write(root.join("draft.txt"),b"first staged content\n").unwrap();git(&exe,&root,&["add","--","draft.txt"]);
     let mut c=Client::new(&exe);
-    let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("ordinary open")};
+    let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("ordinary open")};
     let q=pb::OrdinaryFirstPlanRequest{tree_id:r.tree_id,path_key:b"draft.txt".to_vec(),author_name:"Fixture".into(),author_email:"fixture@example.invalid".into(),message:"first".into(),explicitly_review:true,explicitly_private_backup:true};
     // No transient maintenance process may participate in this exact
     // source-byte comparison. Never remove or ignore an unexpected lock.
@@ -107,7 +107,7 @@ fn ordinary_first_stale_and_foreign_lock_refusal(){
         let vault=Path::new("/tmp").canonicalize().unwrap().join(format!("gitdock-ordinary-first-{}",p.vault_id));
         // Drop the retained session/Store before removing disposable vault.
         if case!="winner"{
-            drop(c);c=Client::new(&exe);assert!(matches!(c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true})),Reply::Repository(_)));
+            drop(c);c=Client::new(&exe);assert!(matches!(c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None})),Reply::Repository(_)));
         }
         fs::remove_dir_all(vault).unwrap();
     }
@@ -132,7 +132,7 @@ fn ordinary_multi_first_commit_preserves_unstaged_seven_lines_both_formats(){
     for fmt in ["sha1","sha256"]{
         let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();multi_fixture(&exe,&root,fmt);
         let raw=fs::read(root.join(".git/index")).unwrap();let before=snapshot(&root);
-        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("open")};
+        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("open")};
         let q=multi_q(r);
         let mut wrong=q.clone();wrong.path_keys.pop();assert!(matches!(c.call(3,Action::OrdinaryFirstMultiPlan(wrong)),Reply::Failure(_)));
         let mut wrong=q.clone();wrong.path_keys.push(b"README.md".to_vec());assert!(matches!(c.call(3,Action::OrdinaryFirstMultiPlan(wrong)),Reply::Failure(_)));
@@ -172,7 +172,7 @@ fn ordinary_multi_first_commit_preserves_unstaged_seven_lines_both_formats(){
             assert_eq!(fs::read(root.join("README.md")).unwrap(),b"# Ordinary fixture\n");assert_eq!(fs::read(root.join(".gitignore")).unwrap(),b"*.tmp\n");
             let commit=String::from_utf8(git(&exe,&root,&["cat-file","commit","HEAD"])).unwrap();assert!(commit.contains("author Fixture Author <fixture@example.invalid> "));assert!(commit.ends_with("first staged content only"));
             let after=snapshot(&root);assert!(matches!(c.call(3,Action::OrdinaryFirstMultiConfirm(confirm)),Reply::OrdinaryFirstMultiConfirm(s)if s.task_id==done.task_id));assert_eq!(snapshot(&root),after);
-            drop(c);let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("reopen")};
+            drop(c);let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("reopen")};
             let recover=pb::OrdinaryFirstRecoverRequest{tree_id:r.tree_id,vault_id:p.vault_id.clone()};
             assert!(matches!(c.call(4,Action::OrdinaryFirstRecover(recover.clone())),Reply::Failure(_)));
             let reply=c.call(4,Action::OrdinaryFirstMultiRecover(recover.clone()));let Reply::OrdinaryFirstMultiRecover(rec)=reply else{panic!("multi recover {reply:?}")};
@@ -188,7 +188,7 @@ fn ordinary_multi_first_commit_preserves_unstaged_seven_lines_both_formats(){
 fn ordinary_multi_first_commit_refuses_new_live_change_after_confirmation_plan(){
     let exe=exe();if !pinned(&exe){return;}
     let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();multi_fixture(&exe,&root,"sha1");
-    let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("open")};
+    let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("open")};
     let q=multi_q(r);let reply=c.call(3,Action::OrdinaryFirstMultiPlan(q.clone()));let Reply::OrdinaryFirstMultiPlan(p)=reply else{panic!("multi candidate {reply:?}")};
     let confirm=pb::OrdinaryFirstConfirmRequest{tree_id:q.tree_id,vault_id:p.vault_id.clone(),plan_id:p.plan_id,receipt_digest:p.receipt_digest,challenge:p.challenge,explicitly_confirmed:true};
     fs::write(root.join("config.ini"),b"later different live content\n").unwrap();let changed=snapshot(&root);

@@ -26,7 +26,7 @@ fn exported_backup_readonly_inspection_and_independent_restore(){
         let path=f.archive_path(review.plan_key()).canonicalize().unwrap();
         let mut client=Client::new();
         assert!(matches!(client.call(Action::Hello(pb::Hello{major:1,git_executable:exe().to_str().unwrap().into()})),Reply::Hello(h) if h.read_only));
-        let Reply::Repository(repo)=client.call(Action::Open(pb::Open{directory:f.source.canonicalize().unwrap().to_str().unwrap().into(),trusted:true}))else{panic!("fixture open")};
+        let Reply::Repository(repo)=client.call(Action::Open(pb::Open{directory:f.source.canonicalize().unwrap().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("fixture open")};
         let q=pb::BackupInspectQuery{tree_id:repo.tree_id.clone(),archive_path:path.to_str().unwrap().into(),explicitly_selected:true,..Default::default()};
         let mut denied=q.clone();denied.explicitly_selected=false;
         assert!(matches!(client.call(Action::BackupInspect(denied)),Reply::Failure(_)));

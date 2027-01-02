@@ -50,7 +50,7 @@ fn ordinary_born_native_expected_old_commit_preserves_all_live_and_index_both_fo
     for fmt in ["sha1","sha256"]{
         let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let old=fixture(&exe,&root,fmt);
         let raw=fs::read(root.join(".git/index")).unwrap();let before=snapshot(&root);
-        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("born open")};
+        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("born open")};
         assert_eq!(r.head_oid,old);let q=request(r,&old);
         let mut wrong=q.clone();wrong.changed_path_keys=vec![b"README.md".to_vec()];assert!(matches!(c.call(3,Action::OrdinaryBornPlan(wrong)),Reply::Failure(_)));
         let mut wrong=q.clone();wrong.changed_path_keys.push(b".gitignore".to_vec());assert!(matches!(c.call(3,Action::OrdinaryBornPlan(wrong)),Reply::Failure(_)));
@@ -85,7 +85,7 @@ fn ordinary_born_native_expected_old_commit_preserves_all_live_and_index_both_fo
         assert_eq!(fs::read(root.join(".git/index")).unwrap(),raw);assert_eq!(fs::read(root.join("README.md")).unwrap(),b"# Born fixture\n");assert_eq!(fs::read(root.join(".gitignore")).unwrap(),b"*.tmp\n");
         let log=fs::read_to_string(root.join(".git/logs/refs/heads/main")).unwrap();assert!(log.lines().last().unwrap().contains("Born Author <born@example.invalid> "));
         let after=snapshot(&root);assert!(matches!(c.call(3,Action::OrdinaryBornConfirm(confirm)),Reply::OrdinaryBornConfirm(s)if s.task_id==done.task_id));assert_snapshot(&root,&after);
-        drop(c);let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("reopen")};
+        drop(c);let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("reopen")};
         let recover=pb::OrdinaryBornRecoverRequest{tree_id:r.tree_id,vault_id:p.vault_id.clone()};let reply=c.call(5,Action::OrdinaryBornRecover(recover.clone()));let Reply::OrdinaryBornRecover(rec)=reply else{panic!("born recover {reply:?}")};
         assert_eq!(rec.task_id,done.task_id);assert_eq!(rec.verified_commit_oid,p.candidate_oid);assert_snapshot(&root,&after);
         let raw_record=fs::read_dir(vault.join("vault/gitdock-task-store-v1")).unwrap().filter_map(|e|e.ok()).find(|e|e.file_name().to_string_lossy().starts_with("backup-")&&fs::read(e.path()).unwrap()==raw).unwrap().path();
@@ -99,7 +99,7 @@ fn ordinary_born_stale_live_raw_index_and_external_ref_winner_refused(){
     let exe=exe();if !pinned(&exe){return;}
     for case in ["lock","inode","live","winner"]{
         let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let old=fixture(&exe,&root,"sha1");
-        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("open")};
+        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("open")};
         let q=request(r,&old);let reply=c.call(3,Action::OrdinaryBornPlan(q.clone()));let Reply::OrdinaryBornPlan(p)=reply else{panic!("{case} plan {reply:?}")};
         let confirm=confirm(&q,&p);
         match case{
@@ -131,7 +131,7 @@ fn ordinary_amend_exact_original_tree_and_parents_keep_staged_and_live_both_form
         let old_tree=String::from_utf8(git(&exe,&root,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
         let old_raw=git(&exe,&root,&["cat-file","commit",&old]);let old_author=std::str::from_utf8(&old_raw).unwrap().lines().find(|l|l.starts_with("author ")).unwrap();
         let raw=fs::read(root.join(".git/index")).unwrap();let before=snapshot(&root);
-        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("amend open")};
+        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("amend open")};
         let q=pb::OrdinaryAmendPlanRequest{tree_id:r.tree_id,expected_old_oid:old.clone(),author_name:"Amend Author".into(),
             author_email:"amend@example.invalid".into(),message:"corrected message only".into(),explicitly_rewrite_message:true,
             explicitly_private_backup:true,explicitly_preserve_live:true,explicitly_preserve_index:true,explicitly_not_shared:true};
@@ -163,7 +163,7 @@ fn ordinary_amend_exact_original_tree_and_parents_keep_staged_and_live_both_form
         assert_eq!(git(&exe,&root,&["show","HEAD:config.ini"]),b"old=0\n");assert_eq!(git(&exe,&root,&["show",":config.ini"]),STAGED);
         assert_eq!(fs::read(root.join("config.ini")).unwrap(),LIVE);assert_eq!(fs::read(root.join(".git/index")).unwrap(),raw);
         let after=snapshot(&root);assert!(matches!(c.call(3,Action::OrdinaryAmendConfirm(confirm)),Reply::OrdinaryAmendConfirm(t)if t.task_id==done.task_id));assert_snapshot(&root,&after);
-        drop(c);let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("amend reopen")};
+        drop(c);let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("amend reopen")};
         let recover=pb::OrdinaryBornRecoverRequest{tree_id:r.tree_id,vault_id:p.vault_id};
         assert!(matches!(c.call(4,Action::OrdinaryBornRecover(recover.clone())),Reply::Failure(_)));
         assert!(matches!(c.call(5,Action::OrdinaryAmendRecover(recover)),Reply::OrdinaryAmendRecover(t)if t.task_id==done.task_id&&t.verified_commit_oid==p.candidate_oid));assert_snapshot(&root,&after);
@@ -176,13 +176,13 @@ fn ordinary_amend_unshared_remote_and_stale_external_winner_refused_both_formats
     let exe=exe();if !pinned(&exe){return;}
     for fmt in ["sha1","sha256"]{
         let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let old=fixture(&exe,&root,fmt);
-        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("amend open")};
+        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("amend open")};
         let q=pb::OrdinaryAmendPlanRequest{tree_id:r.tree_id,expected_old_oid:old.clone(),author_name:"Amend Committer".into(),author_email:"new@example.invalid".into(),message:"new description".into(),explicitly_rewrite_message:true,explicitly_private_backup:true,explicitly_preserve_live:true,explicitly_preserve_index:true,explicitly_not_shared:true};
         git(&exe,&root,&["config","remote.origin.url","https://invalid.example.invalid/disposable"]);
         git(&exe,&root,&["config","branch.main.remote","origin"]);git(&exe,&root,&["config","branch.main.merge","refs/heads/main"]);
         let remote=snapshot(&root);assert!(matches!(c.call(3,Action::OrdinaryAmendPlan(q.clone())),Reply::Failure(_)));assert_snapshot(&root,&remote);
         git(&exe,&root,&["config","--remove-section","branch.main"]);git(&exe,&root,&["config","--remove-section","remote.origin"]);
-        let Reply::Repository(r)=c.call(4,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("amend re-open")};
+        let Reply::Repository(r)=c.call(4,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("amend re-open")};
         let mut q=q;q.tree_id=r.tree_id;
         let reply=c.call(5,Action::OrdinaryAmendPlan(q.clone()));let Reply::OrdinaryAmendPlan(p)=reply else{panic!("amend plan {reply:?}")};
         let tree=String::from_utf8(git(&exe,&root,&["rev-parse","HEAD^{tree}"])).unwrap().trim().to_owned();
@@ -200,7 +200,7 @@ fn ordinary_first_stash_keep_index_native_two_parent_both_formats_and_refusal(){
     let exe=exe();if !pinned(&exe){return;}
     for fmt in ["sha1","sha256"]{
         let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let old=fixture(&exe,&root,fmt);
-        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("stash open")};
+        let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("stash open")};
         let q=pb::OrdinaryStashKeepPlanRequest{tree_id:r.tree_id,expected_old_oid:old.clone(),author_name:"Stash Author".into(),author_email:"stash@example.invalid".into(),
             message:"keep staged content".into(),explicitly_keep_index:true,explicitly_private_backup:true,explicitly_first_stash:true,explicitly_staged_only:true,include_untracked:false};
         // A real unstaged difference must never trigger cleanup.
@@ -243,7 +243,7 @@ fn ordinary_first_stash_keep_index_native_two_parent_both_formats_and_refusal(){
         let after=snapshot(&root);
         for key in [".git/HEAD",".git/refs/heads/main",".git/logs/HEAD",".git/logs/refs/heads/main","README.md",".gitignore","config.ini",".git/index"]{assert_eq!(after.get(Path::new(key)),before.get(Path::new(key)));}
         assert!(matches!(c.call(3,Action::OrdinaryStashKeepConfirm(confirm)),Reply::OrdinaryStashKeepConfirm(t)if t.task_id==done.task_id));assert_snapshot(&root,&after);
-        drop(c);let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("stash reopen")};
+        drop(c);let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("stash reopen")};
         let recover=pb::OrdinaryBornRecoverRequest{tree_id:r.tree_id,vault_id:p.vault_id};
         assert!(matches!(c.call(4,Action::OrdinaryBornRecover(recover.clone())),Reply::Failure(_)));
         assert!(matches!(c.call(5,Action::OrdinaryStashKeepRecover(recover.clone())),Reply::OrdinaryStashKeepRecover(t)if t.task_id==done.task_id&&t.verified_commit_oid==p.candidate_oid));assert_snapshot(&root,&after);
@@ -266,7 +266,7 @@ fn ordinary_first_stash_external_winner_and_existing_reflog_refused(){
     let exe=exe();if !pinned(&exe){return;}
     let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();let old=fixture(&exe,&root,"sha1");
     fs::write(root.join("config.ini"),STAGED).unwrap();
-    let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true}))else{panic!("stash open")};
+    let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(2,Action::Open(pb::Open{directory:root.to_string_lossy().into_owned(),trusted:true, terminal_return:None}))else{panic!("stash open")};
     let q=pb::OrdinaryStashKeepPlanRequest{tree_id:r.tree_id,expected_old_oid:old.clone(),author_name:"Stash Author".into(),author_email:"stash@example.invalid".into(),message:"keep staged content".into(),
         explicitly_keep_index:true,explicitly_private_backup:true,explicitly_first_stash:true,explicitly_staged_only:true,include_untracked:false};
     let log=root.join(".git/logs/refs/stash");fs::write(&log,b"orphan prior reflog\n").unwrap();let blocked=snapshot(&root);

@@ -80,6 +80,13 @@ pub(crate) async fn spawn(mut command: Command) -> io::Result<(Child, Isolation)
 }
 
 impl Isolation {
+    // Observe this exact, still unreaped Linux child without changing its
+    // wait/reap ownership. No PID-only restart or group-liveness assertion.
+    #[cfg(target_os="linux")]
+    pub(crate) fn observe_unreaped_live(&self,child:&Child)->io::Result<bool>{
+        if !self.active||child.id()!=Some(self.pid as u32){return Ok(false);}
+        Ok(!unix::exited(self.pid)?)
+    }
     pub(crate) fn resource_observation(&self,child:&Child)->io::Result<ResourceObservation>{
         #[cfg(unix)] {let pid=child.id().ok_or_else(||io::Error::other("child PID missing"))?;if pid!=self.pid as u32{return Err(io::Error::other("child PID changed"));}Ok(ResourceObservation{pid})}
         #[cfg(windows)] {let job=self.job.as_ref().ok_or_else(||io::Error::other("job unavailable"))?;Ok(ResourceObservation{inner:windows::JobObservation::new(job,child)?})}

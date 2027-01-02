@@ -41,7 +41,7 @@ mod linux{
             fs::write(p.join("text"),b"fixture\n").unwrap();git(&exe,p,&["add","text"]);
             let index=fs::read(p.join(".git/index")).unwrap();let config=fs::read(p.join(".git/config")).unwrap();
             let mut c=Client::new(&exe);
-            let Reply::Repository(repo)=c.call(7,Action::Open(pb::Open{directory:p.to_str().unwrap().into(),trusted:true}))else{panic!("open")};
+            let Reply::Repository(repo)=c.call(7,Action::Open(pb::Open{directory:p.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("open")};
             let r=preflight(&mut c,&repo.tree_id);assert!(r.structural_candidate,"{r:?}");
             assert_eq!(r.head_kind,"unborn");assert_eq!(r.object_format,fmt);assert!(r.index_present);
             assert!(matches!(c.call(7,Action::OwnedFirstPlan(pb::OwnedFirstPlanRequest{draft_text:"blocked".into(),message:"blocked".into(),object_format:fmt.into(),explicitly_create_owned:true})),Reply::Failure(_)));
@@ -53,7 +53,7 @@ mod linux{
             fs::remove_file(p.join(".git/linked")).unwrap();assert_eq!(fs::read(p.join(".git/index")).unwrap(),index);assert_eq!(fs::read(p.join(".git/config")).unwrap(),config);
             git(&exe,p,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","fixture"]);
             let r=preflight(&mut c,&repo.tree_id);assert!(!r.structural_candidate);assert_eq!(r.blockers,["metadata_changed"]);
-            let Reply::Repository(repo)=c.call(7,Action::Open(pb::Open{directory:p.to_str().unwrap().into(),trusted:true}))else{panic!("reopen")};
+            let Reply::Repository(repo)=c.call(7,Action::Open(pb::Open{directory:p.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("reopen")};
             let r=preflight(&mut c,&repo.tree_id);assert!(r.structural_candidate,"{r:?}");assert_eq!(r.head_kind,"born");
             git(&exe,p,&["config","core.hooksPath","/unknown/hooks"]);
             assert_eq!(preflight(&mut c,&repo.tree_id).blockers,["unsupported_local_configuration"]);

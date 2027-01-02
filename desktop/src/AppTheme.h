@@ -32,6 +32,9 @@ inline void applyGitDockTheme(QApplication &app) {
         QWidget#recentDetailsPane QPushButton { padding:4px 6px; min-height:23px; }
         QWidget#sidebarNavigation { background: #F4F8FF; }
         QComboBox#sidebarCategoryJump { background: #FFFFFF; margin: 4px 6px; }
+        QComboBox#sidebarPilotModule { background: #E5EEFF; color: #164FEB; margin: 4px 6px 0px 6px; font-weight: 600; }
+        QWidget#repositoryStructurePage QLabel#title { font-size: 26px; }
+        QWidget#repositoryStructurePage QLabel[structureSection="true"] { color: #131C30; font-size: 17px; font-weight: 700; }
         QLabel[queryReadOnly="true"] { color: #087850; background: #E2F6EC; border-radius: 4px; padding: 4px 8px; }
         QLabel[queryCapability="true"] { color: #164FEB; background: #E5EEFF; border-radius: 4px; padding: 4px 8px; }
         QPushButton[primary="true"] { background: #164FEB; border-color: #164FEB; color: white; font-weight: 700; }

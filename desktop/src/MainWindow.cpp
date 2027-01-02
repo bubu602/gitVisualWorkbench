@@ -318,6 +318,127 @@ private:
 void sizeToolScroll(QScrollArea *area,int floor,int ceiling) {
     new ToolScrollWidth(area,floor,ceiling);
 }
+// Opt-in visual shell. The existing sidebar remains the sole owner of
+// real action widgets and their current enablement; the module selector
+// merely reveals an actual location in that same complete tool list.
+class PilotShellGeometry final : public QObject {
+    QSplitter *split_;
+    QStackedWidget *pages_;
+    QWidget *navPane_;
+    QScrollArea *navScroll_;
+    QComboBox *module_;
+    QPointer<QWidget> pilotPage_;
+    QMargins previousPageMargins_;
+    int previousRail_=0, previousBand_=-1;
+    bool queued_=false;
+    QWidget *pilotAnchor(const char *property) const {
+        if(!pilotPage_||!navScroll_->widget())return nullptr;
+        const auto name=pilotPage_->property(property).toString();
+        return name.isEmpty()?nullptr:navScroll_->widget()->findChild<QWidget*>(name);
+    }
+    void reveal(int index){
+        if(!pilotPage_)return;
+        if(index==0){
+            if(auto *anchor=pilotAnchor("shellPilotAnchor"))navScroll_->ensureWidgetVisible(anchor,0,6);
+        }else if(index==1){
+            if(auto *group=pilotAnchor("shellPilotGroupAnchor"))navScroll_->ensureWidgetVisible(group,0,6);
+        }else if(index==2)navScroll_->verticalScrollBar()->setValue(navScroll_->verticalScrollBar()->minimum());
+    }
+    void restorePageMargins(){
+        if(pilotPage_&&pilotPage_->layout())pilotPage_->layout()->setContentsMargins(previousPageMargins_);
+    }
+    void sync(){
+        auto *page=pages_->currentWidget();
+        const bool optIn=page&&page->property("shellVisualPilot").toBool()&&
+            !page->property("shellPilotAnchor").toString().isEmpty()&&
+            !page->property("shellPilotGroupAnchor").toString().isEmpty();
+        if(!optIn){
+            if(pilotPage_){
+                restorePageMargins();pilotPage_.clear();previousBand_=-1;module_->hide();
+                const int available=split_->width()-split_->handleWidth();
+                if(previousRail_>0&&available>previousRail_)split_->setSizes({previousRail_,available-previousRail_});
+                previousRail_=0;
+            }
+            return;
+        }
+        const bool entering=pilotPage_!=page;
+        if(entering){
+            if(!pilotPage_)previousRail_=split_->sizes().value(0);
+            else restorePageMargins();
+            pilotPage_=page;previousBand_=-1;
+            if(page->layout())previousPageMargins_=page->layout()->contentsMargins();
+            const QSignalBlocker blocked(module_);
+            // The group name comes from the existing actual heading, not a
+            // new list of hypothetical operations.
+            auto *heading=qobject_cast<QLabel*>(pilotAnchor("shellPilotGroupAnchor"));
+            module_->setItemText(1,heading?heading->text():QObject::tr("工具分类"));
+            module_->setCurrentIndex(0);module_->show();
+        }
+        const int available=split_->width()-split_->handleWidth();
+        const int band=available>=1320?1:0;
+        if(available>0&&band!=previousBand_){
+            previousBand_=band;
+            const int preferred=band?282:228;
+            const int rail=std::max(preferred,navPane_->minimumSizeHint().width());
+            if(available>rail)split_->setSizes({rail,available-rail});
+            if(auto *layout=page->layout()){
+                const int horizontal=band?36:16;
+                const auto old=layout->contentsMargins();
+                layout->setContentsMargins(horizontal,old.top(),horizontal,old.bottom());
+            }
+        }
+        if(entering)reveal(0);
+    }
+    void schedule(){
+        if(queued_)return;queued_=true;
+        QTimer::singleShot(0,this,[this]{queued_=false;sync();});
+    }
+public:
+    PilotShellGeometry(QSplitter *split,QStackedWidget *pages,QWidget *navPane,QScrollArea *navScroll,QComboBox *module):
+        QObject(split),split_(split),pages_(pages),navPane_(navPane),navScroll_(navScroll),module_(module){
+        split_->installEventFilter(this);
+        connect(pages_,&QStackedWidget::currentChanged,this,[this]{sync();schedule();});
+        connect(module_,qOverload<int>(&QComboBox::activated),this,[this](int index){reveal(index);});
+    }
+private:
+    bool eventFilter(QObject *watched,QEvent *event)override{
+        if(event->type()==QEvent::Resize||event->type()==QEvent::Show)schedule();
+        return QObject::eventFilter(watched,event);
+    }
+};
+// Keep the catalog heading sticky without imposing the width of the
+// heading, live count and continuation button on the result split. The
+// exact existing widgets remain visible; on a narrow query viewport the
+// heading takes its own line and the count can wrap beside the button.
+class StructureQueryHeaderSizing final : public QObject {
+    QWidget *pane_;QBoxLayout *header_;QLabel *heading_,*count_;QPushButton *more_;
+    bool queued_=false;
+    void adjust(){
+        const auto margins=header_->contentsMargins();
+        const int needed=heading_->sizeHint().width()+count_->sizeHint().width()+more_->sizeHint().width()
+            +2*std::max(0,header_->spacing())+margins.left()+margins.right();
+        const auto direction=!more_->isHidden()&&pane_->width()<needed?QBoxLayout::TopToBottom:QBoxLayout::LeftToRight;
+        if(header_->direction()!=direction)header_->setDirection(direction);
+    }
+    void schedule(){
+        if(queued_)return;queued_=true;
+        QTimer::singleShot(0,this,[this]{queued_=false;adjust();});
+    }
+public:
+    StructureQueryHeaderSizing(QWidget *pane,QBoxLayout *header,QLabel *heading,QLabel *count,QPushButton *more):
+        QObject(pane),pane_(pane),header_(header),heading_(heading),count_(count),more_(more){
+        pane_->installEventFilter(this);heading_->installEventFilter(this);count_->installEventFilter(this);more_->installEventFilter(this);schedule();
+    }
+private:
+    bool eventFilter(QObject *watched,QEvent *event)override{
+        switch(event->type()){
+        case QEvent::Resize:case QEvent::LayoutRequest:case QEvent::Show:case QEvent::Hide:
+        case QEvent::FontChange:case QEvent::StyleChange:schedule();break;
+        default:break;
+        }
+        return QObject::eventFilter(watched,event);
+    }
+};
 // GD013 only: preserve the entire observed path/branch text in the model,
 // painted wrapping and tooltip/copied value; very long rows remain scrollable.
 // A bounded line limit is opt-in for any other call site.
@@ -518,7 +639,7 @@ class StructurePaneSizing final : public QObject {
     QSplitter *split_;bool queued_=false;int previousWidth_=0;
     void schedule(){if(queued_)return;queued_=true;QTimer::singleShot(0,this,[this]{
         queued_=false;const int available=split_->width()-split_->handleWidth();if(available<=0||available==previousWidth_)return;
-        previousWidth_=available;const int left=std::clamp(available*37/100,214,480);
+        previousWidth_=available;const int left=std::clamp(available*(available>=1000?30:37)/100,214,480);
         if(available-left>=280)split_->setSizes({left,available-left});
     });}
 public:
@@ -625,7 +746,7 @@ void MainWindow::buildUi() {
         if(!hasRepo_||active_){setStatus(tr("请先打开可信仓库并等待查询结束。"));return;}
         gitdock::v1::Request r;r.mutable_enrollment_preflight()->set_tree_id(repo_.tree_id());queue({Kind::EnrollmentPreflight,std::move(r)});
     });
-    auto *ownedFirst=button(tr("应用自有提交练习（受限）"));side->addWidget(ownedFirst);
+    auto *ownedFirst=button(tr("应用自有提交练习（受限）"));ownedFirst->setObjectName("ownedFirstEntry");side->addWidget(ownedFirst);
     connect(ownedFirst,&QPushButton::clicked,this,[this]{showOwnedFirstDialog(this,gitPath_);});
     auto *ordinaryFirstReceipt=button(tr("普通首次提交回执核验"));side->addWidget(ordinaryFirstReceipt);
     connect(ordinaryFirstReceipt,&QPushButton::clicked,this,[this]{
@@ -751,10 +872,14 @@ void MainWindow::buildUi() {
     auto *maintenanceHeading=label(tr("维护与诊断"),"section");side->addWidget(maintenanceHeading);
     maintenanceTask_=button(tr("仓库维护（副本模拟）"));maintenanceTask_->setObjectName("maintenanceTaskButton");side->addWidget(maintenanceTask_);
     connect(maintenanceTask_,&QPushButton::clicked,this,[this]{
-        if(!hasRepo_||active_)return;const auto tree=repo_.tree_id();bool ok=false;
+        if(!hasRepo_||active_)return;const auto tree=repo_.tree_id(),repo=repo_.repo_id(),head=repo_.head_oid();const auto gen=generation_,nav=midxTaskNavigation_;const auto physical=midxTaskPhysical();bool ok=false;
         const QStringList names={tr("提交图更新（独立副本模拟）"),tr("现有多包索引校验")};
         const auto selected=QInputDialog::getItem(this,tr("选择维护模拟任务"),tr("仅独立副本模拟或只读校验；不运行源维护或注册计划。"),names,0,false,&ok);
-        if(ok&&hasRepo_&&!active_&&repo_.tree_id()==tree)queryMaintenanceTask(selected==names[0]?gitdock::v1::MAINTENANCE_TASK_KIND_GRAPH_SIMULATION:gitdock::v1::MAINTENANCE_TASK_KIND_MIDX_VERIFY);
+        if(ok&&hasRepo_&&!active_&&repo_.tree_id()==tree){
+            if(selected==names[0])queryMaintenanceTask(gitdock::v1::MAINTENANCE_TASK_KIND_GRAPH_SIMULATION);
+            else if(!pending_&&generation_==gen&&midxTaskNavigation_==nav&&repo_.repo_id()==repo&&repo_.head_oid()==head&&!physical.isEmpty()&&midxTaskPhysical()==physical)queryMaintenanceTask(gitdock::v1::MAINTENANCE_TASK_KIND_MIDX_VERIFY);
+            else setStatus(tr("原多包索引选择已失效；请重新选择。"));
+        }
     });
     privacyWorkbench_.nav=button(tr("统计诊断包 / 隐私预览"));privacyWorkbench_.nav->setObjectName("privacyWorkbenchNav");side->addWidget(privacyWorkbench_.nav);connect(privacyWorkbench_.nav,&QPushButton::clicked,this,[this]{openReportWorkbench(privacyWorkbench_);});
     maintenanceDiagnostic_=button(tr("导出统计诊断包"));maintenanceDiagnostic_->setObjectName("maintenanceDiagnosticButton");side->addWidget(maintenanceDiagnostic_);
@@ -1078,10 +1203,15 @@ void MainWindow::buildUi() {
     auto *navPane=new QWidget;navPane->setObjectName("sidebarNavigation");auto *navLayout=column(navPane,0);navLayout->setSpacing(0);
     auto *jump=new QComboBox; jump->setObjectName("sidebarCategoryJump");jump->setAccessibleName(tr("定位侧栏分类"));jump->setToolTip(tr("跳到侧栏分类；所有工具始终保留"));
     jump->addItems(headingNames);jump->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);jump->setMinimumContentsLength(10);
-    navLayout->addWidget(jump);navLayout->addWidget(navScroll,1);
+    auto *pilotModule=new QComboBox;pilotModule->setObjectName("sidebarPilotModule");pilotModule->setAccessibleName(tr("当前模块或全部工具"));
+    pilotModule->setToolTip(tr("定位当前页面工具、所属工具分类，或回到完整工具列表；所有原工具与操作权限不变。"));
+    pilotModule->addItems({tr("当前页面工具"),tr("工具分类"),tr("全部工具")});
+    pilotModule->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);pilotModule->setMinimumContentsLength(10);pilotModule->hide();
+    navLayout->addWidget(pilotModule);navLayout->addWidget(jump);navLayout->addWidget(navScroll,1);
     auto scrollToCategory=[navScroll,headings](int i){if(i>=0&&i<headings.size()&&headings[i])navScroll->ensureWidgetVisible(headings[i],0,4);};
     connect(jump,qOverload<int>(&QComboBox::activated),this,scrollToCategory);
     connect(jump,qOverload<int>(&QComboBox::currentIndexChanged),this,scrollToCategory);
+    QWidget::setTabOrder(pilotModule,jump);
     QWidget *previous=jump;
     for(int i=0;i<side->count();++i){auto *widget=side->itemAt(i)->widget();if(widget&&(widget->focusPolicy()&Qt::TabFocus)){QWidget::setTabOrder(previous,widget);previous=widget;}}
     // Preserve the real horizontal scrollbar fallback for genuinely wide
@@ -1090,11 +1220,17 @@ void MainWindow::buildUi() {
     split->setObjectName("mainWorkspaceSplit");split->setChildrenCollapsible(false);
     split->addWidget(navPane);
     pages_ = new QStackedWidget;
-    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++binaryStageExportNavigation_;++legacyLineDiagnosticEpoch_;++maintenancePruneNavigation_;});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++binaryStageExportNavigation_;++legacyLineDiagnosticEpoch_;++maintenancePruneNavigation_;++midxTaskNavigation_;});
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++legacyStageDiagnosticEpoch_;});
     // A leave-and-return is still a new view; old read-only log results
     // remain in their original session rather than stealing this view.
-    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++advancedLogPresentationEpoch_;});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++advancedLogPresentationEpoch_;
+        if(active_&&active_->terminalReturnScope&&terminalReturnOpenStatusOwns(*active_))setStatus(tr("原终端刷新已退出；旧结果未应用。"));
+    });
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{++privateSquashNavigation_;
+        if(active_&&active_->privateSquashPresentation&&privateSquashStatusOwns(*active_))
+            setStatus(tr("已退出原私有压缩核验；旧结果不应用。"));
+    });
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++migrationCvsImportPresentationEpoch_;});
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++browserDiagnosticNavigation_;});
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++sparseIndexPresentationEpoch_;});
@@ -1104,6 +1240,11 @@ void MainWindow::buildUi() {
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++commandAliasNavigation_;});
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++scriptInitDiagnosticNavigation_;});
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++monitorFallbackNavigation_;if(monitorFallbackNotice_&&pages_->currentWidget()!=worktreePage_)monitorFallbackNotice_->hide();});
+    connect(pages_,&QStackedWidget::currentChanged,this,[this]{
+        if(active_&&scopedPrivateClonePreflight(*active_)&&active_->privateClonePreflightStatus==privateClonePreflightStatus_&&!pending_)
+            setStatus(tr("原只读分支预检结果将保留供明确查看，不应用旧页面。"));
+        ++privateClonePreflightNav_;
+    });
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{++backupInspectionNavigation_;++mergeDirectionNavigation_;
         if(mergeDirection_&&active_&&mergeDirectionOf(active_->request)&&mergeDirectionStatusOwns(*active_)&&!pending_)retireMergeDirection();else mergeDirection_.reset();});
     connect(pages_,&QStackedWidget::currentChanged,this,[this]{
@@ -1113,6 +1254,7 @@ void MainWindow::buildUi() {
     });
     split->addWidget(pages_);split->setStretchFactor(0,0);split->setStretchFactor(1,1);split->setSizes({220,1380});
     outer->addWidget(split,1);
+    new PilotShellGeometry(split,pages_,navPane,navScroll,pilotModule);
 
     // GD-010: recent repositories, identity/path separate from visible names.
     recentPage_ = new QWidget;recentPage_->setObjectName("recentRepositoryPage");auto *recentOuter = column(recentPage_, 16);recentOuter->setSpacing(8);
@@ -1222,6 +1364,8 @@ void MainWindow::buildUi() {
     recovery->addStretch();pages_->addWidget(recoveryPage_);
     // GD-013 is a real main-stack page so the toolbar/sidebar stay visible.
     structurePage_=new QWidget;structurePage_->setObjectName("repositoryStructurePage");auto *structureOuter=column(structurePage_,16);structureOuter->setSpacing(7);
+    structurePage_->setProperty("shellVisualPilot",true);structurePage_->setProperty("shellPilotAnchor",QStringLiteral("repositoryStructure"));
+    structurePage_->setProperty("shellPilotGroupAnchor",QStringLiteral("sidebarCategoryHeading2"));
     auto *structureHeader=new QHBoxLayout;
     auto *structureTitle=label(tr("仓库结构"),"title");
     auto *structureCapability=label("git repo","repositoryStructureCapability");structureCapability->setProperty("queryCapability",true);
@@ -1231,7 +1375,8 @@ void MainWindow::buildUi() {
     }structureHeader->addStretch();
     structureRetry_=button(tr("刷新当前仓库结构"));structureRetry_->setObjectName("repositoryStructureRetry");structureHeader->addWidget(structureRetry_);
     connect(structureRetry_,&QPushButton::clicked,this,&MainWindow::showRepositoryOverview);structureOuter->addLayout(structureHeader);
-    structureStatus_=label(tr("请选择可信仓库并刷新结构。"),"info");structureStatus_->setObjectName("repositoryStructureStatus");structureOuter->addWidget(structureStatus_);
+    structureStatus_=label(tr("请选择可信仓库并刷新结构。"),"info");structureStatus_->setObjectName("repositoryStructureStatus");
+    structureStatus_->setWordWrap(true);structureOuter->addWidget(structureStatus_);
     structureHost_=new QWidget;auto *hostLayout=new QVBoxLayout(structureHost_);hostLayout->setContentsMargins(0,0,0,0);
     structureOuter->addWidget(structureHost_,1);pages_->addWidget(structurePage_);
     for(auto *part:{structureTitle,structureCapability,structureSafe}){
@@ -2137,7 +2282,9 @@ void MainWindow::beginHello() {
     gitdock::v1::Request request;auto *h=request.mutable_hello();h->set_major(1);h->set_git_executable(utf8(gitPath_));
     queue({Kind::Hello,std::move(request)});
 }
-void MainWindow::openTrusted(const QString &path,const QString &initMarkerSeal) {
+void MainWindow::openTrusted(const QString &path,const QString &initMarkerSeal,const std::optional<TerminalReturnScope> &terminalReturn) {
+    if(terminalReturn&&(!initMarkerSeal.isEmpty()||path!=qs(terminalReturn->root)||!terminalReturnScopeCurrent(*terminalReturn)))return;
+    privateClonePreflightReceipt_.reset();privateCloneDraftRepo_.clear();privateCloneDraftTree_.clear();privateCloneDraftBranch_.clear();
     firstCommitRemotePending_.reset();
     retireOrderedCherryReceipt();
     if(structurePanel_||structurePending_)retireRepositoryStructure(true);
@@ -2163,9 +2310,10 @@ void MainWindow::openTrusted(const QString &path,const QString &initMarkerSeal) 
     pages_->setCurrentWidget(recentPage_);
     authorizedPath_=path;
     gitdock::v1::Request r;
-    if(initMarkerSeal.isEmpty()){auto *o=r.mutable_open();o->set_directory(utf8(path));o->set_trusted(true);}
+    if(initMarkerSeal.isEmpty()){auto *o=r.mutable_open();o->set_directory(utf8(path));o->set_trusted(true);
+        if(terminalReturn){auto *scope=o->mutable_terminal_return();scope->set_tree_id(terminalReturn->tree);scope->set_session_id(terminalReturn->session);}}
     else{auto *o=r.mutable_init_existing_open();o->set_directory(utf8(path));o->set_marker_snapshot_id(utf8(initMarkerSeal));o->set_trusted(true);}
-    queue({Kind::Open,std::move(r)});
+    Job job{Kind::Open,std::move(r)};job.terminalReturnScope=terminalReturn;queue(std::move(job));
 }
 // The visible job retains its original typed selector for all existing
 // validation. Only an explicitly opted-in phase is wrapped on the wire;
@@ -2235,6 +2383,7 @@ void MainWindow::queue(Job job) {
     updateControls();
 }
 void MainWindow::dispatch(Job job) {
+    if(job.privateSquashPresentation&&!privateSquashCurrent(job))return;
     if(job.recoveryConflictPresentation&&!recoveryConflictViewOwns(job)){refreshRecoveryConflictReadControls();return;}
     if(const auto *direction=mergeDirectionOf(job.request)){
         const auto &request=job.request;
@@ -2263,7 +2412,9 @@ void MainWindow::dispatch(Job job) {
     active_=std::move(job);cancelSent_=false;
     auto wire=active_->request;if(active_->auditedHookPresence&&!wrapAuditedUnborn(active_->request,wire)){offline(tr("固定钩子保留请求不一致；未执行。"));return;}
     if(!core_.send(wire)) {offline(tr("无法向核心提交查询；请重新打开仓库。"));return;}
-    setStatus(active_->recoveryConflictPresentation ? tr("正在只读核对所选冲突路径…") : active_->ftpMirrorPresentation ? tr("正在只读核对所选 FTP 镜像设置…") : active_->kind==Kind::CommitSshVerify ? tr("正在只读核验所选公钥签名…") : active_->kind==Kind::BackupInspect ? tr("正在只读核验当前所选备份…") : active_->kind==Kind::RecoveryLive ? tr("正在只读核对原选变基现场…") : active_->kind==Kind::ComponentDiagnostic&&active_->request.component_diagnostic().screen()==201 ? tr("正在只读核对原选脚本环境…") : active_->kind==Kind::Index ? tr("正在建立私有历史索引，可取消…") : tr("正在查询…"));
+    setStatus(active_->terminalReturnScope ? tr("正在重新核对原终端仓库…") : active_->midxTaskScope ? tr("正在只读核验所选多包索引…") : active_->recoveryConflictPresentation ? tr("正在只读核对所选冲突路径…") : active_->ftpMirrorPresentation ? tr("正在只读核对所选 FTP 镜像设置…") : active_->kind==Kind::CommitSshVerify ? tr("正在只读核验所选公钥签名…") : active_->kind==Kind::BackupInspect ? tr("正在只读核验当前所选备份…") : active_->kind==Kind::RecoveryLive ? tr("正在只读核对原选变基现场…") : active_->kind==Kind::ComponentDiagnostic&&active_->request.component_diagnostic().screen()==201 ? tr("正在只读核对原选脚本环境…") : active_->kind==Kind::Index ? tr("正在建立私有历史索引，可取消…") : tr("正在查询…"));
+    if(active_->terminalReturnScope){active_->terminalReturnScope->openNavigation=advancedLogPresentationEpoch_;active_->terminalReturnScope->openStatusEpoch=terminalReturnStatusEpoch_;}
+    if(scopedPrivateClonePreflight(*active_)){active_->privateClonePreflightNav=privateClonePreflightNav_;active_->privateClonePreflightStatus=privateClonePreflightStatus_;}
     if(sparseIndexJob(*active_))active_->sparseIndexStatusEpoch=sparseIndexStatusEpoch_;
     if(reuseReviewJob(*active_)&&active_->reuseReviewPresentation)active_->reuseReviewPresentation->statusEpoch=reuseReviewStatusEpoch_;
     if(active_->kind==Kind::CommandCenterAlias&&active_->commandAliasScope)active_->commandAliasScope->statusEpoch=commandAliasStatusEpoch_;
@@ -2272,6 +2423,8 @@ void MainWindow::dispatch(Job job) {
     if(active_->recoveryConflictPresentation)active_->recoveryConflictPresentation->statusEpoch=recoveryConflictStatusEpoch_;
     if(active_->ftpMirrorPresentation)active_->ftpMirrorPresentation->statusEpoch=ftpMirrorStatusEpoch_;
     if(active_->commitSshScope)active_->commitSshScope->statusEpoch=commitSshStatusEpoch_;
+    if(active_->privateSquashPresentation)active_->privateSquashPresentation->statusEpoch=privateSquashStatusEpoch_;
+    if(active_->midxTaskScope)active_->midxTaskScope->statusEpoch=midxTaskStatusEpoch_;
     if(mergeDirectionOf(active_->request))active_->mergeDirectionStatusEpoch=mergeDirectionStatusEpoch_;
 }
 void MainWindow::cancelActive() {
@@ -2301,12 +2454,21 @@ void MainWindow::cancelActive() {
     if(conflict){active_->recoveryConflictPresentation->cancelId=r.request_id();active_->recoveryConflictPresentation->cancelGeneration=r.generation();}
     const bool ftpMirror=active_->ftpMirrorPresentation.has_value();
     if(ftpMirror){active_->ftpMirrorPresentation->cancelId=r.request_id();active_->ftpMirrorPresentation->cancelGeneration=r.generation();}
+    const bool midxTask=active_->midxTaskScope.has_value();
+    if(midxTask){active_->midxTaskScope->cancelId=r.request_id();active_->midxTaskScope->cancelGeneration=r.generation();}
     const bool sshVerify=active_->commitSshScope.has_value();
     if(sshVerify){active_->commitSshScope->cancelId=r.request_id();active_->commitSshScope->cancelGeneration=r.generation();}
+    const bool squash=active_->privateSquashPresentation.has_value();
+    if(squash){active_->privateSquashPresentation->cancelId=r.request_id();active_->privateSquashPresentation->cancelGeneration=r.generation();}
+    const bool clonePreflight=scopedPrivateClonePreflight(*active_);
+    if(clonePreflight){active_->privateClonePreflightCancelId=r.request_id();active_->privateClonePreflightCancelGen=r.generation();}
     const bool direction=mergeDirectionOf(active_->request)!=nullptr;
-    const bool ownStatus=(!direction||(mergeDirectionJobCurrent(*active_)&&mergeDirectionStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&(!ordered||orderedCherryStatusOwned(active_->request,true))&&
+    const bool terminalReturn=active_->terminalReturnScope.has_value();
+    if(terminalReturn){active_->terminalReturnScope->cancelId=r.request_id();active_->terminalReturnScope->cancelGeneration=r.generation();}
+    const bool ownStatus=(!squash||(!pending_&&privateSquashCurrent(*active_,false)&&privateSquashStatusOwns(*active_)&&r.request_id()==active_->request.request_id()+1&&(r.generation()==active_->request.generation()||r.generation()==active_->request.generation()+1)))&&(!terminalReturn||(!pending_&&terminalReturnOpenViewOwns(*active_,false)&&terminalReturnOpenStatusOwns(*active_)&&r.request_id()==active_->request.request_id()+1&&r.generation()==active_->request.generation()+1))&&(!clonePreflight||(privateClonePreflightOwns(*active_)&&r.generation()==active_->request.generation()+1))&&(!direction||(mergeDirectionJobCurrent(*active_)&&mergeDirectionStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&(!ordered||orderedCherryStatusOwned(active_->request,true))&&
         (!conflict||(!pending_&&recoveryConflictViewOwns(*active_,false)&&active_->recoveryConflictPresentation->statusEpoch==recoveryConflictStatusEpoch_&&r.generation()==active_->request.generation()+1))&&
         (!ftpMirror||(!pending_&&ftpMirrorViewOwns(*active_,false)&&ftpMirrorStatusOwns(*active_)&&r.request_id()==active_->request.request_id()+1&&r.generation()==active_->request.generation()+1))&&
+        (!midxTask||(!pending_&&midxTaskViewOwns(*active_)&&midxTaskStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&
         (!sshVerify||(!pending_&&commitSshViewOwns(*active_)&&commitSshStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&
         (!monitor||(!pending_&&monitorFallbackViewOwns(*active_)&&monitorFallbackStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&
         (!sparse||(!pending_&&sparseIndexViewOwns(*active_)&&sparseIndexStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&
@@ -2314,7 +2476,7 @@ void MainWindow::cancelActive() {
         (!alias||(!pending_&&commandAliasViewOwns(*active_)&&commandAliasStatusOwns(*active_)&&r.generation()==active_->request.generation()+1))&&
         (!backup||(!pending_&&backupInspectionViewOwns(*active_,false)&&backupInspectionStatusOwns(*active_)&&r.generation()==active_->request.generation()+1));
     if(!core_.send(r)) offline(tr("无法发送取消请求；请重新打开仓库。"));
-    else if(ownStatus){setStatus(tr("取消已请求，等待核心确认…"));if(sparse&&active_)active_->sparseIndexStatusEpoch=sparseIndexStatusEpoch_;if(reuse&&active_&&active_->reuseReviewPresentation)active_->reuseReviewPresentation->statusEpoch=reuseReviewStatusEpoch_;if(alias&&active_&&active_->commandAliasScope)active_->commandAliasScope->statusEpoch=commandAliasStatusEpoch_;if(monitor&&active_&&active_->monitorFallbackScope)active_->monitorFallbackScope->statusEpoch=monitorFallbackStatusEpoch_;if(backup&&active_&&active_->backupInspectionPresentation)active_->backupInspectionPresentation->statusEpoch=backupInspectionStatusEpoch_;if(conflict&&active_&&active_->recoveryConflictPresentation)active_->recoveryConflictPresentation->statusEpoch=recoveryConflictStatusEpoch_;if(ftpMirror&&active_&&active_->ftpMirrorPresentation)active_->ftpMirrorPresentation->statusEpoch=ftpMirrorStatusEpoch_;if(sshVerify&&active_&&active_->commitSshScope)active_->commitSshScope->statusEpoch=commitSshStatusEpoch_;if(active_&&mergeDirectionOf(active_->request))active_->mergeDirectionStatusEpoch=mergeDirectionStatusEpoch_;}
+    else if(ownStatus){setStatus(tr("取消已请求，等待核心确认…"));if(terminalReturn&&active_)active_->terminalReturnScope->openStatusEpoch=terminalReturnStatusEpoch_;if(clonePreflight&&active_)active_->privateClonePreflightStatus=privateClonePreflightStatus_;if(sparse&&active_)active_->sparseIndexStatusEpoch=sparseIndexStatusEpoch_;if(reuse&&active_&&active_->reuseReviewPresentation)active_->reuseReviewPresentation->statusEpoch=reuseReviewStatusEpoch_;if(alias&&active_&&active_->commandAliasScope)active_->commandAliasScope->statusEpoch=commandAliasStatusEpoch_;if(monitor&&active_&&active_->monitorFallbackScope)active_->monitorFallbackScope->statusEpoch=monitorFallbackStatusEpoch_;if(backup&&active_&&active_->backupInspectionPresentation)active_->backupInspectionPresentation->statusEpoch=backupInspectionStatusEpoch_;if(conflict&&active_&&active_->recoveryConflictPresentation)active_->recoveryConflictPresentation->statusEpoch=recoveryConflictStatusEpoch_;if(ftpMirror&&active_&&active_->ftpMirrorPresentation)active_->ftpMirrorPresentation->statusEpoch=ftpMirrorStatusEpoch_;if(sshVerify&&active_&&active_->commitSshScope)active_->commitSshScope->statusEpoch=commitSshStatusEpoch_;if(midxTask&&active_&&active_->midxTaskScope)active_->midxTaskScope->statusEpoch=midxTaskStatusEpoch_;if(active_&&active_->privateSquashPresentation)active_->privateSquashPresentation->statusEpoch=privateSquashStatusEpoch_;if(active_&&mergeDirectionOf(active_->request))active_->mergeDirectionStatusEpoch=mergeDirectionStatusEpoch_;}
     if(ordered)updateOrderedCherryReceipt();
 }
 void MainWindow::retireScopedReadReceipt(quint64 requestId) {
@@ -2366,8 +2528,11 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
     const bool ftpMirrorWire=active_&&active_->ftpMirrorPresentation.has_value();
     const bool retiredSshVerifyWire=active_&&active_->commitSshScope&&
         (cancelSent_||wire.generation()!=active_->request.generation()||wire.generation()!=generation_||!commitSshViewOwns(*active_)||!commitSshStatusOwns(*active_));
+    const bool midxTaskWire=active_&&active_->midxTaskScope;
     const bool scopedMergeWire=active_&&mergeDirectionOf(active_->request);
-    if(!retiredRecoveryConflictWire&&!ftpMirrorWire&&!retiredSparseWire&&!retiredIntegrityObjectWire&&!retiredReuseWire&&!retiredCommandAliasWire&&!retiredMonitorWire&&!retiredBackupWire&&!retiredSshVerifyWire&&!scopedMergeWire&&active_&&wire.request_id()==active_->request.request_id()&&!wire.has_cancel()&&!wire.has_failure()){
+    const bool privateSquashWire=active_&&active_->privateSquashPresentation;
+    const bool terminalReturnWire=active_&&active_->terminalReturnScope.has_value();
+    if(!privateSquashWire&&!terminalReturnWire&&!(active_&&scopedPrivateClonePreflight(*active_))&&!midxTaskWire&&!retiredRecoveryConflictWire&&!ftpMirrorWire&&!retiredSparseWire&&!retiredIntegrityObjectWire&&!retiredReuseWire&&!retiredCommandAliasWire&&!retiredMonitorWire&&!retiredBackupWire&&!retiredSshVerifyWire&&!scopedMergeWire&&active_&&wire.request_id()==active_->request.request_id()&&!wire.has_cancel()&&!wire.has_failure()){
         if(active_->auditedHookPresence){normalized=wire;if(!unwrapAuditedUnborn(active_->request,wire,normalized)){offline(tr("固定钩子保留回应不一致；请核对实际结果，不重试。"));return;}view=&normalized;}
         else if(wire.has_audited_unborn_operation()){offline(tr("未请求的固定钩子保留回应；未核验结果。"));return;}
     }
@@ -2383,7 +2548,10 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
            (active_->kind!=Kind::CommandCenterAlias||commandAliasCancelAckMayUpdateStatus(r))&&
            (!active_->monitorFallbackScope||monitorFallbackCancelAckMayUpdateStatus(r))&&
            (!active_->ftpMirrorPresentation||ftpMirrorCancelAckMayUpdateStatus(r))&&
+           (!active_->privateSquashPresentation||privateSquashCancelAck(r))&&
+           (!active_->terminalReturnScope||terminalReturnOpenCancelAckMayUpdateStatus(r))&&
            (!active_->commitSshScope||commitSshCancelAckMayUpdateStatus(r))&&
+           (!active_->midxTaskScope||midxTaskCancelAckMayUpdateStatus(r))&&
            (active_->kind!=Kind::ComponentDiagnostic||active_->request.component_diagnostic().screen()!=201||
             (cancelSent_&&r.request_id()==id_&&r.generation()==generation_&&scriptInitDiagnosticCurrent(*active_,false)&&
              status_->text()==tr("取消已请求，等待核心确认…")))&&
@@ -2396,19 +2564,23 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
                r.request_id()==active_->recoveryConflictPresentation->cancelId&&r.generation()==active_->recoveryConflictPresentation->cancelGeneration&&
                r.generation()==active_->request.generation()+1&&recoveryConflictViewOwns(*active_,false)&&
                active_->recoveryConflictPresentation->statusEpoch==recoveryConflictStatusEpoch_&&status_->text()==tr("取消已请求，等待核心确认…")))&&
+           (!scopedPrivateClonePreflight(*active_)||(cancelSent_&&privateClonePreflightOwns(*active_)&&r.request_id()==id_&&r.generation()==generation_&&
+             r.request_id()==active_->privateClonePreflightCancelId&&r.generation()==active_->privateClonePreflightCancelGen&&r.generation()==active_->request.generation()+1&&status_->text()==tr("取消已请求，等待核心确认…")))&&
            active_->kind!=Kind::IntegrityObjectRead){ // Selected metadata cancellation leaves its retired presentation alone.
             const bool ordered=active_->kind==Kind::CherryPickPreview&&active_->request.has_cherry_pick_preview()&&active_->request.cherry_pick_preview().explicitly_preview_ordered_pair();
             if(!ordered||(cancelSent_&&r.request_id()==id_&&r.generation()==generation_&&orderedCherryReceiptScope()&&orderedCherryReceipt_->cancelRequest==r.request_id()&&
                 orderedCherryReceipt_->cancelGeneration==r.generation()&&orderedCherryStatusOwned(active_->request,true)))
-                {setStatus(tr("核心已受理取消；等待查询进程退出…"));
+                {setStatus(scopedPrivateClonePreflight(*active_)?tr("核心已受理预检取消；等待只读结果结束…"):tr("核心已受理取消；等待查询进程退出…"));if(scopedPrivateClonePreflight(*active_))active_->privateClonePreflightStatus=privateClonePreflightStatus_;
                 if(sparseIndexJob(*active_))active_->sparseIndexStatusEpoch=sparseIndexStatusEpoch_;
                 if(reuseReviewJob(*active_)&&active_->reuseReviewPresentation)active_->reuseReviewPresentation->statusEpoch=reuseReviewStatusEpoch_;
                 if(active_->kind==Kind::CommandCenterAlias&&active_->commandAliasScope)active_->commandAliasScope->statusEpoch=commandAliasStatusEpoch_;
                 if(active_->monitorFallbackScope)active_->monitorFallbackScope->statusEpoch=monitorFallbackStatusEpoch_;
                 if(active_->kind==Kind::BackupInspect&&active_->backupInspectionPresentation)active_->backupInspectionPresentation->statusEpoch=backupInspectionStatusEpoch_;
                 if(active_->recoveryConflictPresentation)active_->recoveryConflictPresentation->statusEpoch=recoveryConflictStatusEpoch_;
+                if(active_->terminalReturnScope)active_->terminalReturnScope->openStatusEpoch=terminalReturnStatusEpoch_;
                 if(active_->ftpMirrorPresentation)active_->ftpMirrorPresentation->statusEpoch=ftpMirrorStatusEpoch_;
-                if(active_->commitSshScope)active_->commitSshScope->statusEpoch=commitSshStatusEpoch_;if(mergeDirectionOf(active_->request))active_->mergeDirectionStatusEpoch=mergeDirectionStatusEpoch_;}
+                if(active_->privateSquashPresentation)active_->privateSquashPresentation->statusEpoch=privateSquashStatusEpoch_;
+                if(active_->commitSshScope)active_->commitSshScope->statusEpoch=commitSshStatusEpoch_;if(active_->midxTaskScope)active_->midxTaskScope->statusEpoch=midxTaskStatusEpoch_;if(mergeDirectionOf(active_->request))active_->mergeDirectionStatusEpoch=mergeDirectionStatusEpoch_;}
         }
         return;
     }
@@ -2417,6 +2589,11 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
     const bool cancellationRequested=cancelSent_;
     const auto kind=finished.kind;active_.reset();cancelSent_=false;
     const auto &completedRequest=finished.request;
+    if(scopedPrivateClonePreflight(finished)){
+        completePrivateClonePreflight(finished,r,cancellationRequested);
+        if(!active_&&pending_){auto job=std::move(*pending_);pending_.reset();dispatch(std::move(job));}
+        updateControls();return;
+    }
     const bool explicitMutation=
         (kind==Kind::OrdinaryFileDeleteBackup&&completedRequest.ordinary_file_delete_backup().explicitly_create_backup())||
         (kind==Kind::OrdinaryMoveBackup&&completedRequest.ordinary_move_backup().explicitly_create_backup())||
@@ -2951,7 +3128,11 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
         }
     }
 
-    if(kind==Kind::PackIndexCatalog||kind==Kind::PackIndexRead){
+    if(kind==Kind::Open&&(finished.terminalReturnScope||(completedRequest.has_open()&&completedRequest.open().has_terminal_return()))){
+        completeTerminalReturnOpen(finished,r,current,cancellationRequested);
+    } else if(kind==Kind::MaintenanceTask&&finished.midxTaskScope){
+        completeMidxTask(finished,r,current&&!cancellationRequested);
+    } else if(kind==Kind::PackIndexCatalog||kind==Kind::PackIndexRead){
         completePackIndexWorkbench(finished,r,current&&!cancellationRequested);
     } else if(kind==Kind::CommitSignatureWorkbench){
         completeCommitSignatureWorkbench(finished,r,current&&!cancellationRequested);
@@ -3093,6 +3274,8 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
             (r.has_collaboration_local()&&sparseIndexResultValid(finished.request.collaboration_local(),r.collaboration_local()));
         if(requestBound&&exactTerminal&&!active_&&!pending_&&sparseIndexStatusOwns(finished))
             setStatus(tr("原暂存例外观察已退出；当前例外未知，请重新检查。"));
+    } else if(finished.kind==Kind::PrivateSquash) {
+        completePrivateSquash(finished,r,current&&!cancellationRequested);
     } else if(mergeDirectionOf(finished.request)) {
         completeMergeDirection(finished,r,current&&!cancellationRequested);
     } else if(reuseReviewJob(finished)) {
@@ -5162,6 +5345,7 @@ void MainWindow::result(const gitdock::v1::Response &wire) {
     updateControls();
 }
 void MainWindow::offline(const QString &message) {
+    privateClonePreflightReceipt_.reset();privateCloneDraftRepo_.clear();privateCloneDraftTree_.clear();privateCloneDraftBranch_.clear();
     retireRecoveryConflictRead();    firstCommitRemotePending_.reset();
     retireOrderedCherryReceipt();
     if(structurePanel_||structurePending_)retireRepositoryStructure(true,false);
@@ -5189,6 +5373,10 @@ void MainWindow::offline(const QString &message) {
     pages_->setCurrentWidget(recentPage_);setStatus(message);updateControls();
 }
 void MainWindow::showRepository(const gitdock::v1::Repository &repo) {
+    ++terminalRepositoryEpoch_;
+    if(privateCloneDraftRepo_!=repo.repo_id()||privateCloneDraftTree_!=repo.tree_id()){
+        privateClonePreflightReceipt_.reset();privateCloneDraftRepo_.clear();privateCloneDraftTree_.clear();privateCloneDraftBranch_.clear();
+    }
     retireRecoveryConflictRead();    retireOrderedCherryReceipt();
     // Only an accepted native repository receipt retires the stale context,
     // never closing or reopening the checkout-state page.
@@ -6558,9 +6746,17 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
     auto *panel=new QWidget(structureHost_);structurePanel_=panel;structureHost_->layout()->addWidget(panel);
     auto *outer=new QVBoxLayout(panel);outer->setContentsMargins(0,0,0,0);
     auto *body=new QSplitter(Qt::Horizontal);body->setObjectName("repositoryStructureSplit");body->setChildrenCollapsible(false);outer->addWidget(body,1);
-    auto *leftPane=new QWidget;auto *left=column(leftPane,6);left->setSpacing(4);
-    auto *catalogHeader=new QHBoxLayout;catalogHeader->addWidget(label(tr("查询条件"),"section"));catalogHeader->addStretch();auto *catalogCount=label({},"info");catalogCount->setObjectName("repositoryStructureCatalogCount");catalogHeader->addWidget(catalogCount);
-    auto *more=button(tr("加载更多"));more->setObjectName("repositoryStructureMore");more->hide();more->setEnabled(false);catalogHeader->addWidget(more);left->addLayout(catalogHeader);
+    auto *queryPane=new QWidget;auto *queryLayout=column(queryPane,0);queryLayout->setSpacing(4);queryPane->setMinimumWidth(214);queryPane->setMaximumWidth(480);
+    auto *leftPane=new QWidget;auto *left=column(leftPane,6);left->setContentsMargins(6,0,6,6);left->setSpacing(4);
+    auto *catalogHeader=new QHBoxLayout;catalogHeader->setContentsMargins(6,6,6,0);
+    auto *queryHeading=label(tr("查询条件"),"section");queryHeading->setObjectName("repositoryStructureQueryHeading");queryHeading->setProperty("structureSection",true);queryHeading->setWordWrap(false);
+    catalogHeader->setSpacing(4);catalogHeader->addWidget(queryHeading);
+    auto *catalogTools=new QHBoxLayout;catalogTools->setSpacing(4);
+    auto *catalogCount=label({},"info");catalogCount->setObjectName("repositoryStructureCatalogCount");
+    catalogCount->setWordWrap(true);catalogCount->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);catalogTools->addWidget(catalogCount,1);
+    auto *more=button(tr("加载更多"));more->setObjectName("repositoryStructureMore");more->hide();more->setEnabled(false);catalogTools->addWidget(more);
+    catalogHeader->addLayout(catalogTools,1);queryLayout->addLayout(catalogHeader);
+    new StructureQueryHeaderSizing(queryPane,catalogHeader,queryHeading,catalogCount,more);
     connect(more,&QPushButton::clicked,panel,[this,panel]{if(panel==structurePanel_)requestRepositoryStructureCatalogPage();});
     const auto rootName=QFileInfo(qs(r.root())).fileName();
     auto *rootLabel=new HeaderIdentityLabel(tr("仓库 / 工作树"),126);rootLabel->setObjectName("repositoryStructureObservedRoot");rootLabel->setProperty("shellCompactInfo",true);
@@ -6602,10 +6798,11 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
     // Unlike the global tool sidebar, the query pane is not allowed to
     // demand the width of an arbitrary path or starve the result viewport.
     leftScroll->setMinimumWidth(214);leftScroll->setMaximumWidth(480);leftScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    body->addWidget(leftScroll);new StructureCatalogSizing(associated,leftScroll);
+    queryLayout->addWidget(leftScroll,1);body->addWidget(queryPane);new StructureCatalogSizing(associated,leftScroll);
     auto *rightPane=new QWidget;auto *right=column(rightPane,6);right->setSpacing(5);rightPane->setMinimumWidth(280);
     body->addWidget(rightPane);body->setStretchFactor(0,0);body->setStretchFactor(1,1);body->setSizes({300,540});new StructurePaneSizing(body);
-    auto *infoHeading=new QHBoxLayout;infoHeading->addWidget(label(tr("仓库信息"),"section"));auto *infoCount=label({},"info");infoCount->setObjectName("repositoryStructureCount");infoHeading->addWidget(infoCount);infoHeading->addStretch();
+    auto *infoHeading=new QHBoxLayout;auto *resultHeading=label(tr("仓库信息"),"section");resultHeading->setObjectName("repositoryStructureResultHeading");resultHeading->setProperty("structureSection",true);resultHeading->setWordWrap(false);infoHeading->addWidget(resultHeading);
+    auto *infoCount=label({},"info");infoCount->setObjectName("repositoryStructureCount");infoHeading->addWidget(infoCount);infoHeading->addStretch();
     auto *filter=new QLineEdit;filter->setObjectName("repositoryStructureFilter");filter->setPlaceholderText(tr("筛选已观察信息"));filter->setClearButtonEnabled(true);filter->setMaximumWidth(180);infoHeading->addWidget(filter,1);
     auto *copy=button(tr("复制所选"));copy->setObjectName("repositoryStructureCopy");copy->setEnabled(false);infoHeading->addWidget(copy);right->addLayout(infoHeading);
     const QList<QPair<QString,QString>> values{
@@ -6635,7 +6832,12 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
     };
     connect(filter,&QLineEdit::textChanged,panel,applyFilter);
     auto populate=[this,panel,table,raw,values,fields,states,applyFilter]{if(panel!=structurePanel_||!repositoryStructureCurrent())return;for(int i=0;i<values.size();++i){
-        table->setItem(i,0,new QTableWidgetItem(raw->isChecked()?fields[i]:values[i].first));auto *value=new QTableWidgetItem(values[i].second);
+        auto *field=new QTableWidgetItem(raw->isChecked()?fields[i]:values[i].first);
+        // Three factual groups in the existing exact eight-row table:
+        // locations (0-2), index/objects (3-4), format/type (5-7).
+        // Style only the group-start field, not the native values/states.
+        if(i==0||i==3||i==5)field->setBackground(QColor("#EDF3FF"));
+        table->setItem(i,0,field);auto *value=new QTableWidgetItem(values[i].second);
         value->setToolTip(QStringLiteral("<qt>%1</qt>").arg(values[i].second.toHtmlEscaped()));table->setItem(i,1,value);table->setItem(i,2,new QTableWidgetItem(states[i]));
     }applyFilter();};populate();connect(raw,&QCheckBox::toggled,panel,[populate]{populate();});
     right->addWidget(table,1);
@@ -6710,7 +6912,10 @@ void MainWindow::showRepositoryStructure(const gitdock::v1::RepositoryStructure 
             requestRepositoryStructure(true,selected,true);
     });
     updateRepositoryStructureControls();
-    structureStatus_->setText(tr("已重新核对真实仓库路径。未知能力不猜测；当前仓库未切换。"));
+    const auto observedType=r.bare()?tr("裸库"):r.linked()?tr("关联工作树"):tr("主工作树");
+    const auto observedStorage=r.ref_storage().empty()?unknown:qs(r.ref_storage());
+    structureStatus_->setText(tr("已重新核对真实仓库路径 · %1 · %2 · %3；未知不猜测，未切换。")
+        .arg(observedType,qs(r.object_format()),observedStorage));
     setStatus(tr("仓库结构已读取（只读）"));
 }
 void MainWindow::browseSubmodules(){
@@ -7271,9 +7476,24 @@ void MainWindow::startMergeReviewWithMode(MergeDraftMode mode){
     layout->addWidget(label(tr("只使用已验证本地分支尖端。未获取服务器最新状态；不读取当前工作区，不执行合并。更换来源需重新计算隔离结果。仅快进如不成立，保留原方式并阻止；不自动改用其他方式。"),"info"));
     if(repo_.branches_truncated())layout->addWidget(label(tr("本地分支清单有界，未列出的分支不可选择。")));
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&d);auto *go=buttons->addButton(tr("计算合并预览"),QDialogButtonBox::AcceptRole);go->setEnabled(source->count()>0);layout->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);
+    bool privateSquash=false;
+#ifdef Q_OS_LINUX
+    auto *prepare=buttons->addButton(tr("生成私有压缩待提交候选"),QDialogButtonBox::ActionRole);prepare->setObjectName("mergePrivateSquashPrepare");
+    auto prepareState=[&]{prepare->setVisible(requestedMode->currentData().toInt()==int(MergeDraftMode::Squash));prepare->setEnabled(source->count()>0&&!prepare->isHidden());};
+    connect(requestedMode,qOverload<int>(&QComboBox::currentIndexChanged),&d,[&](int){prepareState();});
+    connect(prepare,&QPushButton::clicked,&d,[&]{if(prepare->isEnabled()&&requestedMode->currentData().toInt()==int(MergeDraftMode::Squash)){privateSquash=true;d.accept();}});prepareState();
+#endif
     if(d.exec()!=QDialog::Accepted||!hasRepo_||active_||generation_!=gen||repo_.tree_id()!=tree||repo_.head_oid()!=target||repo_.head_ref()!=targetRef||pages_->currentWidget()!=historyPage_||source->currentIndex()<0)return;
     bool modeValid=false;const int selectedMode=requestedMode->currentData().toInt(&modeValid);
     if(!modeValid||requestedMode->currentIndex()<0||selectedMode<int(MergeDraftMode::Commit)||selectedMode>int(MergeDraftMode::FastForward))return;
+    if(privateSquash){
+        if(selectedMode!=int(MergeDraftMode::Squash)||pending_)return;
+        gitdock::v1::Request request;auto *q=request.mutable_private_squash();q->set_tree_id(tree);q->set_left_oid(target);q->set_right_oid(utf8(source->currentData().toString()));q->set_explicitly_prepare(true);
+        q->mutable_direction()->set_target_ref(targetRef);q->mutable_direction()->set_source_ref(utf8(source->currentData(Qt::UserRole+1).toString()));
+        const auto physical=privateSquashPhysical(*q);if(!physical){setStatus(tr("当前私有压缩选择未获完整物理范围核验；请重新选择。"));return;}
+        Job job{Kind::PrivateSquash,std::move(request)};job.privateSquashPresentation=PrivateSquashPresentation{repo_.repo_id(),tree,repo_.root(),repo_.git_dir(),repo_.common_dir(),privateSquashNavigation_,0,0,0,*physical};
+        queue(std::move(job));return;
+    }
     gitdock::v1::Request r;auto *q=r.mutable_merge_preview();q->set_tree_id(tree);q->set_left_oid(target);q->set_right_oid(utf8(source->currentData().toString()));
     if(bindDirection->isChecked()){
         auto *direction=q->mutable_direction();direction->set_target_ref(targetRef);direction->set_source_ref(utf8(source->currentData(Qt::UserRole+1).toString()));
@@ -8265,7 +8485,7 @@ void MainWindow::showCommitBlame(const gitdock::v1::CommitBlame &blame){
         queue({Kind::CommitFileContext,std::move(r)});
     }
 }
-void MainWindow::setStatus(const QString &text) {++recoveryConflictStatusEpoch_;++ftpMirrorStatusEpoch_;++commitSshStatusEpoch_;++mergeDirectionStatusEpoch_;++monitorFallbackStatusEpoch_;++sparseIndexStatusEpoch_;++reuseReviewStatusEpoch_;++commandAliasStatusEpoch_;++backupInspectionStatusEpoch_;status_->setText(text);}
+void MainWindow::setStatus(const QString &text) {++privateSquashStatusEpoch_;++terminalReturnStatusEpoch_;++privateClonePreflightStatus_;++midxTaskStatusEpoch_;++recoveryConflictStatusEpoch_;++ftpMirrorStatusEpoch_;++commitSshStatusEpoch_;++mergeDirectionStatusEpoch_;++monitorFallbackStatusEpoch_;++sparseIndexStatusEpoch_;++reuseReviewStatusEpoch_;++commandAliasStatusEpoch_;++backupInspectionStatusEpoch_;status_->setText(text);}
 void MainWindow::updateControls() {
     refreshRecoveryConflictReadControls();
     if(auto *backup=findChild<QPushButton*>("backupInspectButton")){
@@ -9010,6 +9230,7 @@ void MainWindow::presentPatchRange(const gitdock::v1::PatchRangeComparison &resu
 #include "CherryReview.inc"
 
 #include "MergeDirection.inc"
+#include "PrivateSquash.inc"
 #include "MergePolicy.inc"
 #include "MergeStrategy.inc"
 #include "BranchProtection.inc"
@@ -9829,7 +10050,9 @@ void MainWindow::prepareAdvancedLog(const QStringList &initial){
     if(args.size()>16||args.size()<3){setStatus(tr("参数数量不在只读预算，未执行。"));return;}
     for(const auto &arg:args)if(utf8(arg).size()>4096||arg.isEmpty()){setStatus(tr("存在空参数或超出参数预算，未执行。"));return;}
     if(querySessions_.size()>=12)querySessions_.removeFirst();
-    const auto sid=++nextQuerySession_;QuerySession session;session.id=sid;session.presentationEpoch=presentationEpoch;session.tree=tree;session.root=visiblePath(qs(repo_.root()));session.branch=qs(repo_.head_ref());session.args=args;querySessions_.append(std::move(session));
+    const auto sid=++nextQuerySession_;QuerySession session;session.id=sid;session.presentationEpoch=presentationEpoch;session.tree=tree;session.root=visiblePath(qs(repo_.root()));session.branch=qs(repo_.head_ref());session.args=args;
+    session.returnScope=TerminalReturnScope{sid,terminalRepositoryEpoch_,repo_.repo_id(),repo_.tree_id(),repo_.root(),repo_.git_dir(),repo_.common_dir(),repo_.object_format(),repo_.head_oid(),repo_.head_ref(),repo_.bare()};
+    querySessions_.append(std::move(session));
     gitdock::v1::Request r;auto *q=r.mutable_advanced_log();q->set_tree_id(tree);q->set_session_id(sid);for(const auto &arg:args)q->add_arguments(utf8(arg));queue({Kind::AdvancedLog,std::move(r)});
 }
 void MainWindow::recordAdvancedLog(const Job &job,const gitdock::v1::Response &r){
@@ -9862,12 +10085,63 @@ bool MainWindow::advancedLogCancelAckMayUpdateStatus(const gitdock::v1::Response
         r.cancel().target_request_id()==active_->request.request_id()&&r.request_id()==id_&&r.generation()==generation_&&
         (status_->text()==tr("正在查询…")||status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…"));
 }
+bool MainWindow::terminalReturnScopeCurrent(const TerminalReturnScope &scope)const{
+    return hasRepo_&&!active_&&!pending_&&handshaken_&&core_.ready()&&relocateFrom_.isEmpty()&&scope.session&&scope.repositoryEpoch==terminalRepositoryEpoch_&&
+        scope.repository==repo_.repo_id()&&scope.tree==repo_.tree_id()&&scope.root==repo_.root()&&scope.git==repo_.git_dir()&&
+        scope.common==repo_.common_dir()&&scope.format==repo_.object_format()&&scope.head==repo_.head_oid()&&scope.headRef==repo_.head_ref()&&scope.bare==repo_.bare();
+}
+bool MainWindow::terminalReturnOpenViewOwns(const Job &job,bool requireGeneration)const{
+    const auto &s=job.terminalReturnScope;const auto &q=job.request.open();
+    return s&&job.kind==Kind::Open&&job.request.has_open()&&q.has_terminal_return()&&q.trusted()&&q.directory()==s->root&&
+        q.terminal_return().session_id()==s->session&&q.terminal_return().tree_id()==s->tree&&
+        !hasRepo_&&repo_.tree_id().empty()&&!pending_&&handshaken_&&core_.ready()&&relocateFrom_.isEmpty()&&pages_->currentWidget()==recentPage_&&
+        s->repositoryEpoch==terminalRepositoryEpoch_&&s->openNavigation==advancedLogPresentationEpoch_&&authorizedPath_==qs(s->root)&&
+        (!requireGeneration||(job.request.request_id()==id_&&job.request.generation()==generation_));
+}
+bool MainWindow::terminalReturnOpenStatusOwns(const Job &job)const{
+    return job.terminalReturnScope&&job.terminalReturnScope->openStatusEpoch==terminalReturnStatusEpoch_&&
+        (status_->text()==tr("正在重新核对原终端仓库…")||status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…"));
+}
+bool MainWindow::terminalReturnOpenCancelAckMayUpdateStatus(const gitdock::v1::Response &r)const{
+    return active_&&active_->terminalReturnScope&&cancelSent_&&r.has_cancel()&&r.cancel().accepted()&&
+        r.cancel().target_request_id()==active_->request.request_id()&&r.request_id()==id_&&r.generation()==generation_&&
+        r.request_id()==active_->terminalReturnScope->cancelId&&r.generation()==active_->terminalReturnScope->cancelGeneration&&
+        r.request_id()==active_->request.request_id()+1&&r.generation()==active_->request.generation()+1&&
+        terminalReturnOpenViewOwns(*active_,false)&&terminalReturnOpenStatusOwns(*active_)&&status_->text()==tr("取消已请求，等待核心确认…");
+}
+void MainWindow::retireUnappliedTerminalReturn(){
+    // A separately consented ordinary Open already queued by the user will
+    // invalidate the detached core context on dispatch. No other operation
+    // may inherit it. With no such pending Open, close the core session
+    // without taking over a newer page or its status text.
+    if(pending_&&pending_->kind==Kind::Open&&!pending_->terminalReturnScope&&
+        ((pending_->request.has_open()&&pending_->request.open().trusted()&&!pending_->request.open().has_terminal_return())||
+         (pending_->request.has_init_existing_open()&&pending_->request.init_existing_open().trusted())))return;
+    pending_.reset();pendingOpen_.clear();pendingInit_.reset();relocateFrom_.clear();firstCommitRemotePending_.reset();recoveryAutoPending_=false;
+    core_.closeSession();++generation_;handshaken_=false;hasRepo_=false;repo_.Clear();cancelSent_=false;
+    setHeaderIdentity(repoName_,tr("核心离线"));setHeaderIdentity(branchName_,QStringLiteral("—"));gitVersion_->setText(tr("Git 尚未检测"));
+}
+void MainWindow::completeTerminalReturnOpen(const Job &job,const gitdock::v1::Response &r,bool current,bool cancellationRequested){
+    using namespace gitdock::v1;const auto &s=job.terminalReturnScope;const auto &fresh=r.repository();
+    const bool bound=r.request_id()==job.request.request_id()&&r.generation()==job.request.generation();
+    const bool exact=bound&&s&&r.has_repository()&&fresh.repo_id()==s->repository&&fresh.tree_id()==s->tree&&fresh.root()==s->root&&
+        fresh.git_dir()==s->git&&fresh.common_dir()==s->common&&fresh.object_format()==s->format&&fresh.bare()==s->bare;
+    const bool exactFailure=bound&&r.has_failure()&&r.failure().code()>=INVALID_REQUEST&&r.failure().code()<=UNSUPPORTED&&!r.failure().message().empty();
+    const bool view=terminalReturnOpenViewOwns(job,false),owned=terminalReturnOpenStatusOwns(job);
+    if(current&&!cancellationRequested&&terminalReturnOpenViewOwns(job)&&owned&&exact){showRepository(fresh);return;}
+    const bool ownedCancel=s&&view&&owned&&cancellationRequested&&s->cancelId&&s->cancelId==id_&&s->cancelGeneration==generation_&&
+        s->cancelId==job.request.request_id()+1&&s->cancelGeneration==job.request.generation()+1&&(exact||exactFailure);
+    if(ownedCancel){offline(tr("原终端刷新已结束，旧结果未应用；请重新选择可信仓库。"));return;}
+    if(current&&!cancellationRequested&&terminalReturnOpenViewOwns(job)&&owned){offline(tr("原终端仓库刷新未完成；未恢复旧预览，请重新选择可信仓库。"));return;}
+    retireUnappliedTerminalReturn();
+}
 void MainWindow::showTerminalSessions(quint64 preferred){
     if(terminalDialogOpen_)return;
     // Explicitly viewing/selecting a session supersedes implicit presentation
     // of any previous in-flight query, even if the picker is closed first.
     ++advancedLogPresentationEpoch_;
     terminalDialogOpen_=true;
+    const QPointer<QWidget> returnPage=pages_->currentWidget();const auto returnNavigation=advancedLogPresentationEpoch_,returnGeneration=generation_;
     QDialog d(this);d.setWindowTitle(tr("仓库终端与输出 · 受控本地查询"));d.resize(1180,690);auto *l=column(&d);
     l->addWidget(label(tr("只展示独立的实际只读 Git 查询会话，不接受交互式 Shell 输入。不保存原始敏感输出；标准错误正文隐藏。")));
     auto *split=new QSplitter(Qt::Horizontal);l->addWidget(split,1);
@@ -9885,13 +10159,16 @@ void MainWindow::showTerminalSessions(quint64 preferred){
     auto *stop=buttons->addButton(tr("停止所选查询"),QDialogButtonBox::ActionRole);
     auto *edit=buttons->addButton(tr("编辑参数"),QDialogButtonBox::ActionRole);
     auto *log=buttons->addButton(tr("操作日志（查询记录）"),QDialogButtonBox::ActionRole);auto *audit=findChild<QPushButton*>("taskAuditButton");log->setEnabled(audit!=nullptr);
-    auto *back=buttons->addButton(tr("返回图形界面并刷新"),QDialogButtonBox::AcceptRole);
+    auto *back=buttons->addButton(tr("返回图形界面并刷新"),QDialogButtonBox::AcceptRole);back->setObjectName("terminalReturnRefresh");
+    back->setToolTip(tr("仅刷新当前明确选择的原仓库会话；旧会话保留输出，不重新绑定当前仓库。"));
     auto *close=buttons->addButton(tr("关闭"),QDialogButtonBox::RejectRole);l->addWidget(buttons);close->setDefault(true);
     auto selectedId=[&]()->quint64{return sessions->currentItem()?sessions->currentItem()->data(Qt::UserRole).toULongLong():0;};
     auto selected=[&]()->QuerySession*{const auto id=selectedId();auto it=std::find_if(querySessions_.begin(),querySessions_.end(),[id](const QuerySession &s){return s.id==id;});return it==querySessions_.end()?nullptr:&*it;};
+    auto returnCurrent=[&](const QuerySession *s){return s&&s->finished&&s->result.has_value()&&s->id==s->returnScope.session&&returnPage&&pages_->currentWidget()==returnPage.data()&&
+        returnNavigation==advancedLogPresentationEpoch_&&returnGeneration==generation_&&terminalReturnScopeCurrent(s->returnScope);};
     auto refresh=[&]{
         auto *s=selected();
-        edit->setEnabled(!active_&&hasRepo_&&(!s||s->tree==repo_.tree_id()));back->setEnabled(!active_&&hasRepo_&&(!s||s->tree==repo_.tree_id()));
+        edit->setEnabled(!active_&&hasRepo_&&(!s||s->tree==repo_.tree_id()));back->setEnabled(returnCurrent(s));
         stop->setEnabled(s&&!s->finished&&active_&&active_->kind==Kind::AdvancedLog&&active_->request.advanced_log().session_id()==s->id&&!cancelSent_);
         copy->setEnabled(s&&output->textCursor().hasSelection());clear->setEnabled(s&&s->finished&&!s->cleared);
         if(!s){info->setText(tr("暂无已发起查询"));state->clear();output->clear();return;}
@@ -9908,15 +10185,16 @@ void MainWindow::showTerminalSessions(quint64 preferred){
     connect(sessions,&QListWidget::currentItemChanged,&d,refresh);connect(output,&QTextEdit::selectionChanged,&d,[&]{copy->setEnabled(output->textCursor().hasSelection());});
     connect(copy,&QPushButton::clicked,output,&QTextEdit::copy);connect(clear,&QPushButton::clicked,&d,[&]{if(auto *s=selected())s->cleared=true;refresh();});
     connect(stop,&QPushButton::clicked,&d,[&]{if(stop->isEnabled())cancelActive();refresh();});
-    int action=0;QStringList args;
+    int action=0;QStringList args;std::optional<TerminalReturnScope> acceptedReturn;
     connect(edit,&QPushButton::clicked,&d,[&]{if(auto *s=selected())args=s->args;action=1;d.accept();});
-    connect(log,&QPushButton::clicked,&d,[&]{action=2;d.accept();});connect(back,&QPushButton::clicked,&d,[&]{action=3;d.accept();});
+    connect(log,&QPushButton::clicked,&d,[&]{action=2;d.accept();});connect(back,&QPushButton::clicked,&d,[&]{auto *s=selected();if(!returnCurrent(s)){refresh();return;}acceptedReturn=s->returnScope;action=3;d.accept();});
     connect(close,&QPushButton::clicked,&d,&QDialog::reject);
     QTimer timer;timer.setInterval(100);connect(&timer,&QTimer::timeout,&d,refresh);timer.start();refresh();
-    d.exec();timer.stop();terminalDialogOpen_=false;
+    const auto outcome=d.exec();timer.stop();terminalDialogOpen_=false;
     if(action==1&&!active_&&hasRepo_)prepareAdvancedLog(args);
     else if(action==2&&audit)audit->click();
-    else if(action==3&&!active_&&hasRepo_)openTrusted(authorizedPath_);
+    else if(action==3&&outcome==QDialog::Accepted&&acceptedReturn&&returnCurrent(selected())&&selectedId()==acceptedReturn->session&&terminalReturnScopeCurrent(*acceptedReturn))
+        openTrusted(qs(acceptedReturn->root),{},acceptedReturn);
 }
 
 #include "PrivateClone.inc"

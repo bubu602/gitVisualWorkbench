@@ -78,7 +78,7 @@ mod unix{
             assert!(matches!(c.call(10,Action::OwnedFirstRecover(pb::OwnedFirstRecoverRequest{workspace_id:"../../user-repo".into()})),Reply::Failure(_)));
             // Opened ordinary repositories never enroll, even if path happens
             // to name a known application-owned source.
-            assert!(matches!(c.call(11,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+            assert!(matches!(c.call(11,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true, terminal_return:None})),Reply::Repository(_)));
             assert!(matches!(c.call(12,Action::OwnedFirstPlan(pb::OwnedFirstPlanRequest{draft_text:TEXT.into(),message:"blocked".into(),object_format:format.into(),explicitly_create_owned:true})),Reply::Failure(_)));
             assert_eq!(git(&exe,&source,&["rev-list","--count","HEAD"]),b"1\n");
         }
@@ -113,7 +113,14 @@ mod unix{
     }
 
     #[test]
-    fn real_owned_selected_content_stage_and_recovery(){
+    fn real_owned_selected_content_stage_and_recovery(){owned_navigation_progress_fixture(false,false);}
+    #[cfg(target_os="linux")]
+    #[test]
+    fn real_owned_navigation_durable_progress_and_restart_both_formats(){owned_navigation_progress_fixture(true,false);}
+    #[cfg(target_os="linux")]
+    #[test]
+    fn real_owned_navigation_claim_refusal_restart_both_formats(){owned_navigation_progress_fixture(true,true);}
+    fn owned_navigation_progress_fixture(progress:bool,refuse_after_claim:bool){
         let exe=exe();let actual=hash(&exe);if option_env!("GITDOCK_OWNED_GIT_SHA256")!=Some(actual.as_str()){return;}
         for format in ["sha1","sha256"]{
             let mut c=Client::new(&exe);
@@ -215,8 +222,8 @@ mod unix{
             assert!(matches!(c.call(16,Action::OwnedTagConfirm(confirm)),Reply::OwnedTagConfirm(x) if x.task_id==t.task_id));
             drop(c);let mut c=Client::new(&exe);
             let reply=c.call(17,Action::OwnedTagRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:1}));let Reply::OwnedTagRecover(rec)=reply else{panic!("light recovery {reply:?}")};assert_eq!(rec.task_id,t.task_id);
-            assert!(matches!(c.call(18,Action::OwnedTagPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:2,name:"OWNED-LIGHT".into(),message:"collision".into(),explicit_scoped:true})),Reply::Failure(_)));
-            let reply=c.call(18,Action::OwnedTagPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:2,name:"owned-annotated".into(),message:"release fixture".into(),explicit_scoped:true}));
+            assert!(matches!(c.call(18,Action::OwnedTagPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:2,name:"OWNED-LIGHT".into(),message:"collision".into(),explicit_scoped:true,..Default::default()})),Reply::Failure(_)));
+            let reply=c.call(18,Action::OwnedTagPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:2,name:"owned-annotated".into(),message:"release fixture".into(),explicit_scoped:true,..Default::default()}));
             let Reply::OwnedTagPlan(annotated)=reply else{panic!("annotated plan {reply:?}")};assert!(annotated.independently_restored&&annotated.unsigned);assert_ne!(annotated.object_oid,annotated.target_oid);
             let confirm=pb::OwnedNavConfirmRequest{workspace_id:id.clone(),operation:2,plan_id:annotated.plan_id,receipt_digest:annotated.receipt_digest,challenge:annotated.challenge,explicitly_confirmed:true};
             let reply=c.call(18,Action::OwnedTagConfirm(confirm.clone()));let Reply::OwnedTagConfirm(a)=reply else{panic!("annotation confirm {reply:?}")};assert_eq!(a.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(a.verified_object_oid,annotated.object_oid);assert_eq!(a.verified_target_oid,committed.verified_commit_oid);assert_branch_logs();
@@ -227,26 +234,78 @@ mod unix{
             drop(c);let mut c=Client::new(&exe);
             let reply=c.call(19,Action::OwnedTagRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:2}));let Reply::OwnedTagRecover(rec)=reply else{panic!("annotated recovery {reply:?}")};assert_eq!(rec.task_id,a.task_id);
             assert!(matches!(c.call(19,Action::OwnedTagRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:1})),Reply::Failure(_)));
-            let reply=c.call(20,Action::OwnedSwitchPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:3,name:"moved".into(),explicit_scoped:true,..Default::default()}));
-            let Reply::OwnedSwitchPlan(sw)=reply else{panic!("switch plan {reply:?}")};assert!(sw.independently_restored&&sw.same_commit_no_worktree_write);assert_eq!(sw.previous_head_ref,"refs/heads/main");
+            let reply=c.call(20,Action::OwnedSwitchPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:3,name:"moved".into(),explicit_scoped:true,durable_progress:progress,..Default::default()}));
+            let Reply::OwnedSwitchPlan(sw)=reply else{panic!("switch plan {reply:?}")};assert!(sw.independently_restored&&sw.same_commit_no_worktree_write);assert_eq!(sw.previous_head_ref,"refs/heads/main");assert_eq!(sw.durable_progress,progress);
             let confirm=pb::OwnedNavConfirmRequest{workspace_id:id.clone(),operation:3,plan_id:sw.plan_id,receipt_digest:sw.receipt_digest,challenge:sw.challenge,explicitly_confirmed:true};
+            if refuse_after_claim{
+                let lock=src.join(".git/index.lock");let refs=git(&exe,&src,&["for-each-ref"]);let raw_head=fs::read(src.join(".git/HEAD")).unwrap();
+                fs::write(&lock,b"foreign owned fixture obstruction").unwrap();
+                let Reply::OwnedSwitchConfirm(v)=c.call(20,Action::OwnedSwitchConfirm(confirm.clone()))else{panic!("durably claimed refusal")};
+                assert_eq!(v.state,pb::FirstCommitTaskState::Unknown as i32);
+                let query=pb::OwnedNavProgressQuery{workspace_id:id.clone(),operation:3,plan_id:confirm.plan_id.clone(),receipt_digest:confirm.receipt_digest.clone(),task_id:v.task_id};
+                drop(c);let mut c=Client::new(&exe);
+                let Reply::OwnedNavProgress(p)=c.call(21,Action::OwnedNavProgress(query.clone()))else{panic!("restart unresolved exact claim")};
+                assert_eq!(p.durable_phase,1);assert_eq!(p.recorded_state,pb::FirstCommitTaskState::Unknown as i32);assert_eq!(p.observed_state,pb::FirstCommitTaskState::Unknown as i32);
+                assert!(!p.active_observer&&!p.native_currently_live&&!p.execution_authorized&&p.verified_readback.is_none());
+                assert_eq!(fs::read(&lock).unwrap(),b"foreign owned fixture obstruction");
+                assert_eq!(fs::read(src.join(".git/HEAD")).unwrap(),raw_head);assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);assert_eq!(git(&exe,&src,&["for-each-ref"]),refs);
+                assert_eq!(fs::read(&head_log_path).ok(),head_log);
+                // Only the disposable test actor removes its own obstruction.
+                fs::remove_file(&lock).unwrap();
+                assert!(matches!(c.call(21,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:3})),Reply::Failure(_)));
+                assert!(matches!(c.call(20,Action::OwnedSwitchConfirm(confirm)),Reply::Failure(_)));
+                assert_eq!(fs::read(src.join(".git/HEAD")).unwrap(),raw_head);assert_eq!(fs::read(&head_log_path).ok(),head_log);
+                continue;
+            }
             let reply=c.call(20,Action::OwnedSwitchConfirm(confirm.clone()));let Reply::OwnedSwitchConfirm(s)=reply else{panic!("switch confirm {reply:?}")};
             assert_eq!(s.state,pb::FirstCommitTaskState::Completed as i32);assert_eq!(s.verified_head_ref,"refs/heads/moved");assert!(!s.detached);let switched_log=fs::read(&head_log_path).ok();assert_head_append(&head_log,&switched_log);assert_eq!(fs::read(&main_log_path).ok(),main_log);
             assert_eq!(git(&exe,&src,&["symbolic-ref","HEAD"]),b"refs/heads/moved\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),b"one\ntwo\nthree\n");
-            drop(c);let mut c=Client::new(&exe);let reply=c.call(21,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:3}));let Reply::OwnedSwitchRecover(rec)=reply else{panic!("switch recovery {reply:?}")};assert_eq!(rec.task_id,s.task_id);
-            let reply=c.call(22,Action::OwnedSwitchPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:4,name:"owned-annotated".into(),explicit_scoped:true,..Default::default()}));
-            let Reply::OwnedSwitchPlan(detach)=reply else{panic!("detach plan {reply:?}")};assert!(detach.independently_restored&&detach.same_commit_no_worktree_write);assert_eq!(detach.previous_head_ref,"refs/heads/moved");assert_eq!(detach.object_oid,a.verified_object_oid);
+            let progress_query=pb::OwnedNavProgressQuery{workspace_id:id.clone(),operation:3,plan_id:confirm.plan_id.clone(),receipt_digest:confirm.receipt_digest.clone(),task_id:s.task_id};
+            if progress{
+                let Reply::OwnedNavProgress(v)=c.call(21,Action::OwnedNavProgress(progress_query.clone()))else{panic!("same-session progress")};
+                assert_progress(&v,&progress_query,s.sequence,false);assert!(!v.readback_fresh);
+                let bad=pb::OwnedNavProgressQuery{task_id:s.task_id+1,..progress_query.clone()};
+                assert!(matches!(c.call(21,Action::OwnedNavProgress(bad)),Reply::Failure(_)));
+                assert_eq!(fs::read(&head_log_path).ok(),switched_log);
+            }
+            drop(c);let mut c=Client::new(&exe);
+            if progress{
+                let Reply::OwnedNavProgress(v)=c.call(21,Action::OwnedNavProgress(progress_query.clone()))else{panic!("restart progress")};
+                assert_progress(&v,&progress_query,s.sequence,false);assert!(v.readback_fresh);
+                assert!(matches!(c.call(21,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:3})),Reply::Failure(_)));
+                assert!(matches!(c.call(20,Action::OwnedSwitchConfirm(confirm)),Reply::Failure(_)));
+                assert_eq!(fs::read(&head_log_path).ok(),switched_log);
+            }else{
+                let reply=c.call(21,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:3}));let Reply::OwnedSwitchRecover(rec)=reply else{panic!("switch recovery {reply:?}")};assert_eq!(rec.task_id,s.task_id);
+            }
+            if progress{
+                assert!(matches!(c.call(22,Action::OwnedSwitchPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:4,name:"owned-annotated".into(),explicit_scoped:true,durable_progress:false,..Default::default()})),Reply::Failure(_)));
+                assert!(!root.join("detach-vault").exists());assert_eq!(fs::read(&head_log_path).ok(),switched_log);
+            }
+            let reply=c.call(22,Action::OwnedSwitchPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:4,name:"owned-annotated".into(),explicit_scoped:true,durable_progress:progress,..Default::default()}));
+            let Reply::OwnedSwitchPlan(detach)=reply else{panic!("detach plan {reply:?}")};assert!(detach.independently_restored&&detach.same_commit_no_worktree_write);assert_eq!(detach.previous_head_ref,"refs/heads/moved");assert_eq!(detach.object_oid,a.verified_object_oid);assert_eq!(detach.durable_progress,progress);
             let confirm=pb::OwnedNavConfirmRequest{workspace_id:id.clone(),operation:4,plan_id:detach.plan_id,receipt_digest:detach.receipt_digest,challenge:detach.challenge,explicitly_confirmed:true};
             let reply=c.call(22,Action::OwnedSwitchConfirm(confirm.clone()));let Reply::OwnedSwitchConfirm(detached)=reply else{panic!("detach confirm {reply:?}")};assert_eq!(detached.state,pb::FirstCommitTaskState::Completed as i32);assert!(detached.detached&&detached.verified_head_ref.is_empty());let detached_log=fs::read(&head_log_path).ok();assert_head_append(&switched_log,&detached_log);assert_eq!(fs::read(&main_log_path).ok(),main_log);
             assert_eq!(fs::read(src.join(".git/HEAD")).unwrap(),format!("{}\n",committed.verified_commit_oid).as_bytes());
             assert_eq!(git(&exe,&src,&["rev-parse","refs/heads/main"]),format!("{}\n",committed.verified_commit_oid).as_bytes());assert_eq!(git(&exe,&src,&["rev-parse","refs/heads/moved"]),format!("{}\n",committed.verified_commit_oid).as_bytes());
             assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),b"one\ntwo\nthree\n");
+            let detach_query=pb::OwnedNavProgressQuery{workspace_id:id.clone(),operation:4,plan_id:confirm.plan_id.clone(),receipt_digest:confirm.receipt_digest.clone(),task_id:detached.task_id};
             assert!(matches!(c.call(22,Action::OwnedSwitchConfirm(confirm)),Reply::OwnedSwitchConfirm(x) if x.task_id==detached.task_id));
-            drop(c);let mut c=Client::new(&exe);let reply=c.call(23,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:4}));let Reply::OwnedSwitchRecover(rec)=reply else{panic!("detach recovery {reply:?}")};assert_eq!(rec.task_id,detached.task_id);assert!(rec.detached);
+            drop(c);let mut c=Client::new(&exe);
+            if progress{
+                let Reply::OwnedNavProgress(v)=c.call(23,Action::OwnedNavProgress(detach_query.clone()))else{panic!("detach restart progress")};
+                assert_progress(&v,&detach_query,detached.sequence,true);assert!(v.readback_fresh);
+                assert_eq!(fs::read(&head_log_path).ok(),detached_log);
+                // Current HEAD is detached, so old switch cannot be advertised current.
+                assert!(matches!(c.call(23,Action::OwnedNavProgress(progress_query)),Reply::Failure(_)));
+            }else{
+                let reply=c.call(23,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:4}));let Reply::OwnedSwitchRecover(rec)=reply else{panic!("detach recovery {reply:?}")};assert_eq!(rec.task_id,detached.task_id);assert!(rec.detached);
+            }
             assert!(matches!(c.call(23,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:3})),Reply::Failure(_)));
             if let Some(log)=&detached_log{
                 let mut changed=log.clone();changed.extend_from_slice(b"unexpected extra log\n");fs::write(&head_log_path,changed).unwrap();
-                assert!(matches!(c.call(24,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:4})),Reply::Failure(_)));
+                if progress{assert!(matches!(c.call(24,Action::OwnedNavProgress(detach_query.clone())),Reply::Failure(_)));}
+                else{assert!(matches!(c.call(24,Action::OwnedSwitchRecover(pb::OwnedNavRecoverRequest{workspace_id:id.clone(),operation:4})),Reply::Failure(_)));}
                 fs::write(&head_log_path,log).unwrap();
             }
             // The earlier intermediate stage state must not be called current
@@ -256,7 +315,7 @@ mod unix{
             use std::os::unix::fs::PermissionsExt;fs::set_permissions(&raw,fs::Permissions::from_mode(0o600)).unwrap();let mut damaged=index.clone();damaged[4]^=1;fs::write(&raw,damaged).unwrap();
             assert!(matches!(c.call(11,Action::OwnedChangeConfirm(pb::OwnedChangeConfirmRequest{workspace_id:id.clone(),recover_only:true,commit:true,..Default::default()})),Reply::Failure(_)));
             assert_eq!(git(&exe,&src,&["rev-list","--count","HEAD"]),b"2\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),index);
-            assert!(matches!(c.call(12,Action::Open(pb::Open{directory:src.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+            assert!(matches!(c.call(12,Action::Open(pb::Open{directory:src.to_str().unwrap().into(),trusted:true, terminal_return:None})),Reply::Repository(_)));
             assert!(matches!(c.call(24,Action::OwnedTagPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:1,name:"blocked".into(),explicit_scoped:true,..Default::default()})),Reply::Failure(_)));
             assert!(matches!(c.call(24,Action::OwnedSwitchPlan(pb::OwnedNavPlanRequest{workspace_id:id.clone(),operation:3,name:"moved".into(),explicit_scoped:true,..Default::default()})),Reply::Failure(_)));
             assert!(matches!(c.call(24,Action::OwnedBranchPlan(pb::OwnedBranchPlanRequest{workspace_id:id.clone(),new_name:"blocked".into(),explicit_ref_only:true,..Default::default()})),Reply::Failure(_)));
@@ -264,6 +323,13 @@ mod unix{
         }
     }
 
+    fn assert_progress(v:&pb::OwnedNavProgress,q:&pb::OwnedNavProgressQuery,sequence:i64,detached:bool){
+        assert_eq!((&v.workspace_id,v.operation,&v.plan_id,&v.receipt_digest,v.task_id),(&q.workspace_id,q.operation,&q.plan_id,&q.receipt_digest,q.task_id));
+        assert_eq!(v.sequence,sequence);assert_eq!(v.recorded_state,pb::FirstCommitTaskState::Completed as i32);
+        assert_eq!(v.observed_state,pb::FirstCommitTaskState::Completed as i32);
+        assert_eq!(v.durable_phase,3);assert!(!v.active_observer&&!v.native_currently_live&&!v.execution_authorized);
+        let current=v.verified_readback.as_ref().expect("actual terminal readback");assert_eq!(current.task_id,q.task_id);assert_eq!(current.detached,detached);
+    }
     #[test]
     fn real_owned_exact_inverse_commit_and_recovery(){
         let exe=exe();let actual=hash(&exe);if option_env!("GITDOCK_OWNED_GIT_SHA256")!=Some(actual.as_str()){return;}
@@ -348,7 +414,7 @@ mod unix{
             use std::os::unix::fs::PermissionsExt;fs::set_permissions(&raw,fs::Permissions::from_mode(0o600)).unwrap();let mut damaged=inverse_index.clone();damaged[4]^=1;fs::write(&raw,damaged).unwrap();
             assert!(matches!(c.call(15,Action::OwnedRevertRecover(pb::OwnedRevertRecoverRequest{workspace_id:id.clone(),commit:true})),Reply::Failure(_)));
             assert_eq!(git(&exe,&src,&["rev-list","--count","HEAD"]),b"3\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),inverse_index);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),live);
-            assert!(matches!(c.call(16,Action::Open(pb::Open{directory:src.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+            assert!(matches!(c.call(16,Action::Open(pb::Open{directory:src.to_str().unwrap().into(),trusted:true, terminal_return:None})),Reply::Repository(_)));
             assert!(matches!(c.call(17,Action::OwnedRevertPlan(pb::OwnedRevertPlanRequest{workspace_id:id,explicitly_inverse:true,..Default::default()})),Reply::Failure(_)));
         }
     }
@@ -360,7 +426,7 @@ mod unix{
         git(&exe,&path,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-m","fixture"]);
         let mut c=Client::new(&exe);
         for generation in 2..12{
-            assert!(matches!(c.call(generation,Action::Open(pb::Open{directory:path.to_str().unwrap().into(),trusted:true})),Reply::Repository(r) if r.head_ref=="refs/heads/main"));
+            assert!(matches!(c.call(generation,Action::Open(pb::Open{directory:path.to_str().unwrap().into(),trusted:true, terminal_return:None})),Reply::Repository(r) if r.head_ref=="refs/heads/main"));
         }
     }
 
@@ -486,7 +552,7 @@ mod unix{
             use std::os::unix::fs::PermissionsExt;fs::set_permissions(&raw,fs::Permissions::from_mode(0o600)).unwrap();let mut damaged=replay_index.clone();damaged[4]^=1;fs::write(&raw,damaged).unwrap();
             assert!(matches!(c.call(19,Action::OwnedReplayRecover(pb::OwnedReplayRecoverRequest{workspace_id:id.clone(),commit:true})),Reply::Failure(_)));
             assert_eq!(git(&exe,&src,&["rev-list","--count","HEAD"]),b"4\n");assert_eq!(fs::read(src.join(".git/index")).unwrap(),replay_index);assert_eq!(fs::read(src.join("draft.txt")).unwrap(),live);
-            assert!(matches!(c.call(20,Action::Open(pb::Open{directory:src.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+            assert!(matches!(c.call(20,Action::Open(pb::Open{directory:src.to_str().unwrap().into(),trusted:true, terminal_return:None})),Reply::Repository(_)));
             assert!(matches!(c.call(21,Action::OwnedReplayPlan(pb::OwnedReplayPlanRequest{workspace_id:id,explicitly_replay:true,..Default::default()})),Reply::Failure(_)));
         }
     }

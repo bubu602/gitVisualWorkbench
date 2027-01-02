@@ -147,7 +147,71 @@ class OriginTest(unittest.TestCase):
             r=runner.write_report.call_args.args[0]
             self.assertEqual(r["results"],[])
             self.assertTrue(r["diagnostic_failed"])
+            self.assertEqual(r["diagnostic_failure_stage"],"provider_selection")
+            self.assertEqual(r["diagnostic_failure_class"],"unknown_rejection")
             self.assertFalse(r["release_eligible"])
+    def test_failure_class_finite_guard_and_no_dynamic_data(self):
+        for exc, expected in (
+            (p.ProbeError("homebrew_ancestor_unsafe"), "homebrew_ancestor_unsafe"),
+            (p.ProbeError("origin_context_mismatch"), "origin_context_mismatch"),
+            (p.ProbeError("homebrew_ancestor_unsafe /private/path"), "unknown_rejection"),
+            (p.ProbeError(["/private/path"]), "unknown_rejection"),
+            (FileNotFoundError("/private/path"), "filesystem_missing"),
+            (PermissionError("/private/path"), "filesystem_permission_denied"),
+            (OSError("native /private/path"), "filesystem_or_process_error"),
+            (ValueError("json /private/path"), "data_or_runtime_rejected"),
+            (m.subprocess.TimeoutExpired(["/private/path"], 1), "native_timeout"),
+            (RuntimeError("/private/path"), "unknown_rejection"),
+        ):
+            with self.subTest(expected=expected):
+                result=m.failure_class(exc)
+                self.assertEqual(result,expected)
+                self.assertNotIn("private/path",result)
+
+    def test_failure_stage_is_exact_and_never_leaks_native_data(self):
+        env={"VERIFIED_COMMIT":"a"*64,"GITHUB_RUN_ID":"1","GITHUB_RUN_ATTEMPT":"1","RUNNER_TEMP":"/fixture"}
+        expected_digest="2bc7995218580bdecedb80cdb760e2902ea4824c64af77a945319cdfbeb04519"
+        origin={"apple_git_sha256":"b"*64}
+        selected={"digest":"c"*64}
+        for stage,failure,expected in (
+            ("origin_identity",p.ProbeError("origin_context_mismatch"),"origin_context_mismatch"),
+            ("provider_selection",p.ProbeError("homebrew_ancestor_unsafe"),"homebrew_ancestor_unsafe"),
+            ("fixture_source_identity",FileNotFoundError("/private/path"),"filesystem_missing"),
+            ("runner_identity_recheck",PermissionError("/private/path"),"filesystem_permission_denied"),
+            ("native_cases",RuntimeError("/private/path"),"unknown_rejection"),
+            ("origin_identity_recheck",p.ProbeError("origin_report_drift"),"origin_report_drift"),
+        ):
+            with self.subTest(stage=stage):
+                runner=mock.Mock()
+                context=mock.MagicMock()
+                context.__enter__.return_value=runner
+                origin_effect=([failure] if stage=="origin_identity" else
+                               [origin,failure] if stage=="origin_identity_recheck" else [origin,origin])
+                runner.verify.side_effect=failure if stage=="runner_identity_recheck" else None
+                def run_cases(report,*_):
+                    # Simulate a late retained green result so the outer guard must revoke it.
+                    report["all_native_primitives_observed"]=True
+                    if stage=="native_cases":
+                        raise failure
+                with mock.patch.dict(os.environ,env,clear=True), \
+                     mock.patch.object(m,"HeldRunnerTemp",return_value=context), \
+                     mock.patch.object(m,"origin_identity",side_effect=origin_effect), \
+                     mock.patch.object(m,"physical_provider",side_effect=failure if stage=="provider_selection" else None,
+                                       return_value=selected), \
+                     mock.patch.object(p,"digest_file",side_effect=failure if stage=="fixture_source_identity" else None,
+                                       return_value=expected_digest), \
+                     mock.patch.object(m,"run_cases",side_effect=run_cases), \
+                     mock.patch("builtins.print") as println:
+                    self.assertEqual(m.main([]),1)
+                    println.assert_called_once_with("macOS Homebrew diagnostic report bound; actual diagnostic exit=1; no production authority.")
+                    report=runner.write_report.call_args.args[0]
+                self.assertEqual(report["diagnostic_failure_stage"],stage)
+                self.assertEqual(report["diagnostic_failure_class"],expected)
+                self.assertTrue(report["diagnostic_failed"])
+                self.assertFalse(report["all_native_primitives_observed"])
+                self.assertNotIn("private/path",str(report))
+                self.assertFalse(report["release_eligible"])
+
     def test_unsafe_runner_or_existing_report_refuses_before_provider(self):
         env={"VERIFIED_COMMIT":"a"*64,"GITHUB_RUN_ID":"1","GITHUB_RUN_ATTEMPT":"1","RUNNER_TEMP":"/fixture"}
         runner=mock.Mock()

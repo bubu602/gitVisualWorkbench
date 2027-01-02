@@ -489,6 +489,29 @@ class SourceVisualManifestTest(unittest.TestCase):
                 with self.assertRaises(g.GateError):v.manifest(d,g.BASE,"fixture","fixture-run","failure")
                 q.unlink();p.unlink()
 
+    def test_tree_compare_split_wide_exact_scope_only(self):
+        image="GD-108-split-selected-patch-full-workbench--treeCompareWorkbenchActualImmutableDirectionsAndLateScope--sha1.png"
+        with tempfile.TemporaryDirectory() as name:
+            directory=Path(name);p,q,data=self.scope_fixture(directory,image,"workbench_wide","tree_compare_split_selected_patch_page")
+            actual=v.manifest(directory,g.BASE,"fixture","fixture-run","failure");self.assertFalse(actual["release_eligible"])
+            self.assertEqual(len(actual["captures"]),1);capture=actual["captures"][0]
+            self.assertEqual(capture["path"],image);self.assertEqual(capture["capture_scope"]["kind"],"workbench_wide")
+            self.assertEqual(capture["capture_scope"]["surface"],"tree_compare_split_selected_patch_page");self.assertTrue(capture["capture_scope"]["sidecar_verified"])
+            self.assertEqual(actual["source_capture_scope_coverage"]["workbench_both_viewports"]["captured_page_ids"],[])
+            for field,value in (("scope","workbench_narrow"),("surface","tree_compare_unified_selected_patch_page"),("logical_width",1100),("logical_height",650),("candidate","f"*64)):
+                q.write_text(json.dumps(dict(data,**{field:value})))
+                with self.assertRaises(g.GateError):v.manifest(directory,g.BASE,"fixture","fixture-run","failure")
+                q.write_text(json.dumps(data))
+            # Only the exact authenticated filename is eligible; an unknown
+            # screenshot without a sidecar cannot be upgraded by dimensions.
+            q.unlink()
+            actual=v.manifest(directory,g.BASE,"fixture","fixture-run","failure");self.assertEqual(actual["captures"][0]["capture_scope"]["kind"],"unknown")
+            p.unlink()
+            for wrong in (image.replace("full-workbench","narrow-workbench"),image.replace("--sha1.png","--sha256.png"),image.replace("treeCompareWorkbenchActualImmutableDirectionsAndLateScope","foreignFixture")):
+                p,q,_=self.scope_fixture(directory,wrong,"workbench_wide","tree_compare_split_selected_patch_page")
+                with self.assertRaises(g.GateError):v.manifest(directory,g.BASE,"fixture","fixture-run","failure")
+                q.unlink();p.unlink()
+
     def test_verified_pack_index_workbench_scope(self):
         with tempfile.TemporaryDirectory() as name:
             d=Path(name);fixtures=[]

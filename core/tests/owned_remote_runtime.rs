@@ -51,7 +51,7 @@ mod linux {
         let ordinary=tempfile::tempdir().unwrap();
         git(&executable,ordinary.path(),&["init","-q","-b","main"]);
         let ordinary_config=fs::read(ordinary.path().join(".git/config")).unwrap();
-        assert!(matches!(c.call(5,Action::Open(pb::Open{directory:ordinary.path().to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+        assert!(matches!(c.call(5,Action::Open(pb::Open{directory:ordinary.path().to_str().unwrap().into(),trusted:true, terminal_return:None})),Reply::Repository(_)));
         assert!(matches!(c.call(6,request("sha1",true)),Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32));
         assert_eq!(fs::read(ordinary.path().join(".git/config")).unwrap(),ordinary_config);c.finish();
     }
@@ -61,7 +61,7 @@ mod linux {
         if !pin_matches(&exe){
             let source=tempfile::tempdir().unwrap();git(&exe,source.path(),&["init","-q","-b","main"]);
             git(&exe,source.path(),&["remote","add","origin","file:///tmp/gitdock-owned-remote-0123456789abcdef/receiver.git"]);
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true}))else{panic!("open ordinary source")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("open ordinary source")};
             assert!(matches!(c.call(4,Action::LiveRemotePrepare(pb::LiveRemotePrepare{tree_id:repo.tree_id,remote_name:"origin".into(),previously_observed_oid:String::new()})),Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32));c.finish();return;
         }
         for format in ["sha1","sha256"]{
@@ -74,7 +74,7 @@ mod linux {
             git(&exe,dir,&["remote","add","origin",&url]);
             let cfg=dir.join(".git/config");let before=fs::read(&cfg).unwrap();
             let mut c=Client::new(&exe);
-            let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("open ordinary source")};
+            let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("open ordinary source")};
             let plan=|c:&mut Client|->pb::LiveRemotePlan{
                 let r=c.call(4,Action::LiveRemotePrepare(pb::LiveRemotePrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),previously_observed_oid:String::new()}));
                 let Reply::LiveRemotePlan(p)=r else{panic!("live preflight: {r:?}")};p
@@ -136,7 +136,7 @@ mod linux {
             fs::write(dir.join("draft.txt"),b"local content").unwrap();fs::write(dir.join("local.txt"),b"local only").unwrap();
             git(&exe,dir,&["add","--","draft.txt","local.txt"]);git(&exe,dir,&["-c","user.name=Local Test","-c","user.email=local@example.invalid","commit","-qm","local"]);
             let url=format!("file://{}",fixture.receiver().display());git(&exe,dir,&["remote","add","origin",&url]);
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("open source")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("open source")};
             let live=|c:&mut Client|->pb::LiveRemoteObservation{
                 let Reply::LiveRemotePlan(plan)=c.call(4,Action::LiveRemotePrepare(pb::LiveRemotePrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),previously_observed_oid:String::new()}))else{panic!("preflight")};
                 let Reply::LiveRemoteObservation(o)=c.call(5,Action::LiveRemoteRead(pb::LiveRemoteRead{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),challenge:plan.challenge,explicitly_consented:true,previously_observed_oid:String::new(),workspace_id:plan.workspace_id}))else{panic!("advertisement")};
@@ -182,7 +182,7 @@ mod linux {
             let fixture=Fixture::new(&base);let source=fixture.source();
             assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
             let before=seal(&source);let receiver=seal(&fixture.receiver());
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary profile open")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary profile open")};
             assert!(matches!(c.call(4,Action::OwnedFetchProfile(pb::OwnedFetchProfile{object_format:format.into(),explicitly_create_owned:true})),Reply::Failure(_)));
             let Reply::LiveRemotePlan(p)=c.call(4,Action::LiveRemotePrepare(pb::LiveRemotePrepare{tree_id:repo.tree_id.clone(),remote_name:"owned".into(),previously_observed_oid:String::new()}))else{panic!("live preflight")};
             let Reply::LiveRemoteObservation(o)=c.call(5,Action::LiveRemoteRead(pb::LiveRemoteRead{tree_id:repo.tree_id.clone(),remote_name:"owned".into(),challenge:p.challenge,explicitly_consented:true,previously_observed_oid:String::new(),workspace_id:p.workspace_id}))else{panic!("live actual")};
@@ -199,7 +199,7 @@ mod linux {
             assert_eq!(fs::read_to_string(source.join(".git/refs/remotes/owned/main")).unwrap().trim(),base.candidate_oid);
             assert_eq!(seal(&source),before);assert_eq!(seal(&fixture.receiver()),receiver);
             assert!(matches!(c.call(9,Action::LiveFetchPublishConfirm(confirm)),Reply::Failure(_)));c.finish();
-            let mut c=Client::new(&exe);let Reply::Repository(reopened)=c.call(3,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true}))else{panic!("reopen profile")};
+            let mut c=Client::new(&exe);let Reply::Repository(reopened)=c.call(3,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("reopen profile")};
             let check=pb::LiveFetchPublishRecheck{tree_id:reopened.tree_id.clone(),workspace_id:base.workspace_id.clone(),plan_id:plan.plan_id.clone()};
             let Reply::LiveFetchPublication(readback)=c.call(4,Action::LiveFetchPublishRecheck(check.clone()))else{panic!("restart readback")};
             assert!(readback.completed&&readback.task_id==done.task_id&&readback.sequence==done.sequence);
@@ -232,7 +232,7 @@ mod linux {
             git(&exe,&source,&["config","core.logAllRefUpdates","false"]);
             git(&exe,&source,&["remote","add","origin",&format!("file://{}",fixture.receiver().display())]);
             let before=seal(&source);let receiver=seal(&fixture.receiver());
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true}))else{panic!("open ordinary")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("open ordinary")};
             let offer=|c:&mut Client|->pb::OrdinaryTrackingPrepare{
                 let Reply::LiveRemotePlan(p)=c.call(4,Action::LiveRemotePrepare(pb::LiveRemotePrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),previously_observed_oid:String::new()}))else{panic!("preflight")};
                 let Reply::LiveRemoteObservation(o)=c.call(5,Action::LiveRemoteRead(pb::LiveRemoteRead{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),challenge:p.challenge,explicitly_consented:true,previously_observed_oid:String::new(),workspace_id:p.workspace_id}))else{panic!("actual live")};
@@ -252,7 +252,7 @@ mod linux {
             assert_eq!(fs::read_to_string(source.join(".git/refs/remotes/origin/main")).unwrap().trim(),base.candidate_oid);
             assert!(!source.join(".git/refs/remotes/origin/main.lock").exists());assert_eq!(seal(&source),before);assert_eq!(seal(&fixture.receiver()),receiver);
             assert!(matches!(c.call(9,Action::OrdinaryTrackingConfirm(q)),Reply::Failure(_)));c.finish();
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true}))else{panic!("restart")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("restart")};
             let q=pb::OrdinaryTrackingRecheck{tree_id:repo.tree_id,workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:p.plan_id};
             let Reply::OrdinaryTrackingPublication(v)=c.call(4,Action::OrdinaryTrackingRecheck(q.clone()))else{panic!("readback")};assert!(v.completed&&v.task_id==done.task_id);
             // Native Git deletes only the disposable ref; core must not replay.
@@ -290,7 +290,7 @@ mod linux {
                 pb::OrdinaryTrackingPrepare{tree_id:repo.tree_id.clone(),workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),challenge:f.ordinary_publication_challenge,explicitly_review:true,explicitly_approve_vault:true}
             };
             let source=tempfile::tempdir().unwrap();let old=make_source(source.path(),false);let before=seal(source.path());let remote_before=seal(&receiver);
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true}))else{panic!("ordinary open")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary open")};
             let q=offer(&mut c,&repo);let result=c.call(7,Action::OrdinaryTrackingPrepare(q));
             let Reply::OrdinaryTrackingPublication(plan)=result else{panic!("FF plan: {result:?}")};
             assert!(plan.plan_ready&&plan.exact_old_ref_backed_up&&!plan.absence_backed_up&&plan.fast_forward_verified&&plan.expected_old_oid==old&&plan.candidate_oid==advanced);
@@ -301,15 +301,15 @@ mod linux {
             assert!(done.completed&&done.fast_forward_verified&&done.expected_old_oid==old&&done.observed_tracking_oid==advanced);
             assert_eq!(fs::read_to_string(source.path().join(".git/refs/remotes/origin/main")).unwrap().trim(),advanced);assert_eq!(seal(source.path()),before);assert_eq!(seal(&receiver),remote_before);
             assert!(matches!(c.call(9,Action::OrdinaryTrackingConfirm(q)),Reply::Failure(_)));c.finish();
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true}))else{panic!("reopen")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("reopen")};
             let Reply::OrdinaryTrackingPublication(v)=c.call(4,Action::OrdinaryTrackingRecheck(pb::OrdinaryTrackingRecheck{tree_id:repo.tree_id,workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:plan.plan_id.clone()}))else{panic!("FF durable recheck")};assert!(v.completed&&v.task_id==done.task_id);c.finish();
             if format=="sha1"{
                 let divergent=tempfile::tempdir().unwrap();let old=make_source(divergent.path(),true);let mut c=Client::new(&exe);
-                let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:divergent.path().to_str().unwrap().into(),trusted:true}))else{panic!("nonff source")};
+                let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:divergent.path().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("nonff source")};
                 let q=offer(&mut c,&repo);assert!(matches!(c.call(7,Action::OrdinaryTrackingPrepare(q)),Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32));
                 assert_eq!(fs::read_to_string(divergent.path().join(".git/refs/remotes/origin/main")).unwrap().trim(),old);c.finish();
                 let stale=tempfile::tempdir().unwrap();let old=make_source(stale.path(),false);let mut c=Client::new(&exe);
-                let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:stale.path().to_str().unwrap().into(),trusted:true}))else{panic!("stale source")};
+                let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:stale.path().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("stale source")};
                 let p=offer(&mut c,&repo);let Reply::OrdinaryTrackingPublication(plan)=c.call(7,Action::OrdinaryTrackingPrepare(p))else{panic!("stale plan")};
                 git(&exe,stale.path(),&["update-ref","refs/remotes/origin/main",&advanced,&old]);
                 let q=pb::OrdinaryTrackingConfirm{tree_id:repo.tree_id,workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:plan.plan_id,receipt_digest:plan.receipt_digest,challenge:plan.challenge,explicitly_confirmed:true};
@@ -349,7 +349,7 @@ mod linux {
             let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare(format))else{panic!("generated receiver plan")};let fixture=Fixture::new(&base);
             assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
             let source=tempfile::tempdir().unwrap();let dir=source.path();let receiver=fixture.receiver();let candidate=receiver_import_fixture_source(&exe,dir,format,&fixture,&base);assert_ne!(candidate,base.candidate_oid);
-            let source_before=ri_seal(dir,&[]);let enrolled_source=ri_seal(&fixture.source(),&[]);let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary source")};
+            let source_before=ri_seal(dir,&[]);let enrolled_source=ri_seal(&fixture.source(),&[]);let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary source")};
             let request=pb::OrdinaryReceiverImportPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true};
             let present=ri_seal(&receiver,&[]);assert!(matches!(c.call(4,Action::OrdinaryReceiverImportPrepare(request.clone())),Reply::Failure(_)));assert_eq!(ri_seal(&receiver,&[]),present);
             // Fixture-only external deletion after prior actual controlled
@@ -371,7 +371,7 @@ mod linux {
             assert_eq!(fs::metadata(receiver.join(&pack)).unwrap().len(),p.pack_bytes);assert_eq!(fs::metadata(receiver.join(&index)).unwrap().len(),p.index_bytes);
             assert_eq!(ri_seal(&receiver,&[pack.clone(),index.clone()]),receiver_before);assert_eq!(ri_seal(dir,&[]),source_before);
             assert!(matches!(c.call(6,Action::OrdinaryReceiverImportConfirm(ri_confirm(&p,true))),Reply::Failure(_)));c.finish();
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary reopen")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary reopen")};
             let Reply::OrdinaryReceiverImportObservation(v)=c.call(4,Action::OrdinaryReceiverImportRecheck(ri_recheck(&repo,&p)))else{panic!("actual material readback")};assert!(v.completed&&v.task_id==done.task_id&&v.receiver_main_absent&&v.receiver_closure_verified);
             let before_ref=ri_seal(&receiver,&[]);assert!(fixture.tip().is_none());
             // The successful material receipt is not a ref authorization.
@@ -390,12 +390,12 @@ mod linux {
         let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare("sha1"))else{panic!("receiver plan")};let fixture=Fixture::new(&base);assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
         let source=tempfile::tempdir().unwrap();let dir=source.path();let receiver=fixture.receiver();let _candidate=receiver_import_fixture_source(&exe,dir,"sha1",&fixture,&base);git(&exe,&receiver,&["update-ref","-d","refs/heads/main",&base.candidate_oid]);
         let source_before=ri_seal(dir,&[]);let receiver_before=ri_seal(&receiver,&[]);
-        let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary")};let p=ri_prepare(&mut c,&repo);
+        let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary")};let p=ri_prepare(&mut c,&repo);
         let pack=PathBuf::from("objects/pack").join(&p.pack_filename);let index=PathBuf::from("objects/pack").join(&p.index_filename);let q=ri_confirm(&p,true);
         c.send(5,Action::OrdinaryReceiverImportConfirm(q.clone()));let until=Instant::now()+Duration::from_secs(120);
         while !receiver.join(&pack).exists(){assert!(Instant::now()<until,"actual first immutable pack link missing");std::thread::sleep(Duration::from_millis(2));}
         c.lose();assert!(receiver.join(&pack).exists()&&!receiver.join(&index).exists(),"must observe first-link interruption");assert!(fixture.tip().is_none());
-        let exact=fs::read(receiver.join(&pack)).unwrap();let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("reopen partial")};assert!(matches!(c.call(4,Action::OrdinaryReceiverImportConfirm(q)),Reply::Failure(_)));
+        let exact=fs::read(receiver.join(&pack)).unwrap();let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("reopen partial")};assert!(matches!(c.call(4,Action::OrdinaryReceiverImportConfirm(q)),Reply::Failure(_)));
         let Reply::OrdinaryReceiverImportObservation(v)=c.call(5,Action::OrdinaryReceiverImportRecheck(ri_recheck(&repo,&p)))else{panic!("actual partial receiver observation")};
         assert!(v.unknown&&!v.completed&&v.pack_present_verified&&!v.index_present_verified&&!v.receiver_closure_verified&&v.receiver_main_absent&&v.receiver_remaining_catalog_verified&&v.source_verified);assert!(!v.reference_written&&!v.replay_performed);
         assert!(matches!(c.call(6,Action::OrdinaryLocalPublishPrepare(pb::OrdinaryLocalPublishPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true})),Reply::Failure(_)));
@@ -412,7 +412,7 @@ mod linux {
         let mut idx=Command::new(&exe).current_dir(other_dir).env_clear().env("HOME",other_dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["index-pack","--stdin","--strict"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();idx.stdin.take().unwrap().write_all(&original.stdout).unwrap();assert!(idx.wait().unwrap().success());
         git(&exe,other_dir,&["update-ref","refs/heads/main",&base.candidate_oid]);git(&exe,other_dir,&["reset","--hard","HEAD"]);git(&exe,other_dir,&["remote","add","origin",&format!("file://{}",receiver.display())]);
         let other_before=ri_seal(other_dir,&[]);let partial_before=ri_seal(&receiver,&[]);let mut c=Client::new(&exe);
-        let Reply::Repository(other_repo)=c.call(3,Action::Open(pb::Open{directory:other_dir.to_str().unwrap().into(),trusted:true}))else{panic!("other ordinary candidate")};
+        let Reply::Repository(other_repo)=c.call(3,Action::Open(pb::Open{directory:other_dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("other ordinary candidate")};
         let response=c.call(4,Action::OrdinaryLocalPublishPrepare(pb::OrdinaryLocalPublishPrepare{tree_id:other_repo.tree_id,remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true}));
         assert!(matches!(&response,Reply::Failure(f) if f.code==pb::ErrorCode::Unsupported as i32&&f.message.contains("不完整 pack/idx")),"explicit incomplete catalog refusal: {response:?}");
         assert_eq!(ri_seal(other_dir,&[]),other_before);assert_eq!(ri_seal(&receiver,&[]),partial_before);assert!(fixture.tip().is_none());c.finish();
@@ -432,7 +432,7 @@ mod linux {
             let mut pack=Command::new(&exe).current_dir(&receiver).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["pack-objects","--stdout","--revs"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();pack.stdin.take().unwrap().write_all(format!("{}\n",base.candidate_oid).as_bytes()).unwrap();let out=pack.wait_with_output().unwrap();assert!(out.status.success());
             let mut index=Command::new(&exe).current_dir(dir).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["index-pack","--stdin","--strict"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();index.stdin.take().unwrap().write_all(&out.stdout).unwrap();assert!(index.wait().unwrap().success());
             git(&exe,dir,&["update-ref","refs/heads/main",&base.candidate_oid]);git(&exe,dir,&["reset","--hard","HEAD"]);git(&exe,dir,&["remote","add","origin",&format!("file://{}",receiver.display())]);fs::write(dir.join("draft.txt"),b"local unsent worktree bytes\n").unwrap();
-            let local_before=seal(dir,&[]);let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("normal ordinary source")};
+            let local_before=seal(dir,&[]);let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("normal ordinary source")};
             let review=pb::OrdinaryLocalPublishPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),explicitly_review:true,explicitly_approve_vault:true};
             let mut no=review.clone();no.explicitly_approve_vault=false;assert!(matches!(c.call(4,Action::OrdinaryLocalPublishPrepare(no)),Reply::Failure(_)));
             let present=seal(&receiver,&[]);assert!(matches!(c.call(4,Action::OrdinaryLocalPublishPrepare(review.clone())),Reply::Failure(_)));assert_eq!(seal(&receiver,&[]),present);assert_eq!(seal(dir,&[]),local_before);
@@ -472,10 +472,10 @@ mod linux {
             // This lane cannot import it into the controlled receiver.
             let tree=String::from_utf8(git(&exe,dir,&["rev-parse",&format!("{}^{{tree}}",base.candidate_oid)])).unwrap().trim().to_owned();
             let local_only=String::from_utf8(git(&exe,dir,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit-tree",&tree,"-p",&base.candidate_oid,"-m","local-only candidate"])).unwrap().trim().to_owned();
-            git(&exe,dir,&["update-ref","refs/heads/main",&local_only,&base.candidate_oid]);let Reply::Repository(reopened)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("local-only HEAD")};assert_eq!(reopened.tree_id,repo.tree_id);
+            git(&exe,dir,&["update-ref","refs/heads/main",&local_only,&base.candidate_oid]);let Reply::Repository(reopened)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("local-only HEAD")};assert_eq!(reopened.tree_id,repo.tree_id);
             let before_missing=seal(dir,&[]);assert!(matches!(c.call(4,Action::OrdinaryLocalPublishPrepare(review.clone())),Reply::Failure(_)));assert_eq!(seal(dir,&[]),before_missing);assert_eq!(seal(&receiver,&allowed),remote_other);assert!(fixture.tip().is_none());
             git(&exe,dir,&["update-ref","refs/heads/main",&base.candidate_oid,&local_only]);
-            let Reply::Repository(reopened)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("original HEAD reopen")};assert_eq!(reopened.tree_id,repo.tree_id);
+            let Reply::Repository(reopened)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("original HEAD reopen")};assert_eq!(reopened.tree_id,repo.tree_id);
             let local_before=seal(dir,&[]);
             let p=prepare(&mut c);let command=confirm(&p,true);let query=|repo:&pb::Repository|pb::OrdinaryLocalPublishRecheck{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),workspace_id:p.workspace_id.clone(),plan_id:p.plan_id.clone()};
             if format=="sha1"{
@@ -488,7 +488,7 @@ mod linux {
                 let r=c.call(6,Action::OrdinaryLocalPublishConfirm(command.clone()));let Reply::OrdinaryLocalPublishObservation(v)=r else{panic!("actual create: {r:?}")};assert!(v.completed&&v.source_verified&&v.native_receiver_verified&&!v.object_import_performed);assert_eq!(v.state,R::Match as i32);c.finish();
             }
             assert_eq!(seal(dir,&[]),local_before);assert_eq!(seal(&receiver,&allowed),remote_other);assert_eq!(fixture.tip().as_deref(),Some(base.candidate_oid.as_str()));
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary reopen")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary reopen")};
             assert!(matches!(c.call(4,Action::OrdinaryLocalPublishConfirm(command)),Reply::Failure(_)));
             let Reply::OrdinaryLocalPublishObservation(v)=c.call(5,Action::OrdinaryLocalPublishRecheck(query(&repo)))else{panic!("native actual lost-response recheck")};
             assert!(v.completed&&v.source_verified&&v.native_receiver_verified&&!v.unknown&&!v.source_write_performed&&!v.network_used&&!v.object_import_performed&&!v.replay_performed);assert_eq!(v.state,R::Match as i32);assert_eq!(v.actual_remote_oid,base.candidate_oid);
@@ -526,7 +526,7 @@ mod linux {
             if format=="sha256"{git(&exe,dir,&["update-ref","refs/remotes/origin/main",&base.candidate_oid]);}
             git(&exe,dir,&["remote","add","origin",&format!("file://{}",receiver.display())]);
             let before=seal(dir);let remote_before=seal(&receiver);
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary open")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary open")};
             let Reply::LiveRemotePlan(p)=c.call(4,Action::LiveRemotePrepare(pb::LiveRemotePrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),previously_observed_oid:String::new()}))else{panic!("live preflight")};
             let Reply::LiveRemoteObservation(o)=c.call(5,Action::LiveRemoteRead(pb::LiveRemoteRead{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),challenge:p.challenge,explicitly_consented:true,previously_observed_oid:String::new(),workspace_id:p.workspace_id}))else{panic!("actual advanced tip")};
             let Reply::LiveFetchObservation(f)=c.call(6,Action::LiveFetchPreview(pb::LiveFetchPreview{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),workspace_id:o.workspace_id,challenge:o.fetch_challenge,explicitly_consented:true,reviewed_remote_oid:o.observed_main_oid,reviewed_local_oid:o.local_head_oid}))else{panic!("actual private fetch")};
@@ -541,7 +541,7 @@ mod linux {
             assert!(done.completed&&done.only_tracking_written_by_core&&done.source_config_head_verified&&done.receiver_unchanged&&done.source_head_oid==base.candidate_oid&&done.observed_tracking_oid==advanced);
             assert_eq!(fs::read_to_string(dir.join(".git/refs/remotes/origin/main")).unwrap().trim(),advanced);assert_eq!(seal(dir),before);assert_eq!(seal(&receiver),remote_before);
             assert!(!dir.join(".git/refs/remotes/origin/main.lock").exists());assert!(matches!(c.call(9,Action::OrdinaryTrackingConfirm(q)),Reply::Failure(_)));c.finish();
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("restart")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("restart")};
             let check=pb::OrdinaryTrackingRecheck{tree_id:repo.tree_id,workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:plan.plan_id};
             let Reply::OrdinaryTrackingPublication(v)=c.call(4,Action::OrdinaryTrackingRecheck(check.clone()))else{panic!("recheck")};assert!(v.completed&&v.task_id==done.task_id&&v.source_head_oid==base.candidate_oid);
             git(&exe,dir,&["update-ref","refs/heads/main",&advanced,&base.candidate_oid]);
@@ -634,7 +634,7 @@ mod linux {
             let mut index=Command::new(&exe).current_dir(dir).env_clear().env("HOME",dir).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").args(["index-pack","--stdin","--strict"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();index.stdin.take().unwrap().write_all(&out.stdout).unwrap();assert!(index.wait().unwrap().success());
             git(&exe,dir,&["update-ref","refs/heads/main",&base.candidate_oid]);git(&exe,dir,&["reset","--hard","HEAD"]);git(&exe,dir,&["remote","add","origin",&format!("file://{}",receiver.display())]);git(&exe,dir,&["update-ref","refs/remotes/origin/main",&base.candidate_oid]);
             let before=seal(dir);let remote_before=seal(&receiver);
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary open")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary open")};
             let prepare=|c:&mut Client|{let result=c.call(4,Action::OrdinaryAssociationPrepare(pb::OrdinaryAssociationPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into()}));let Reply::OrdinaryAssociationPlan(p)=result else{panic!("association preflight: {result:?}")};p};
             let read=|p:&pb::OrdinaryAssociationPlan,consent|pb::OrdinaryAssociationRead{tree_id:p.tree_id.clone(),remote_name:p.remote_name.clone(),receipt_id:p.receipt_id.clone(),explicitly_read_local_remote:consent};
             let p=prepare(&mut c);assert!(p.association_absent&&p.profile_verified&&p.receipt_id.len()==32);assert_eq!(p.tracking_oid,base.candidate_oid);assert_eq!(p.local_oid,base.candidate_oid);
@@ -682,7 +682,7 @@ mod linux {
             git(&exe,dir,&["update-ref","refs/remotes/origin/main",&base.candidate_oid]);
             git(&exe,dir,&["config","branch.main.remote","origin"]);git(&exe,dir,&["config","branch.main.merge","refs/heads/main"]);
             fs::write(dir.join("draft.txt"),b"ordinary local un-staged edit\n").unwrap();
-            let mut c=Client::new(&exe);let Reply::Repository(mut repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("open ordinary")};
+            let mut c=Client::new(&exe);let Reply::Repository(mut repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("open ordinary")};
             let prepare=|c:&mut Client,repo:&pb::Repository|{
                 let r=c.call(4,Action::OrdinaryUpstreamPrepare(pb::OrdinaryUpstreamPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into()}));
                 let Reply::OrdinaryUpstreamPlan(p)=r else{panic!("upstream prepare: {r:?}")};p
@@ -749,7 +749,7 @@ mod linux {
             git(&exe,&receiver,&["update-ref","refs/heads/main",&base.candidate_oid]);
             // Genuine local commit ahead, stable matching remote/tracking tip.
             git(&exe,dir,&["add","draft.txt"]);git(&exe,dir,&["-c","user.name=Local","-c","user.email=local@example.invalid","commit","-qm","local edit"]);
-            let Reply::Repository(reopened)=c.call(6,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("reopen ordinary")};repo=reopened;
+            let Reply::Repository(reopened)=c.call(6,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("reopen ordinary")};repo=reopened;
             let p=prepare(&mut c,&repo);let Reply::OrdinaryUpstreamObservation(v)=c.call(7,Action::OrdinaryUpstreamRead(read(&p,vec![])))else{panic!("actual unsynced")};
             assert_eq!(v.state,pb::OrdinaryUpstreamResultState::Unsynced as i32);assert_eq!((v.ahead,v.behind),(1,0));assert_ne!(v.local_head_oid,v.actual_remote_oid);
             git(&exe,dir,&["config","remote.origin.url","https://unverified.invalid/fake"]);
@@ -796,7 +796,7 @@ mod linux {
             let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare(format))else{panic!("receiver plan")};let fixture=Fixture::new(&base);
             assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
             let source=tempfile::tempdir().unwrap();let existing=format=="sha256";let (head,candidate)=import_fixture_source(&exe,source.path(),format,&fixture,&base,existing);
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true}))else{panic!("ordinary open")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary open")};
             let before=seal(source.path(),&[PathBuf::from(".git/refs/remotes/origin/main")]);let remote_before=seal(&fixture.receiver(),&[]);
             let plan=import_plan(&mut c,&repo,&candidate,&base.workspace_id);
             assert_eq!(plan.source_head_oid,head);assert_eq!(plan.candidate_oid,candidate);assert_eq!(plan.fast_forward_verified,existing);
@@ -811,7 +811,7 @@ mod linux {
             assert_eq!(String::from_utf8(git(&exe,source.path(),&["rev-parse","HEAD"])).unwrap().trim(),head);
             assert_eq!(seal(source.path(),&[pack,index,PathBuf::from(".git/refs/remotes/origin/main")]),before);assert_eq!(seal(&fixture.receiver(),&[]),remote_before);
             assert!(matches!(c.call(9,Action::ControlledImportConfirm(q)),Reply::Failure(_)));c.finish();
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true}))else{panic!("restart")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("restart")};
             let Reply::ControlledImportPublication(v)=c.call(4,Action::ControlledImportRecheck(pb::ControlledImportRecheck{tree_id:repo.tree_id,workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:plan.plan_id}))else{panic!("readback")};
             assert!(v.completed&&v.task_id==done.task_id&&v.source_object_closure_verified);c.finish();
         }
@@ -838,7 +838,7 @@ mod linux {
             let local=oid(git(&exe,dir,&["rev-parse","HEAD"]));assert_ne!(local,reviewed);
             git(&exe,dir,&["config","branch.main.remote","origin"]);git(&exe,dir,&["config","branch.main.merge","refs/heads/main"]);
             let source_before=seal(dir,&[]);let receiver_before=seal(&receiver,&[]);
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary source")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary source")};
             let review=|tree:&str,old:&str|Action::RemoteReview(pb::RemoteReviewQuery{tree_id:tree.into(),remote_name:"origin".into(),previously_observed_oid:old.into()});
             let Reply::RemoteReview(initial)=c.call(3,review(&repo.tree_id,""))else{panic!("local remote review")};
             assert!(initial.refs_known&&initial.graph_known&&initial.ahead==1&&initial.behind==0);assert_eq!(initial.observed_upstream_oid,common);assert_eq!(initial.head_oid,local);
@@ -869,7 +869,7 @@ mod linux {
             let old_source_without_tracking=source_before.iter().filter(|(p,_)|!permitted.contains(p)).cloned().collect::<Vec<_>>();
             assert_eq!(seal(dir,&permitted),old_source_without_tracking);assert_eq!(seal(&receiver,&[]),receiver_updated);
             assert_eq!(oid(git(&exe,dir,&["rev-parse","HEAD"])),local);assert_eq!(oid(git(&exe,dir,&["rev-parse","refs/remotes/origin/main"])),updated);assert_eq!(oid(git(&exe,&receiver,&["rev-parse","refs/heads/main"])),updated);
-            c.finish();let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("reopen actual source")};
+            c.finish();let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("reopen actual source")};
             let comparison_before=seal(dir,&[]);
             let Reply::RemoteReview(r)=c.call(4,review(&repo.tree_id,&common))else{panic!("fresh remote review")};assert!(r.snapshot_changed&&r.graph_known&&r.ahead==1&&r.behind==2);assert_eq!(r.merge_base_oid,common);assert_eq!(r.observed_upstream_oid,updated);
             let range=|start:&str,end:&str|Action::RevisionRange(pb::RevisionRangeQuery{tree_id:repo.tree_id.clone(),start:start.into(),end:end.into(),limit:10,..Default::default()});
@@ -889,7 +889,7 @@ mod linux {
         let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare("sha1"))else{panic!("receiver")};let fixture=Fixture::new(&base);
         assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
         let source=tempfile::tempdir().unwrap();let (_,candidate)=import_fixture_source(&exe,source.path(),"sha1",&fixture,&base,false);
-        let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true}))else{panic!("ordinary")};
+        let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary")};
         let plan=import_plan(&mut c,&repo,&candidate,&base.workspace_id);let pack=source.path().join(".git/objects/pack").join(&plan.pack_filename);let index=source.path().join(".git/objects/pack").join(&plan.index_filename);
         let q=import_confirmation(&repo,&plan);c.send(8,Action::ControlledImportConfirm(q.clone()));
         let until=Instant::now()+Duration::from_secs(120);
@@ -898,7 +898,7 @@ mod linux {
         // verification. Kill the actual normal core as soon as pack appears.
         c.lose();assert!(pack.exists());assert!(!index.exists(),"source index linked before observed interruption");assert!(!source.path().join(".git/refs/remotes/origin/main").exists());
         let exact=fs::read(&pack).unwrap();
-        let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true}))else{panic!("restart partial")};
+        let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("restart partial")};
         assert!(matches!(c.call(4,Action::ControlledImportConfirm(q)),Reply::Failure(_)));
         let Reply::ControlledImportPublication(v)=c.call(5,Action::ControlledImportRecheck(pb::ControlledImportRecheck{tree_id:repo.tree_id,workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:plan.plan_id}))else{panic!("partial readback")};
         assert!(v.unknown&&!v.completed&&v.pack_present_verified&&!v.index_present_verified&&!v.source_object_closure_verified);assert_eq!(fs::read(&pack).unwrap(),exact);assert!(!index.exists());assert!(!source.path().join(".git/refs/remotes/origin/main").exists());c.finish();
@@ -909,7 +909,7 @@ mod linux {
         let mut producer=Client::new(&exe);let Reply::OwnedRemotePlan(base)=producer.call(7,prepare("sha1"))else{panic!("receiver")};let fixture=Fixture::new(&base);
         assert!(matches!(producer.call(7,Action::OwnedRemoteConfirm(confirm(&base))),Reply::OwnedRemoteStatus(v) if v.completed));producer.finish();
         let source=tempfile::tempdir().unwrap();let (_,candidate)=import_fixture_source(&exe,source.path(),"sha1",&fixture,&base,false);
-        let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true}))else{panic!("ordinary")};
+        let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:source.path().to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary")};
         let plan=import_plan(&mut c,&repo,&candidate,&base.workspace_id);
         let pack=source.path().join(".git/objects/pack").join(&plan.pack_filename);let index=source.path().join(".git/objects/pack").join(&plan.index_filename);
         let q=import_confirmation(&repo,&plan);let operation_id=c.send(8,Action::ControlledImportConfirm(q));
@@ -957,7 +957,7 @@ mod linux {
             // Local record says expected published; actual native receiver
             // deliberately has the different independently verified commit.
             git(&exe,p,&["update-ref","refs/remotes/origin/main",&tip]);
-            let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(3,Action::Open(pb::Open{directory:p.to_str().unwrap().into(),trusted:true}))else{panic!("open")};
+            let mut c=Client::new(&exe);let Reply::Repository(r)=c.call(3,Action::Open(pb::Open{directory:p.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("open")};
             let before=seal(p);let receiver_before=seal(&fixture.receiver());
             let q=pb::PatchExportQuery{tree_id:r.tree_id.clone(),base_oid:base,tip_oid:tip.clone(),request_summary:true,remote_ref:"refs/remotes/origin/main".into(),..Default::default()};
             let Reply::PatchExport(v)=c.call(4,Action::PatchExport(q.clone()))else{panic!("unconsented local summary")};
@@ -1027,7 +1027,7 @@ mod linux {
             let Reply::OwnedRemoteStatus(recovered)=c.call(10,recheck(&p))else{panic!("restart recovery")};
             assert_eq!((recovered.task_id,recovered.sequence),(done.task_id,done.sequence));assert!(recovered.completed&&recovered.verified_source_unchanged);
             assert!(matches!(c.call(11,Action::OwnedRemoteRecheck(pb::OwnedRemoteRecheck{plan_id:p.plan_id.clone(),workspace_id:"../../user-repo".into()})),Reply::Failure(_)));
-            assert!(matches!(c.call(12,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+            assert!(matches!(c.call(12,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true, terminal_return:None})),Reply::Repository(_)));
             assert!(matches!(c.call(13,prepare(format)),Reply::Failure(_)));
             assert!(matches!(c.call(14,recheck(&p)),Reply::Failure(_)));c.finish();
         }
@@ -1105,7 +1105,7 @@ mod linux {
             fs::write(dir.join("draft.txt"),b"actual ordinary unsent local edit\n").unwrap();
             let work=fs::read(dir.join("draft.txt")).unwrap();let config=fs::read(dir.join(".git/config")).unwrap();
             let exclude_tracking=[PathBuf::from(".git/refs/remotes/origin/main")];let local_before=seal(dir,&exclude_tracking);
-            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary open")};
+            let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary open")};
             let Reply::LiveRemotePlan(p)=c.call(4,Action::LiveRemotePrepare(pb::LiveRemotePrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),previously_observed_oid:matched.observed_oid.clone()}))else{panic!("explicit ordinary live preflight")};
             let Reply::LiveRemoteObservation(o)=c.call(5,Action::LiveRemoteRead(pb::LiveRemoteRead{tree_id:repo.tree_id.clone(),remote_name:"origin".into(),challenge:p.challenge,explicitly_consented:true,previously_observed_oid:matched.observed_oid.clone(),workspace_id:p.workspace_id}))else{panic!("only actual enrolled endpoint observation")};
             assert!(!o.snapshot_changed&&!o.network_used);assert_eq!(o.observed_main_oid,base.candidate_oid);assert_eq!(o.local_head_oid,base.candidate_oid);
@@ -1118,7 +1118,7 @@ mod linux {
             assert!(done.completed&&done.only_tracking_written_by_core&&done.source_config_head_verified&&done.receiver_unchanged);assert_eq!(done.observed_tracking_oid,base.candidate_oid);
             assert_eq!(seal(dir,&exclude_tracking),local_before);assert_eq!(seal(&receiver,&[]),receiver_after);assert_eq!(ref_identity(&receiver.join("refs/heads/main")),ref_after);
             assert!(matches!(c.call(9,Action::OrdinaryTrackingConfirm(tracking_confirm)),Reply::Failure(_)));
-            c.finish();let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary tracking reopen")};
+            c.finish();let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary tracking reopen")};
             let Reply::OrdinaryTrackingPublication(v)=c.call(4,Action::OrdinaryTrackingRecheck(pb::OrdinaryTrackingRecheck{tree_id:repo.tree_id.clone(),workspace_id:base.workspace_id.clone(),remote_name:"origin".into(),plan_id:t.plan_id}))else{panic!("separate actual tracking readback")};assert!(v.completed&&v.task_id==done.task_id);
             let before_association=seal(dir,&[]);
             let association=|c:&mut Client|{let Reply::OrdinaryAssociationPlan(p)=c.call(5,Action::OrdinaryAssociationPrepare(pb::OrdinaryAssociationPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into()}))else{panic!("ordinary selected local association")};assert!(p.association_absent&&p.profile_verified);pb::OrdinaryAssociationRead{tree_id:p.tree_id,remote_name:p.remote_name,receipt_id:p.receipt_id,explicitly_read_local_remote:true}};
@@ -1135,7 +1135,7 @@ mod linux {
             // already verified explicit no-autocrlf profile; this too is
             // generated actor setup, not a product configuration write.
             git(&exe,dir,&["config","core.autocrlf","false"]);
-            let local_final=seal(dir,&[]);let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary configured reopen")};
+            let local_final=seal(dir,&[]);let mut c=Client::new(&exe);let Reply::Repository(repo)=c.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary configured reopen")};
             let upstream=|c:&mut Client|{let Reply::OrdinaryUpstreamPlan(p)=c.call(4,Action::OrdinaryUpstreamPrepare(pb::OrdinaryUpstreamPrepare{tree_id:repo.tree_id.clone(),remote_name:"origin".into()}))else{panic!("actual post-association upstream")};assert_eq!(p.binding,pb::OrdinaryUpstreamBindingState::Ready as i32);assert_eq!(p.local_head_oid,base.candidate_oid);assert_eq!(p.tracking_oid,base.candidate_oid);assert!(p.edit_candidates.iter().any(|x|x.path_key==b"draft.txt"));pb::OrdinaryUpstreamRead{tree_id:p.tree_id,remote_name:p.remote_name,receipt_id:p.receipt_id,explicitly_read_local_remote:true,edit_path_keys:vec![b"draft.txt".to_vec()],explicitly_read_selected_edits:true}};
             let request=upstream(&mut c);let Reply::OrdinaryUpstreamObservation(v)=c.call(5,Action::OrdinaryUpstreamRead(request))else{panic!("actual synced and unsent local bytes")};
             assert_eq!(v.state,U::Synced as i32);assert!(v.native_remote_verified&&v.native_upstream_binding_verified&&v.local_graph_verified&&v.staged_count_known);assert_eq!((v.ahead,v.behind,v.staged_count),(0,0,0));assert_eq!(v.selected_edits[0].raw_evidence,pb::OrdinaryRawEvidence::Different as i32);assert_eq!(seal(dir,&[]),local_final);assert_eq!(seal(&receiver,&[]),receiver_after);assert_eq!(ref_identity(&receiver.join("refs/heads/main")),ref_after);c.finish();
@@ -1146,7 +1146,7 @@ mod linux {
             git(&exe,&receiver,&["update-ref","refs/heads/main",&advanced,&base.candidate_oid]);
             let changed=seal(&receiver,&[]);let mut readback=Client::new(&exe);
             let Reply::OwnedRemoteResultObservation(v)=readback.call(7,Action::OwnedRemoteResultQuery(query.clone()))else{panic!("remote advanced actual query")};assert_eq!(v.state,R::Changed as i32);assert_eq!(v.observed_oid,advanced);assert_eq!(v.task_id,recovered.task_id);assert!(!v.remote_write_performed&&!v.replay_performed);assert_eq!(seal(&receiver,&[]),changed);readback.finish();
-            let mut ordinary=Client::new(&exe);let Reply::Repository(repo2)=ordinary.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true}))else{panic!("ordinary changed reopened")};assert_eq!(repo2.tree_id,repo.tree_id);
+            let mut ordinary=Client::new(&exe);let Reply::Repository(repo2)=ordinary.call(3,Action::Open(pb::Open{directory:dir.to_str().unwrap().into(),trusted:true, terminal_return:None}))else{panic!("ordinary changed reopened")};assert_eq!(repo2.tree_id,repo.tree_id);
             let request=upstream(&mut ordinary);let Reply::OrdinaryUpstreamObservation(v)=ordinary.call(5,Action::OrdinaryUpstreamRead(request))else{panic!("changed ordinary status")};assert_eq!(v.state,U::TargetChanged as i32);assert_eq!(v.actual_remote_oid,advanced);assert_eq!(v.tracking_oid,base.candidate_oid);ordinary.finish();
             // Unsafe receiver metadata is genuinely unverifiable (not
             // simulated timeout); GD226 must report Unknown, never cache Match.
@@ -1198,7 +1198,7 @@ mod linux {
             let Reply::OwnedUpstreamStatus(recovered)=c.call(13,Action::OwnedUpstreamRecheck(query.clone()))else{panic!("restart")};
             assert!(recovered.completed&&recovered.binding_verified);assert_eq!((recovered.task_id,recovered.sequence),(done.task_id,done.sequence));
             assert_eq!(fs::read(gitdir.join("config")).unwrap(),changed);assert_eq!(fixture.tip().as_deref(),Some(p.candidate_oid.as_str()));
-            assert!(matches!(c.call(14,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+            assert!(matches!(c.call(14,Action::Open(pb::Open{directory:source.to_str().unwrap().into(),trusted:true, terminal_return:None})),Reply::Repository(_)));
             assert!(matches!(c.call(15,Action::OwnedUpstreamRecheck(query)),Reply::Failure(_)));c.finish();
         }
     }

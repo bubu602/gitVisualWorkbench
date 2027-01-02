@@ -3033,6 +3033,418 @@ jobs:
           test "$GD080_PROVIDER/$GD080_PARSER/$GD080_RUN/$GD080_BOUND/$GD080_UPLOAD" = success/success/success/true/success
           test "$GD183_PARSER/$GD183_RUN/$GD183_BOUND/$GD183_UPLOAD" = success/success/true/success
           test "$(git --no-replace-objects rev-parse HEAD)" = "$EXPECTED_COMMIT"
+  w88-source-linux:
+    # Independent required future source-only lane. No cross-runner binary
+    # transfer, duplicate old W68 tests, package or change to its ceiling.
+    if: >-
+      github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')
+    runs-on: ubuntu-24.04
+    name: pinned source (W88 Linux)
+    timeout-minutes: 90
+    env:
+      EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      PINNED_QT_FIXTURE_PLATFORM: ubuntu-24.04
+    steps:
+      - name: Detect immutable repository object format
+        id: object_format
+        shell: bash
+        run: |
+          case "$EXPECTED_COMMIT" in
+            *[!0-9a-f]*|'') echo "Invalid event commit ID"; exit 1 ;;
+          esac
+          case "${#EXPECTED_COMMIT}" in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) echo "Unsupported event commit ID length"; exit 1 ;;
+          esac
+          echo "format=$format" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
+        with:
+          # checkout v4 treats a 64-hex SHA as a ref name. Fetch the event
+          # ref history, then verify and detach the exact immutable object.
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact immutable event checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git --no-replace-objects rev-parse --show-object-format)" = "${{ steps.object_format.outputs.format }}"
+          test "$(git --no-replace-objects rev-parse --is-shallow-repository)" = false
+          test -z "$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)"
+          test -z "$(git ls-files --others --ignored --exclude-standard)"
+          tip="$(git --no-replace-objects rev-parse --verify HEAD)"
+          [[ "$tip" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]]
+          test "$(git --no-replace-objects cat-file -t "$EXPECTED_COMMIT")" = commit
+          test "$(git --no-replace-objects rev-parse --verify "$EXPECTED_COMMIT")" = "$EXPECTED_COMMIT"
+          if [[ "$tip" != "$EXPECTED_COMMIT" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/* ]]
+            test "$(git symbolic-ref -q HEAD)" = "$GITHUB_REF"
+            remote_ref="refs/remotes/origin/${GITHUB_REF#refs/heads/}"
+            test "$(git --no-replace-objects rev-parse --verify "$remote_ref")" = "$tip"
+            git --no-replace-objects merge-base --is-ancestor "$EXPECTED_COMMIT" "$tip"
+          fi
+          hooks="$(mktemp -d "$RUNNER_TEMP/gitdock-exact-event-empty-hooks.XXXXXX")"
+          git --no-replace-objects -c "core.hooksPath=$hooks" -c core.fsmonitor=false -c submodule.recurse=false -c maintenance.auto=false -c gc.auto=0 switch --detach "$EXPECTED_COMMIT"
+          if git symbolic-ref -q HEAD >/dev/null; then echo "Expected detached event object"; exit 1; fi
+          test "$(git --no-replace-objects rev-parse --verify HEAD)" = "$EXPECTED_COMMIT"
+          test -z "$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)"
+          test -z "$(git ls-files --others --ignored --exclude-standard)"
+      - name: Preflight ordinary C++ definition signatures (syntactic check only)
+        run: python tools/workspace_signature_audit.py --self-test .
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "1.101.0"
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.8.3'
+          cache: false
+      - name: Linux test build dependencies and actual font fallback
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev ninja-build patchelf libgl1-mesa-dev libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1 fontconfig fonts-noto-cjk
+          fc-match -f '%{lang}\n' 'sans-serif:lang=zh-cn' | grep -E '(^|\|)zh-cn(\||$)'
+      - name: Build isolated pinned native fixture core
+        id: w88_core_pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin="$(sha256sum "$(readlink -f "$(command -v git)")" | cut -d' ' -f1)"
+          [[ "$pin" =~ ^[a-f0-9]{64}$ ]]
+          export GITDOCK_OWNED_GIT_SHA256="$pin"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target"
+          # Build pin applies only to this test binary. No package is built.
+          cargo build --locked --manifest-path core/Cargo.toml --bin gitdock-core --config 'profile.dev.package.sha2.opt-level=3' --config 'profile.dev.package.digest.opt-level=3'
+          # Compile the protocol integration harness before freezing the
+          # core identity. This is not an actual execution/acceptance.
+          cargo test --locked --manifest-path core/Cargo.toml --test protocol --no-run --config 'profile.dev.package.sha2.opt-level=3' --config 'profile.dev.package.digest.opt-level=3'
+          test "$(sha256sum "$(readlink -f "$(command -v git)")" | cut -d' ' -f1)" = "$pin"
+          core="$(readlink -f "$CARGO_TARGET_DIR/debug/gitdock-core")"
+          test -f "$core" && test -x "$core"
+          core_pin="$(sha256sum "$core" | cut -d' ' -f1)"
+          [[ "$core_pin" =~ ^[a-f0-9]{64}$ ]]
+          printf 'git_pin=%s\ncore_pin=%s\n' "$pin" "$core_pin" >> "$GITHUB_OUTPUT"
+      - name: Configure and build the actual Qt test target only
+        id: w88_test_build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=ON -DGITDOCK_ENABLE_PREVIEW_PACKAGING=OFF
+          cmake --build build --target workspace_flow_test --config Release --parallel 2
+          mapfile -d '' candidates < <(find build -type f -name workspace_flow_test -print0)
+          (( ${#candidates[@]} == 1 ))
+          qt="$(readlink -f "${candidates[0]}")"
+          test -f "$qt" && test -x "$qt"
+          qt_pin="$(sha256sum "$qt" | cut -d' ' -f1)"
+          [[ "$qt_pin" =~ ^[a-f0-9]{64}$ ]]
+          printf 'qt_pin=%s\n' "$qt_pin" >> "$GITHUB_OUTPUT"
+      - name: Validate GD004 isolated behavior evidence parsers (synthetic tests only)
+        id: gd004_parser
+        if: ${{ !cancelled() && steps.w88_core_pin.outcome == 'success' && steps.w88_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd004_gate
+      - name: Isolated build-pinned GD004 Linux-only actual selected source branch private squash pending candidate and retired identity behavior rows (separate from ordinary)
+        id: pinned_qt_gd004
+        if: ${{ !cancelled() && steps.w88_core_pin.outcome == 'success' && steps.w88_test_build.outcome == 'success' && steps.gd004_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w88_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w88_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w88_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd004.sh
+      - name: Upload exact pinned GD004 behavior diagnostics (no capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd004.outputs.diagnostics_bound == 'true' }}
+        id: gd004_upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd004-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd004/manifest.json
+            acceptance/pinned-qt-gd004/row-exits.tsv
+            acceptance/pinned-qt-gd004/qt-sha1.log
+            acceptance/pinned-qt-gd004/qt-sha1.log.functions
+            acceptance/pinned-qt-gd004/qt-sha256.log
+            acceptance/pinned-qt-gd004/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD235 isolated behavior evidence parsers (synthetic tests only)
+        id: gd235_parser
+        if: ${{ !cancelled() && steps.w88_core_pin.outcome == 'success' && steps.w88_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd235_gate
+      - name: Isolated build-pinned GD235 actual external fixture HEAD/index drift and selected read-only terminal Return behavior rows (separate from ordinary)
+        id: pinned_qt_gd235
+        if: ${{ !cancelled() && steps.w88_core_pin.outcome == 'success' && steps.w88_test_build.outcome == 'success' && steps.gd235_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w88_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w88_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w88_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd235.sh
+      - name: Upload exact pinned GD235 behavior diagnostics (no actual terminal write, capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd235.outputs.diagnostics_bound == 'true' }}
+        id: gd235_upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd235-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd235/manifest.json
+            acceptance/pinned-qt-gd235/row-exits.tsv
+            acceptance/pinned-qt-gd235/qt-sha1.log
+            acceptance/pinned-qt-gd235/qt-sha1.log.functions
+            acceptance/pinned-qt-gd235/qt-sha256.log
+            acceptance/pinned-qt-gd235/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD011 isolated behavior evidence parsers (synthetic tests only)
+        id: gd011_parser
+        if: ${{ !cancelled() && steps.w88_core_pin.outcome == 'success' && steps.w88_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd011_gate
+      - name: Isolated build-pinned GD011 Linux-only actual read-only missing selected branch preflight and retired UI receipt precursor rows (separate from ordinary)
+        id: pinned_qt_gd011
+        if: ${{ !cancelled() && steps.w88_core_pin.outcome == 'success' && steps.w88_test_build.outcome == 'success' && steps.gd011_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w88_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w88_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w88_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd011.sh
+      - name: Upload exact pinned GD011 preflight-only diagnostics (no clone/cleanup/cancel or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd011.outputs.diagnostics_bound == 'true' }}
+        id: gd011_upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd011-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd011/manifest.json
+            acceptance/pinned-qt-gd011/row-exits.tsv
+            acceptance/pinned-qt-gd011/qt-sha1.log
+            acceptance/pinned-qt-gd011/qt-sha1.log.functions
+            acceptance/pinned-qt-gd011/qt-sha256.log
+            acceptance/pinned-qt-gd011/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Validate GD122 isolated behavior evidence parsers (synthetic tests only)
+        id: gd122_parser
+        if: ${{ !cancelled() && steps.w88_core_pin.outcome == 'success' && steps.w88_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd122_gate
+      - name: Isolated build-pinned GD122 actual selected MIDX native verifier failure and retired receipt behavior rows (separate from ordinary)
+        id: pinned_qt_gd122
+        if: ${{ !cancelled() && steps.w88_core_pin.outcome == 'success' && steps.w88_test_build.outcome == 'success' && steps.gd122_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w88_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w88_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w88_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd122.sh
+      - name: Upload exact pinned GD122 behavior diagnostics (no dependent write, output publication, cleanup, capture or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd122.outputs.diagnostics_bound == 'true' }}
+        id: gd122_upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd122-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd122/manifest.json
+            acceptance/pinned-qt-gd122/row-exits.tsv
+            acceptance/pinned-qt-gd122/qt-sha1.log
+            acceptance/pinned-qt-gd122/qt-sha1.log.functions
+            acceptance/pinned-qt-gd122/qt-sha256.log
+            acceptance/pinned-qt-gd122/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Require every W88 actual pinned evidence group
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GD004_PARSER: ${{ steps.gd004_parser.outcome }}
+          GD004_RUN: ${{ steps.pinned_qt_gd004.outcome }}
+          GD004_BOUND: ${{ steps.pinned_qt_gd004.outputs.diagnostics_bound }}
+          GD004_UPLOAD: ${{ steps.gd004_upload.outcome }}
+          GD235_PARSER: ${{ steps.gd235_parser.outcome }}
+          GD235_RUN: ${{ steps.pinned_qt_gd235.outcome }}
+          GD235_BOUND: ${{ steps.pinned_qt_gd235.outputs.diagnostics_bound }}
+          GD235_UPLOAD: ${{ steps.gd235_upload.outcome }}
+          GD011_PARSER: ${{ steps.gd011_parser.outcome }}
+          GD011_RUN: ${{ steps.pinned_qt_gd011.outcome }}
+          GD011_BOUND: ${{ steps.pinned_qt_gd011.outputs.diagnostics_bound }}
+          GD011_UPLOAD: ${{ steps.gd011_upload.outcome }}
+          GD122_PARSER: ${{ steps.gd122_parser.outcome }}
+          GD122_RUN: ${{ steps.pinned_qt_gd122.outcome }}
+          GD122_BOUND: ${{ steps.pinned_qt_gd122.outputs.diagnostics_bound }}
+          GD122_UPLOAD: ${{ steps.gd122_upload.outcome }}
+        run: |
+          set -euo pipefail
+          test "$GD004_PARSER/$GD004_RUN/$GD004_BOUND/$GD004_UPLOAD" = success/success/true/success
+          test "$GD235_PARSER/$GD235_RUN/$GD235_BOUND/$GD235_UPLOAD" = success/success/true/success
+          test "$GD011_PARSER/$GD011_RUN/$GD011_BOUND/$GD011_UPLOAD" = success/success/true/success
+          test "$GD122_PARSER/$GD122_RUN/$GD122_BOUND/$GD122_UPLOAD" = success/success/true/success
+          test "$(git --no-replace-objects rev-parse HEAD)" = "$EXPECTED_COMMIT"
+  w89-source-linux:
+    # Independent required future source-only lane. No cross-runner binary
+    # transfer, duplicate old W68 tests, package or change to its ceiling.
+    if: >-
+      github.ref == 'refs/heads/ci/v3-native' || github.ref == 'refs/heads/ci/v3-all' ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'v3-all')
+    runs-on: ubuntu-24.04
+    name: pinned source (W89 Linux)
+    timeout-minutes: 90
+    env:
+      EXPECTED_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      PINNED_QT_FIXTURE_PLATFORM: ubuntu-24.04
+    steps:
+      - name: Detect immutable repository object format
+        id: object_format
+        shell: bash
+        run: |
+          case "$EXPECTED_COMMIT" in
+            *[!0-9a-f]*|'') echo "Invalid event commit ID"; exit 1 ;;
+          esac
+          case "${#EXPECTED_COMMIT}" in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) echo "Unsupported event commit ID length"; exit 1 ;;
+          esac
+          echo "format=$format" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.object_format.outputs.format }}
+        with:
+          # checkout v4 treats a 64-hex SHA as a ref name. Fetch the event
+          # ref history, then verify and detach the exact immutable object.
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact immutable event checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git --no-replace-objects rev-parse --show-object-format)" = "${{ steps.object_format.outputs.format }}"
+          test "$(git --no-replace-objects rev-parse --is-shallow-repository)" = false
+          test -z "$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)"
+          test -z "$(git ls-files --others --ignored --exclude-standard)"
+          tip="$(git --no-replace-objects rev-parse --verify HEAD)"
+          [[ "$tip" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]]
+          test "$(git --no-replace-objects cat-file -t "$EXPECTED_COMMIT")" = commit
+          test "$(git --no-replace-objects rev-parse --verify "$EXPECTED_COMMIT")" = "$EXPECTED_COMMIT"
+          if [[ "$tip" != "$EXPECTED_COMMIT" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/* ]]
+            test "$(git symbolic-ref -q HEAD)" = "$GITHUB_REF"
+            remote_ref="refs/remotes/origin/${GITHUB_REF#refs/heads/}"
+            test "$(git --no-replace-objects rev-parse --verify "$remote_ref")" = "$tip"
+            git --no-replace-objects merge-base --is-ancestor "$EXPECTED_COMMIT" "$tip"
+          fi
+          hooks="$(mktemp -d "$RUNNER_TEMP/gitdock-exact-event-empty-hooks.XXXXXX")"
+          git --no-replace-objects -c "core.hooksPath=$hooks" -c core.fsmonitor=false -c submodule.recurse=false -c maintenance.auto=false -c gc.auto=0 switch --detach "$EXPECTED_COMMIT"
+          if git symbolic-ref -q HEAD >/dev/null; then echo "Expected detached event object"; exit 1; fi
+          test "$(git --no-replace-objects rev-parse --verify HEAD)" = "$EXPECTED_COMMIT"
+          test -z "$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)"
+          test -z "$(git ls-files --others --ignored --exclude-standard)"
+      - name: Preflight ordinary C++ definition signatures (syntactic check only)
+        run: python tools/workspace_signature_audit.py --self-test .
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "1.101.0"
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.8.3'
+          cache: false
+      - name: Linux test build dependencies and actual font fallback
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev ninja-build patchelf libgl1-mesa-dev libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1 fontconfig fonts-noto-cjk
+          fc-match -f '%{lang}\n' 'sans-serif:lang=zh-cn' | grep -E '(^|\|)zh-cn(\||$)'
+      - name: Build isolated pinned native fixture core
+        id: w89_core_pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin="$(sha256sum "$(readlink -f "$(command -v git)")" | cut -d' ' -f1)"
+          [[ "$pin" =~ ^[a-f0-9]{64}$ ]]
+          export GITDOCK_OWNED_GIT_SHA256="$pin"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/gitdock-owned-runtime-target"
+          # Build pin applies only to this test binary. No package is built.
+          cargo build --locked --manifest-path core/Cargo.toml --bin gitdock-core --config 'profile.dev.package.sha2.opt-level=3' --config 'profile.dev.package.digest.opt-level=3'
+          # Compile the protocol integration harness before freezing the
+          # core identity. This is not an actual execution/acceptance.
+          cargo test --locked --manifest-path core/Cargo.toml --test protocol --no-run --config 'profile.dev.package.sha2.opt-level=3' --config 'profile.dev.package.digest.opt-level=3'
+          test "$(sha256sum "$(readlink -f "$(command -v git)")" | cut -d' ' -f1)" = "$pin"
+          core="$(readlink -f "$CARGO_TARGET_DIR/debug/gitdock-core")"
+          test -f "$core" && test -x "$core"
+          core_pin="$(sha256sum "$core" | cut -d' ' -f1)"
+          [[ "$core_pin" =~ ^[a-f0-9]{64}$ ]]
+          printf 'git_pin=%s\ncore_pin=%s\n' "$pin" "$core_pin" >> "$GITHUB_OUTPUT"
+      - name: Configure and build the actual Qt test target only
+        id: w89_test_build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DGITDOCK_ENABLE_ACCEPTANCE_SMOKE=ON -DGITDOCK_ENABLE_PREVIEW_PACKAGING=OFF
+          cmake --build build --target workspace_flow_test --config Release --parallel 2
+          mapfile -d '' candidates < <(find build -type f -name workspace_flow_test -print0)
+          (( ${#candidates[@]} == 1 ))
+          qt="$(readlink -f "${candidates[0]}")"
+          test -f "$qt" && test -x "$qt"
+          qt_pin="$(sha256sum "$qt" | cut -d' ' -f1)"
+          [[ "$qt_pin" =~ ^[a-f0-9]{64}$ ]]
+          printf 'qt_pin=%s\n' "$qt_pin" >> "$GITHUB_OUTPUT"
+      - name: Validate GD037 isolated behavior evidence parsers (synthetic tests only)
+        id: gd037_parser
+        if: ${{ !cancelled() && steps.w89_core_pin.outcome == 'success' && steps.w89_test_build.outcome == 'success' }}
+        run: |
+          cmake --version
+          PYTHONPATH=tests python -m unittest test_pinned_qt_gd037_gate
+      - name: Isolated build-pinned GD037 Linux-only actual generated-owned navigation durable progress and retained-view precursor rows (separate from ordinary)
+        id: pinned_qt_gd037
+        if: ${{ !cancelled() && steps.w89_core_pin.outcome == 'success' && steps.w89_test_build.outcome == 'success' && steps.gd037_parser.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          EXPECTED_BUILD_GIT_PIN: ${{ steps.w89_core_pin.outputs.git_pin }}
+          EXPECTED_BUILD_CORE_PIN: ${{ steps.w89_core_pin.outputs.core_pin }}
+          EXPECTED_BUILD_QT_PIN: ${{ steps.w89_test_build.outputs.qt_pin }}
+        run: bash tools/pinned_qt_gd037.sh
+      - name: Upload exact pinned GD037 generated-owned navigation diagnostics (no actual child-live UI, crash recovery or installed acceptance)
+        if: ${{ always() && steps.pinned_qt_gd037.outputs.diagnostics_bound == 'true' }}
+        id: gd037_upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GitDock-pinned-qt-gd037-source-ubuntu-24.04-${{ github.run_attempt }}
+          path: |
+            acceptance/pinned-qt-gd037/manifest.json
+            acceptance/pinned-qt-gd037/row-exits.tsv
+            acceptance/pinned-qt-gd037/qt-sha1.log
+            acceptance/pinned-qt-gd037/qt-sha1.log.functions
+            acceptance/pinned-qt-gd037/qt-sha256.log
+            acceptance/pinned-qt-gd037/qt-sha256.log.functions
+          if-no-files-found: error
+          retention-days: 30
+      - name: Require every W89 actual pinned evidence group
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GD037_PARSER: ${{ steps.gd037_parser.outcome }}
+          GD037_RUN: ${{ steps.pinned_qt_gd037.outcome }}
+          GD037_BOUND: ${{ steps.pinned_qt_gd037.outputs.diagnostics_bound }}
+          GD037_UPLOAD: ${{ steps.gd037_upload.outcome }}
+        run: |
+          set -euo pipefail
+          test "$GD037_PARSER/$GD037_RUN/$GD037_BOUND/$GD037_UPLOAD" = success/success/true/success
+          test "$(git --no-replace-objects rev-parse HEAD)" = "$EXPECTED_COMMIT"
   gd013-source-linux:
     # Separate bounded actual GD013 source-only lane: no existing job, pin,
     # step, ceiling or package gate changes. GD013-B native legacy proof is

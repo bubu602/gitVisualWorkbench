@@ -179,8 +179,91 @@ void TaskAudit::persist(const Record &r){
     }
     s.endGroup();s.sync();storageError_=s.status()!=QSettings::NoError;
 }
+namespace {
+using NavSelector=gitdock::v1::OwnedNavProgressQuery;
+const auto NavGroup=QStringLiteral("ownedNavProgressV1/records");
+NavSelector navCanonical(const NavSelector &q){NavSelector v;v.set_workspace_id(q.workspace_id());v.set_operation(q.operation());v.set_plan_id(q.plan_id());v.set_receipt_digest(q.receipt_digest());v.set_task_id(q.task_id());return v;}
+bool navSelectorShape(const NavSelector &q){
+    return validBornVault(q.workspace_id())&&(q.operation()==3||q.operation()==4)&&q.plan_id().size()==32&&q.receipt_digest().size()==32&&q.task_id()>=0&&q.SerializeAsString()==navCanonical(q).SerializeAsString();
+}
+bool navSame(const NavSelector &a,const NavSelector &b){
+    return a.workspace_id()==b.workspace_id()&&a.operation()==b.operation()&&a.plan_id()==b.plan_id()&&a.receipt_digest()==b.receipt_digest()&&
+        (!a.task_id()||!b.task_id()||a.task_id()==b.task_id());
+}
+QString navKey(const NavSelector &q){
+    auto stable=navCanonical(q);stable.set_task_id(0);return QString::fromLatin1(QCryptographicHash::hash(QByteArray::fromStdString(stable.SerializeAsString()),QCryptographicHash::Sha256).toHex());
+}
+bool navState(int n){return n>=gitdock::v1::FIRST_COMMIT_TASK_STATE_QUEUED&&n<=gitdock::v1::FIRST_COMMIT_TASK_STATE_ABANDONED;}
+bool navReadbackShape(const NavSelector &q,const gitdock::v1::OwnedNavStatus &v){
+    using namespace gitdock::v1;
+    return navSelectorShape(q)&&v.workspace_id()==q.workspace_id()&&v.operation()==q.operation()&&v.plan_id()==q.plan_id()&&v.task_id()>0&&
+        (!q.task_id()||q.task_id()==v.task_id())&&v.sequence()>0&&navState(v.state())&&
+        (v.state()==FIRST_COMMIT_TASK_STATE_COMPLETED?
+         validBornOid(v.verified_target_oid())&&(v.operation()==3?!v.detached()&&v.verified_head_ref().rfind("refs/heads/",0)==0:v.detached()&&v.verified_head_ref().empty()):
+         v.verified_target_oid().empty()&&v.verified_head_ref().empty()&&!v.detached());
+}
+}
+QVector<TaskAudit::OwnedNavRecord> TaskAudit::ownedNavRecords()const{
+    QVector<OwnedNavRecord> result=ownedNavCurrent_;QSettings s;s.beginGroup(NavGroup);
+    const auto keys=s.childKeys();
+    if(keys.size()>16)return result; // do not infer partial saved inventory
+    for(const auto &key:keys){
+        const auto m=s.value(key).toMap();OwnedNavRecord r;
+        const auto raw=m.value("selector").toByteArray();
+        if(raw.isEmpty()||raw.size()>256||!r.selector.ParseFromArray(raw.constData(),int(raw.size()))||
+           !navSelectorShape(r.selector)||navKey(r.selector)!=key)continue;
+        r.retain=true;r.sequence=m.value("sequence").toLongLong();r.recorded=m.value("recorded").toInt();r.observed=gitdock::v1::FIRST_COMMIT_TASK_STATE_UNKNOWN;
+        r.phase=m.value("phase").toUInt();
+        if(r.phase>3||(r.selector.task_id()?(r.sequence<=0||!navState(r.recorded)):(r.sequence||r.phase||r.recorded)))continue;
+        if(std::none_of(result.begin(),result.end(),[&](const auto &v){return navKey(v.selector)==key;}))result.push_back(r);
+    }
+    return result;
+}
+bool TaskAudit::retainOwnedNav(const OwnedNavRecord &r){
+    if(!navSelectorShape(r.selector)||r.phase>3||(r.selector.task_id()?(r.sequence<=0||!navState(r.recorded)):(r.sequence||r.phase||r.recorded)))return false;
+    if(!r.retain)return true;
+    QSettings s;s.beginGroup(NavGroup);const auto key=navKey(r.selector);
+    if(!s.contains(key)&&s.childKeys().size()>=16)return false;
+    QVariantMap m;m["selector"]=QByteArray::fromStdString(r.selector.SerializeAsString());m["sequence"]=r.sequence;m["recorded"]=r.recorded;m["phase"]=r.phase;
+    s.setValue(key,m);s.endGroup();s.sync();return s.status()==QSettings::NoError;
+}
+TaskAudit::OwnedNavRecord *TaskAudit::findOwnedNav(const NavSelector &q){
+    if(!navSelectorShape(q))return nullptr;
+    for(auto &r:ownedNavCurrent_)if(navSame(r.selector,q))return &r;
+    if(ownedNavCurrent_.size()>=64)return nullptr;
+    for(const auto &r:ownedNavRecords())if(navSame(r.selector,q)){ownedNavCurrent_.push_back(r);return &ownedNavCurrent_.last();}
+    return nullptr;
+}
+bool TaskAudit::ownedNavSubmitted(const NavSelector &q,bool retain){
+    if(!navSelectorShape(q)||q.task_id()||findOwnedNav(q)||ownedNavCurrent_.size()>=64)return false;
+    OwnedNavRecord r;r.selector=q;r.retain=retain;r.observed=gitdock::v1::FIRST_COMMIT_TASK_STATE_UNKNOWN;
+    if(!retainOwnedNav(r))return false;ownedNavCurrent_.push_back(r);return true;
+}
+bool TaskAudit::ownedNavTerminal(const NavSelector &q,const gitdock::v1::OwnedNavStatus &v){
+    auto *r=findOwnedNav(q);if(!r||!navReadbackShape(r->selector,v)||r->sequence>v.sequence()||
+        (r->recorded&&r->sequence==v.sequence()&&r->recorded!=v.state()))return false;
+    r->selector.set_task_id(v.task_id());r->sequence=v.sequence();r->recorded=v.state();r->observed=v.state();return retainOwnedNav(*r);
+}
+bool TaskAudit::ownedNavObserved(const NavSelector &q,const gitdock::v1::OwnedNavProgress &v){
+    using namespace gitdock::v1;
+    auto *r=findOwnedNav(q);
+    if(!r||v.workspace_id()!=q.workspace_id()||v.operation()!=q.operation()||v.plan_id()!=q.plan_id()||v.receipt_digest()!=q.receipt_digest()||
+       v.task_id()<=0||(r->selector.task_id()&&r->selector.task_id()!=v.task_id())||v.sequence()<=0||r->sequence>v.sequence()||
+       !navState(v.recorded_state())||!navState(v.observed_state())||v.durable_phase()>3||v.native_currently_live()||v.execution_authorized()||
+       (r->recorded&&r->sequence==v.sequence()&&r->recorded!=v.recorded_state()))return false;
+    if(v.has_verified_readback()){
+        if(v.active_observer()||v.durable_phase()!=3||v.recorded_state()!=FIRST_COMMIT_TASK_STATE_COMPLETED||
+           v.observed_state()!=FIRST_COMMIT_TASK_STATE_COMPLETED||!navReadbackShape(r->selector,v.verified_readback())||
+           v.verified_readback().task_id()!=v.task_id()||v.verified_readback().sequence()!=v.sequence()||v.verified_readback().state()!=FIRST_COMMIT_TASK_STATE_COMPLETED)return false;
+    }else if(v.readback_fresh()||v.observed_state()==FIRST_COMMIT_TASK_STATE_COMPLETED||
+        (v.active_observer()?(v.observed_state()!=v.recorded_state()||(v.recorded_state()!=FIRST_COMMIT_TASK_STATE_RUNNING&&v.recorded_state()!=FIRST_COMMIT_TASK_STATE_CANCEL_REQUESTED)||v.durable_phase()<1||v.durable_phase()>2):v.observed_state()!=FIRST_COMMIT_TASK_STATE_UNKNOWN))return false;
+    r->selector.set_task_id(v.task_id());r->sequence=v.sequence();r->recorded=v.recorded_state();r->observed=v.observed_state();
+    // Historical maximum remains known; a failed current observation is not a new execution.
+    r->phase=std::max(r->phase,v.durable_phase());return retainOwnedNav(*r);
+}
 void TaskAudit::startSession(){endSession();}
 void TaskAudit::endSession(){
+    for(auto &r:ownedNavCurrent_)r.observed=gitdock::v1::FIRST_COMMIT_TASK_STATE_UNKNOWN;
     for(auto &r:current_)if(r.state==Submitted||r.state==CancelRequested){r.state=Unknown;r.finished=0;persist(r);}
     pending_.clear();ownedDiagnostics_.clear();fetchSelectionDigest_.clear();verifiedFetchObservations_.clear();authSelectionDigest_.clear();authObservations_.clear();sameTipQueryDigest_.clear();conflictQueryDigest_.clear();auditedUnbornPhase_.clear();repository_.clear();tree_.clear();treeId_.clear();openRequest_=0;openGeneration_=0;relatedOpen_=false;
 }
@@ -270,6 +353,7 @@ void TaskAudit::submitted(const gitdock::v1::Request &q){
         case R::kCommitSshVerify:{const auto &v=q.commit_ssh_verify();const auto key=selectedSshKeyDigest(v.selected_public_key());
             if(v.explicitly_selected_public_key()&&validBornOid(v.oid())&&key)sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.oid()+*key));break;}
         case R::kPatchInput:{const auto &v=q.patch_input();if(v.mode()==gitdock::v1::PATCH_MAIL_PARSE){const auto raw=QCryptographicHash::hash(QByteArray::fromStdString(v.input()),QCryptographicHash::Sha256).toHex().toStdString();sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+raw));}break;}
+        case R::kMaintenanceTask:sameTipQueryDigest_.insert(q.request_id(),scope(q.maintenance_task().SerializeAsString()));break;
         case R::kMaintenanceIntegrity:sameTipQueryDigest_.insert(q.request_id(),scope(q.maintenance_integrity().SerializeAsString()));break;
         case R::kMaintenancePack:{const auto &v=q.maintenance_pack();if(validBornOid(v.pack_id()))sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.pack_id()));break;}
         case R::kMaintenanceIndex:{const auto &v=q.maintenance_index();if(validBornOid(v.pack_id()))sameTipQueryDigest_.insert(q.request_id(),scope(v.tree_id()+v.pack_id()));break;}
@@ -532,10 +616,18 @@ void TaskAudit::responded(const gitdock::v1::Response &wire){
             if(q.has_maintenance_redundant()){const auto &v=q.maintenance_redundant();if(sameTree(v.tree_id())&&v.capability_checked()&&!v.history_collected()&&!v.git_version().empty())r->state=Completed;}break;
         case R::kMaintenanceTask:
             if(q.has_maintenance_task()){
-                const auto &v=q.maintenance_task();
-                if(sameTree(v.tree_id())){
-                    if(v.busy()&&!v.captured()&&!v.task_completed()&&!v.readback_verified()){r->state=Failed;r->error=gitdock::v1::BUSY;}
-                    else if(!v.busy()&&v.captured()&&v.task_completed()&&v.readback_verified())r->state=Completed;
+                using namespace gitdock::v1;
+                const auto &v=q.maintenance_task();MaintenanceTaskQuery selected;selected.set_tree_id(v.tree_id());selected.set_kind(v.kind());
+                if(sameTree(v.tree_id())&&!sameTipDigest.isEmpty()&&scope(selected.SerializeAsString())==sameTipDigest&&!v.dependent_write_authorized()){
+                    if(v.kind()==MAINTENANCE_TASK_KIND_GRAPH_SIMULATION){
+                        if(v.busy()&&!v.captured()&&!v.task_completed()&&!v.readback_verified()){r->state=Failed;r->error=BUSY;}
+                        else if(!v.busy()&&v.captured()&&v.task_completed()&&v.readback_verified())r->state=Completed;
+                    }else if(v.kind()==MAINTENANCE_TASK_KIND_MIDX_VERIFY&&v.generated_layers()==0){
+                        const bool attempted=!v.busy()&&v.captured()&&v.task_completed()&&v.native_verify_attempted()&&v.native_verify_exit_code_known()&&v.private_verifier_inputs_unchanged()&&v.source_unchanged();
+                        if(v.busy()&&!v.captured()&&!v.task_completed()&&!v.readback_verified()&&!v.native_verify_attempted()&&!v.native_verify_exit_code_known()&&v.native_verify_exit_code()==0&&!v.private_verifier_inputs_unchanged()&&!v.source_unchanged()&&v.verification_state()==MAINTENANCE_VERIFIER_STATE_UNKNOWN){r->state=Failed;r->error=BUSY;}
+                        else if(attempted&&v.native_verify_exit_code()==0&&v.readback_verified()&&v.verification_state()==MAINTENANCE_VERIFIER_STATE_PASSED)r->state=Completed;
+                        else if(attempted&&v.native_verify_exit_code()!=0&&!v.readback_verified()&&v.verification_state()==MAINTENANCE_VERIFIER_STATE_NATIVE_REJECTED){r->state=Failed;r->error=GIT_FAILED;}
+                    }
                 }
             }break;
         case R::kMaintenanceGcPlan:

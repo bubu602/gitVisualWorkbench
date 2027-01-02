@@ -1382,3 +1382,30 @@ fn maintenance_pack_refs_actual_incomplete_output_not_publishable_both_formats()
         assert_eq!(fresh.rows,good.rows);assert_eq!(fresh.direct_count,good.direct_count);assert_unchanged(&after,dir);c.close_cleanly();
     }
 }
+
+
+#[test]
+fn maintenance_task_midx_actual_checksum_rejection_both_formats(){
+    use gitdock_core::pb::{MaintenanceTaskQuery,MaintenanceTaskKind as K,MaintenanceVerifierState as S};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let dir=d.path();git(dir,&["commit","--allow-empty","-qm","maintenance baseline"]);let prior=oid(dir);git(dir,&["commit","--allow-empty","-qm","selected maintenance tip"]);let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(dir,true)else{panic!("open")};
+        let q=||Action::MaintenanceTask(MaintenanceTaskQuery{tree_id:repo.tree_id.clone(),kind:K::MidxVerify as i32});
+        let initial=snapshot(dir);let Reply::MaintenanceTask(v)=c.call(q())else{panic!("missing midx")};
+        assert_eq!(v.verification_state,S::NotRun as i32);assert!(v.captured&&v.source_unchanged&&!v.native_verify_attempted&&!v.native_verify_exit_code_known&&!v.private_verifier_inputs_unchanged&&!v.dependent_write_authorized);assert_eq!(initial,snapshot(dir));
+        git(dir,&["repack","-a"]);git(dir,&["multi-pack-index","write"]);git(dir,&["multi-pack-index","verify","--no-progress"]);
+        let before=snapshot(dir);let Reply::MaintenanceTask(v)=c.call(q())else{panic!("valid midx")};
+        assert_eq!(v.verification_state,S::Passed as i32);assert!(v.captured&&v.task_completed&&v.readback_verified&&v.native_verify_attempted&&v.native_verify_exit_code_known&&v.private_verifier_inputs_unchanged&&v.source_unchanged&&!v.dependent_write_authorized);assert_eq!(v.native_verify_exit_code,0);assert_eq!(before,snapshot(dir));
+        // Independent protocol negative: the Qt fixture separately corrupts
+        // a true OOFF entry while recomputing the correct native-format hash.
+        let midx=dir.join(".git/objects/pack/multi-pack-index");let original=std::fs::read(&midx).unwrap();let mut raw=original.clone();*raw.last_mut().unwrap()^=1;
+        let mut perms=std::fs::metadata(&midx).unwrap().permissions();#[cfg(unix)]{use std::os::unix::fs::PermissionsExt;perms.set_mode(0o600);}
+        #[cfg(windows)]perms.set_readonly(false);
+        std::fs::set_permissions(&midx,perms).unwrap();std::fs::write(&midx,&raw).unwrap();
+        let corrupt=snapshot(dir);let Reply::MaintenanceTask(v)=c.call(q())else{panic!("native rejection")};
+        assert_eq!(v.verification_state,S::NativeRejected as i32);assert!(v.captured&&v.task_completed&&!v.readback_verified&&v.native_verify_attempted&&v.native_verify_exit_code_known&&v.native_verify_exit_code!=0&&v.private_verifier_inputs_unchanged&&v.source_unchanged&&!v.dependent_write_authorized);assert_eq!(corrupt,snapshot(dir));assert_eq!(std::fs::read(&midx).unwrap(),raw);
+        // An explicit external fixture actor changes the selected HEAD only
+        // after restoring the valid MIDX. The retained old context must refuse.
+        std::fs::write(&midx,original).unwrap();git(dir,&["update-ref","refs/heads/main",&prior]);let changed=snapshot(dir);
+        let Reply::Failure(e)=c.call(q())else{panic!("old selected HEAD must be refused")};assert_eq!(e.code,gitdock_core::pb::ErrorCode::StaleContext as i32);assert_eq!(changed,snapshot(dir));
+    }
+}

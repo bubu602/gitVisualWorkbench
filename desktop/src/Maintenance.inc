@@ -641,19 +641,72 @@ void MainWindow::showMaintenanceExpiry(const gitdock::v1::MaintenanceExpiryPrevi
 }
 
 // GD-122: real private task simulation and typed stage readback only.
-void MainWindow::queryMaintenanceTask(gitdock::v1::MaintenanceTaskKind kind){
-    if(!hasRepo_||active_||kind==gitdock::v1::MAINTENANCE_TASK_KIND_UNSPECIFIED)return;
-    leavePreview();pages_->setCurrentWidget(historyPage_);gitdock::v1::Request q;auto *v=q.mutable_maintenance_task();v->set_tree_id(repo_.tree_id());v->set_kind(kind);queue({Kind::MaintenanceTask,std::move(q)});
+QByteArray MainWindow::midxTaskPhysical() const{
+    if(!hasRepo_)return {};
+    QByteArray result;
+    for(const auto &value:{repo_.root(),repo_.git_dir(),repo_.common_dir()}){
+#if defined(Q_OS_WIN)
+        const auto path=mergeDirectionLocalPath(qs(value),true);
+#else
+        const auto path=mergeDirectionLocalPath(qs(value),false);
+#endif
+        if(!path)return {};
+        const auto observed=PatchSelectedInput::readDirectory(*path);if(!observed||observed->canonical!=*path||observed->identity.isEmpty())return {};
+        result+=QByteArray::number(observed->identity.size())+":"+observed->identity;
+    }return result;
 }
-void MainWindow::showMaintenanceTask(const gitdock::v1::MaintenanceTaskSimulation &task){
+void MainWindow::queryMaintenanceTask(gitdock::v1::MaintenanceTaskKind kind){
+    using namespace gitdock::v1;
+    if(!hasRepo_||active_||kind==MAINTENANCE_TASK_KIND_UNSPECIFIED)return;
+    leavePreview();pages_->setCurrentWidget(historyPage_);Request q;auto *v=q.mutable_maintenance_task();v->set_tree_id(repo_.tree_id());v->set_kind(kind);
+    Job job{Kind::MaintenanceTask,std::move(q)};
+    if(kind==MAINTENANCE_TASK_KIND_MIDX_VERIFY){
+        if(pending_||!handshaken_||!core_.ready())return;
+        MidxTaskScope scope;scope.navigation=midxTaskNavigation_;scope.repository=repo_.repo_id();scope.tree=repo_.tree_id();scope.head=repo_.head_oid();scope.root=repo_.root();scope.git=repo_.git_dir();scope.common=repo_.common_dir();scope.format=repo_.object_format();scope.physical=midxTaskPhysical();
+        if(scope.physical.isEmpty()){setStatus(tr("无法核验当前多包索引仓库身份；未执行。"));return;}job.midxTaskScope=scope;
+    }queue(std::move(job));
+}
+bool MainWindow::midxTaskViewOwns(const Job &job) const{
+    const auto &s=job.midxTaskScope;return job.kind==Kind::MaintenanceTask&&s&&job.request.has_maintenance_task()&&job.request.maintenance_task().kind()==gitdock::v1::MAINTENANCE_TASK_KIND_MIDX_VERIFY&&
+        hasRepo_&&!pending_&&handshaken_&&core_.ready()&&pages_->currentWidget()==historyPage_&&s->navigation==midxTaskNavigation_&&s->repository==repo_.repo_id()&&s->tree==repo_.tree_id()&&s->head==repo_.head_oid()&&s->root==repo_.root()&&s->git==repo_.git_dir()&&s->common==repo_.common_dir()&&s->format==repo_.object_format()&&job.request.maintenance_task().tree_id()==s->tree&&!s->physical.isEmpty()&&midxTaskPhysical()==s->physical;
+}
+bool MainWindow::midxTaskStatusOwns(const Job &job) const{
+    return job.midxTaskScope&&job.midxTaskScope->statusEpoch==midxTaskStatusEpoch_&&(status_->text()==tr("正在只读核验所选多包索引…")||status_->text()==tr("取消已请求，等待核心确认…")||status_->text()==tr("核心已受理取消；等待查询进程退出…"));
+}
+bool MainWindow::midxTaskCancelAckMayUpdateStatus(const gitdock::v1::Response &r) const{
+    return active_&&active_->midxTaskScope&&cancelSent_&&r.has_cancel()&&r.cancel().accepted()&&r.cancel().target_request_id()==active_->request.request_id()&&
+        r.request_id()==id_&&r.generation()==generation_&&r.request_id()==active_->midxTaskScope->cancelId&&r.generation()==active_->midxTaskScope->cancelGeneration&&r.generation()==active_->request.generation()+1&&midxTaskViewOwns(*active_)&&midxTaskStatusOwns(*active_)&&status_->text()==tr("取消已请求，等待核心确认…");
+}
+void MainWindow::completeMidxTask(const Job &job,const gitdock::v1::Response &r,bool current){
+    using namespace gitdock::v1;
+    const bool bound=r.request_id()==job.request.request_id()&&r.generation()==job.request.generation();
+    if(!current||!bound||!midxTaskViewOwns(job)||!midxTaskStatusOwns(job)){
+        if(bound&&!pending_&&midxTaskStatusOwns(job))setStatus(tr("原多包索引验证已结束；未应用旧结果。"));return;
+    }
+    if(r.has_failure()){setStatus(tr("多包索引验证未取得完整结果；不进入后续写入或清理。"));return;}
+    if(!r.has_maintenance_task()){offline(tr("多包索引验证回应不一致。"));return;}
+    const auto &v=r.maintenance_task();const auto &q=job.request.maintenance_task();
+    const bool base=v.tree_id()==q.tree_id()&&v.kind()==q.kind()&&!v.dependent_write_authorized()&&v.generated_layers()==0;
+    const bool busy=v.busy()&&!v.captured()&&!v.task_completed()&&!v.readback_verified()&&!v.native_verify_attempted()&&!v.native_verify_exit_code_known()&&v.native_verify_exit_code()==0&&!v.private_verifier_inputs_unchanged()&&!v.source_unchanged()&&v.verification_state()==MAINTENANCE_VERIFIER_STATE_UNKNOWN;
+    const bool missing=!v.busy()&&v.captured()&&!v.task_completed()&&!v.readback_verified()&&!v.native_verify_attempted()&&!v.native_verify_exit_code_known()&&v.native_verify_exit_code()==0&&!v.private_verifier_inputs_unchanged()&&v.source_unchanged()&&v.verification_state()==MAINTENANCE_VERIFIER_STATE_NOT_RUN;
+    const bool attempted=!v.busy()&&v.captured()&&v.task_completed()&&v.native_verify_attempted()&&v.private_verifier_inputs_unchanged()&&v.source_unchanged();
+    const bool passed=attempted&&v.native_verify_exit_code_known()&&v.native_verify_exit_code()==0&&v.readback_verified()&&v.verification_state()==MAINTENANCE_VERIFIER_STATE_PASSED;
+    const bool rejected=attempted&&v.native_verify_exit_code_known()&&v.native_verify_exit_code()!=0&&!v.readback_verified()&&v.verification_state()==MAINTENANCE_VERIFIER_STATE_NATIVE_REJECTED;
+    const bool unknown=attempted&&!v.native_verify_exit_code_known()&&v.native_verify_exit_code()==0&&!v.readback_verified()&&v.verification_state()==MAINTENANCE_VERIFIER_STATE_UNKNOWN;
+    if(!base||!(busy||missing||passed||rejected||unknown)){offline(tr("多包索引验证证据不一致；没有后续授权。"));return;}
+    setStatus(rejected?tr("多包索引实际原生验证未通过；没有后续写入或清理授权。"):qs(v.result()));
+    showMaintenanceTask(v,&job);
+}
+void MainWindow::showMaintenanceTask(const gitdock::v1::MaintenanceTaskSimulation &task,const Job *origin){
+    using namespace gitdock::v1;const auto modalGeneration=generation_,modalNavigation=midxTaskNavigation_;const auto modalPhysical=midxTaskPhysical();
     QDialog dialog(this);dialog.setWindowTitle(tr("仓库维护（独立副本模拟）"));dialog.resize(920,490);
     auto *outer=new QVBoxLayout(&dialog);outer->addWidget(label(tr("维护与诊断 / GD-122"),"section"));
     auto *body=new QHBoxLayout;outer->addLayout(body);auto *left=new QWidget;body->addWidget(left,2);auto *l=column(left);
     l->addWidget(label(tr("执行模式：手动选择模拟任务")));auto *kind=new QComboBox;
     kind->addItem(tr("提交图更新（独立副本模拟）"),int(gitdock::v1::MAINTENANCE_TASK_KIND_GRAPH_SIMULATION));
     kind->addItem(tr("现有多包索引校验"),int(gitdock::v1::MAINTENANCE_TASK_KIND_MIDX_VERIFY));
-    kind->setCurrentIndex(kind->findData(int(task.kind())));l->addWidget(kind);
-    auto *schedule=new QCheckBox(tr("自动安排后续任务（不可用）"));schedule->setEnabled(false);l->addWidget(schedule);
+    kind->setObjectName("maintenanceTaskKind");kind->setCurrentIndex(kind->findData(int(task.kind())));l->addWidget(kind);
+    auto *schedule=new QCheckBox(tr("自动安排后续任务（不可用）"));schedule->setObjectName("maintenanceTaskSchedule");schedule->setEnabled(false);l->addWidget(schedule);
     l->addWidget(label(tr("仅独立副本中的实际 Git 模拟或只读校验。本次结果不登记源仓库任务，不建立调度或执行授权。")));l->addStretch();
     auto *right=new QWidget;body->addWidget(right,3);auto *r=column(right);
     r->addWidget(label(tr("维护任务阶段（本次观测）"),"section"));
@@ -661,13 +714,19 @@ void MainWindow::showMaintenanceTask(const gitdock::v1::MaintenanceTaskSimulatio
     rows->setEditTriggers(QAbstractItemView::NoEditTriggers);rows->setHorizontalHeaderLabels({tr("步骤"),tr("范围"),tr("状态")});rows->horizontalHeader()->setStretchLastSection(true);
     const QStringList steps={tr("捕获"),tr("模拟任务"),tr("验证读回")};
     const QStringList scopes={tr("直接对象及引用"),task.kind()==gitdock::v1::MAINTENANCE_TASK_KIND_GRAPH_SIMULATION?tr("私有提交图"):tr("现有多包索引"),tr("独立副本")};
-    const QStringList states={task.busy()?tr("活动锁：暂停"):task.captured()?tr("完成"):tr("未完成"),task.task_completed()?tr("完成"):tr("未完成/未建立"),task.readback_verified()?tr("通过"):tr("未通过/未运行")};
+    const auto verifier=task.verification_state();
+    const QString verifyState=task.kind()==MAINTENANCE_TASK_KIND_MIDX_VERIFY?(verifier==MAINTENANCE_VERIFIER_STATE_NATIVE_REJECTED?tr("未通过（实际原生退出 %1）").arg(task.native_verify_exit_code()):verifier==MAINTENANCE_VERIFIER_STATE_PASSED?tr("通过（实际原生退出 0）"):verifier==MAINTENANCE_VERIFIER_STATE_NOT_RUN?tr("未运行"):task.busy()?tr("未运行"):tr("未知")):task.readback_verified()?tr("通过"):tr("未通过/未运行");
+    const QStringList states={task.busy()?tr("活动锁：暂停"):task.captured()?tr("完成"):tr("未完成"),task.task_completed()?tr("完成"):tr("未完成/未建立"),verifyState};
     for(int i=0;i<3;++i){rows->setItem(i,0,new QTableWidgetItem(steps[i]));rows->setItem(i,1,new QTableWidgetItem(scopes[i]));rows->setItem(i,2,new QTableWidgetItem(states[i]));}
     auto *status=label(qs(task.result()));status->setObjectName("maintenanceTaskStatus");r->addWidget(status);
+    if(task.kind()==MAINTENANCE_TASK_KIND_MIDX_VERIFY){auto *authority=label(tr("依赖结果的后续写入与清理：未授权；不会自动执行。"));authority->setObjectName("maintenanceTaskNoDependentAuthority");r->addWidget(authority);}
     if(task.generated_layers())r->addWidget(label(tr("私有生成并检查的提交图层数：%1").arg(task.generated_layers())));
     r->addWidget(label(tr("未采集源维护历史；不自动执行后续任务。")));
-    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *run=button(tr("运行所选模拟任务"));actions->addWidget(close);actions->addWidget(run);
+    auto *actions=new QHBoxLayout;outer->addLayout(actions);auto *close=button(tr("关闭"));auto *run=button(tr("运行所选模拟任务"));run->setObjectName("maintenanceTaskRun");close->setObjectName("maintenanceTaskClose");actions->addWidget(close);actions->addWidget(run);
     connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);connect(run,&QPushButton::clicked,&dialog,&QDialog::accept);
-    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&repo_.tree_id()==task.tree_id()&&pages_->currentWidget()==historyPage_)
-        queryMaintenanceTask(static_cast<gitdock::v1::MaintenanceTaskKind>(kind->currentData().toInt()));
+    if(dialog.exec()==QDialog::Accepted&&hasRepo_&&!active_&&!pending_&&repo_.tree_id()==task.tree_id()&&pages_->currentWidget()==historyPage_){
+        const auto selected=static_cast<MaintenanceTaskKind>(kind->currentData().toInt());
+        if((origin||selected==MAINTENANCE_TASK_KIND_MIDX_VERIFY)&&(generation_!=modalGeneration||midxTaskNavigation_!=modalNavigation||modalPhysical.isEmpty()||midxTaskPhysical()!=modalPhysical||(origin&&!midxTaskViewOwns(*origin))))return;
+        queryMaintenanceTask(selected);
+    }
 }

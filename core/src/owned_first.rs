@@ -6,6 +6,28 @@
 use crate::{pb,git::{Cancel,failure}};
 pub type Result<T>=std::result::Result<T,pb::Failure>;
 fn denied()->pb::Failure{failure(pb::ErrorCode::Unsupported,"应用自有提交能力尚未通过当前安装的安全登记；普通仓库仍为只读")}
+// This snapshot is a read-only process-local observer, never an execution token.
+// Only a verified exact request can select it; historical phase is not process liveness.
+#[derive(Clone,Default)]
+pub struct NavProgressObserver(std::sync::Arc<std::sync::Mutex<Option<pb::OwnedNavProgress>>>);
+impl NavProgressObserver{
+    fn publish(&self,value:pb::OwnedNavProgress)->Result<()>{
+        let mut slot=self.0.lock().map_err(|_|denied())?;
+        if let Some(old)=slot.as_ref(){
+            if old.workspace_id!=value.workspace_id||old.operation!=value.operation||old.plan_id!=value.plan_id||
+               old.receipt_digest!=value.receipt_digest||old.task_id!=value.task_id||
+               old.sequence>value.sequence||(value.active_observer&&old.durable_phase>value.durable_phase){return Err(denied());}
+        }
+        *slot=Some(value);Ok(())
+    }
+    pub fn read(&self,q:&pb::OwnedNavProgressQuery)->Result<pb::OwnedNavProgress>{
+        let slot=self.0.lock().map_err(|_|denied())?;
+        let v=slot.as_ref().ok_or_else(||failure(pb::ErrorCode::Busy,"持久认领尚未核验"))?;
+        if v.workspace_id!=q.workspace_id||v.operation!=q.operation||v.plan_id!=q.plan_id||v.receipt_digest!=q.receipt_digest||
+           q.task_id<0||(q.task_id!=0&&v.task_id!=q.task_id){return Err(failure(pb::ErrorCode::StaleContext,"所选任务回执不一致"));}
+        let mut out=v.clone();out.readback_fresh=false;Ok(out)
+    }
+}
 #[cfg(not(unix))]
 pub struct Session;
 #[cfg(not(unix))]
@@ -477,6 +499,9 @@ impl NavSession{
     pub async fn prepare(_:pb::OwnedNavPlanRequest,_:u64,_:Cancel,_:bool)->Result<(pb::OwnedNavPlan,Self)>{Err(denied())}
     pub async fn confirm(self,_:pb::OwnedNavConfirmRequest,_:u64,_:Cancel,_:bool)->(Result<pb::OwnedNavStatus>,Self){(Err(denied()),self)}
     pub async fn recover(_:pb::OwnedNavRecoverRequest,_:Cancel,_:bool)->Result<pb::OwnedNavStatus>{Err(denied())}
+    pub fn progress_observer(&self,_:&pb::OwnedNavConfirmRequest,_:u64)->Option<NavProgressObserver>{None}
+    pub fn selected_progress(&self,_:&pb::OwnedNavProgressQuery)->Option<Result<pb::OwnedNavProgress>>{None}
+    pub async fn progress(_:pb::OwnedNavProgressQuery,_:Cancel)->Result<pb::OwnedNavProgress>{Err(denied())}
 }
 
 #[cfg(unix)]

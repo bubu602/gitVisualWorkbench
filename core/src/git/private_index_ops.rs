@@ -45,7 +45,7 @@ fn private_export_readback(root:&Dir,relative:&Path,size:u64,expected_sha:&str,e
 /// the canonical root is distinct from all actual repository roots and both
 /// fixed Git index names are absent via a non-following directory lookup.
 /// Caller holds the live private-cache lease; a collision stops the task.
-fn read_tree_slot_absent(view:&cache_lease::Cache,source_roots:&[&Path])->Result<bool>{
+pub(super) fn read_tree_slot_absent(view:&cache_lease::Cache,source_roots:&[&Path])->Result<bool>{
     let dir=view.path();let actual=dir.canonicalize().map_err(|_|unsupported())?;
     if actual!=dir{return Err(unsupported());}
     for source in source_roots{

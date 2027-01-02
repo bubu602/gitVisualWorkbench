@@ -125,15 +125,34 @@ impl Op{
         Self::Detach=>("detach-vault","detach-restored","detach-enrollment")}}
 }
 #[derive(Clone)]
-struct Receipt{op:Op,repo:Key,tree:Key,plan:Key,before:Key,expected:Key,archive:Key,raw:Key,tags_before:Vec<u8>,head_before:Vec<u8>}
+struct Receipt{op:Op,progress:bool,repo:Key,tree:Key,plan:Key,before:Key,expected:Key,archive:Key,raw:Key,tags_before:Vec<u8>,head_before:Vec<u8>}
 const MAGIC:&[u8]=b"GDON\x02";
+const PROGRESS_MAGIC:&[u8]=b"GDON\x03";
 impl Receipt{
-    fn encode(&self)->Vec<u8>{let mut b=MAGIC.to_vec();b.push(self.op as u8);for k in [self.repo,self.tree,self.plan,self.before,self.expected,self.archive,self.raw]{b.extend(k.0);}b.extend((self.tags_before.len() as u32).to_be_bytes());b.extend(&self.tags_before);b.extend(&self.head_before);b}
+    fn encode(&self)->Vec<u8>{let mut b=if self.progress{PROGRESS_MAGIC}else{MAGIC}.to_vec();b.push(self.op as u8);for k in [self.repo,self.tree,self.plan,self.before,self.expected,self.archive,self.raw]{b.extend(k.0);}b.extend((self.tags_before.len() as u32).to_be_bytes());b.extend(&self.tags_before);b.extend(&self.head_before);b}
     fn decode(b:&[u8])->Result<Self>{
-        let b=b.strip_prefix(MAGIC).ok_or_else(unverified)?;if b.len()<1+7*32+4+57||b.len()>2112{return Err(unverified());}
+        let (b,progress)=if let Some(v)=b.strip_prefix(PROGRESS_MAGIC){(v,true)}else{(b.strip_prefix(MAGIC).ok_or_else(unverified)?,false)};
+        if b.len()<1+7*32+4+57||b.len()>2112{return Err(unverified());}
         let op=Op::from(b[0] as i32,b[0]<=2)?;let mut k=b[1..225].chunks_exact(32);let mut get=||k.next().and_then(|b|b.try_into().ok()).map(Key).ok_or_else(unverified);
         let n=u32::from_be_bytes(b[225..229].try_into().map_err(|_|unverified())?) as usize;if n==0||b.len()!=229+n+57{return Err(unverified());}
-        Ok(Self{op,repo:get()?,tree:get()?,plan:get()?,before:get()?,expected:get()?,archive:get()?,raw:get()?,tags_before:b[229..229+n].to_vec(),head_before:b[229+n..].to_vec()})
+        if progress&&op.is_tag(){return Err(unverified());}
+        Ok(Self{op,progress,repo:get()?,tree:get()?,plan:get()?,before:get()?,expected:get()?,archive:get()?,raw:get()?,tags_before:b[229..229+n].to_vec(),head_before:b[229+n..].to_vec()})
+    }
+    // Fixed, independently verifiable immutable phase records. No arbitrary
+    // text, PID, command, percentage, token, or mutable filename.
+    fn phase_record(&self,receipt:RecordSpec,task:i64,phase:u8)->(RecordSpec,Vec<u8>){
+        let mut id=b"gitdock-owned-nav-progress-v1".to_vec();id.extend(receipt.digest.0);id.extend(task.to_be_bytes());id.push(phase);
+        let mut b=id.clone();b.extend(self.plan.0);b.extend(self.repo.0);b.extend(self.tree.0);b.extend(self.before.0);b.extend(self.expected.0);b.extend(self.archive.0);b.extend(self.raw.0);
+        (spec(Kind::Receipt,key(&id),&b),b)
+    }
+    fn publish_phase(&self,store:&Store,receipt:RecordSpec,task:i64,phase:u8,c:&Cancel)->Result<()>{
+        let (spec,b)=self.phase_record(receipt,task,phase);
+        store.publish(spec,Cursor::new(b),||*c.borrow()).map_err(|_|unverified())?;
+        store.read(spec,||*c.borrow()).map_err(|_|unverified())?;Ok(())
+    }
+    fn phase_observed(&self,store:&Store,receipt:RecordSpec,task:i64,c:&Cancel)->u32{
+        // A missing or invalid record cannot establish any later phase.
+        (1u8..=3).take_while(|&phase|store.read(self.phase_record(receipt,task,phase).0,||*c.borrow()).is_ok()).count() as u32
     }
     fn confirmation(&self)->Confirmation{let (objects,index)=it::resource_keys(self.repo,self.tree);
         // Existing v1 ledger Intent::Branch means shared local ref mutation.
@@ -188,7 +207,7 @@ fn anchor_tags(root:&Path,e:&Enrollment,i:&NavImage,c:&Cancel,anchors:&mut Vec<S
     }Ok(matches)
 }
 pub struct NavSession{id:String,op:Op,native:Native,source:Source,_anchors:Vec<Store>,store:Store,ledger:Option<Ledger>,records:Records,raw_record:RecordSpec,
-    receipt:Receipt,name:String,target:String,object:String,other:String,annotation:Option<Vec<u8>>,challenge:[u8;32],generation:u64,task:Option<i64>}
+    receipt:Receipt,name:String,target:String,object:String,other:String,annotation:Option<Vec<u8>>,challenge:[u8;32],generation:u64,task:Option<i64>,progress_observer:NavProgressObserver}
 fn nav_status(id:String,r:&Receipt,t:Task,n:&Native,s:&Source,store:&Store,records:Records,raw:RecordSpec,c:&Cancel)->Result<pb::OwnedNavStatus>{
     r.verify(store,records,raw,c)?;let state=status(id.clone(),r.plan,t,String::new());let mut result=pb::OwnedNavStatus{workspace_id:id,operation:r.op as i32,plan_id:state.plan_id,task_id:t.id,sequence:t.sequence,state:state.state,..Default::default()};
     if t.state==State::Completed{let i=observe(n,s,c)?.0;if !r.matches(&i)?{return Err(unverified());}
@@ -197,13 +216,54 @@ fn nav_status(id:String,r:&Receipt,t:Task,n:&Native,s:&Source,store:&Store,recor
         else{result.verified_head_ref=String::from_utf8(i.base.catalog.head_ref).map_err(|_|unverified())?;result.detached=result.verified_head_ref.is_empty();}
     }Ok(result)
 }
+fn progress_value(id:&str,r:&Receipt,receipt:RecordSpec,t:Task,phase:u32,active:bool,current:Option<pb::OwnedNavStatus>)->pb::OwnedNavProgress{
+    let recorded=status(id.to_owned(),r.plan,t,String::new()).state;
+    // An active process-local observation may report the actual ledger state;
+    // after restart only independently reverified completed state is exposed.
+    let observed=if current.is_some()||active{recorded}else{pb::FirstCommitTaskState::Unknown as i32};
+    pb::OwnedNavProgress{workspace_id:id.into(),operation:r.op as i32,plan_id:r.plan.0.to_vec(),receipt_digest:receipt.digest.0.to_vec(),
+        task_id:t.id,sequence:t.sequence,recorded_state:recorded,observed_state:observed,durable_phase:phase,
+        active_observer:active,native_currently_live:false,readback_fresh:current.is_some()&&!active,verified_readback:current,execution_authorized:false}
+}
 impl NavSession{
+    pub fn progress_observer(&self,q:&pb::OwnedNavConfirmRequest,generation:u64)->Option<NavProgressObserver>{
+        if self.receipt.progress&&q.operation==self.op as i32&&q.workspace_id==self.id&&generation==self.generation&&q.explicitly_confirmed&&
+           q.plan_id==self.receipt.plan.0&&q.receipt_digest==self.records.receipt.digest.0&&q.challenge==self.challenge{
+            Some(self.progress_observer.clone())
+        }else{None}
+    }
+    pub fn selected_progress(&self,q:&pb::OwnedNavProgressQuery)->Option<Result<pb::OwnedNavProgress>>{
+        if !self.receipt.progress{return None;}
+        Some(self.progress_observer.read(q).map(|mut v|{v.active_observer=false;if v.verified_readback.is_none(){v.observed_state=pb::FirstCommitTaskState::Unknown as i32;}v}))
+    }
+    pub async fn progress(q:pb::OwnedNavProgressQuery,c:Cancel)->Result<pb::OwnedNavProgress>{
+        if !cfg!(target_os="linux"){return Err(unverified());}
+        tokio::task::spawn_blocking(move||{
+            Native::check_pin()?;let op=Op::from(q.operation,false)?;
+            if !name_valid(&q.workspace_id)||q.plan_id.len()!=32||q.receipt_digest.len()!=32||q.task_id<0{return Err(invalid());}
+            let root=root_dir()?.join(format!("{PREFIX}{}",q.workspace_id));
+            // Do not require absent native locks merely to report unresolved
+            // historical state. No native child or reconciliation in this branch.
+            let e=Enrollment::open_structure(&root)?;
+            let (store,_ledger,rec,r,t)=load(&root,&e,op,&c)?;
+            if !r.progress||q.plan_id!=r.plan.0||q.receipt_digest!=rec.records.receipt.digest.0||
+               (q.task_id!=0&&q.task_id!=t.id){return Err(unverified());}
+            let phase=r.phase_observed(&store,rec.records.receipt,t.id,&c);
+            if *c.borrow(){return Err(failure(pb::ErrorCode::Canceled,"查询已取消"));}
+            let current=if t.state==State::Completed&&phase==3{
+                let n=Native{exe:root.join("pinned-git"),home:root.join("home")};
+                n.attest()?;locks(&e.source)?;
+                Some(nav_status(q.workspace_id.clone(),&r,t,&n,&e.source,&store,rec.records,rec.raw,&c)?)
+            }else{None};
+            Ok(progress_value(&q.workspace_id,&r,rec.records.receipt,t,phase,false,current))
+        }).await.map_err(|_|unverified())?
+    }
     pub async fn prepare(q:pb::OwnedNavPlanRequest,generation:u64,c:Cancel,tag:bool)->Result<(pb::OwnedNavPlan,Self)>{
         tokio::task::spawn_blocking(move||Self::prepare_sync(q,generation,c,tag)).await.map_err(|_|unverified())?
     }
     fn prepare_sync(q:pb::OwnedNavPlanRequest,generation:u64,c:Cancel,tag:bool)->Result<(pb::OwnedNavPlan,Self)>{
         Native::check_pin()?;let op=Op::from(q.operation,tag)?;
-        if generation==0||!name_valid(&q.workspace_id)||!leaf(&q.name)||!q.explicit_scoped{return Err(invalid());}
+        if generation==0||!name_valid(&q.workspace_id)||!leaf(&q.name)||!q.explicit_scoped||q.durable_progress&&(tag||!cfg!(target_os="linux")){return Err(invalid());}
         if op==Op::Annotated{crate::commit_review::validate_message(&q.message)?;}else if !q.message.is_empty(){return Err(invalid());}
         let root=root_dir()?.join(format!("{PREFIX}{}",q.workspace_id));let (e,n,mut anchors,branch)=owned_anchor(&root,&c)?;
         let (initial,mut contents)=observe(&n,&e.source,&c)?;let target=initial.main_oid()?;
@@ -214,7 +274,7 @@ impl NavSession{
                 !branch.matches_completed(&br::Observation{image:initial.copy().base,target:initial.base.commit.clone().ok_or_else(unverified)?}).map_err(map)?||
                 !initial.tags.is_empty()&&!tags_current{return Err(unverified());}
         }
-        if op==Op::Detach{let (s,_l,_rec,r,t)=load(&root,&e,Op::Switch,&c)?;if t.state!=State::Completed||!r.matches(&initial)?{return Err(unverified());}anchors.push(s);}
+        if op==Op::Detach{let (s,_l,_rec,r,t)=load(&root,&e,Op::Switch,&c)?;if t.state!=State::Completed||!r.matches(&initial)?||(r.progress&&(!q.durable_progress||r.phase_observed(&s,spec(Kind::Receipt,r.plan,&r.encode()),t.id,&c)!=3)){return Err(unverified());}anchors.push(s);}
         if op.is_tag()&&initial.tags.iter().any(|t|t.name.eq_ignore_ascii_case(&q.name)||t.annotated==(op==Op::Annotated)){return Err(invalid());}
         if op==Op::Switch&&q.name!=initial.other{return Err(invalid());}
         if op==Op::Detach&&(initial.raw_head!=format!("ref: refs/heads/{}\n",initial.other).as_bytes()||!initial.tags.iter().any(|t|t.name==q.name&&t.target==target)){return Err(invalid());}
@@ -247,7 +307,7 @@ impl NavSession{
             expected.base.catalog.head_ref.clear();expected.raw_head=format!("{target}\n").into_bytes();
         }
         let before=initial.fingerprint().map_err(map)?;let after=expected.fingerprint().map_err(map)?;
-        let head_before=initial.logs.head_binding();let mut plan_data=b"gitdock-owned-nav-plan-v2".to_vec();plan_data.push(op as u8);plan_data.extend(before.0);plan_data.extend(after.0);plan_data.extend(&head_before);let plan=key(&plan_data);
+        let head_before=initial.logs.head_binding();let mut plan_data=if q.durable_progress{b"gitdock-owned-nav-plan-v3".to_vec()}else{b"gitdock-owned-nav-plan-v2".to_vec()};plan_data.push(op as u8);plan_data.extend(before.0);plan_data.extend(after.0);plan_data.extend(&head_before);let plan=key(&plan_data);
         let mut manifest=initial.base.catalog.clone();manifest.repository_key=initial.base.repository.0.to_vec();manifest.plan_key=plan.0.to_vec();manifest.fingerprint=before.0.to_vec();manifest.bundle=Some(content(&bundle));
         let mut a=Cursor::new(Vec::new());let report=write_archive(&mut a,&manifest,|r|contents.get(&r.digest).cloned().map(Cursor::new).ok_or_else(||std::io::Error::other("missing")),||*c.borrow()).map_err(|e|map(e.into()))?;
         let store=Store::create(&vault,&[&e.source.root]).map_err(|_|unverified())?;let a=a.into_inner();let backup=spec(Kind::Backup,plan,&a);store.publish(backup,Cursor::new(a),||*c.borrow()).map_err(|_|unverified())?;
@@ -262,7 +322,7 @@ impl NavSession{
         if proof.image().catalog()!=initial.base.catalog||observed.base.catalog!=initial.base.catalog||observed.tags!=initial.tags||
             observed.raw_head!=initial.raw_head||observed.base.commit!=initial.base.commit||observed.base.repository==initial.base.repository{return Err(unverified());}
         let archive=Key(a.verify(||*c.borrow()).map_err(|e|map(e.into()))?.manifest_digest);
-        let r=Receipt{op,repo:initial.base.repository,tree:initial.base.tree,plan,before,expected:after,archive,raw:initial.base.index_image,tags_before:tag_bytes(&initial.tags),head_before};
+        let r=Receipt{op,progress:q.durable_progress,repo:initial.base.repository,tree:initial.base.tree,plan,before,expected:after,archive,raw:initial.base.index_image,tags_before:tag_bytes(&initial.tags),head_before};
         let b=r.encode();let receipt=spec(Kind::Receipt,plan,&b);store.publish(receipt,Cursor::new(b),||*c.borrow()).map_err(|_|unverified())?;
         let ledger=Ledger::create_private(&vault.join("tasks.sqlite")).map_err(|_|unverified())?;let records=Records{backup,receipt};
         StageRecords{registration:store.registration(),records,raw:raw_record}.save(&root,&e,enroll)?;
@@ -270,9 +330,9 @@ impl NavSession{
         if !r.before_matches(&observe(&n,&e.source,&c)?.0)?{return Err(unverified());}
         let response=pb::OwnedNavPlan{workspace_id:q.workspace_id.clone(),operation:op as i32,name:q.name.clone(),target_oid:target.clone(),object_oid:object.clone(),
             previous_head_ref:String::from_utf8(initial.base.catalog.head_ref.clone()).map_err(|_|unverified())?,plan_id:plan.0.to_vec(),receipt_digest:receipt.digest.0.to_vec(),
-            challenge:challenge.to_vec(),independently_restored:true,same_commit_no_worktree_write:true,unsigned:true};
+            challenge:challenge.to_vec(),independently_restored:true,same_commit_no_worktree_write:true,unsigned:true,durable_progress:q.durable_progress};
         Ok((response,Self{id:q.workspace_id,op,native:n,source:e.source,_anchors:anchors,store,ledger:Some(ledger),records,raw_record,receipt:r,
-            name:q.name,target,object,other:initial.other,annotation,challenge,generation,task:None}))
+            name:q.name,target,object,other:initial.other,annotation,challenge,generation,task:None,progress_observer:NavProgressObserver::default()}))
     }
     pub async fn confirm(self,q:pb::OwnedNavConfirmRequest,generation:u64,c:Cancel,tag:bool)->(Result<pb::OwnedNavStatus>,Self){
         tokio::task::spawn_blocking(move||{let mut s=self;let result=s.confirm_sync(q,generation,c,tag);(result,s)}).await.expect("owned navigation stopped; never replay")
@@ -283,11 +343,20 @@ impl NavSession{
         let mut l=self.ledger.take().ok_or_else(unverified)?;
         let result=(||{
             self.receipt.verify(&self.store,self.records,self.raw_record,&c)?;
-            if let Some(id)=self.task{return nav_status(self.id.clone(),&self.receipt,l.get(id).map_err(|_|unverified())?,&self.native,&self.source,&self.store,self.records,self.raw_record,&c);}
+            if let Some(id)=self.task{
+                let t=l.get(id).map_err(|_|unverified())?;
+                if self.receipt.progress&&t.state==State::Completed&&self.receipt.phase_observed(&self.store,self.records.receipt,t.id,&c)!=3{return Err(unverified());}
+                return nav_status(self.id.clone(),&self.receipt,t,&self.native,&self.source,&self.store,self.records,self.raw_record,&c);
+            }
             let submission=l.submit(&self.receipt.confirmation()).map_err(|_|unverified())?;self.task=Some(submission.task.id);
             let t=if let Some(ticket)=submission.ticket{
                 let running=l.claim(ticket).map_err(|_|unverified())?;
                 let outcome=(||->Result<Outcome>{
+                    let claimed=if self.receipt.progress{Some(l.current_claim(&running).map_err(|_|unverified())?)}else{None};
+                    if let Some(claimed)=claimed{
+                        self.receipt.publish_phase(&self.store,self.records.receipt,claimed.id,1,&c)?;
+                        self.progress_observer.publish(progress_value(&self.id,&self.receipt,self.records.receipt,claimed,1,true,None))?;
+                    }
                     if *c.borrow()||l.current_claim(&running).map_err(|_|unverified())?.state!=State::Running{return Ok(Outcome::Canceled(key(b"owned-nav-canceled")));}
                     let lease=IndexLease::acquire(&self.source.root).map_err(map)?;
                     self.receipt.verify(&self.store,self.records,self.raw_record,&c)?;
@@ -303,17 +372,43 @@ impl NavSession{
                             Op::Switch=>PreparedNavigation::switch(&self.source.root,&self.native.exe,&self.target,&self.other,&lease).await,
                             Op::Detach=>PreparedNavigation::detach(&self.source.root,&self.native.exe,&self.target,&self.other,&self.name,&self.object,&lease).await,
                         };
-                        let Ok(p)=p else{return Publication::Unknown;};let n=self.native.clone();let src=self.source.clone();let cancel=c.clone();let before=self.receipt.before;
+                        let Ok(mut p)=p else{return Publication::Unknown;};
+                        if let Some(claimed)=claimed{
+                            #[cfg(target_os="linux")]
+                            {
+                                if p.observe_prepared_child().is_err()||
+                                   self.receipt.publish_phase(&self.store,self.records.receipt,claimed.id,2,&c).is_err()||
+                                   self.progress_observer.publish(progress_value(&self.id,&self.receipt,self.records.receipt,claimed,2,true,None)).is_err(){
+                                    p.abort().await;return Publication::Unknown;
+                                }
+                            }
+                            #[cfg(not(target_os="linux"))]
+                            {p.abort().await;return Publication::Unknown;}
+                        }
+                        let n=self.native.clone();let src=self.source.clone();let cancel=c.clone();let before=self.receipt.before;
                         let before_head=self.receipt.head_before.clone();
                         let fresh=tokio::task::spawn_blocking(move||observe(&n,&src,&cancel).ok().and_then(|(i,_)|i.fingerprint().ok().map(|f|(f,i.logs.head_binding())))).await.ok().flatten();
                         if fresh!=Some((before,before_head))||*c.borrow(){p.abort().await;return Publication::Unknown;}p.commit().await
                     });
                     drop(lease);if self.native.attest().is_err(){return Ok(Outcome::Unknown);}
-                    match published{Publication::Published=>self.receipt.compare(&observe(&self.native,&self.source,&c)?.0,true),_=>Ok(Outcome::Unknown)}
+                    match published{Publication::Published=>{
+                        let actual=self.receipt.compare(&observe(&self.native,&self.source,&c)?.0,true)?;
+                        if let Some(claimed)=claimed{if matches!(&actual,Outcome::Completed(_)){
+                            self.receipt.publish_phase(&self.store,self.records.receipt,claimed.id,3,&c)?;
+                        }}
+                        Ok(actual)
+                    },_=>Ok(Outcome::Unknown)}
                 })().unwrap_or(Outcome::Unknown);
                 l.record_outcome(running,outcome).map_err(|_|unverified())?
             }else{submission.task};
-            nav_status(self.id.clone(),&self.receipt,t,&self.native,&self.source,&self.store,self.records,self.raw_record,&c)
+            let mut result=nav_status(self.id.clone(),&self.receipt,t,&self.native,&self.source,&self.store,self.records,self.raw_record,&c);
+            if self.receipt.progress{
+                let phase=self.receipt.phase_observed(&self.store,self.records.receipt,t.id,&c);
+                if t.state==State::Completed&&phase!=3{result=Err(unverified());}
+                let current=result.as_ref().ok().filter(|v|v.state==pb::FirstCommitTaskState::Completed as i32&&phase==3).cloned();
+                self.progress_observer.publish(progress_value(&self.id,&self.receipt,self.records.receipt,t,phase,false,current))?;
+            }
+            result
         })();self.ledger=Some(l);result
     }
     pub async fn recover(q:pb::OwnedNavRecoverRequest,c:Cancel,tag:bool)->Result<pb::OwnedNavStatus>{
@@ -321,6 +416,7 @@ impl NavSession{
             Native::check_pin()?;let op=Op::from(q.operation,tag)?;if !name_valid(&q.workspace_id){return Err(invalid());}
             let root=root_dir()?.join(format!("{PREFIX}{}",q.workspace_id));let (e,n,_anchors,_branch)=owned_anchor(&root,&c)?;
             let (store,mut l,rec,r,mut t)=load(&root,&e,op,&c)?;
+            if r.progress{return Err(failure(pb::ErrorCode::Unsupported,"使用精确只读进度回执；不重新执行或调和"));}
             if matches!(t.state,State::Running|State::CancelRequested|State::Unknown|State::Partial){
                 let outcome=r.compare(&observe(&n,&e.source,&c)?.0,false)?;
                 if !matches!((&t.state,&outcome),(State::Unknown,Outcome::Unknown)|(State::Partial,Outcome::Unknown|Outcome::Partial(_))){

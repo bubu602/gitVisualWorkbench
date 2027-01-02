@@ -278,3 +278,136 @@ mod tests{
         assert_eq!(tree_budget(gitlink.as_bytes(),40).unwrap_err().code,ErrorCode::Unsupported as i32);
     }
 }
+
+// Explicit squash of two exact branch tips. This is a private staged candidate,
+// never a live merge or commit. The copied object store and index are dropped.
+impl Git {
+    pub async fn private_squash(&self,ctx:&Context,q:&crate::pb::PrivateSquashQuery,c:Cancel)->Result<crate::pb::PrivateSquashCandidate>{
+        if !cfg!(target_os="linux")||!q.explicitly_prepare||q.direction.is_none(){return Err(unsupported());}
+        let direction=q.direction.as_ref().ok_or_else(invalid)?;
+        if !direction.native_observation.is_empty(){return Err(invalid());}
+        let stale=||failure(ErrorCode::StaleContext,"压缩候选所属仓库、引用、索引或配置已变化；请重新选择");
+        let identity=ctx.opened_identity.ok_or_else(stale)?;
+        let observed=super::merge_direction::observe(ctx,&q.tree_id,&q.left_oid,&q.right_oid,Some(direction),&c)?.ok_or_else(stale)?;
+        super::fixed_graph::graph_layout(ctx)?;
+        let root=crate::worktree_capture::open_root(Path::new(&ctx.repo.git_dir))?;
+        use cap_fs_ext::MetadataExt as CapMetadataExt;
+        let md=root.dir_metadata().map_err(|_|stale())?;
+        if (CapMetadataExt::dev(&md),CapMetadataExt::ino(&md))!=identity[1]{return Err(stale());}
+        let root_mount=crate::worktree_capture::dir_mount(&root)?;
+        // Exclude active sequencers, shallow/alternate layouts, and every
+        // replacement ref. Strict loose chosen refs are proved by GD183.
+        let scope=||->Result<super::ref_diagnostics::Snapshot>{
+            super::config_overview::direct_context(ctx,&q.tree_id)?;
+            if repository_identity(&ctx.repo)?!=identity||crate::worktree_capture::dir_mount(&root)?!=root_mount{return Err(stale());}
+            for name in ["MERGE_HEAD","MERGE_MSG","CHERRY_PICK_HEAD","REVERT_HEAD","REBASE_HEAD","rebase-merge","rebase-apply","sequencer","BISECT_START","shallow","shallow.lock","config.lock"]{
+                if super::commit_note::optional(root.symlink_metadata(name))?.is_some(){return Err(unsupported());}
+            }
+            let raw=super::ref_diagnostics::capture(&root,&c)?;
+            if raw.keys().any(|n|n.to_ascii_lowercase().starts_with("refs/replace/"))||
+                super::ref_diagnostics::refs(&raw,ctx.oid_len)?.keys().any(|n|n.to_ascii_lowercase().starts_with("refs/replace/")){return Err(unsupported());}
+            Ok(raw)
+        };
+        let refs=scope()?;
+        let index=crate::staged_index::capture_physical_bound(Path::new(&ctx.repo.git_dir),identity[1],None,&c)?.ok_or_else(stale)?;
+        let cfg=Box::pin(self.draft_config(ctx,&c)).await?;
+        if !cfg.files_backend||cfg.partial_clone_markers||cfg.object_format!=Some(ctx.repo.object_format.as_str()){return Err(unsupported());}
+        let files=super::maintenance::snapshot(ctx,&q.tree_id,&c,None)?;
+        let view=Box::pin(self.maintenance_copy(ctx,&q.tree_id,&files,&c)).await?;
+        let dir=view.path();
+        let lease=view.begin().map_err(|_|unsupported())?;
+        let source_roots=[ctx.cwd.as_path(),Path::new(&ctx.repo.git_dir),Path::new(&ctx.repo.common_dir)];
+        let private_root=crate::worktree_capture::open_root(dir)?;
+        let md=private_root.dir_metadata().map_err(|_|failed())?;
+        let private_identity=(CapMetadataExt::dev(&md),CapMetadataExt::ino(&md));
+        let private_mount=crate::worktree_capture::dir_mount(&private_root)?;
+        let private_current=||->Result<()> {
+            let opened=crate::worktree_capture::open_root(dir)?;
+            let meta=opened.dir_metadata().map_err(|_|failed())?;
+            if (CapMetadataExt::dev(&meta),CapMetadataExt::ino(&meta))!=private_identity||
+                crate::worktree_capture::dir_mount(&opened)?!=private_mount||
+                crate::worktree_capture::dir_mount(&private_root)?!=private_mount{return Err(failed());}
+            Ok(())
+        };
+        private_current()?;
+        if !super::private_index_ops::read_tree_slot_absent(&view,&source_roots)?{return Err(unsupported());}
+        if fs2::available_space(dir).map_err(|_|failed())?<DISK_MIN{return Err(limited());}
+        let bases=self.fixed_bases(ctx,dir,&q.left_oid,&q.right_oid,&c).await?;
+        if bases.len()!=1||bases[0]==q.right_oid{return Err(unsupported());}
+        let base=&bases[0];
+        let mut total_bytes=0u64;
+        let mut left=None;
+        for oid in [base,&q.left_oid,&q.right_oid]{
+            let args=["ls-tree","-r","-l","-z",oid,"--"].map(str::to_owned);
+            let raw=self.run_index_command(dir,&args,None,c.clone(),None,Duration::from_secs(15)).await?;
+            let (bytes,catalog)=tree_catalog(&raw,ctx.oid_len)?;
+            for key in catalog.keys(){super::private_index_ops::safe_path(key)?;}
+            total_bytes=total_bytes.checked_add(bytes).ok_or_else(limited)?;
+            if total_bytes>INPUT_MAX{return Err(limited());}
+            if oid==&q.left_oid{left=Some(catalog);}
+        }
+        let left=left.ok_or_else(failed)?;
+        private_current()?;
+        if !super::private_index_ops::read_tree_slot_absent(&view,&source_roots)?{return Err(unsupported());}
+        let args=["merge-tree","--write-tree","--name-only","--no-messages","-z",&q.left_oid,&q.right_oid].map(str::to_owned);
+        let (code,raw)=self.run_child(self.command(Some(dir),&args),None,c.clone(),Duration::from_secs(15),true,Some(dir),OUTPUT_LIMIT).await?;
+        private_current()?;
+        let (tree,_,_)=parse_simulation(&raw,code,ctx.oid_len)?;
+        if code!=Some(0){return Err(failure(ErrorCode::Unsupported,"私有压缩合并存在冲突；没有待提交候选"));}
+        scratch_budget(&dir.join("objects"))?;
+        let args=["cat-file","tree",&tree].map(str::to_owned);
+        let root_bytes=self.run_index_command(dir,&args,None,c.clone(),None,Duration::from_secs(15)).await?;
+        let args=["hash-object","-t","tree","--stdin"].map(str::to_owned);
+        let hash=self.run_index_command(dir,&args,Some(root_bytes),c.clone(),None,Duration::from_secs(15)).await?;
+        if hash!=format!("{tree}\n").as_bytes(){return Err(failed());}
+        let args=["ls-tree","-r","-l","-z",&tree,"--"].map(str::to_owned);
+        let listing=self.run_index_command(dir,&args,None,c.clone(),None,Duration::from_secs(15)).await?;
+        let (_,result)=tree_catalog(&listing,ctx.oid_len)?;
+        for key in result.keys(){super::private_index_ops::safe_path(key)?;}
+        let args=["diff-tree","--no-commit-id","--name-status","-r","-z","--no-renames","--no-textconv","--no-ext-diff",&q.left_oid,&tree,"--"].map(str::to_owned);
+        let raw=self.run_index_command(dir,&args,None,c.clone(),None,Duration::from_secs(15)).await?;
+        let (changes,count)=parse_changes(&raw)?;
+        if count==0||count>DISPLAY_MAX as u32{return Err(unsupported());}
+        let proofs=relative_proofs(&raw,&left,&result,&changes,count)?;
+        if !super::private_index_ops::read_tree_slot_absent(&view,&source_roots)?{return Err(unsupported());}
+        private_current()?;
+        if !super::private_index_ops::read_tree_slot_absent(&view,&source_roots)?{return Err(unsupported());}
+        let args=["read-tree",&tree].map(str::to_owned);
+        let (exit,out)=self.private_index_cmd(dir,&args,None,OUTPUT_LIMIT,&c).await?;
+        if exit!=Some(0)||!out.is_empty(){return Err(failed());}
+        match std::fs::symlink_metadata(dir.join("index.lock")){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(unsupported())}
+        let private_index=crate::staged_index::capture_physical_bound(dir,private_identity,None,&c)?.ok_or_else(failed)?;
+        let rows=self.index_rows(dir,ctx.oid_len,&c).await?;
+        if crate::staged_index::capture_physical_bound(dir,private_identity,None,&c)?.as_ref()!=Some(&private_index){return Err(failed());}
+        if rows.len()!=result.len(){return Err(failed());}
+        let mut seen=HashSet::new();
+        for row in &rows{
+            if !seen.insert(&row.path_key)||row.stages.len()!=1{return Err(failed());}
+            let file=result.get(&row.path_key).ok_or_else(failed)?;
+            let stage=&row.stages[0];
+            if stage.stage!=0||stage.mode!=file.mode||stage.oid!=file.oid{return Err(failed());}
+        }
+        private_current()?;
+        if crate::staged_index::capture_physical_bound(dir,private_identity,None,&c)?.as_ref()!=Some(&private_index){return Err(failed());}
+        let args=["write-tree"].map(str::to_owned);
+        let (exit,out)=self.private_index_cmd(dir,&args,None,OUTPUT_LIMIT,&c).await?;
+        private_current()?;
+        if exit!=Some(0)||out!=format!("{tree}\n").as_bytes(){return Err(failed());}
+        match std::fs::symlink_metadata(dir.join("index.lock")){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return Err(unsupported())}
+        let written=crate::staged_index::capture_physical_bound(dir,private_identity,None,&c)?.ok_or_else(failed)?;
+        if self.index_rows(dir,ctx.oid_len,&c).await?!=rows||crate::staged_index::capture_physical_bound(dir,private_identity,None,&c)?.as_ref()!=Some(&written){return Err(failed());}
+        scratch_budget(&dir.join("objects"))?;
+        cfg.recheck(&c).await?;
+        super::fixed_graph::graph_layout(ctx)?;
+        if scope()?!=refs||super::maintenance::snapshot(ctx,&q.tree_id,&c,None)?!=files||
+            crate::staged_index::capture_physical_bound(Path::new(&ctx.repo.git_dir),identity[1],None,&c)?.as_ref()!=Some(&index){return Err(stale());}
+        cfg.recheck(&c).await?;
+        super::merge_direction::recheck(ctx,&q.tree_id,&q.left_oid,&q.right_oid,Some(&observed),&c)?;
+        if crate::staged_index::capture_physical_bound(Path::new(&ctx.repo.git_dir),identity[1],None,&c)?.as_ref()!=Some(&index)||scope()?!=refs{return Err(stale());}
+        if *c.borrow(){return Err(canceled());}
+        private_current()?;
+        if crate::staged_index::capture_physical_bound(dir,private_identity,None,&c)?.as_ref()!=Some(&written){return Err(failed());}
+        lease.finish().map_err(|_|failed())?;
+        Ok(crate::pb::PrivateSquashCandidate{query:Some(q.clone()),observed_direction:Some(observed),base_oid:base.clone(),result_tree_oid:tree,stage_zero_count:rows.len() as u32,changes,file_proofs:proofs,private_index_verified:true,source_rechecked:true})
+    }
+}

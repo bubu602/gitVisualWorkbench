@@ -138,3 +138,66 @@ fn flow12_fixed_sessions_spaced_path_refusal_and_refreshed_staged_scope_both_for
         assert_unchanged(&original,dir);assert_unchanged(&other_before,other.path());c.close_cleanly();
     }
 }
+
+// GD235-B bounded external-actor refresh, not a terminal command or writer.
+#[test]
+fn terminal_return_actual_external_head_index_drift_and_old_scope_refusal_both_formats(){
+    use gitdock_core::pb::{Open,TerminalReturnOpenScope,StagedPreviewQuery,StagedQuery};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let root=d.path();
+        std::fs::write(root.join("focus.txt"),b"head\nkeep\n").unwrap();git(root,&["add","focus.txt"]);git(root,&["commit","-qm","terminal base"]);
+        std::fs::write(root.join("focus.txt"),b"old index\nkeep\n").unwrap();git(root,&["add","focus.txt"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("actual open")};
+        let original=snapshot(root);let args=["log","--oneline","--max-count=1","--","focus.txt"];
+        let Reply::AdvancedLog(session)=c.call(query(&repo.tree_id,2351,&args))else{panic!("actual readonly terminal")};
+        assert!(session.has_exit_code&&session.exit_code==0&&session.session_id==2351&&session.resolved_oid==repo.head_oid);
+        let retained=session.encode_to_vec();let Reply::Staged(old)=c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id.clone()}))else{panic!("old index")};
+        let old_preview=StagedPreviewQuery{tree_id:repo.tree_id.clone(),staged_snapshot_id:old.snapshot_id.clone(),path_key:b"focus.txt".to_vec(),offset:0,limit:200,snapshot_id:String::new()};
+        assert!(matches!(c.call(Action::StagedPreview(old_preview.clone())),Reply::StagedPreview(_)));assert_unchanged(&original,root);
+        // Explicit independent fixture actor changes actual HEAD and index.
+        git(root,&["commit","-qm","external fixture commit"]);let new_head=oid(root);assert_ne!(new_head,repo.head_oid);
+        std::fs::write(root.join("focus.txt"),b"fresh external index\nkeep\n").unwrap();git(root,&["add","focus.txt"]);
+        let new_index=String::from_utf8(git(root,&["rev-parse",":focus.txt"])).unwrap().trim().to_owned();let actor=snapshot(root);
+        let refresh=|tree:&str|Action::Open(Open{directory:repo.root.clone(),trusted:true,terminal_return:Some(TerminalReturnOpenScope{tree_id:tree.into(),session_id:2351})});
+        let Reply::Repository(fresh)=c.call(refresh(&repo.tree_id))else{panic!("physical same-scope refresh")};
+        assert_eq!((&fresh.repo_id,&fresh.tree_id,&fresh.root,&fresh.git_dir,&fresh.common_dir,&fresh.object_format),(&repo.repo_id,&repo.tree_id,&repo.root,&repo.git_dir,&repo.common_dir,&repo.object_format));
+        assert_eq!(fresh.head_oid,new_head);assert_unchanged(&actor,root);
+        assert!(matches!(c.call(Action::StagedPreview(old_preview)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        let Reply::Staged(current)=c.call(Action::Staged(StagedQuery{tree_id:fresh.tree_id.clone()}))else{panic!("fresh explicit index")};
+        assert_eq!(current.head_oid,new_head);assert_ne!(current.snapshot_id,old.snapshot_id);assert_eq!(current.files.len(),1);assert_eq!(current.files[0].new_oid,new_index);
+        assert_eq!(session.encode_to_vec(),retained);assert_unchanged(&actor,root);
+        // Even the old actual session ID is no longer a refresh selection
+        // after the fresh physical context was installed.
+        assert!(matches!(c.call(refresh(&repo.tree_id)),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id.clone()})),Reply::Failure(_)));
+        assert!(matches!(c.open(root,true),Reply::Repository(_)));
+        let Reply::AdvancedLog(second)=c.call(query(&repo.tree_id,2351,&args))else{panic!("fresh real session")};assert_eq!(second.resolved_oid,new_head);
+        // A mismatched explicit refresh cannot leave the previous controller
+        // context or its preview available after the refusal.
+        assert!(matches!(c.call(refresh("unrelated tree")),Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));
+        assert!(matches!(c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id.clone()})),Reply::Failure(_)));
+        let Reply::Repository(reopened)=c.open(root,true)else{panic!("separately authorized regular open")};assert_eq!(reopened.head_oid,new_head);
+        assert_unchanged(&actor,root);c.close_cleanly();
+    }
+}
+
+#[cfg(target_os="linux")]
+#[test]
+fn terminal_return_refuses_same_path_replaced_physical_repository_both_formats(){
+    use gitdock_core::pb::{Open,TerminalReturnOpenScope,StagedQuery};
+    for fmt in ["sha1","sha256"]{
+        let d=workspace_fixture(fmt);let root=d.path();git(root,&["commit","--allow-empty","-qm","original"]);
+        let replacement=workspace_fixture(fmt);git(replacement.path(),&["commit","--allow-empty","-qm","replacement"]);
+        let mut c=Client::new();c.hello();let Reply::Repository(repo)=c.open(root,true)else{panic!("open original")};
+        let Reply::AdvancedLog(session)=c.call(query(&repo.tree_id,2352,&["log","--oneline","--max-count=1"]))else{panic!("actual original session")};
+        assert!(session.has_exit_code&&session.exit_code==0&&session.session_id==2352);
+        let original=snapshot(root);let other=snapshot(replacement.path());
+        let parked=TempDir::new().unwrap();let old=parked.path().join("original");
+        std::fs::rename(root,&old).unwrap();std::fs::rename(replacement.path(),root).unwrap();
+        let actual=c.call(Action::Open(Open{directory:repo.root.clone(),trusted:true,terminal_return:Some(TerminalReturnOpenScope{tree_id:repo.tree_id.clone(),session_id:2352})}));
+        let empty=c.call(Action::Staged(StagedQuery{tree_id:repo.tree_id}));
+        assert_unchanged(&original,&old);assert_unchanged(&other,root);
+        std::fs::rename(root,replacement.path()).unwrap();std::fs::rename(&old,root).unwrap();
+        assert!(matches!(actual,Reply::Failure(f) if f.code==ErrorCode::StaleContext as i32));assert!(matches!(empty,Reply::Failure(_)));c.close_cleanly();
+    }
+}

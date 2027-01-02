@@ -524,6 +524,46 @@ def run_cases(report, selected, origin, source, runner):
                                                 and all(r["status"] == "passed" for r in report["results"]))
 
 
+# Fixed, non-sensitive reason tokens for the independent diagnostic only.
+# Never serialize an exception, its arbitrary arguments, or an OS path.
+FAILURE_GUARD_CODES = frozenset((
+    "homebrew_held_binary_identity_changed", "homebrew_held_binary_bound",
+    "homebrew_held_binary_short_read", "unsupported_actual_platform",
+    "homebrew_locator_not_symlink", "homebrew_canonical_layout_unsupported",
+    "homebrew_locator_not_direct", "current_main_locator_mismatch",
+    "homebrew_ancestor_unsafe", "homebrew_binary_unsafe",
+    "homebrew_opened_identity_changed", "homebrew_not_native_arm64_executable",
+    "homebrew_held_path_changed", "homebrew_reopened_digest_mismatch",
+    "homebrew_selection_changed", "homebrew_ancestor_changed",
+    "runner_temp_directory_unsafe", "runner_temp_identity_changed",
+    "origin_directory_identity_changed", "origin_report_name",
+    "origin_report_bound", "origin_report_identity", "origin_report_drift",
+    "origin_report_duplicate_key", "origin_context_mismatch",
+    "origin_apple_role_unavailable", "origin_scope_mismatch",
+    "origin_row_inventory_mismatch", "homebrew_provider_drift",
+    "provider_not_distinct_from_apple", "original_fixture_script_changed",
+    "fixture_name_invalid", "fixture_directory_not_private",
+    "fixture_root_identity_changed", "invalid_native_version",
+))
+
+
+def failure_class(exc):
+    if (type(exc) is probe.ProbeError and len(exc.args) == 1
+            and type(exc.args[0]) is str and exc.args[0] in FAILURE_GUARD_CODES):
+        return exc.args[0]
+    if isinstance(exc, FileNotFoundError):
+        return "filesystem_missing"
+    if isinstance(exc, PermissionError):
+        return "filesystem_permission_denied"
+    if isinstance(exc, OSError):
+        return "filesystem_or_process_error"
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        return "data_or_runtime_rejected"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "native_timeout"
+    return "unknown_rejection"
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.parse_args(argv)  # no caller-supplied executable, repo, report, or temp path
@@ -537,20 +577,28 @@ def main(argv=None):
     try:
         with HeldRunnerTemp(os.environ["RUNNER_TEMP"]) as runner:
             runner.require_new_report()
+            stage = "origin_identity"
             try:
                 origin = origin_identity(candidate, run, runner)
+                stage = "provider_selection"
                 selected = physical_provider()
+                stage = "fixture_source_identity"
                 source = probe.digest_file(pathlib.Path(probe.__file__).resolve(strict=True))
                 demand(source == "2bc7995218580bdecedb80cdb760e2902ea4824c64af77a945319cdfbeb04519",
                        "original_fixture_script_changed")
+                stage = "runner_identity_recheck"
                 runner.verify()
+                stage = "native_cases"
                 run_cases(report, selected, origin, source, runner)
+                stage = "origin_identity_recheck"
                 demand(origin_identity(candidate, run, runner) == origin,
                        "origin_report_drift")
-            except Exception:
+            except Exception as exc:
                 # This may include a late identity failure: never retain green credit.
                 report["all_native_primitives_observed"] = False
                 report["diagnostic_failed"] = True
+                report["diagnostic_failure_stage"] = stage
+                report["diagnostic_failure_class"] = failure_class(exc)
             runner.write_report(report)
     except Exception:
         # Unsafe or changed runner temp / existing artifact: no alternate path,

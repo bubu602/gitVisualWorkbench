@@ -40,7 +40,7 @@ fn normal_core_refuses_all_first_commit_transaction_protocol_actions(){
         let refs=git(&exe,root,&["for-each-ref"]);
         let mut c=Client(Command::new(env!("CARGO_BIN_EXE_gitdock-core")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap(),0);
         assert!(matches!(c.call(Action::Hello(pb::Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(h) if h.read_only));
-        assert!(matches!(c.call(Action::Open(pb::Open{directory:root.to_str().unwrap().into(),trusted:true})),Reply::Repository(_)));
+        assert!(matches!(c.call(Action::Open(pb::Open{directory:root.to_str().unwrap().into(),trusted:true, terminal_return:None})),Reply::Repository(_)));
         let plan=vec![1;32];let q=pb::FirstCommitTaskRequest{plan_id:plan.clone()};
         for a in [
             Action::FirstCommitReview(pb::FirstCommitReviewRequest{}),
@@ -72,7 +72,7 @@ fn occupancy_probe_scopes_actual_worktree_and_never_removes_lock(){
         git(&exe,root,&["worktree","add","-qb","linked",other.to_str().unwrap()]);
         let mut c=Client(Command::new(env!("CARGO_BIN_EXE_gitdock-core")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap(),0);
         assert!(matches!(c.call(Action::Hello(pb::Hello{major:1,git_executable:exe.to_str().unwrap().into()})),Reply::Hello(h) if h.read_only));
-        let Reply::Repository(repo)=c.call(Action::Open(pb::Open{directory:other.to_str().unwrap().into(),trusted:true})) else{panic!("linked worktree")};
+        let Reply::Repository(repo)=c.call(Action::Open(pb::Open{directory:other.to_str().unwrap().into(),trusted:true, terminal_return:None})) else{panic!("linked worktree")};
         let lock=PathBuf::from(&repo.git_dir).join("index.lock");
         assert_ne!(lock,root.join(".git/index.lock"));let q=pb::WriteOccupancyQuery{tree_id:repo.tree_id.clone()};
         assert!(matches!(c.call(Action::WriteOccupancy(q.clone())),Reply::WriteOccupancy(v) if v.state==pb::WriteOccupancyState::Absent as i32 && v.tree_id==repo.tree_id));

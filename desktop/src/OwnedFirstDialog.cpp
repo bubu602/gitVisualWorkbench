@@ -15,6 +15,8 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QStringList>
+#include <QSignalBlocker>
+#include <QPointer>
 #include <QVBoxLayout>
 #include <optional>
 #include <algorithm>
@@ -66,6 +68,9 @@ void showOwnedFirstDialog(QWidget *parent,const QString &gitExecutableHint){
     recoveryRow->addWidget(workspace,1);recoveryRow->addWidget(recover);l->addLayout(recoveryRow);
     auto *status=new QLabel(&dialog);status->setWordWrap(true);status->setTextFormat(Qt::PlainText);status->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(status);
     auto *next=new QPushButton(tr("自有工作区 · 选行暂存与后续提交"),&dialog);l->addWidget(next);bool followup=false;auto *branchNext=new QPushButton(tr("自有工作区 · 本地分支引用"),&dialog);l->addWidget(branchNext);bool branchFollow=false;auto *navNext=new QPushButton(tr("自有工作区 · 标签及同提交检出"),&dialog);l->addWidget(navNext);bool navFollow=false;auto *revertNext=new QPushButton(tr("自有工作区 · 还原一次提交"),&dialog);l->addWidget(revertNext);bool revertFollow=false;
+#ifdef Q_OS_LINUX
+    auto *navProgress=new QPushButton(tr("自有导航 · 持久进度与只读恢复"),&dialog);navProgress->setObjectName("ownedNavProgressEntry");l->addWidget(navProgress);bool navProgressFollow=false;
+#endif
     auto *close=new QPushButton(tr("关闭"),&dialog);l->addWidget(close);close->setDefault(true);
     quint64 requestId=0,generation=0,pendingId=0,pendingGeneration=0,reviewGeneration=0;
     enum Phase {Idle,HelloPlan,HelloRecover,Plan,Confirm,Recover};Phase phase=Idle;
@@ -154,6 +159,9 @@ void showOwnedFirstDialog(QWidget *parent,const QString &gitExecutableHint){
     QObject::connect(branchNext,&QPushButton::clicked,&dialog,[&]{if(branchNext->isEnabled()){branchFollow=true;dialog.accept();}});
     QObject::connect(navNext,&QPushButton::clicked,&dialog,[&]{if(navNext->isEnabled()){navFollow=true;dialog.accept();}});
     QObject::connect(revertNext,&QPushButton::clicked,&dialog,[&]{if(revertNext->isEnabled()){revertFollow=true;dialog.accept();}});
+#ifdef Q_OS_LINUX
+    QObject::connect(navProgress,&QPushButton::clicked,&dialog,[&]{if(phase==Idle&&!plan){navProgressFollow=true;dialog.accept();}});
+#endif
     QObject::connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
     refresh();dialog.exec();
     // Disconnect callbacks while their captured local state is still alive.
@@ -162,6 +170,9 @@ void showOwnedFirstDialog(QWidget *parent,const QString &gitExecutableHint){
     else if(branchFollow)showOwnedBranchDialog(parent,gitPath->text(),workspace->text());
     else if(navFollow)showOwnedNavDialog(parent,gitPath->text(),workspace->text());
     else if(revertFollow)showOwnedRevertDialog(parent,gitPath->text(),workspace->text());
+#ifdef Q_OS_LINUX
+    else if(navProgressFollow)showOwnedNavProgressDialog(parent,gitPath->text(),workspace->text());
+#endif
 }
 
 
@@ -337,6 +348,9 @@ static void showOwnedNavDialog(QWidget *parent,const QString &gitPath,const QStr
     auto *review=new QLabel(tr("尚未生成候选。"),&d);review->setTextFormat(Qt::PlainText);review->setWordWrap(true);review->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(review);
     auto *confirm=new QPushButton(tr("确认已复核操作"),&d);l->addWidget(confirm);
     auto *recover=new QPushButton(tr("按所选操作只读核验持久回执"),&d);l->addWidget(recover);auto *close=new QPushButton(tr("关闭"),&d);l->addWidget(close);
+#ifdef Q_OS_LINUX
+    auto *progress=new QPushButton(tr("同提交导航 · 独立持久进度视图"),&d);l->addWidget(progress);bool progressFollow=false;
+#endif
     enum Phase{Idle,Hello,Plan,Confirm,Recover};Phase phase=Idle,next=Idle;quint64 serial=0,gen=0,pending=0,pendingGen=0,planGen=0;
     bool handshaken=false,submitted=false;int recoverOp=0;std::optional<OwnedNavPlan> plan;OwnedNavPlanRequest draft;
     auto operation=[&]{return mode->currentIndex()+1;};
@@ -386,9 +400,165 @@ static void showOwnedNavDialog(QWidget *parent,const QString &gitPath,const QStr
         box.setDefaultButton(QMessageBox::No);if(box.exec()!=QMessageBox::Yes)return;Request r;auto *q=plan->operation()<=2?r.mutable_owned_tag_confirm():r.mutable_owned_switch_confirm();
         q->set_workspace_id(plan->workspace_id());q->set_operation(plan->operation());q->set_plan_id(plan->plan_id());q->set_receipt_digest(plan->receipt_digest());q->set_challenge(plan->challenge());q->set_explicitly_confirmed(true);submitted=true;send(std::move(r),Confirm,planGen);});
     QObject::connect(recover,&QPushButton::clicked,&d,[&]{if(recover->isEnabled()){recoverOp=operation();start(Recover);}});
+#ifdef Q_OS_LINUX
+    QObject::connect(progress,&QPushButton::clicked,&d,[&]{if(phase==Idle&&!plan){progressFollow=true;d.accept();}});
+#endif
     QObject::connect(close,&QPushButton::clicked,&d,&QDialog::reject);refresh();d.exec();QObject::disconnect(&core,nullptr,&d,nullptr);core.closeSession();
+#ifdef Q_OS_LINUX
+    if(progressFollow)showOwnedNavProgressDialog(parent,gitPath,id);
+#endif
 }
 
+
+namespace {
+class OwnedNavProgressDialog final:public QDialog{
+    CoreClient core_;
+    QString gitPath_;
+    QLineEdit *workspace_,*name_;
+    QComboBox *mode_,*history_;
+    QCheckBox *consent_,*retain_;
+    QPushButton *prepare_,*confirm_,*read_,*hide_;
+    QLabel *report_;
+    enum Phase{Idle,Hello,Plan,Confirm};Phase phase_=Idle,next_=Idle;
+    bool hello_=false;quint64 handshakeEpoch_=0,terminalEpoch_=0,readTerminalEpoch_=0,serial_=0,generation_=0,request_=0,requestGen_=0,planGen_=0,readId_=0,readGen_=0;
+    OwnedNavPlanRequest draft_;
+    std::optional<OwnedNavPlan> plan_;
+    std::optional<OwnedNavProgressQuery> selected_,readScope_;
+    static QString labelState(int s){if(s==FIRST_COMMIT_TASK_STATE_COMPLETED)return tr("已核验原自有导航");return s?state(static_cast<FirstCommitTaskState>(s)):tr("尚无实际任务终态");}
+    static bool same(const OwnedNavProgressQuery &a,const OwnedNavProgressQuery &b){
+        return a.workspace_id()==b.workspace_id()&&a.operation()==b.operation()&&a.plan_id()==b.plan_id()&&a.receipt_digest()==b.receipt_digest()&&
+            (!a.task_id()||!b.task_id()||a.task_id()==b.task_id());
+    }
+    bool send(Request q,Phase p,quint64 gen){
+        q.set_request_id(++serial_);q.set_generation(gen);request_=serial_;requestGen_=gen;phase_=p;
+        if(!core_.send(q)){phase_=Idle;request_=0;plan_.reset();report_->setText(tr("核心不可用；不自动重放。"));refresh();return false;}refresh();return true;
+    }
+    void refresh(){
+        const bool editing=phase_==Idle&&!plan_&&!readId_;
+        workspace_->setEnabled(editing);name_->setEnabled(editing);mode_->setEnabled(editing);consent_->setEnabled(editing);retain_->setEnabled(editing);
+        prepare_->setEnabled(editing&&idValid(workspace_->text().toStdString())&&!name_->text().isEmpty()&&consent_->isChecked()&&!gitPath_.isEmpty());
+        confirm_->setEnabled(phase_==Idle&&plan_.has_value()&&!readId_);history_->setEnabled(phase_==Idle&&!plan_&&!readId_);
+        read_->setEnabled(selected_.has_value()&&!readId_&&(phase_==Idle||phase_==Confirm));
+        const QSignalBlocker block(history_);history_->clear();history_->addItem(tr("选择原任务（只读）"));
+        for(const auto &r:core_.taskAudit().ownedNavRecords()){
+            auto text=tr("%1 · %2 · 历史记录：%3（须只读核验）").arg(QString::fromStdString(r.selector.workspace_id()),r.selector.operation()==3?tr("同提交切换"):tr("分离 HEAD"),labelState(r.recorded));
+            history_->addItem(text,QByteArray::fromStdString(r.selector.SerializeAsString()));
+            if(selected_&&same(*selected_,r.selector)){history_->setCurrentIndex(history_->count()-1);if(r.selector.task_id())selected_->set_task_id(r.selector.task_id());}
+        }
+    }
+    void handshake(Phase next){
+        next_=next;phase_=Hello;refresh();
+        const auto attempt=++handshakeEpoch_;QTimer::singleShot(15000,this,[this,attempt]{if(phase_==Hello&&handshakeEpoch_==attempt){phase_=Idle;request_=0;hello_=false;core_.closeSession();report_->setText(tr("握手未核验；请明确重新只读查询。"));refresh();}});
+        if(!core_.ready())core_.start();else sendHello();
+    }
+    void sendHello(){
+        if(phase_!=Hello||request_)return;
+        Request q;q.mutable_hello()->set_major(1);q.mutable_hello()->set_git_executable(gitPath_.toStdString());send(std::move(q),Hello,++generation_);
+    }
+    void sendPlan(){Request q;*q.mutable_owned_switch_plan()=draft_;planGen_=++generation_;send(std::move(q),Plan,planGen_);}
+    void requestRead(){
+        if(!selected_||readId_||(phase_!=Idle&&phase_!=Confirm))return;
+        if(!hello_){if(phase_==Idle){readScope_=selected_;handshake(Idle);}return;}
+        readScope_=selected_;Request q;*q.mutable_owned_nav_progress()=*readScope_;q.set_request_id(++serial_);q.set_generation(++generation_);
+        readId_=q.request_id();readGen_=q.generation();readTerminalEpoch_=terminalEpoch_;
+        if(!core_.send(q)){readId_=0;readScope_.reset();report_->setText(tr("只读核验尚未发送；不自动重试。"));}refresh();
+    }
+    void received(const Response &r){
+        if(readId_&&r.request_id()==readId_&&r.generation()==readGen_){
+            readId_=0;const auto scope=readScope_;readScope_.reset();
+            if(readTerminalEpoch_!=terminalEpoch_){refresh();return;}
+            if(scope&&r.has_owned_nav_progress()&&core_.taskAudit().ownedNavObserved(*scope,r.owned_nav_progress())){
+                const auto &v=r.owned_nav_progress();
+                if(selected_&&same(*selected_,*scope)&&readTerminalEpoch_==terminalEpoch_){
+                    selected_->set_task_id(v.task_id());
+                    report_->setText(tr("原自有任务 %1 · 序列 %2\n持久阶段 %3（历史观察，不证明当前子进程存活）\n记录：%4\n当前核验：%5%6\n不重新执行。")
+                        .arg(v.task_id()).arg(v.sequence()).arg(v.durable_phase()).arg(labelState(v.recorded_state()),labelState(v.observed_state()),
+                            v.readback_fresh()?tr(" · 刚完成独立读回"):tr(" · 非本次新读回")));
+                }
+            }else if(scope&&selected_&&same(*selected_,*scope)&&readTerminalEpoch_==terminalEpoch_)report_->setText(tr("所选原任务当前未核验；保留历史，不重试执行。"));
+            refresh();return;
+        }
+        if(!request_||r.request_id()!=request_||r.generation()!=requestGen_)return;
+        auto p=phase_;request_=0;phase_=Idle;if(p==Confirm)++terminalEpoch_;
+        if(r.has_failure()){plan_.reset();report_->setText(tr("本次操作未核验；保留原任务，只读检查，不自动执行。"));refresh();return;}
+        if(p==Hello){
+            if(!r.has_hello()||r.hello().major()!=1||!r.hello().read_only()){report_->setText(tr("核心握手无效"));refresh();return;}
+            hello_=true;if(next_==Plan)sendPlan();else requestRead();return;
+        }
+        if(p==Plan&&r.has_owned_switch_plan()){
+            const auto &v=r.owned_switch_plan();const auto width=int(v.target_oid().size());
+            if(v.workspace_id()!=draft_.workspace_id()||v.operation()!=draft_.operation()||v.name()!=draft_.name()||!v.durable_progress()||
+               !v.independently_restored()||!v.same_commit_no_worktree_write()||!v.unsigned_()||(width!=40&&width!=64)||!hexOid(v.target_oid(),width)||
+               !hexOid(v.object_oid(),width)||v.plan_id().size()!=32||v.receipt_digest().size()!=32||v.challenge().size()!=32){
+                report_->setText(tr("候选范围未通过核验。"));refresh();return;
+            }
+            plan_=v;report_->setText(tr("已独立核验备份与同提交候选。\n目标：%1\n原 HEAD：%2\n必须明确确认后才执行一次。")
+                .arg(QString::fromStdString(v.name()),QString::fromStdString(v.previous_head_ref())));
+        }else if(p==Confirm&&r.has_owned_switch_confirm()&&plan_&&selected_){
+            const auto &v=r.owned_switch_confirm();const auto &x=*plan_;
+            const bool shape=v.workspace_id()==x.workspace_id()&&v.operation()==x.operation()&&v.plan_id()==x.plan_id()&&v.task_id()>0&&v.sequence()>0&&
+                (v.state()!=FIRST_COMMIT_TASK_STATE_COMPLETED||(v.verified_target_oid()==x.target_oid()&&
+                    (x.operation()==3?!v.detached()&&v.verified_head_ref()=="refs/heads/"+x.name():v.detached()&&v.verified_head_ref().empty())));
+            if(shape&&core_.taskAudit().ownedNavTerminal(*selected_,v)){
+                selected_->set_task_id(v.task_id());report_->setText(tr("原自有任务 %1 · %2\n保留原任务记录；本次确认不会重放。").arg(v.task_id()).arg(labelState(v.state())));
+            }else report_->setText(tr("原任务终态未核验；请明确只读查询，不重放。"));
+            plan_.reset();consent_->setChecked(false);
+        }else{plan_.reset();report_->setText(tr("意外回应；不自动执行。"));}
+        refresh();
+    }
+public:
+    OwnedNavProgressDialog(QWidget *parent,const QString &gitPath,const QString &hint):QDialog(parent),core_(this),gitPath_(gitPath){
+        setObjectName("ownedNavProgressDialog");setWindowTitle(tr("应用自有导航 · 持久进度（仅同提交）"));resize(720,520);setModal(false);
+        auto *l=new QVBoxLayout(this);auto *notice=new QLabel(tr("仅限已登记应用自有临时工作区。关闭本视图只隐藏，不取消或重放。不是当前普通仓库，不联网、不修改工作文件或索引。重启后未核实的任务保持未知。"),this);notice->setWordWrap(true);l->addWidget(notice);
+        workspace_=new QLineEdit(hint,this);workspace_->setObjectName("ownedNavProgressWorkspace");workspace_->setMaxLength(16);workspace_->setPlaceholderText(tr("原自有工作区标识"));l->addWidget(workspace_);
+        mode_=new QComboBox(this);mode_->setObjectName("ownedNavProgressOperation");mode_->addItem(tr("同提交分支切换"),3);mode_->addItem(tr("同提交标签分离 HEAD"),4);l->addWidget(mode_);
+        name_=new QLineEdit(this);name_->setObjectName("ownedNavProgressName");name_->setPlaceholderText(tr("已核验分支或标签短名称"));name_->setMaxLength(80);l->addWidget(name_);
+        consent_=new QCheckBox(tr("明确选择这一个自有同提交导航范围"),this);consent_->setObjectName("ownedNavProgressConsent");l->addWidget(consent_);
+        retain_=new QCheckBox(tr("本地保存本次只读任务标识（不保存确认凭据，供重启核验）"),this);retain_->setObjectName("ownedNavProgressRetain");l->addWidget(retain_);
+        prepare_=new QPushButton(tr("生成独立备份及候选"),this);prepare_->setObjectName("ownedNavProgressPrepare");l->addWidget(prepare_);
+        confirm_=new QPushButton(tr("明确确认一次执行"),this);confirm_->setObjectName("ownedNavProgressConfirm");l->addWidget(confirm_);
+        history_=new QComboBox(this);history_->setObjectName("ownedNavProgressHistory");l->addWidget(history_);
+        read_=new QPushButton(tr("只读核验原任务"),this);read_->setObjectName("ownedNavProgressRead");l->addWidget(read_);
+        report_=new QLabel(tr("没有执行任务；可选择原只读记录。"),this);report_->setObjectName("ownedNavProgressReport");report_->setTextFormat(Qt::PlainText);report_->setWordWrap(true);report_->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(report_);
+        hide_=new QPushButton(tr("隐藏视图（不取消）"),this);hide_->setObjectName("ownedNavProgressHide");l->addWidget(hide_);
+        connect(&core_,&CoreClient::online,this,[this]{sendHello();});
+        connect(&core_,&CoreClient::offline,this,[this](const QString &){phase_=Idle;hello_=false;request_=readId_=0;++terminalEpoch_;plan_.reset();readScope_.reset();report_->setText(tr("核心连接结束；执行结果未知。保留原任务，只读核验，不重放。"));refresh();});
+        connect(&core_,&CoreClient::response,this,[this](const Response &r){received(r);});
+        connect(workspace_,&QLineEdit::textChanged,this,[this]{refresh();});connect(name_,&QLineEdit::textChanged,this,[this]{refresh();});connect(mode_,&QComboBox::currentIndexChanged,this,[this]{refresh();});connect(consent_,&QCheckBox::toggled,this,[this]{refresh();});
+        connect(prepare_,&QPushButton::clicked,this,[this]{if(!prepare_->isEnabled())return;
+            draft_.Clear();draft_.set_workspace_id(workspace_->text().toStdString());draft_.set_operation(mode_->currentData().toInt());draft_.set_name(name_->text().toStdString());draft_.set_explicit_scoped(true);draft_.set_durable_progress(true);
+            selected_.reset();if(hello_)sendPlan();else handshake(Plan);});
+        connect(confirm_,&QPushButton::clicked,this,[this]{if(!confirm_->isEnabled()||!plan_)return;
+            const auto before=plan_->SerializeAsString();QMessageBox box(QMessageBox::Question,tr("确认一次自有导航"),tr("只执行原已核验同提交导航；不改变普通仓库。"),QMessageBox::Yes|QMessageBox::No,this);box.setDefaultButton(QMessageBox::No);
+            if(box.exec()!=QMessageBox::Yes||phase_!=Idle||!plan_||plan_->SerializeAsString()!=before)return;
+            OwnedNavProgressQuery scope;scope.set_workspace_id(plan_->workspace_id());scope.set_operation(plan_->operation());scope.set_plan_id(plan_->plan_id());scope.set_receipt_digest(plan_->receipt_digest());
+            if(!core_.taskAudit().ownedNavSubmitted(scope,retain_->isChecked())){report_->setText(tr("任务标识未能登记；未执行。"));return;}
+            selected_=scope;Request q;auto *v=q.mutable_owned_switch_confirm();v->set_workspace_id(scope.workspace_id());v->set_operation(scope.operation());v->set_plan_id(scope.plan_id());v->set_receipt_digest(scope.receipt_digest());v->set_challenge(plan_->challenge());v->set_explicitly_confirmed(true);
+            report_->setText(tr("一次明确确认已提交；实际进度尚待核验。"));send(std::move(q),Confirm,planGen_);});
+        connect(history_,&QComboBox::currentIndexChanged,this,[this](int i){if(phase_!=Idle||plan_||readId_)return;if(i<=0){selected_.reset();report_->setText(tr("未选择原任务；没有发送查询。"));refresh();return;}OwnedNavProgressQuery q;auto bytes=history_->itemData(i).toByteArray();if(q.ParseFromArray(bytes.constData(),int(bytes.size()))){selected_=q;report_->setText(tr("已选择原任务；当前状态须明确只读核验。"));refresh();}});
+        connect(read_,&QPushButton::clicked,this,[this]{requestRead();});connect(hide_,&QPushButton::clicked,this,[this]{hide();});refresh();
+    }
+    ~OwnedNavProgressDialog()override{
+        // CoreClient may process pipe output during its own blocking destructor.
+        // Disconnect every UI receiver while all dialog members are still alive.
+        QObject::disconnect(&core_,nullptr,this,nullptr);core_.closeSession();
+    }
+    void reopen(const QString &gitHint,const QString &hint){if(phase_==Idle&&!plan_&&!selected_&&!hello_&&!gitHint.isEmpty())gitPath_=gitHint;if(phase_==Idle&&!plan_&&!selected_&&workspace_->text().isEmpty()&&!hint.isEmpty())workspace_->setText(hint);refresh();show();raise();activateWindow();}
+    void reject()override{hide();}
+protected:
+    void closeEvent(QCloseEvent *e)override{e->ignore();hide();}
+};
+}
+void showOwnedNavProgressDialog(QWidget *parent,const QString &gitExecutableHint,const QString &workspaceHint){
+#ifdef Q_OS_LINUX
+    if(!parent)return;
+    auto *d=dynamic_cast<OwnedNavProgressDialog*>(parent->findChild<QDialog*>("ownedNavProgressDialog",Qt::FindDirectChildrenOnly));
+    if(!d)d=new OwnedNavProgressDialog(parent,gitExecutableHint,workspaceHint);
+    d->reopen(gitExecutableHint,workspaceHint);
+#else
+    Q_UNUSED(parent);Q_UNUSED(gitExecutableHint);Q_UNUSED(workspaceHint);
+#endif
+}
 
 static void showOwnedRevertDialog(QWidget *parent,const QString &gitPath,const QString &id){
     QDialog d(parent);d.setWindowTitle(tr("应用自有工作区 · 还原一次提交"));d.resize(740,560);CoreClient core(&d);auto *l=new QVBoxLayout(&d);

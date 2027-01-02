@@ -193,7 +193,7 @@ impl Client {
         assert!(matches!(self.call(Action::Hello(Hello { major: 1, git_executable: executable().to_str().unwrap().into() })), Reply::Hello(h) if h.read_only));
     }
     fn open(&mut self, path: &Path, trusted: bool) -> Reply {
-        self.call(Action::Open(Open { directory: path.to_str().unwrap().into(), trusted }))
+        self.call(Action::Open(Open { directory: path.to_str().unwrap().into(), trusted , terminal_return:None}))
     }
 }
 impl Drop for Client { fn drop(&mut self) { self.child.stdin.take(); let _=self.child.kill(); let _=self.child.wait(); } }

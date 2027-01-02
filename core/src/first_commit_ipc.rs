@@ -82,7 +82,7 @@ impl Session{
         })().unwrap_or_else(|e|{
             let code=match e{Error::Stale=>pb::ErrorCode::StaleContext,Error::Unsupported=>pb::ErrorCode::Unsupported,
                 Error::Busy=>pb::ErrorCode::Busy,Error::Canceled=>pb::ErrorCode::Canceled,_=>pb::ErrorCode::InvalidRequest};
-            Reply::Failure(pb::Failure{code:code as i32,message:"transaction request refused".into()})
+            Reply::Failure(pb::Failure{code:code as i32,message:"transaction request refused".into(),..Default::default()})
         });
         Response{request_id,generation,result:Some(result)}
     }
