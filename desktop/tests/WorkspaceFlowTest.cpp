@@ -20191,7 +20191,7 @@ private slots:
         struct Target{OwnedRemotePlan plan;OwnedRemoteStatus sent;OwnedRemoteResultObservation prior;QString id,planText,source,receiver,root;};
         Target a,b;
         auto create=[&](Target &t,bool prior){
-            CoreClient c;Response last;connect(&c,&CoreClient::response,&c,[&](const Response &r){last=r;});c.start();
+            Response last;CoreClient c;connect(&c,&CoreClient::response,&c,[&](const Response &r){last=r;});c.start();
             auto wait=[&](auto predicate,int limit){QElapsedTimer clock;clock.start();while(!predicate()&&clock.elapsed()<limit){if(last.has_failure())return false;QTest::qWait(10);}return predicate();};
             if(!wait([&]{return c.ready();},15000))return false;
             Request hello;hello.set_request_id(1);hello.set_generation(1);hello.mutable_hello()->set_major(1);hello.mutable_hello()->set_git_executable(git_.toStdString());
@@ -21041,7 +21041,7 @@ private slots:
             // before producing each separately authorized durable archive.
             QVERIFY(write("focus.txt",i==0?QByteArray("archive A working value\n"):QByteArray("archive B different working value\n")));
             const auto frozen=seal();QVERIFY(frozen&&!frozen->isEmpty()&&!QFileInfo::exists(paths[i]));
-            CoreClient producer;Response last;connect(&producer,&CoreClient::response,&producer,[&](const Response &r){last=r;});producer.start();QTRY_VERIFY_WITH_TIMEOUT(producer.ready(),15000);
+            Response last;CoreClient producer;connect(&producer,&CoreClient::response,&producer,[&](const Response &r){last=r;});producer.start();QTRY_VERIFY_WITH_TIMEOUT(producer.ready(),15000);
             Request hello;hello.set_request_id(1);hello.set_generation(1);hello.mutable_hello()->set_major(1);hello.mutable_hello()->set_git_executable(git_.toStdString());QVERIFY(producer.send(hello));QTRY_VERIFY_WITH_TIMEOUT(last.has_hello(),15000);
             Request open;open.set_request_id(2);open.set_generation(2);open.mutable_open()->set_directory(source.toStdString());open.mutable_open()->set_trusted(true);QVERIFY(producer.send(open));QTRY_VERIFY_WITH_TIMEOUT(last.has_repository(),30000);
             const auto repo=last.repository();QCOMPARE(QString::fromStdString(repo.object_format()),format);
@@ -21410,7 +21410,8 @@ private slots:
         auto native=[&](const QStringList &args,QByteArray &out,const QByteArray &input={}){QProcess p;auto env=fixtureGitEnvironment();env.remove("SSH_AUTH_SOCK");env.remove("SSH_AGENT_PID");p.setProcessEnvironment(env);p.setWorkingDirectory(root_);p.start(git_,args);if(!p.waitForStarted(15000))return false;if(!input.isEmpty()&&p.write(input)!=input.size())return false;p.closeWriteChannel();if(!fixtureNativeSucceeded(p))return false;out=p.readAllStandardOutput();return true;};
         QByteArray unsignedOid,signedOid,signedRaw,tamperedOid,tmp;QVERIFY(native({"rev-parse","HEAD"},unsignedOid));unsignedOid=unsignedOid.trimmed();
         const auto fixtureKey=QDir(keys.path()).filePath("selected");
-        QVERIFY(native({"-c","gpg.format=ssh","-c","gpg.ssh.program="+verifier,"-c","user.signingkey="+fixtureKey,"-c","commit.gpgsign=true","commit","-qm","GD080 real signed fixture","--allow-empty","-S"},tmp));
+        // The sanitized fixture environment has no ambient author identity.
+        QVERIFY(native({"-c","user.name=Fixture","-c","user.email=test@example.invalid","-c","gpg.format=ssh","-c","gpg.ssh.program="+verifier,"-c","user.signingkey="+fixtureKey,"-c","commit.gpgsign=true","commit","-qm","GD080 real signed fixture","--allow-empty","-S"},tmp));
         QVERIFY(native({"rev-parse","HEAD"},signedOid));signedOid=signedOid.trimmed();QVERIFY(fixtureFullOid(signedOid,width)&&fixtureFullOid(unsignedOid,width)&&signedOid!=unsignedOid);
         QVERIFY(native({"cat-file","commit",QString::fromLatin1(signedOid)},signedRaw)&&signedRaw.contains("-----BEGIN SSH SIGNATURE-----")&&signedRaw.contains("GD080 real signed fixture\n"));
         auto tampered=signedRaw;QVERIFY(tampered.count("GD080 real signed fixture\n")==1);tampered.replace("GD080 real signed fixture\n","GD080 tampered fixture\n");
@@ -21533,7 +21534,7 @@ private slots:
         QByteArray left=read(".git/refs/heads/main").trimmed(),right=read(".git/refs/heads/direction-source").trimmed();
         const auto firstLeft=left,firstRight=right;
         auto native=[&](const QStringList &args){QProcess p;p.setProcessEnvironment(fixtureGitEnvironment());p.setWorkingDirectory(root_);p.start(git_,args);return fixtureNativeSucceeded(p)?p.readAllStandardOutput():QByteArray{};};
-        auto next=[&](const QByteArray &old,const QString &message){const auto tree=native({"rev-parse",QString::fromLatin1(old)+"^{tree}"}).trimmed();return native({"commit-tree",QString::fromLatin1(tree),"-p",QString::fromLatin1(old),"-m",message}).trimmed();};
+        auto next=[&](const QByteArray &old,const QString &message){const auto tree=native({"rev-parse",QString::fromLatin1(old)+"^{tree}"}).trimmed();return native({"-c","user.name=Fixture","-c","user.email=test@example.invalid","-c","commit.gpgsign=false","commit-tree",QString::fromLatin1(tree),"-p",QString::fromLatin1(old),"-m",message}).trimmed();};
         const auto rightNext=next(right,"actor source same tree new tip"),leftNext=next(left,"actor target same tree new tip");
         QVERIFY(fixtureFullOid(rightNext,format=="sha1"?40:64)&&fixtureFullOid(leftNext,format=="sha1"?40:64)&&rightNext!=right&&leftNext!=left);
         auto seal=[&]{QMap<QString,QByteArray> files;QDirIterator it(root_,QDir::Files|QDir::Hidden|QDir::System,QDirIterator::Subdirectories);while(it.hasNext()){const auto path=it.next();QFile f(path);if(QFileInfo(path).isSymLink()||!f.open(QIODevice::ReadOnly)){files.clear();return files;}files.insert(QDir(root_).relativeFilePath(path),f.readAll());}return files;};

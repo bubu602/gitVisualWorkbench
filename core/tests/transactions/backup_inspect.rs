@@ -52,10 +52,29 @@ fn exported_backup_readonly_inspection_and_independent_restore(){
             // Same exact bytes at another physical file are not the original
             // selection; an independently selected fresh identity can read it.
             let copied=f.vault.join("same-selected-bytes.gda");fs::write(&copied,&original_archive).unwrap();
-            let mut fresh=bound.clone();fresh.archive_path=copied.canonicalize().unwrap().to_str().unwrap().into();
+            // Bind every identity to the same canonical path sent over IPC.
+            let copied=copied.canonicalize().unwrap();
+            let mut fresh=bound.clone();fresh.archive_path=copied.to_str().unwrap().into();
+            fresh.expected_archive_parent_identity=chain(&copied);
+            let copied_identity=identity(&copied);assert_ne!(copied_identity,bound.expected_archive_identity);
             assert!(matches!(client.call(Action::BackupInspect(fresh.clone())),Reply::Failure(f) if f.code==pb::ErrorCode::StaleContext as i32));
-            fresh.expected_archive_identity=identity(&copied);fresh.expected_archive_parent_identity=chain(&copied);
-            assert!(matches!(client.call(Action::BackupInspect(fresh)),Reply::BackupInspect(v) if v==check));
+            fresh.expected_archive_identity=copied_identity;
+            // Reproduce the alias-chain shape independently even on hosts
+            // whose default temp root is already canonical. The copied file
+            // is identical, but the spelling adds an unrelated ancestor.
+            let alias_root=copied.parent().unwrap().parent().unwrap().join("selected-parent-alias");fs::create_dir(&alias_root).unwrap();
+            let alias=alias_root.join("vault");std::os::unix::fs::symlink(copied.parent().unwrap(),&alias).unwrap();
+            let alias_file=alias.join(copied.file_name().unwrap());assert_eq!(alias_file.canonicalize().unwrap(),copied);
+            assert_eq!(identity(&alias_file),fresh.expected_archive_identity);
+            let mut wrong=fresh.clone();wrong.expected_archive_parent_identity=chain(&alias_file);
+            assert_ne!(wrong.expected_archive_parent_identity,fresh.expected_archive_parent_identity);
+            assert!(matches!(client.call(Action::BackupInspect(wrong)),Reply::Failure(f) if f.code==pb::ErrorCode::StaleContext as i32));
+            fs::remove_file(&alias).unwrap();fs::remove_dir(&alias_root).unwrap();
+            match client.call(Action::BackupInspect(fresh)){
+                Reply::BackupInspect(v)=>assert!(v==check,"fresh bound backup report differs"),
+                Reply::Failure(f)=>panic!("fresh bound backup read failed, code={}",f.code),
+                _=>panic!("fresh bound backup read returned unexpected reply"),
+            }
             assert_eq!(fs::read(&path).unwrap(),original_archive);assert_eq!(fs::read(&copied).unwrap(),original_archive);
         }
         let mut p=pb::BackupRestorePrecheckQuery{backup:Some(q.clone()),expected_manifest_digest:check.manifest_digest,
