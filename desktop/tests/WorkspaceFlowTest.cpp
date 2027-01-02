@@ -10324,7 +10324,9 @@ private slots:
         int selected=0,shown=0;bool valid=true;QStringList routeFailures;
         const auto tree=window.repo_.tree_id();const auto fixedHead=QString::fromStdString(window.repo_.head_oid());
         auto requireRoute=[&](bool ok,const QString &message){if(!ok){valid=false;routeFailures<<QStringLiteral("GD-%1: %2").arg(188+selected).arg(message);}};
+        QElapsedTimer fallbackDeadline;
         QTimer timer;timer.setInterval(10);connect(&timer,&QTimer::timeout,&window,[&]{
+            if(fallbackDeadline.isValid()&&(!valid||fallbackDeadline.elapsed()>=30000)){if(valid)requireRoute(false,QStringLiteral("fallback receipt deadline expired"));unwindFixtureModals();return;}
             auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
             if(auto *list=d->findChild<QListWidget*>("internalComponentList")){list->setCurrentRow(selected);d->accept();return;}
             if(auto *primary=d->findChild<QPushButton*>("componentPrimary")){requireRoute(primary->isEnabled(),QStringLiteral("primary disabled"));if(primary->isEnabled())primary->click();else d->reject();return;}
@@ -10397,8 +10399,58 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&window.pages_->currentWidget()==window.previewPage_,30000);
         QCOMPARE(window.previewPath_,QByteArray("focus.txt"));
         window.workspaceNav_->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_,30000);
-        selected=4;entry->click();QTRY_VERIFY_WITH_TIMEOUT(!window.active_&&window.pages_->currentWidget()==window.workspacePage_,30000);
-        timer.stop();QVERIFY2(valid,qPrintable(routeFailures.join(QStringLiteral("\n"))));QCOMPARE(read(".git/index"),index);QCOMPARE(read(".git/HEAD"),head);
+        // GD192 now finishes the explicit fallback action with the fresh
+        // staged receipt and tracked inventory, not the intermediate page.
+        using namespace gitdock::v1;
+        selected=4;const auto firstId=window.id_,firstGeneration=window.generation_;
+        const auto originalRepo=window.repo_;const auto sourceBytes=read("focus.txt"),configBytes=read(".git/config"),branchBytes=read(".git/refs/heads/main");
+        int receipts=0;bool inventoryReturned=false;std::string snapshot,indexOid;
+        QObject receiptLifetime;
+        QVERIFY(disconnect(&window.core_,&CoreClient::response,&window,&MainWindow::result));
+        connect(&window.core_,&CoreClient::response,&receiptLifetime,[&](const Response &r){
+            const int ordinal=++receipts;
+            const bool common=window.active_&&window.active_->monitorFallbackScope&&fallbackDeadline.elapsed()<30000&&
+                r.request_id()==firstId+ordinal&&r.generation()==firstGeneration+ordinal&&
+                r.request_id()==window.active_->request.request_id()&&r.generation()==window.active_->request.generation()&&
+                window.monitorFallbackViewOwns(*window.active_)&&window.monitorFallbackStatusOwns(*window.active_);
+            bool exact=false;
+            if(common&&!r.has_failure()){
+                const auto &job=*window.active_;const auto &q=job.request;
+                if(ordinal==1)exact=job.kind==MainWindow::Kind::ComponentDiagnostic&&q.has_component_diagnostic()&&
+                    q.component_diagnostic().screen()==192&&q.component_diagnostic().tree_id()==tree&&
+                    r.has_component_diagnostic()&&r.component_diagnostic().screen()==192&&
+                    r.component_diagnostic().tree_id()==tree&&r.component_diagnostic().context_verified();
+                else if(ordinal==2&&job.kind==MainWindow::Kind::Staged&&q.has_staged()&&r.has_staged()){
+                    const auto &v=r.staged();exact=q.staged().tree_id()==tree&&v.tree_id()==tree&&v.head_oid()==originalRepo.head_oid()&&
+                        v.snapshot_id().size()==64&&v.files_size()==1&&v.files(0).path_key()=="focus.txt"&&
+                        v.files(0).kind()==STAGED_MODIFIED&&fixtureFullOid(QByteArray::fromStdString(v.files(0).new_oid()),originalRepo.object_format()=="sha256"?64:40);
+                    if(exact){snapshot=v.snapshot_id();indexOid=v.files(0).new_oid();}
+                }else if(ordinal==3&&job.kind==MainWindow::Kind::Tracked&&q.has_tracked()&&r.has_tracked()){
+                    const auto &v=r.tracked();exact=job.monitorFallbackScope->stagedSnapshot==snapshot&&q.tracked().tree_id()==tree&&
+                        q.tracked().staged_snapshot_id()==snapshot&&!q.tracked().include_untracked()&&!q.tracked().use_repository_ignores()&&
+                        v.tree_id()==tree&&v.staged_snapshot_id()==snapshot&&!v.untracked_checked()&&!v.repository_ignores_checked()&&
+                        v.untracked_size()==0&&v.files_size()==1&&v.files(0).path_key()=="focus.txt"&&v.files(0).oid()==indexOid;
+                }
+            }
+            requireRoute(exact,QStringLiteral("fallback receipt %1 id=%2 generation=%3 kind=%4 failure=%5")
+                .arg(ordinal).arg(r.request_id()).arg(r.generation()).arg(int(r.result_case())).arg(r.has_failure()?int(r.failure().code()):0));
+            window.result(r);
+            if(ordinal==3&&exact)inventoryReturned=fallbackDeadline.elapsed()<30000;
+        });
+        fallbackDeadline.start();QVERIFY(postModal(entry,"click"));
+        while(valid&&!inventoryReturned&&fallbackDeadline.elapsed()<30000)QTest::qWait(10);
+        timer.stop();
+        QVERIFY2(valid&&inventoryReturned&&fallbackDeadline.elapsed()<30000,qPrintable(routeFailures.join(QStringLiteral("\n"))+QStringLiteral("; fallback receipts=%1 elapsed=%2 active=%3 pending=%4").arg(receipts).arg(fallbackDeadline.elapsed()).arg(bool(window.active_)).arg(bool(window.pending_))));
+        QCOMPARE(receipts,3);QCOMPARE(window.id_,firstId+3);QCOMPARE(window.generation_,firstGeneration+3);
+        QVERIFY(!window.active_&&!window.pending_&&!QApplication::activeModalWidget()&&window.pages_->currentWidget()==window.worktreePage_&&
+            window.monitorFallbackNotice_->isVisible()&&window.monitorFallbackNotice_->text().contains(QStringLiteral("不代表无修改"))&&
+            window.monitorFallbackNotice_->text().contains(QStringLiteral("有效 Git 状态未知"))&&
+            window.worktreePane_->hasInventory(QByteArray::fromStdString(tree),QByteArray::fromStdString(snapshot)));
+        auto *tracked=window.worktreePane_->findChild<QTableView*>("worktreeTrackedFiles");QVERIFY(tracked&&tracked->model()&&tracked->model()->rowCount()==1);
+        QCOMPARE(tracked->model()->index(0,0).data(Qt::UserRole).toByteArray(),QByteArray("focus.txt"));
+        QVERIFY(window.repo_.repo_id()==originalRepo.repo_id()&&window.repo_.tree_id()==tree&&window.repo_.head_oid()==originalRepo.head_oid()&&
+            window.repo_.root()==originalRepo.root()&&window.repo_.common_dir()==originalRepo.common_dir());
+        QCOMPARE(read("focus.txt"),sourceBytes);QCOMPARE(read(".git/config"),configBytes);QCOMPARE(read(".git/refs/heads/main"),branchBytes);QCOMPARE(read(".git/index"),index);QCOMPARE(read(".git/HEAD"),head);
     }
 
     void legacyLineDiagnosticActualSelectedLogAndStalePath_data(){QTest::addColumn<QString>("format");for(auto f:{"sha1","sha256"})QTest::newRow(f)<<QString::fromLatin1(f);}
@@ -20446,6 +20498,18 @@ private slots:
         QVERIFY(native(b,{"init","-q","--template=","-b","main","--object-format="+format}));
         QVERIFY(native(b,{"commit","--allow-empty","-qm","independent no-rebase selection"}));
         const auto a=QFileInfo(root_).canonicalFilePath();QVERIFY(!a.isEmpty()&&a!=b);
+        const auto nativeBHead=native(b,{"rev-parse","HEAD"});
+        QVERIFY(nativeBHead&&fixtureFullOid(nativeBHead->trimmed(),width));
+        const auto physicalB=PatchSelectedInput::readDirectory(b);QVERIFY(physicalB);
+        // Both spellings must resolve to the same independently selected
+        // existing physical directory; never accept just a matching suffix.
+        const auto matchesB=[&](const QString &raw){
+            const auto canonical=QFileInfo(raw).canonicalFilePath(),expected=QFileInfo(b).canonicalFilePath();
+            if(canonical.isEmpty()||expected.isEmpty()||canonical!=expected)return false;
+            const auto actual=PatchSelectedInput::readDirectory(canonical);
+            return actual&&actual->identity==physicalB->identity;
+        };
+        QVERIFY(matchesB(b)&&!matchesB(a)&&!matchesB(QFileInfo(b).absolutePath()));
         const auto unmerged=native(a,{"ls-files","--unmerged","-z"}),bIndex=native(b,{"ls-files","--unmerged","-z"});
         QVERIFY(unmerged&&bIndex&&bIndex->isEmpty()&&!unmerged->isEmpty()&&unmerged->endsWith('\0'));
         QMap<int,QByteArray> stageOids;
@@ -20494,11 +20558,18 @@ private slots:
         auto *recent=w.findChild<QPushButton*>("recentRepositoryNav");QVERIFY(recent&&recent->isEnabled()&&w.historyNav_->isEnabled());
         w.saveRecent(b); // seed exact generated directory as a selectable recent entry, not a verified native identity.
         auto chooseB=[&]{for(int i=0;i<w.recents_->rowCount();++i)if(w.recents_->item(i,0)&&w.recents_->item(i,0)->data(Qt::UserRole).toString()==b){w.recents_->setCurrentCell(i,0);return w.recents_->currentItem()&&w.openRecent_->isEnabled();}return false;};
-        std::optional<Response> held;bool hold=false;int actualReads=0;QVector<TaskAudit::Record> heldRecords;
+        std::optional<Response> held,openBTerminal;bool hold=false;int actualReads=0;QVector<TaskAudit::Record> heldRecords;
+        quint64 openBId=0,openBGeneration=0;bool openBReceiptBound=false;
         auto sameRecord=[](const TaskAudit::Record &x,const TaskAudit::Record &y){return x.id==y.id&&x.repository==y.repository&&x.tree==y.tree&&x.request==y.request&&x.generation==y.generation&&x.action==y.action&&x.state==y.state&&x.error==y.error&&x.started==y.started&&x.finished==y.finished;};
         auto record=[&](const Response &r){TaskAudit::Record out;int count=0;for(const auto &v:audit.records())if(v.request==r.request_id()&&v.generation==r.generation()&&v.action==Request::kRecoveryLive){out=v;++count;}if(count!=1)return TaskAudit::Record{};return out;};
         QVERIFY(disconnect(&w.core_,&CoreClient::response,&w,&MainWindow::result));
         const auto observer=connect(&w.core_,&CoreClient::response,&w,[&](const Response &r){
+            if(openBId&&r.request_id()==openBId){
+                openBReceiptBound=!openBTerminal&&r.generation()==openBGeneration&&w.active_&&w.active_->kind==MainWindow::Kind::Open&&
+                    w.active_->request.request_id()==openBId&&w.active_->request.generation()==openBGeneration&&
+                    w.active_->request.open().directory()==b.toStdString()&&w.active_->request.open().trusted();
+                openBTerminal=r;
+            }
             if(r.has_recovery_live()){
                 ++actualReads;const auto &v=r.recovery_live();const auto rec=record(r);const bool selectedA=v.tree_id()==aTree;
                 authentic&=w.active_&&w.active_->kind==MainWindow::Kind::RecoveryLive&&w.active_->request.request_id()==r.request_id()&&w.active_->request.generation()==r.generation()&&w.active_->request.recovery_live().tree_id()==v.tree_id()&&
@@ -20523,9 +20594,29 @@ private slots:
         QVERIFY2(problem.isEmpty(),qPrintable(problem));QVERIFY(authentic&&actualReads==2&&w.id_==oldId+1&&w.repo_.tree_id()==aTree);
         hold=true;w.recoveryLive_->click();QTRY_VERIFY_WITH_TIMEOUT(held.has_value(),30000);QVERIFY(authentic&&actualReads==3&&heldRecords.size()==2);
         const auto second=*held;recent->click();QVERIFY(chooseB());trustB=true;w.openRecent_->click();QVERIFY(!trustB&&w.pending_&&w.pending_->kind==MainWindow::Kind::Open&&w.pending_->request.open().directory()==b.toStdString());
+        openBGeneration=w.pending_->request.generation();openBId=w.id_+1;
+        QElapsedTimer openDeadline;openDeadline.start();
         held.reset();hold=false;w.result(second);
-        QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(w.hasRepo_&&!w.active_&&!w.pending_&&w.repo_.root()==b.toStdString()),qPrintable(problem),30000);
-        QVERIFY2(problem.isEmpty(),qPrintable(problem));QVERIFY(w.repo_.tree_id()!=aTree&&w.repo_.repo_id()!=aRepo&&w.repo_.sequence().empty()&&w.pages_->currentWidget()==w.historyPage_&&summaries==2&&details==1&&actualReads==3);
+        const bool dispatched=w.active_&&w.active_->kind==MainWindow::Kind::Open&&w.active_->request.request_id()==openBId&&
+            w.active_->request.generation()==openBGeneration&&w.active_->request.open().directory()==b.toStdString()&&w.active_->request.open().trusted();
+        QVERIFY2(dispatched,"GD202 queued B Open not dispatched after held A terminal");
+        // A single monotonic deadline separates a missing/refused typed reply
+        // from a successful Open whose root has a different OS spelling.
+        while(problem.isEmpty()&&openDeadline.elapsed()<30000&&
+              (!openBTerminal||(openBTerminal->has_repository()&&(w.active_||w.pending_))))QTest::qWait(10);
+        const bool typedB=openBTerminal&&openBReceiptBound&&openBTerminal->has_repository();
+        const bool physicalRoot=typedB&&matchesB(QString::fromStdString(openBTerminal->repository().root()));
+        const bool rawRootEqual=typedB&&openBTerminal->repository().root()==b.toStdString();
+        qInfo().nospace()<<"GD202 B Open dispatched="<<dispatched<<" terminal="<<bool(openBTerminal)<<" bound="<<openBReceiptBound
+            <<" repository="<<typedB<<" failure="<<(openBTerminal&&openBTerminal->has_failure())<<" physical="<<physicalRoot
+            <<" raw_equal="<<rawRootEqual<<" hasRepo="<<w.hasRepo_<<" active="<<bool(w.active_)<<" pending="<<bool(w.pending_);
+        QVERIFY2(problem.isEmpty(),qPrintable(problem));QVERIFY2(openDeadline.elapsed()<30000&&typedB,"GD202 B Open matching typed Repository missing, late or refused");
+        QVERIFY2(physicalRoot&&matchesB(QString::fromStdString(w.repo_.root())),"GD202 B Open physical root mismatch");
+        const auto &openedB=openBTerminal->repository();
+        QVERIFY(w.hasRepo_&&!w.active_&&!w.pending_&&w.repo_.root()==openedB.root()&&w.repo_.tree_id()==openedB.tree_id()&&
+            w.repo_.repo_id()==openedB.repo_id()&&w.repo_.head_oid()==openedB.head_oid()&&openedB.head_oid()==nativeBHead->trimmed().toStdString()&&
+            openedB.object_format()==format.toStdString()&&openedB.tree_id()!=aTree&&openedB.repo_id()!=aRepo&&
+            w.repo_.sequence().empty()&&w.pages_->currentWidget()==w.historyPage_&&summaries==2&&details==1&&actualReads==3&&!QApplication::activeModalWidget());
         const auto bTree=w.repo_.tree_id(),bRepo=w.repo_.repo_id(),bHead=w.repo_.head_oid();const auto bId=w.id_;
         expected=2;w.recoveryLive_->click();QTRY_VERIFY2_WITH_TIMEOUT(!problem.isEmpty()||(!w.active_&&!w.pending_&&summaries==3),qPrintable(problem),30000);
         driver.stop();QVERIFY2(problem.isEmpty(),qPrintable(problem));QVERIFY(authentic&&actualReads==4&&details==1&&w.id_==bId+1&&w.repo_.tree_id()==bTree&&w.repo_.repo_id()==bRepo&&w.repo_.head_oid()==bHead);
